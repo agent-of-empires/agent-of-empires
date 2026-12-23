@@ -1528,6 +1528,8 @@ If the session's `host_hooks.before_start` hook fails while that launch is admit
 
 `/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
 
+When the session store refused to save a structured session's cleared conversation, every launch first saves it again. If that still fails, the launch starts nothing, so it never resumes the conversation the clear dropped: `/acp/spawn`, `/acp/restart` and the agent and provider switches answer `503` with `AoE-Error-Code: session_changes_unsaved`, as do `/start`, `/ensure` and `/restart` once the Daemon's session data is healthy again (before that they answer a plain `503`). Attaching a project reports it as the worker restart failure, and a switch to Structured view as the startup error once the session data is healthy. Retry once the store accepts writes.
+
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
 or Antigravity CLI's input box to clear, then refuses with `input_line_busy`. A box showing only

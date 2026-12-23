@@ -323,6 +323,13 @@ async fn launch_store_for(
     .map_err(|error| launch_error_response("session launch preflight", &error))
 }
 
+pub(crate) fn session_changes_unsaved_response() -> Response {
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::SessionChangesUnsaved,
+        "The session's cleared conversation is not saved yet; retry shortly",
+    )
+}
+
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         return crate::server::api::start_blocked_response(*blocked);
@@ -339,6 +346,9 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     }
     if error.is::<crate::session::SessionGone>() {
         return session_not_found();
+    }
+    if error.is::<crate::server::acp_events::SessionChangesUnsaved>() {
+        return session_changes_unsaved_response();
     }
     if error.is::<crate::session::LifecycleReservationError>() {
         return (

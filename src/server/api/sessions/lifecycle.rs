@@ -4449,6 +4449,10 @@ async fn prepare_agent_session_inner(
     };
     let lock = state.instance_lock(&id).await;
     let guard = lock.clone().lock_owned().await;
+    // A clear still kept off disk would let the restart resume the id it dropped.
+    if !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await {
+        return crate::server::api::acp::session_changes_unsaved_response();
+    }
     let mut instance = {
         let instances = state.instances.read().await;
         let Some(instance) = instances.iter().find(|row| row.id == id) else {

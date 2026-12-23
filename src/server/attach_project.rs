@@ -394,6 +394,10 @@ async fn spawn_worker(
     id: &str,
     restore: Option<(&std::path::Path, Option<crate::session::DirectoryIdentity>)>,
 ) -> WorkerOutcome {
+    // The caller holds the profile namespace and the instance lock.
+    if !super::acp_events::drain_unstored_session_changes(state, id).await {
+        return WorkerOutcome::RestartFailed(super::acp_events::SessionChangesUnsaved.to_string());
+    }
     let (mut request, expected) = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
@@ -686,5 +690,34 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "the worker was launched once");
         support::assert_carries_workspace(seen[0].as_ref(), &inst, "attach_project::spawn_worker");
+    }
+
+    /// The worker restart after an attach refuses while a clear the store refused stays off
+    /// disk, then lands it and starts fresh rather than resuming the id it dropped.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn worker_restart_lands_a_kept_clear_before_it_launches() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let (launcher, launched) =
+            support::capturing_launcher(|config| config.stored_acp_session_id.clone());
+        let (state, id, failing) = support::refused_clear_for_test(project.path(), launcher).await;
+
+        match spawn_worker(&state, &id, None).await {
+            WorkerOutcome::RestartFailed(error) => assert!(error.contains("not saved"), "{error}"),
+            outcome => panic!("a kept clear must refuse the restart: {outcome:?}"),
+        }
+        assert!(launched.lock().unwrap().is_empty());
+
+        drop(failing);
+        support::accept_runtime_read_cache_for_test(&state).await;
+        spawn_worker(&state, &id, None).await;
+        let launched = launched.lock().unwrap();
+        assert!(
+            !launched.is_empty() && launched.iter().all(Option::is_none),
+            "{launched:?}"
+        );
+        let disk = support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id, None);
     }
 }

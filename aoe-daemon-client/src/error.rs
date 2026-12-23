@@ -70,6 +70,8 @@ pub enum ApiErrorCode {
     OutcomeUnconfirmed,
     RenameNotApplied,
     QueueClearNotSaved,
+    /// A cleared conversation is still not saved, so a launch could resume the id it dropped.
+    SessionChangesUnsaved,
     /// The project path is not a directory on the Daemon host.
     WorkingDirMissing,
     /// A worktree checkout named a branch that exists neither locally nor on a remote.
@@ -232,6 +234,7 @@ impl ApiErrorCode {
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
             Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
+            Self::SessionChangesUnsaved => "session_changes_unsaved",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
             Self::AttachBranchExists => "attach_branch_exists",
@@ -447,9 +450,10 @@ impl ApiErrorCode {
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::OutcomeUnconfirmed | Self::RenameNotApplied | Self::WorkerNotReady => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::OutcomeUnconfirmed
+            | Self::RenameNotApplied
+            | Self::WorkerNotReady
+            | Self::SessionChangesUnsaved => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -518,6 +522,7 @@ impl ApiErrorCode {
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
+            b"session_changes_unsaved" => Self::SessionChangesUnsaved,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
             b"worker_not_ready" => Self::WorkerNotReady,
@@ -971,6 +976,7 @@ mod tests {
             OutcomeUnconfirmed,
             RenameNotApplied,
             QueueClearNotSaved,
+            SessionChangesUnsaved,
             WorkingDirMissing,
             BranchNotFound,
             AttachBranchExists,

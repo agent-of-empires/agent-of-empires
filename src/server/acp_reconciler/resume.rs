@@ -514,7 +514,8 @@ async fn build_spawn_request(
     let refused = |error: anyhow::Error| {
         if !(error.is::<crate::session::SessionGone>()
             || error.is::<crate::session::LifecycleReservationError>()
-            || error.is::<crate::session::StartBlocked>())
+            || error.is::<crate::session::StartBlocked>()
+            || error.is::<crate::server::acp_events::SessionChangesUnsaved>())
         {
             tracing::warn!(target: "acp.supervisor", session = %target.id, "session store refused the resume launch: {error}");
         }
@@ -525,10 +526,6 @@ async fn build_spawn_request(
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &target.id, false)
             .await
             .map_err(refused)?;
-    // A clear still kept off disk would otherwise resume the id it dropped.
-    if !crate::server::acp_events::flush_unstored_session_changes(&state, &target.id).await {
-        return Err(PrepFailure::Raced);
-    }
     let supervisor = &service.acp_supervisor;
 
     // Re-read under the session lock, for two reasons. A worktree rename holds

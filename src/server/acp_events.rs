@@ -1096,31 +1096,50 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
     };
     for id in ids {
         // A busy session waits for the next tick rather than stalling this one.
-        let Ok(namespace) = state.profile_namespace.try_read() else {
+        let Ok(_namespace) = state.profile_namespace.try_read() else {
             continue;
         };
         let lock = state.instance_lock(&id).await;
-        let Ok(identity) = lock.try_lock() else {
+        let Ok(_identity) = lock.try_lock() else {
             continue;
         };
-        flush_unstored_session_changes(state, &id).await;
-        let queued = {
-            let mut kept = state
-                .unstored_session_changes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match kept.get(&id) {
-                Some(entry) if entry.changes.is_empty() => {
-                    kept.remove(&id).and_then(|entry| entry.assignment)
-                }
-                _ => None,
+        drain_unstored_session_changes(state, &id).await;
+    }
+}
+
+/// A launch refused because a change kept off disk for its session still does not land.
+#[derive(Debug, thiserror::Error)]
+#[error("the session's cleared conversation is not saved yet")]
+pub(crate) struct SessionChangesUnsaved;
+
+/// Land the changes kept for `id`, then the assignment queued behind them; true once nothing
+/// is left. The caller holds the profile namespace read guard and the session's instance lock.
+pub(crate) async fn drain_unstored_session_changes(state: &Arc<AppState>, id: &str) -> bool {
+    flush_unstored_session_changes(state, id).await;
+    let queued = {
+        let mut kept = state
+            .unstored_session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match kept.get(id) {
+            Some(entry) if entry.changes.is_empty() => {
+                kept.remove(id).and_then(|entry| entry.assignment)
             }
-        };
-        if let Some((frame, assigned_id, from_replay)) = queued {
-            persist_assigned_locked(state, &frame, assigned_id, from_replay, namespace, identity)
-                .await;
+            _ => None,
+        }
+    };
+    if let Some((frame, assigned_id, from_replay)) = queued {
+        if let Some((profile, at)) =
+            persist_assigned_held(state, &frame, assigned_id, from_replay).await
+        {
+            persist_last_idle_at(state.file_watch.clone(), id.to_owned(), profile, at).await;
         }
     }
+    !state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(id)
 }
 
 pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &str) {
@@ -1240,9 +1259,31 @@ async fn persist_assigned_locked(
     frame: &crate::acp::protocol::AcpBroadcastFrame,
     assigned_id: String,
     from_replay: bool,
-    _namespace: tokio::sync::RwLockReadGuard<'_, ()>,
-    _identity: tokio::sync::MutexGuard<'_, ()>,
+    namespace: tokio::sync::RwLockReadGuard<'_, ()>,
+    identity: tokio::sync::MutexGuard<'_, ()>,
 ) {
+    let idle = persist_assigned_held(state, frame, assigned_id, from_replay).await;
+    drop(identity);
+    drop(namespace);
+    if let Some((profile, at)) = idle {
+        persist_last_idle_at(
+            state.file_watch.clone(),
+            frame.session_id.clone(),
+            profile,
+            at,
+        )
+        .await;
+    }
+}
+
+/// [`persist_assigned_locked`] for a caller that keeps its guards; returns the idle time for
+/// the caller to persist.
+async fn persist_assigned_held(
+    state: &Arc<AppState>,
+    frame: &crate::acp::protocol::AcpBroadcastFrame,
+    assigned_id: String,
+    from_replay: bool,
+) -> Option<(String, crate::time::Timestamp)> {
     use crate::session::SessionStore;
 
     if frame.worker_generation.is_some_and(|issued| {
@@ -1251,7 +1292,7 @@ async fn persist_assigned_locked(
             .current_lease(&frame.session_id)
             .is_some_and(|lease| lease.epoch() != issued)
     }) {
-        return;
+        return None;
     }
     // A kept clear must land before this assignment, or its retry would erase it.
     flush_unstored_session_changes(state, &frame.session_id).await;
@@ -1264,7 +1305,7 @@ async fn persist_assigned_locked(
             if !entry.changes.is_empty() {
                 // The retry observes it again in full once they land.
                 entry.assignment = Some((frame.clone(), assigned_id, from_replay));
-                return;
+                return None;
             }
             // This later observation supersedes the queued one.
             kept.remove(&frame.session_id);
@@ -1272,11 +1313,9 @@ async fn persist_assigned_locked(
     }
     let (profile, generation, conversation, previous_id, cached_status) = {
         let rows = state.instances.read().await;
-        let Some(row) = rows.iter().find(|row| row.id == frame.session_id) else {
-            return;
-        };
+        let row = rows.iter().find(|row| row.id == frame.session_id)?;
         if !row.is_structured() {
-            return;
+            return None;
         }
         (
             row.source_profile.clone(),
@@ -1287,7 +1326,7 @@ async fn persist_assigned_locked(
         )
     };
     if from_replay && cached_status != Status::Starting {
-        return;
+        return None;
     }
     let observed = state
         .acp_supervisor
@@ -1467,23 +1506,18 @@ async fn persist_assigned_locked(
         },
     )
     .await;
-    drop(_identity);
-    drop(_namespace);
     match saved {
-        Ok(Ok(Some((profile, at)))) => {
-            persist_last_idle_at(
-                state.file_watch.clone(),
-                frame.session_id.clone(),
-                profile,
-                at,
-            )
-            .await;
+        Ok(Ok(idle)) => idle,
+        Ok(Err(error)) => {
+            tracing::warn!(target: "acp.event_listener",
+                session = %frame.session_id, "save after acp_session_id update: {error}");
+            None
         }
-        Ok(Ok(None)) => {}
-        Ok(Err(error)) => tracing::warn!(target: "acp.event_listener",
-            session = %frame.session_id, "save after acp_session_id update: {error}"),
-        Err(error) => tracing::warn!(target: "acp.event_listener",
-            session = %frame.session_id, "spawn_blocking join error during acp_session_id save: {error}"),
+        Err(error) => {
+            tracing::warn!(target: "acp.event_listener",
+                session = %frame.session_id, "spawn_blocking join error during acp_session_id save: {error}");
+            None
+        }
     }
 }
 
