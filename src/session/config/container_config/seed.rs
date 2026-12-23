@@ -2235,6 +2235,7 @@ mod tests {
             fs::write(host.join("plugins").join(name), body("/h/al/.claude/x")).unwrap();
         }
         fs::write(host.join("plugins/sub/target.json"), body("/h/al/x")).unwrap();
+        fs::write(host.join("top.json"), body("/h/al")).unwrap();
         std::os::unix::fs::symlink("sub/target.json", host.join("plugins/linked.json")).unwrap();
         let big = body(&format!(
             "/h/al/{}",
@@ -2242,7 +2243,11 @@ mod tests {
         ));
         fs::write(host.join("plugins/big.json"), &big).unwrap();
         let paths = aoe_plugin_api::agent_integration::AgentRewriteHomePaths {
-            files: declared.map(|name| format!("plugins/{name}")).to_vec(),
+            files: declared
+                .map(|name| format!("plugins/{name}"))
+                .into_iter()
+                .chain(["top.json".into()])
+                .collect(),
             keys: vec!["installPath".into(), "installLocation".into()],
         };
         let rewrite = HomeRewrite {
@@ -2259,7 +2264,7 @@ mod tests {
             sync_agent_config(
                 &host,
                 &store,
-                &[],
+                &["top.json"],
                 &[],
                 &["plugins"],
                 &[],
@@ -2276,6 +2281,9 @@ mod tests {
         assert_eq!(read("secret.json"), body("/h/al/.claude/x"));
         assert_eq!(read("linked.json"), body("/h/al/x"));
         assert_eq!(read("big.json"), big);
+        let top: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.join("top.json")).unwrap()).unwrap();
+        assert_eq!(top["installPath"], "/root");
 
         fs::write(store.join("plugins/own.json"), "container write").unwrap();
         sync();
