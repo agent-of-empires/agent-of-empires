@@ -915,9 +915,19 @@ impl Instance {
         }
     }
 
+    fn default_fresh_launch_requested(&self) -> bool {
+        self.force_fresh_next_launch && self.resume_intent.is_default()
+    }
+
+    pub(super) fn take_default_fresh_launch(&mut self) -> bool {
+        let fresh = self.default_fresh_launch_requested();
+        self.force_fresh_next_launch = false;
+        fresh
+    }
+
     /// Validate a requested resume independently of the cascade's retry policy.
     pub(super) fn preflight_resume_launch(&self) -> Result<()> {
-        if !self.force_fresh_next_launch && self.conversation_target().is_some() {
+        if !self.default_fresh_launch_requested() && self.conversation_target().is_some() {
             if let Some(execution) = self.resolve_launch_execution()? {
                 let validate_target = !matches!(self.resume_intent, ResumeIntent::Default)
                     || self
@@ -1046,7 +1056,7 @@ impl Instance {
         let skipped_failed_resume_sid =
             self.capture_then_apply_resume_policy(storage, resume_policy);
         let mut abandoned = None;
-        if self.force_fresh_next_launch {
+        if self.take_default_fresh_launch() {
             if prior_session_id.is_some() && skipped_failed_resume_sid.is_none() {
                 abandoned.clone_from(&self.agent_session_id);
             }
@@ -1076,7 +1086,6 @@ impl Instance {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
-        self.force_fresh_next_launch = false;
         let sandbox_prior = self
             .sandbox_info
             .as_ref()
@@ -1816,6 +1825,22 @@ mod tests {
                     header(sid, &project)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn stale_fresh_launch_flag_preserves_explicit_conversation() {
+        let sid = "018f47a6-7b80-7cc3-98a2-37b5f486b2a1";
+        let mut inst = Instance::new("resume", ".");
+        for intent in [
+            ResumeIntent::Use(sid.into()),
+            ResumeIntent::Fork { from: sid.into() },
+        ] {
+            inst.resume_intent = intent.clone();
+            inst.force_fresh_next_launch = true;
+            inst.apply_fresh_launch_intent();
+            assert_eq!(inst.resume_intent, intent);
+            assert!(!inst.force_fresh_next_launch);
         }
     }
 

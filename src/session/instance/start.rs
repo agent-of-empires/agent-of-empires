@@ -264,7 +264,7 @@ impl Instance {
             self.validate_terminal_handoff_target(storage, key)?;
         }
         self.reconcile_sidecar_into_disk_in(storage)?;
-        let expected = self.apply_fresh_launch_intent_in(storage);
+        let expected = self.apply_fresh_launch_intent();
         self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
         if let Err(error) = self.preflight_resume_launch() {
             self.adopt_conversation_state(expected);
@@ -409,8 +409,7 @@ impl Instance {
         let Some(launch) = intent.launch else {
             if matches!(intent.context, TerminalHandoffContext::Keep { .. }) {
                 anyhow::ensure!(
-                    matches!(self.resume_intent, ResumeIntent::Use(_))
-                        && !self.force_fresh_next_launch,
+                    matches!(self.resume_intent, ResumeIntent::Use(_)),
                     "kept handoff requires its explicit native resume target"
                 );
             }
@@ -734,29 +733,18 @@ impl Instance {
             anyhow::ensure!(
                 matches!(&self.resume_intent, ResumeIntent::Use(id)
                 if matches!(&target.intent, ResumeIntent::Use(target_id) if target_id == id))
-                    && self.resume_binding == target.resume_binding
-                    && !self.force_fresh_next_launch,
+                    && self.resume_binding == target.resume_binding,
                 "exact terminal handoff target changed; set an explicit native target to recover"
             );
         }
         Ok(())
     }
-    pub(super) fn apply_fresh_launch_intent_in(
-        &mut self,
-        _storage: &dyn crate::session::SessionStore,
-    ) -> ConversationState {
+    pub(super) fn apply_fresh_launch_intent(&mut self) -> ConversationState {
         let expected = self.conversation_state();
-        if std::mem::take(&mut self.force_fresh_next_launch) {
+        if self.take_default_fresh_launch() {
             self.resume_intent = ResumeIntent::Cleared;
         }
         expected
-    }
-
-    #[cfg(test)]
-    pub(super) fn apply_fresh_launch_intent(&mut self) -> ConversationState {
-        let storage =
-            crate::session::storage::Storage::new_unwatched(&self.effective_profile()).unwrap();
-        self.apply_fresh_launch_intent_in(&storage)
     }
 
     /// The conversation a fresh launch abandons, for the capture-exclusion log.

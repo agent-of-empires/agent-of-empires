@@ -3937,8 +3937,32 @@ command = "prime-agent"
             "api_version = 72",
             "api_version = 72\ncapabilities = [\"session.integration\"]",
         );
+        install_agent_plugin(
+            "acme.alias-status",
+            r#"
+id = "acme.alias-status"
+name = "Alias status"
+version = "1.0.0"
+api_version = 21
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "alias-status"
+"#,
+        );
+        let mut native_row = make_row("");
+        native_row.status = Status::Running;
+        native_row.detect_as = "alias-status".into();
+        let alias_owns_status = || {
+            crate::plugin::agent_integration::owns_status(
+                &native_row,
+                "alias-status",
+                native_row.status,
+            )
+        };
+        assert!(alias_owns_status());
         install_agent_plugin(ID, &status_claim);
-        assert!(crate::plugin::agent_integration::owned_status(&plugin_row, false).is_none());
+        assert!(!alias_owns_status());
+        assert!(crate::plugin::agent_integration::owned_status(&native_row, false).is_none());
         install_agent_plugin(ID, manifest);
         let ordinary = prepare_with("--model test-model").unwrap();
         assert_eq!(ordinary.launch_declaration.unwrap().plugin, ID);
