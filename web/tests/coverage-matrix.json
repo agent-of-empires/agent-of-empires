@@ -975,7 +975,7 @@
       "risk": "medium",
       "specs": ["src/lib/fetchInterceptor.test.ts"],
       "components": ["web/src/lib/fetchInterceptor.ts"],
-      "notes": "A 401 for a request sent under no token or the previous one, landing after Connect saved and verified a new token, leaves the new token and fires no TOKEN_EXPIRED_EVENT; a 401 under the current token still expires the session. A rotated X-Aoe-Token is adopted only while the request's token is still the stored one, so a slow response cannot overwrite a newer token (#5574). A request that sends its own `Authorization` header neither adopts a rotated `X-Aoe-Token` nor fires `TOKEN_EXPIRED_EVENT` on a 401, with or without a stored token. A 401 whose body is aborted before it is read, as the dashboard's sessions poll is when LoginPage replaces it after a sign-out, keeps the token and does not bring up the token page."
+      "notes": "A 401 for a request sent under no token or the previous one, landing after Connect saved and verified a new token, leaves the new token and fires no TOKEN_EXPIRED_EVENT; a 401 under the current token still expires the session. A rotated X-Aoe-Token is adopted only while the request's token is still the stored one, so a slow response cannot overwrite a newer token (#5574). A request that sends its own `Authorization` header neither adopts a rotated `X-Aoe-Token` nor fires `TOKEN_EXPIRED_EVENT` on a 401, with or without a stored token. A 401 whose body is aborted before it is read, as the dashboard's sessions poll is when LoginPage replaces it after a sign-out, keeps the token and does not bring up the token page. A login_required answer to a read sent before the last sign-in in this tab does not end the new login, whose own rejection still counts."
     },
     {
       "id": "auth.token-rotation",
@@ -3517,9 +3517,20 @@
       "id": "plugins.lazy-pane",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/plugin-lazy-pane.spec.ts"],
-      "components": ["web/src/components/plugin/PluginPane.tsx", "web/src/hooks/useLazyPane.ts", "web/src/lib/api.ts"],
-      "notes": "The fetch on open and the rendered content are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx."
+      "specs": [
+        "tests/plugin-lazy-pane.spec.ts",
+        "src/hooks/usePluginUiState.test.tsx",
+        "src/hooks/__tests__/useSessionsPolling.test.tsx"
+      ],
+      "components": [
+        "web/src/components/plugin/PluginPane.tsx",
+        "web/src/hooks/useLazyPane.ts",
+        "web/src/lib/api.ts",
+        "web/src/hooks/usePluginUiState.ts",
+        "web/src/hooks/useSessions.ts",
+        "web/src/lib/connectionState.ts"
+      ],
+      "notes": "The fetch on open and the rendered content are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx. Vitest also covers an open pane after a Daemon restart: it loads again once, also when no plugin poll failed, and keeps its content when the same Daemon comes back. A first sessions read that follows a failed one counts as a possible restart, since no epoch was seen before it."
     },
     {
       "id": "plugins.page-back-focus",
@@ -4463,7 +4474,12 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/lib/fetchInterceptor.test.ts"],
-      "components": ["web/src/lib/fetchInterceptor.ts"]
+      "components": [
+        "web/src/lib/fetchInterceptor.ts",
+        "web/src/lib/readRetry.ts",
+        "web/src/components/plugin/pageBridgeCalls.ts"
+      ],
+      "notes": "A same-origin GET under /api whose connection is cut goes out once more, after a pause when the page has just returned, and gives one message only when both tries fail. A write, an aborted read, another origin's and one while the Daemon is known down go out once, and so does the session read that a plugin page's archive or trash waits on: when it is cut, nothing is written."
     },
     {
       "id": "acp.spawn-prompt",
