@@ -398,7 +398,7 @@ impl AgentRegistry {
         if let Some(agent) = self.builtin_row(name) {
             return Some(agent);
         }
-        if session.agent_acp_cmd.contains_key(name) {
+        if acp_cmd_override(session, name).is_some() {
             return None;
         }
         self.row_or_base(name, &session.agent_detect_as)
@@ -433,7 +433,7 @@ impl AgentRegistry {
         if let Some(agent) = self.builtin_row(name) {
             return Ok(Some(from_registry(&agent.spec, None)));
         }
-        if let Some(cmd) = session.agent_acp_cmd.get(name) {
+        if let Some(cmd) = acp_cmd_override(session, name) {
             return AgentSpec::from_acp_cmd(name, cmd).map(|spec| {
                 Some(SpawnSpec {
                     spec,
@@ -473,6 +473,16 @@ impl AgentRegistry {
         entries.sort_by_key(|(n, _)| n.as_str());
         entries
     }
+}
+
+/// The user's `agent_acp_cmd` entry for `name`, blank included: unless a built-in row owns
+/// `name`, a launch runs it, or fails on one [`AgentSpec::from_acp_cmd`] rejects, instead of
+/// any registry row.
+pub fn acp_cmd_override<'a>(
+    session: &'a crate::session::config::SessionConfig,
+    name: &str,
+) -> Option<&'a str> {
+    session.agent_acp_cmd.get(name).map(String::as_str)
 }
 
 /// The built-in base `tool` inherits via `agent_detect_as`, when that base has an ACP adapter.

@@ -1117,24 +1117,23 @@ fn inherits_bundled_providers(plugin_id: &str, integration: &AgentIntegrationCon
 /// [`agent_providers`] for an ACP agent: those of the tool paired with the registry row
 /// its launch runs, an `agent_detect_as` base's included, even when empty. Without a row,
 /// the tool of core's native agent or of the agent's name; `None` when that has none or
-/// the user's own command runs, so the caller may inherit. A custom agent in `session`
-/// shadows a plugin tool of its name.
+/// the user's own command runs, so the caller may inherit; empty when that command cannot
+/// launch. A custom agent in `session` shadows a plugin tool of its name.
 fn registry_acp_agent_providers(
     registry: std::sync::Arc<super::PluginRegistry>,
     agent: &str,
     session: &crate::session::config::SessionConfig,
 ) -> Option<Vec<AgentProvider>> {
     let rows = crate::acp::AgentRegistry::with_snapshot(&registry);
-    let custom_command = session
-        .agent_acp_cmd
-        .get(agent)
-        .is_some_and(|command| !command.trim().is_empty());
-    if custom_command && rows.builtin_row(agent).is_none() {
-        return None;
+    let row = rows.launched_row(agent, session);
+    if row.is_none() {
+        if let Some(command) = crate::acp::agent_registry::acp_cmd_override(session, agent) {
+            // A command the launch cannot run offers no choices.
+            return crate::acp::AgentSpec::from_acp_cmd(agent, command)
+                .is_err()
+                .then(Vec::new);
+        }
     }
-    let row = rows
-        .builtin_row(agent)
-        .or_else(|| rows.row_or_base(agent, &session.agent_detect_as));
     let tool = match row {
         Some(row) => row.paired_tool.as_deref().unwrap_or(agent),
         None => crate::acp::agent_profiles::resolve(agent)
@@ -6066,14 +6065,19 @@ api_version = 36
         let claude = ids("claude", &session);
         assert!(!claude.is_empty());
         assert_eq!(ids("claude-code", &session), claude);
-        for (agent, command, routed) in [
-            ("helper-acp", "my-acp --stdio", false),
-            ("helper-acp", "  ", true),
-            ("claude", "my-acp --stdio", true),
+        // A user command may inherit; a blank one fails to launch, so it offers none.
+        for (agent, command, expected) in [
+            ("helper-acp", "my-acp --stdio", None),
+            ("helper-acp", "  ", Some(Vec::new())),
+            ("claude", "my-acp --stdio", Some(claude.clone())),
         ] {
             let mut custom = session.clone();
             custom.agent_acp_cmd.insert(agent.into(), command.into());
-            assert_eq!(!ids(agent, &custom).is_empty(), routed, "{agent} {command}");
+            assert_eq!(
+                lookup(&registry, agent, &custom),
+                expected,
+                "{agent} {command}"
+            );
         }
         // A configured base routes through the row the launch runs, an empty one included.
         // (registry, agent, base, expected)
