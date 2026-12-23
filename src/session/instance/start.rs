@@ -264,7 +264,7 @@ impl Instance {
             self.validate_terminal_handoff_target(storage, key)?;
         }
         self.reconcile_sidecar_into_disk_in(storage)?;
-        let expected = self.apply_fresh_launch_intent_in(storage);
+        let expected = self.apply_fresh_launch_intent();
         self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
         if let Err(error) = self.preflight_resume_launch() {
             self.adopt_conversation_state(expected);
@@ -409,8 +409,7 @@ impl Instance {
         let Some(launch) = intent.launch else {
             if matches!(intent.context, TerminalHandoffContext::Keep { .. }) {
                 anyhow::ensure!(
-                    matches!(self.resume_intent, ResumeIntent::Use(_))
-                        && !self.force_fresh_next_launch,
+                    matches!(self.resume_intent, ResumeIntent::Use(_)),
                     "kept handoff requires its explicit native resume target"
                 );
             }
@@ -734,29 +733,18 @@ impl Instance {
             anyhow::ensure!(
                 matches!(&self.resume_intent, ResumeIntent::Use(id)
                 if matches!(&target.intent, ResumeIntent::Use(target_id) if target_id == id))
-                    && self.resume_binding == target.resume_binding
-                    && !self.force_fresh_next_launch,
+                    && self.resume_binding == target.resume_binding,
                 "exact terminal handoff target changed; set an explicit native target to recover"
             );
         }
         Ok(())
     }
-    pub(super) fn apply_fresh_launch_intent_in(
-        &mut self,
-        _storage: &dyn crate::session::SessionStore,
-    ) -> ConversationState {
+    pub(super) fn apply_fresh_launch_intent(&mut self) -> ConversationState {
         let expected = self.conversation_state();
-        if std::mem::take(&mut self.force_fresh_next_launch) {
+        if self.take_default_fresh_launch() {
             self.resume_intent = ResumeIntent::Cleared;
         }
         expected
-    }
-
-    #[cfg(test)]
-    pub(super) fn apply_fresh_launch_intent(&mut self) -> ConversationState {
-        let storage =
-            crate::session::storage::Storage::new_unwatched(&self.effective_profile()).unwrap();
-        self.apply_fresh_launch_intent_in(&storage)
     }
 
     /// The conversation a fresh launch abandons, for the capture-exclusion log.
@@ -1011,8 +999,9 @@ impl Instance {
                     .ok_or(LifecycleReservationError::Superseded)?
                     .launch = handoff_launch;
             }
+            let mut retain_declaration = true;
             let pane = session
-                .create_with_size_env_and_container_env(
+                .create_with_pane_spawn(
                     &self.project_path,
                     prepared.command.as_deref(),
                     size,
@@ -1020,8 +1009,23 @@ impl Instance {
                     &prepared.launch_env.pane,
                     &prepared.launch_env.container,
                     scope.as_ref(),
+                    |command| match prepared
+                        .execution
+                        .as_ref()
+                        .map(|execution| &execution.agent)
+                    {
+                        Some(super::execution::NativeAgent::Declared(agent)) => agent
+                            .dispatch_with_host_terminal_grant(|approved| {
+                                retain_declaration = approved;
+                                command.spawn()
+                            }),
+                        _ => command.spawn(),
+                    },
                 )?
                 .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
+            if !retain_declaration {
+                prepared.launch_declaration = None;
+            }
             // The pane runs the command from here on, so its startup prompt may be read before
             // any later step of this launch can still fail.
             self.launch_created_pane = true;
@@ -1896,6 +1900,53 @@ mod tests {
         assert_eq!(
             report(&state, &id, &launch, false).unwrap(),
             serde_json::json!({ "applied": true })
+        );
+    }
+
+    /// A fresh declared launch puts the minted id on the launch line and records it as that
+    /// launch's reservation.
+    #[test]
+    #[serial_test::serial]
+    fn a_fresh_preassigned_launch_names_its_minted_id_on_the_line_and_reserves_it() {
+        use crate::plugin::host_api::tests::install_capture_plugin_at;
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            tmp.path(),
+            "capture-helper",
+            "#!/bin/sh\nexit 1\n",
+        );
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
+        let mut inst = Instance::new("fresh", tmp.path().to_str().unwrap());
+        inst.tool = "capture-helper".into();
+
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        let command = prepared.command.clone().unwrap();
+        let launch = prepared
+            .execution
+            .as_ref()
+            .unwrap()
+            .inputs
+            .launch_id
+            .clone();
+        inst.apply_prepared_launch_state(&mut prepared, None);
+
+        let sid = inst.agent_session_id.clone().unwrap();
+        assert!(
+            command.contains(&format!("--session-id {sid}")) && !command.contains("--resume"),
+            "{command}"
+        );
+        assert_eq!(
+            inst.agent_session_binding.unwrap().provenance,
+            ConversationProvenance::Preallocated
+        );
+        let minted = inst.minted_launch.unwrap();
+        assert_eq!(
+            (minted.session_id, minted.launch_id, minted.confirmed),
+            (sid, launch, false)
         );
     }
 
