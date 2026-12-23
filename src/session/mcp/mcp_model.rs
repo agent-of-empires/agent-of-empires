@@ -287,19 +287,37 @@ fn native_layer(
 }
 
 fn owned_layers(profile: Option<&str>) -> [McpLayer; 2] {
+    let [global, per_profile] = load_owned(profile);
+    layered(
+        profile,
+        or_warn(global, "global"),
+        or_warn(per_profile, "per-profile"),
+    )
+}
+
+/// The global and per-profile `mcp.json`, in that order.
+fn load_owned(profile: Option<&str>) -> [Result<Vec<ProjectMcpServer>>; 2] {
     let global = crate::session::get_app_dir().and_then(|dir| load_global_mcp_servers(&dir));
     let per_profile = crate::session::get_profile_dir_path(profile.unwrap_or_default())
         .and_then(|dir| load_standard_mcp_servers(&dir.join("mcp.json")));
+    [global, per_profile]
+}
+
+fn layered(
+    profile: Option<&str>,
+    global: Vec<ProjectMcpServer>,
+    per_profile: Vec<ProjectMcpServer>,
+) -> [McpLayer; 2] {
     [
         McpLayer {
             provenance: McpProvenance::Global,
-            servers: or_warn(global, "global"),
+            servers: global,
         },
         McpLayer {
             provenance: McpProvenance::Profile {
                 name: profile.unwrap_or_default().to_string(),
             },
-            servers: or_warn(per_profile, "per-profile"),
+            servers: per_profile,
         },
     ]
 }
@@ -322,6 +340,56 @@ fn trusted_project_servers(repo_config_path: &Path) -> Result<Vec<ProjectMcpServ
         "skipping project-local MCP servers: repo not trusted at this .mcp.json fingerprint; review and approve by creating a session for this repo in the TUI or CLI"
     );
     Ok(Vec::new())
+}
+
+/// The `mcp.json` definition of `name`, with the id of the login stored for it.
+pub fn owned_server(
+    profile: Option<&str>,
+    name: &str,
+) -> Option<(ResolvedMcpServer, Option<super::mcp_auth::McpAuthKeyId>)> {
+    let server = resolve(owned_layers(profile).into())
+        .into_iter()
+        .find(|server| server.def.name == name)?;
+    let login = crate::session::get_app_dir()
+        .and_then(|dir| super::mcp_auth_store::McpAuthStore::open(&dir))
+        .ok()
+        .and_then(|store| {
+            crate::acp::mcp_oauth_inject::OAuthLogins::load(&store, std::path::Path::new(""))
+                .login_for(&server, &server.provenance)
+        });
+    Some((server, login))
+}
+
+/// The trusted `.mcp.json` of the scope's repository defines `name` too and replaces it there.
+pub fn replaced_by_project(scope: &ToggleScope, name: &str) -> bool {
+    scope.local_config_path().is_some_and(|path| {
+        or_warn(trusted_project_servers(path), "project-local")
+            .iter()
+            .any(|server| server.name == name)
+    })
+}
+
+/// Names of the `mcp.json` servers, the ones with switches.
+pub fn owned_server_names(profile: Option<&str>) -> std::collections::BTreeSet<String> {
+    switchable(owned_layers(profile))
+}
+
+/// [`owned_server_names`], or `None` when an `mcp.json` cannot be read and any name may be one.
+pub fn readable_server_names(profile: Option<&str>) -> Option<std::collections::BTreeSet<String>> {
+    let [global, per_profile] = load_owned(profile);
+    Some(switchable(layered(
+        profile,
+        global.ok()?,
+        per_profile.ok()?,
+    )))
+}
+
+fn switchable(layers: [McpLayer; 2]) -> std::collections::BTreeSet<String> {
+    resolve(layers.into())
+        .into_iter()
+        .map(|server| server.def.name)
+        .filter(|name| !name.starts_with("plugin:"))
+        .collect()
 }
 
 pub fn resolve_disabled(
@@ -417,6 +485,8 @@ pub struct ToggleRow {
     pub plugin_status: Option<PluginListStatus>,
     pub loses_collision: bool,
     pub inherited: Option<ToggleDecision>,
+    /// The queried layer stores tool switches for this key.
+    pub own_tool_switches: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -440,7 +510,7 @@ impl ToggleScope {
         self.repo_config.as_deref().or(self.project_path.as_deref())
     }
 
-    fn own_layer(&self) -> ToggleLayer {
+    pub fn own_layer(&self) -> ToggleLayer {
         if self.session_id.is_some() {
             ToggleLayer::Session
         } else if self.project_path.is_some() {
@@ -513,6 +583,7 @@ fn rows_for(scope: &ToggleScope, listings: &[PluginListing]) -> Vec<ToggleRow> {
             unknown: false,
             plugin_status: None,
             loses_collision: false,
+            own_tool_switches: scope.toggles.own_tools(own).servers.contains_key(key),
             inherited: (raw.decided_by == own)
                 .then(|| super::mcp_toggle::decide_above(key, &layers, own))
                 .flatten()
@@ -590,7 +661,18 @@ fn rows_for(scope: &ToggleScope, listings: &[PluginListing]) -> Vec<ToggleRow> {
     }
 
     let known: BTreeSet<String> = rows.keys().cloned().collect();
-    for (_, key) in super::mcp_toggle::unknown_keys(&layers, &known) {
+    let tool_keys = scope
+        .toggles
+        .tool_layers()
+        .into_iter()
+        .flat_map(|toggles| toggles.servers.keys())
+        .map(String::as_str)
+        .filter(|key| !known.contains(*key));
+    for key in super::mcp_toggle::unknown_keys(&layers, &known)
+        .into_iter()
+        .map(|(_, key)| key)
+        .chain(tool_keys)
+    {
         if rows.contains_key(key) {
             continue;
         }
@@ -1717,6 +1799,7 @@ mod tests {
             unknown: false,
             plugin_status: None,
             loses_collision: false,
+            own_tool_switches: false,
             inherited: None,
         }
     }

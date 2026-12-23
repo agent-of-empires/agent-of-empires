@@ -11,8 +11,6 @@ use crate::acp::establishment::{
 };
 use crate::acp::runner_lifecycle::RunnerIdentity;
 use crate::acp::state::NativeEventContext;
-use crate::session::mcp::mcp_auth::McpAuthKeyId;
-use crate::session::mcp::project_mcp::ProjectMcpServer;
 
 /// The launch facts a re-resolution needs beyond the session row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,11 +320,8 @@ fn remove(path: PathBuf) -> Result<()> {
     }
 }
 
-/// Over the servers a launch forwards, each with whether a header gets an unrecorded value and the
-/// OAuth login it uses and whether that login had expired.
-pub fn fingerprint<'a>(
-    servers: impl Iterator<Item = (&'a ProjectMcpServer, bool, Option<(bool, McpAuthKeyId)>)>,
-) -> String {
+/// Over the servers a launch forwards, each with what else decides how the agent gets it.
+pub fn fingerprint(servers: impl Iterator<Item = impl Serialize>) -> String {
     let bytes = serde_json::to_vec(&servers.collect::<Vec<_>>()).unwrap_or_default();
     Sha256::digest(bytes)
         .iter()
@@ -431,6 +426,9 @@ mod tests {
             launched,
             "a switch that reaches nothing"
         );
+        let tool_off = "[mcp.tool_toggles.servers.docs.tools]\nsearch = false\n";
+        std::fs::write(dir.join("config.toml"), tool_off).unwrap();
+        assert_ne!(probe(launched.clone()).await, launched, "a tool switch");
         std::fs::remove_file(dir.join("config.toml")).unwrap();
 
         write(&dir.join("mcp.json"), "two");
@@ -454,6 +452,14 @@ mod tests {
             native,
             "the agent never gets it"
         );
+        let tool_off = "[mcp.tool_toggles.servers.web.tools]\nsearch = false\n";
+        std::fs::write(dir.join("config.toml"), tool_off).unwrap();
+        assert_ne!(
+            probe(native.clone()).await,
+            native,
+            "a filtered http server reaches the agent as a command"
+        );
+        std::fs::remove_file(dir.join("config.toml")).unwrap();
         McpStamp::note_transports("s", true, false);
         assert_ne!(probe(native.clone()).await, native);
         std::fs::remove_file(dir.join("mcp.json")).unwrap();

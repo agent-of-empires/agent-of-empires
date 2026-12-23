@@ -21,10 +21,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use super::auth::AuthenticatedPluginCaller;
+use super::mcp::{has_switches, off_text, read_only_hint, tool_policy};
 use super::plugin_prompts::PluginPrompts;
 use super::state::AppState;
+use crate::plugin::mcp_serve::ServedServer;
 use crate::plugin::worker_call::WorkerCall;
 use crate::plugin::worker_requests::{CallTicket, WorkerRef, WorkerRequestError};
+use crate::session::mcp::mcp_toggle::plugin_key;
+use crate::session::mcp::tool_policy::ServerToolPolicy;
 
 /// The route service for `/mcp/plugins/{plugin}/{server}`: the MCP transport answers every
 /// method itself.
@@ -89,6 +93,50 @@ fn serves_mcp<'a>(
                     .any(|c| c.as_str() == MCP_SERVE_CAPABILITY)
         })
         .map(|(_, hash)| hash.to_string())
+}
+
+/// The tools `server` of `plugin` offers `session`, asked from its running worker.
+pub(super) async fn listed_tools(
+    state: &AppState,
+    plugin: &str,
+    server: &str,
+    session: Option<&str>,
+) -> Result<Vec<rmcp::model::Tool>, String> {
+    let unavailable = || LIST_FAILED_TEXT.to_string();
+    let manifest_hash = {
+        let registry = crate::plugin::registry();
+        serves_mcp(
+            registry
+                .active()
+                .map(|p| (&p.manifest, p.manifest_hash.as_str())),
+            plugin,
+        )
+    }
+    .ok_or_else(unavailable)?;
+    let host = state.plugin_host.clone().ok_or_else(unavailable)?;
+    let mut tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..LIST_PAGES {
+        let mut params = json!({"server": server, "session_id": session});
+        if let Some(cursor) = cursor {
+            params["cursor"] = cursor.into();
+        }
+        let worker = WorkerRef {
+            plugin_id: plugin,
+            manifest_hash: &manifest_hash,
+        };
+        let page = host
+            .call(worker, "mcp.tools.list", params, MCP_SERVE_START_WAIT)
+            .await
+            .map_err(|_| unavailable())?;
+        let page: ListToolsResult = serde_json::from_value(page).map_err(|_| unavailable())?;
+        tools.extend(page.tools);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(tools);
+        }
+    }
+    Err(crate::server::api::too_many_pages())
 }
 
 /// `state` records each forwarded tool call so its worker may ask the user during it.
@@ -169,7 +217,75 @@ impl Failure {
     }
 }
 
+/// Pages searched for a tool's read-only hint before giving up and refusing the call.
+const LIST_PAGES: usize = 20;
+
 impl PluginServerHandler {
+    async fn tool_policy(&self) -> Option<ServerToolPolicy> {
+        let state = self.state.as_ref()?;
+        let key = plugin_key(&self.caller.plugin, &self.caller.server);
+        let session = self.caller.session.as_deref();
+        let mut policy = tool_policy(state, session, &key).await;
+        // A hook can serve a configured server from here; that entry keeps its switches.
+        if let Some(session) = session {
+            let AuthenticatedPluginCaller {
+                plugin,
+                server,
+                bare,
+                ..
+            } = &*self.caller;
+            let entry = ServedServer::new(plugin, server.clone(), !bare).entry_key;
+            if has_switches(state, session, &entry).await {
+                let configured = tool_policy(state, Some(session), &entry).await;
+                policy = policy.and(&configured);
+            }
+        }
+        (!policy.unrestricted()).then_some(policy)
+    }
+
+    /// Why a switched-off `tool` cannot be called.
+    async fn refusal(
+        &self,
+        tool: &str,
+        context: &RequestContext<RoleServer>,
+    ) -> Option<&'static str> {
+        let policy = self.tool_policy().await?;
+        (!self.permits(&policy, tool, context).await).then(|| off_text(&policy))
+    }
+
+    async fn permits(
+        &self,
+        policy: &ServerToolPolicy,
+        tool: &str,
+        context: &RequestContext<RoleServer>,
+    ) -> bool {
+        if let Some(settled) = policy.settled(tool) {
+            return settled;
+        }
+        let mut cursor = None;
+        for _ in 0..LIST_PAGES {
+            let params = match &cursor {
+                Some(cursor) => self.params(json!({"cursor": cursor})),
+                None => self.params(json!({})),
+            };
+            let ticket = self.worker.new_ticket();
+            let Ok(page) = self
+                .request::<ListToolsResult>(&ticket, "mcp.tools.list", params, context)
+                .await
+            else {
+                return false;
+            };
+            if let Some(found) = page.tools.iter().find(|t| t.name == tool) {
+                return policy.allows(tool, read_only_hint(found));
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        false
+    }
+
     fn params(&self, extra: Value) -> Value {
         let mut params = json!({
             "server": self.caller.server,
@@ -237,12 +353,14 @@ impl PluginServerHandler {
         let mut sent = 0.0;
         let reply = loop {
             tokio::select! {
-                reply = &mut call => break reply,
+                // Cancellation first, so an already cancelled call is never dispatched.
+                biased;
                 // rmcp cancels the context when the HTTP client goes away mid-request.
                 () = context.ct.cancelled() => {
                     self.cancel(ticket).await;
                     return Err(Failure::Cancelled);
                 }
+                reply = &mut call => break reply,
                 _ = beats.tick() => {
                     let waiting = self
                         .state
@@ -300,9 +418,16 @@ impl ServerHandler for PluginServerHandler {
             None => self.params(json!({})),
         };
         let ticket = self.worker.new_ticket();
-        self.request(&ticket, "mcp.tools.list", params, &context)
+        let mut listed: ListToolsResult = self
+            .request(&ticket, "mcp.tools.list", params, &context)
             .await
-            .map_err(|_| ErrorData::internal_error(LIST_FAILED_TEXT, None))
+            .map_err(|_| ErrorData::internal_error(LIST_FAILED_TEXT, None))?;
+        if let Some(policy) = self.tool_policy().await {
+            listed
+                .tools
+                .retain(|tool| policy.allows(&tool.name, read_only_hint(tool)));
+        }
+        Ok(listed)
     }
 
     async fn call_tool(
@@ -310,6 +435,9 @@ impl ServerHandler for PluginServerHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if let Some(why) = self.refusal(&request.name, &context).await {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]).into());
+        }
         let ticket = self.worker.new_ticket();
         let _call = self.state.as_ref().map(|state| {
             PluginPrompts::open_call(
@@ -522,6 +650,47 @@ mod tests {
         for (name, uri, bearer, session) in cases {
             let (status, _) = call(&app, &uri, Some(&bearer), Some(&session)).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_served_entry_takes_only_its_own_switches() {
+        use crate::session::mcp::tool_policy::McpToolTarget;
+        let _guard = crate::session::test_support::isolate_app_dir();
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#"{"mcpServers":{"srv":{"command":"true"}}}"#,
+        )
+        .unwrap();
+        crate::session::update_config(|config| {
+            let echo = McpToolTarget::Tool("echo".into());
+            config.mcp.tool_toggles.set("srv", &echo, Some(false))
+        })
+        .unwrap();
+        let inst = live_session();
+        let id = inst.id.clone();
+        let (state, _) = build_state(vec![inst], Some(TOKEN));
+        // Keyed `acme_plug__srv`, then `srv`: only the second is the configured server's entry.
+        for bare in [false, true] {
+            let worker: Arc<dyn WorkerCall> = Arc::new(FakeWorker {
+                reply: Box::new(|| None),
+                next_id: Default::default(),
+                calls: mpsc::unbounded_channel().0,
+                notes: mpsc::unbounded_channel().0,
+            });
+            let handler = PluginServerHandler {
+                worker,
+                state: Some(state.clone()),
+                caller: Arc::new(AuthenticatedPluginCaller {
+                    plugin: "acme.plug".into(),
+                    server: "srv".into(),
+                    bare,
+                    session: Some(id.clone()),
+                }),
+                manifest_hash: "hash".into(),
+            };
+            assert_eq!(handler.tool_policy().await.is_some(), bare, "bare: {bare}");
         }
     }
 
@@ -1012,6 +1181,7 @@ mod tests {
         let caller = AuthenticatedPluginCaller {
             plugin: "acme.plug".into(),
             server: "srv".into(),
+            bare: false,
             session: session.map(str::to_string),
         };
         let app = axum::Router::new().route(

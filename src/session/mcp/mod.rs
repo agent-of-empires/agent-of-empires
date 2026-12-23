@@ -10,3 +10,4 @@ pub mod mcp_toggle;
 pub mod plugin_socket;
 pub mod project_mcp;
 pub mod session_credential;
+pub mod tool_policy;

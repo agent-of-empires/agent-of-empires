@@ -540,6 +540,7 @@ impl McpServer {
     }
 
     #[rmcp::tool(
+        annotations(read_only_hint = false),
         description = "Ask the user to let this session search for another session of its \
             profile by title, for one outside its reach. `keywords` lists up to eight words: a \
             session matches when its title holds any of them, in any case, and the best \

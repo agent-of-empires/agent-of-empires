@@ -1077,7 +1077,7 @@ export function SettingsView({
                 ) : (
                   <div className="text-sm text-text-secondary">Loading settings...</div>
                 )))}
-            <McpServers readOnly={cityhall} />
+            <McpServers readOnly={readOnly || cityhall} />
           </div>
         );
       case "skills":

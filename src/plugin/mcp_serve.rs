@@ -61,6 +61,33 @@ impl ServedServer {
     pub fn prefixed(&self) -> bool {
         self.entry_key != self.name
     }
+
+    /// The server part of its endpoint and credential, so a request tells which entry it is.
+    fn segment(&self) -> String {
+        let mark = if self.prefixed() { "" } else { BARE_MARK };
+        format!("{}{mark}", self.name)
+    }
+}
+
+/// Ends the segment of a bare-keyed entry; no server name can hold it.
+const BARE_MARK: &str = "~";
+
+/// The server a minted entry's transport reaches, from either route `plugin_entries` writes.
+pub fn served_name(transport: &ProjectMcpTransport) -> Option<&str> {
+    let segment = match transport {
+        ProjectMcpTransport::Http { url, .. } => url.rsplit('/').next(),
+        ProjectMcpTransport::Stdio { args, .. } => args.last().map(String::as_str),
+        ProjectMcpTransport::Sse { .. } => None,
+    }?;
+    Some(parse_segment(segment).0)
+}
+
+/// The server name in an endpoint segment, and whether its entry is bare-keyed.
+pub fn parse_segment(segment: &str) -> (&str, bool) {
+    match segment.strip_suffix(BARE_MARK) {
+        Some(name) => (name, true),
+        None => (segment, false),
+    }
 }
 
 /// Serde default for the `prefix` flag of a served entry.
@@ -396,12 +423,13 @@ pub fn plugin_entries(
     served
         .iter()
         .map(|s| {
-            let value = secret.plugin_server_credential_for(&s.plugin_id, &s.name, session_id);
+            let segment = s.segment();
+            let value = secret.plugin_server_credential_for(&s.plugin_id, &segment, session_id);
             let (minted, transport) = match route {
                 PluginRoute::Http(base_url) => {
                     let minted = refs.authorization(&value);
                     let transport = ProjectMcpTransport::Http {
-                        url: format!("{base_url}/mcp/plugins/{}/{}", s.plugin_id, s.name),
+                        url: format!("{base_url}/mcp/plugins/{}/{segment}", s.plugin_id),
                         headers: [
                             ("Authorization".to_string(), minted.text.clone()),
                             ("X-AoE-Session".to_string(), session_id.to_string()),
@@ -418,7 +446,7 @@ pub fn plugin_entries(
                             socket::container_forwarder(),
                             socket::container_socket(),
                             s.plugin_id.clone(),
-                            s.name.clone(),
+                            segment,
                         ],
                         env: [
                             (socket::TOKEN_ENV.to_string(), minted.text.clone()),
@@ -1155,7 +1183,7 @@ mod tests {
             "sess-1",
             &[docs],
         );
-        let value = secret.plugin_server_credential_for("acme.a", "docs", "sess-1");
+        let value = secret.plugin_server_credential_for("acme.a", "docs~", "sess-1");
         let var = credential_var_name(&value);
         let transport = ProjectMcpTransport::Stdio {
             command: "node".into(),
@@ -1163,7 +1191,7 @@ mod tests {
                 "/aoe/plugin-mcp/forward.mjs".into(),
                 "/aoe/plugin-mcp/mcp.sock".into(),
                 "acme.a".into(),
-                "docs".into(),
+                "docs~".into(),
             ],
             env: [
                 (TOKEN_ENV.to_string(), format!("${{{var}}}")),

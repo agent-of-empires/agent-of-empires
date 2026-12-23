@@ -4,6 +4,7 @@
 //! and origin checks come from the router's middleware, not from `rmcp`.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rmcp::{
@@ -28,6 +29,9 @@ use super::api::sessions::{confined_row, list_sessions_envelope, SessionFilter, 
 use super::auth::{AuthenticatedCallerSession, ScopedMcpCaller};
 use super::state::AppState;
 use crate::daemon::SessionResponse;
+use crate::plugin::mcp_serve::AOE_SERVER_KEY;
+use crate::session::mcp::mcp_toggle;
+use crate::session::mcp::tool_policy::ServerToolPolicy;
 use crate::session::SessionScope;
 
 mod control;
@@ -87,6 +91,7 @@ impl McpServer {
     }
 
     #[rmcp::tool(
+        annotations(read_only_hint = true),
         description = "List sessions, in the same shape as `GET /api/sessions`. A session \
             credential lists the sessions its `mcp.access` level reaches: at `tree` itself, its \
             descendants and its siblings (`children_of` set to its own id lists only its direct \
@@ -134,6 +139,7 @@ impl McpServer {
     }
 
     #[rmcp::tool(
+        annotations(read_only_hint = true),
         description = "`{session}`: the calling session, or null when the caller is not a session AoE launched."
     )]
     async fn whoami(
@@ -197,6 +203,10 @@ impl ServerHandler for McpServer {
         if scoped_caller_id(&context).is_some() {
             tools.retain(|tool| scope::tool_listed_to_scoped(&tool.name));
         }
+        if let Some(caller) = scoped_caller_id(&context) {
+            let policy = tool_policy(&self.state, Some(&caller), AOE_SERVER_KEY).await;
+            tools.retain(|tool| policy.allows(&tool.name, read_only_hint(tool)));
+        }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -226,6 +236,11 @@ impl ServerHandler for McpServer {
             if let Some(refusal) = self.scope_refusal(&caller, &mut request).await {
                 return Ok(refusal.into());
             }
+            let policy = tool_policy(&self.state, Some(&caller), AOE_SERVER_KEY).await;
+            let read_only = self.tool_router.get(&request.name).and_then(read_only_hint);
+            if !policy.allows(&request.name, read_only) {
+                return Ok(tool_error("tool_off", off_text(&policy)).into());
+            }
         }
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(call).await
@@ -236,6 +251,93 @@ impl ServerHandler for McpServer {
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(&[ProtocolVersion::LATEST])
     }
+}
+
+/// The `aoe` tools a Session's credential can use.
+pub(super) fn session_tools(state: Arc<AppState>) -> Vec<rmcp::model::Tool> {
+    let mut tools = McpServer::new(state).tool_router.list_all();
+    tools.retain(|tool| scope::tool_listed_to_scoped(&tool.name));
+    tools
+}
+
+/// Why `policy` refused a call.
+pub(super) fn off_text(policy: &ServerToolPolicy) -> &'static str {
+    if policy.unreadable {
+        "AoE could not read its MCP switch settings, so this tool is off until they are fixed."
+    } else {
+        "This tool is switched off by an MCP tool setting."
+    }
+}
+
+pub(super) fn read_only_hint(tool: &rmcp::model::Tool) -> Option<bool> {
+    tool.annotations.as_ref()?.read_only_hint
+}
+
+/// The tool switches in effect for server `key` in `session`, or the global ones without a
+/// session. Read per request, so a change applies to a running Session. The Session's own
+/// switches come from its live row; without one, nothing but `whoami` and `send_to_parent` is on.
+pub(super) async fn tool_policy(
+    state: &AppState,
+    session: Option<&str>,
+    key: &str,
+) -> ServerToolPolicy {
+    let row = match session {
+        Some(id) => state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|inst| inst.id == id)
+            .map(|inst| {
+                (
+                    inst.source_profile.clone(),
+                    (!inst.scratch).then(|| PathBuf::from(inst.project_registry_path())),
+                    inst.mcp_toggles.clone(),
+                    inst.mcp_tool_toggles.clone(),
+                )
+            }),
+        None => None,
+    };
+    let (known, key) = (session.is_some(), key.to_string());
+    tokio::task::spawn_blocking(move || match row {
+        Some((profile, project, toggles, tools)) => {
+            mcp_toggle::load_toggle_layers(&toggles, Some(&profile), project.as_deref())
+                .with_session_tools(&tools)
+                .tool_policy(&key)
+        }
+        None if !known => mcp_toggle::global_toggle_layers().tool_policy(&key),
+        None => mcp_toggle::OwnedToggleLayers {
+            unreadable: true,
+            ..Default::default()
+        }
+        .tool_policy(&key),
+    })
+    .await
+    .unwrap_or_else(|_| ServerToolPolicy {
+        read: false,
+        write: false,
+        tools: Default::default(),
+        unreadable: true,
+    })
+}
+
+/// Only `mcp.json` servers have switches, as at launch. With an unreadable `mcp.json` any name
+/// may be one.
+pub(super) async fn has_switches(state: &AppState, session: &str, server: &str) -> bool {
+    let profile = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|inst| inst.id == session)
+        .map(|inst| inst.source_profile.clone());
+    let server = server.to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::session::mcp::mcp_model::readable_server_names(profile.as_deref())
+            .is_none_or(|names| names.contains(&server))
+    })
+    .await
+    .unwrap_or(true)
 }
 
 /// The session that made this request with its session credential, if any.

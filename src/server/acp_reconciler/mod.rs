@@ -1549,6 +1549,7 @@ mod tests {
             fork_workspace: None,
             mcp_access: None,
             mcp_toggles: Default::default(),
+            mcp_tool_toggles: Default::default(),
             requested: None,
             requested_mode_id: Some("plan".into()),
             title_typed: false,
