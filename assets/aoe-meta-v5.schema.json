@@ -321,6 +321,29 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "v": {
+                "const": 4
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "tool_presentation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ToolPresentationV4"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
         }
       ]
     },
@@ -448,6 +471,16 @@
               "type": "null"
             }
           ]
+        },
+        "output_format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutputFormat"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -458,6 +491,13 @@
       "enum": [
         "todo_list",
         "workflow"
+      ]
+    },
+    "OutputFormat": {
+      "description": "How a card draws the call's output (new in v5).",
+      "type": "string",
+      "enum": [
+        "markdown"
       ]
     },
     "OptionPreview": {
@@ -743,6 +783,52 @@
           "items": {
             "type": "string"
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ToolPresentationV4": {
+      "description": "A tool card header. `icon` is a name; a client draws its default icon for\none it does not know.",
+      "type": "object",
+      "properties": {
+        "icon": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 32
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 64
+        },
+        "primary": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        },
+        "chips": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "maxItems": 6
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolRole"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false

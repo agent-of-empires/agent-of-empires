@@ -1945,19 +1945,27 @@ mod tests {
         let mut tc = AcpToolCall::new("tc-1", "Deploy");
         tc.meta =
             json!({"aoe": {"v": 5, "key": "k", "output_redacted": true, "tool_presentation": {
-            "icon": "rocket", "label": "deploy", "primary": "prod", "chips": ["fast"]}}})
+            "icon": "rocket", "label": "deploy", "primary": "prod", "chips": ["fast"],
+            "output_format": "markdown"}}})
             .as_object()
             .cloned();
         let call = started_call(tc, &agent_profiles::DEFAULT);
         assert_eq!(call.output_redacted, Some(true));
         let got = call.tool_presentation.expect("carried");
         assert_eq!(
-            (got.icon, got.label, got.primary, got.chips),
+            (
+                got.icon,
+                got.label,
+                got.primary,
+                got.chips,
+                got.output_format
+            ),
             (
                 Some("rocket".into()),
                 Some("deploy".into()),
                 Some("prod".into()),
-                vec!["fast".to_string()]
+                vec!["fast".to_string()],
+                Some(aoe_plugin_api::agent_integration::AgentToolOutputFormat::Markdown)
             )
         );
     }

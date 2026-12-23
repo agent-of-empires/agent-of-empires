@@ -382,6 +382,13 @@ pub enum ToolRole {
     Workflow,
 }
 
+/// How a card draws the call's output (new in v5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFormat {
+    Markdown,
+}
+
 /// A tool card header. `icon` is a name; a client draws its default icon for
 /// one it does not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -401,6 +408,8 @@ pub struct ToolPresentation {
     pub chips: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<ToolRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<OutputFormat>,
 }
 
 impl ToolPresentation {
@@ -422,6 +431,14 @@ impl ToolPresentation {
             Some("chips")
         } else {
             None
+        }
+    }
+}
+
+impl From<OutputFormat> for aoe_plugin_api::agent_integration::AgentToolOutputFormat {
+    fn from(format: OutputFormat) -> Self {
+        match format {
+            OutputFormat::Markdown => Self::Markdown,
         }
     }
 }
@@ -459,7 +476,7 @@ impl From<ToolPresentation> for crate::acp::state::ToolPresentation {
                 .collect(),
             role: p.role,
             omit_args: Vec::new(),
-            output_format: None,
+            output_format: p.output_format.map(Into::into),
             synthesized: false,
         }
     }
@@ -630,6 +647,11 @@ impl Envelope {
             }
         }
         if let Some(presentation) = &self.tool_presentation {
+            if self.v < 5 && presentation.output_format.is_some() {
+                return Err(EnvelopeError::Malformed(
+                    "tool_presentation.output_format needs v 5".into(),
+                ));
+            }
             if self.v < 4 {
                 if presentation.role.is_some() {
                     return Err(EnvelopeError::Malformed(
@@ -786,7 +808,8 @@ pub fn schema_json() -> String {
 }
 
 /// Matches `Envelope::validate`: a v3 `tool_presentation` has no `role` and no limits,
-/// a v3 frame has no `rate_limit` or `turn_error`, and a frame below v5 has no `output_redacted`.
+/// a v3 frame has no `rate_limit` or `turn_error`, and a frame below v5 has no `output_redacted`
+/// or `tool_presentation.output_format`.
 fn split_v3(schema: &mut serde_json::Value) {
     let defs = &mut schema["$defs"];
     let mut v3 = defs["ToolPresentation"].clone();
@@ -794,6 +817,7 @@ fn split_v3(schema: &mut serde_json::Value) {
         .as_object_mut()
         .expect("presentation properties");
     props.remove("role");
+    props.remove("output_format");
     for prop in props.values_mut().filter_map(|p| p.as_object_mut()) {
         prop.remove("maxLength");
         prop.remove("maxItems");
@@ -802,6 +826,12 @@ fn split_v3(schema: &mut serde_json::Value) {
         }
     }
     defs["ToolPresentationV3"] = v3;
+    let mut v4 = defs["ToolPresentation"].clone();
+    v4["properties"]
+        .as_object_mut()
+        .expect("presentation properties")
+        .remove("output_format");
+    defs["ToolPresentationV4"] = v4;
     let envelope = &mut defs["Envelope"];
     let v4 = envelope["properties"]["tool_presentation"].take();
     let v3 =
@@ -813,10 +843,18 @@ fn split_v3(schema: &mut serde_json::Value) {
         "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent
     }});
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
-    envelope["allOf"] = serde_json::json!([{
-        "if": {"properties": {"v": {"maximum": 4}}},
-        "then": {"properties": {"output_redacted": {"type": "null"}}}
-    }]);
+    envelope["allOf"] = serde_json::json!([
+        {
+            "if": {"properties": {"v": {"maximum": 4}}},
+            "then": {"properties": {"output_redacted": {"type": "null"}}}
+        },
+        {
+            "if": {"properties": {"v": {"const": 4}}},
+            "then": {"properties": {"tool_presentation": {
+                "anyOf": [{"$ref": "#/$defs/ToolPresentationV4"}, {"type": "null"}]
+            }}}
+        }
+    ]);
 }
 
 #[cfg(test)]
@@ -1085,6 +1123,16 @@ mod tests {
             (
                 "output_redacted on a v5 frame",
                 json!({"v": 5, "key": "k", "output_redacted": true}),
+                None,
+            ),
+            (
+                "output_format on a v4 frame",
+                json!({"v": 4, "key": "k", "tool_presentation": {"output_format": "markdown"}}),
+                Some("needs v 5"),
+            ),
+            (
+                "output_format on a v5 frame",
+                json!({"v": 5, "key": "k", "tool_presentation": {"output_format": "markdown"}}),
                 None,
             ),
             (

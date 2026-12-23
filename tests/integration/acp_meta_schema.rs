@@ -22,6 +22,18 @@ fn schema_and_runtime_agree_on_fields_by_version() {
         (4, "turn_error", json!({"kind": "other"}), true),
         (4, "output_redacted", json!(true), false),
         (5, "output_redacted", json!(true), true),
+        (
+            4,
+            "tool_presentation",
+            json!({"output_format": "markdown"}),
+            false,
+        ),
+        (
+            5,
+            "tool_presentation",
+            json!({"output_format": "markdown"}),
+            true,
+        ),
     ] {
         let frame = json!({"v": v, "key": "k", field: value});
         let meta = json!({"aoe": frame}).as_object().cloned().unwrap();
