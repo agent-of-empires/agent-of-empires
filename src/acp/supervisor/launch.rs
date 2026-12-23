@@ -20,6 +20,7 @@ use crate::acp::acp_client::{AcpClient, AcpError, ProxyFailurePolicy, SpawnConfi
 use crate::acp::agent_policy::AgentPolicy;
 use crate::acp::agent_registry::SpawnSpec;
 use crate::acp::mcp_config::PluginCredentials;
+use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
 use crate::acp::runner_lifecycle::{
     AdmitError, InstallError, Lease, LifecycleTable, ProcessControl, RunnerIdentity,
 };
@@ -659,6 +660,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             spec_from_registry,
             &resolved_cfg.session.agent_detect_as,
         );
+        let admitted = registry
+            .launched_row(&req.agent, &resolved_cfg.session)
+            .filter(|row| row.source != AcpAgentSource::Builtin)
+            .map(|row| Box::new(row.clone()));
         let definition = LaunchDefinition {
             spec,
             proxy: req.proxy.clone().or(registry_proxy),
@@ -668,29 +673,31 @@ impl<S: BroadcastSink> Supervisor<S> {
                 .filter(|_| spec_from_registry),
             resolved,
             wrapper_substitution,
+            admitted,
         };
         Ok((resolved_cfg, definition))
     }
 
-    /// Move a prepared launch whose plugin adapter definition changed to the current one.
+    /// Move a prepared launch whose plugin row changed to the current one, prepared in full.
     /// The environment and MCP servers follow the wrapper substitution, so a change of it
-    /// refuses instead.
+    /// refuses instead, and so does a launch the admitting plugin's row no longer serves.
     async fn readmit(
         &self,
         req: &SpawnRequest,
         config: &mut SpawnConfig,
     ) -> Result<crate::acp::agent_profiles::SessionProfile, SupervisorError> {
         let (_, current) = self.launch_definition(req).await?;
-        if current.wrapper_substitution != config.wrapper_substitution {
-            let plugin_id = config
-                .spec
-                .plugin_adapter
-                .as_ref()
-                .map(|adapter| adapter.plugin_id.clone())
-                .unwrap_or_default();
-            return Err(SupervisorError::Acp(AcpError::AdapterDefinitionChanged {
-                plugin_id,
-            }));
+        let admitted = config.admitted.as_deref();
+        let same_row = admitted.is_none_or(|admitted| {
+            (current.admitted.as_deref()).is_some_and(|row| row.same_plugin_row(admitted))
+        });
+        if !same_row || current.wrapper_substitution != config.wrapper_substitution {
+            return Err(SupervisorError::Acp(admitted.map_or(
+                AcpError::AdapterDefinitionChanged {
+                    plugin_id: String::new(),
+                },
+                ResolvedAcpAgent::definition_changed,
+            )));
         }
         config.adapter_compat = current
             .proxy
@@ -700,6 +707,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         config.proxy = current.proxy;
         config.command_override = current.command_override;
         config.execution = Some(current.resolved.execution.clone());
+        config.admitted = current.admitted;
         Ok(current.resolved)
     }
 
@@ -724,6 +732,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 command_override,
                 resolved,
                 wrapper_substitution,
+                admitted,
             },
         ) = self.launch_definition(req).await?;
         if let Some((wrapper, base)) = &wrapper_substitution {
@@ -900,6 +909,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 command_override,
                 degraded: None,
                 execution: Some(resolved.execution.clone()),
+                admitted,
                 wrapper_substitution,
                 generation,
                 claude_store_pin,
@@ -1440,6 +1450,8 @@ struct LaunchDefinition {
     command_override: Option<super::AgentCommandOverride>,
     resolved: crate::acp::agent_profiles::SessionProfile,
     wrapper_substitution: Option<(String, String)>,
+    /// The plugin row the launch runs, which its startup checks again.
+    admitted: Option<Box<ResolvedAcpAgent>>,
 }
 
 pub(super) enum AdapterSetup {
@@ -6089,32 +6101,48 @@ time.sleep(60)
         assert!(degraded_notices(&events).is_empty());
     }
 
-    /// A plugin update between setup and startup prepares the launch again from the current
-    /// definition, once; a second update fails it before anything starts.
+    /// A plugin update between setup and startup, of its env alone too, prepares the launch
+    /// again from the current definition, once, so the adapter starts with the env that
+    /// version declares; a second update fails it before anything starts.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_definition_change_at_startup_prepares_the_launch_again_once() {
         use crate::session::test_support::install_zeta_acp_plugin;
-        let adapter = |pin: &str| {
+        let version = |[pin, region, key]: [&str; 3]| {
             format!(
                 "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
-                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n\
+                 [agent_integrations.acp.env]\nallowlist = [\"{key}\"]\n\
+                 defaults = {{ ZZ_REGION = \"{region}\" }}\n"
             )
         };
-        for (updates, starts) in [(vec!["2.0.0"], true), (vec!["2.0.0", "3.0.0"], false)] {
+        let first = ["1.0.0", "us", "ZZ_KEY"];
+        for (updates, starts) in [
+            (vec![["2.0.0", "eu", "ZZ_KEY"]], true),
+            (vec![["1.0.0", "eu", "ZZ_KEY"]], true),
+            (vec![["1.0.0", "us", "ZZ_OTHER"]], true),
+            (
+                vec![["2.0.0", "eu", "ZZ_KEY"], ["3.0.0", "eu", "ZZ_KEY"]],
+                false,
+            ),
+        ] {
             let _reload = crate::plugin::ReloadRegistryOnDrop;
             let (_home, _temp) = isolate_home();
-            install_zeta_acp_plugin(&adapter("1.0.0"));
+            install_zeta_acp_plugin(&version(first));
+            let expected = [first, updates[0]];
             let updates = std::sync::Mutex::new(std::collections::VecDeque::from(updates));
-            let pins: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-            let seen = pins.clone();
+            let launches: Arc<std::sync::Mutex<Vec<[String; 3]>>> = Default::default();
+            let seen = launches.clone();
             let launcher: super::super::Launcher =
                 Arc::new(move |mut config: SpawnConfig, id: AcpSessionId| {
-                    if let Some(pin) = updates.lock().unwrap().pop_front() {
-                        install_zeta_acp_plugin(&adapter(pin));
+                    if let Some(update) = updates.lock().unwrap().pop_front() {
+                        install_zeta_acp_plugin(&version(update));
                     }
                     let pin = &config.spec.plugin_adapter.as_ref().unwrap().upstream_pin;
-                    seen.lock().unwrap().push(pin.clone());
+                    let env = config.spec.plugin_env.as_ref().unwrap();
+                    let region = env.defaults["ZZ_REGION"].clone();
+                    let allowlist = config.spec.env_allowlist.clone().unwrap().join(",");
+                    seen.lock().unwrap().push([pin.clone(), region, allowlist]);
                     let launched = crate::acp::acp_client::check_admitted_plugin_adapter(
                         &mut config,
                     )
@@ -6137,7 +6165,7 @@ time.sleep(60)
             let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
             let result = sup.spawn(request, explicit).await;
             assert_eq!(result.is_ok(), starts, "{result:?}");
-            assert_eq!(*pins.lock().unwrap(), ["1.0.0", "2.0.0"]);
+            assert_eq!(*launches.lock().unwrap(), expected);
             let _ = sup.shutdown("s-definition").await;
         }
     }

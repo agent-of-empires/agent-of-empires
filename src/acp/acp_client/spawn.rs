@@ -23,7 +23,7 @@ pub enum ProxyFailurePolicy {
 /// A plugin-supplied process that sits between the runner and the adapter.
 /// The runner launches `command args... <adapter argv>`; `SpawnConfig::spec`
 /// stays the adapter.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProxySpec {
     pub plugin_id: String,
     pub command: String,
@@ -131,6 +131,9 @@ pub struct SpawnConfig {
     /// The execution the worker is pinned with, which the runner writes into its first
     /// record so a reattach restores it.
     pub execution: Option<crate::acp::agent_profiles::Execution>,
+    /// The plugin registry row this launch was prepared from, which it runs only while that
+    /// row stands unchanged. `None` for a built-in or custom agent.
+    pub admitted: Option<Box<crate::acp::resolved_agent::ResolvedAcpAgent>>,
 }
 
 impl SpawnConfig {

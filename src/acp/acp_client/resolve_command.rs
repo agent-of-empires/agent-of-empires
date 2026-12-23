@@ -138,6 +138,13 @@ pub fn revalidate_plugin_adapter(config: &mut super::SpawnConfig) {
         return;
     }
     let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
+    if let Some(row) = config
+        .admitted
+        .as_deref()
+        .and_then(|admitted| registry.current_row(admitted))
+    {
+        config.admitted = Some(Box::new(row.clone()));
+    }
     // A dropped proxy stays dropped: only a launch still holding one takes the current one.
     let Some(current) = registry.refresh_plugin_adapter(&mut config.spec, config.proxy.as_mut())
     else {
@@ -146,23 +153,27 @@ pub fn revalidate_plugin_adapter(config: &mut super::SpawnConfig) {
     config.adapter_compat.clone_from(&current.adapter);
 }
 
-/// The final check before a process starts: it runs the plugin adapter definition its
-/// setup admitted, or none.
+/// The final check before a process starts: it runs the plugin row its setup admitted,
+/// every field of it, or none. A row that is gone refuses: a plugin adapter loses its grant,
+/// so nothing installs or runs it.
 pub fn check_admitted_plugin_adapter(
     config: &mut super::SpawnConfig,
 ) -> Result<(), super::AcpError> {
-    let Some(adapter) = &config.spec.plugin_adapter else {
+    let Some(admitted) = config.admitted.as_deref() else {
         return Ok(());
     };
     let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
-    if registry.plugin_adapter_changed(&config.spec, config.proxy.as_ref()) {
-        return Err(super::AcpError::AdapterDefinitionChanged {
-            plugin_id: adapter.plugin_id.clone(),
-        });
+    match registry.current_row(admitted) {
+        Some(current) if current == admitted => Ok(()),
+        Some(_) => Err(admitted.definition_changed()),
+        None => match config.spec.plugin_adapter.as_mut() {
+            Some(adapter) => {
+                adapter.granted_digest = None;
+                Ok(())
+            }
+            None => Err(admitted.definition_changed()),
+        },
     }
-    // Unchanged, or withdrawn: the refresh then takes the grant away.
-    registry.refresh_plugin_adapter(&mut config.spec, config.proxy.as_mut());
-    Ok(())
 }
 
 /// The adapter to install before this Session starts: missing or predating

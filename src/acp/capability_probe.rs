@@ -70,6 +70,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         degraded: None,
         execution: None,
         adapter_compat: None,
+        admitted: None,
         command_override: None,
         claude_store_pin: None,
         provider_routing: Vec::new(),

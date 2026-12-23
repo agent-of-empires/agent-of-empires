@@ -731,6 +731,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         degraded: None,
         execution: None,
         adapter_compat: None,
+        admitted: None,
         command_override: None,
         sandbox_info: None,
         workspace_info: None,

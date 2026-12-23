@@ -40,7 +40,7 @@ impl Provenance {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedAcpAgent {
     pub id: String,
     pub aliases: Vec<String>,
@@ -225,6 +225,29 @@ impl ResolvedAcpAgent {
             unavailable: None,
             declared_profile: None,
         })
+    }
+
+    /// Whether `other` is this plugin row, possibly as another version declares it: the same
+    /// plugin's agent, running an adapter of the same binary.
+    pub(crate) fn same_plugin_row(&self, other: &ResolvedAcpAgent) -> bool {
+        let binary = |row: &ResolvedAcpAgent| {
+            row.spec
+                .plugin_adapter
+                .as_ref()
+                .map(|adapter| adapter.binary.clone())
+        };
+        self.source != AcpAgentSource::Builtin
+            && (&self.id, &self.source) == (&other.id, &other.source)
+            && binary(self) == binary(other)
+    }
+
+    /// The refusal of a launch this plugin row admitted and no longer stands behind.
+    pub(crate) fn definition_changed(&self) -> super::acp_client::AcpError {
+        let plugin_id = match &self.source {
+            AcpAgentSource::Plugin { plugin_id } => plugin_id.clone(),
+            AcpAgentSource::Builtin => String::new(),
+        };
+        super::acp_client::AcpError::AdapterDefinitionChanged { plugin_id }
     }
 
     pub fn answers_to(&self, name: &str) -> bool {

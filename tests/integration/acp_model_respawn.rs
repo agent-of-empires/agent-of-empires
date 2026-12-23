@@ -69,6 +69,7 @@ fn spawn_config(
         degraded: None,
         execution: None,
         adapter_compat: None,
+        admitted: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
