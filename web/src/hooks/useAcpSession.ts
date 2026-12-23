@@ -572,15 +572,16 @@ async function postQueuedRow(
   // A removal can reach the server before the POST.
   const removeLate = async (posted: boolean): Promise<QueuePostResult> => {
     if (entry.taken.has(row.id)) return "cleared";
-    const unsure = Promise.withResolvers<undefined>();
-    const settled = removeAfterPost(sessionId, row.id, () => unsure.resolve(undefined));
-    holdEditsDuring(sessionId, row.id, Promise.race([settled, unsure.promise]));
+    let onUnsure!: () => void;
+    const unsure = new Promise<undefined>((resolve) => (onUnsure = () => resolve(undefined)));
+    const settled = removeAfterPost(sessionId, row.id, onUnsure);
+    holdEditsDuring(sessionId, row.id, Promise.race([settled, unsure]));
     const drop = () => {
       // The removal that came first may have failed and put the row back.
       bumpQueueMutations();
       dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
     };
-    const answer = await Promise.race([beforeDeadline(settled, REMOVAL_AFTER_POST_WAIT_MS), unsure.promise]);
+    const answer = await Promise.race([beforeDeadline(settled, REMOVAL_AFTER_POST_WAIT_MS), unsure]);
     if (entry.taken.has(row.id)) return "cleared";
     if (answer === undefined) {
       // The removal goes on, and the sends behind this one no longer wait for it.
