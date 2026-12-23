@@ -30,7 +30,7 @@ A new section struct is not the one-edit case: add it to `build_schema` in `sett
 | `optional_text` | `Option<String>` | text input that clears to unset |
 | `number` | integer | number input (`min` / `max`) |
 | `slider` | integer | slider (`min` / `max` / `step`) |
-| `select` | string enum | dropdown (`options = "value:Label,..."`; `value:Label:Description` adds a per-option description, no commas) |
+| `select` | string enum | radio rows when there are three or fewer options and each has a description, else a dropdown (`options = "value:Label,..."`; `value:Label:Description` adds a per-option description, no commas) |
 | `list` | `Vec<String>` | add/remove list |
 | `custom:<id>` | anything | a bespoke control, see below |
 
@@ -44,10 +44,12 @@ Beyond `label`, `desc` (defaults to the doc comment), `widget`, `options`, `min`
 
 - `unit`, `zero` and `on_default` (number fields only): `unit` names what the value is stored in (`seconds`, `minutes`, `mib`, `percent`, or a count such as `columns`, `rows`, `events`, `processes`, `sessions`, `files`, `lines`); the terminal app shows it after the value, and the web dashboard may show time and sizes in a larger unit but saves in this one. `zero` says what a stored 0 means when it is not an amount (`off`, `unlimited`, `forever`, `default`), so a client can offer a switch for it instead of explaining 0 in the summary; leave it out where 0 is an ordinary amount. `on_default` is the value a client fills in when the user leaves 0, required when the declared default is 0. A registry test in `registry.rs` lists every field that carries these.
 
+- `platforms`: the OSes a setting works on, for one that does nothing elsewhere (`"macos"`, `"linux"` or `"macos,linux"`). The web dashboard tags the row "macOS and Linux" or "Linux only"; don't repeat it in the summary.
+
 - `validate`: the server-authoritative check (`range:MIN[:MAX]`, `nonempty`, `memory_limit`, `volume_list`, `env_list`, `port_mapping_list`, `volume_ignore_list`, `capability_list`, `security_opt_list`, `network`, `systemd_slice`, `string_set`). `string_set` is for a list whose order has no meaning: a save may also send `{"add": [...], "remove": [...]}`, which the Daemon applies to the saved list. If none fits, add a `ValidationKind` variant and a `validate=` keyword; that one rule drives both the client UX validator and the server gate.
 - `web`: `elevation:<reason>` (passphrase step-up to save from the web) or `local_only:<reason>` (a host-execution surface the server rejects and the dashboard never renders, such as a binary path or command argv). Omit for a plain allow.
 - `repo`: `allow` or `deny`, defaulting to the section's `repo_default`. Global-only fields are never repo-settable.
-- `category` supplies an additional grouping term for command-palette search without changing the page, `advanced` puts the field in its page's Advanced section, `tui_only` marks a field only the TUI reads so the web puts it in its page's Terminal app section and tags it "Terminal app only", `web_only` marks a field only the web dashboard reads (both surfaces tag it "Web dashboard only", the TUI makes it read-only and points to the dashboard; it cannot be combined with `tui_only`), `restart` marks a field read once when an AoE process starts (the Daemon, the terminal app, or both), so a change applies after AoE restarts (both surfaces show a "Needs restart" tag; don't repeat it in the label, summary or doc comment), `global_only` shows it but makes it non-overridable per profile, and `skip` excludes it from the schema entirely.
+- `category` supplies an additional grouping term for command-palette search without changing the page, `advanced` puts the field in its page's Advanced section, `tui_only` marks a field only the TUI reads so the web puts it in its page's Terminal app section (a page's only such row stays in its block, tagged "Terminal app only"), `web_only` marks a field only the web dashboard reads (both surfaces tag it "Web dashboard only", the TUI makes it read-only and points to the dashboard; it cannot be combined with `tui_only`), `restart` marks a field read once when an AoE process starts (the Daemon, the terminal app, or both), so a change applies after AoE restarts (both surfaces show a "Needs restart" tag; don't repeat it in the label, summary or doc comment), `global_only` shows it but makes it non-overridable per profile, and `skip` excludes it from the schema entirely.
 
 ## Custom widgets
 

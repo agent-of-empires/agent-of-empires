@@ -12,8 +12,6 @@ interface RoutePage {
   blurb?: string;
   /** A line under the page's heading, saying what its settings change. */
   intro?: string;
-  /** Says it applies to every Profile in place of the Profile picker, while every field it shows does. */
-  everyProfile?: true;
   /** Other words people search for this page by. */
   keywords?: readonly string[];
   /** Earlier tab ids that now open this page. */
@@ -114,11 +112,21 @@ export function fieldsOnTab(schema: SettingsFieldDescriptor[], section: string, 
   return schema.filter((d) => d.section === section && tabOf(d) === tab).map((d) => d.field);
 }
 
-/** Whether `tab` shows the Every Profile chip: the page opts in, and no field it shows can differ per Profile. */
+/** The fields `tab` shows. A plugin's show on its own page, not on Plugins. */
+const shownOn = (schema: readonly SettingsFieldDescriptor[], tab: TabId) =>
+  schema.filter((d) => d.web_write.policy !== "local_only" && tabOf(d) === tab && !pluginIdOf(d.section));
+
+/** Whether `tab` shows the "Same for every Profile" chip in place of the Profile picker: it shows fields, and none
+ *  can differ per Profile. */
 export function showsEveryProfile(schema: readonly SettingsFieldDescriptor[], tab: TabId): boolean {
-  if (!("everyProfile" in settingsPage(tab))) return false;
-  const shown = schema.filter((d) => d.web_write.policy !== "local_only" && tabOf(d) === tab);
+  const shown = shownOn(schema, tab);
   return shown.length > 0 && shown.every((d) => !d.profile_overridable);
+}
+
+/** Whether every field `tab` shows outside its Terminal app section is for the dashboard only. */
+export function allWebOnly(schema: readonly SettingsFieldDescriptor[], tab: TabId): boolean {
+  const shown = shownOn(schema, tab).filter((d) => !d.tui_only);
+  return shown.length > 0 && shown.every((d) => d.web_only);
 }
 
 /** The page an id names: a current one as is, or an earlier tab's id mapped to the page that took it over. */

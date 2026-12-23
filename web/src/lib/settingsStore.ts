@@ -318,6 +318,8 @@ export async function saveField(
   e.gen++;
   e.pending--;
   if (outcome !== "committed") e.needsReconcile = true;
+  // A resend that commits confirms the unconfirmed save that queued it.
+  if (outcome === "committed" && attempts > 0) onConfirmed?.();
   settleMirror();
   // A newer edit of the same field supersedes this one, so only the latest keeps its intent.
   if (outcome === "uncertain" && e.fieldGen.get(key) === fieldGen) {
