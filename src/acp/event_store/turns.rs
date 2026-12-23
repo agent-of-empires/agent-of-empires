@@ -188,9 +188,10 @@ const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
      ORDER BY g.first ASC";
 
 /// The latest snapshot of every subagent, by first announcement, after the
-/// last `AgentSwitched`, `SessionCleared` or `SessionContextReset`. Only while
-/// the log's last `AcpSessionAssigned` is `?2` and follows the last clear or
-/// reset. A switch is not part of that check: its replacement is assigned
+/// last `AgentSwitched`, `SessionCleared` or `SessionContextReset`. Empty
+/// unless, when read, the log's last `AcpSessionAssigned` is `?2` and follows
+/// the last clear or reset: a launch-time check that nothing repeats after
+/// `session/fork`. A switch is not part of it: its replacement is assigned
 /// before `AgentSwitched` is published.
 const LATEST_SUBAGENTS_SQL: &str = "WITH cut AS (
        SELECT COALESCE(MAX(seq), 0) AS seq FROM acp_events
