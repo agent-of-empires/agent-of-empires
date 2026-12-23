@@ -5174,6 +5174,7 @@ mod tests {
     }
 
     /// A click on the row, or a double-click on its pane, goes live without a pane click.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
     async fn going_live_ends_the_claim_of_a_connecting_structured_view() {
@@ -5182,14 +5183,9 @@ mod tests {
         app.structured_mount = Some((id.clone(), rx));
         app.open_structured_view(&id).await.unwrap();
         assert!(app.structured_mount_activate.is_some());
-        let backend = crate::tui::hyperlink::HyperlinkBackend::new(
-            crate::tui::terminal_output::Output::default(),
-            Default::default(),
-        );
-        let area = ratatui::layout::Rect::new(0, 0, 100, 40);
-        let viewport = ratatui::Viewport::Fixed(area);
-        let options = ratatui::TerminalOptions { viewport };
-        let mut terminal = Terminal::with_options(backend, options).unwrap();
+        let (_master, slave) = crate::test_pty::private_terminal();
+        let (_output_guard, _) = crate::tui::terminal_output::install_test_output(slave);
+        let mut terminal = output_test_terminal();
 
         app.home.view_mode = crate::tui::home::ViewMode::Terminal;
         app.execute_action(Action::EnterLiveSend(id), &mut terminal)
