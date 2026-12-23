@@ -274,19 +274,29 @@ test.describe("every page", () => {
             .filter((c) => !c.parentElement?.closest(".rounded-xl.shadow-md") && c.offsetParent !== null)
             .map((c) => Math.round(c.getBoundingClientRect().right)),
         );
-      if (EDGE_EXEMPT.has(id)) await expect(page.getByTestId("settings-page").locator("h3").first()).toBeVisible();
+      const root = page.getByTestId("settings-page");
+      const sections = (PAGES.find((p) => p.id === id) as { sections?: readonly string[] }).sections ?? [];
+      // Every card the page must show: each section's fixture row, plus the headings of a hand-written page.
+      for (const section of sections) {
+        await expect(
+          root.getByText(`${section} open`, { exact: true }),
+          `${id}: fixture row of section "${section}"`,
+        ).toBeVisible();
+      }
+      if (EDGE_EXEMPT.has(id)) await expect(root.locator("h3").first()).toBeVisible();
       else {
-        // Every card the page must show: each section's fixture row, plus the headings of a hand-written page.
-        const root = page.getByTestId("settings-page");
-        const sections = (PAGES.find((p) => p.id === id) as { sections?: readonly string[] }).sections ?? [];
-        for (const section of sections) {
-          await expect(
-            root.getByText(`${section} open`, { exact: true }),
-            `${id}: fixture row of section "${section}"`,
-          ).toBeVisible();
-        }
         for (const title of HEADINGS[id] ?? []) {
-          await expect(root.getByRole("heading", { name: title, exact: true }), `${id}: card "${title}"`).toBeVisible();
+          const heading = root.getByRole("heading", { name: title, exact: true });
+          await expect(heading, `${id}: card "${title}"`).toBeVisible();
+          // A heading shares its <section> with the card of its rows.
+          await expect(
+            root
+              .locator("section")
+              .filter({ has: page.getByRole("heading", { name: title, exact: true }) })
+              .locator(".rounded-xl.shadow-md")
+              .first(),
+            `${id}: card "${title}" has a card surface`,
+          ).toBeVisible();
         }
         const expected = Math.max(1, sections.length, (HEADINGS[id] ?? []).length);
         await expect
