@@ -49,9 +49,6 @@ export function usePluginUiState() {
     let inFlight = false;
     let boostUntil = 0;
     let outage = false;
-    // Each restart is reported once by the sessions poll; this poll may answer that report or be ahead of it.
-    let restartReported = false;
-    let aheadOfReport = false;
     let lastRevisions: Record<string, Record<string, number>> = {};
 
     const apply = (notifications: PluginUiNotification[]) => {
@@ -93,9 +90,8 @@ export function usePluginUiState() {
         const wentBack = Object.entries(lastRevisions).some(([plugin, scopes]) =>
           Object.entries(scopes).some(([scope, rev]) => (nextRevisions[plugin]?.[scope] ?? -1) < rev),
         );
-        if (outage || restartReported || wentBack) setGeneration((g) => g + 1);
-        if (wentBack) aheadOfReport = !restartReported;
-        outage = restartReported = false;
+        if (outage || wentBack) setGeneration((g) => g + 1);
+        outage = false;
         lastRevisions = nextRevisions;
         setEntries((prev) => keepIfEqual(prev, state.entries));
         setRevisions((prev) => keepIfEqual(prev, nextRevisions));
@@ -120,11 +116,10 @@ export function usePluginUiState() {
       void tick();
     };
 
-    // A restart can fall between two polls, or a retried poll can hide it.
+    // A restart can fall between two polls, or a retried poll can hide it. One this poll already showed loads an
+    // open pane a second time, which is harmless; skipping that could leave the pane stale.
     const offDaemonChanged = onDaemonChanged((restarted) => {
-      if (!restarted) return;
-      restartReported = !aheadOfReport;
-      aheadOfReport = false;
+      if (restarted) outage = true;
     });
 
     void tick();
