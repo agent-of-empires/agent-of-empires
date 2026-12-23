@@ -930,7 +930,7 @@ async fn listen_to_acp_events(
                     profile,
                     &session_id_for_save,
                     generation,
-                    acp_change,
+                    acp_change.map(|change| (change, false)),
                 )
             })
             .await;
@@ -965,7 +965,7 @@ fn persist_acp_session_change(
     profile: &str,
     id: &str,
     generation: u64,
-    changes: &[AcpSessionChange],
+    changes: &[KeptChange],
 ) -> anyhow::Result<()> {
     use crate::session::SessionStore;
     let native = crate::server::session_store::NativeSessionStore::open(state, profile, None)?;
@@ -975,8 +975,19 @@ fn persist_acp_session_change(
             .iter_mut()
             .find(|row| row.id == id && row.lifecycle_generation == generation)
         {
-            for change in changes {
-                apply_acp_session_change(row, id, Some(change), false, false);
+            for (change, admitted) in changes {
+                // The same correlation the direct assignment commit checks.
+                let scoped = *admitted
+                    && row.ensure_startable().is_ok()
+                    && row.terminal_handoff.is_none()
+                    && row.launch_is_finalized();
+                apply_acp_session_change(row, id, Some(change), scoped, scoped);
+            }
+            if let Some((AcpSessionChange::Assigned(assigned), _)) = changes.last() {
+                if row.acp_session_id.as_ref() != Some(assigned) {
+                    tracing::warn!(target: "acp.event_listener", session = %id,
+                        "a kept assignment did not land; the row keeps its own resume choice");
+                }
             }
         }
         Ok(())
@@ -991,8 +1002,11 @@ pub(crate) type UnstoredSessionChanges =
 pub(crate) struct UnstoredSessionChange {
     profile: String,
     generation: u64,
-    changes: Vec<AcpSessionChange>,
+    changes: Vec<KeptChange>,
 }
+
+/// A change, and whether it is an assignment its launch's lease admitted.
+pub(super) type KeptChange = (AcpSessionChange, bool);
 
 /// Commit `change` after the changes still kept for the row, keeping them all on a refusal.
 /// The caller holds the session's instance lock.
@@ -1001,7 +1015,7 @@ pub(super) fn persist_or_keep(
     profile: String,
     id: &str,
     generation: u64,
-    change: Option<AcpSessionChange>,
+    change: Option<KeptChange>,
 ) -> anyhow::Result<()> {
     let kept = state
         .unstored_session_changes
@@ -1222,20 +1236,28 @@ async fn persist_assigned_observation(
     }
     if !drained {
         // Queued behind the kept changes, so the retry lands the clear and then this id.
-        let assigned_seq = state
+        let lease = state
             .acp_supervisor
             .current_lease(&frame.session_id)
-            .map(|lease| {
+            .filter(|lease| frame.worker_generation == Some(lease.epoch()));
+        if from_replay
+            && !lease.as_ref().is_some_and(|lease| {
                 lease
                     .retirement()
                     .assigned_seq
                     .load(std::sync::atomic::Ordering::Acquire)
-            });
-        if from_replay && assigned_seq != Some(frame.seq) {
+                    == frame.seq
+            })
+        {
             return;
         }
+        let admitted = lease
+            .and_then(|lease| lease.admission())
+            .is_some_and(|admission| {
+                admission.generation == generation && admission.store.storage().profile() == profile
+            });
         let (owner, id) = (state.clone(), frame.session_id.clone());
-        let change = Some(AcpSessionChange::Assigned(assigned_id));
+        let change = Some((AcpSessionChange::Assigned(assigned_id), admitted));
         let _ = tokio::task::spawn_blocking(move || {
             persist_or_keep(&owner, profile, &id, generation, change)
         })
@@ -3584,7 +3606,7 @@ mod tests {
         for (observed, kept) in [(generation.wrapping_sub(1), true), (generation, false)] {
             let (state, id) = (state.clone(), id.clone());
             tokio::task::spawn_blocking(move || {
-                let cleared = [AcpSessionChange::Cleared];
+                let cleared = [(AcpSessionChange::Cleared, false)];
                 persist_acp_session_change(state, "default", &id, observed, &cleared)
             })
             .await
@@ -3618,7 +3640,7 @@ mod tests {
 
         let (owner, wanted) = (state.clone(), id.clone());
         let refused = tokio::task::spawn_blocking(move || {
-            let cleared = Some(AcpSessionChange::Cleared);
+            let cleared = Some((AcpSessionChange::Cleared, false));
             persist_or_keep(&owner, "default".into(), &wanted, generation, cleared)
         })
         .await
