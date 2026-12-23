@@ -2597,6 +2597,8 @@ fn ensure_fresh_content_with(
             if receipt.roots.iter().any(|part| part.original.is_some()) {
                 bail!(super::SandboxMigrationError::Deferred);
             }
+            // An unpublished stage may predate this launch's rows: rebuild it.
+            discard_stage(app, &mut receipt, &path)?;
             if receipt.phase == Phase::Planned && receipt.retired_identity != row {
                 receipt.retired_identity = row;
                 write_receipt(&path, &receipt)?;
@@ -5155,6 +5157,71 @@ mod tests {
         certify_test_content(&app, &instance.id, root, &[]).unwrap();
         discard_stage(&app, &mut receipt, &path).unwrap();
         assert_eq!(read_receipt(&path).unwrap().unwrap().phase, Phase::Planned);
+    }
+
+    /// A first fill resumed after its rows changed rebuilds an unpublished
+    /// stage, and keeps one that publication already renamed into place.
+    #[test]
+    #[serial_test::serial]
+    fn a_resumed_first_fill_rebuilds_a_stage_its_rows_no_longer_select() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let host = home.join(".claude");
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("settings.json"), "{}").unwrap();
+        fs::write(host.join("CLAUDE.md"), "notes").unwrap();
+        let install = |copy: &str| {
+            crate::session::test_support::install_agent_plugin("aoe.claude", &format!(
+                "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 75\n\
+                 capabilities = [\"session.integration\"]\n[[agent_integrations]]\ntool = \"claude\"\n\
+                 command = \"claude-next\"\nprovider_versions = [\">=0.1.0\"]\n\
+                 [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
+                 [[agent_integrations.sandbox_mounts]]\nhost_dir = \".claude\"\n\
+                 container_dir = \".claude\"\ncopy_files = [\"{copy}\"]\n"
+            ));
+        };
+        for renamed in [false, true] {
+            install("settings.json");
+            let instance =
+                crate::session::Instance::new("fill", temporary.path().to_str().unwrap());
+            let config = crate::session::config::profile_config::resolve_config(
+                &instance.effective_profile(),
+            )
+            .unwrap();
+            let mut planned = instance_roots(&instance).unwrap();
+            container_config::expand_content_roles(&mut planned, &home, &config.session).unwrap();
+            let row = serde_json::json!({"id": instance.id, "tool": "claude", "command": instance.get_tool_command()});
+            let (path, mut receipt) = checked_receipt(&app, &row, "claude", &planned).unwrap();
+            let workspace = instance.container_workdir();
+            stage_receipt(
+                &app,
+                &mut receipt,
+                &path,
+                &home,
+                &config,
+                Path::new(&workspace),
+            )
+            .unwrap();
+            let part = receipt
+                .roots
+                .iter()
+                .find(|part| part.root.roles.iter().any(|role| role == ".claude"))
+                .unwrap();
+            if renamed {
+                fs::create_dir_all(part.root.path.parent().unwrap()).unwrap();
+                fs::rename(&part.stage, &part.root.path).unwrap();
+            }
+            install("CLAUDE.md");
+            drop(admit_fresh_instance(&instance).unwrap());
+            let has = |name: &str| part.root.path.join(name).exists();
+            assert_eq!(
+                (has("CLAUDE.md"), has("settings.json")),
+                (!renamed, renamed)
+            );
+        }
     }
 
     /// The window's other sub-state: the retention rename has already moved the
