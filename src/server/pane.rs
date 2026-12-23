@@ -527,6 +527,11 @@ pub(super) async fn stop_native_auxiliary(
     let namespace = state.profile_namespace.read().await;
     let lock = state.instance_lock(id).await;
     let guard = lock.lock().await;
+    // The stop advances the generation a kept clear is bound to.
+    anyhow::ensure!(
+        super::acp_events::drain_unstored_session_changes(state, id).await,
+        super::acp_events::SessionChangesUnsaved
+    );
     let mut instance = state
         .instances
         .read()
@@ -892,6 +897,14 @@ pub(crate) async fn ensure_native_container_terminal(
             (instance, namespace)
         };
         let mut scope = Some(acquire_scope());
+        // The terminal's launch advances the generation a kept clear is bound to.
+        anyhow::ensure!(
+            handle.block_on(super::acp_events::drain_unstored_session_changes(
+                &worker_state,
+                &worker_id
+            )),
+            super::acp_events::SessionChangesUnsaved
+        );
         let mut instance = handle
             .block_on(worker_state.instances.read())
             .iter()

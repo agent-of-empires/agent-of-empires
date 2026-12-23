@@ -617,6 +617,12 @@ pub async fn update_session_archive(
     };
     let lock = state.instance_lock(&id).await;
     let guard = lock.lock().await;
+    // Archiving advances the generation a kept clear is bound to.
+    if body.archived
+        && !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await
+    {
+        return crate::server::api::acp::session_changes_unsaved_response();
+    }
     let profile = {
         let instances = state.instances.read().await;
         let Some(instance) = instances.iter().find(|row| row.id == id) else {
@@ -870,6 +876,10 @@ pub async fn trash_session(
     };
     let lock = state.instance_lock(&id).await;
     let guard = lock.lock().await;
+    // Trash advances the generation a kept clear is bound to.
+    if !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await {
+        return crate::server::api::acp::session_changes_unsaved_response();
+    }
     let profile = {
         let instances = state.instances.read().await;
         let Some(instance) = instances.iter().find(|row| row.id == id) else {
@@ -1097,6 +1107,10 @@ pub async fn restore_session(
     };
     let lock = state.instance_lock(&id).await;
     let guard = lock.lock().await;
+    // Restoring advances the generation a kept clear is bound to.
+    if !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await {
+        return crate::server::api::acp::session_changes_unsaved_response();
+    }
     let profile = {
         let instances = state.instances.read().await;
         let Some(instance) = instances.iter().find(|row| row.id == id) else {
@@ -1507,6 +1521,9 @@ pub(crate) fn lifecycle_rejection(
     state: &AppState,
     error: &anyhow::Error,
 ) -> Option<axum::response::Response> {
+    if error.is::<crate::server::acp_events::SessionChangesUnsaved>() {
+        return Some(crate::server::api::acp::session_changes_unsaved_response());
+    }
     if let Some(&busy) = error.downcast_ref::<super::restart_all::TargetBusy>() {
         let mut response = crate::server::api::api_error_with_code_header(
             ApiErrorCode::LifecycleLocked,
@@ -2008,6 +2025,11 @@ async fn begin_structured_resume(
     use crate::session::SessionStore;
     if expected.status != Status::Stopped && !expected.is_idle_dormant() {
         return Ok((expected, None));
+    }
+    // The resume advances the generation a kept clear is bound to. The caller holds the
+    // namespace and instance guards.
+    if !crate::server::acp_events::drain_unstored_session_changes(state, &expected.id).await {
+        return Err(crate::server::api::acp::session_changes_unsaved_response());
     }
     let probe_state = state.clone();
     let probe_profile = expected.source_profile.clone();

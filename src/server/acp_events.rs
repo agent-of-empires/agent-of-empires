@@ -4005,7 +4005,7 @@ mod tests {
     #[serial_test::serial]
     async fn a_kept_clear_lands_before_the_generation_advances() {
         use axum::response::IntoResponse;
-        for path in ["stop"] {
+        for path in ["stop", "archive"] {
             let _home = crate::session::test_support::isolate_app_dir();
             let (state, id, _) = refused_clear_behind_a_worker().await;
             let before = state.instances.read().await[0].lifecycle_generation;

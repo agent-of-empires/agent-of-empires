@@ -1655,6 +1655,10 @@ async fn terminal_handoff_request(
         Err(error) if error.is::<crate::session::SessionGone>() => return session_not_found(),
         Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
     };
+    // The handoff advances the generation a kept clear is bound to.
+    if !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await {
+        return session_changes_unsaved_response();
+    }
     let Some(cached) = find_instance(&state, &id).await else {
         return session_not_found();
     };
@@ -1814,6 +1818,9 @@ async fn terminal_handoff_request(
                 }
                 Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
             };
+            if !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await {
+                return session_changes_unsaved_response();
+            }
         }
         let reserve_state = state.clone();
         let reserve_driver = driver.clone();
