@@ -1470,6 +1470,8 @@ pub async fn restart_plugin_worker(
     if let Some(host) = state.plugin_host.clone() {
         host.restart_worker(&id, &registry).await;
     }
+    // The reload may pick up a manifest changed on disk.
+    state.runtime.request_publish();
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
@@ -1610,6 +1612,7 @@ where
     };
     let jobs = state.plugin_jobs.clone();
     let id = job_id.clone();
+    let published = state.clone();
     state.runtime.work.spawn("server.plugin_job", async move {
         let result = std::panic::AssertUnwindSafe(async {
             let log = OperationLog::file(&log_path)?;
@@ -1629,6 +1632,10 @@ where
                 std::panic::resume_unwind(payload);
             }
         };
+        // Session rows carry what plugin agents declare, such as their providers.
+        if result.is_ok() {
+            published.runtime.request_publish();
+        }
         jobs.finish(&id, result);
     });
     (StatusCode::ACCEPTED, Json(PluginJobAccepted { job_id })).into_response()
@@ -2178,6 +2185,31 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// A finished lifecycle job republishes the session rows only when it changed the
+    /// plugins, so an idle dashboard drops the provider choices an uninstall removed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_successful_plugin_job_republishes_session_rows() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for succeeds in [false, true] {
+            state.runtime.take_publish_request().await;
+            let response = start_job(
+                state.clone(),
+                PluginJobKind::Uninstall,
+                "acme.gone".into(),
+                move |_| async move {
+                    anyhow::ensure!(succeeds, "uninstall refused");
+                    Ok(())
+                },
+            )
+            .await;
+            finish(&state, response).await;
+            assert_eq!(state.runtime.take_publish_request().await, succeeds);
+        }
+        state.runtime.work.drain().await;
+    }
+
     async fn finish(state: &AppState, response: Response) -> PluginJob {
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let accepted: PluginJobAccepted = decode(response).await;

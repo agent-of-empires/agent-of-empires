@@ -478,6 +478,14 @@ impl NativeRuntime {
         self.wake.notify_one();
     }
 
+    /// Whether a publish was requested since the last call, consuming the request.
+    #[cfg(test)]
+    pub(crate) async fn take_publish_request(&self) -> bool {
+        tokio::time::timeout(Duration::ZERO, self.wake.notified())
+            .await
+            .is_ok()
+    }
+
     pub(super) async fn wait_for_terminal_subscriber(&self) {
         self.terminal_wake.notified().await;
     }
