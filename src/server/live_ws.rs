@@ -2799,7 +2799,8 @@ fn capture_remains_dirty(
         || output.is_some_and(|rx| rx.has_changed().unwrap_or(true))
 }
 
-/// With `vt_live` on, a Grid viewer could claim a lease the TUI just released; off, the TUI arms none.
+/// With `vt_live` on, a Grid viewer could claim a lease the TUI just released; off, the TUI arms
+/// nothing on the agent panes Grid serves.
 #[cfg(unix)]
 fn observer_may_retry(transport: LiveTransport, clipboard_forward: bool, vt_live: bool) -> bool {
     transport == LiveTransport::Snapshot || (clipboard_forward && !vt_live)
