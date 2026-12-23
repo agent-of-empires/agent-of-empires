@@ -313,13 +313,23 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         "--color-text-on-status-error".into(),
         hex(readable_on(theme.error)),
     );
-    for (key, hue) in [
-        ("--color-status-error-text", theme.error),
-        ("--color-status-warning-text", theme.waiting),
-        ("--color-status-unread-text", theme.unread),
-        ("--color-status-waiting-text", waiting),
+    for (key, hue, row_fills, count_tint) in [
+        ("--color-status-error-text", theme.error, 0, Some(0.1)),
+        ("--color-status-warning-text", theme.waiting, 0, None),
+        ("--color-status-unread-text", theme.unread, 1, Some(0.1)),
+        ("--color-status-waiting-text", waiting, 2, Some(0.15)),
     ] {
-        let surfaces = status_text_surfaces(hue, bg, elevated_1, deeper);
+        let mut surfaces = status_text_surfaces(hue, bg, elevated_1, deeper).to_vec();
+        surfaces.extend(
+            session_row_surfaces(waiting, deeper, theme.border)
+                .into_iter()
+                .take(row_fills),
+        );
+        if let Some(alpha) = count_tint {
+            surfaces.extend(
+                group_header_backdrops(bg, deeper, elevated_2).map(|b| composite(hue, b, alpha)),
+            );
+        }
         css.insert(
             key.into(),
             hex(lift_until(hue, bg, &surfaces, TEXT_CONTRAST_RATIO)),
@@ -508,6 +518,28 @@ fn status_text_surfaces(hue: Color, bg: Color, elevated_1: Color, deeper: Color)
     ]
 }
 
+/// What a group header's count pill sits on (`SidebarGroupHeader.tsx`): the sidebar, which `chrome-canvas` lightens
+/// toward the page at its top, at rest and under the header's hover fill.
+fn group_header_backdrops(bg: Color, deeper: Color, elevated_2: Color) -> [Color; 4] {
+    let top = mix(bg, deeper, 0.45);
+    [
+        deeper,
+        top,
+        composite(elevated_2, deeper, 0.5),
+        composite(elevated_2, top, 0.5),
+    ]
+}
+
+/// The fills under a sidebar row's title (`web/src/lib/sessionRowChrome.ts`): the hovered waiting tint, under an
+/// unread or waiting title while any Session in its workspace waits, then the open row's fill, under a waiting title
+/// only, since an open row shows no unread mark.
+fn session_row_surfaces(waiting: Color, deeper: Color, border: Color) -> [Color; 2] {
+    [
+        composite(waiting, deeper, 0.2),
+        composite(border, deeper, 0.7),
+    ]
+}
+
 /// How far waiting is moved off an accent it sits on in OKLab, with a margin over the four roles' floor (`ROLE_GAP`
 /// in the tests).
 const WAITING_ACCENT_GAP: f32 = 0.07;
@@ -516,8 +548,11 @@ const WAITING_ACCENT_GAP: f32 = 0.07;
 /// that far stays as it is.
 fn separate_from(color: Color, other: Color, bg: Color, gap: f32) -> Color {
     let pole = readable_on(bg);
-    (0..=50)
-        .map(|step| mix(color, pole, step as f32 / 50.0))
+    // When the readable pole is the accent itself, the gap lies the other way.
+    let away = if pole == WHITE { BLACK } else { WHITE };
+    [pole, away]
+        .into_iter()
+        .flat_map(|p| (0..=50).map(move |step| mix(color, p, step as f32 / 50.0)))
         .find(|c| oklab_distance(*c, other) >= gap)
         .unwrap_or(pole)
 }
@@ -784,7 +819,8 @@ mod tests {
                 "{name}: --color-text-primary on --color-surface-950 is {segment:.2}, below body-text AA"
             );
             // Status text on the page, cards and sidebar, and on its own hue's /10 and /15 tints over the page
-            // and the sidebar (notices and the sidebar's count pills).
+            // and the sidebar (notices and the sidebar's count pills); unread and waiting titles also on a row's
+            // hovered waiting tint, and waiting titles on the open row's fill; the count pills on a group header.
             let (page, sidebar) = (var("--color-surface-900"), var("--color-surface-950"));
             for role in ["error", "warning", "unread", "waiting"] {
                 let (hue, text) = (
@@ -799,7 +835,38 @@ mod tests {
                     (composite(hue, page, 0.15), "/15 over surface-900"),
                     (composite(hue, sidebar, 0.1), "/10 over surface-950"),
                     (composite(hue, sidebar, 0.15), "/15 over surface-950"),
-                ] {
+                ]
+                .into_iter()
+                .chain(
+                    [
+                        (
+                            composite(var("--color-status-waiting"), sidebar, 0.2),
+                            "status-waiting/20 over surface-950",
+                        ),
+                        (
+                            composite(var("--color-surface-700"), sidebar, 0.7),
+                            "surface-700/70 over surface-950",
+                        ),
+                    ]
+                    .into_iter()
+                    .take(match role {
+                        "unread" => 1,
+                        "waiting" => 2,
+                        _ => 0,
+                    }),
+                )
+                .chain(
+                    group_header_backdrops(page, sidebar, var("--color-surface-800"))
+                        .into_iter()
+                        .filter_map(|b| {
+                            let alpha = match role {
+                                "error" | "unread" => 0.1,
+                                "waiting" => 0.15,
+                                _ => return None,
+                            };
+                            Some((composite(hue, b, alpha), "a group header's count pill"))
+                        }),
+                ) {
                     let ratio = contrast_ratio(text, surface);
                     assert!(
                         ratio >= TEXT_CONTRAST_RATIO,
@@ -921,6 +988,29 @@ mod tests {
     const ROLE_GAP: f32 = 0.05;
 
     #[test]
+    fn a_user_themes_error_count_stays_readable_on_a_hovered_group_header() {
+        // A dark user theme whose error count read 4.4:1 on a hovered header near the top of the sidebar.
+        let theme = Theme {
+            background: Color::Rgb(0x10, 0x10, 0x10),
+            error: Color::Rgb(0xc3, 0x41, 0x41),
+            ..Theme::default()
+        };
+        let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+        let var = |k: &str| color_from_hex(&vars[k]);
+        let [page, sidebar, hover] =
+            ["900", "950", "800"].map(|s| var(&format!("--color-surface-{s}")));
+        for backdrop in group_header_backdrops(page, sidebar, hover) {
+            let pill = composite(var("--color-status-error"), backdrop, 0.1);
+            let ratio = contrast_ratio(var("--color-status-error-text"), pill);
+            assert!(
+                ratio >= TEXT_CONTRAST_RATIO,
+                "error count on {} is {ratio:.2}",
+                hex(backdrop)
+            );
+        }
+    }
+
+    #[test]
     fn role_colors_stay_apart() {
         let roles = [
             "--color-brand-500",
@@ -940,20 +1030,23 @@ mod tests {
                 }
             }
         }
-        // A user theme whose waiting is its accent gets a waiting of its own; warnings keep the theme's colour.
-        let orange = Color::Rgb(0xfe, 0x64, 0x0b);
-        let theme = Theme {
-            waiting: orange,
-            accent: orange,
-            ..Theme::default()
-        };
-        let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
-        let gap = oklab_distance(color_from_hex(&vars["--color-status-waiting"]), orange);
-        assert!(
-            gap >= ROLE_GAP,
-            "user theme: waiting is {gap:.3} from its accent"
-        );
-        assert_eq!(vars["--color-status-warning"], hex(orange));
+        // A user theme whose waiting is its accent gets a waiting of its own, also when both are the readable
+        // pole; warnings keep the theme's colour.
+        for shared in [Color::Rgb(0xfe, 0x64, 0x0b), WHITE] {
+            let theme = Theme {
+                waiting: shared,
+                accent: shared,
+                ..Theme::default()
+            };
+            let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+            let gap = oklab_distance(color_from_hex(&vars["--color-status-waiting"]), shared);
+            assert!(
+                gap >= ROLE_GAP,
+                "user theme: waiting is {gap:.3} from its accent {}",
+                hex(shared)
+            );
+            assert_eq!(vars["--color-status-warning"], hex(shared));
+        }
     }
 
     #[test]
