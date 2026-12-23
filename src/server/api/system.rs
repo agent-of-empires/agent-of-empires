@@ -3659,11 +3659,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn exact_stop_does_not_stall_a_send_behind_profile_or_session_rename(
+    async fn exact_pending_stop_fences_original_profile_and_worker_without_stalling_a_send(
     ) -> anyhow::Result<()> {
         use crate::acp::protocol::StopAcpWorkerBody;
-        use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
-        use crate::process::worker_registry::{self, WorkerRecord};
+        use crate::acp::runner_lifecycle::{test_support::FakeProcessControl, RunnerIdentity};
+        use crate::process::worker_registry::{self, ScopeOwnership, WorkerRecord};
+        use crate::server::acp_reconciler::WorkerRetirementClaim;
         use crate::server::test_support::{
             build_test_app_state_impl, refresh_canonical_metadata_for_test,
             seed_instances_on_disk_for_test,
@@ -3679,6 +3680,7 @@ mod tests {
             return Ok(());
         }
         let home = crate::session::test_support::isolate_app_dir();
+        crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
         let dir = home.path().to_str().unwrap();
         let mut a = Instance::new("worker", dir);
         a.source_profile = "source".into();
@@ -3696,25 +3698,28 @@ mod tests {
             .kill_on_drop(true)
             .spawn()?;
         let pid = child.id().unwrap();
-        worker_registry::save(
-            &WorkerRecord::new(
-                a.id.clone(),
-                pid,
-                worker_registry::socket_path_for(&a.id)?,
-                "fixture".into(),
-                "fixture".into(),
-                home.path().to_owned(),
-                None,
-                Vec::new(),
-                Vec::new(),
-                None,
-                Some("source".into()),
-            )
-            .with_generation(1),
-        )?;
+        let unit = "fixture.scope";
+        let mut record = WorkerRecord::new(
+            a.id.clone(),
+            pid,
+            worker_registry::socket_path_for(&a.id)?,
+            "fixture".into(),
+            "fixture".into(),
+            home.path().to_owned(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("source".into()),
+        )
+        .with_generation(1);
+        record.scope = ScopeOwnership::Owned { unit: unit.into() };
+        worker_registry::save(&record)?;
+        let runner = RunnerIdentity::from_record(&record);
 
         let control = Arc::new(FakeProcessControl::default());
         control.immortal(pid);
+        control.fail_scope(unit);
         let state = build_test_app_state_impl(
             vec![a.clone(), b.clone()],
             Vec::new(),
@@ -3745,7 +3750,7 @@ mod tests {
         let mut request = tokio::spawn(crate::server::api::stop_acp_worker(
             State(state.clone()),
             Path(a.id.clone()),
-            Ok(Json(StopAcpWorkerBody { timeout_secs: 120 })),
+            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
         ));
         tokio::select! {
             result = &mut request => {
@@ -3797,6 +3802,17 @@ mod tests {
             "profile rename did not queue behind retirement"
         );
         assert!(state.profile_namespace.try_read().is_ok());
+        let pending = tokio::time::timeout(Duration::from_secs(8), request)
+            .await
+            .context("stop did not return Pending for the unproven scope")??;
+        assert_eq!(pending.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            pending.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "acp_worker_retirement_pending"
+        );
+        assert!(WorkerRetirementClaim::try_acquire(&state, &a.id, runner).is_none());
+        assert!(futures_util::poll!(&mut rename).is_pending());
+        assert!(state.profile_namespace.try_read().is_ok());
         let sent = tokio::time::timeout(
             Duration::from_secs(10),
             crate::server::api::send_message(
@@ -3823,17 +3839,26 @@ mod tests {
         .await
         .with_context(|| format!("terminal received {:?}", std::fs::read_to_string(&received)))?;
 
-        drop(rename);
         assert!(!crate::session::get_profile_dir_path("renamed")?.exists());
-        assert!(!request.is_finished(), "Worker retired before the send");
-        control.exit(pid);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(3), request)
-                .await
-                .context("stop did not settle once the Worker exited")??
-                .status(),
-            StatusCode::OK
+            worker_registry::load_strict(&a.id)?
+                .as_ref()
+                .map(RunnerIdentity::from_record),
+            Some(runner)
         );
+        control.exit(pid);
+        state.acp_supervisor.retry_pending_teardowns().await;
+        assert!(futures_util::poll!(&mut rename).is_pending());
+        assert!(WorkerRetirementClaim::try_acquire(&state, &a.id, runner).is_none());
+        control.exit_scope(unit);
+        state.acp_supervisor.retry_pending_teardowns().await;
+        drop(rename);
+        drop(
+            tokio::time::timeout(Duration::from_secs(3), lane.write_owned())
+                .await
+                .context("the original scope settled but the profile fence remained")?,
+        );
+        assert!(WorkerRetirementClaim::try_acquire(&state, &a.id, runner).is_some());
         let instance_lock = state.instance_lock(&a.id).await;
         let instance = instance_lock.lock().await;
         let refused = tokio::time::timeout(Duration::from_secs(3), rename_session())
@@ -3852,6 +3877,17 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(storage.load()?[0].title, "new title");
+        let bound = state.bind_profile_for_retirement("source".into()).await?;
+        let renamed = commit_bound_profile(state, rename_source_profile(), Some(bound)).await;
+        if renamed.status() != StatusCode::OK {
+            let status = renamed.status();
+            let body = axum::body::to_bytes(renamed.into_body(), 4096).await?;
+            anyhow::bail!(
+                "settled profile rename: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        assert!(crate::session::get_profile_dir_path("renamed")?.is_dir());
         Ok(())
     }
 

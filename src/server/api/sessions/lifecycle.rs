@@ -1728,6 +1728,7 @@ pub(crate) enum StructuredStopTarget {
         runner: crate::acp::runner_lifecycle::RunnerIdentity,
         term_grace: std::time::Duration,
         profile_identity: crate::server::reload::ProfileIdentity,
+        profile_retention: tokio::sync::OwnedRwLockReadGuard<()>,
     },
 }
 
@@ -1748,7 +1749,12 @@ struct StructuredStopCommit {
     generation: u64,
     target: crate::acp::supervisor::RetirementTarget,
     publication: anyhow::Result<()>,
-    worker_claim: Option<crate::server::acp_reconciler::WorkerRetirementClaim>,
+    worker_fence: Option<ExactWorkerStopFence>,
+}
+
+struct ExactWorkerStopFence {
+    _claim: crate::server::acp_reconciler::WorkerRetirementClaim,
+    _profile: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
 /// A conditional stop's turn ended before the worker was captured.
@@ -1791,7 +1797,7 @@ fn commit_structured_user_stop(
     let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
     // Capture after the birth flock: a child born before this fence is ours to settle.
     let exact = matches!(selected, StructuredStopTarget::Worker { .. });
-    let (target, highest_seq, worker_claim) = match selected {
+    let (target, highest_seq, worker_fence) = match selected {
         StructuredStopTarget::Session { turn, highest_seq } => {
             let target = state.acp_supervisor.capture_retirement(id)?;
             let epoch = target
@@ -1807,6 +1813,7 @@ fn commit_structured_user_stop(
             runner,
             term_grace,
             profile_identity,
+            profile_retention,
         } => {
             profile_identity
                 .verify_storage(native.storage())
@@ -1820,7 +1827,11 @@ fn commit_structured_user_stop(
             let target = state
                 .acp_supervisor
                 .capture_worker_retirement(id, profile, runner, term_grace)?;
-            (target, None, Some(claim))
+            let fence = ExactWorkerStopFence {
+                _claim: claim,
+                _profile: profile_retention,
+            };
+            (target, None, Some(fence))
         }
     };
     let mut generation = None;
@@ -1864,7 +1875,7 @@ fn commit_structured_user_stop(
         generation,
         target,
         publication,
-        worker_claim,
+        worker_fence,
     })
 }
 
@@ -1874,13 +1885,12 @@ async fn finish_structured_user_stop(
     committed: StructuredStopCommit,
     initiator: Option<String>,
 ) -> Result<(), axum::response::Response> {
-    use crate::session::SessionStore;
     let StructuredStopCommit {
         native,
         generation,
         target,
         publication,
-        worker_claim,
+        worker_fence,
     } = committed;
     let retirement = state
         .acp_supervisor
@@ -1891,68 +1901,92 @@ async fn finish_structured_user_stop(
             initiator,
         )
         .await;
-    let released = if retirement.is_ok() {
-        let release_id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let lifecycle = native
-                .storage()
-                .acquire_instance_lifecycle_lock(&release_id)?;
-            native.storage().verify_bound_profile()?;
-            // A newer stop or explicit resume owns its own hook status files.
-            let rows = native.storage().load()?;
-            if let Some(row) = rows
-                .iter()
-                .find(|row| row.id == release_id && row.lifecycle_generation == generation)
-            {
-                crate::hooks::cleanup_hook_status_dir(&release_id);
-                if let Err(error) = crate::session::worktree_edit::stop_pinned_sandbox_container(row) {
-                    tracing::warn!(target: "containers.runtime", session = %release_id, %error, "sandbox container stop after structured stop failed");
-                }
-            }
-            native.release_lifecycle_reservation(
-                &release_id,
-                crate::session::LifecycleRelease::Reservation(LifecycleOperation::Stop),
-                generation,
-                Some(lifecycle),
-            )
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|result| result)
-    } else {
-        Ok(())
-    };
-    // A committed stop must still settle its captured runner when adoption fails.
-    publication.map_err(|error| structured_lifecycle_error(state, error))?;
     if let Err(error) = retirement {
         tracing::warn!(target: "http.api.sessions", session = %id, %error, "structured stop retirement unproven");
         let message = "The original structured worker is still stopping";
-        return Err(if worker_claim.is_some() {
-            crate::server::api::api_error_with_code_header(
+        if let Some(fence) = worker_fence {
+            if let Err(error) = publication {
+                tracing::warn!(target: "http.api.sessions", session = %id, %error, "pending Worker stop could not be published");
+            }
+            let pending = state.clone();
+            let id = id.to_owned();
+            // The reaper owns teardown. Reacquire Session locks only to finalize a proven stop.
+            state.runtime.work.spawn("acp.exact_stop_settlement", async move {
+                    let _fence = fence;
+                    let admission = async {
+                        target.wait_for_exact_settlement().await;
+                        let submission = pending.session_service.prompt_submission_for_session(&id).await?;
+                        let instance = pending.instance_lock(&id).await.lock_owned().await;
+                        Some((submission, instance))
+                    };
+                    let Some((_submission, _instance)) = (tokio::select! {
+                        biased;
+                        _ = pending.shutdown.cancelled() => None,
+                        guards = admission => guards,
+                    }) else {
+                        return;
+                    };
+                    if let Err(error) = release_structured_stop(native, id.clone(), generation).await {
+                    tracing::warn!(target: "http.api.sessions", session = %id, %error, "settled Worker stop could not release its reservation");
+                } else {
+                    clear_structured_stop_revival(&pending, &id, generation).await;
+                }
+            });
+            return Err(crate::server::api::api_error_with_code_header(
                 ApiErrorCode::AcpWorkerRetirementPending,
                 message,
-            )
-        } else {
-            api_error(StatusCode::CONFLICT, "teardown_pending", message)
-        });
-    }
-    released.map_err(|error| structured_lifecycle_error(state, error))?;
-    {
-        let _publication = state.publication.write().await;
-        if let Some(row) = state
-            .instances
-            .write()
-            .await
-            .iter_mut()
-            .find(|row| row.id == id && row.lifecycle_generation == generation)
-        {
-            row.plugin_revival_pending = false;
+            ));
         }
+        publication.map_err(|error| structured_lifecycle_error(state, error))?;
+        return Err(api_error(StatusCode::CONFLICT, "teardown_pending", message));
     }
+    let released = release_structured_stop(native, id.to_owned(), generation).await;
+    publication.map_err(|error| structured_lifecycle_error(state, error))?;
+    released.map_err(|error| structured_lifecycle_error(state, error))?;
+    clear_structured_stop_revival(state, id, generation).await;
     Ok(())
 }
 
-/// The caller retains profile, submission and instance exclusion.
+async fn release_structured_stop(
+    native: crate::server::session_store::NativeSessionStore,
+    id: String,
+    generation: u64,
+) -> anyhow::Result<()> {
+    use crate::session::SessionStore;
+    tokio::task::spawn_blocking(move || {
+        let lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
+        native.storage().verify_bound_profile()?;
+        let rows = native.storage().load()?;
+        if let Some(row) = rows.iter().find(|row| row.id == id && row.lifecycle_generation == generation) {
+            crate::hooks::cleanup_hook_status_dir(&id);
+            if let Err(error) = crate::session::worktree_edit::stop_pinned_sandbox_container(row) {
+                tracing::warn!(target: "containers.runtime", session = %id, %error, "sandbox container stop after structured stop failed");
+            }
+        }
+        native.release_lifecycle_reservation(
+            &id,
+            crate::session::LifecycleRelease::Reservation(LifecycleOperation::Stop),
+            generation,
+            Some(lifecycle),
+        )
+    })
+    .await?
+}
+
+async fn clear_structured_stop_revival(state: &AppState, id: &str, generation: u64) {
+    let _publication = state.publication.write().await;
+    if let Some(row) = state
+        .instances
+        .write()
+        .await
+        .iter_mut()
+        .find(|row| row.id == id && row.lifecycle_generation == generation)
+    {
+        row.plugin_revival_pending = false;
+    }
+}
+
+/// The caller retains submission and instance exclusion for the request.
 pub(crate) async fn stop_structured_with_commit(
     state: &Arc<AppState>,
     profile: String,
@@ -6490,17 +6524,17 @@ mod durable_stop_tests {
     #[serial_test::serial]
     async fn acp_stop_worker_refuses_a_recreated_profile_without_effect() -> anyhow::Result<()> {
         use crate::acp::runner_lifecycle::RunnerIdentity;
-        use crate::server::reload::ProfileIdentity;
 
         let (_guards, state, row) = conditional_stop_fixture().await;
         let (mut child, record) = live_runner(&row).await;
-        let storage = Storage::open_unwatched("default")?;
+        let bound = state.bind_profile_for_retirement("default".into()).await?;
         let source = crate::session::get_profile_dir_path("default")?;
         let original = source.with_file_name("original");
         let target = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&record),
             term_grace: std::time::Duration::ZERO,
-            profile_identity: ProfileIdentity::from_storage(&storage)?,
+            profile_identity: bound.identity,
+            profile_retention: bound.lane.read_owned().await,
         };
         std::fs::rename(&source, &original)?;
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
@@ -6555,6 +6589,58 @@ mod durable_stop_tests {
             LifecycleOperation::Stop,
             stopped.lifecycle_generation
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn exact_stop_reports_pending_even_when_commit_adoption_fails() -> anyhow::Result<()> {
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+        use crate::process::worker_registry::ScopeOwnership;
+
+        let (_guards, state, row) = conditional_stop_fixture().await;
+        let (_child, mut record) = live_runner(&row).await;
+        record.scope = ScopeOwnership::Unresolved;
+        worker_registry::save(&record)?;
+        let bound = state.bind_profile_for_retirement("default".into()).await?;
+        let target = StructuredStopTarget::Worker {
+            runner: RunnerIdentity::from_record(&record),
+            term_grace: std::time::Duration::ZERO,
+            profile_identity: bound.identity,
+            profile_retention: bound.lane.read_owned().await,
+        };
+        let commit_state = state.clone();
+        let id = row.id.clone();
+        let committed = tokio::task::spawn_blocking(move || {
+            let failing_state = commit_state.clone();
+            crate::server::session_store::before_next_adoption_for_test(move || {
+                failing_state
+                    .canonical_metadata
+                    .blocking_write()
+                    .profiles
+                    .clear();
+            });
+            commit_structured_user_stop(commit_state, "default", &id, target)
+        })
+        .await??;
+        assert!(committed
+            .publication
+            .as_ref()
+            .is_err_and(|e| e.is::<crate::session::SessionCommitApplied>()));
+
+        let response = finish_structured_user_stop(&state, &row.id, committed, None)
+            .await
+            .expect_err("retirement is still unproven");
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "acp_worker_retirement_pending"
+        );
+        assert_eq!(
+            Storage::open_unwatched("default")?.load()?[0].status,
+            Status::Stopped
+        );
+        state.shutdown.cancel();
+        state.runtime.work.drain().await;
         Ok(())
     }
 
@@ -6701,6 +6787,11 @@ mod durable_stop_tests {
         let (_guards, state, row) = conditional_stop_fixture().await;
         let (_child, record) = live_runner(&row).await;
         let runner = RunnerIdentity::from_record(&record);
+        let bound = state
+            .bind_profile_for_retirement("default".into())
+            .await
+            .unwrap();
+        let profile_retention = bound.lane.read_owned().await;
         let committed = tokio::task::spawn_blocking({
             let state = state.clone();
             let id = row.id.clone();
@@ -6712,10 +6803,8 @@ mod durable_stop_tests {
                     StructuredStopTarget::Worker {
                         runner,
                         term_grace: std::time::Duration::ZERO,
-                        profile_identity: crate::server::reload::ProfileIdentity::from_storage(
-                            &Storage::open_unwatched("default").unwrap(),
-                        )
-                        .unwrap(),
+                        profile_identity: bound.identity,
+                        profile_retention,
                     },
                 )
             }

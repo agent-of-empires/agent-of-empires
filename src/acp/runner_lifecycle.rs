@@ -2007,12 +2007,11 @@ pub mod test_support {
             self.releases.lock().unwrap().clone()
         }
 
-        #[cfg(test)]
-        pub(crate) fn fail_scope(&self, unit: &str) {
+        pub fn fail_scope(&self, unit: &str) {
             self.failed_scopes.lock().unwrap().insert(unit.to_owned());
         }
-        #[cfg(test)]
-        pub(crate) fn exit_scope(&self, unit: &str) {
+
+        pub fn exit_scope(&self, unit: &str) {
             self.failed_scopes.lock().unwrap().remove(unit);
         }
         #[cfg(test)]

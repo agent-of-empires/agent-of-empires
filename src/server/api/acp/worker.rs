@@ -1127,10 +1127,10 @@ async fn stop_acp_worker_inner(
         }
     };
     drop(_namespace);
-    let _retention = tokio::select! {
+    let profile_retention = tokio::select! {
         biased;
         _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        guard = bound.lane.read() => guard,
+        guard = bound.lane.read_owned() => guard,
     };
 
     let Some(_submission) = state
@@ -1160,6 +1160,7 @@ async fn stop_acp_worker_inner(
         runner,
         term_grace: Duration::from_secs(body.timeout_secs),
         profile_identity: bound.identity,
+        profile_retention,
     };
     match stop_structured_with_commit(&state, profile, &id, selected, None).await {
         Ok(()) => Json(StopAcpWorkerReceipt::Stopped {
@@ -1920,13 +1921,15 @@ mod tests {
         let mut replacement = live_stop_runner(&row).await;
         let record_path = worker_registry::record_path(&row.id).unwrap();
         let bytes = std::fs::read(&record_path).unwrap();
+        let bound = state
+            .bind_profile_for_retirement(row.source_profile.clone())
+            .await
+            .unwrap();
         let selected = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&original),
             term_grace: std::time::Duration::ZERO,
-            profile_identity: crate::server::reload::ProfileIdentity::from_storage(
-                &Storage::open_unwatched(&row.source_profile).unwrap(),
-            )
-            .unwrap(),
+            profile_identity: bound.identity,
+            profile_retention: bound.lane.read_owned().await,
         };
         let refused = stop_structured_with_commit(
             &state,

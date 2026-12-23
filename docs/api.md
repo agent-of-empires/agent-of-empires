@@ -1922,6 +1922,12 @@ A prompt that needed no start, because the worker was running when the Daemon ch
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
 
+`POST /api/sessions/{id}/acp/stop-worker` selects the exact Worker.
+`409 acp_worker_retirement_pending` confirms a durable stop but not retirement,
+even if publishing the new Session state also failed. While the Daemon settles
+that Worker, renaming or deleting its Profile waits without blocking requests on
+other Profiles. Check the original Worker's state before retrying.
+
 ## Held and scheduled structured prompts
 
 `GET /api/sessions/{id}/acp/scheduled-prompts` lists a session's saved text prompts.
