@@ -809,6 +809,7 @@ impl TranscriptModel {
                 diffs,
                 parent_tool_call_id,
                 tool_presentation,
+                output_redacted,
             } => {
                 let parent = parent_tool_call_id.as_deref();
                 let adopted = parent.is_some_and(|p| self.adopt_tool_parent(tool_call_id, p));
@@ -821,6 +822,7 @@ impl TranscriptModel {
                         // A non-empty diff list replaces wholesale; none or empty keeps earlier diffs.
                         diffs: diffs.as_deref().filter(|d| !d.is_empty()),
                         presentation: tool_presentation.as_ref(),
+                        output_redacted: *output_redacted,
                     },
                     *started_at,
                 );
@@ -1132,6 +1134,7 @@ impl TranscriptModel {
             }
             tool.tool_presentation =
                 ToolPresentation::merged(update.presentation, tool.tool_presentation.as_ref());
+            tool.output_redacted = update.output_redacted.or(tool.output_redacted);
         }
         vec![patch(row)]
     }
@@ -1168,7 +1171,7 @@ impl TranscriptModel {
             memory_recall: None,
             tool_presentation: update.presentation.cloned(),
             diffs: update.diffs.map(<[_]>::to_vec).unwrap_or_default(),
-            output_redacted: None,
+            output_redacted: update.output_redacted,
         };
         vec![self.append(tool_start_row(tool))]
     }
@@ -1723,6 +1726,7 @@ struct ToolUpdate<'a> {
     prompt: Option<&'a str>,
     diffs: Option<&'a [DiffPreview]>,
     presentation: Option<&'a ToolPresentation>,
+    output_redacted: Option<bool>,
 }
 
 #[cfg(test)]
@@ -1916,6 +1920,7 @@ mod tests {
             diffs,
             parent_tool_call_id: None,
             tool_presentation: None,
+            output_redacted: None,
         }
     }
 
@@ -1957,6 +1962,7 @@ mod tests {
             diffs: None,
             parent_tool_call_id: Some("p1".into()),
             tool_presentation: None,
+            output_redacted: None,
         };
         let deltas = m.apply_event(1, &event);
         let parent_of = |r: &TranscriptRow| r.tool.as_ref().unwrap().parent_tool_call_id.clone();
@@ -2178,6 +2184,7 @@ mod tests {
                 diffs: None,
                 parent_tool_call_id: None,
                 tool_presentation: None,
+                output_redacted: None,
             }),
             vec![
                 caps.clone(),

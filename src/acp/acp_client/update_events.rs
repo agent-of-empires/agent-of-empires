@@ -703,6 +703,7 @@ pub(super) fn map_update_to_events(
                     diffs: new_diffs,
                     parent_tool_call_id: None,
                     tool_presentation: new_presentation,
+                    output_redacted: None,
                 });
             }
             if completed {

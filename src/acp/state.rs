@@ -1166,6 +1166,9 @@ pub enum Event {
         /// A header the agent profile builds once the call's input arrives.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_presentation: Option<ToolPresentation>,
+        /// A repeated `tool_call` for a call already completed, which must not start it again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_redacted: Option<bool>,
     },
     ApprovalRequested {
         approval: Approval,
@@ -1642,6 +1645,7 @@ impl AcpState {
                 diffs,
                 parent_tool_call_id,
                 tool_presentation,
+                output_redacted: _,
             } => {
                 if let Some(tool) = self
                     .in_flight_tool
@@ -3345,6 +3349,7 @@ mod tests {
             diffs: None,
             parent_tool_call_id: None,
             tool_presentation: None,
+            output_redacted: None,
         };
         assert!(
             !applied([compact_tool(), retitle, tool_done("tc-compact", false)]).compacting,

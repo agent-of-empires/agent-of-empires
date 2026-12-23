@@ -29,8 +29,9 @@ use crate::acp::acp_client::rate_limit::{
 use crate::acp::acp_client::session_identity::{Admitted, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
 use crate::acp::acp_client::tool_context::{
-    apply_restored_presentation, restore_presentation, restore_wake_tool_title, shell_command,
-    update_tool_context_cache, ToolCallContextCache, ToolContextCache,
+    apply_restored_presentation, fold_reemit_of_completed_call, restore_presentation,
+    restore_wake_tool_title, shell_command, update_tool_context_cache, ToolCallContextCache,
+    ToolContextCache,
 };
 use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
 use crate::acp::acp_client::turns::TurnTracker;
@@ -672,6 +673,11 @@ impl Shared {
             ));
         }
         apply_restored_presentation(&mut events, restored_presentation);
+        fold_reemit_of_completed_call(
+            &self.tool_context_cache,
+            &update_for_tool_context,
+            &mut events,
+        );
         // The event log is seeded from a conversation that predates it. The replay may
         // outlast the reply, so this holds until the first local prompt.
         if self.seed_user_replay.load(Ordering::Relaxed) {
