@@ -31,7 +31,7 @@ use crate::daemon::SessionResponse;
 use crate::session::SessionScope;
 
 mod control;
-mod reach;
+pub(in crate::server) mod reach;
 pub(crate) mod relink;
 pub(crate) mod requests;
 mod scope;
