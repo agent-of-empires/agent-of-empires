@@ -22,7 +22,7 @@ interface Props {
   onToggle: (enabled: boolean) => void;
   onCheckUpdate: () => void;
   onUpdate: () => void;
-  onUninstall: () => void;
+  onUninstall: (opener: HTMLElement) => void;
   onOpenDetail: () => void;
 }
 
@@ -144,7 +144,7 @@ export function PluginPage({
           <button
             type="button"
             className={BUTTON_DANGER_GHOST_SM}
-            onClick={onUninstall}
+            onClick={(e) => onUninstall(e.currentTarget)}
             data-testid={`plugin-uninstall-${plugin.id}`}
           >
             Uninstall {plugin.name}
