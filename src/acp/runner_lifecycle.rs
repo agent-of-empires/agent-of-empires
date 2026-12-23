@@ -183,6 +183,7 @@ struct Construction {
     /// Prompts a restart hands to this launch's session.
     carried_prompts: Mutex<Option<crate::acp::acp_client::CarriedPrompts>>,
     retirement: crate::acp::supervisor::RetirementResources,
+    exact_stop: Mutex<Option<ExactStop>>,
     previous_runner: Mutex<Option<RunnerIdentity>>,
     retire_previous: std::sync::atomic::AtomicBool,
     spawn_attestor:
@@ -214,6 +215,7 @@ impl Default for Construction {
             stop_completion: Mutex::default(),
             carried_prompts: Mutex::default(),
             retirement: crate::acp::supervisor::RetirementResources::default(),
+            exact_stop: Mutex::default(),
             previous_runner: Mutex::default(),
             retire_previous: std::sync::atomic::AtomicBool::new(false),
             spawn_attestor: Mutex::default(),
@@ -223,6 +225,36 @@ impl Default for Construction {
             admissions: std::sync::atomic::AtomicU64::new(0),
             unsettled_admissions: std::sync::atomic::AtomicU64::new(0),
             defers_rate_limit_rejection: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+struct ExactStop {
+    runner: RunnerIdentity,
+    grace: Duration,
+    term_sent_at: Option<tokio::time::Instant>,
+    driver_active: bool,
+}
+
+impl Construction {
+    fn exact_stop(&self) -> std::sync::MutexGuard<'_, Option<ExactStop>> {
+        self.exact_stop.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stop_driver_active(&self) -> bool {
+        self.exact_stop()
+            .as_ref()
+            .is_some_and(|stop| stop.driver_active)
+    }
+}
+
+/// Losing a driver leaves the runner's TERM timing available to the reaper.
+pub(crate) struct StopDriver(Arc<Construction>);
+
+impl Drop for StopDriver {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.exact_stop().as_mut() {
+            stop.driver_active = false;
         }
     }
 }
@@ -327,6 +359,43 @@ impl Lease {
         self.construction
             .retirement_authorized
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn drive_stop(&self, runner: RunnerIdentity, grace: Duration) -> StopDriver {
+        *self.construction.exact_stop() = Some(ExactStop {
+            runner,
+            grace,
+            term_sent_at: None,
+            driver_active: true,
+        });
+        StopDriver(Arc::clone(&self.construction))
+    }
+
+    pub(crate) fn resume_stop_driver(&self) -> Option<StopDriver> {
+        self.construction.exact_stop().as_mut()?.driver_active = true;
+        Some(StopDriver(Arc::clone(&self.construction)))
+    }
+
+    pub(crate) fn stop_term_timing(
+        &self,
+        runner: RunnerIdentity,
+    ) -> Option<(Duration, Option<tokio::time::Instant>)> {
+        self.construction
+            .exact_stop()
+            .as_ref()
+            .filter(|stop| stop.runner == runner)
+            .map(|stop| (stop.grace, stop.term_sent_at))
+    }
+
+    pub(crate) fn note_stop_term_sent(&self, runner: RunnerIdentity) {
+        if let Some(stop) = self
+            .construction
+            .exact_stop()
+            .as_mut()
+            .filter(|stop| stop.runner == runner)
+        {
+            stop.term_sent_at = Some(tokio::time::Instant::now());
+        }
     }
 
     pub fn retirement(&self) -> &crate::acp::supervisor::RetirementResources {
@@ -886,7 +955,8 @@ pub trait ProcessControl: Send + Sync + 'static {
     fn is_alive(&self, identity: RunnerIdentity) -> bool;
     /// Snapshots the runner's descendants before anything can reparent them.
     fn capture_stop(&self, _identity: RunnerIdentity) {}
-    fn terminate_group(&self, identity: RunnerIdentity);
+    /// Whether TERM completed without a signalling error.
+    fn terminate_group(&self, identity: RunnerIdentity) -> bool;
     fn kill_group(&self, identity: RunnerIdentity);
     fn forget(&self, identity: RunnerIdentity);
     /// Retire only captured scopes and prove them empty; failure retains the lease.
@@ -949,9 +1019,13 @@ impl ProcessControl for SystemProcessControl {
         });
     }
 
-    fn terminate_group(&self, identity: RunnerIdentity) {
-        if let Err(error) = self.with_guard(identity, |guard| guard.signal_stop(libc::SIGTERM)) {
-            tracing::warn!(pid = identity.pid, %error, "runner termination unproven");
+    fn terminate_group(&self, identity: RunnerIdentity) -> bool {
+        match self.with_guard(identity, |guard| guard.signal_stop(libc::SIGTERM)) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(pid = identity.pid, %error, "runner termination unproven");
+                false
+            }
         }
     }
 
@@ -1625,6 +1699,9 @@ impl LifecycleTable {
         orphaned_after: Duration,
     ) -> Option<RetryClaim> {
         let entry = self.entries.get_mut(session_id)?;
+        if entry.construction.stop_driver_active() {
+            return None;
+        }
         let (identity, attempts) = match entry.phase {
             Phase::TeardownRetry { identity, attempts } => (identity, attempts),
             Phase::Stopping { attempts, since } if since.elapsed() >= orphaned_after => {
@@ -1649,10 +1726,13 @@ impl LifecycleTable {
     pub fn retry_ids_after(&self, orphaned_after: Duration) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|(_, e)| match e.phase {
-                Phase::TeardownRetry { .. } => true,
-                Phase::Stopping { since, .. } => since.elapsed() >= orphaned_after,
-                _ => false,
+            .filter(|(_, e)| {
+                let ready = match e.phase {
+                    Phase::TeardownRetry { .. } => true,
+                    Phase::Stopping { since, .. } => since.elapsed() >= orphaned_after,
+                    _ => false,
+                };
+                ready && !e.construction.stop_driver_active()
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -1848,6 +1928,7 @@ pub mod test_support {
         alive: Mutex<HashSet<u32>>,
         /// Pids that ignore SIGTERM and SIGKILL.
         immortal: Mutex<HashSet<u32>>,
+        failed_term: Mutex<HashSet<u32>>,
         signals: Mutex<Vec<(u32, &'static str)>>,
         terminated: tokio::sync::Notify,
         /// Each scope release, with the session's phase at that moment.
@@ -1868,6 +1949,11 @@ pub mod test_support {
             self.alive(pid);
             self.immortal.lock().unwrap().insert(pid);
             self
+        }
+
+        #[cfg(test)]
+        pub(crate) fn fail_next_term(&self, pid: u32) {
+            self.failed_term.lock().unwrap().insert(pid);
         }
 
         /// Let an immortal process finally exit.
@@ -1925,13 +2011,15 @@ pub mod test_support {
             self.alive.lock().unwrap().contains(&identity.pid)
         }
 
-        fn terminate_group(&self, identity: RunnerIdentity) {
+        fn terminate_group(&self, identity: RunnerIdentity) -> bool {
             let pid = identity.pid;
             self.signals.lock().unwrap().push((pid, "TERM"));
-            if !self.immortal.lock().unwrap().contains(&pid) {
+            let sent = !self.failed_term.lock().unwrap().remove(&pid);
+            if sent && !self.immortal.lock().unwrap().contains(&pid) {
                 self.alive.lock().unwrap().remove(&pid);
             }
             self.terminated.notify_one();
+            sent
         }
 
         fn kill_group(&self, identity: RunnerIdentity) {
@@ -2536,7 +2624,12 @@ mod tests {
             table.claim_retry(ID, grace).is_none(),
             "a claimed retry is Stopping until it goes stale"
         );
+        let driver = claim.lease.drive_stop(identity(9, 1), grace);
         table.age_stopping(ID, grace);
+        assert!(table.retry_ids_after(grace).is_empty());
+        assert!(table.claim_retry(ID, grace).is_none());
+        drop(driver);
+        assert_eq!(table.retry_ids_after(grace), [ID]);
         let orphan = table.claim_retry(ID, grace).unwrap();
         assert_eq!(
             orphan.identity, None,

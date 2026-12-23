@@ -317,6 +317,11 @@ fn disclose(
                 .as_deref()
                 .unwrap_or("No launch command declared"),
         );
+        if let Some(line) =
+            crate::plugin::agent_integration::host_terminal_consent_line(id, integration)
+        {
+            println!("{line}");
+        }
         if let Some(line) = integration
             .launch
             .as_ref()

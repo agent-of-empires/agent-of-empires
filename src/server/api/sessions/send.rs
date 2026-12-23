@@ -19,6 +19,7 @@ fn default_revive() -> bool {
 }
 
 /// Terminal delivery failures shared by HTTP and plugin callers.
+#[derive(Debug)]
 pub(crate) enum SendKeysError {
     NotFound,
     NotRunning,

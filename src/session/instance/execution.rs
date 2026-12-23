@@ -2162,6 +2162,86 @@ impl Instance {
         self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent), None)
     }
 
+    pub(super) fn resolve_host_terminal_takeover(&self) -> Result<Option<NativeExecution>> {
+        let Some(provider) = crate::plugin::bundled_agents::host_terminal_provider(&self.tool)
+        else {
+            return Ok(None);
+        };
+        let owned = self.host_terminal_takeover_owner.as_deref() == Some(provider);
+        let target = self.conversation_target();
+        if self.is_sandboxed()
+            || self.is_structured()
+            || (self.capture_started_at.is_some() && !owned)
+            || !self.command.is_empty()
+            || !self.detect_as.is_empty()
+            || (target.is_some()
+                && (!owned || !matches!(self.resume_intent, ResumeIntent::Default)))
+            || self.terminal_handoff.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(declared) = crate::plugin::agent_integration::host_terminal_takeover(
+            crate::plugin::registry(),
+            &self.tool,
+        ) else {
+            return Ok(None);
+        };
+        if self.prime_agent_requests_unmanaged_launch() {
+            return Ok(None);
+        }
+        let config = crate::session::config::repo_config::resolve_config_with_repo(
+            &self.effective_profile(),
+            self.repo_config_path(),
+        )?;
+        if [
+            &config.session.agent_command_override,
+            &config.session.custom_agents,
+        ]
+        .into_iter()
+        .any(|commands| {
+            commands
+                .get(&self.tool)
+                .is_some_and(|command| !command.trim().is_empty())
+        }) {
+            return Ok(None);
+        }
+        let entry = declared.contribution();
+        let launch = entry
+            .launch
+            .as_ref()
+            .expect("selected host Terminal declaration");
+        anyhow::ensure!(
+            entry.detection.is_none()
+                && launch.ready_markers.is_empty()
+                && launch.blocked_markers.is_empty()
+                && launch.send_keys_enter_delay_ms.is_none(),
+            "a Prime host Terminal takeover cannot replace native pane detection or input readiness"
+        );
+        if launch.managed_argv.is_some() && !self.extra_args.is_empty() {
+            let native = crate::agents::get_agent(&self.tool).expect("host Terminal fallback");
+            self.managed_user_argv(native)
+                .context("saved launch arguments must remain usable by native Prime")?;
+        }
+        let selected = entry.command.as_deref();
+        let execution = declared
+            .with_definition(|agent| {
+                anyhow::ensure!(
+                    self.launch_invokes_agent_directly_from(agent, selected),
+                    "a host Terminal takeover requires its declared direct executable"
+                );
+                self.resolve_native_execution_for(
+                    target,
+                    &config,
+                    agent,
+                    NativeAgent::Declared(declared.clone()),
+                    selected,
+                )
+            })
+            .context("invalid host Terminal takeover declaration")?
+            .context("could not prepare the host Terminal takeover")?;
+        Ok(Some(execution))
+    }
+
     fn resolve_native_execution_for(
         &self,
         target: Option<(&str, Option<&ConversationBinding>, bool)>,
@@ -2178,6 +2258,11 @@ impl Instance {
         let parsed =
             super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
                 .context("native program is missing")?;
+        if selected_command.is_some()
+            && agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::PrimeAgent)
+        {
+            super::prime_capture::validate_prime_takeover_namespace(&parsed, agent.launch_env)?;
+        }
         inputs.environment.extend(parsed.assignments);
         anyhow::ensure!(
             inputs.container.as_ref().is_none_or(|container| {
@@ -2486,7 +2571,7 @@ impl Instance {
                     .unwrap_or_else(|| home.join(".prime/agent")));
                 let root = inputs.canonical_path(&root)?;
                 routing.push(("PRIME_AGENT_CODING_AGENT_DIR".into(), Some(root.to_str().context("Prime store is not UTF-8")?.into())));
-                let plan = self.prime_agent_launch_plan_from_inputs(&inputs, &root, &home)?;
+                let plan = self.prime_agent_launch_plan_from_inputs(&inputs, &root, &home, selected_command)?;
                 configuration.push(root.clone());
                 namespace_arguments.extend([
                     "--cwd".into(), plan.container_cwd.clone(),
@@ -4673,7 +4758,7 @@ sandbox = "pane_scoped"
 
     /// Installs an OMP-backed declaration for `example-helper` in the isolated
     /// app directory, so the global registry resolves it.
-    fn install_declared_omp_plugin() {
+    fn install_declared_omp_plugin(command: &str) {
         let manifest = r#"
 id = "acme.capture"
 name = "Capture"
@@ -4689,10 +4774,14 @@ flag = "--continue"
 backend = "omp"
 host = "pane_scoped"
 sandbox = "unsupported"
-"#;
+"#
+        .replace(
+            r#"command = "example-helper""#,
+            &format!("command = {command:?}"),
+        );
         let dir = crate::plugin::plugins_dir().unwrap().join("acme.capture");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
         crate::session::update_config(|config| {
             config.plugins.insert(
                 "acme.capture".into(),
@@ -4736,8 +4825,6 @@ sandbox = "unsupported"
             state.has_acknowledged_agent_hooks = true;
         })
         .unwrap();
-        install_declared_omp_plugin();
-
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
         let sid = "11111111-2222-4333-8444-555555555555";
@@ -4749,11 +4836,11 @@ sandbox = "unsupported"
 
         let mut instance = Instance::new("declared-recovery", project.to_str().unwrap());
         instance.tool = "example-helper".into();
-        instance.command = "example-helper".into();
-        instance.extra_args = format!(
-            "--session-dir {}",
+        instance.command = format!(
+            "example-helper --session-dir {}",
             crate::session::environment::shell_escape(store.to_str().unwrap())
         );
+        install_declared_omp_plugin(&instance.command);
 
         let binding = instance
             .asserted_resume_binding(sid, Some(&transcript))
