@@ -446,7 +446,16 @@ pub(crate) struct ContentSeed<'a> {
     container_workdir: &'a str,
 }
 
-impl ContentSeed<'_> {
+impl<'a> ContentSeed<'a> {
+    #[cfg(test)]
+    pub(crate) fn fresh_for_test(source: &'a Path) -> Self {
+        Self {
+            source,
+            stopped_original: false,
+            resumes: &[],
+            container_workdir: "",
+        }
+    }
     pub(crate) fn path(&self) -> &Path {
         self.source
     }
