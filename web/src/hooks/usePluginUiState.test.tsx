@@ -177,4 +177,27 @@ describe("usePluginUiState generation", () => {
     expect(seen.filter((status, i) => status === "loading" && seen[i - 1] !== "loading")).toHaveLength(extraLoads);
     expect(seen.at(-1) ?? "ready").toBe("ready");
   });
+
+  it("loads an open pane once per restart, whichever poll shows it first", async () => {
+    fetchMock.mockResolvedValue(revised({ "acme.kit": { s1: 3 } }));
+    const paneMock = vi.mocked(fetchPluginPane).mockResolvedValue({ title: "Pane" });
+    const entry = { plugin_id: "acme.kit", id: "p", session_id: "s1", slot: "pane", payload: {}, lazy: true };
+    renderHook(() => useLazyPane(entry as PluginUiEntry), { wrapper: PluginUiProvider });
+    await tick(0);
+    for (const [pluginPollFirst, revision] of [
+      [true, 2],
+      [true, 1],
+      [false, 0],
+      [false, 0],
+    ] as const) {
+      paneMock.mockClear();
+      if (!pluginPollFirst) act(() => noteDaemonChanged());
+      fetchMock.mockResolvedValue(revised({ "acme.kit": { s1: revision } }));
+      await tick(3000);
+      if (pluginPollFirst) act(() => noteDaemonChanged());
+      await tick(3000);
+      await tick(3000);
+      expect(paneMock, `revision ${revision}`).toHaveBeenCalledOnce();
+    }
+  });
 });

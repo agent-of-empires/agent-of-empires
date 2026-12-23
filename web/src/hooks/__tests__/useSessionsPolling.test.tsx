@@ -111,15 +111,44 @@ describe("useSessions polling", () => {
     { name: "no read failed", failures: 0, signals: [] },
     { name: "the second try hid the failed read", failures: 1, signals: [true] },
     { name: "the Daemon was reported down", failures: 2, signals: [false, true] },
-  ])("the first epoch counts as a possible restart only after a failed read: $name", async ({ failures, signals }) => {
+    { name: "the failed read was refused for sign-in", failures: 1, refused: true, signals: [] },
+  ])(
+    "the first epoch counts as a possible restart only after a failed read: $name",
+    async ({ failures, refused, signals }) => {
+      const seen: boolean[] = [];
+      onTestFinished(onDaemonChanged((restarted) => seen.push(restarted)));
+      for (let i = 0; i < failures; i++) {
+        vi.mocked(fetchSessions).mockImplementationOnce(async (signal) => {
+          if (refused) noteAuthRejection(signal);
+          return null;
+        });
+      }
+      vi.mocked(fetchSessions).mockResolvedValue(envelope(["a"]));
+      const { result } = renderHook(() => useSessions());
+      await settle();
+      await settle(GAP);
+      await settle(GAP);
+      expect(ids(result)).toEqual(["a"]);
+      expect(seen).toEqual(signals);
+    },
+  );
+
+  it.each([
+    { name: "a redial that drops a hanging first read", redial: true, signals: [] },
+    { name: "a first read that hangs until its deadline", redial: false, signals: [false, true] },
+  ])("$name reports a possible restart only when the read failed", async ({ redial, signals }) => {
     const seen: boolean[] = [];
     onTestFinished(onDaemonChanged((restarted) => seen.push(restarted)));
-    for (let i = 0; i < failures; i++) vi.mocked(fetchSessions).mockResolvedValueOnce(null);
-    vi.mocked(fetchSessions).mockResolvedValue(envelope(["a"]));
+    vi.mocked(fetchSessions)
+      .mockImplementationOnce(
+        (signal) => new Promise((resolve) => signal!.addEventListener("abort", () => resolve(null), { once: true })),
+      )
+      .mockResolvedValue(envelope(["a"]));
     const { result } = renderHook(() => useSessions());
     await settle();
-    await settle(GAP);
-    await settle(GAP);
+    if (redial) act(() => void window.dispatchEvent(new Event("online")));
+    await settle(redial ? 0 : DEADLINE + GAP);
+    expect(vi.mocked(fetchSessions).mock.calls[0]![0]!.aborted).toBe(true);
     expect(ids(result)).toEqual(["a"]);
     expect(seen).toEqual(signals);
   });
