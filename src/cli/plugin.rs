@@ -295,6 +295,9 @@ fn disclose(
     println!("Plugin {id}:");
     for capability in capabilities {
         println!("  capability: {capability}");
+        if let Some(note) = crate::plugin::install::capability_note(capability) {
+            println!("    {note}");
+        }
     }
     for item in ui {
         println!("  UI: {} ({})", item.slot, item.id);
@@ -875,7 +878,7 @@ mod tests {
             refusal.chain().next().unwrap().downcast_ref::<HttpError>(),
             Some(HttpError::PluginAlreadyInstalled)
         ));
-        let unknown = submission(Err(HttpError::PluginPreviewFailed))
+        let unknown = submission(Err(HttpError::PluginPreviewFailed(String::new())))
             .err()
             .unwrap();
         assert!(unknown

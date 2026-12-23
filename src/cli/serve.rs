@@ -4583,6 +4583,7 @@ mod tests {
                             ),
                             capabilities: vec![],
                             env_policy: None,
+                            takeover_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()

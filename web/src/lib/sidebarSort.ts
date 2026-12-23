@@ -290,6 +290,15 @@ export function sessionNeedsAttention(
   );
 }
 
+/** Needs you outside the Hidden section: what the needs-you badges and the Needs you filter count. */
+export function sessionNeedsYou(
+  s: SessionResponse,
+  pluginAttention?: ReadonlySet<string>,
+  unreadCounts = false,
+): boolean {
+  return s.hidden !== true && sessionNeedsAttention(s, pluginAttention, unreadCounts);
+}
+
 export function workspaceAttentionCount(
   ws: Workspace,
   pluginAttention?: ReadonlySet<string>,

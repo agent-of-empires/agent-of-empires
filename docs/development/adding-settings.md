@@ -30,7 +30,7 @@ A new section struct is not the one-edit case: add it to `build_schema` in `sett
 | `optional_text` | `Option<String>` | text input that clears to unset |
 | `number` | integer | number input (`min` / `max`) |
 | `slider` | integer | slider (`min` / `max` / `step`) |
-| `select` | string enum | dropdown (`options = "value:Label,..."`) |
+| `select` | string enum | dropdown (`options = "value:Label,..."`; `value:Label:Description` adds a per-option description, no commas) |
 | `list` | `Vec<String>` | add/remove list |
 | `custom:<id>` | anything | a bespoke control, see below |
 
@@ -41,6 +41,8 @@ Beyond `label`, `desc` (defaults to the doc comment), `widget`, `options`, `min`
 - `summary`: one short line for users, served as `summary` from `GET /api/settings/schema` (omitted when unset). The web dashboard shows it under the label as the row's plain line, and a row without one shows only its label and key. The terminal app still shows the `description`. The doc comment stays the `description`, written for developers and the docs site. Write the label in sentence case with glossary terms ("Agent", "Session", "Structured view"), and the summary as what the setting does for the user, not how it is implemented.
 
 - `web_tab`: a shared page id that overrides the section's page in the TUI, web settings search and the command palette (for example `web_tab = "panels"`). The settings view moves a field's control too: to Layout for `panels` or `layout`, from any section, to Web terminal for `terminal`, for `web` fields only, to Worktrees for `worktrees`, for `session` fields only, and to Idle & sleep for `idle-and-sleep`, for `session` and `acp` fields only; any other tab still renders its fixed sections. An unknown id falls back to the section's tab.
+
+- `unit`, `zero` and `on_default` (number fields only): `unit` names what the value is stored in (`seconds`, `minutes`, `mib`, `percent`, or a count such as `columns`, `rows`, `events`, `processes`, `sessions`, `files`, `lines`); the terminal app shows it after the value, and the web dashboard may show time and sizes in a larger unit but saves in this one. `zero` says what a stored 0 means when it is not an amount (`off`, `unlimited`, `forever`, `default`), so a client can offer a switch for it instead of explaining 0 in the summary; leave it out where 0 is an ordinary amount. `on_default` is the value a client fills in when the user leaves 0, required when the declared default is 0. A registry test in `registry.rs` lists every field that carries these.
 
 - `validate`: the server-authoritative check (`range:MIN[:MAX]`, `nonempty`, `memory_limit`, `volume_list`, `env_list`, `port_mapping_list`, `volume_ignore_list`, `capability_list`, `security_opt_list`, `network`, `systemd_slice`, `string_set`). `string_set` is for a list whose order has no meaning: a save may also send `{"add": [...], "remove": [...]}`, which the Daemon applies to the saved list. If none fits, add a `ValidationKind` variant and a `validate=` keyword; that one rule drives both the client UX validator and the server gate.
 - `web`: `elevation:<reason>` (passphrase step-up to save from the web) or `local_only:<reason>` (a host-execution surface the server rejects and the dashboard never renders, such as a binary path or command argv). Omit for a plain allow.

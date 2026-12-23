@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, Columns2, ExternalLink, Maximize2, Minimize2, Rows2, X } from "lucide-react";
 import { mintPluginPageTicket } from "../../lib/api";
@@ -18,6 +18,9 @@ import {
 import { ErrorCount } from "../ErrorBar";
 import { PageTabs } from "./PageTabs";
 import { runCall, type MenuArgs, type PageHost } from "./pageBridgeCalls";
+import { DictationNotices } from "../Dictation";
+import { PageDictation } from "./PageDictation";
+import { usePageSpeech } from "./usePageSpeech";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages } from "../../lib/pluginUiContext";
@@ -93,6 +96,11 @@ function loadSplit(side: SplitSide): number {
   return Number.isFinite(saved) ? clampSplit(saved) : DEFAULT_SPLIT;
 }
 
+const onFullscreen = (changed: () => void) => {
+  document.addEventListener("fullscreenchange", changed);
+  return () => document.removeEventListener("fullscreenchange", changed);
+};
+
 /** By route, not just id, so a session the dashboard has not loaded, such as one in Trash, still opens. */
 function navigateToSession(id: string) {
   requestOpenSession(id, `/session/${encodeURIComponent(id)}`);
@@ -113,9 +121,10 @@ interface PageContext {
   link: string | null;
   webLinks: boolean;
   webImages: boolean;
+  speech: boolean;
 }
 
-/** The `context` push: sent after `ready`, and again when `readOnly`, `cityhall` or `pageUpdated` changes. */
+/** The `context` push: sent after `ready`, and again when `readOnly`, `cityhall`, `pageUpdated` or `speech` changes. */
 function contextPush(context: PageContext) {
   return bridgePush("context", {
     ...context,
@@ -133,7 +142,7 @@ function pushChangedModes(
   pushed: { current: string | null },
   context: PageContext,
 ) {
-  const modes = `${context.readOnly}:${context.cityhall}:${context.pageUpdated}`;
+  const modes = `${context.readOnly}:${context.cityhall}:${context.pageUpdated}:${context.speech}`;
   if (!port.current || pushed.current === modes) return;
   pushed.current = modes;
   port.current.postMessage(contextPush(context));
@@ -232,6 +241,8 @@ export function PluginPageView({
     webLinks: boolean;
     /** Read with the revision: an open document keeps the policy it loaded with. */
     webImages: boolean;
+    /** Whether the plugin had `speech.input` then: an older document does not gain it. */
+    speech: boolean;
     refused?: boolean;
   } | null>(null);
   const [lost, setLost] = useState(false);
@@ -256,6 +267,9 @@ export function PluginPageView({
   const webLinks = ticket?.webLinks ?? false;
   const loadsImages = page?.web_images ?? false;
   const webImages = ticket?.webImages ?? false;
+  const mayDictate = page?.capabilities.includes("speech.input") ?? false;
+  // Withdrawn for good from this document: a later grant waits for its reload.
+  if (ticket?.speech && !mayDictate) setMinted({ ...ticket, speech: false });
   // A withdrawn permission ends with its document; a new one waits for the page's own reload.
   if ((webLinks && !opensLinks) || (webImages && !loadsImages)) setAttempt(attempt + 1);
   const frameNonce = ticket?.nonce ?? null;
@@ -264,7 +278,9 @@ export function PluginPageView({
   const revision = page?.revision;
   // Without a revision the file could not be read, or the Daemon is an older one.
   const newFile = !!ticket?.revision && !!revision && ticket.revision !== revision;
-  const pageUpdated = newFile || (!!ticket && ((opensLinks && !webLinks) || (loadsImages && !webImages)));
+  const pageUpdated =
+    newFile ||
+    (!!ticket && ((opensLinks && !webLinks) || (loadsImages && !webImages) || (mayDictate && !ticket.speech)));
   // The split lives inside the framed page; an error in its place takes the session pane with it.
   const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
   const framing = framed && !!ticket?.src;
@@ -274,9 +290,23 @@ export function PluginPageView({
   const [wantsMaximized, setMaximized] = useState(false);
   const splitOpen = shown !== null;
   const maximized = splitOpen && wantsMaximized;
+  const fullscreen = useSyncExternalStore(onFullscreen, () => !!document.fullscreenElement);
+  const {
+    calls: speechCalls,
+    dictation,
+    offered: speech,
+    row: dictationRow,
+  } = usePageSpeech({
+    enabled: mayDictate && !!ticket?.speech && !readOnly && !cityhall,
+    // In full screen the frame covers the row.
+    hidden: maximized || fullscreen,
+    push: (data) => port.current?.postMessage(bridgePush("speech", data)),
+  });
   const { keyboardHeight } = useMobileKeyboard();
   // A session below the page is where the keyboard opens, and clears it by itself.
   const coveredHeight = splitOpen && side === "below" ? 0 : keyboardHeight;
+  // The hook leaves out the home indicator, which the frame reaches under.
+  const keyboardTop = coveredHeight > 0 ? `calc(${coveredHeight}px + var(--safe-area-bottom))` : undefined;
   const selectionRef = useRef({ sessionId: shown, splitView });
   const openSessionRef = useRef<(id: string) => void>(navigateToSession);
   useEffect(() => {
@@ -321,8 +351,9 @@ export function PluginPageView({
         link: linkRef.current,
         webLinks,
         webImages,
+        speech,
       }),
-    [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks, webImages],
+    [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks, webImages, speech],
   );
   // A second link while the page is open arrives here instead of remounting it.
   useEffect(() => {
@@ -372,19 +403,23 @@ export function PluginPageView({
     [],
   );
 
-  const attachFrame = useCallback((frame: HTMLIFrameElement | null) => {
-    frameRef.current = frame;
-    loads.current = 0;
-    closePort(port);
-    setTabs(null);
-    menuResolve.current?.(null);
-    setMenuRequest(null);
-  }, []);
+  const attachFrame = useCallback(
+    (frame: HTMLIFrameElement | null) => {
+      frameRef.current = frame;
+      loads.current = 0;
+      closePort(port);
+      speechCalls.drop();
+      setTabs(null);
+      menuResolve.current?.(null);
+      setMenuRequest(null);
+    },
+    [speechCalls],
+  );
 
-  const installed = useRef({ revision, webLinks: opensLinks, webImages: loadsImages });
+  const installed = useRef({ revision, webLinks: opensLinks, webImages: loadsImages, speech: mayDictate });
   useEffect(() => {
-    installed.current = { revision, webLinks: opensLinks, webImages: loadsImages };
-  }, [revision, opensLinks, loadsImages]);
+    installed.current = { revision, webLinks: opensLinks, webImages: loadsImages, speech: mayDictate };
+  }, [revision, opensLinks, loadsImages, mayDictate]);
   const reloadRef = useRef<(channel: MessagePort) => Promise<void>>(() => Promise.resolve());
   useEffect(() => {
     reloadRef.current = async (channel) => {
@@ -400,9 +435,10 @@ export function PluginPageView({
         revision,
         webLinks: opensLinks,
         webImages: loadsImages,
+        speech: mayDictate,
       });
     };
-  }, [pageUrl, attempt, revision, opensLinks, loadsImages]);
+  }, [pageUrl, attempt, revision, opensLinks, loadsImages, mayDictate]);
   // The frame load authenticates with this ticket, so mint before rendering it.
   useEffect(() => {
     if (!pageUrl) return;
@@ -460,6 +496,7 @@ export function PluginPageView({
         },
         pageUpdated,
         reload: () => reloadRef.current(channel),
+        speech: speechCalls,
       };
       runCall(resolved.call, page.plugin_id, live).then(
         (result) => reply((id) => bridgeReply(id, result)),
@@ -505,13 +542,14 @@ export function PluginPageView({
         link: linkRef.current,
         webLinks,
         webImages,
+        speech,
       });
       if (theme) channel.postMessage(bridgePush("theme", themePayload(theme)));
       channel.postMessage(bridgePush("selection", selectionRef.current));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages]);
+  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages, speech, speechCalls]);
 
   useEffect(
     () =>
@@ -527,6 +565,7 @@ export function PluginPageView({
     if (loads.current === 1) setLoadedNonce(nonce.current);
     if (loads.current > 1) {
       closePort(port);
+      speechCalls.drop();
       setTabs(null);
       menuResolve.current?.(null);
       setMenuRequest(null);
@@ -585,14 +624,19 @@ export function PluginPageView({
             // Invisible until loaded: WebKit paints a loading frame white over any background.
             // No pointer events mid-drag: the frame would swallow the divider's mousemoves.
             className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
-            // The hook leaves out the home indicator, which the frame reaches under.
-            style={
-              coveredHeight > 0 ? { marginBottom: `calc(${coveredHeight}px + var(--safe-area-bottom))` } : undefined
-            }
+            style={{ marginBottom: keyboardTop }}
             data-aoe-plugin-page=""
             data-testid="plugin-page-frame"
           />
         )}
+        row={
+          <PageDictation
+            {...dictationRow}
+            dictation={dictation}
+            focusFrame={() => frameRef.current?.focus()}
+            keyboardTop={keyboardTop}
+          />
+        }
         session={
           shown && (
             <SessionPane
@@ -620,6 +664,8 @@ export function PluginPageView({
         tabs={tabs?.tabs.length ? tabs : null}
         onPickTab={pickTab}
       />
+      {/* The setup form only: the row over the frame shows what went wrong. */}
+      <DictationNotices dictation={{ ...dictation, problem: null }} />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
       {menuRequest && renderSessionMenu(menuRequest)}
@@ -691,12 +737,15 @@ function SplitLayout({
   side,
   maximized,
   page,
+  row,
   session,
 }: {
   side: SplitSide;
   /** The session pane takes the whole split; the page stays mounted, hidden. */
   maximized: boolean;
   page: (dragging: boolean) => ReactNode;
+  /** Over the page. */
+  row: ReactNode;
   /** Null leaves the page at full size. */
   session: ReactNode;
 }) {
@@ -767,7 +816,10 @@ function SplitLayout({
 
   return (
     <div ref={ref} className={`flex-1 min-h-0 flex ${side === "below" ? "flex-col" : ""}`}>
-      <div className={maximized ? "hidden" : "flex-1 min-w-0 min-h-0 flex flex-col"}>{page(dragging)}</div>
+      <div className={maximized ? "hidden" : "relative flex-1 min-w-0 min-h-0 flex flex-col"}>
+        {page(dragging)}
+        {row}
+      </div>
       {session && (
         <>
           <div

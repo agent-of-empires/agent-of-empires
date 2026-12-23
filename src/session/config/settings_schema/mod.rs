@@ -27,6 +27,56 @@ pub use registry::{descriptor, runtime_schema, schema, schema_ref, section_in_sc
 pub use resolved::{resolve, resolve_all, Candidate, ResolvedSetting, SettingSource};
 pub use validate::{validate_value, ValidationError};
 
+/// The unit a number setting is stored in. Clients may show time and sizes in a larger unit, but save in this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NumberUnit {
+    Seconds,
+    Minutes,
+    Mib,
+    Percent,
+    Columns,
+    Rows,
+    Events,
+    Processes,
+    Sessions,
+    Files,
+    Lines,
+}
+
+impl NumberUnit {
+    /// The word shown after a stored value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Seconds => "sec",
+            Self::Minutes => "min",
+            Self::Mib => "MiB",
+            Self::Percent => "%",
+            Self::Columns => "columns",
+            Self::Rows => "rows",
+            Self::Events => "events",
+            Self::Processes => "processes",
+            Self::Sessions => "Sessions",
+            Self::Files => "files",
+            Self::Lines => "lines",
+        }
+    }
+}
+
+/// What a stored 0 means for a number setting whose 0 is not an amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZeroMeaning {
+    /// The feature is off.
+    Off,
+    /// There is no limit.
+    Unlimited,
+    /// Kept forever.
+    Forever,
+    /// The built-in default applies.
+    Default,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WidgetKind {
@@ -48,6 +98,15 @@ pub enum WidgetKind {
         min: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         max: Option<i64>,
+        /// The unit the value is stored in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<NumberUnit>,
+        /// What a stored 0 means, when it is not an ordinary amount.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zero: Option<ZeroMeaning>,
+        /// The value a client fills in when it leaves `zero`, in the stored unit; unset uses the default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_default: Option<i64>,
     },
     Slider {
         min: i64,
@@ -159,6 +218,9 @@ pub enum ObjectFieldWidget {
 pub struct SelectOption {
     pub value: String,
     pub label: String,
+    /// What choosing this option does; lets a client draw it as a radio row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl SelectOption {
@@ -166,6 +228,14 @@ impl SelectOption {
         Self {
             value: value.to_string(),
             label: label.to_string(),
+            description: None,
+        }
+    }
+
+    pub fn described(value: &str, label: &str, description: &str) -> Self {
+        Self {
+            description: Some(description.to_string()),
+            ..Self::new(value, label)
         }
     }
 }

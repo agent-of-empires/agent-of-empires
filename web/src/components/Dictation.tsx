@@ -1,8 +1,10 @@
-import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Mic, Square, X } from "lucide-react";
+import { ArrowUp, Mic, Square, X } from "lucide-react";
 import type { Dictation } from "../hooks/useDictation";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { reportError } from "../lib/toastBus";
+import { BAR_MS, barCount, barHeight } from "../lib/waveform";
 import { CloseButton, Dialog, Spinner } from "./Dialog";
 
 const SpeechSetup = lazy(() => import("./SpeechSetup").then((m) => ({ default: m.SpeechSetup })));
@@ -23,9 +25,6 @@ function Elapsed() {
   );
 }
 
-/** Two blocks of sound make one bar, about twelve a second. */
-const BLOCKS = 2;
-const BAR_MS = 85;
 const STEP = 5;
 const BAR = 2.5;
 
@@ -43,7 +42,7 @@ function Waveform({ levels, still }: { levels: Dictation["levels"]; still: boole
     const draw = (now: number) => {
       frame = requestAnimationFrame(draw);
       const all = levels.current;
-      const have = Math.floor(all.length / BLOCKS);
+      const have = barCount(all);
       if (have !== bars) {
         // Without motion it moves on twice a second instead of gliding.
         if (calm && have - bars < 500 / BAR_MS) return;
@@ -59,10 +58,7 @@ function Waveform({ levels, still }: { levels: Dictation["levels"]; still: boole
       paint.fillStyle = getComputedStyle(canvas).color;
       const glide = calm ? 0 : Math.min(1, (now - since) / BAR_MS) * STEP;
       for (let i = 0; i * STEP < width + STEP; i++) {
-        const at = (bars - 1 - i) * BLOCKS;
-        const loud = at < 0 ? 0 : (all[at]! + all[at + 1]!) / 2;
-        // From a quiet room to a raised voice.
-        const size = Math.min(1, Math.max(0, (20 * Math.log10(loud || 1e-9) + 50) / 38)) ** 1.6;
+        const size = barHeight(all, bars - 1 - i);
         const tall = Math.max(BAR, size * height);
         paint.globalAlpha = size ? 1 : 0.4;
         paint.beginPath();
@@ -87,14 +83,44 @@ function Waveform({ levels, still }: { levels: Dictation["levels"]; still: boole
 const ROUND = `inline-flex h-8 w-8 max-md:h-11 max-md:w-11 shrink-0 cursor-pointer items-center justify-center rounded-full ${FOCUS}`;
 const QUIET = `${ROUND} text-text-secondary hover:bg-surface-700/50 hover:text-text-primary`;
 
-/** The microphone beside Send. While it listens it takes the whole row: cancel, the waveform, the time, stop. */
-export function DictationControls({ dictation }: { dictation: Dictation }) {
-  const { phase, status, silent, levels, start, stop, cancel, offered } = dictation;
+/**
+ * The microphone beside Send. While it listens it takes the whole row: cancel, the waveform, the time, stop, and with
+ * `onSend` an arrow in Send's place, which stops and sends once the final text is in the box.
+ */
+export function DictationControls({
+  dictation,
+  onSend,
+  sendLabel = "Stop and send",
+}: {
+  dictation: Dictation;
+  /** `pressed`: the arrow's label when it was pressed, as what it does can change until the final text is in. */
+  onSend?: (pressed: string) => void;
+  sendLabel?: string;
+}) {
+  const { phase, status, silent, levels, final, start, stop, cancel, offered } = dictation;
+  const pressed = useRef<string | null>(null);
+  const ended = useEffectEvent(() => {
+    const label = pressed.current;
+    pressed.current = null;
+    if (label && final.current) onSend?.(label);
+  });
+  useEffect(() => {
+    // The final text arrives long after the press, and a render before the box may be sent.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (phase === "idle") ended();
+  }, [phase]);
+  useEffect(
+    () => () => {
+      if (pressed.current) reportError("Dictated message not sent: it ended before the last words were in.");
+    },
+    [],
+  );
   const root = useRef<HTMLDivElement>(null);
   const inside = useRef(false);
   // Its buttons change places; a keyboard user stays on the main one.
   useEffect(() => {
-    if (inside.current && root.current && !root.current.contains(document.activeElement))
+    if (!root.current) inside.current = false;
+    else if (inside.current && !root.current.contains(document.activeElement))
       root.current.querySelector<HTMLElement>("[data-main]")?.focus();
   }, [phase]);
   if (!offered && phase === "idle") return null;
@@ -119,7 +145,7 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
         {status}
       </span>
       {phase === "idle" ? (
-        <button type="button" data-main aria-label="Dictate" title="Dictate" onClick={start} className={QUIET}>
+        <button type="button" data-main aria-label="Dictate" title="Dictate" onClick={() => start()} className={QUIET}>
           <Mic className="h-[18px] w-[18px] max-md:h-[22px] max-md:w-[22px]" strokeWidth={1.75} aria-hidden />
         </button>
       ) : (
@@ -127,7 +153,7 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
           <button type="button" aria-label="Cancel dictation" title="Cancel" onClick={cancel} className={QUIET}>
             <X className="h-4 w-4 max-md:h-5 max-md:w-5" aria-hidden />
           </button>
-          {silent && phase === "listening" ? (
+          {silent && phase !== "finishing" ? (
             <span role="alert" className="min-w-0 flex-1 text-[13px] md:text-body text-status-warning-text">
               No sound yet. Is the right microphone on?
             </span>
@@ -147,6 +173,20 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
               >
                 <Square className="h-3 w-3 max-md:h-3.5 max-md:w-3.5 fill-current" aria-hidden />
               </button>
+              {onSend && (
+                <button
+                  type="button"
+                  aria-label={sendLabel}
+                  title={sendLabel}
+                  onClick={() => {
+                    pressed.current = sendLabel;
+                    stop();
+                  }}
+                  className={`${ROUND} bg-brand-600 text-text-on-brand hover:bg-brand-hover`}
+                >
+                  <ArrowUp className="h-4 w-4 max-md:h-5 max-md:w-5" aria-hidden />
+                </button>
+              )}
             </>
           ) : (
             <span data-main tabIndex={-1} className={ROUND}>

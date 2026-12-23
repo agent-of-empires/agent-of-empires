@@ -1,22 +1,26 @@
 // @vitest-environment jsdom
 
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginPage } from "../../../lib/api";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { PluginPage, SpeechStatus } from "../../../lib/api";
 import type { ResolvedTheme } from "../../../lib/theme";
 import { setResolvedTheme } from "../../../lib/theme";
 import { setHeaderPageSlot } from "../../../lib/headerSlot";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { PluginPageView } from "../PluginPageView";
 import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
 import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
+import { microphoneInUse, NoSound, startRecorder } from "../../../lib/speechRecorder";
+import { toastBus, type ToastApi } from "../../../lib/toastBus";
 import { useSplitPaneSession } from "../../../lib/splitPaneSession";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
+import { READ_RETRY_PAUSE_MS } from "../../../lib/readRetry";
 
 const h = vi.hoisted(() => ({
   wide: true,
   roomForBeside: true,
   pages: null as PluginPage[] | null,
+  speech: null as SpeechStatus | null,
   mint: vi.fn<(url: string) => Promise<string | null>>(),
   sessions: vi.fn(),
   uiState: vi.fn(),
@@ -39,7 +43,9 @@ vi.mock("../../../lib/pluginUiContext", async (importActual) => ({
   ...(await importActual<typeof import("../../../lib/pluginUiContext")>()),
   usePluginPages: () => h.pages,
 }));
+vi.mock("../../../lib/speechRecorder");
 vi.mock("../../../lib/api", () => ({
+  fetchSpeech: () => Promise.resolve(h.speech),
   mintPluginPageTicket: (url: string) => h.mint(url),
   fetchPluginSessions: (pluginId: string) => h.sessions(pluginId),
   fetchPluginUiState: () => h.uiState(),
@@ -132,6 +138,7 @@ async function openFrame(ui: ReactNode = <Host />) {
 
 beforeEach(() => {
   h.pages = [board];
+  h.speech = null;
   h.mint.mockReset();
   h.sessions.mockReset();
   h.uiState.mockReset();
@@ -153,6 +160,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   act(() => setHeaderPageSlot(null));
   headerSlot.remove();
@@ -216,6 +224,24 @@ describe("PluginPageView", () => {
     await request({ aoeBridge: 1, id: 3, method: "sessions.list" });
     await waitFor(() => expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 3, result: [{ id: "s" }] }));
     expect(h.sessions.mock.calls).toEqual([["acme.kit"]]);
+  });
+
+  it("reads plugins.uiState once more after a pause when the Daemon was not reached", async () => {
+    // A returning phone's first read fails before its network is back; the call must answer, not fail.
+    h.uiState.mockResolvedValueOnce(null).mockResolvedValue({ entries: [], notifications: [], pages: [] });
+    const { port, request } = await readyFrame();
+    vi.useFakeTimers();
+    await request({ aoeBridge: 1, id: 7, method: "plugins.uiState" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+    });
+    expect(port.postMessage.mock.lastCall![0]).toStrictEqual({
+      aoeBridge: 1,
+      id: 7,
+      result: { entries: [], notifications: [], pages: [] },
+    });
+    const sent = port.postMessage.mock.calls.map(([m]) => m).filter((m) => m.id === 7);
+    expect(sent).toHaveLength(1);
   });
 
   it("keeps `hidden` on its own plugin's pages in plugins.uiState and off every other plugin's", async () => {
@@ -400,6 +426,7 @@ describe("PluginPageView", () => {
         headerTabs: true,
         inlineMedia: true,
         workerRequests: true,
+        speech: false,
       },
     });
     act(() => setResolvedTheme(darkTheme));
@@ -681,6 +708,381 @@ describe("PluginPageView", () => {
       expect(h.trash).not.toHaveBeenCalled();
     },
   );
+
+  describe("dictation", () => {
+    const granted = { ...board, capabilities: ["speech.input"] };
+    const press = (name: string) => act(async () => screen.getByRole("button", { name }).click());
+    async function record(params = {}) {
+      h.pages = [granted];
+      const cancel = vi.fn();
+      const answers: { ok: boolean; text: string; message?: string; code?: string }[] = [];
+      const heard = vi.fn(() => (answers.length ? Promise.resolve(answers.shift()) : new Promise(() => {})));
+      let draft!: (text: string, settled?: number) => void;
+      vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+        draft = onDraft;
+        return {
+          levels: [1, 1],
+          stop: () => heard,
+          cancel,
+        } as never;
+      });
+      const opened = await readyFrame();
+      const ask = (method: string, params = {}) =>
+        opened.request({ aoeBridge: 1, id: method, method: `speech.${method}`, params });
+      // The second one arrives before the first has rendered.
+      await act(async () => void (await Promise.all([ask("start", { hints: ["Desks"], ...params }), ask("start")])));
+      const last = () => pushes(opened.port, "speech").at(-1);
+      await waitFor(() => expect(last()).toMatchObject({ state: "recording" }));
+      act(() => draft("run clipy", 4));
+      return { ...opened, ask, answers, heard, cancel, last };
+    }
+
+    it("gives the page the text as it grows and the final one, and draws the row itself", async () => {
+      const { answers, last, port } = await record();
+      expect(vi.mocked(startRecorder).mock.lastCall![0].hints).toContain("Desks");
+      expect(last()).toEqual({ id: 1, state: "recording", text: "run clipy", settled: 4 });
+      expect(port.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ id: "start", error: expect.objectContaining({ code: "busy" }) }),
+      );
+
+      answers.push({ ok: true, text: "Run Clippy." });
+      expect(screen.queryByRole("button", { name: "Stop and send" })).toBeNull();
+      // In one act, as when a cloud provider heard all of it already: `finishing` never renders.
+      await press("Stop dictating");
+      await waitFor(() => expect(last()).toEqual({ id: 1, state: "done", text: "Run Clippy.", settled: 11 }));
+      expect(screen.queryByRole("button", { name: /dictat/i })).toBeNull();
+    });
+
+    it("tells the page to send only after the row's arrow, and only with a final text", async () => {
+      const { ask, answers, last } = await record({ send: true });
+      answers.push({ ok: false, text: "", message: "Busy." }, { ok: true, text: "Run Clippy." });
+      await press("Stop and send");
+      await waitFor(() => expect(last()).toMatchObject({ state: "failed" }));
+      await press("Try again");
+      await waitFor(() => expect(last()).toEqual({ id: 1, state: "done", text: "Run Clippy.", settled: 11 }));
+
+      for (const [name, sent] of [
+        ["Stop and send", { send: true }],
+        ["Stop dictating", {}],
+      ] as const) {
+        await ask("start", { send: true });
+        await screen.findByRole("button", { name });
+        answers.push({ ok: true, text: "And push." });
+        await press(name);
+        await waitFor(() => expect(last()).toMatchObject({ state: "done" }));
+        expect(last()).toEqual({ id: expect.any(Number), state: "done", text: "And push.", settled: 9, ...sent });
+      }
+    });
+
+    it("puts the row on the strip the page names, and at the bottom while it does not fit the frame", async () => {
+      let resized!: () => void;
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(done: () => void) {
+            resized = done;
+          }
+          observe() {}
+          disconnect() {}
+        },
+      );
+      const { ask, unmount } = await record();
+      const row = screen.getByTestId("plugin-page-dictation");
+      let height = 600;
+      vi.spyOn(row.parentElement!, "clientWidth", "get").mockReturnValue(390);
+      vi.spyOn(row.parentElement!, "clientHeight", "get").mockImplementation(() => height);
+      act(() => resized());
+      const at = () => [row.style.left, row.style.top, row.style.width];
+      const bottom = ["", "", ""];
+      const strip = { x: 20, y: 100, width: 300, height: 32 };
+      expect(at()).toEqual(bottom);
+      await ask("place", { id: 1, strip });
+      expect(at()).toEqual(["20px", "132px", "300px"]);
+      // Its own surface, whatever the page paints below.
+      expect(row.className).toContain("bg-surface-850");
+      for (const out of [
+        null,
+        { ...strip, width: 90 },
+        { ...strip, height: 4 },
+        { ...strip, x: 100 },
+        { ...strip, x: -20 },
+        { ...strip, y: -20 },
+        { ...strip, y: 590 },
+      ]) {
+        await ask("place", { id: 1, strip: out });
+        expect(at(), JSON.stringify(out)).toEqual(bottom);
+        await ask("place", { id: 1, strip });
+      }
+      // A keyboard or the split makes the frame shorter, whatever the page says.
+      height = 120;
+      act(() => resized());
+      expect(at()).toEqual(bottom);
+      height = 600;
+      act(() => resized());
+      await ask("place", { id: 7, strip: null });
+      expect(at()[0]).toBe("20px");
+      await ask("cancel", { id: 1 });
+      await ask("start");
+      expect(at()).toEqual(bottom);
+      unmount();
+      expect(resized).not.toThrow();
+    });
+
+    it("says that a pressed arrow sent nothing when the page cancels, and forgets it for the next recording", async () => {
+      const error = vi.fn();
+      toastBus.handler = { error } as unknown as ToastApi;
+      onTestFinished(() => void (toastBus.handler = null));
+      const { ask, answers, last } = await record({ send: true });
+      await press("Stop and send");
+      expect(error).not.toHaveBeenCalled();
+      await act(async () => void (await Promise.all([ask("cancel", { id: 1 }), ask("start", { send: true })])));
+      expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("not sent"));
+      await waitFor(() => expect(last()).toMatchObject({ state: "recording" }));
+      answers.push({ ok: true, text: "Run Clippy." });
+      await press("Stop dictating");
+      await waitFor(() => expect(last()).toMatchObject({ state: "done" }));
+      expect(last()).not.toHaveProperty("send");
+      await ask("start", { send: true });
+      await ask("cancel", { id: 3 });
+      expect(error).toHaveBeenCalledOnce();
+    });
+
+    it("stops in full screen, which covers the row, and starts none there", async () => {
+      const { ask, answers, last, port } = await record();
+      answers.push({ ok: true, text: "Run Clippy." });
+      const full = vi.fn(() => document.body as Element | null);
+      Object.defineProperty(document, "fullscreenElement", { configurable: true, get: full });
+      onTestFinished(() => void Reflect.deleteProperty(document, "fullscreenElement"));
+      act(() => void document.dispatchEvent(new Event("fullscreenchange")));
+      await waitFor(() => expect(last()).toMatchObject({ state: "done", text: "Run Clippy." }));
+      await ask("start");
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "start", error: expect.objectContaining({ code: "failed" }) }),
+      );
+      full.mockReturnValue(null);
+      act(() => void document.dispatchEvent(new Event("fullscreenchange")));
+      await ask("start");
+      await waitFor(() => expect(last()).toMatchObject({ id: 2, state: "recording" }));
+    });
+
+    it("keeps the focus of a button that goes: at Try again after a failure, then back in the page", async () => {
+      const { ask, answers, frame, heard, last } = await record();
+      answers.push({ ok: false, text: "", message: "Busy." });
+      screen.getByRole("button", { name: "Stop dictating" }).focus();
+      await press("Stop dictating");
+      const again = await screen.findByRole("button", { name: "Try again" });
+      expect(document.activeElement).toBe(again);
+      const final = Promise.withResolvers<{ ok: boolean; text: string }>();
+      heard.mockReturnValueOnce(final.promise);
+      await press("Try again");
+      // Escape reaches the row while the text is on its way.
+      expect(screen.getByTestId("plugin-page-dictation").contains(document.activeElement)).toBe(true);
+      await act(async () => final.resolve({ ok: true, text: "Run Clippy." }));
+      await waitFor(() => expect(last()).toMatchObject({ state: "done" }));
+      expect(document.activeElement).toBe(frame);
+
+      // The next recording leaves it there, also when it is nowhere.
+      const other = document.body.appendChild(document.createElement("button"));
+      for (const [id, place] of [
+        [2, frame],
+        [3, document.body],
+      ] as const) {
+        if (place === document.body) {
+          other.focus();
+          other.remove();
+        }
+        answers.push({ ok: true, text: "And push." });
+        await ask("start");
+        await screen.findByRole("button", { name: "Stop dictating" });
+        expect(document.activeElement).toBe(place);
+        await press("Stop dictating");
+        await waitFor(() => expect(last()).toMatchObject({ id, state: "done" }));
+        expect(document.activeElement).toBe(place);
+      }
+    });
+
+    it("keeps the draft of a failed recording for another try, and leaves nothing after a cancelled one", async () => {
+      const { answers, last } = await record();
+      answers.push({ ok: false, text: "", message: "The Speech server is busy." });
+      await press("Stop dictating");
+      await waitFor(() => expect(last()).toEqual({ id: 1, state: "failed", text: "run clipy", settled: 4 }));
+      expect(screen.getByRole("alert").textContent).toContain("The Speech server is busy.");
+
+      await press("Try again");
+      expect(last()).toMatchObject({ state: "finishing" });
+      await press("Cancel dictation");
+      expect(last()).toEqual({ id: 1, state: "cancelled", text: "", settled: 0 });
+    });
+
+    it.each([
+      ["the row's Close", () => press("Close"), { id: 1, state: "done", text: "run clipy", settled: 4 }],
+      [
+        "the page's cancel",
+        (ask: Awaited<ReturnType<typeof record>>["ask"]) => ask("cancel", { id: 1 }),
+        { id: 1, state: "failed", text: "run clipy", settled: 4 },
+      ],
+    ])("%s after a failure lets go of the sound and leaves the page its draft", async (_, end, left) => {
+      const { ask, answers, cancel, last } = await record();
+      answers.push({ ok: false, text: "", message: "Busy." });
+      await press("Stop dictating");
+      await screen.findByRole("button", { name: "Try again" });
+      expect(screen.queryByRole("button", { name: "Dictate" })).toBeNull();
+      await end(ask);
+      expect(cancel).toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(last()).toEqual(left);
+    });
+
+    it.each(["stop", "cancel"])("a %s right behind the start ends it, and the page hears so", async (method) => {
+      h.pages = [granted];
+      vi.mocked(startRecorder).mockReturnValue(new Promise(() => {}));
+      const { port, request } = await readyFrame();
+      const ask = (method: string, params = {}) =>
+        request({ aoeBridge: 1, id: method, method: `speech.${method}`, params });
+      await act(async () => void (await Promise.all([ask("start"), ask(method, { id: 1 })])));
+      expect(vi.mocked(startRecorder).mock.lastCall![0].signal.aborted).toBe(true);
+      expect(pushes(port, "speech")).toEqual([{ id: 1, state: "cancelled", text: "", settled: 0 }]);
+      await ask("start");
+      expect(pushes(port, "speech").at(-1)).toMatchObject({ id: 2, state: "opening" });
+    });
+
+    it("ends a recording whose permission goes while its start arrives", async () => {
+      h.pages = [granted];
+      vi.mocked(startRecorder)
+        .mockClear()
+        .mockReturnValue(new Promise(() => {}));
+      let turn!: (readOnly: boolean) => void;
+      const Turning = () => {
+        const [readOnly, set] = useState(false);
+        useEffect(() => void (turn = set), []);
+        return <Host readOnly={readOnly} />;
+      };
+      const { port } = await readyFrame(<Turning />);
+      await act(async () => {
+        turn(true);
+        port.onmessage?.({ data: { aoeBridge: 1, id: "s", method: "speech.start", params: {} } } as MessageEvent);
+      });
+      expect(vi.mocked(startRecorder).mock.lastCall![0].signal.aborted).toBe(true);
+      expect(pushes(port, "speech").at(-1)).toMatchObject({ id: 1, state: "cancelled" });
+    });
+
+    it("takes a repeated stop once", async () => {
+      const { ask, answers, heard, last } = await record();
+      answers.push({ ok: false, text: "", message: "Busy." });
+      await act(async () => void (await Promise.all([ask("stop", { id: 1 }), ask("stop", { id: 1 })])));
+      await waitFor(() => expect(last()).toMatchObject({ state: "failed" }));
+      expect(heard).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["finishing", [], { state: "cancelled", text: "" }],
+      ["failed", [{ ok: false, text: "", message: "Busy." }], { state: "done", text: "run clipy" }],
+    ])(
+      "turning read-only while %s leaves the page only a draft it already had to keep",
+      async (state, answer, left) => {
+        const { ask, answers, last, rerender } = await record();
+        answers.push(...answer);
+        await ask("stop", { id: 1 });
+        await waitFor(() => expect(last()).toMatchObject({ state }));
+        rerender(<Host readOnly />);
+        expect(last()).toMatchObject(left);
+        expect(screen.queryByRole("button", { name: /Try again|dictat/i })).toBeNull();
+      },
+    );
+
+    it("drops a failed recording's sound when the next start finds no Speech server", async () => {
+      const { ask, answers, cancel, last } = await record();
+      answers.push({ ok: false, text: "", message: "No server.", code: "speech_not_configured" });
+      await ask("stop", { id: 1 });
+      await waitFor(() => expect(last()).toMatchObject({ state: "failed" }));
+      fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await ask("start");
+      expect(cancel).toHaveBeenCalled();
+      await waitFor(() => expect(last()).toEqual({ id: 2, state: "cancelled", text: "", settled: 0 }));
+      expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    });
+
+    it("stops when the maximized session hides the page, keeps the words, and starts none until it shows", async () => {
+      const { answers, ask, last, port, request } = await record();
+      await request(openSession("s"));
+      answers.push({ ok: true, text: "Run Clippy." });
+      fireEvent.click(screen.getByRole("button", { name: "Maximize session" }));
+      await waitFor(() => expect(last()).toEqual({ id: 1, state: "done", text: "Run Clippy.", settled: 11 }));
+      await ask("start");
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "start", error: expect.objectContaining({ code: "failed" }) }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Restore split" }));
+      await ask("start");
+      await waitFor(() => expect(last()).toMatchObject({ id: 2, state: "recording" }));
+    });
+
+    it("tells a microphone that sends no sound as a failure, and Try again records anew with the same hints", async () => {
+      h.pages = [granted];
+      vi.mocked(startRecorder).mockRejectedValueOnce(Object.assign(new NoSound(), { message: "No sound." }));
+      const { port, request } = await readyFrame();
+      const last = () => pushes(port, "speech").at(-1);
+      await request({ aoeBridge: 1, id: 1, method: "speech.start", params: { hints: ["Desks"] } });
+      await waitFor(() => expect(last()).toMatchObject({ id: 1, state: "failed" }));
+      vi.mocked(startRecorder).mockResolvedValueOnce({ levels: [], stop: () => null, cancel: () => {} });
+      // Another field records: it says so, and Try again stays.
+      vi.mocked(startRecorder).mockClear();
+      vi.mocked(microphoneInUse).mockReturnValueOnce(true);
+      await press("Try again");
+      expect(screen.getByRole("alert").textContent).toContain("Another recording is still running.");
+      expect(last()).toMatchObject({ id: 1, state: "failed" });
+      expect(startRecorder).not.toHaveBeenCalled();
+      await press("Try again");
+      await waitFor(() => expect(last()).toMatchObject({ id: 1, state: "recording" }));
+      expect(vi.mocked(startRecorder).mock.lastCall![0].hints).toEqual(["Desks"]);
+    });
+
+    it("without a Speech server opens the form instead, and takes no further start while it is open", async () => {
+      h.pages = [granted];
+      h.speech = { connection: null, local_server: null, cloud_providers: [] };
+      const { port, request } = await readyFrame();
+      const start = (id: string) => request({ aoeBridge: 1, id, method: "speech.start", params: {} });
+      await start("first");
+      await screen.findByRole("dialog");
+      expect(pushes(port, "speech")).toEqual([{ id: 1, state: "cancelled", text: "", settled: 0 }]);
+      await start("second");
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "second", error: expect.objectContaining({ code: "busy" }) }),
+      );
+    });
+
+    it.each([
+      ["brings the permission to", [board, granted]],
+      ["brings the permission back to", [granted, board, granted]],
+    ])("waits for the reload when an update %s an open page", async (_name, [first, ...updates]) => {
+      h.pages = [first!];
+      const { port, request, rerender } = await readyFrame();
+      for (const update of updates) {
+        h.pages = [update];
+        rerender(<Host />);
+      }
+      expect(pushes(port, "context").at(-1)).toMatchObject({ pageUpdated: true, speech: false });
+      await request({ aoeBridge: 1, id: "s", method: "speech.start", params: {} });
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "s", error: expect.objectContaining({ code: "capability_denied" }) }),
+      );
+    });
+
+    it.each([
+      ["the page reloads itself", ({ frame }: Awaited<ReturnType<typeof record>>) => fireEvent.load(frame)],
+      [
+        "the dashboard turns read-only",
+        ({ rerender }: Awaited<ReturnType<typeof record>>) => rerender(<Host readOnly />),
+      ],
+    ])("ends the recording when %s", async (_name, leave) => {
+      const opened = await record();
+      fireEvent.load(opened.frame);
+      expect(opened.cancel).not.toHaveBeenCalled();
+      leave(opened);
+      expect(opened.cancel).toHaveBeenCalled();
+    });
+  });
 
   it("gates an open channel's requests on the current mode", async () => {
     const { send, rerender, nonce } = await openFrame();
@@ -976,6 +1378,8 @@ describe("PluginPageView", () => {
     expect(frame.style.marginBottom).toBe("");
     keyboard(300);
     expect(frame.style.marginBottom).toBe("calc(300px + var(--safe-area-bottom))");
+    // The dictation row ends with the frame.
+    expect(screen.getByTestId("plugin-page-dictation").parentElement!.style.bottom).toBe(frame.style.marginBottom);
 
     // The session pane takes the keyboard's place below the page, and not beside it.
     await request(openSession("s1"));

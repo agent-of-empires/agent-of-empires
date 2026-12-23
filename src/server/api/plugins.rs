@@ -1771,6 +1771,8 @@ fn preview_failure(error: anyhow::Error) -> Response {
     let already_installed = error.is::<plugin::install::PluginAlreadyInstalled>();
     let code = if already_installed {
         crate::daemon::ApiErrorCode::PluginAlreadyInstalled
+    } else if plugin::install::is_fenced(&error) {
+        crate::daemon::ApiErrorCode::PluginRecoveryRequired
     } else {
         match error.downcast_ref::<Refusal>() {
             Some(Refusal::Unlisted { .. }) => crate::daemon::ApiErrorCode::PluginReservedNamespace,
@@ -2073,7 +2075,15 @@ mod tests {
                     .is_none(),
                 "{boundary}: mutation exclusion was released"
             );
-            assert!(plugin::install::begin_operation().is_err());
+            let retry = preview_failure(
+                plugin::install::begin_operation()
+                    .err()
+                    .expect("a fenced Daemon refuses"),
+            );
+            assert_eq!(
+                crate::daemon::ApiErrorCode::from_headers(retry.status(), retry.headers(), false),
+                Some(crate::daemon::ApiErrorCode::PluginRecoveryRequired)
+            );
             assert_eq!(
                 serde_json::to_value(Config::load().unwrap().plugins).unwrap(),
                 before
@@ -3233,6 +3243,7 @@ id = "voice"
                             manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                             capabilities: Vec::new(),
                             env_policy: None,
+                            takeover_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
@@ -3411,6 +3422,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3476,6 +3488,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: vec!["browser_open".into()],
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -4093,6 +4106,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: vec!["process.spawn".into()],
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -4284,6 +4298,7 @@ id = "voice"
                     manifest_hash: reader_hash,
                     capabilities: reader_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
+                    takeover_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -4296,6 +4311,7 @@ id = "voice"
                     manifest_hash: plain_hash,
                     capabilities: plain_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
+                    takeover_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -4340,6 +4356,7 @@ id = "voice"
                         manifest_hash: hash,
                         capabilities: caps.iter().map(|cap| cap.to_string()).collect(),
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()

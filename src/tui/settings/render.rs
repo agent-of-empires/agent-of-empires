@@ -837,7 +837,11 @@ impl SettingsView {
                 self.render_text_field(canvas, value_area, &display, index, is_selected, theme);
             }
             FieldValue::Number(value) => {
-                self.render_number_field(canvas, value_area, *value, index, is_selected, theme);
+                let text = match field.unit_label() {
+                    Some(unit) => format!("{value} {unit}"),
+                    None => value.to_string(),
+                };
+                self.render_number_field(canvas, value_area, &text, index, is_selected, theme);
             }
             FieldValue::Select { selected, options } => {
                 self.render_select_field(
@@ -1003,7 +1007,7 @@ impl SettingsView {
         &self,
         canvas: &mut FieldCanvas,
         area: Rect,
-        value: u64,
+        text: &str,
         index: usize,
         is_selected: bool,
         theme: &Theme,
@@ -1027,7 +1031,7 @@ impl SettingsView {
                 Style::default().fg(theme.dimmed)
             };
 
-            canvas.render_widget(Paragraph::new(value.to_string()).style(style), value_area);
+            canvas.render_widget(Paragraph::new(text).style(style), value_area);
         }
     }
 

@@ -184,7 +184,7 @@ export function McpServerForm({
         </label>
         {transport === "stdio" ? (
           <>
-            <p className="font-body text-[12px] md:text-meta text-status-waiting">
+            <p className="font-body text-[12px] md:text-meta text-status-warning">
               The command runs on this machine with your permissions whenever an agent starts.
             </p>
             <label className="block">

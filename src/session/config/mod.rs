@@ -233,6 +233,9 @@ pub struct CapabilityGrant {
     /// Digest of the bundled env the manifest's inheriting takeovers keep; `None` when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_policy: Option<String>,
+    /// Digest of the effective Terminal and ACP takeovers and sandbox mount eligibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_policy: Option<String>,
     /// When the user approved the grant.
     pub granted_at: crate::time::Timestamp,
 }
@@ -295,9 +298,9 @@ pub struct LoggingConfig {
     #[setting(
         label = "How much to log",
         widget = "select",
-        options = "trace:trace,debug:debug,info:info,warn:warn,error:error",
+        options = "trace:Trace,debug:Debug,info:Info,warn:Warnings,error:Errors only",
         global_only,
-        summary = "Debug and Trace increase file size quickly. AOE_LOG_LEVEL overrides this when it's set at startup."
+        summary = "Debug and Trace make the file grow quickly."
     )]
     pub default_level: String,
 
@@ -312,17 +315,17 @@ pub struct LoggingConfig {
     )]
     pub targets: std::collections::BTreeMap<String, String>,
 
-    /// Where tracing lands: file (default) or stdout. TUI / daemon child /
-    /// runner coerce to file regardless.
+    /// Where tracing lands: Log file (default) or Console. TUI / daemon child /
+    /// runner coerce to Log file regardless.
     #[serde(default)]
     #[setting(
         label = "Write to",
         widget = "select",
         restart,
-        options = "file:file,stdout:stdout",
+        options = "file:Log file,stdout:Console",
         global_only,
         advanced,
-        summary = "The console only works when aoe serve stays in the foreground: with --foreground, or under a service manager or container. The terminal app and the background Daemon always use the file."
+        summary = "Console works only while AoE runs in the foreground or under a service manager. The terminal app and the background Daemon always use the log file."
     )]
     pub output: SinkKind,
 
@@ -346,17 +349,19 @@ pub struct LoggingConfig {
         label = "Rotation",
         widget = "select",
         restart,
-        options = "size:size,never:never",
+        options = "size:By size,never:Never",
         global_only,
-        advanced
+        advanced,
+        summary = "Start a new file when this one reaches the size below."
     )]
     pub rotation: RotationKind,
 
     /// Rotation threshold in MiB. Ignored when rotation = never.
     #[serde(default = "default_max_size_mib")]
     #[setting(
-        label = "Max size MiB",
+        label = "Start a new file at",
         widget = "number",
+        unit = "mib",
         restart,
         min = 0,
         global_only,
@@ -369,6 +374,7 @@ pub struct LoggingConfig {
     #[setting(
         label = "Keep",
         widget = "number",
+        unit = "files",
         restart,
         min = 0,
         global_only,
@@ -542,7 +548,15 @@ pub struct AcpConfig {
     /// Per-session retention cap on acp events. 0 = unlimited (default);
     /// set a non-zero value to bound disk usage on long-running sessions.
     #[serde(default = "default_replay_events")]
-    #[setting(label = "Keep the last", widget = "number", min = 0)]
+    #[setting(
+        label = "Keep the last",
+        widget = "number",
+        unit = "events",
+        zero = "unlimited",
+        on_default = 10000,
+        min = 0,
+        summary = "How many past events a Structured view Session keeps for replay."
+    )]
     pub replay_events: u32,
     /// Override Node.js binary location. Empty resolves via
     /// AOE_ACP_NODE then PATH then the bundled fallback.
@@ -605,6 +619,7 @@ pub struct AcpConfig {
     #[setting(
         label = "Remind at",
         widget = "number",
+        unit = "percent",
         min = 1,
         max = 99,
         validate = "range:1:99",
@@ -631,9 +646,11 @@ pub struct AcpConfig {
     #[setting(
         label = "Hide banners after",
         widget = "number",
+        unit = "seconds",
         min = 1,
         max = 2147483,
-        validate = "range:1:2147483"
+        validate = "range:1:2147483",
+        summary = "How long an info or warning banner stays before it goes away on its own."
     )]
     pub notice_timeout_secs: u32,
     /// Silent-orphan watchdog: vendor-agnostic correctness grace. When
@@ -663,6 +680,8 @@ pub struct AcpConfig {
     #[setting(
         label = "Cancel a stuck reply after",
         widget = "number",
+        unit = "seconds",
+        zero = "off",
         min = 0,
         advanced,
         summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on."
@@ -679,6 +698,8 @@ pub struct AcpConfig {
     #[setting(
         label = "Stop Idle Structured view Sessions after",
         widget = "number",
+        unit = "seconds",
+        zero = "off",
         min = 0,
         web_tab = "idle-and-sleep",
         summary = "In seconds; 0 never stops them. Stopping frees the Agent's memory, and it starts again when you send a message."
@@ -1265,6 +1286,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Narrow layout below this width",
         widget = "number",
+        unit = "columns",
         min = 0,
         max = 1000,
         validate = "range:0:1000",
@@ -1279,6 +1301,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Paired terminal share of the split (%)",
         widget = "number",
+        unit = "percent",
         min = 1,
         max = 99,
         validate = "range:1:99",
@@ -1293,6 +1316,8 @@ pub struct SessionConfig {
     #[setting(
         label = "Split only when at least this wide",
         widget = "number",
+        unit = "columns",
+        zero = "off",
         min = 0,
         max = 1000,
         validate = "range:0:1000",
@@ -1307,6 +1332,8 @@ pub struct SessionConfig {
     #[setting(
         label = "Split only when at least this tall",
         widget = "number",
+        unit = "rows",
+        zero = "off",
         min = 0,
         max = 1000,
         validate = "range:0:1000",
@@ -1376,10 +1403,10 @@ pub struct SessionConfig {
     /// leaves the user's agent file untouched.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Agent hooks for --agent NAME",
+        label = "Agent hooks for named agents",
         widget = "toggle",
         category = "Agents",
-        summary = "For Agents like Kiro started with a named agent (--agent NAME), add AoE's Agent hooks to its file so status keeps working."
+        summary = "For Agents like Kiro started with a named agent, add AoE's Agent hooks to its file so status keeps working."
     )]
     pub merge_hooks_into_selected_agent: bool,
 
@@ -1421,7 +1448,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Smart rename for Scratch Sessions",
         widget = "select",
-        options = "inherit:Use Smart Session Rename,on:On,off:Off",
+        options = "inherit:Same as Smart rename,on:On,off:Off",
         category = "Agents",
         summary = "Matches Smart rename unless you change it here."
     )]
@@ -1655,6 +1682,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Snooze for",
         widget = "number",
+        unit = "minutes",
         min = 1,
         max = 43200,
         validate = "range:1:43200",
@@ -1672,6 +1700,9 @@ pub struct SessionConfig {
     #[setting(
         label = "Conversation lookup threads",
         widget = "number",
+        unit = "sessions",
+        zero = "default",
+        on_default = 50,
         restart,
         min = 0,
         global_only,
@@ -1723,6 +1754,8 @@ pub struct SessionConfig {
     #[setting(
         label = "Purge after",
         widget = "number",
+        unit = "minutes",
+        zero = "forever",
         min = 0,
         max = 5256000,
         validate = "range:0:5256000",
@@ -1744,6 +1777,9 @@ pub struct SessionConfig {
     #[setting(
         label = "Stop Idle Terminal view Sessions after",
         widget = "number",
+        unit = "seconds",
+        zero = "off",
+        on_default = 3600,
         min = 0,
         category = "Interaction",
         web_tab = "idle-and-sleep",
@@ -1777,6 +1813,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Let the computer sleep after",
         widget = "number",
+        unit = "minutes",
         min = 0,
         max = 240,
         validate = "range:0:240",
@@ -2596,6 +2633,7 @@ pub struct DiffConfig {
     #[setting(
         label = "Lines around each change",
         widget = "number",
+        unit = "lines",
         min = 0,
         summary = "The Web dashboard always shows 3."
     )]
@@ -2698,6 +2736,7 @@ pub struct WebConfig {
     #[setting(
         label = "Wait before notifying",
         widget = "number",
+        unit = "seconds",
         min = 0,
         max = 600,
         validate = "range:0:600",
@@ -2912,7 +2951,7 @@ pub struct ServeConfig {
         widget = "select",
         options = "443:443,8443:8443,10000:10000",
         global_only,
-        summary = "Public port for a Tailscale Funnel, so two Daemons on one machine can each have one. In config.toml write it quoted, as funnel_port = \"8443\"."
+        summary = "Public port for a Tailscale Funnel, so two Daemons on one machine can each have one."
     )]
     pub funnel_port: FunnelPort,
 
@@ -2924,7 +2963,7 @@ pub struct ServeConfig {
         widget = "toggle",
         global_only,
         web = "elevation:exposes the Daemon to the public internet",
-        summary = "Open a public tunnel the next time AoE autostarts the Daemon. Needs AOE_SERVE_PASSPHRASE. `aoe serve --restart` keeps the running exposure."
+        summary = "Open a public tunnel the next time AoE autostarts the Daemon. Needs a Daemon passphrase."
     )]
     pub remote: bool,
 
@@ -3144,6 +3183,9 @@ pub struct ThemeConfig {
     #[setting(
         label = "Highlight Sessions that just finished",
         widget = "number",
+        unit = "minutes",
+        zero = "off",
+        on_default = 5,
         min = 0,
         tui_only,
         web_tab = "layout",
@@ -3210,13 +3252,13 @@ impl UpdateCheckMode {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "updates", category = "Updates")]
 pub struct UpdatesConfig {
-    /// auto = install in background on detection (picked up next launch).
-    /// notify = show banner / CLI notice (default). off = skip every check.
+    /// Install in the background: install on detection (picked up next launch).
+    /// Tell me: show a banner / CLI notice (default). Don't check: skip every check.
     #[serde(default)]
     #[setting(
         label = "When a new version is out",
         widget = "select",
-        options = "auto:auto,notify:notify,off:off",
+        options = "auto:Install in the background,notify:Tell me,off:Don't check",
         summary = "Tell me shows a banner in the Web dashboard and the terminal app. Install in the background works only in the terminal app, for a binary from the install script. Don't check turns checks off."
     )]
     pub update_check_mode: UpdateCheckMode,
@@ -3267,7 +3309,7 @@ pub struct SkillsConfig {
         widget = "toggle",
         web = "elevation:writes into the agent config directories in your home dir",
         global_only,
-        summary = "Copies AoE's skills into each Agent's skills folder (like ~/.claude/skills) when a Session starts. Copies you've edited are left alone. Applies to every Profile."
+        summary = "Copies AoE's skills into each Agent's skills folder (like ~/.claude/skills) when a Session starts. Copies you've edited are left alone."
     )]
     pub auto_propagate: bool,
 }
@@ -3343,7 +3385,7 @@ pub struct WorktreeConfig {
         label = "Remove the worktree with the Session",
         widget = "toggle",
         web = "elevation:worktree config affects host filesystem",
-        summary = "Removes the worktree AoE made when Trash purges a Session, and pre-checks it when you delete one. aoe rm needs --delete-worktree."
+        summary = "Removes the worktree AoE made when Trash purges a Session, and pre-checks it when you delete one."
     )]
     pub auto_cleanup: bool,
 
@@ -3376,11 +3418,12 @@ pub struct WorktreeConfig {
     /// session.
     #[serde(default)]
     #[setting(
-        label = "Workspace by Default",
+        label = "Always use a workspace folder",
         widget = "toggle",
         web = "elevation:worktree config affects host filesystem",
         advanced,
-        repo = "deny"
+        repo = "deny",
+        summary = "New worktree Sessions get a workspace folder even with one repository, so you can add projects later without moving the Session."
     )]
     pub workspace_by_default: bool,
 
@@ -3640,14 +3683,14 @@ pub struct SandboxConfig {
     )]
     pub volume_ignores: Vec<String>,
 
-    /// anonymous: default, works on Linux. named: use deterministic
+    /// Standard: default, works on Linux. Named volumes: use deterministic
     /// Docker/Podman named volumes, required on macOS/VirtioFS to reliably
     /// shadow bind-mount subdirectories.
     #[serde(default)]
     #[setting(
         label = "How to leave them out",
         widget = "select",
-        options = "anonymous:anonymous,named:named",
+        options = "anonymous:Standard,named:Named volumes",
         web = "elevation:sandbox config affects host isolation",
         advanced,
         summary = "Standard works on Linux. On a Mac, if left-out folders still show up in the container, switch to Named volumes."
@@ -3784,7 +3827,8 @@ pub struct SandboxConfig {
         web = "elevation:sandbox credential handling affects host login isolation",
         repo = "deny",
         global_only,
-        advanced
+        advanced,
+        summary = "How a sandboxed Agent signs in: with a copy of your login, or with its own."
     )]
     pub shared_credential: SharedCredentialMode,
 }
@@ -3925,8 +3969,8 @@ pub struct TmuxConfig {
     #[setting(
         label = "AoE's status bar",
         widget = "select",
-        options = "auto:Auto,enabled:Enabled,disabled:Disabled",
-        summary = "The themed bar at the bottom of each Session. Auto shows AoE's bar unless you have your own tmux config."
+        options = "auto:Auto:On unless you have a tmux config,enabled:On:Always on,disabled:Off:Always off",
+        summary = "The themed bar at the bottom of each Session. Auto shows AoE's bar unless you have a tmux config of your own."
     )]
     pub status_bar: TmuxSettingMode,
 
@@ -3936,21 +3980,21 @@ pub struct TmuxConfig {
     #[setting(
         label = "Mouse",
         widget = "select",
-        options = "auto:Auto,enabled:Enabled,disabled:Disabled",
+        options = "auto:Auto:On unless your tmux config sets it,enabled:On:Always on,disabled:Off:Always off",
         summary = "Scroll and select with the mouse inside a Session. Auto turns it on unless your tmux config sets the mouse."
     )]
     pub mouse: TmuxSettingMode,
 
     /// Forward OSC 52 clipboard from agents to your terminal. Controls
     /// `set-clipboard on` and `allow-passthrough on` so OSC 52 from the wrapped
-    /// agent reaches the terminal, and (unless Disabled) live-send's own copy
+    /// agent reaches the terminal, and (unless Off) live-send's own copy
     /// forwarding to the host clipboard. Auto steps aside only when your own
     /// tmux config sets one of those two options.
     #[serde(default)]
     #[setting(
         label = "Let Agents copy to your clipboard",
         widget = "select",
-        options = "auto:Auto,enabled:Enabled,disabled:Disabled",
+        options = "auto:Auto:On unless your tmux config handles copying,enabled:On:Always on,disabled:Off:Stop AoE from copying",
         summary = "What an Agent copies reaches your clipboard, even over SSH. Auto turns it on unless your tmux config handles copying. Off also stops copying from the Web dashboard's terminal."
     )]
     pub clipboard: TmuxSettingMode,
@@ -4040,11 +4084,14 @@ pub struct SystemdSettings {
     )]
     pub memory_max: Option<String>,
 
-    /// Per-session task cap. 0 means unlimited.
+    /// Per-session task cap. 0 sets none, so systemd's default `TasksMax` applies.
     #[serde(default)]
     #[setting(
         label = "Limit processes per Session",
         widget = "number",
+        unit = "processes",
+        zero = "default",
+        on_default = 4096,
         restart,
         min = 0,
         max = 4194304,

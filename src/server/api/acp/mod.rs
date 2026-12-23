@@ -549,7 +549,9 @@ mod tests {
         );
         let group = group.into_response();
         let status = group.status();
-        let body = axum::body::to_bytes(group.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(group.into_body(), 1 << 20)
+            .await
+            .unwrap();
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(state.instances.read().await[0].group_path, "moved");

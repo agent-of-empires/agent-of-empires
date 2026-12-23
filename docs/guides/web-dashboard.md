@@ -324,4 +324,4 @@ Install the dashboard as a Progressive Web App: Chrome's **Install Agent of Empi
 
 On an iPhone with iOS 26 or later, the strip behind the clock follows the theme. An app added by an older version keeps a black strip: remove it from the Home Screen and add it again from Safari, then sign in and turn on notifications again.
 
-`aoe serve` keeps the Daemon running in the background; stop it with `aoe serve --stop`. The PWA returns to the last session on that device, or the dashboard if no session was selected or that session is gone. Stopping a foreground or background Daemon exits within about five seconds with open tabs; clients receive `1001` (going away) and reconnect when a new Daemon runs.
+`aoe serve` keeps the Daemon running in the background; stop it with `aoe serve --stop`. The PWA returns to the last session or plugin page on that device, or the dashboard if neither was open or it is gone. Stopping a foreground or background Daemon exits within about five seconds with open tabs; clients receive `1001` (going away) and reconnect when a new Daemon runs.
