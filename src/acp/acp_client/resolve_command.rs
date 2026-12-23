@@ -138,6 +138,10 @@ pub fn check_admitted_plugin_adapter(
     config: &mut super::SpawnConfig,
 ) -> Result<(), super::AcpError> {
     let Some(admitted) = config.admitted.as_deref() else {
+        // No row admitted this adapter, so nothing approves it.
+        if let Some(adapter) = config.spec.plugin_adapter.as_mut() {
+            adapter.granted_digest = None;
+        }
         return Ok(());
     };
     let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
