@@ -18,10 +18,11 @@ const THEMES = {
       "--color-surface-800": "#222a3b",
       "--color-surface-700": "#334155",
       "--color-status-waiting": "#fbbf24",
+      "--color-status-waiting-text": "#fbbf24",
       "--color-status-unread": "#38bdf8",
       "--color-status-unread-text": "#38bdf8",
       "--color-status-error": "#ef4444",
-      "--color-status-error-text": "#f05353",
+      "--color-status-error-text": "#f15757",
       "--color-text-primary": "#e2e8f0",
       "--color-text-secondary": "#acb7c8",
       "--color-text-dim": "#8693a5",
@@ -32,14 +33,15 @@ const THEMES = {
     cssVars: {
       "--color-surface-950": "#e3e5e9",
       "--color-surface-900": "#eff1f5",
-      "--color-surface-850": "#f5f6f8",
+      "--color-surface-850": "#f5f6f9",
       "--color-surface-800": "#e8eaee",
       "--color-surface-700": "#bcc0cc",
-      "--color-status-waiting": "#fe640b",
+      "--color-status-waiting": "#da5609",
+      "--color-status-waiting-text": "#9d3e06",
       "--color-status-unread": "#7287fd",
-      "--color-status-unread-text": "#5261b6",
+      "--color-status-unread-text": "#4956a2",
       "--color-status-error": "#d20f39",
-      "--color-status-error-text": "#c10e34",
+      "--color-status-error-text": "#ac0c2f",
       "--color-text-primary": "#2f3141",
       "--color-text-secondary": "#0f4c57",
       "--color-text-dim": "#5d5f67",
@@ -110,7 +112,7 @@ for (const [name, theme] of Object.entries(THEMES)) {
   const expectGroupCounts = async (page: import("@playwright/test").Page) => {
     const header = (text: string) => page.getByTestId("sidebar-group-header").filter({ hasText: text });
     const count = (text: string) => header(text).getByTestId("sidebar-group-needs-you-badge");
-    await expect(count("shop")).toHaveCSS("color", rgb(vars["--color-status-waiting"]));
+    await expect(count("shop")).toHaveCSS("color", rgb(vars["--color-status-waiting-text"]));
     await expect(count("shop")).toContainText("2 need you · 1 waiting");
     await expect(count("docs")).toHaveCSS("color", rgb(vars["--color-status-unread-text"]));
     expect((await ink(count("docs"))).contrast).toBeGreaterThanOrEqual(4.5);
