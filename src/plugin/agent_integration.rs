@@ -1197,29 +1197,42 @@ fn registry_acp_agent_providers(
             .native_config_agent
             .unwrap_or(agent),
     };
-    let custom_names = session
+    let providers = registry_agent_providers(registry, tool, custom_agent_names(session));
+    (row.is_some() || !providers.is_empty()).then_some(providers)
+}
+
+/// The custom agents in `session` that shadow a plugin tool of their name.
+fn custom_agent_names(
+    session: &crate::session::config::SessionConfig,
+) -> impl Iterator<Item = &str> {
+    session
         .custom_agents
         .iter()
         .filter(|(_, command)| !command.trim().is_empty())
-        .map(|(name, _)| name.as_str());
-    let providers = registry_agent_providers(registry, tool, custom_names);
-    (row.is_some() || !providers.is_empty()).then_some(providers)
+        .map(|(name, _)| name.as_str())
 }
 
 /// The providers a session of `agent` run with `command` routes through: its own, else
 /// those of the native agent a custom agent or wrapper resolves to. An ACP lookup
 /// (`command` is `None`) keeps the list of the row its launch runs, empty or not; a
-/// terminal launch runs `command`, so it may still inherit. A plugin agent never
-/// inherits, whatever command its session stores.
+/// terminal lookup reads the tool `agent` itself, since its launch runs `command` and no
+/// ACP row. A plugin agent never inherits, whatever command its session stores.
 pub fn session_agent_providers(
     agent: &str,
     command: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> Vec<AgentProvider> {
-    let own = match registry_acp_agent_providers(super::registry(), agent, session) {
-        Some(own) if command.is_none() || !own.is_empty() => return own,
-        own => own.unwrap_or_default(),
+    let registry = super::registry();
+    let own = match command {
+        None => match registry_acp_agent_providers(registry, agent, session) {
+            Some(own) => return own,
+            None => Vec::new(),
+        },
+        Some(_) => registry_agent_providers(registry, agent, custom_agent_names(session)),
     };
+    if !own.is_empty() {
+        return own;
+    }
     if crate::session::config::container_config::declared_sandbox_agent(agent, None, session)
         .is_some()
     {
@@ -6045,7 +6058,8 @@ api_version = 36
     }
 
     /// A plugin agent whose command runs Claude gets none of Claude's providers,
-    /// which a custom agent running the same command inherits.
+    /// which a custom agent running the same command inherits. A split agent's ACP and
+    /// terminal lookups each follow what their own launch runs.
     #[test]
     fn a_plugin_agent_running_claude_inherits_no_providers() {
         let manifest = "id = \"acme.x\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 74\n\
@@ -6070,6 +6084,46 @@ api_version = 36
             assert!(session_agent_providers("helper", stored, &session).is_empty());
         }
         assert!(!session_agent_providers("my-x", command, &session).is_empty());
+        let ids = |providers: Vec<AgentProvider>| -> Vec<String> {
+            providers.into_iter().map(|p| p.id).collect()
+        };
+        let claude = ids(agent_providers("claude"));
+        assert!(!claude.is_empty());
+        // (agent, terminal command, ACP base, ACP runs Claude, terminal runs Claude)
+        for (agent, command, base, acp, terminal) in [
+            ("split-a", "codex --x", "claude", true, false),
+            ("split-b", "claude --x", "codex", false, true),
+        ] {
+            session.custom_agents.insert(agent.into(), command.into());
+            session.agent_detect_as.insert(agent.into(), base.into());
+            let expected = |runs_claude: bool| {
+                if runs_claude {
+                    claude.clone()
+                } else {
+                    Vec::new()
+                }
+            };
+            assert_eq!(
+                crate::acp::AgentRegistry::with_defaults().launches_claude_adapter(agent, &session),
+                acp,
+                "{agent}"
+            );
+            let ran = crate::session::config::container_config::resolve_active_agent(
+                agent,
+                Some(command),
+                &session,
+            );
+            assert_eq!(ran.map(|a| a.name == "claude"), Some(terminal), "{agent}");
+            assert_eq!(
+                ids(session_agent_providers(agent, None, &session)),
+                expected(acp)
+            );
+            assert_eq!(
+                ids(session_agent_providers(agent, Some(command), &session)),
+                expected(terminal),
+                "{agent}"
+            );
+        }
     }
 
     /// A plugin's ACP id and aliases route through its tool's providers, which a
