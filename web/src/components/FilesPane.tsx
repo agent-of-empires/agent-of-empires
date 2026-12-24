@@ -30,6 +30,10 @@ interface Props {
   readOnly?: boolean;
   /** The file open in the main area, highlighted in the tree. */
   selectedPath?: string | null;
+  /** A row to focus once listed, or the filter once it is gone; App names it, since the tree may be unmounted. */
+  focusPath?: string | null;
+  /** The focus request is settled: taken, or dropped because focus moved elsewhere. */
+  onFocused?: () => void;
   onOpenFile: (path: string) => void;
   onEntryMoved?: (from: string, to: string) => void;
   onEntryDeleted?: (path: string) => void;
@@ -48,8 +52,6 @@ const indent = (depth: number) => ({ paddingLeft: `${depth * 16 + 12}px` });
 const MAX_MATCHES = 500;
 /** The filter per Session for this page load, kept like the open folders when a phone switches views. */
 const filterBySession = new Map<string, string>();
-/** The open file per Session, kept while a closed sheet unmounts the pane, so its row takes focus after Back. */
-const selectedBySession = new Map<string, string | null>();
 
 /** The session's project tree: browse it, open files in the main area, and manage entries. */
 export function FilesPane({ sessionId, ...props }: Props) {
@@ -63,6 +65,8 @@ function ProjectTree({
   sessionId,
   readOnly,
   selectedPath,
+  focusPath,
+  onFocused,
   onOpenFile,
   onEntryMoved,
   onEntryDeleted,
@@ -96,29 +100,25 @@ function ProjectTree({
   const filterRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  // Closing the open file leaves focus nowhere; it returns to that file's row, or the filter once the row is gone.
   // An effect, since the row takes focus only once the viewer is gone, a phone's tree is no longer inert, and a
   // reopened sheet has listed the row's folder.
-  const focusAfterClose = useRef<string | null>(null);
   useEffect(() => {
-    const closed = selectedBySession.get(sessionId);
-    selectedBySession.set(sessionId, selectedPath ?? null);
-    if (selectedPath) focusAfterClose.current = null;
-    else if (closed) focusAfterClose.current = closed;
-    const path = focusAfterClose.current;
-    if (!path) return;
-    if (document.activeElement !== document.body) {
-      focusAfterClose.current = null;
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- waits for the row's listing
+    if (!focusPath) return;
+    // A sheet holding the tree focuses itself as it opens; focus anywhere else drops the request.
+    const active = document.activeElement;
+    if (active && active !== document.body && !active.contains(listRef.current)) {
+      onFocused?.();
       return;
     }
-    const row = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`);
-    const parent = parentOf(path);
+    const row = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(focusPath)}"]`);
+    const parent = parentOf(focusPath);
     const listing =
       root === "loading" || (rows.some((r) => r.path === parent && r.expanded) && status(parent) === "loading");
     if (!row && listing) return;
-    focusAfterClose.current = null;
     (row ?? filterRef.current)?.focus();
-  }, [sessionId, selectedPath, root, rows, status]);
+    onFocused?.();
+  }, [focusPath, onFocused, root, rows, status]);
 
   const query = filter.trim().toLowerCase();
   const matches: TreeRow[] = useMemo(() => {

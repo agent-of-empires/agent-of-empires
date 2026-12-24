@@ -187,20 +187,6 @@ describe("FilesPane", () => {
     expect(screen.getByText("No matching files")).toBeTruthy();
   });
 
-  it("returns focus to the row of the file it closed", async () => {
-    const { rerender, unmount } = render(<FilesPane sessionId="s9" onOpenFile={vi.fn()} selectedPath=".env" />);
-    const row = await screen.findByRole("button", { name: ".env" });
-    rerender(<FilesPane sessionId="s9" onOpenFile={vi.fn()} selectedPath={null} />);
-    expect(document.activeElement).toBe(row);
-
-    // A desktop sheet unmounts the pane while the file is open; reopened after Back, the row takes focus once listed.
-    rerender(<FilesPane sessionId="s9" onOpenFile={vi.fn()} selectedPath=".env" />);
-    unmount();
-    render(<FilesPane sessionId="s9" onOpenFile={vi.fn()} selectedPath={null} />);
-    const listed = await screen.findByRole("button", { name: ".env" });
-    await waitFor(() => expect(document.activeElement).toBe(listed));
-  });
-
   it("shows the Daemon's refusal and keeps the unsaved edits", async () => {
     editingOn();
     const error = vi.fn();

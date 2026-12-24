@@ -827,6 +827,8 @@ function AppContent({
   const selectedFilePath = selectedFile?.path ?? null;
   // The open file the user stepped back from to the Agent tab; picking another file shows that one.
   const [agentTabFor, setAgentTabFor] = useState<typeof selectedFile>(null);
+  // The tree row of the file Back closed: it takes focus once the tree shows it, a reopened sheet included.
+  const [treeFocusPath, setTreeFocusPath] = useState<string | null>(null);
   const fileShown = selectedFile !== null && agentTabFor !== selectedFile;
   const selectedFileExternal = selectedFile?.external ?? false;
   const selectedRepoName = selectedFile?.repoName;
@@ -1243,6 +1245,7 @@ function AppContent({
     setMobileShell(null);
     setRightMaximized(false);
     setSelectedFile(null);
+    setTreeFocusPath(null);
   }
 
   // Inline derivation for diffFiles validation: clear a stale diff-list
@@ -2026,6 +2029,7 @@ function AppContent({
     (file: NonNullable<typeof selectedFile>) => {
       if (!confirmOpenFileEdits()) return false;
       setSelectedFile(file);
+      setTreeFocusPath(null);
       revealMain();
       return true;
     },
@@ -2049,6 +2053,7 @@ function AppContent({
 
   // The tree file whose opening closed the Files sheet, so Back on it reopens the sheet.
   const sheetClosedFor = useRef<string | null>(null);
+  const clearTreeFocus = useCallback(() => setTreeFocusPath(null), []);
 
   // The `/file` viewer resolves tree paths against the session root.
   const handleOpenProjectFile = useCallback(
@@ -2066,6 +2071,7 @@ function AppContent({
           setRightPanelView("diff");
         }
         setAgentTabFor(null);
+        setTreeFocusPath(null);
         revealMain();
       } else if (!openInMain({ path, cited: true, external: true, fromTree: true })) return;
       if (closesSheet) sheetClosedFor.current = path;
@@ -2115,6 +2121,8 @@ function AppContent({
   const fileTreeProps: FileTreeProps = {
     readOnly: filesReadOnly,
     selectedPath: selectedTreePath,
+    focusPath: treeFocusPath,
+    onFocused: clearTreeFocus,
     onOpenFile: handleOpenProjectFile,
     onEntryMoved: handleTreeEntryMoved,
     onEntryDeleted: handleTreeEntryDeleted,
@@ -2165,6 +2173,7 @@ function AppContent({
     // Back returns to the Files sheet the file was opened from, whose row then takes focus.
     if (selectedFile?.fromTree && sheetClosedFor.current === selectedTreePath) setDockCollapsed("right", false);
     sheetClosedFor.current = null;
+    setTreeFocusPath(selectedTreePath);
     setSelectedFile(null);
   }, [selectedFile, selectedTreePath, setDockCollapsed]);
 

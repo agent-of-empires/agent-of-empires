@@ -49,6 +49,33 @@ test("dragging a file onto a folder moves it into that folder, and .git rows ref
   expect(await moved).toEqual({ from: "src/a.rs", to: "docs/a.rs" });
 });
 
+test("Back from a file opened in the desktop Files sheet reopens the sheet on its row", async ({ page }) => {
+  await mockTerminalApis(page);
+  // Between the phone and inline widths the right dock is a sheet over the main area.
+  await page.setViewportSize({ width: 1000, height: 720 });
+  const listings: Record<string, { name: string; kind: string }[]> = {
+    "": [{ name: "src", kind: "dir" }],
+    src: [{ name: "a.rs", kind: "file" }],
+  };
+  await page.route("**/api/sessions/*/files?*", (r) => {
+    const path = new URL(r.request().url()).searchParams.get("path") ?? "";
+    return r.fulfill({ json: { entries: listings[path] ?? [], truncated: false } });
+  });
+  await page.route("**/api/sessions/*/file?*", (r) =>
+    r.fulfill({ json: { content: "fn main() {}\n", version: "v1", is_binary: false, truncated: false } }),
+  );
+
+  await page.goto("/session/pinch-test");
+  await page.getByTestId("pane-menu-toggle").click();
+  await page.getByTestId("pane-toggle-files").click();
+  await page.getByRole("button", { name: "src", exact: true }).click();
+  await page.getByRole("button", { name: "a.rs", exact: true }).click();
+  await expect(page.getByRole("button", { name: "a.rs", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: /Back/ }).click();
+
+  await expect(page.getByRole("button", { name: "a.rs", exact: true })).toBeFocused();
+});
+
 test.describe("phone", () => {
   test.use(iPhone13);
 
