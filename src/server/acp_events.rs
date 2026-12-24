@@ -2666,8 +2666,6 @@ fn commit_status_intent(
     Some(prev)
 }
 
-/// Write `at` into the row's `last_idle_at` on disk, never moving it back. Structured rows get no
-/// passive status patch, so without this a daemon restart drops the stamp.
 /// The profile holding `id` now. Under the profile namespace read guard it cannot move.
 async fn current_profile(instances: &RwLock<Vec<Instance>>, id: &str) -> Option<String> {
     let rows = instances.read().await;
@@ -2684,6 +2682,8 @@ async fn persist_idle_stamp(state: Arc<AppState>, id: String, at: crate::time::T
     }
 }
 
+/// Write `at` into the row's `last_idle_at` on disk, never moving it back. Structured rows get no
+/// passive status patch, so without this a daemon restart drops the stamp.
 async fn persist_last_idle_at(
     file_watch: std::sync::Arc<crate::file_watch::FileWatchService>,
     id: String,
