@@ -2617,18 +2617,18 @@ function AppContent({
         // A Terminal conversion needs the terminal capability; a writable CityHall client has none.
         if (!archivedConversion && !(offer === "terminal" && !deviceLocal && !caps.canUseTerminal)) {
           items.push({
-          id: `switch-view:${s.id}`,
-          label: deviceLocal
-            ? offer === "structured"
-              ? "Show structured view on this device"
-              : "Show terminal on this device"
-            : offer === "structured"
-              ? "Switch to structured view…"
-              : "Switch to terminal…",
-          icon: offer === "structured" ? Sparkles : SquareTerminal,
-          onClick: () => void handleSwitchView(s.id, offer === "structured"),
-        });
-      }
+            id: `switch-view:${s.id}`,
+            label: deviceLocal
+              ? offer === "structured"
+                ? "Show structured view on this device"
+                : "Show terminal on this device"
+              : offer === "structured"
+                ? "Switch to structured view…"
+                : "Switch to terminal…",
+            icon: offer === "structured" ? Sparkles : SquareTerminal,
+            onClick: () => void handleSwitchView(s.id, offer === "structured"),
+          });
+        }
       }
     }
     items.push(

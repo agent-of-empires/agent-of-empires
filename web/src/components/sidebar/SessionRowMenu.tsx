@@ -474,8 +474,7 @@ export function SingleRowMenuItems({
                 }
                 return structured ? "Switch to structured view…" : "Switch to terminal…";
               },
-              targetDetail: (s) =>
-                `${s.status}, ${deviceLocalFor(s) ? "on this device" : "for everyone"}`,
+              targetDetail: (s) => `${s.status}, ${deviceLocalFor(s) ? "on this device" : "for everyone"}`,
               testId: "sidebar-context-menu-switch-view",
               glyph: icon(SquareTerminal),
             },
