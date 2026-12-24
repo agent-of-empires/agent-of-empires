@@ -8,7 +8,9 @@
 //!
 //! - The gate counts the launch's real auth route. A configured `host_hooks.before_start`
 //!   hook may produce one, so the hook runs lazily: only when the cheap decision would refuse
-//!   and the hook has no usable resolution yet. An empty result is a result.
+//!   and the hook has no usable resolution yet. An empty result is a result. A launch about
+//!   to discard its container for its provider grants also resolves it first
+//!   ([`Instance::provider_binding_stale`]), into the same slot.
 //! - A resolution belongs to the session, not to a copy of its row: one slot per session id
 //!   (`BEFORE_START_SLOTS`), whose lock is the resolution guard. Concurrent callers and the
 //!   come-up run the hook once between them. A wait for the lock is bounded by the hook
@@ -947,7 +949,13 @@ impl Instance {
     /// switch any grant but the one the target gets under the host's environment now, or
     /// mounts, routing or activation rules a plugin update has since changed while a build
     /// now applies something else. A container without the label predates it and is kept.
-    pub fn provider_binding_stale(&self, store: &dyn SessionStore) -> Result<bool> {
+    /// A stale verdict is taken on the `before_start` environment a replacement comes up
+    /// with: `run_hook` resolves it into the session's slot, which that come-up consumes.
+    pub fn provider_binding_stale(
+        &mut self,
+        store: &dyn SessionStore,
+        run_hook: &mut impl BeforeStartHook,
+    ) -> Result<bool> {
         let sandbox = self
             .sandbox_info
             .as_ref()
@@ -977,9 +985,23 @@ impl Instance {
         }
         // The binding comes from the build that creates the container, so both read one set
         // of final inputs. It leaves a running container's credential rotation alone.
-        let built =
-            self.build_container_config_with(&config, container_config::CredentialFold::SeedOnly)?;
-        Ok(container.provider_binding_matches(&built.provider_binding)? == Some(false))
+        let stale = |this: &Self| -> Result<bool> {
+            let built = this
+                .build_container_config_with(&config, container_config::CredentialFold::SeedOnly)?;
+            Ok(container.provider_binding_matches(&built.provider_binding)? == Some(false))
+        };
+        if config.profile.host_hooks.before_start.is_empty() {
+            // As the come-up does, drop what an earlier hook left on the row.
+            self.ensure_before_start_env(false, &config, run_hook)?;
+            return stale(self);
+        }
+        // The row's hook result (none after a Daemon restart) may not be the one a
+        // replacement comes up with, so a discard waits for that one.
+        if !stale(self)? {
+            return Ok(false);
+        }
+        self.resolve_before_start_in_slot(&config, std::time::Duration::ZERO, run_hook)?;
+        stale(self)
     }
 
     fn container_agent_identity(&self) -> Result<String> {

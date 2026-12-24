@@ -3031,7 +3031,8 @@ impl ProviderInputs {
     ///   through another variable or the fallback agree. A provider mount a later mount at
     ///   its container path replaces, or a variable the build delivers the same without the
     ///   provider, applies nothing. A container holding the applied digest a build gets now
-    ///   is always reused, on a switch too.
+    ///   is reused. On a switch, when that digest names a forwarded host value, the
+    ///   container's value for it must also match, compared in memory as below.
     /// - `keys` digests the same with variable names only. A container with these keys and
     ///   another applied digest (a literal routing flag where this build forwards the same
     ///   host value, or the reverse) is reused when its environment, read from the runtime
@@ -3049,10 +3050,10 @@ impl ProviderInputs {
     ///
     /// | Input | Compared by |
     /// |---|---|
-    /// | common environment, `extra_env`, before-start values, AoE-managed variables | this label, where a provider key collides |
+    /// | common environment, `extra_env`, before-start values (resolved before a discard), AoE-managed variables | this label, where a provider key collides |
     /// | `extra_volumes` and AoE-managed mounts | this label, where one replaces a provider mount |
     /// | the host file a provider mount resolves to | this label, by its canonical path, hashed |
-    /// | forwarded and inherited host values | in memory; the label holds the key |
+    /// | forwarded and inherited host values | in memory on a switch or a value-only change; the label holds the key |
     /// | grant (the profile-resolved agent), pick, activation rules, runtime read-only support | this label |
     /// | agent tool, sandbox store generation, shared credential mounts | their own labels |
     /// | workspace mount | the project check before a launch |
@@ -3122,6 +3123,9 @@ impl ProviderInputs {
                     .map(|e| (e.key().to_string(), e.value().to_string()))
                     .collect(),
             ),
+            inherits: applied_env
+                .iter()
+                .any(|e| matches!(e, EnvEntry::Inherit { .. })),
         }
     }
 }
@@ -9023,6 +9027,22 @@ volume_ignores = ["target", "node_modules"]
         other.env.clear();
         let unrouted = binding(std::slice::from_ref(&other), Some("other"), true, home);
         assert!(unrouted.accepts(&forwarded.label));
+        // Both agents forward AOE_TEST_KEY, so the label names it alone and a switch compares
+        // the container's value in memory: the old code reused it holding "2". A runtime that
+        // reports no environment replaces it. A launch of the same agent, and a switch with
+        // no host value applied, read no environment.
+        for (value, reused) in [(Some("1"), true), (Some("2"), false), (None, false)] {
+            let env = || Ok::<_, ()>(value.map(|value| vec![format!("AOE_TEST_KEY={value}")]));
+            assert_eq!(
+                unrouted.reuses(&forwarded.label, env),
+                Ok(reused),
+                "{value:?}"
+            );
+        }
+        let same_agent = binding(std::slice::from_ref(&other), Some("other"), false, home);
+        assert_eq!(same_agent.reuses(&forwarded.label, || Err(())), Ok(true));
+        let granted_nothing = binding(&[], None, true, home);
+        assert_eq!(granted_nothing.reuses(&nothing.label, || Err(())), Ok(true));
 
         // A switch compares the mounts a build applies now, not those declared; a launch of
         // the same agent under the same declaration keeps the container whether the file is

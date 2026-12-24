@@ -199,6 +199,8 @@ pub struct ProviderBinding {
     /// The values this build delivers for the keys the provider applies, compared in memory
     /// with a container's environment and never written to the label.
     pub delivered: DeliveredEnv,
+    /// Whether one of those values comes from the host, which the label holds by name only.
+    pub inherits: bool,
 }
 
 /// Values compared in memory only; `Debug` shows the keys.
@@ -229,21 +231,27 @@ impl ProviderBinding {
         Self::parts(&self.label).1 == applied || self.accepted.as_deref() == Some(declared)
     }
 
-    /// Whether a container labelled `label` may serve this selection. One that applies the
-    /// same keys and mounts with another applied digest (a literal where this build forwards
-    /// a host value, or the reverse) is reused when `inspect_env`, its `KEY=value`
-    /// environment, holds every value this build delivers for them; `None` replaces it.
+    /// Whether a container labelled `label` may serve this selection: [`Self::accepts`], with
+    /// values compared in memory where the label cannot tell. `inspect_env`, the container's
+    /// `KEY=value` environment, must hold every value this build delivers for the provider's
+    /// keys when the container applies the same keys and mounts under another applied digest
+    /// (a literal where this build forwards a host value, or the reverse), and on a switch
+    /// when the applied digest matches but holds a host value, which it names only. `None`
+    /// replaces it; nothing is inspected otherwise.
     pub fn reuses<E>(
         &self,
         label: &str,
         inspect_env: impl FnOnce() -> Result<Option<Vec<String>>, E>,
     ) -> Result<bool, E> {
         if self.accepts(label) {
-            return Ok(true);
-        }
-        let keys = Self::parts(label).2;
-        if keys.is_none() || keys != Self::parts(&self.label).2 {
-            return Ok(false);
+            if self.accepted.is_some() || !self.inherits {
+                return Ok(true);
+            }
+        } else {
+            let keys = Self::parts(label).2;
+            if keys.is_none() || keys != Self::parts(&self.label).2 {
+                return Ok(false);
+            }
         }
         Ok(inspect_env()?.is_some_and(|env| {
             self.delivered.0.iter().all(|(key, value)| {

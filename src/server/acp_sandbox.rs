@@ -186,7 +186,10 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             .sandbox_info
             .as_ref()
             .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
-        let rebind = instance.provider_binding_stale(&*store)?;
+        // A swap discards the container anyway: no hook runs to judge it.
+        let rebind = !provider_swap
+            && instance
+                .provider_binding_stale(&*store, &mut exclusion.before_start_hook(&store))?;
         if worker_up && (provider_swap || rebind) {
             return Err(crate::session::DestinationContainerDeferred.into());
         }
@@ -914,6 +917,70 @@ mod tests {
         preflight(instance.clone(), store.clone()).await.unwrap();
         assert!(launch(instance, store).await.unwrap());
         assert!(!resource.exists());
+    }
+
+    /// A Daemon restart empties the row's `before_start` result. A switch to an agent with
+    /// the same grants keeps the container when the hook's value still matches the forward
+    /// (the old code built without it, counted the forward as applied and discarded it), and
+    /// replaces it when the hook now mints another value.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_switch_after_a_daemon_restart_resolves_the_hook_before_it_discards() {
+        let _env = crate::session::test_support::EnvGuard::unset(&[
+            "CLAUDE_CODE_USE_VERTEX",
+            "ANTHROPIC_VERTEX_REGION",
+            "CLOUD_ML_REGION",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ])
+        .and_set("ANTHROPIC_VERTEX_PROJECT_ID", "proj")
+        .and_set("SHELL", "/bin/sh");
+        for (minted_now, kept) in [("proj", true), ("other", false)] {
+            let app = crate::session::test_support::isolate_app_dir();
+            let hook = |value: &str| vec![format!("echo ANTHROPIC_VERTEX_PROJECT_ID={value}")];
+            crate::session::config::update_config(|c| {
+                c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                let detect_as = &mut c.session.agent_detect_as;
+                detect_as.insert("work-claude".into(), "claude".into());
+                c.host_hooks.before_start = hook("proj");
+            })
+            .unwrap();
+            let claude = app.path().join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            let credential =
+                crate::session::sandbox_login::claude::fixtures::credential(u64::MAX / 2);
+            std::fs::write(claude.join(".credentials.json"), credential).unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            (instance.tool, instance.agent_name) = ("claude".into(), Some("claude".into()));
+            instance.sandbox_info.as_mut().unwrap().provider = Some("vertex".into());
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let (_state, store) = native(&instance).await;
+            let (mut built, _, created) = construct_for_test(store.clone(), instance).await;
+            assert!(created);
+            let resource = runtime.path().join("resources/built-original");
+            std::fs::write(resource.join("running"), "false").unwrap();
+            crate::session::config::update_config(|c| c.host_hooks.before_start = hook(minted_now))
+                .unwrap();
+            built
+                .sandbox_info
+                .as_mut()
+                .unwrap()
+                .before_start_env
+                .clear();
+            let stale = tokio::task::spawn_blocking(move || {
+                let hook = &mut Instance::mint_before_start_env;
+                built.ensure_sandbox_launchable_for(&*store, Some("work-claude"), &[], hook)?;
+                built.provider_binding_stale(&*store, hook)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(stale, !kept, "{minted_now}");
+        }
     }
 
     #[cfg(unix)]
