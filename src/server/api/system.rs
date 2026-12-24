@@ -2881,10 +2881,16 @@ async fn commit_bound_profile(
         namespace = state.profile_namespace.write() => namespace,
     };
     // A kept-change write whose caller was cancelled lands before the profile moves.
-    let fence = tokio::select! {
-        biased;
-        _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        fence = state.profile_write_fence.write() => fence,
+    let fence = match &mutation {
+        ProfileMutation::Rename { name, .. } | ProfileMutation::Delete { name, .. } => {
+            let fence = state.profile_write_fence(name);
+            Some(tokio::select! {
+                biased;
+                _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                fence = fence.write_owned() => fence,
+            })
+        }
+        _ => None,
     };
     let transaction = Transaction::try_acquire();
     if state.shutdown.is_cancelled() {
@@ -3079,6 +3085,7 @@ async fn commit_bound_profile(
             }
             ProfileMutation::Rename { .. } => {}
             ProfileMutation::Delete { name, .. } => {
+                crate::server::acp_events::forget_unstored_session_changes(&state, name);
                 crate::server::remove_profile_disk_watch(&state, name).await
             }
             ProfileMutation::SetDefault(_) => {}

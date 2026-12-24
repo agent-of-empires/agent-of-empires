@@ -1129,7 +1129,7 @@ pub(super) fn persist_or_keep(
     #[cfg(test)]
     let _paused = pause_kept_write_for_test(id);
     // Held to the end: the write can outlive its cancelled caller's guards.
-    let fence = state.profile_write_fence.clone().try_read_owned();
+    let fence = state.profile_write_fence(&profile).try_read_owned();
     let (changes, _fence) = {
         let mut kept = state
             .unstored_session_changes
@@ -1345,7 +1345,7 @@ impl KeptSessionChanges {
     /// What is kept for `id` in `profile`, refused when it is bound to another profile, as after
     /// a rename since `profile` was read. The caller holds the session's instance lock.
     pub(crate) fn of(state: &AppState, id: &str, profile: &str) -> anyhow::Result<Option<Self>> {
-        let fence = state.profile_write_fence.clone().try_read_owned();
+        let fence = state.profile_write_fence(profile).try_read_owned();
         let kept = state
             .unstored_session_changes
             .lock()
@@ -1418,7 +1418,7 @@ impl KeptSessionChanges {
 }
 
 /// Rebind the changes kept for `from`'s rows to `to` once the profile was renamed. The caller
-/// holds the profile namespace and the write fence exclusively.
+/// holds the profile namespace and `from`'s write fence exclusively.
 pub(crate) fn rename_unstored_session_changes(state: &AppState, from: &str, to: &str) {
     for entry in state
         .unstored_session_changes
@@ -1429,6 +1429,17 @@ pub(crate) fn rename_unstored_session_changes(state: &AppState, from: &str, to: 
     {
         entry.profile = to.to_owned();
     }
+}
+
+/// Drop the changes kept for the rows of the deleted `profile`, so a write scheduled before the
+/// delete finds nothing to open. The caller holds the profile namespace and `profile`'s write
+/// fence exclusively.
+pub(crate) fn forget_unstored_session_changes(state: &AppState, profile: &str) {
+    state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, entry| entry.profile != profile);
 }
 
 pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &str) {
@@ -4678,60 +4689,79 @@ mod tests {
         }
     }
 
-    /// A project attachment cancelled after scheduling its drain's write, then a rename of the
-    /// profile: the orphaned write leaves the rebound clear kept rather than dropping it, and the
-    /// retry lands it under the new name.
+    /// A project attachment cancelled after scheduling its drain's write, then a rename or delete
+    /// of the profile: the orphaned write neither drops the rebound clear nor opens the deleted
+    /// profile, and the retry lands the clear under the new name.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial]
     async fn an_orphaned_drain_write_keeps_a_clear_rebound_by_a_rename() {
         use axum::response::IntoResponse;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let (state, id) = test_support::refused_fork_clear_in_for_test("work").await;
-        let gate = kept_write_gate_for_test(&id);
-        let (caller_state, caller_id) = (state.clone(), id.clone());
-        let caller = tokio::spawn(async move {
-            let _namespace = caller_state.profile_namespace.read().await;
-            let repo = std::path::Path::new("/tmp");
-            let refuse = crate::session::attach_project::ExistingBranch::Refuse;
-            let attach = crate::server::attach_project::attach_project(
-                &caller_state,
-                &caller_id,
-                repo,
-                refuse,
-                true,
-            );
-            drop(attach.await);
-        });
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let entered = tokio::time::timeout_at(deadline, gate.entered).await;
-        entered.expect("the drain scheduled its write").unwrap();
-        caller.abort();
-        assert!(caller.await.unwrap_err().is_cancelled());
+        for delete in [false, true] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (state, id) = test_support::refused_fork_clear_in_for_test("work").await;
+            let gate = kept_write_gate_for_test(&id);
+            let (caller_state, caller_id) = (state.clone(), id.clone());
+            let caller = tokio::spawn(async move {
+                let _namespace = caller_state.profile_namespace.read().await;
+                let repo = std::path::Path::new("/tmp");
+                let refuse = crate::session::attach_project::ExistingBranch::Refuse;
+                let attach = crate::server::attach_project::attach_project(
+                    &caller_state,
+                    &caller_id,
+                    repo,
+                    refuse,
+                    true,
+                );
+                drop(attach.await);
+            });
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let entered = tokio::time::timeout_at(deadline, gate.entered).await;
+            entered.expect("the drain scheduled its write").unwrap();
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
 
-        let body = crate::daemon::RenameProfileBody {
-            new_name: "renamed".into(),
-        };
-        let path = axum::extract::Path("work".to_owned());
-        let state_arg = axum::extract::State(state.clone());
-        let renamed = crate::server::api::rename_profile(state_arg, path, Ok(axum::Json(body)));
-        assert!(renamed.await.into_response().status().is_success());
-        gate.resume.send(()).unwrap();
-        let _ = tokio::time::timeout_at(deadline, gate.done).await;
-        {
-            let kept = state.unstored_session_changes.lock().unwrap();
-            let entry = kept.get(&id).expect("the rebound clear stays kept");
-            assert_eq!(entry.profile, "renamed");
-            assert!(!entry.changes.is_empty() && !entry.writing);
+            let path = axum::extract::Path("work".to_owned());
+            let state_arg = axum::extract::State(state.clone());
+            let status = if delete {
+                crate::session::create_profile("other").unwrap();
+                let query = crate::daemon::DeleteProfileQuery {
+                    replacement_default: None,
+                };
+                let query = Ok(axum::extract::Query(query));
+                let deleted = crate::server::api::delete_profile(state_arg, path, query);
+                deleted.await.into_response().status()
+            } else {
+                let body = crate::daemon::RenameProfileBody {
+                    new_name: "renamed".into(),
+                };
+                let renamed =
+                    crate::server::api::rename_profile(state_arg, path, Ok(axum::Json(body)));
+                renamed.await.into_response().status()
+            };
+            assert!(status.is_success(), "{delete}: {status}");
+            gate.resume.send(()).unwrap();
+            let done = tokio::time::timeout_at(deadline, gate.done).await;
+            done.expect("the orphaned write returned").unwrap_err();
+            let health = state.canonical_health.read().await.clone();
+            assert_eq!(health, crate::daemon::RuntimeHealth::Healthy, "{delete}");
+            if !delete {
+                let kept = state.unstored_session_changes.lock().unwrap();
+                let entry = kept.get(&id).expect("the rebound clear stays kept");
+                assert_eq!(entry.profile, "renamed");
+                assert!(!entry.changes.is_empty() && !entry.writing);
+            }
+
+            retry_unstored_session_changes(&state).await;
+            assert!(state.unstored_session_changes.lock().unwrap().is_empty());
+            let work = crate::session::get_app_dir().unwrap().join("profiles/work");
+            assert!(!work.exists(), "{delete}");
+            if !delete {
+                let disk = test_support::load_instances_from_disk_for_test("renamed");
+                let row = disk.iter().find(|row| row.id == id).expect("the row");
+                assert_eq!(row.acp_session_id, None);
+                assert!(row.fork_pending.is_none());
+            }
         }
-
-        retry_unstored_session_changes(&state).await;
-        assert!(state.unstored_session_changes.lock().unwrap().is_empty());
-        let disk = test_support::load_instances_from_disk_for_test("renamed");
-        let row = disk.iter().find(|row| row.id == id).expect("the row");
-        assert_eq!(row.acp_session_id, None);
-        assert!(row.fork_pending.is_none());
-        let work = crate::session::get_app_dir().unwrap().join("profiles/work");
-        assert!(!work.exists());
     }
 
     /// A profile rename waits for a drain's write that outlived its cancelled caller, so the
@@ -4775,10 +4805,12 @@ mod tests {
             let renamed = crate::server::api::rename_profile(state_arg, path, Ok(axum::Json(body)));
             renamed.await.into_response().status()
         });
-        while state.profile_namespace.try_read().is_ok() {
+        // Parked on the fence the write holds.
+        let fence = state.profile_write_fence("work");
+        while fence.try_read().is_ok() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the rename never started"
+                "the rename never waited"
             );
             tokio::task::yield_now().await;
         }

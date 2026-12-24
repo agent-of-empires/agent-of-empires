@@ -188,11 +188,8 @@ pub struct AppState {
     pub cityhall_mode: bool,
     pub instances: Arc<RwLock<Vec<Instance>>>,
     pub(crate) profile_namespace: Arc<RwLock<()>>,
-    /// Held shared by a kept-change write that can outlive its caller's namespace guard, and
-    /// exclusively by a profile mutation after it takes the namespace, so a profile never moves
-    /// under such a write. Taken with `try_read` only: a live caller's namespace guard keeps the
-    /// exclusive side out.
-    pub(crate) profile_write_fence: Arc<RwLock<()>>,
+    pub(crate) profile_write_fences:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<RwLock<()>>>>,
     pub(crate) profile_retirements: std::sync::Mutex<ProfileRetirementLanes>,
     pub(crate) aliased_worker_stores: Arc<RwLock<()>>,
     pub(crate) publication: Arc<RwLock<()>>,
@@ -529,6 +526,18 @@ impl AppState {
             work(&profile)
         })
         .await
+    }
+
+    /// Held shared by a kept-change write that can outlive its caller's guards, and exclusively
+    /// by a rename or delete of `profile` once it holds the namespace, so the profile never moves
+    /// under such a write. Take the shared side with `try_read` only.
+    pub(crate) fn profile_write_fence(&self, profile: &str) -> Arc<RwLock<()>> {
+        self.profile_write_fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(profile.to_owned())
+            .or_default()
+            .clone()
     }
 
     pub(crate) fn rename_served_profile(&self, old_name: &str, new_name: &str) {
