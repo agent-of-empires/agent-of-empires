@@ -1119,6 +1119,10 @@ struct JournalEntry {
     profile: String,
     generation: u64,
     changes: Vec<AcpSessionChange>,
+    /// The assignment queued behind `changes`. Nothing observes it again after a restart, so the
+    /// restart applies it as a plain change after them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assigned: Option<String>,
 }
 
 fn journal_path() -> anyhow::Result<std::path::PathBuf> {
@@ -1150,10 +1154,11 @@ impl UnstoredSessionChanges {
         let entries = journal
             .iter()
             .map(|entry: &JournalEntry| {
+                let assigned = entry.assigned.clone().map(AcpSessionChange::Assigned);
                 let change = UnstoredSessionChange {
                     profile: entry.profile.clone(),
                     generation: entry.generation,
-                    changes: entry.changes.clone(),
+                    changes: entry.changes.iter().cloned().chain(assigned).collect(),
                     assignment: None,
                     writing: false,
                 };
@@ -1174,12 +1179,12 @@ impl UnstoredSessionChanges {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|(_, entry)| !entry.changes.is_empty())
             .map(|(id, entry)| JournalEntry {
                 id: id.clone(),
                 profile: entry.profile.clone(),
                 generation: entry.generation,
                 changes: entry.changes.clone(),
+                assigned: entry.assignment.as_ref().map(|(_, id, _)| id.clone()),
             })
             .collect();
         current.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1759,7 +1764,7 @@ async fn persist_assignment(
     }
     // A kept clear must land before this assignment, or its retry would erase it.
     flush_unstored_session_changes(state, &frame.session_id).await;
-    {
+    let save = 'queue: {
         let mut kept = state
             .unstored_session_changes
             .lock()
@@ -1778,8 +1783,8 @@ async fn persist_assignment(
             }
             if !entry.changes.is_empty() {
                 // The retry observes it again in full once they land.
-                entry.assignment = Some((frame.clone(), assigned_id, from_replay));
-                return None;
+                entry.assignment = Some((frame.clone(), assigned_id.clone(), from_replay));
+                break 'queue false;
             }
         }
         match behind {
@@ -1800,6 +1805,11 @@ async fn persist_assignment(
                 kept.remove(&frame.session_id);
             }
         }
+        true
+    };
+    state.unstored_session_changes.store();
+    if !save {
+        return None;
     }
     match save_assignment(state, frame, assigned_id, from_replay).await {
         Ok(idle) => {
@@ -1832,6 +1842,8 @@ fn settle_queued_assignment(
     }) {
         kept.remove(&frame.session_id);
     }
+    drop(kept);
+    state.unstored_session_changes.store();
 }
 
 /// Write the assignment; `Ok` once it landed or proved superseded, `Err` on a refusal.
@@ -4531,6 +4543,28 @@ mod tests {
             assert_eq!(disk[0].acp_session_id, None, "{renamed}");
             assert!(disk[0].fork_pending.is_none());
         }
+    }
+
+    /// An assignment queued behind a refused clear lands after it once a restart replays both.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_queued_assignment_outlives_a_restart_behind_its_clear() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id, epoch) = refused_clear_behind_a_worker().await;
+        let frame = assigned(&id, 1, "new", epoch);
+        persist_assigned_observation(&state, &frame, "new".into(), false).await;
+        drop(state);
+
+        let rows = test_support::load_instances_from_disk_for_test("default");
+        let state = test_support::build_test_app_state_configured(rows, |state| {
+            state.unstored_session_changes = UnstoredSessionChanges::load();
+        });
+        test_support::refresh_canonical_metadata_for_test(&state).await;
+        retry_unstored_session_changes(&state).await;
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
+        assert!(disk[0].fork_pending.is_none());
+        assert!(!journal_path().unwrap().exists());
     }
 
     /// An assignment queued behind a kept clear lands with it once only another profile fails.
