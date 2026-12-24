@@ -343,19 +343,21 @@ pub(crate) fn apply_terminal_fork_seed(
     unattributed_parent_agent: Option<&str>,
 ) -> anyhow::Result<()> {
     if instance.is_sandboxed() {
-        let agent = unattributed_parent_agent.or_else(|| {
-            parent
-                .execution
-                .as_ref()
-                .map(|execution| execution.agent.as_str())
-        });
+        let recorded = parent
+            .execution
+            .as_ref()
+            .map(|execution| execution.agent.as_str());
         // Each sandbox has its own store, and only Prime's conversation is handed off into it.
-        let copied_at_launch = agent.and_then(native_definition).is_some_and(|def| {
-            matches!(def.fork_strategy, ForkStrategy::ValueFlag(_)) && def.can_fork_in(true)
-        });
-        if !copied_at_launch {
+        let handed_off = recorded
+            .and_then(native_definition)
+            .and_then(|def| def.session_support?.capture)
+            .is_some_and(|capture| {
+                capture.backend == crate::agents::SessionCaptureBackend::PrimeAgent
+            });
+        if !handed_off {
+            let agent = unattributed_parent_agent.or(recorded).unwrap_or("unknown");
             return Err(ForkIntoSandboxUnsupported {
-                agent: agent.unwrap_or("unknown").to_owned(),
+                agent: agent.to_owned(),
             }
             .into());
         }
@@ -604,7 +606,7 @@ mod tests {
     fn a_fork_into_a_sandbox_is_refused_unless_the_conversation_can_be_copied_there() {
         use ConversationProvenance::{Observed, Unknown};
         let home = crate::session::test_support::isolate_app_dir();
-        // The carry inspects the runtime for a sandboxed Claude child.
+        // Keeps a regression off the host's container runtime.
         let _runtime = crate::session::test_support::failing_container_runtime(home.path());
         let sandbox = serde_json::json!({"enabled": true, "image": "i", "container_name": "c"});
         let unattributed = ConversationBinding::unknown("parent-uuid");
@@ -614,7 +616,8 @@ mod tests {
             ("pi", true, bound(Observed), None, true),
             ("opencode", true, bound(Observed), None, true),
             ("omp", true, bound(Observed), None, true),
-            ("claude", true, unattributed, Some("claude"), true),
+            ("claude", true, unattributed.clone(), Some("claude"), true),
+            ("prime-agent", true, unattributed, Some("prime-agent"), true),
             ("prime-agent", true, bound(Observed), None, false),
             // Unqualified, so the carry leaves the host's Claude alone.
             ("claude", false, bound(Unknown), None, false),

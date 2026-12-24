@@ -646,7 +646,7 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
-async fn a_sandboxed_claude_fork_is_refused_before_a_session_is_stored() -> anyhow::Result<()> {
+async fn a_refused_sandboxed_claude_fork_says_why_and_leaves_no_session() -> anyhow::Result<()> {
     let home = crate::session::test_support::isolate_app_dir();
     let (_runtime, _calls) = crate::session::test_support::probing_container_runtime(home.path());
     let project = tempfile::tempdir()?;
