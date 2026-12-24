@@ -1524,6 +1524,20 @@ fn stage_receipt(
     config: &crate::session::Config,
     workspace: &Path,
 ) -> Result<()> {
+    stage_receipt_with(app, receipt, path, home, config, workspace, None)
+}
+
+/// Seeds every part from one read of the declaration: the launch's own,
+/// `pinned`, when it was resolved for the receipt's tool and command.
+fn stage_receipt_with(
+    app: &Path,
+    receipt: &mut Receipt,
+    path: &Path,
+    home: &Path,
+    config: &crate::session::Config,
+    workspace: &Path,
+    pinned: Option<&container_config::LaunchDeclaration>,
+) -> Result<()> {
     if receipt.phase != Phase::Planned {
         return Ok(());
     }
@@ -1546,6 +1560,9 @@ fn stage_receipt(
     let tool = receipt.tool.clone();
     let command = stored_command(&receipt.retired_identity, &tool, config).map(str::to_owned);
     let selection = container_config::ContainerAgentSelection::new(&tool, command.as_deref());
+    let declaration = selection
+        .with_declaration(pinned)
+        .declaration(&config.session);
     for part in &mut receipt.roots {
         if let Some(published) = &part.published {
             let certificate = owned_root(app, &receipt.instance, &part.root.path)?.context(
@@ -1560,7 +1577,7 @@ fn stage_receipt(
                 .retain(|role| !certificate.root.roles.contains(role));
             if !missing.roles.is_empty() {
                 container_config::extend_owned_content(
-                    selection,
+                    &declaration,
                     &missing,
                     home,
                     &config.session,
@@ -1599,7 +1616,7 @@ fn stage_receipt(
             anchor.remove_staged_dir(leaf)?;
             let stage = anchor.create_child(leaf)?;
             let carried = container_config::seed_content_stage(
-                selection,
+                &declaration,
                 &capability,
                 &part.root,
                 stage.path(),
@@ -2604,7 +2621,15 @@ fn ensure_fresh_content_with(
                 write_receipt(&path, &receipt)?;
             }
             drop(transition);
-            stage_receipt(app, &mut receipt, &path, home, config, workspace)?;
+            stage_receipt_with(
+                app,
+                &mut receipt,
+                &path,
+                home,
+                config,
+                workspace,
+                selection.pinned_declaration(),
+            )?;
             let _transition = crate::session::acquire_storage_flock(app, layout::LOCK)?;
             let mut current = container_config::sandbox_content_roots(
                 tool,
@@ -2663,6 +2688,14 @@ pub(crate) fn instance_ready(instance: &crate::session::Instance) -> Result<bool
 pub(crate) fn admit_fresh_instance(
     instance: &crate::session::Instance,
 ) -> Result<crate::session::StorageFlock> {
+    admit_fresh_instance_with(instance, None)
+}
+
+/// [`admit_fresh_instance`] seeding with the launch's `declaration`.
+pub(crate) fn admit_fresh_instance_with(
+    instance: &crate::session::Instance,
+    declaration: Option<&container_config::LaunchDeclaration>,
+) -> Result<crate::session::StorageFlock> {
     if instance.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION {
         bail!(super::SandboxMigrationError::Deferred);
     }
@@ -2671,11 +2704,12 @@ pub(crate) fn admit_fresh_instance(
     let config =
         crate::session::config::profile_config::resolve_config(&instance.effective_profile())?;
     let command = instance.get_tool_command();
+    let selection = container_config::ContainerAgentSelection::new(&instance.tool, Some(&command));
     ensure_fresh_content(
         &app,
         &home,
         &instance.id,
-        container_config::ContainerAgentSelection::new(&instance.tool, Some(&command)),
+        selection.with_declaration(declaration),
         &instance_roots(instance)?,
         &config,
         Path::new(&instance.container_workdir()),

@@ -446,17 +446,38 @@ fn launch_config_mounts(
     merged.into()
 }
 
-/// The rows a launch of `tool` running `command` seeds. A launch with no
-/// stored command runs its declaration's own, so only a declaration that names
-/// one is selected then.
-fn launch_rows(
-    tool: &str,
-    command: Option<&str>,
-    session: &super::SessionConfig,
-) -> std::borrow::Cow<'static, [AgentConfigMount]> {
-    let declared = declared_sandbox_agent(tool, command, session)
-        .filter(|agent| agent.contribution().command.is_some());
-    launch_config_mounts(declared.as_ref().map(|agent| agent.contribution()))
+/// One registry read of the declaration a launch of `tool` running `command`
+/// selects, so its mount plan and the store it seeds use the same revision.
+#[derive(Clone)]
+pub(crate) struct LaunchDeclaration {
+    tool: String,
+    command: Option<String>,
+    agent: Option<crate::plugin::agent_integration::DeclaredAgent>,
+}
+
+impl LaunchDeclaration {
+    pub(crate) fn resolve(
+        tool: &str,
+        command: Option<&str>,
+        session: &super::SessionConfig,
+    ) -> Self {
+        Self {
+            tool: tool.to_owned(),
+            command: command.map(str::to_owned),
+            agent: declared_sandbox_agent(tool, command, session),
+        }
+    }
+
+    /// The rows the launch seeds. A launch with no stored command runs its
+    /// declaration's own, so only a declaration that names one is selected then.
+    fn rows(&self) -> std::borrow::Cow<'static, [AgentConfigMount]> {
+        launch_config_mounts(
+            self.agent
+                .as_ref()
+                .map(|agent| agent.contribution())
+                .filter(|entry| entry.command.is_some()),
+        )
+    }
 }
 
 /// MCP servers reach sandboxed agents only through ACP forwarding, so Claude's host
@@ -1540,7 +1561,7 @@ enum ContentSeedMode {
 }
 
 pub(crate) fn seed_content_stage(
-    selection: ContainerAgentSelection<'_>,
+    declaration: &LaunchDeclaration,
     input: &crate::migrations::v033_isolate_sandbox_content::ContentSeed<'_>,
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     destination: &Path,
@@ -1549,7 +1570,7 @@ pub(crate) fn seed_content_stage(
     workspace: &Path,
 ) -> Result<BTreeSet<String>> {
     seed_content_roles(
-        selection,
+        declaration,
         input.path(),
         root,
         destination,
@@ -1563,14 +1584,21 @@ pub(crate) fn seed_content_stage(
 /// Add only absent configuration for newly required roles. This does not
 /// construct a fresh-stage capability or replace an owned native store.
 pub(crate) fn extend_owned_content(
-    selection: ContainerAgentSelection<'_>,
+    declaration: &LaunchDeclaration,
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     home: &Path,
     session: &super::SessionConfig,
     workspace: &Path,
 ) -> Result<()> {
     seed_content_roles(
-        selection, &root.host, root, &root.path, home, session, workspace, None,
+        declaration,
+        &root.host,
+        root,
+        &root.path,
+        home,
+        session,
+        workspace,
+        None,
     )
     .map(|_| ())
 }
@@ -1601,15 +1629,15 @@ fn merged_json_seed(
     ))?))
 }
 
-/// Seed `root`'s roles with the rows the launch `selection` selects, so a
+/// Seed `root`'s roles with the rows of the launch's `declaration`, so a
 /// takeover's lists and rewrite apply before that launch finds the store
 /// already seeded. Roles of other tools sharing the root keep their bundled rows.
 #[expect(
     clippy::too_many_arguments,
-    reason = "seeding keeps the launch selection with the store and session context"
+    reason = "seeding keeps the launch declaration with the store and session context"
 )]
 fn seed_content_roles(
-    selection: ContainerAgentSelection<'_>,
+    declaration: &LaunchDeclaration,
     source: &Path,
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     destination: &Path,
@@ -1619,7 +1647,7 @@ fn seed_content_roles(
     input: Option<&crate::migrations::v033_isolate_sandbox_content::ContentSeed<'_>>,
 ) -> Result<BTreeSet<String>> {
     use std::os::unix::fs::PermissionsExt;
-    let rows = launch_rows(selection.tool, selection.command, session);
+    let rows = declaration.rows();
     let mounts = rows
         .iter()
         .filter(|mount| root.roles.contains(&mount.container_suffix));
@@ -2595,6 +2623,25 @@ pub fn refresh_agent_configs_for_instance<'a>(
     fold: CredentialFold,
     context: impl RefreshContext<'a>,
 ) {
+    refresh_agent_configs_with(
+        profile_config,
+        instance_id,
+        ContainerAgentSelection::new(tool, command),
+        fold,
+        context,
+    );
+}
+
+/// [`refresh_agent_configs_for_instance`] with the rows of the launch's
+/// pinned declaration.
+pub(crate) fn refresh_agent_configs_with<'a>(
+    profile_config: &super::Config,
+    instance_id: &str,
+    selection: ContainerAgentSelection<'_>,
+    fold: CredentialFold,
+    context: impl RefreshContext<'a>,
+) {
+    let (tool, command) = (selection.tool, selection.command);
     let auto_propagate = context.auto_propagate();
     let workspace = context.workspace();
     let Some(home) = dirs::home_dir() else {
@@ -2605,7 +2652,7 @@ pub fn refresh_agent_configs_for_instance<'a>(
     };
     let declared = profile_config.session.agent_config_dir_for(tool, &home);
     let fold = fold.under(profile_config.sandbox.shared_credential);
-    let mounts = launch_rows(tool, command, &profile_config.session);
+    let mounts = selection.declaration(&profile_config.session).rows();
     for mount in mounts.iter().filter(|mount| mount.tool_name == agent.name) {
         let result = match declared.as_ref() {
             Some(directory) => prepare_sandbox_dir_from(
@@ -3010,6 +3057,7 @@ pub(crate) struct ContainerAgentSelection<'a> {
     credential_fold: CredentialFold,
     /// The launch's auth route; `None` counts as one that reads the shared credential.
     launch_auth: Option<&'a LaunchAuth>,
+    declaration: Option<&'a LaunchDeclaration>,
 }
 
 impl<'a> ContainerAgentSelection<'a> {
@@ -3020,7 +3068,38 @@ impl<'a> ContainerAgentSelection<'a> {
             selected_agent: None,
             credential_fold: CredentialFold::Freshest,
             launch_auth: None,
+            declaration: None,
         }
+    }
+
+    /// Use `declaration` instead of reading the registry again, when it was
+    /// resolved for this tool and command.
+    pub(crate) fn with_declaration(mut self, declaration: Option<&'a LaunchDeclaration>) -> Self {
+        self.declaration = declaration.filter(|declaration| {
+            declaration.tool == self.tool && declaration.command.as_deref() == self.command
+        });
+        self
+    }
+
+    pub(crate) fn pinned_declaration(&self) -> Option<&'a LaunchDeclaration> {
+        self.declaration
+    }
+
+    /// The pinned declaration, else one resolved now.
+    pub(crate) fn declaration(
+        &self,
+        session: &super::SessionConfig,
+    ) -> std::borrow::Cow<'a, LaunchDeclaration> {
+        self.declaration.map_or_else(
+            || {
+                std::borrow::Cow::Owned(LaunchDeclaration::resolve(
+                    self.tool,
+                    self.command,
+                    session,
+                ))
+            },
+            std::borrow::Cow::Borrowed,
+        )
     }
 
     /// Set the auth route the launch runs with (see [`Self::launch_auth`]).
@@ -3710,11 +3789,10 @@ pub(crate) fn build_container_config(
     let project_path = Path::new(project_path_str);
     let profile_config = &launch_config.profile;
     let profile_session_config = &profile_config.session;
-    let plugin_agent = declared_sandbox_agent(
-        agent_selection.tool,
-        agent_selection.command,
-        profile_session_config,
-    );
+    // The mount plan and the store's first fill share one registry read.
+    let declaration = agent_selection.declaration(profile_session_config);
+    let agent_selection = agent_selection.with_declaration(Some(&*declaration));
+    let plugin_agent = declaration.agent.as_ref();
     let active_agent = if plugin_agent.is_none() {
         resolve_active_agent(
             agent_selection.tool,
@@ -8285,6 +8363,39 @@ sandbox = "pane_scoped"
             assert_eq!(seeded["pluginRoot"], expected, "{command:?}");
             assert_eq!(store.join("CLAUDE.md").exists(), !rewritten, "{command:?}");
         }
+    }
+
+    /// A first fill seeds with the declaration its launch resolved, even when a
+    /// plugin update that keeps the command and roots lands before staging.
+    #[test]
+    #[serial_test::serial]
+    fn first_fill_seeds_with_the_launchs_resolved_declaration() {
+        let home = TempDir::new().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let host = home.path().join(".claude");
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("settings.json"), "{}").unwrap();
+        fs::write(host.join("CLAUDE.md"), "listed only after the update").unwrap();
+        let manifest = claude_takeover(75, ".claude", "capabilities = [\"session.integration\"]\n");
+        crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
+        let mut instance = crate::session::Instance::new("fresh", home.path().to_str().unwrap());
+        instance.tool = "claude".into();
+        instance.command = "claude-next".into();
+        let session = super::super::SessionConfig::default();
+        let declaration = LaunchDeclaration::resolve("claude", Some("claude-next"), &session);
+        let updated = manifest.replace("[\"settings.json\"]", "[\"settings.json\", \"CLAUDE.md\"]");
+        crate::session::test_support::install_agent_plugin("aoe.claude", &updated);
+        use crate::migrations::v033_isolate_sandbox_content::{
+            admit_fresh_instance_with, instance_roots,
+        };
+        drop(admit_fresh_instance_with(&instance, Some(&declaration)).unwrap());
+        let store = instance_roots(&instance).unwrap().remove(0).path;
+        assert!(store.join("settings.json").exists());
+        assert!(
+            !store.join("CLAUDE.md").exists(),
+            "the fill used a declaration the launch did not plan with"
+        );
     }
 
     /// A takeover's container env var is enforced when its row names it, and

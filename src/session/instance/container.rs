@@ -604,9 +604,19 @@ impl Instance {
         }
         // After every reload above, which may have replaced the tool.
         let command = self.get_tool_command().into_owned();
+        // Admission seeds, and the build mounts, from this one registry read.
+        let declaration = container_config::LaunchDeclaration::resolve(
+            &self.tool,
+            Some(&command),
+            &profile_config.session,
+        );
         // Fence native content around runtime effects, not reentrant hooks.
-        let mut content_admission =
-            Some(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(self)?);
+        let mut content_admission = Some(
+            crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(
+                self,
+                Some(&declaration),
+            )?,
+        );
         // Every lock is given up around the hook and taken back once the slot is free, after
         // the caller's own locks (which `run_hook` restores first): launch locks, content
         // admission, transition lock.
@@ -648,8 +658,9 @@ impl Instance {
                 }
                 checkpoint()?;
                 **admission = Some(
-                    crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(
+                    crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(
                         instance,
+                        Some(&declaration),
                     )?,
                 );
                 **transition = instance.container_transition_lock()?;
@@ -687,18 +698,19 @@ impl Instance {
             // Not a come-up: the credential file stays with the containers'
             // own rotation, and is only seeded when it holds none.
             let fold = container_config::CredentialFold::SeedOnly;
-            container_config::refresh_agent_configs_for_instance(
+            container_config::refresh_agent_configs_with(
                 profile_config,
                 &self.id,
-                &self.tool,
-                Some(command.as_str()),
+                container_config::ContainerAgentSelection::new(&self.tool, Some(command.as_str()))
+                    .with_declaration(Some(&declaration)),
                 fold,
                 (
                     global_config.skills.auto_propagate,
                     Path::new(&self.container_workdir()),
                 ),
             );
-            let config = self.build_container_config_with(&launch_config, fold)?;
+            let config =
+                self.build_container_config_with(&launch_config, fold, Some(&declaration))?;
             self.finish_container_reuse(&container, &config, &command, &profile_config.session)?;
             return Ok((container, false));
         }
@@ -722,18 +734,25 @@ impl Instance {
                 // Restart of a stopped container is a come-up: refresh so a
                 // short-lived token is re-minted.
                 self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
-                container_config::refresh_agent_configs_for_instance(
+                container_config::refresh_agent_configs_with(
                     profile_config,
                     &self.id,
-                    &self.tool,
-                    Some(command.as_str()),
+                    container_config::ContainerAgentSelection::new(
+                        &self.tool,
+                        Some(command.as_str()),
+                    )
+                    .with_declaration(Some(&declaration)),
                     container_config::CredentialFold::Freshest,
                     (
                         global_config.skills.auto_propagate,
                         Path::new(&self.container_workdir()),
                     ),
                 );
-                let config = self.build_container_config(&launch_config)?;
+                let config = self.build_container_config_with(
+                    &launch_config,
+                    container_config::CredentialFold::Freshest,
+                    Some(&declaration),
+                )?;
                 // Built before its agent shared a credential file, so it
                 // mounts only the store, whose copy the come-up no longer
                 // refreshes.
@@ -819,7 +838,11 @@ impl Instance {
             &profile_config.session,
             &self.id,
         );
-        let mut config = self.build_container_config(&launch_config)?;
+        let mut config = self.build_container_config_with(
+            &launch_config,
+            container_config::CredentialFold::Freshest,
+            Some(&declaration),
+        )?;
         // The profile `spawn_prepared_launch` gives `scope_prefix_for`, so the
         // container lands in its session's slice.
         config.cgroup_parent =
@@ -1636,7 +1659,7 @@ impl Instance {
         &self,
         config: &crate::session::LaunchConfig,
     ) -> Result<crate::containers::ContainerConfig> {
-        self.build_container_config_with(config, container_config::CredentialFold::Freshest)
+        self.build_container_config_with(config, container_config::CredentialFold::Freshest, None)
     }
 
     #[cfg(test)]
@@ -1651,11 +1674,13 @@ impl Instance {
     }
 
     /// [`Self::build_container_config`] with `fold` deciding what the build
-    /// may put in the credential file the agent's sandboxes share.
+    /// may put in the credential file the agent's sandboxes share, mounting
+    /// from the launch's `declaration` when it has resolved one.
     fn build_container_config_with(
         &self,
         config: &crate::session::LaunchConfig,
         fold: container_config::CredentialFold,
+        declaration: Option<&container_config::LaunchDeclaration>,
     ) -> Result<crate::containers::ContainerConfig> {
         self.ensure_container_hook_mount_source();
 
@@ -1694,7 +1719,8 @@ impl Instance {
             )
             .with_selected_agent(selected_agent.as_deref())
             .with_credential_fold(fold)
-            .with_launch_auth(&auth),
+            .with_launch_auth(&auth)
+            .with_declaration(declaration),
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },
