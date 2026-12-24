@@ -9,7 +9,21 @@ use super::state::ToolCall;
 
 /// Build a fresh `Approval` for an incoming permission request.
 pub fn build_approval(tool_call: ToolCall, options: Vec<ApprovalOption>) -> Approval {
-    let destructive = is_destructive(&tool_call.name, &tool_call.kind, &tool_call.args_preview);
+    build_approval_for_input(tool_call, options, None)
+}
+
+/// [`build_approval`] with the call's full arguments, which `args_preview` may have cut.
+pub fn build_approval_for_input(
+    tool_call: ToolCall,
+    options: Vec<ApprovalOption>,
+    input: Option<&serde_json::Value>,
+) -> Approval {
+    let destructive = is_destructive(
+        &tool_call.name,
+        &tool_call.kind,
+        &tool_call.args_preview,
+        input,
+    );
     Approval {
         nonce: Nonce::new(),
         tool_call,

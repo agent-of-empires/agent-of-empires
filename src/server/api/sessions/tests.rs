@@ -545,21 +545,35 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
     })?;
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    for (row, raw, tool, expected) in [
+    for (row, raw, tool, expected, error) in [
         (
             Some("missing-parent"),
             None,
             "claude",
             StatusCode::NOT_FOUND,
+            None,
         ),
-        (Some(id.as_str()), None, "codex", StatusCode::BAD_REQUEST),
+        (
+            Some(id.as_str()),
+            None,
+            "codex",
+            StatusCode::BAD_REQUEST,
+            None,
+        ),
         (
             Some(id.as_str()),
             Some("parent-id"),
-            "claude",
+            "codex",
             StatusCode::BAD_REQUEST,
+            Some("invalid_request"),
         ),
-        (None, Some("../escape"), "claude", StatusCode::BAD_REQUEST),
+        (
+            None,
+            Some("../escape"),
+            "codex",
+            StatusCode::BAD_REQUEST,
+            Some("fork_invalid"),
+        ),
     ] {
         let response = request(
             state.clone(),
@@ -570,6 +584,11 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
         )
         .await;
         assert_eq!(response.status(), expected);
+        if let Some(error) = error {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(json["error"], error);
+        }
     }
     state.instances.write().await[0].try_acquire_lifecycle_reservation(
         crate::session::LifecycleOperation::Launch,
@@ -649,8 +668,8 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    for tool in [false, true] {
-        let response = if tool {
+    let ensure = async |tool: bool, only_if_running: bool| {
+        if tool {
             ensure_tool(
                 State(state.clone()),
                 Path(id.clone()),
@@ -658,6 +677,7 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
                     tool_name: "proof".into(),
                     size: None,
                     adoption: None,
+                    only_if_running,
                 })),
             )
             .await
@@ -667,16 +687,37 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
                 State(state.clone()),
                 Path(id.clone()),
                 axum::extract::Query(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
-                Ok(None),
+                Ok(Some(Json(crate::daemon::StartSessionBody {
+                    size: None,
+                    only_if_running,
+                }))),
             )
             .await
             .into_response()
-        };
+        }
+    };
+    for tool in [false, true] {
+        let refused = ensure(tool, true).await;
+        assert_eq!(
+            refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "session_not_running"
+        );
+        let response = ensure(tool, false).await;
         let status = response.status();
         let body = to_bytes(response.into_body(), 16_384).await?;
         assert!(status.is_success(), "{tool}: {status} {body:?}");
         let prepared: crate::daemon::TerminalTarget = serde_json::from_slice(&body)?;
         let _owned = crate::tmux::test_helpers::TmuxTestSession::from_name(&prepared.tmux_session);
+        assert!(
+            matches!(
+                prepared.status,
+                crate::daemon::TerminalTargetStatus::Created
+            ),
+            "the refusal started it"
+        );
+        let body = to_bytes(ensure(tool, true).await.into_body(), 16_384).await?;
+        let guarded: crate::daemon::TerminalTarget = serde_json::from_slice(&body)?;
+        assert_eq!(guarded.input_pane, prepared.input_pane);
         let receipt = prepared
             .input_pane
             .expect("auxiliary Ensure must return its proof");
@@ -685,8 +726,87 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
             session.observe_input_pane(&receipt.identity.pane_id)?,
             receipt
         );
+
+        // The pane ends between the running check and its receipt.
+        session.kill()?;
+        for only_if_running in [true, false] {
+            let worker_state = state.clone();
+            let mut row = state.instances.read().await[0].clone();
+            let name = prepared.tmux_session.clone();
+            let target = if tool {
+                crate::session::AuxiliaryTarget::Tool {
+                    tool_name: "proof".into(),
+                }
+            } else {
+                crate::session::AuxiliaryTarget::Host { index: 0 }
+            };
+            let receipt = tokio::task::spawn_blocking(move || {
+                let native = crate::server::session_store::NativeSessionStore::open(
+                    worker_state,
+                    "default",
+                    None,
+                )?;
+                crate::server::pane::auxiliary_receipt(
+                    &native,
+                    &mut row,
+                    target,
+                    &name,
+                    only_if_running,
+                )
+            });
+            let error = receipt.await?.unwrap_err();
+            assert_eq!(
+                error.is::<crate::session::PaneNotRunning>(),
+                only_if_running,
+                "{error:#}"
+            );
+        }
     }
     Ok(())
+}
+
+/// The refusal comes before the container, which this row doesn't have.
+#[tokio::test]
+#[serial_test::serial]
+async fn only_if_running_starts_no_container_for_its_terminal() {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut row = make_test_instance();
+    row.source_profile = "default".into();
+    row.sandbox_info = Some(crate::session::SandboxInfo {
+        provider: None,
+        enabled: true,
+        container_id: None,
+        image: "ubuntu:latest".to_string(),
+        container_name: "aoe-7528-never-started".to_string(),
+        extra_env: None,
+        custom_instruction: None,
+        before_start_env: Vec::new(),
+        before_start_hook_env: Vec::new(),
+        container_workdir: None,
+        workspace_root_identity: None,
+    });
+    let id = row.id.clone();
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    let response = ensure_container_terminal(
+        State(state),
+        Path(id),
+        axum::extract::Query(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
+        Ok(Some(Json(crate::daemon::StartSessionBody {
+            size: None,
+            only_if_running: true,
+        }))),
+    )
+    .await
+    .into_response();
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "session_not_running"
+    );
 }
 
 #[tokio::test]
@@ -730,6 +850,7 @@ async fn tool_ensure_refuses_restricted_or_degraded_runtime() {
                 tool_name: "probe".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             })),
         )
         .await
@@ -2451,10 +2572,14 @@ mod restored_shell_recovery {
         }
 
         async fn refuse_ensure(&self, code: &str) {
+            self.refuse_ensure_with(Default::default(), code).await;
+        }
+
+        async fn refuse_ensure_with(&self, body: crate::daemon::StartSessionBody, code: &str) {
             let response = ensure_session(
                 State(self.state.clone()),
                 Path(self.row.id.clone()),
-                Ok(None),
+                Ok(Some(Json(body))),
             )
             .await
             .into_response();
@@ -2564,6 +2689,36 @@ mod restored_shell_recovery {
         assert_eq!(only_pane_id(&neighbor_name), neighbor_pane);
         assert!(crate::tmux::unique_agent_session_name(&fixture.row.id)?.is_none());
         assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn only_if_running_leaves_a_restored_shell_and_a_gone_agent_alone() -> anyhow::Result<()>
+    {
+        let Some(fixture) = Fixture::new().await? else {
+            return Ok(());
+        };
+        let before = std::fs::read(fixture.storage.sessions_path())?;
+        let shell = fixture.identity();
+        for gone in [false, true] {
+            if gone {
+                tmux(&["kill-session", "-t", fixture.target.name()])?;
+            }
+            let body = crate::daemon::StartSessionBody {
+                only_if_running: true,
+                ..Default::default()
+            };
+            fixture
+                .refuse_ensure_with(body, "session_not_running")
+                .await;
+            let name = crate::tmux::unique_agent_session_name(&fixture.row.id)?;
+            assert_eq!(name.is_none(), gone);
+            if !gone {
+                assert_eq!(fixture.identity(), shell);
+            }
+            assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
+        }
         Ok(())
     }
 
@@ -4371,6 +4526,40 @@ fn build_rename_test_state(
     (storage, state)
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn rename_waits_for_a_brief_submission_without_holding_the_namespace() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("before", "/tmp");
+    row.source_profile = "default".into();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let held = state.session_service.prompt_submission(&row.id).await;
+    let mut claims = state.session_service.watch_submission_claims();
+    let rename = rename_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        Default::default(),
+        Ok(Json(RenameSessionBody {
+            title: Some("after".into()),
+            group: None,
+            profile: None,
+            rename_branch: false,
+            cli: None,
+        })),
+    );
+    tokio::pin!(rename);
+    assert!(futures_util::poll!(&mut rename).is_pending());
+    assert_eq!(claims.try_recv()?, row.id);
+    assert!(state.profile_namespace.try_write().is_ok());
+    drop(held);
+
+    assert_eq!(rename.await.into_response().status(), StatusCode::OK);
+    assert_eq!(storage.load()?[0].title, "after");
+    Ok(())
+}
+
 /// #3411: a rename to a duplicate title, or a tied rename whose derived path
 /// collides with another session's worktree, is refused.
 #[tokio::test]
@@ -5872,6 +6061,21 @@ fn public_create_session_error_forwards_typed_causes_as_fixed_templates() {
             "git: clone credentials",
             GitError::CloneFailed(format!("https://alice:{SECRET}@host/repo.git")).into(),
             generic.clone(),
+        ),
+        (
+            "fork that would launch another agent",
+            anyhow::Error::from(
+                crate::session::fork::ensure_child_matches_parent_agent(Some("claude"), "codex")
+                    .unwrap_err(),
+            )
+            .context("build instance"),
+            (
+                "fork_unsupported",
+                "Nothing to fork: the new session would launch agent 'codex', but the parent \
+                 session runs agent 'claude', and a fork can only carry a conversation from the \
+                 agent that recorded it."
+                    .into(),
+            ),
         ),
         (
             "untyped",
@@ -10556,21 +10760,37 @@ async fn create_refuses_an_agent_whose_featured_plugin_is_missing() {
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"], "agent_unavailable", "{body}");
     }
-    // A configured default is classified before the view is validated.
     crate::session::config::update_config(|config| {
-        config.session.default_tool = Some("zzmissing".into());
+        let agents = &mut config.session.custom_agents;
+        agents.insert("blank-command".into(), " ".into());
     })
     .unwrap();
-    let (status, body) = post_create(
-        &state,
-        serde_json::json!({
-            "title": "missing", "path": "", "tool": "", "scratch": true,
-            "view": "structured", "profile": "test", "cli": {},
-        }),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"], "agent_unavailable", "{body}");
+    // A configured default is classified before the view is validated.
+    for (default, code, text) in [
+        ("zzmissing", "agent_unavailable", "aoe plugin install"),
+        ("nope", "default_agent_unresolved", "Unknown tool: nope"),
+        (
+            "blank-command",
+            "default_agent_unresolved",
+            "custom agent 'blank-command' has an empty command",
+        ),
+    ] {
+        crate::session::config::update_config(|config| {
+            config.session.default_tool = Some(default.into());
+        })
+        .unwrap();
+        let (status, body) = post_create(
+            &state,
+            serde_json::json!({
+                "title": "missing", "path": "", "tool": "", "scratch": true,
+                "view": "structured", "profile": "test", "cli": {},
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], code, "{body}");
+        assert!(body["message"].as_str().unwrap().contains(text), "{body}");
+    }
     assert!(state.instances.read().await.is_empty());
 }
 

@@ -143,6 +143,8 @@ fn scan_changed_files(
     let mut opts = git2::DiffOptions::new();
     opts.include_untracked(true);
     opts.recurse_untracked_dirs(true);
+    // Clients poll this next to a working agent, whose git needs `index.lock`.
+    opts.update_index(false);
 
     // Base tree to working directory through the index, as `git diff <base>` does.
     let diff = repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts))?;
@@ -742,7 +744,7 @@ pub fn list_branches(repo_path: &Path) -> Result<Vec<String>> {
     // Local branches
     for branch in repo.branches(Some(git2::BranchType::Local))? {
         let (branch, _) = branch?;
-        if let Some(name) = branch.name()? {
+        if let Ok(name) = branch.name() {
             branches.push(name.to_string());
         }
     }
@@ -781,7 +783,7 @@ pub fn list_branches_with_remotes(repo_path: &Path) -> Result<Vec<BranchEntry>> 
 
     for branch in repo.branches(Some(git2::BranchType::Local))? {
         let (branch, _) = branch?;
-        if let Some(name) = branch.name()? {
+        if let Ok(name) = branch.name() {
             locals.insert(name.to_string());
             entries.push(BranchEntry {
                 name: name.to_string(),
@@ -792,7 +794,7 @@ pub fn list_branches_with_remotes(repo_path: &Path) -> Result<Vec<BranchEntry>> 
 
     for branch in repo.branches(Some(git2::BranchType::Remote))? {
         let (branch, _) = branch?;
-        if let Some(name) = branch.name()? {
+        if let Ok(name) = branch.name() {
             // Strip the leading "<remote>/" segment. `HEAD` symbolic
             // refs ("origin/HEAD") are skipped; they're not a real
             // branch the user can base off.
@@ -1099,6 +1101,54 @@ mod tests {
                 ("untracked.txt".into(), Untracked),
             ]
         );
+    }
+
+    #[test]
+    fn change_scans_leave_a_stale_index_untouched() {
+        let (dir, repo) = setup_test_repo();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+        let file = fs::File::options()
+            .write(true)
+            .open(dir.path().join("test.txt"))
+            .unwrap();
+        file.set_modified(old).unwrap();
+        let index = || fs::read(repo.path().join("index")).unwrap();
+        let before = index();
+
+        assert!(compute_changed_files_against(dir.path(), DiffBase::Head)
+            .unwrap()
+            .is_empty());
+        assert!(!crate::git::cleanup::may_have_uncommitted_changes(
+            dir.path()
+        ));
+        assert!(index() == before);
+
+        // The entry was stale: a scan that may write refreshes it.
+        let mut opts = git2::StatusOptions::new();
+        repo.statuses(Some(opts.update_index(true))).unwrap();
+        assert!(index() != before);
+    }
+
+    #[test]
+    fn branch_listings_skip_a_name_that_is_not_utf8() {
+        let (dir, repo) = setup_test_repo();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("good", &head, false).unwrap();
+        // Packed, since some filesystems refuse such a file name.
+        let mut packed = Vec::new();
+        for prefix in ["refs/heads/", "refs/remotes/origin/"] {
+            packed.extend_from_slice(format!("{} {prefix}", head.id()).as_bytes());
+            packed.extend_from_slice(b"bad-\xff\n");
+        }
+        fs::write(repo.path().join("packed-refs"), packed).unwrap();
+        assert!(repo
+            .branches(None)
+            .unwrap()
+            .any(|b| b.unwrap().0.name().is_err()));
+
+        assert!(list_branches(dir.path()).unwrap().contains(&"good".into()));
+        let entries = list_branches_with_remotes(dir.path()).unwrap();
+        assert!(entries.iter().any(|b| b.name == "good"));
     }
 
     #[test]

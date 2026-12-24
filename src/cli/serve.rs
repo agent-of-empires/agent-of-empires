@@ -1119,6 +1119,15 @@ const SERVE_STATE_FILES: [&str; 5] = [
     "serve.funnel",
 ];
 
+/// Records this process as the Daemon. A killed predecessor leaves its address behind, which a
+/// Client would otherwise read as this Daemon's until it publishes its own.
+fn publish_serve_pid(path: &std::path::Path) -> Result<()> {
+    let _lock = lock_serve_state()?;
+    let _ = std::fs::remove_file(path.with_file_name("serve.url"));
+    let _ = std::fs::write(path, std::process::id().to_string());
+    Ok(())
+}
+
 /// Deletes the serve state only while `serve.pid` still names `expected_pid`.
 /// Returns whether it did.
 fn clear_serve_state(expected_pid: i32) -> bool {
@@ -1281,8 +1290,11 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
     }
     if args.remote {
         validate_remote_passphrase(args.passphrase.as_deref())?;
-        let dev_plugins: Vec<String> = crate::plugin::registry()
+        // An edited one counts too: held, it could not keep its sandbox MCP filter in force.
+        let registry = crate::plugin::registry();
+        let dev_plugins: Vec<String> = registry
             .active()
+            .chain(registry.edited())
             .filter(|p| p.validation == crate::plugin::registry::ValidationState::Dev)
             .map(|p| p.id().to_string())
             .collect();
@@ -1481,8 +1493,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
 
     // Write PID file for non-daemon mode too (so --stop works either way)
     if let Ok(path) = pid_file_path() {
-        let _lock = lock_serve_state()?;
-        let _ = std::fs::write(&path, std::process::id().to_string());
+        publish_serve_pid(&path)?;
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
     }
 
@@ -4461,6 +4472,28 @@ mod tests {
 
         #[test]
         #[serial]
+        fn a_new_pid_is_never_paired_with_a_killed_daemons_address() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let dir = crate::session::get_app_dir().unwrap();
+            publish(&dir, 4242);
+
+            publish_serve_pid(&pid_file_path().unwrap()).unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(dir.join("serve.pid")).unwrap(),
+                std::process::id().to_string()
+            );
+            assert!(read_serve_urls().is_empty());
+            for (file, why) in [
+                ("serve.launch", "the launcher wrote it for the new daemon"),
+                ("serve.funnel", "Tailscale may still route here"),
+            ] {
+                assert!(dir.join(file).exists(), "{file}: {why}");
+            }
+        }
+
+        #[test]
+        #[serial]
         fn cleanup_deletes_only_the_state_it_inspected() {
             let _guard = crate::session::test_support::isolate_app_dir();
             let dir = crate::session::get_app_dir().unwrap();
@@ -4514,6 +4547,9 @@ mod tests {
                             ),
                             capabilities: vec![],
                             env_policy: None,
+                            run_files: Default::default(),
+                            takeover_policy: None,
+                            adapter_digests: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
@@ -4548,6 +4584,15 @@ mod tests {
                 err.to_string().contains("dev plugins are active: acme.dev"),
                 "{err}"
             );
+            let edit_run_file = |config: &mut crate::session::Config| {
+                let grant = config.plugins.get_mut("acme.dev").unwrap().grant.as_mut();
+                let files = &mut grant.unwrap().run_files;
+                files.insert("bin/worker".into(), "sha256:approved".into());
+            };
+            update_config(edit_run_file).unwrap();
+            crate::plugin::reload_registry();
+            assert!(validate_launch_args("default", &remote).await.is_err());
+            install_dev_plugin("acme.dev", true);
             let err = validate_launch_args("default", &short_remote)
                 .await
                 .unwrap_err();

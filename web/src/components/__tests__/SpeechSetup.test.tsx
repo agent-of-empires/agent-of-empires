@@ -28,7 +28,13 @@ it("asks an own server's key only after the server refused, and keeps the form u
           { status: 502, headers: { "AoE-Error-Code": "speech_sign_in_refused" } },
         );
       }
-      const connection = { provider: "own", address: "http://desk:8090", model: "qwen3-asr", signed_in: true };
+      const connection = {
+        provider: "own",
+        address: "http://desk:8090",
+        model: "qwen3-asr",
+        signed_in: true,
+        live_drafts: true,
+      };
       return HttpResponse.json({ connection, seconds: 0.62 });
     }),
   );
@@ -59,7 +65,13 @@ it("lets nothing else be changed while a connection is being saved or removed", 
   const saving = Promise.withResolvers<void>();
   const removing = Promise.withResolvers<void>();
   const removal = vi.fn();
-  const connection = { provider: "own", address: "http://desk:8090", model: "qwen3-asr", signed_in: false };
+  const connection = {
+    provider: "own",
+    address: "http://desk:8090",
+    model: "qwen3-asr",
+    signed_in: false,
+    live_drafts: true,
+  };
   server.use(
     http.get("*/api/speech", () => HttpResponse.json({ connection, local_server: null, cloud_providers: [] })),
     http.put("*/api/speech", async () => {

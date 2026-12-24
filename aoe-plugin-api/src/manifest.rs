@@ -1526,6 +1526,87 @@ fn validate_agent_profile(
             );
         }
     }
+    validate_agent_help(i, profile, check);
+}
+
+/// The sign-in steps and startup error hints the dashboard shows the user.
+fn validate_agent_help(
+    i: usize,
+    profile: &crate::agent_integration::AgentProfileDeclaration,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{
+        valid_env_key, AGENT_PROFILE_COMMAND_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_STARTUP_ERROR_HINTS_MAX, AGENT_STARTUP_ERROR_HINT_BODY_MAX,
+        AGENT_STARTUP_ERROR_HINT_MATCH_MIN,
+    };
+    let text_ok = |value: &str, max: usize| {
+        !value.trim().is_empty()
+            && value.len() <= max
+            && value.chars().all(declaration_character_ok)
+    };
+    if let Some(sign_in) = &profile.sign_in {
+        for (field, command) in [
+            ("command", Some(&sign_in.command)),
+            ("sandbox_command", sign_in.sandbox_command.as_ref()),
+        ] {
+            if let Some(command) = command {
+                check(
+                    text_ok(command, AGENT_PROFILE_COMMAND_MAX),
+                    format!(
+                        "agent_integrations[{i}].profile.sign_in.{field} must be 1..={AGENT_PROFILE_COMMAND_MAX} \
+                         printable bytes"
+                    ),
+                );
+            }
+        }
+        check(
+            sign_in.api_key_env.len() <= AGENT_PROFILE_STRING_MAX
+                && valid_env_key(&sign_in.api_key_env),
+            format!(
+                "agent_integrations[{i}].profile.sign_in.api_key_env must be an environment \
+                 variable name of at most {AGENT_PROFILE_STRING_MAX} bytes"
+            ),
+        );
+    }
+    let hints = &profile.startup_error_hints;
+    check(
+        hints.len() <= AGENT_STARTUP_ERROR_HINTS_MAX,
+        format!(
+            "agent_integrations[{i}].profile.startup_error_hints must hold at most \
+             {AGENT_STARTUP_ERROR_HINTS_MAX} hints"
+        ),
+    );
+    for (h, hint) in hints.iter().enumerate() {
+        let at = format!("agent_integrations[{i}].profile.startup_error_hints[{h}]");
+        check(
+            text_ok(&hint.pattern, AGENT_PROFILE_STRING_MAX)
+                && hint.pattern.trim().len() >= AGENT_STARTUP_ERROR_HINT_MATCH_MIN,
+            format!(
+                "{at}.match must be {AGENT_STARTUP_ERROR_HINT_MATCH_MIN}..={AGENT_PROFILE_STRING_MAX} printable bytes"
+            ),
+        );
+        check(
+            text_ok(&hint.title, AGENT_PROFILE_STRING_MAX),
+            format!("{at}.title must be 1..={AGENT_PROFILE_STRING_MAX} printable bytes"),
+        );
+        check(
+            text_ok(&hint.body, AGENT_STARTUP_ERROR_HINT_BODY_MAX),
+            format!("{at}.body must be 1..={AGENT_STARTUP_ERROR_HINT_BODY_MAX} printable bytes"),
+        );
+        if let Some(url) = &hint.docs_url {
+            check(
+                url.len() <= AGENT_PROFILE_COMMAND_MAX
+                    && url.strip_prefix("https://").is_some_and(|rest| {
+                        !rest.is_empty() && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
+                    }),
+                format!(
+                    "{at}.docs_url must be an https:// URL of at most {AGENT_PROFILE_COMMAND_MAX} bytes \
+                     without whitespace"
+                ),
+            );
+        }
+    }
 }
 
 fn declaration_text_ok(value: &str) -> bool {
@@ -1693,6 +1774,17 @@ fn acp_env_name_ok(name: &str) -> bool {
         && !crate::agent_integration::acp_env_denied(name)
 }
 
+/// A command looked up on PATH: no path separator, placeholder, whitespace or leading `-`.
+fn acp_cli_binary_ok(binary: &str) -> bool {
+    (1..=128).contains(&binary.len())
+        && !binary.starts_with('-')
+        && !binary.contains(['/', '\\'])
+        && !binary.contains("${")
+        && binary
+            .chars()
+            .all(|c| !c.is_whitespace() && declaration_character_ok(c))
+}
+
 /// An npm package name: an optional `@scope/` then a name, each made of URL-safe characters
 /// and not starting with `.` or `_`.
 fn acp_package_name_ok(package: &str) -> bool {
@@ -1801,6 +1893,29 @@ fn validate_acp_declaration(
             declaration_rel_path_ok(&adapter.package_dir),
             format!("{at}.adapter.package_dir must be a plugin-relative path without `..`"),
         );
+        if let Some(cli) = &adapter.agent_cli {
+            check(
+                acp_cli_binary_ok(&cli.binary),
+                format!("{at}.adapter.agent_cli.binary must be a bare command name"),
+            );
+            check(
+                acp_env_name_ok(&cli.env),
+                format!(
+                    "{at}.adapter.agent_cli.env must be a valid variable name that the host does not reserve"
+                ),
+            );
+            check(
+                cli.display_name.as_deref().is_none_or(|n| {
+                    !n.is_empty()
+                        && n.chars().count() <= AGENT_DISPLAY_NAME_MAX
+                        && n.trim() == n
+                        && n.chars().all(declaration_character_ok)
+                }),
+                format!(
+                    "{at}.adapter.agent_cli.display_name must be 1..={AGENT_DISPLAY_NAME_MAX} printable characters without surrounding whitespace"
+                ),
+            );
+        }
         if let Some(binary) = &adapter.binary {
             check(
                 !binary.assets.is_empty()
@@ -2971,6 +3086,16 @@ impl PluginManifest {
                         "agent_integrations[{i}].profile.mcp_title_separator requires api_version >= 49"
                     ),
                 );
+                check(
+                    self.api_version >= 74
+                        || (profile.use_agent_wording.is_none()
+                            && profile.sign_in.is_none()
+                            && profile.startup_error_hints.is_empty()),
+                    format!(
+                        "agent_integrations[{i}].profile.use_agent_wording, sign_in and \
+                         startup_error_hints require api_version >= 74"
+                    ),
+                );
                 if profile.declares_execution() {
                     check(
                         self.api_version >= 57,
@@ -3000,6 +3125,16 @@ impl PluginManifest {
                         .any(|capability| capability.as_str() == "acp.agent.provide"),
                     format!(
                         "agent_integrations[{i}].acp requires the acp.agent.provide capability"
+                    ),
+                );
+                check(
+                    self.api_version >= 75
+                        || acp
+                            .adapter
+                            .as_ref()
+                            .is_none_or(|adapter| adapter.agent_cli.is_none()),
+                    format!(
+                        "agent_integrations[{i}].acp.adapter.agent_cli requires api_version >= 75"
                     ),
                 );
                 check(
@@ -3626,6 +3761,16 @@ impl PluginManifest {
                     .iter()
                     .any(|c| c.as_str() == MCP_SERVE_CAPABILITY),
                 "the mcp.confirm capability requires mcp.serve".into(),
+            );
+        }
+        if self
+            .capabilities
+            .iter()
+            .any(|c| c.as_str() == "speech.input")
+        {
+            check(
+                self.api_version >= 74,
+                "the speech.input capability requires api_version >= 74".into(),
             );
         }
         if self.api_version < 29 {

@@ -133,6 +133,29 @@ describe("service worker push handler (#2491)", () => {
     }
   });
 
+  it("reads a declarative payload that an engine still delivers to the worker", async () => {
+    const { handlers, showNotification } = loadSw();
+    // Apple's own path: the payload already carries the seq in `navigate`.
+    const url = "https://aoe.test/plugins/acme.desks/desks?link=personal.p87&push=9";
+    await dispatchPush(handlers, {
+      web_push: 8030,
+      notification: {
+        title: "Desks: Ship it?",
+        body: "Two checks.",
+        navigate: url,
+        tag: "plugin:acme.desks:c-1",
+        renotify: true,
+        data: { seq: 9, session_id: "", toast: false },
+      },
+    });
+    const [title, options] = showNotification.mock.lastCall!;
+    expect(title).toBe("Desks: Ship it?");
+    expect(options.body).toBe("Two checks.");
+    expect(options.tag).toBe("plugin:acme.desks:c-1");
+    expect(options.data.url).toBe(url);
+    expect(options.data.seq).toBe(9);
+  });
+
   it("closes only notifications older than the clear's seq, for the cleared tag alone", async () => {
     const { handlers, showNotification, getNotifications, matchAll } = loadSw();
     const closes = [vi.fn(), vi.fn(), vi.fn()];

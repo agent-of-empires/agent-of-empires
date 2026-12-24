@@ -1,6 +1,9 @@
 //! Recorded application exchanges and upgrade refusals at the client boundary.
 
-use super::dto::{parse_hello, parse_snapshot};
+use aoe_daemon_client::runtime_read::{
+    parse_hello, parse_snapshot, ApplicationFrame, StatusFreshness,
+};
+
 use super::endpoint::ReadRequestSource;
 use super::pack;
 use super::{map_upgrade_error, Cli, ReadOutcome, WsError};
@@ -19,6 +22,15 @@ fn default_source() -> ReadRequestSource {
         token: None,
         explicit_profile: None,
         env_profile: None,
+    }
+}
+
+#[test]
+fn the_shared_encoder_preserves_recorded_frames_byte_for_byte() {
+    let frames = pack::application_frames(pack::fixture("uds-list-nominal").wire);
+    for original in frames {
+        let frame: ApplicationFrame = serde_json::from_slice(original.as_bytes()).unwrap();
+        assert_eq!(serde_json::to_vec(&frame).unwrap(), original.as_bytes());
     }
 }
 
@@ -95,14 +107,14 @@ fn required_nullable_fields_reject_omission_but_accept_null() {
         for field in ["revision", "observed_at"] {
             let mut omitted = value.clone();
             omitted.as_object_mut().unwrap().remove(field);
-            assert!(serde_json::from_value::<super::dto::StatusFreshness>(omitted).is_err());
+            assert!(serde_json::from_value::<StatusFreshness>(omitted).is_err());
         }
         assert!(matches!(
-            serde_json::from_value::<super::dto::StatusFreshness>(value).unwrap(),
-            super::dto::StatusFreshness::Unobserved {
+            serde_json::from_value::<StatusFreshness>(value).unwrap(),
+            StatusFreshness::Unobserved {
                 observed_at: None,
                 ..
-            } | super::dto::StatusFreshness::Unavailable {
+            } | StatusFreshness::Unavailable {
                 revision: None,
                 observed_at: None
             }

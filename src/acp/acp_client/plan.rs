@@ -1,15 +1,20 @@
 //! Agent plans: parsing bullet text into steps and mapping ACP plan status.
 
 use crate::acp::agent_profiles::AgentProfile;
+use crate::acp::aoe_meta::plan_proposal_of;
 use crate::acp::state::{Plan, PlanStep, PlanStepStatus};
 
-/// The ExitPlanMode markdown for the approval's plan viewer. `args_preview`
-/// caps at 16 KiB and truncated JSON no longer parses, so the plan is read
-/// from the raw input instead.
+/// The plan markdown for the approval's plan viewer: the request's
+/// `plan_proposal`, else the ExitPlanMode raw input. `args_preview` caps at
+/// 16 KiB and truncated JSON no longer parses, so the raw input is read.
 pub(super) fn approval_plan_text(
     profile: &AgentProfile,
     raw_input: Option<&serde_json::Value>,
+    meta: &Option<agent_client_protocol::v1::schema::Meta>,
 ) -> Option<String> {
+    if let Some(p) = plan_proposal_of(meta).filter(|p| !p.markdown.trim().is_empty()) {
+        return Some(p.markdown);
+    }
     if !profile.supports_exit_plan_mode {
         return None;
     }
@@ -116,5 +121,23 @@ pub(super) fn plan_status_to_str(
         PlanEntryStatus::InProgress => "in_progress",
         PlanEntryStatus::Completed => "completed",
         _ => "pending",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_plan_prefers_the_request_meta_over_raw_input() {
+        let profile = crate::acp::agent_profiles::resolve("claude");
+        let raw = serde_json::json!({"plan": "- raw"});
+        let meta = serde_json::json!({"aoe": {"v": 4, "key": "k",
+            "plan_proposal": {"markdown": "- meta"}}})
+        .as_object()
+        .cloned();
+        let text = |meta| approval_plan_text(profile, Some(&raw), meta);
+        assert_eq!(text(&meta).as_deref(), Some("- meta"));
+        assert_eq!(text(&None).as_deref(), Some("- raw"));
     }
 }

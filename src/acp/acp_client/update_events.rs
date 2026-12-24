@@ -599,7 +599,12 @@ pub(super) fn map_update_to_events(
                         ),
                 });
             }
-            if is_destructive(&tc.title, &tool_kind_str(&tc.kind), &args_preview) {
+            if is_destructive(
+                &tc.title,
+                &tool_kind_str(&tc.kind),
+                &args_preview,
+                tc.raw_input.as_ref(),
+            ) {
                 debug!(target: "acp.protocol", "tool {} flagged destructive on tool_call ingest", tc.title);
             }
             if let Some(plan) = aoe
@@ -1541,6 +1546,7 @@ mod tests {
             Event::MonitorTaskStarted {
                 tool_call_id: "call-1".into(),
                 task_id: "task-1".into(),
+                timeout_ms: None,
             },
         ] {
             assert!(is_transcript_event(&armed), "{armed:?}");

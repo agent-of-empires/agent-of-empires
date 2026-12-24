@@ -3259,7 +3259,8 @@ async fn a_host_session_cannot_be_created_under_a_sandboxed_parent() {
     assert_eq!(after, before + 1, "only the host parent took a child");
 }
 
-/// An omitted `sandbox` follows the project, then the configured default; a given one wins. A
+/// An omitted `sandbox` follows the project, then the configured default; a given one wins, and
+/// naming an image gives one. A
 /// sandboxed choice reaches the container runtime; the sandboxed parent refuses a host one.
 #[cfg(unix)]
 #[tokio::test]
@@ -3285,12 +3286,14 @@ async fn create_session_without_a_sandbox_choice_follows_the_project_then_the_de
     );
     let (app, _state) = seeded_app(vec![parent], false).await;
 
-    // (project setting, configured default, requested, sandboxed)
-    for (project, default, requested, sandboxed) in [
-        (Some(true), false, None, true),
-        (Some(false), true, None, false),
-        (None, true, None, true),
-        (Some(true), true, Some(false), false),
+    // (project setting, configured default, requested, image, sandboxed)
+    for (project, default, requested, image, sandboxed) in [
+        (Some(true), false, None, None, true),
+        (Some(false), true, None, None, false),
+        (None, true, None, None, true),
+        (Some(true), true, Some(false), None, false),
+        (Some(false), false, None, Some("img"), true),
+        (Some(false), false, None, Some(" "), false),
     ] {
         crate::session::update_config(|c| c.sandbox.enabled_by_default = default).unwrap();
         crate::session::projects::update_overrides("default", scope, "repo", |overrides| {
@@ -3304,15 +3307,23 @@ async fn create_session_without_a_sandbox_choice_follows_the_project_then_the_de
         if let Some(requested) = requested {
             arguments["sandbox"] = json!(requested);
         }
+        if let Some(image) = image {
+            arguments["sandbox_image"] = json!(image);
+        }
         let before = runtime_calls();
         let result = call_result(&app, "create_session", arguments).await;
         let refused = error_code(&result) == Some("parent_sandboxed");
         assert_eq!(
             (refused, runtime_calls() > before),
             (!sandboxed, sandboxed),
-            "project {project:?}, default {default}, requested {requested:?}: {result}"
+            "project {project:?}, default {default}, requested {requested:?}, image {image:?}: {result}"
         );
     }
+
+    let contradiction =
+        json!({"path": repo.path(), "tool": "claude", "sandbox": false, "sandbox_image": "img"});
+    let result = call_result(&app, "create_session", contradiction).await;
+    assert_eq!(error_code(&result), Some("invalid_request"), "{result}");
 }
 
 /// The admission check a queued create asks reads the committed level and the caller's row: a

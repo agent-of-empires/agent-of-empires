@@ -1182,6 +1182,8 @@ pub(crate) async fn start_server(
         cityhall_mode,
         instances,
         profile_namespace: Arc::new(RwLock::new(())),
+        profile_retirements: Default::default(),
+        aliased_worker_stores: Default::default(),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
@@ -1274,7 +1276,7 @@ pub(crate) async fn start_server(
         telemetry_session_creates,
         telemetry_structured: StructuredTelemetryCounters::default(),
         telemetry_last_reported: std::sync::Mutex::new(None),
-        acp_orphan_cleanups: std::sync::Mutex::new(std::collections::HashSet::new()),
+        acp_worker_retirements: std::sync::Mutex::new(std::collections::HashSet::new()),
         shutdown,
         file_watch: Arc::clone(&file_watch),
         disk_changed: Arc::new(tokio::sync::Notify::new()),
@@ -1446,6 +1448,9 @@ pub(crate) async fn start_server(
 
     super::systemd_reconcile::spawn(state.clone());
 
+    // Created before the maintenance loop, whose reconciler publishes statuses the listener applies.
+    let acp_event_listener = acp_event_listener(state.clone());
+
     let maintenance_state = state.clone();
     state
         .runtime
@@ -1497,15 +1502,10 @@ pub(crate) async fn start_server(
     }
 
     // Acp broadcast listener.
-    {
-        let listener_state = state.clone();
-        state
-            .runtime
-            .work
-            .spawn("server.acp_event_listener", async move {
-                acp_event_listener(listener_state).await;
-            });
-    }
+    state
+        .runtime
+        .work
+        .spawn("server.acp_event_listener", acp_event_listener);
 
     push::spawn_consumer(state.clone()).await;
     push::spawn_login_required_consumer(state.clone(), login_notices).await;

@@ -1,6 +1,6 @@
 import type { PluginInstallConsent } from "../../lib/api";
 import { agentIntegrationDetails, displayAgentText } from "./agentIntegrationDetails";
-import { BuildSteps, ModalActions, ModalSection, PluginModal, PluginUiDisclosure } from "./PluginModal";
+import { BuildSteps, CapabilityList, ModalActions, ModalSection, PluginModal, PluginUiDisclosure } from "./PluginModal";
 
 interface Props {
   consent: PluginInstallConsent;
@@ -47,16 +47,13 @@ export function PluginInstallConsentModal({ consent, busy, error, onApprove, onC
 
       {consent.unverified && (
         <p className="mb-3 text-xs md:text-meta text-status-warning" data-testid="plugin-install-unverified">
-          This is unverified, un-audited code: it does not come from a vetted release and is not covered by the featured
-          index. Install it only if you trust the source.
+          This is unverified, un-audited code from an explicit ref or the default branch. Only a version marked featured
+          matches a release pinned in this version of AoE, and a pin is not a code review. Install it only if you trust
+          the source.
         </p>
       )}
 
-      {consent.capabilities.length > 0 && (
-        <ModalSection label="Capabilities" warn testId="plugin-install-caps">
-          {consent.capabilities.join(", ")}
-        </ModalSection>
-      )}
+      <CapabilityList label="Capabilities" capabilities={consent.capabilities} testId="plugin-install-caps" />
       {consent.agent_integrations.length > 0 && (
         <ModalSection label="Agent declarations" warn testId="plugin-install-agent-integrations">
           <ul className="space-y-0.5">

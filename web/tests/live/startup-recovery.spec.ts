@@ -61,12 +61,12 @@ while True:
             encoding: "utf8",
           });
           expect(created.status, created.stderr).toBe(0);
-          seedSessionViaAoeAdd({ title })({
+          seedSessionViaAoeAdd({ title, tool: "claude" })({
             ...seed,
             env: { ...seed.env, AGENT_OF_EMPIRES_PROFILE: "recovery-other" },
           });
         } else {
-          seedSessionViaAoeAdd({ title })(seed);
+          seedSessionViaAoeAdd({ title, tool: "claude" })(seed);
         }
         const transcriptDir = join(
           seed.home,

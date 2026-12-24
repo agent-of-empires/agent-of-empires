@@ -124,7 +124,7 @@ export function activityToThreadMessages(
       const parts = [
         ...(row.attachments ?? []).map((att) =>
           att.kind === "image"
-            ? { type: "image" as const, image: att.url }
+            ? { type: "image" as const, image: att.url, filename: att.name }
             : {
                 type: "file" as const,
                 data: att.url,
@@ -135,9 +135,18 @@ export function activityToThreadMessages(
         ),
         ...(row.text ? [{ type: "text" as const, text: row.text }] : []),
       ];
+      // An image part holds no size, so sizes ride here by URL; one URL means the same bytes, so the same size.
+      const attachmentSizes = row.attachments?.length
+        ? Object.fromEntries(row.attachments.map((att) => [att.url, att.size]))
+        : undefined;
       pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
         metadata:
-          row.originPlugin || row.originSession || row.notSent || row.unconfirmed || row.outcomeUnknown
+          row.originPlugin ||
+          row.originSession ||
+          row.notSent ||
+          row.unconfirmed ||
+          row.outcomeUnknown ||
+          attachmentSizes
             ? {
                 custom: {
                   originPlugin: row.originPlugin,
@@ -149,6 +158,7 @@ export function activityToThreadMessages(
                   sendFailure: row.sendFailure,
                   promptSeq: row.promptSeq,
                   browserLabel: row.browserLabel,
+                  attachmentSizes,
                 },
               }
             : undefined,

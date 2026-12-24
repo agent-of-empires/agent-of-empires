@@ -16,7 +16,8 @@ use super::passphrase_session::{
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::{
     ApprovalDecisionWire, FilesResponse, PromptRequest, ReplayResponse, ResolveApprovalRequest,
-    SwitchAgentRequest, SwitchAgentResponse, SwitchProviderRequest, SwitchProviderResponse,
+    StopAcpWorkerBody, StopAcpWorkerReceipt, SwitchAgentRequest, SwitchAgentResponse,
+    SwitchProviderRequest, SwitchProviderResponse,
 };
 use crate::daemon::DaemonEndpoint;
 use crate::plugin::ui_state::UiSnapshot;
@@ -132,6 +133,12 @@ pub enum HttpError {
         "the selected Daemon does not support safe ACP restart; upgrade and restart it on its host"
     )]
     AcpRestartUnsupported,
+    #[error(
+        "the selected Daemon does not support stopping an exact ACP worker; upgrade and restart it on its host"
+    )]
+    AcpWorkerStopUnsupported,
+    #[error("ACP stop committed; Worker retirement is pending")]
+    AcpWorkerRetirementPending,
     #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
     NamedCancelNotFound(String),
     #[error("approval already resolved")]
@@ -140,12 +147,14 @@ pub enum HttpError {
     ReadOnly,
     #[error("local plugin directories and --dev require a verified local Daemon Unix socket peer; remote endpoints cannot read Client paths")]
     LocalPluginSourceRequired,
-    #[error("plugin preview failed; check the source, manifest, host compatibility and GitHub access on the Daemon host")]
-    PluginPreviewFailed,
+    #[error("plugin preview failed; check the source, manifest, host compatibility and GitHub access on the Daemon host{}", cause_suffix(.0))]
+    PluginPreviewFailed(String),
+    #[error("plugin changes are blocked on the Daemon host: aoe could not prove that a plugin command had finished. There, {steps}", steps = crate::plugin::install::RECOVERY_STEPS)]
+    PluginRecoveryRequired,
     #[error("plugin id uses a reserved namespace (aoe.* / agent-of-empires.*) and is not featured-verified; only a featured-verified plugin may claim one")]
     PluginReservedNamespace,
-    #[error("plugin release is not pinned in this build's featured index; upgrade aoe before installing it")]
-    PluginVersionUnpinned,
+    #[error("plugin release is not pinned in this build's featured index; upgrade aoe before installing it{}", cause_suffix(.0))]
+    PluginVersionUnpinned(String),
     #[error("plugin source tree does not match its pinned featured release; the release may have been replaced")]
     PluginTreeHashMismatch,
     #[error("another plugin operation is running; wait for its outcome and inspect the plugin state before submitting again")]
@@ -913,6 +922,59 @@ impl HttpClient {
             .to_owned())
     }
 
+    pub async fn stop_acp_worker(
+        &self,
+        session_id: &str,
+        timeout_secs: u64,
+    ) -> Result<Option<u32>, HttpError> {
+        let url = format!(
+            "{}/api/sessions/{}/acp/stop-worker",
+            self.endpoint.base_url,
+            path_segment(session_id)?
+        );
+        let res = self
+            .execute(
+                self.http
+                    .post(url)
+                    .json(&StopAcpWorkerBody { timeout_secs }),
+            )
+            .await?;
+        match res.status() {
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                return Err(HttpError::AcpWorkerStopUnsupported);
+            }
+            StatusCode::OK => {}
+            status if !status.is_success() => {
+                if crate::daemon::ApiErrorCode::from_headers(status, res.headers(), false)
+                    == Some(crate::daemon::ApiErrorCode::AcpWorkerRetirementPending)
+                {
+                    return Err(HttpError::AcpWorkerRetirementPending);
+                }
+                let error = status_error(&res, None, false);
+                return Err(match error {
+                    HttpError::Server { status, body } => {
+                        let text = crate::daemon::decode_text(res).await?;
+                        HttpError::Server {
+                            status,
+                            body: brief_body(status, body, &text),
+                        }
+                    }
+                    error => error,
+                });
+            }
+            _ => return Err(crate::daemon::DaemonClientError::InvalidMutationReceipt.into()),
+        }
+        let receipt = crate::daemon::decode_json(res).await?;
+        match receipt {
+            StopAcpWorkerReceipt::Absent { session_id: ack } if ack == session_id => Ok(None),
+            StopAcpWorkerReceipt::Stopped {
+                session_id: ack,
+                pid,
+            } if ack == session_id && pid != 0 => Ok(Some(pid)),
+            _ => Err(crate::daemon::DaemonClientError::InvalidMutationReceipt.into()),
+        }
+    }
+
     /// Restart or start the worker and require the Daemon's running acknowledgment.
     pub async fn restart_acp(&self, session_id: &str) -> Result<(), HttpError> {
         #[derive(serde::Deserialize)]
@@ -1376,7 +1438,7 @@ impl HttpClient {
         body: &crate::daemon::InstallPreviewBody,
     ) -> Result<crate::plugin::install::InstallConsent, HttpError> {
         let url = format!("{}/api/plugins/install/preview", self.endpoint.base_url);
-        let response = check_global_status(
+        let response = check_preview_status(
             self.execute(
                 self.http
                     .post(url)
@@ -1384,7 +1446,8 @@ impl HttpClient {
                     .timeout(PLUGIN_PREVIEW_TIMEOUT),
             )
             .await?,
-        )?;
+        )
+        .await?;
         Ok(crate::daemon::decode_json(response).await?)
     }
 
@@ -1409,10 +1472,11 @@ impl HttpClient {
             self.endpoint.base_url,
             path_segment(id)?,
         );
-        let response = check_global_status(
+        let response = check_preview_status(
             self.execute(self.http.get(url).timeout(PLUGIN_PREVIEW_TIMEOUT))
                 .await?,
-        )?;
+        )
+        .await?;
         Ok(crate::daemon::decode_json(response).await?)
     }
 
@@ -1693,6 +1757,69 @@ fn brief_body(status: StatusCode, code_body: String, text: &str) -> String {
     }
 }
 
+fn cause_suffix(cause: &str) -> String {
+    if cause.is_empty() {
+        String::new()
+    } else {
+        format!("\nDaemon: {cause}")
+    }
+}
+
+/// [`check_global_status`] for plugin previews: the two preview refusals keep the
+/// Daemon's redacted cause, which names the real fault.
+async fn check_preview_status(res: reqwest::Response) -> Result<reqwest::Response, HttpError> {
+    if res.status().is_success() {
+        return Ok(res);
+    }
+    let error = status_error(&res, None, false);
+    let status = res.status();
+    match error {
+        HttpError::PluginPreviewFailed(_) | HttpError::PluginVersionUnpinned(_) => {
+            let text = bounded_text(res).await;
+            let cause = sanitize_cause(&brief_body(status, String::new(), &text));
+            Err(match error {
+                HttpError::PluginPreviewFailed(_) => HttpError::PluginPreviewFailed(cause),
+                _ => HttpError::PluginVersionUnpinned(cause),
+            })
+        }
+        other => Err(other),
+    }
+}
+
+const CAUSE_LIMIT: usize = 1024;
+
+/// At most `CAUSE_LIMIT` bytes of the body, within one second: a stalled or
+/// oversized body must not hold up the error.
+async fn bounded_text(mut res: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while body.len() < CAUSE_LIMIT {
+            match res.chunk().await {
+                Ok(Some(chunk)) => {
+                    let room = CAUSE_LIMIT - body.len();
+                    body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                }
+                _ => break,
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+/// The cause is printed to a terminal: drop control and bidi control characters.
+fn sanitize_cause(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
+}
+
 fn check_global_status(res: reqwest::Response) -> Result<reqwest::Response, HttpError> {
     if res.status().is_success() {
         Ok(res)
@@ -1740,9 +1867,14 @@ fn classify_code(
         (StatusCode::UNAUTHORIZED, _) => HttpError::Unauthorized,
         (_, Some(ApiErrorCode::ReadOnly)) => HttpError::ReadOnly,
         (_, Some(ApiErrorCode::LocalPluginSourceRequired)) => HttpError::LocalPluginSourceRequired,
-        (_, Some(ApiErrorCode::PluginPreviewFailed)) => HttpError::PluginPreviewFailed,
+        (_, Some(ApiErrorCode::PluginPreviewFailed)) => {
+            HttpError::PluginPreviewFailed(String::new())
+        }
+        (_, Some(ApiErrorCode::PluginRecoveryRequired)) => HttpError::PluginRecoveryRequired,
         (_, Some(ApiErrorCode::PluginReservedNamespace)) => HttpError::PluginReservedNamespace,
-        (_, Some(ApiErrorCode::PluginVersionUnpinned)) => HttpError::PluginVersionUnpinned,
+        (_, Some(ApiErrorCode::PluginVersionUnpinned)) => {
+            HttpError::PluginVersionUnpinned(String::new())
+        }
         (_, Some(ApiErrorCode::PluginTreeHashMismatch)) => HttpError::PluginTreeHashMismatch,
         (_, Some(ApiErrorCode::PluginJobActive)) => HttpError::PluginJobActive,
         (_, Some(ApiErrorCode::PluginAlreadyInstalled)) => HttpError::PluginAlreadyInstalled,
@@ -1769,6 +1901,36 @@ mod tests {
 
     fn endpoint(base: &str, token: Option<&str>) -> DaemonEndpoint {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
+    }
+
+    #[tokio::test]
+    async fn acp_stop_worker_timeout_does_not_send_another_stop() {
+        use axum::{routing::post, Router};
+        let seen = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let app = Router::new().route(
+            "/api/sessions/test/acp/stop-worker",
+            post({
+                let seen = seen.clone();
+                move || async move {
+                    seen.add_permits(1);
+                    std::future::pending::<StatusCode>().await
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&url, None)).unwrap();
+        let stop = tokio::spawn(async move { client.stop_acp_worker("test", 120).await });
+        seen.acquire().await.unwrap().forget();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(matches!(
+            stop.await.unwrap(),
+            Err(HttpError::Daemon(crate::daemon::DaemonClientError::Timeout))
+        ));
+        assert_eq!(seen.available_permits(), 0);
+        server.abort();
     }
 
     #[tokio::test]
@@ -2064,6 +2226,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (status, code) in [
             (502, "preview_failed"),
+            (502, "plugin_recovery_required"),
             (502, "plugin_reserved_namespace"),
             (502, "plugin_version_unpinned"),
             (502, "plugin_tree_hash_mismatch"),
@@ -2106,26 +2269,35 @@ mod tests {
             let _ = server.await;
             let error = error.unwrap();
             match (status, code, &error) {
-                (502, "preview_failed", HttpError::PluginPreviewFailed)
-                | (409, "plugin_job_active", HttpError::PluginJobActive)
+                (502, "preview_failed", HttpError::PluginPreviewFailed(cause)) => {
+                    // The Daemon redacts its cause; a stalled body must not delay it.
+                    assert_eq!(cause, "secret-daemon-credential");
+                }
+                (409, "plugin_job_active", HttpError::PluginJobActive)
                 | (409, "plugin_already_installed", HttpError::PluginAlreadyInstalled) => {}
                 (502, "plugin_already_installed", HttpError::Server { body, .. }) => {
                     assert!(body.is_empty());
                 }
                 // Each refusal keeps its own reason, so the Client never falls
                 // back to the generic "check GitHub access" preview hint.
+                (502, "plugin_recovery_required", HttpError::PluginRecoveryRequired) => {
+                    assert!(error.to_string().contains(".plugin-recovery-required"));
+                }
                 (502, "plugin_reserved_namespace", HttpError::PluginReservedNamespace) => {
                     assert!(error.to_string().contains("reserved namespace"));
                 }
-                (502, "plugin_version_unpinned", HttpError::PluginVersionUnpinned) => {
+                (502, "plugin_version_unpinned", HttpError::PluginVersionUnpinned(cause)) => {
                     assert!(error.to_string().contains("not pinned"));
+                    assert_eq!(cause, "secret-daemon-credential");
                 }
                 (502, "plugin_tree_hash_mismatch", HttpError::PluginTreeHashMismatch) => {
                     assert!(error.to_string().contains("does not match its pinned"));
                 }
                 other => panic!("unexpected refusal classification: {other:?}"),
             }
-            assert!(!error.to_string().contains("secret-daemon-credential"));
+            if !matches!(code, "preview_failed" | "plugin_version_unpinned") {
+                assert!(!error.to_string().contains("secret-daemon-credential"));
+            }
         }
     }
 

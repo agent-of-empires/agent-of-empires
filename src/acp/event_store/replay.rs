@@ -115,13 +115,13 @@ impl EventStore {
 
     /// Like `replay_through`, with a failed read as an error.
     #[track_caller]
-    pub(crate) fn try_replay_through(
+    pub fn try_replay_through(
         &self,
         session_id: &str,
         since: u64,
         through: u64,
     ) -> rusqlite::Result<Vec<(u64, Event)>> {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if self.through_fails.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(rusqlite::Error::InvalidQuery);
         }

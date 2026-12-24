@@ -35,7 +35,13 @@ const MUTE_FLAG = {
 } as const;
 
 function eventFor(s: SessionResponse): StatusSoundEvent | undefined {
-  if (s.archived_at != null || s.ignored_at != null || s.snoozed_until != null || s.trashed_at != null) {
+  if (
+    s.hidden === true ||
+    s.archived_at != null ||
+    s.ignored_at != null ||
+    s.snoozed_until != null ||
+    s.trashed_at != null
+  ) {
     return undefined;
   }
   const event = EVENT_FOR_STATUS[s.status];

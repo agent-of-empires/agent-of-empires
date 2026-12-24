@@ -1,4 +1,4 @@
-//! Migration v087: keep a renamed item's displaced destination link on
+//! Migration v088: keep a renamed item's displaced destination link on
 //! `suggestion_links`, so a failed incoming create restores it as the primary.
 
 use anyhow::Result;
@@ -53,7 +53,7 @@ fn run_in(app_dir: &std::path::Path) -> Result<()> {
         ))?;
     }
     info!(
-        target: "migrations.v087",
+        target: "migrations.v088",
         "added displaced destination link columns to suggestion_links"
     );
     Ok(())

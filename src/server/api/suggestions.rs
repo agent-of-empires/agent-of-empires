@@ -1109,7 +1109,7 @@ pub(super) async fn start_suggestion_with(
         origin
             .occurrence
             .as_deref()
-            .map(|expected| (origin.criterion.as_str(), expected))
+            .map(|expected| (origin.criterion.clone(), expected.to_string()))
     });
 
     let prefill = {
@@ -1125,6 +1125,9 @@ pub(super) async fn start_suggestion_with(
                     )));
                 }
             }
+            let expected_occurrence = expected_occurrence
+                .as_ref()
+                .map(|(criterion, trigger)| (criterion.as_str(), trigger.as_str()));
             prefill_for(&host, &provider, &id, expected_occurrence).map(Ok)
         })
         .await

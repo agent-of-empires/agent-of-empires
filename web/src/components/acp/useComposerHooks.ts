@@ -199,6 +199,7 @@ export function useQueueRecall(
   client: ComposerClient,
   loadText: ReturnType<typeof useLoadText>,
   clearing: boolean,
+  keepRecalled: () => void,
 ) {
   const recallRef = useRef<RecallCursor | null>(null);
   const [recallInfo, setRecallInfo] = useState<{ pos: number; total: number } | null>(null);
@@ -220,10 +221,11 @@ export function useQueueRecall(
         loadText(nav.text);
         applyRecall(null);
       } else if (nav.kind === "exit") {
+        keepRecalled();
         applyRecall(null);
       }
     },
-    [applyRecall, loadText],
+    [applyRecall, loadText, keepRecalled],
   );
   const recall = useCallback(
     (direction: "older" | "newer") =>

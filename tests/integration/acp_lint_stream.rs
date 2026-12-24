@@ -18,8 +18,8 @@ const INVALID: &str = r####"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Task","_meta":{"aoe":{"v":4}}}}}
 "####;
 
-const UNCLAIMED: &str = r####"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"_meta":{"aoe":{"proxy":{"plugin_id":"example.plugin","protocol_version":2,"primitive_schema_version":3,"handles":["ephemeral"]}}}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Task","_meta":{"aoe":{"v":3,"key":"call-t1","parent_tool_call":"t0"}}}}}
+const UNCLAIMED: &str = r####"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"_meta":{"aoe":{"proxy":{"plugin_id":"example.plugin","protocol_version":2,"primitive_schema_version":4,"handles":["ephemeral"]}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Task","_meta":{"aoe":{"v":4,"key":"call-t1","parent_tool_call":"t0"}}}}}
 "####;
 
 fn lint(stream: &str, flags: &[&str]) -> (Option<i32>, String) {

@@ -17,7 +17,7 @@ function Badge({ tone, children }: { tone: "ok" | "warn" | "muted"; children: Re
     tone === "ok"
       ? "bg-status-running/15 text-status-running"
       : tone === "warn"
-        ? "bg-status-waiting/15 text-status-waiting"
+        ? "bg-status-warning/15 text-status-warning"
         : "bg-surface-800 text-text-muted";
   return (
     <span className={`font-mono text-[10px] md:text-meta uppercase tracking-wider px-1.5 py-0.5 rounded ${cls}`}>

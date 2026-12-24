@@ -1,5 +1,6 @@
 import { usePushSubscription } from "../hooks/usePushSubscription";
-import { CARD, CAPTION } from "../lib/surfaces";
+import { CARD } from "../lib/surfaces";
+import { SettingsGroup } from "./settings/SettingsGroup";
 
 import { installHint } from "../lib/platform";
 import { deniedGuidance, type PushHealth } from "../lib/pushHealth";
@@ -19,8 +20,7 @@ export function NotificationSettings() {
     state.kind === "loading";
 
   return (
-    <section>
-      <h3 className={CAPTION}>This device</h3>
+    <SettingsGroup title="This device" description="Push notifications in this browser.">
       <div className={`${CARD} py-4`}>
         <StatusRow state={state} />
         <HealthRow health={health} />
@@ -63,7 +63,7 @@ export function NotificationSettings() {
         {/* The install banner's × promises these steps here, so the platform decides them, not the push state. */}
         {(hint === "ios" || hint === "other") && <InstallHelp hint={hint} />}
       </div>
-    </section>
+    </SettingsGroup>
   );
 }
 
@@ -149,7 +149,7 @@ function HealthRow({ health }: { health: PushHealth }) {
     "permission-denied": deniedGuidance(),
   }[health as string];
   if (!message) return null;
-  return <p className="mt-2 text-sm text-status-waiting">{message}</p>;
+  return <p className="mt-2 text-sm text-status-warning">{message}</p>;
 }
 
 function InstallHelp({ hint }: { hint: "ios" | "other" }) {

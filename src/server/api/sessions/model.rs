@@ -214,6 +214,7 @@ pub(super) fn session_response_from_instance_with_plan(
         rate_limit: None,
         rate_limit_auto_resume: None,
         rate_limit_failover_to: None,
+        rate_limit_pool_exhausted: None,
         queued_count: inst.queued_prompts.len(),
         // Overlaid in list_sessions; single-session responses omit it.
         queue_reason: None,

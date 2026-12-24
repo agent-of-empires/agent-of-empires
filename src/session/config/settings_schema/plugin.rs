@@ -188,6 +188,7 @@ pub fn plugin_field_descriptors(
                 tui_only: false,
                 web_only: false,
                 restart: false,
+                platforms: Vec::new(),
                 default: s
                     .default
                     .as_ref()
@@ -212,6 +213,9 @@ fn widget_and_validation(s: &SettingContribution) -> (WidgetKind, ValidationKind
             let widget = WidgetKind::Number {
                 min: s.min,
                 max: s.max,
+                unit: None,
+                zero: None,
+                on_default: None,
             };
             // RangeU64 is the only integer gate the host has; use it when the
             // declared bounds are non-negative (the common plugin counter
