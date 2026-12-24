@@ -4,7 +4,9 @@
 use super::subagents::BackgroundReport;
 use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
-use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord, TurnIdentity};
+use crate::acp::state::{
+    BackgroundTaskLaunch, Event, MonitorTask, RateLimitInfo, SubagentRecord, TurnIdentity,
+};
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
 use agent_client_protocol::v1::schema::{
     ContentBlock, PromptResponse, SessionId, SessionUpdate, StopReason,
@@ -743,17 +745,44 @@ impl Shared {
                     *description = Some(command);
                 }
             }
-            if let Event::BackgroundTaskStarted {
-                task_id,
-                tool_call_id,
-                workflow,
-                ..
-            } = &event
-            {
+            let followed = match &event {
+                Event::BackgroundTaskStarted {
+                    task_id,
+                    tool_call_id,
+                    workflow,
+                    ..
+                } => Some(BackgroundTaskLaunch {
+                    task_id: task_id.clone(),
+                    tool_call_id: tool_call_id.clone(),
+                    workflow: workflow.clone(),
+                    workflow_agents: Default::default(),
+                    monitor: None,
+                }),
+                // With no host transcript to read, the monitor's wait keeps its limit.
+                Event::MonitorTaskStarted {
+                    task_id,
+                    tool_call_id,
+                    timeout_ms,
+                } if matches!(self.bg_transcript_source, TranscriptSource::Host)
+                    && self.claude_home.is_some() =>
+                {
+                    Some(BackgroundTaskLaunch {
+                        task_id: task_id.clone(),
+                        tool_call_id: Some(tool_call_id.clone()),
+                        workflow: None,
+                        workflow_agents: Default::default(),
+                        monitor: Some(MonitorTask {
+                            timeout_ms: *timeout_ms,
+                        }),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(launch) = followed {
                 if !matches!(self.bg_transcript_source, TranscriptSource::Host) {
                     // Nothing here sees the task end, so it gets no status.
                     let unseen = Event::BackgroundTaskFinished {
-                        task_id: task_id.clone(),
+                        task_id: launch.task_id,
                         status: None,
                         exit_code: None,
                         ended_at: None,
@@ -764,12 +793,7 @@ impl Shared {
                     continue;
                 }
                 spawn_task_tailer(
-                    BackgroundTaskLaunch {
-                        task_id: task_id.clone(),
-                        tool_call_id: tool_call_id.clone(),
-                        workflow: workflow.clone(),
-                        workflow_agents: Default::default(),
-                    },
+                    launch,
                     session_id.clone(),
                     self.claude_home.clone(),
                     self.bg_tasks.clone(),
@@ -1434,6 +1458,110 @@ mod tests {
         }
     }
 
+    /// A script that exits says so only in the transcript.
+    #[tokio::test]
+    async fn a_monitor_releases_its_wait_by_its_own_end_or_a_stop() {
+        use crate::acp::state::BackgroundTaskStatus::{Completed, Stopped};
+        use serde_json::json;
+        use std::time::Duration;
+        let notification = |body: &str| {
+            json!({"type": "queue-operation", "operation": "enqueue", "content": format!(
+                "<task-notification><task-id>task-a</task-id><tool-use-id>call-a</tool-use-id>{body}</task-notification>"
+            )})
+        };
+        let end = notification("<status>completed</status>");
+        let other = json!({"type": "user"});
+        // (case, timeout, transcript, status of the end, still followed before a stop)
+        for (name, timeout_ms, transcript, status, followed) in [
+            ("persistent", None, Some(&end), Completed, false),
+            ("bounded", Some(300_000), Some(&end), Completed, false),
+            ("followed", None, Some(&other), Stopped, true),
+            ("timed out", Some(1), Some(&other), Stopped, false),
+            ("no transcript", None, None, Stopped, false),
+        ] {
+            let persistent = timeout_ms.is_none();
+            let tmp = tempfile::tempdir().unwrap();
+            let project = tmp.path().join("projects/p");
+            std::fs::create_dir_all(&project).unwrap();
+            if let Some(entry) = transcript {
+                std::fs::write(project.join("native.jsonl"), format!("{entry}\n")).unwrap();
+            }
+            let (mut shared, mut event_rx) = echo_shared(false);
+            shared.claude_home = Some(tmp.path().to_path_buf());
+            shared.aoe.begin_connection(false, Handled::default());
+            let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
+                .unwrap();
+            let answered = |call: &str, tool: &str, response: serde_json::Value| {
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                    "_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}}})
+            };
+            let arm = [
+                json!({"sessionUpdate": "tool_call", "toolCallId": "call-a", "title": "Monitor",
+                    "rawInput": {"command": "tail -f log", "persistent": persistent}}),
+                answered(
+                    "call-a",
+                    "Monitor",
+                    json!({"taskId": "task-a", "timeoutMs": timeout_ms.unwrap_or(300_000), "persistent": persistent}),
+                ),
+            ];
+            waits_after(&shared, &mut event_rx, &store, arm).await;
+            if status == Stopped {
+                if followed {
+                    assert!(Arc::strong_count(&shared.bg_tasks) > 1, "{name}: followed");
+                    assert!(
+                        !shared.bg_tasks.has_non_monitor(),
+                        "{name}: a reset is not refused"
+                    );
+                } else {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while Arc::strong_count(&shared.bg_tasks) > 1 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("following was given up");
+                }
+                let waits = store.awaits_background_wake("s", 0);
+                assert_eq!(waits, Some(true), "{name}: before the stop");
+                let message = "Successfully stopped task: task-a";
+                let response = json!({"message": message, "task_id": "task-a"});
+                let stop = answered("call-stop", "TaskStop", response);
+                waits_after(&shared, &mut event_rx, &store, [stop]).await;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut waits = store.awaits_background_wake("s", 0);
+            while waits == Some(true) {
+                let Ok(Some(event)) = tokio::time::timeout_at(deadline, event_rx.recv()).await
+                else {
+                    break;
+                };
+                store
+                    .record("s", store.highest_seq("s") + 1, &event)
+                    .unwrap();
+                waits = store.awaits_background_wake("s", 0);
+            }
+            assert_eq!(waits, Some(false), "{name}: released");
+            drop(shared);
+            while let Some(event) = tokio::time::timeout_at(deadline, event_rx.recv())
+                .await
+                .expect("the channel closes")
+            {
+                store
+                    .record("s", store.highest_seq("s") + 1, &event)
+                    .unwrap();
+            }
+            let ends: Vec<_> = store
+                .replay_from("s", 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::BackgroundTaskFinished { status, .. } => Some(status),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ends, [Some(status)], "{name}: one known end");
+        }
+    }
+
     /// Nothing sees the task end, so only its own stop may end it, and no monitor is shown.
     #[tokio::test]
     async fn a_background_task_in_a_sandbox_has_no_seen_end_until_it_is_stopped() {
@@ -1443,7 +1571,12 @@ mod tests {
             runtime: "docker",
             container: "box".into(),
         };
+        shared.claude_home = Some("/nonexistent".into());
         for meta in [
+            serde_json::json!({
+                "toolName": "Monitor",
+                "toolResponse": {"taskId": "m1", "timeoutMs": 300_000, "persistent": true},
+            }),
             serde_json::json!({
                 "toolName": "Workflow",
                 "toolResponse": {"status": "async_launched", "taskId": "w1", "runId": "r1"},
@@ -1485,7 +1618,9 @@ mod tests {
         state.apply_event(1, armed).unwrap();
         let mut ends = Vec::new();
         let mut seq = 1;
+        let mut monitor_started = false;
         while let Some(event) = event_rx.recv().await {
+            monitor_started |= matches!(event, Event::MonitorTaskStarted { .. });
             if let Event::BackgroundTaskFinished {
                 task_id, status, ..
             } = &event
@@ -1495,6 +1630,7 @@ mod tests {
             seq += 1;
             state.apply_event(seq, event).unwrap();
         }
+        assert!(monitor_started);
         assert_eq!(
             ends,
             [

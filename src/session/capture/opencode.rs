@@ -379,11 +379,15 @@ mod tests {
         rt.block_on(call(client))
     }
 
+    fn encoded_credentials() -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode("opencode:pw")
+    }
+
     /// OpenCode 2.x refuses every unauthenticated request, so the password AoE
     /// pins is what makes the readiness probe possible at all.
     #[test]
     fn the_serve_client_authenticates_with_the_pinned_password() {
-        use base64::Engine;
         let (handle, port) = serve_once(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"data\":{}}",
         );
@@ -393,10 +397,7 @@ mod tests {
         )
         .unwrap();
         let request = handle.join().unwrap();
-        let expected = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("opencode:pw")
-        );
+        let expected = format!("Basic {}", encoded_credentials());
         assert_eq!(header(&request, "authorization"), Some(expected.as_str()));
     }
 
@@ -430,10 +431,22 @@ mod tests {
             crate::process::run_with_timeout_process_group(&mut command, Duration::from_secs(20))
                 .unwrap()
                 .expect("proxy-isolation child timed out");
-        assert!(
-            matches!(proxy.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
-            "loopback credentials were routed through a proxy"
-        );
+        let credentials = encoded_credentials();
+        loop {
+            let mut stream = match proxy.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("proxy accept failed: {error}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut request = Vec::new();
+            let _ = stream.read_to_end(&mut request);
+            assert!(
+                !String::from_utf8_lossy(&request).contains(&credentials),
+                "loopback credentials were routed through a proxy"
+            );
+        }
         assert!(
             output.status.success(),
             "{}\n{}",

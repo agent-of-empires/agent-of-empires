@@ -2224,24 +2224,7 @@ impl Instance {
         }) {
             return Ok(None);
         }
-        let entry = declared.contribution();
-        let launch = entry
-            .launch
-            .as_ref()
-            .expect("selected host Terminal declaration");
-        anyhow::ensure!(
-            entry.detection.is_none()
-                && launch.ready_markers.is_empty()
-                && launch.blocked_markers.is_empty()
-                && launch.send_keys_enter_delay_ms.is_none(),
-            "a Prime host Terminal takeover cannot replace native pane detection or input readiness"
-        );
-        if launch.managed_argv.is_some() && !self.extra_args.is_empty() {
-            let native = crate::agents::get_agent(&self.tool).expect("host Terminal fallback");
-            self.managed_user_argv(native)
-                .context("saved launch arguments must remain usable by native Prime")?;
-        }
-        let selected = entry.command.as_deref();
+        let selected = declared.contribution().command.as_deref();
         let execution = declared
             .with_definition(|agent| {
                 anyhow::ensure!(
@@ -2277,11 +2260,6 @@ impl Instance {
         let parsed =
             super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
                 .context("native program is missing")?;
-        if selected_command.is_some()
-            && agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::PrimeAgent)
-        {
-            super::prime_capture::validate_prime_takeover_namespace(&parsed, agent.launch_env)?;
-        }
         inputs.environment.extend(parsed.assignments);
         anyhow::ensure!(
             inputs.container.as_ref().is_none_or(|container| {
@@ -4300,8 +4278,10 @@ mod tests {
     /// An extension-sidecar declaration for `tool`, as `plugin-omp` will publish.
     /// A bundled fallback is only replaced from the reserved namespace.
     fn declared_sidecar_fixture(tool: &str) -> crate::plugin::agent_integration::DeclaredAgent {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
-            r#"
+        declared_fixture(
+            tool,
+            &format!(
+                r#"
 id = "aoe.sidecar"
 name = "Sidecar"
 version = "1.0.0"
@@ -4317,8 +4297,16 @@ backend = "extension_sidecar"
 host = "pane_scoped"
 sandbox = "pane_scoped"
 "#
-        ))
-        .unwrap();
+            ),
+        )
+    }
+
+    /// The declared agent a manifest contributes for `tool`.
+    fn declared_fixture(
+        tool: &str,
+        manifest: &str,
+    ) -> crate::plugin::agent_integration::DeclaredAgent {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(manifest).unwrap();
         let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
             crate::plugin::LoadedPlugin {
                 manifest,
@@ -4337,7 +4325,8 @@ sandbox = "pane_scoped"
 
     /// An OMP-backed declaration whose tool label matches no built-in agent.
     fn declared_omp_fixture() -> crate::plugin::agent_integration::DeclaredAgent {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+        declared_fixture(
+            "example-helper",
             r#"
 id = "acme.capture"
 name = "Capture"
@@ -4355,31 +4344,17 @@ host = "pane_scoped"
 sandbox = "unsupported"
 "#,
         )
-        .unwrap();
-        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
-            crate::plugin::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            },
-        ]));
-        crate::plugin::agent_integration::declared_agent(
-            registry,
-            "example-helper",
-            std::iter::empty(),
-        )
-        .unwrap()
     }
 
-    #[test]
-    fn declared_preassigned_capture_mints_then_resumes_with_existing() {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
-            r#"
+    /// A preassigning declaration whose capture reads from `host` and `sandbox`.
+    fn declared_preassign_fixture(
+        host: &str,
+        sandbox: &str,
+    ) -> crate::plugin::agent_integration::DeclaredAgent {
+        declared_fixture(
+            "example-helper",
+            &format!(
+                r#"
 id = "acme.pre"
 name = "Pre"
 version = "1.0.0"
@@ -4393,32 +4368,19 @@ existing = "--resume"
 new_session = "--session-id"
 [agent_integrations.launch.capture]
 backend = "extension_sidecar"
-host = "pane_scoped"
-sandbox = "unsupported"
+host = "{host}"
+sandbox = "{sandbox}"
 preassign = true
-"#,
+"#
+            ),
         )
-        .unwrap();
-        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
-            crate::plugin::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            },
-        ]));
-        let declared = crate::plugin::agent_integration::declared_agent(
-            registry,
-            "example-helper",
-            std::iter::empty(),
-        )
-        .unwrap();
+    }
+
+    fn host_execution(
+        declared: crate::plugin::agent_integration::DeclaredAgent,
+    ) -> NativeExecution {
         let cwd = PathBuf::from("/tmp/x");
-        let execution = NativeExecution {
+        NativeExecution {
             agent: NativeAgent::Declared(declared),
             binding: ExecutionBinding {
                 agent: "example-helper".into(),
@@ -4453,7 +4415,33 @@ preassign = true
             opencode_preassign: false,
             opencode_schema: None,
             store_override: None,
-        };
+        }
+    }
+
+    /// A host launch mints only where the host context is pane scoped, so a sandbox-only
+    /// declaration mints nothing for it.
+    #[test]
+    fn a_host_launch_mints_only_where_its_context_is_pane_scoped() {
+        for (host, sandbox, mints) in [
+            ("pane_scoped", "unsupported", true),
+            ("pane_scoped", "pane_scoped", true),
+            ("unsupported", "pane_scoped", false),
+        ] {
+            let execution = host_execution(declared_preassign_fixture(host, sandbox));
+            let mut inst = Instance::new("pre", "/tmp/x");
+            inst.tool = "example-helper".into();
+            let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);
+            assert_eq!(
+                (fresh.is_some(), resumes),
+                (mints, false),
+                "{host} {sandbox}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_preassigned_capture_mints_then_resumes_with_existing() {
+        let execution = host_execution(declared_preassign_fixture("pane_scoped", "unsupported"));
         let mut inst = Instance::new("pre", "/tmp/x");
         inst.tool = "example-helper".into();
         let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);
@@ -4614,6 +4602,7 @@ sandbox = "pane_scoped"
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4884,6 +4873,7 @@ sandbox = "unsupported"
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
