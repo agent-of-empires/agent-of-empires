@@ -650,6 +650,8 @@ export interface ReducedState {
     description?: string | null;
   }>;
   current_mode_id: string | null;
+  /** A cold field, absent while `unchanged` lists it. */
+  config_options?: ConfigOptionDescriptor[];
   auth_status?: AuthStatus | null;
   /** Absent means no loss. */
   integration_lost?: IntegrationLostReason | null;
@@ -701,15 +703,16 @@ export interface InteractionError {
 
 /**
  * A startup failure the daemon diagnosed; mirrors `StartupCause` in `src/acp/state.rs`. A login-required
- * cause carries the `command` and `profile` the banner hands to the login it starts.
+ * cause carries the `command` and `profile` the banner hands to the login it starts. An adapter cause's
+ * `repair` is the Daemon's `doctor --fix` line, which selects the adapter by a qualified selector.
  */
 export type StartupCause =
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
-  | { kind: "adapter_setup_failed"; adapter: string }
+  | { kind: "adapter_setup_failed"; adapter: string; repair?: string }
   | { kind: "agent_cli_missing"; agent: string }
-  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason };
+  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string };
 
 /** Mirrors `AdapterUnavailable`; a newer Daemon's reason arrives as `unknown`. */
 export type AdapterUnavailableReason =
@@ -2191,6 +2194,7 @@ export function applyReducedState(
     availableCommands: holds("available_commands") ? state.availableCommands : reduced.available_commands,
     availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
     currentModeId: reduced.current_mode_id,
+    configOptions: reduced.config_options ?? state.configOptions,
     authStatus: reduced.auth_status ?? null,
     // The daemon is authoritative: a loss whose frame is outside the replay
     // window still shows, and a snapshot without the field clears a stale one.

@@ -105,8 +105,30 @@ jobs:
         uses: $/.github/actions/rust-toolchain
 
       - name: Run release-plz
+        id: release-plz
         uses: release-plz/action@v0.5.149
         with:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+
+      # Each refresh drops this commit, so it is added again. Its author must be a bot:
+      # release-plz closes a release PR that holds another person's commit.
+      - name: Record the plugin API version this release ships
+        if: steps.release-plz.outputs.prs_created == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          BRANCH: ${{ fromJSON(steps.release-plz.outputs.pr).head_branch }}
+        run: |
+          set -euo pipefail
+          FILE=aoe-plugin-api/src/lib.rs
+          NUMBER="$(sed -n 's/^pub const API_VERSION: u32 = \([0-9]*\);$/\1/p' "$FILE")"
+          sed -i "s/^const RELEASED_API_VERSION: u32 = .*/const RELEASED_API_VERSION: u32 = ${NUMBER:?};/" "$FILE"
+          grep -qx "const RELEASED_API_VERSION: u32 = $NUMBER;" "$FILE"
+          if git diff --quiet HEAD -- "$FILE"; then exit 0; fi
+          BOT='github-actions[bot]' EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
+          gh api --silent -X PUT "repos/$GITHUB_REPOSITORY/contents/$FILE" \
+            -f branch="$BRANCH" -f sha="$(git rev-parse "HEAD:$FILE")" -f content="$(base64 -w0 "$FILE")" \
+            -f message="chore: record plugin API version $NUMBER" \
+            -f "author[name]=$BOT" -f "author[email]=$EMAIL" \
+            -f "committer[name]=$BOT" -f "committer[email]=$EMAIL"

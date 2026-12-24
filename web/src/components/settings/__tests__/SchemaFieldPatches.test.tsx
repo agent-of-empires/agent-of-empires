@@ -163,7 +163,7 @@ describe("schema-driven settings field PATCH payloads", () => {
     );
 
     const fold = Array.from(container.querySelectorAll("button[aria-expanded]")).find((b) =>
-      b.textContent?.includes("Advanced"),
+      b.textContent?.includes("more setting"),
     ) as HTMLButtonElement;
     fireEvent.click(fold);
     await screen.findByText("Browser: Idle");

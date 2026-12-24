@@ -24,6 +24,7 @@ import {
   wasAuthRejected,
 } from "../lib/connectionState";
 import { reportError } from "../lib/logger";
+import { pauseMs, READ_RETRY_PAUSE_MS, RESUME_RETRY_WINDOW_MS } from "../lib/readRetry";
 import { LIVENESS_INTERVAL_MS, listen, RESUME_DIAL_GRACE_MS, SUSPEND_GAP_MS } from "./domEvents";
 import {
   applyViewPatch,
@@ -150,6 +151,8 @@ export function useSessions() {
   // GET admission is global; only installed rows attest individual mutation receipts.
   const floorGet = useRef<RuntimeCursor | null>(null);
   const abandonedEpochs = useRef(new Set<string>());
+  // A read this Client gave up for a newer one, or one refused for sign-in, is not a failure.
+  const readFailed = useRef(false);
   // Newest pushed status per row. A push is a partial observation: it is compared with each row's own observation,
   // never with the global floor, and one from an epoch not yet installed waits for a read of that epoch.
   const pushedRef = useRef(new Map<string, PushedStatus>());
@@ -270,8 +273,9 @@ export function useSessions() {
         const floor = floorGet.current;
         if (abandonedEpochs.current.has(cursor.epoch)) return;
         if (floor?.epoch === cursor.epoch && cursor.revision < floor.revision) return;
-        const newEpoch = !!floor && floor.epoch !== cursor.epoch;
-        if (newEpoch) abandonedEpochs.current.add(floor.epoch);
+        // Before the first epoch, a failed read may be all that showed of a restart.
+        const newEpoch = floor ? floor.epoch !== cursor.epoch : readFailed.current;
+        if (floor && newEpoch) abandonedEpochs.current.add(floor.epoch);
         floorGet.current = cursor;
         if (newEpoch) noteDaemonChanged();
         const pushed = pushedRef.current;
@@ -362,6 +366,7 @@ export function useSessions() {
       } else {
         setError(true);
         if (!authRejected) {
+          readFailed.current = true;
           setAuthLockout(null);
           if (!isServerDown()) {
             setServerDown(true);
@@ -465,6 +470,8 @@ export function useSessions() {
     let controller: AbortController | undefined;
     let refreshQueued = false;
     let lastReadStartedAt = 0;
+    // When the page last came back, so a read it fails before its network is up gets a pause instead of the banner.
+    let resumedAt = 0;
     let nextPollAt = 0;
     const scheduleNext = () => {
       controller = undefined;
@@ -488,9 +495,12 @@ export function useSessions() {
       }, POLL_DEADLINE_MS);
       let data = await fetchSessions(request.signal);
       // Firefox reports a read whose connection was cut, where Chromium resends it: read once more, within the
-      // same deadline, before saying down. A known auth rejection is not a connection cut.
+      // same deadline, before saying down. A known auth rejection is not a connection cut. A phone's return fails
+      // its first read before the network is back, so that one waits for the network first.
       if (data === null && controller === request && !wasAuthRejected(request.signal)) {
-        data = await fetchSessions(request.signal);
+        readFailed.current = true;
+        if (Date.now() - resumedAt < RESUME_RETRY_WINDOW_MS) await pauseMs(READ_RETRY_PAUSE_MS);
+        if (controller === request) data = await fetchSessions(request.signal);
       }
       if (controller !== request) return;
       clearTimeout(deadline);
@@ -523,6 +533,7 @@ export function useSessions() {
     const onResume = (event: string) => {
       logLifecycle(`${event} ${document.visibilityState}`);
       if (document.visibilityState !== "visible") return;
+      resumedAt = Date.now();
       // A read in flight across a network change may be hanging, so online always redials.
       if (event !== "online" && Date.now() - lastReadStartedAt < RESUME_DIAL_GRACE_MS) {
         logLifecycle("resume skip deduped");

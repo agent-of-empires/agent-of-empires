@@ -441,6 +441,38 @@ pub(super) async fn status_poll_loop(
     .await;
 }
 
+const STATUS_POLL_BASE_SUBSCRIBED_MS: u64 = 500;
+const STATUS_POLL_SLOW_TICK_MS: u64 = 200;
+const STATUS_POLL_FAST_TICK_MS: u64 = 120;
+const STATUS_POLL_STEP_UP_MS: u64 = 500;
+const STATUS_POLL_STEP_DOWN_MS: u64 = 250;
+const STATUS_POLL_MAX_BACKOFF_MS: u64 = 1_500;
+const STATUS_POLL_SLOW_STREAK_TRIGGER: u8 = 2;
+
+/// Require consecutive slow ticks before each step-up of the subscribed poll
+/// period, then decay smoothly once sampling ticks are fast again.
+fn next_poll_period(base_ms: u64, current_ms: u64, sample_ms: u64, slow_streak: u8) -> (u64, u8) {
+    let max_ms = STATUS_POLL_MAX_BACKOFF_MS.max(base_ms);
+    let current = current_ms.clamp(base_ms, max_ms);
+    if sample_ms > STATUS_POLL_SLOW_TICK_MS {
+        let next_streak = slow_streak.saturating_add(1);
+        if next_streak >= STATUS_POLL_SLOW_STREAK_TRIGGER {
+            ((current + STATUS_POLL_STEP_UP_MS).min(max_ms), 0)
+        } else {
+            (current, next_streak)
+        }
+    } else if sample_ms <= STATUS_POLL_FAST_TICK_MS {
+        (
+            current
+                .saturating_sub(STATUS_POLL_STEP_DOWN_MS)
+                .max(base_ms),
+            0,
+        )
+    } else {
+        (current, 0)
+    }
+}
+
 pub(super) async fn status_poll_loop_observed(
     state: Arc<AppState>,
     health: tokio::sync::watch::Receiver<
@@ -460,11 +492,15 @@ pub(super) async fn status_poll_loop_observed(
     }
     let mut first = true;
     let mut sessions_cache = super::reload::ProfileSessionsCache::default();
+    let mut current_subscribed_ms = STATUS_POLL_BASE_SUBSCRIBED_MS;
+    let mut slow_streak: u8 = 0;
     loop {
         if !first {
             let period = if state.runtime.has_subscribers() {
-                std::time::Duration::from_millis(500)
+                std::time::Duration::from_millis(current_subscribed_ms)
             } else {
+                current_subscribed_ms = STATUS_POLL_BASE_SUBSCRIBED_MS;
+                slow_streak = 0;
                 std::time::Duration::from_secs(2)
             };
             tokio::select! {
@@ -511,6 +547,7 @@ pub(super) async fn status_poll_loop_observed(
         let updated = tokio::task::spawn_blocking(move || {
             let (mut loaded, mut metadata) = sessions_cache.load(&file_watch_for_poll);
             drop(snapshot_guard);
+            let sample_started = std::time::Instant::now();
             seed_tick_tracking(&mut loaded.instances, &prev_tracking);
             crate::tmux::refresh_session_cache();
             let pane_metadata = crate::tmux::batch_pane_metadata();
@@ -572,7 +609,15 @@ pub(super) async fn status_poll_loop_observed(
                 &supplementary_prev,
                 pane_metadata.as_ref().ok(),
             );
-            (loaded, metadata, live_structured_worker_records(), prev, sessions_cache)
+            let sample_ms = sample_started.elapsed().as_millis() as u64;
+            (
+                loaded,
+                metadata,
+                live_structured_worker_records(),
+                prev,
+                sessions_cache,
+                sample_ms,
+            )
         })
         .await;
 
@@ -591,7 +636,21 @@ pub(super) async fn status_poll_loop_observed(
             }
         };
         {
-            let (mut loaded, metadata, live_worker_records, prev, returned_cache) = updated;
+            let (mut loaded, metadata, live_worker_records, prev, returned_cache, sample_ms) =
+                updated;
+            if state.runtime.has_subscribers() {
+                let (next_ms, next_streak) = next_poll_period(
+                    STATUS_POLL_BASE_SUBSCRIBED_MS,
+                    current_subscribed_ms,
+                    sample_ms,
+                    slow_streak,
+                );
+                current_subscribed_ms = next_ms;
+                slow_streak = next_streak;
+            } else {
+                current_subscribed_ms = STATUS_POLL_BASE_SUBSCRIBED_MS;
+                slow_streak = 0;
+            }
             sessions_cache = returned_cache;
             let instances = &mut loaded.instances;
             let unread_enabled = crate::session::unread_enabled();
@@ -683,6 +742,19 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn next_poll_period_uses_hysteresis_backoff_and_recovery() {
+        let base = STATUS_POLL_BASE_SUBSCRIBED_MS;
+        assert_eq!(next_poll_period(base, 500, 350, 0), (500, 1));
+        assert_eq!(next_poll_period(base, 500, 350, 1), (1_000, 0));
+        assert_eq!(next_poll_period(base, 1_000, 350, 0), (1_000, 1));
+        assert_eq!(next_poll_period(base, 1_000, 350, 1), (1_500, 0));
+        assert_eq!(next_poll_period(base, 1_500, 400, 1), (1_500, 0));
+        assert_eq!(next_poll_period(base, 1_500, 150, 1), (1_500, 0));
+        assert_eq!(next_poll_period(base, 1_500, 80, 1), (1_250, 0));
+        assert_eq!(next_poll_period(base, 500, 50, 0), (500, 0));
     }
 
     #[test]

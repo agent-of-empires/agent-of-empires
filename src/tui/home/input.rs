@@ -165,7 +165,7 @@ fn split_bracketed_paste(text: &str) -> Vec<live_send::TmuxKey> {
 /// The visible part of the pane that receives input, and how many of its rows are
 /// clipped above the preview, so a cell maps to the pane row actually painted there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PaneSlice {
+pub(super) struct PaneSlice {
     visible: ratatui::layout::Rect,
     clipped_rows: u16,
 }
@@ -188,7 +188,7 @@ impl PaneSlice {
 /// rect would report a column past its right edge as though the pane were window-wide.
 /// A pointer outside pane 0 is dropped rather than clamped, which would synthesise a
 /// click on its border.
-fn mouse_target(
+pub(super) fn mouse_target(
     cursor: &crate::tmux::PaneCursor,
     view: super::PreviewTextView,
     col: u16,
@@ -406,6 +406,15 @@ fn slice_line_columns(line: &ratatui::text::Line, from: u16, to_excl: u16, width
 }
 
 const PAGE_STEP: u16 = 10;
+
+pub(super) fn reply_error_dialog(error: &anyhow::Error) -> InfoDialog {
+    let title = if error.is::<crate::plugin::agent_integration::ReplyNotWoken>() {
+        "Agent Not Woken"
+    } else {
+        "Response Not Sent"
+    };
+    InfoDialog::new(title, &error.to_string())
+}
 
 impl HomeView {
     pub(in crate::tui) fn selected_is_trashed(&self) -> bool {
@@ -3359,8 +3368,7 @@ impl HomeView {
                             if let Err(error) = crate::plugin::agent_integration::respond(
                                 instance, &snapshot, response,
                             ) {
-                                self.info_dialog =
-                                    Some(InfoDialog::new("Response Not Sent", &error.to_string()));
+                                self.info_dialog = Some(reply_error_dialog(&error));
                             }
                         } else {
                             self.info_dialog = Some(InfoDialog::new(
@@ -3420,10 +3428,7 @@ impl HomeView {
                                 if let Err(error) = crate::plugin::agent_integration::respond(
                                     instance, &snapshot, response,
                                 ) {
-                                    self.info_dialog = Some(InfoDialog::new(
-                                        "Response Not Sent",
-                                        &error.to_string(),
-                                    ));
+                                    self.info_dialog = Some(reply_error_dialog(&error));
                                 }
                             }
                         }
@@ -4234,21 +4239,31 @@ impl HomeView {
 
     /// Leave live mode, and drop an entry into it that is still being prepared: it would
     /// arrive after the click that left.
-    fn leave_live(&mut self) -> bool {
-        let entering = self
-            .pending_native_attachment
-            .as_ref()
-            .is_some_and(|pending| matches!(pending.intent, super::panes::PaneIntent::LiveSend(_)))
-            || self
-                .pending_plugin_page
-                .as_ref()
-                .is_some_and(|pending| pending.intent == PageIntent::Live);
+    pub(super) fn leave_live(&mut self) -> bool {
+        let entering = self.entering_live();
         if entering {
             self.cancel_native_attachment();
         }
         let live = self.live_send.is_some();
         self.exit_live_send_if_active();
         live || entering
+    }
+
+    /// Whether a pane is being prepared for live mode.
+    pub(super) fn entering_live(&self) -> bool {
+        self.pending_native_attachment
+            .as_ref()
+            .is_some_and(|pending| {
+                use super::panes::PaneIntent;
+                matches!(
+                    pending.intent,
+                    PaneIntent::LiveSend(_) | PaneIntent::Focus(_)
+                )
+            })
+            || self
+                .pending_plugin_page
+                .as_ref()
+                .is_some_and(|pending| pending.intent != PageIntent::Attach)
     }
 
     /// A left press away from the live preview leaves live mode. The divider only resizes,
@@ -7474,7 +7489,10 @@ impl HomeView {
 
     /// The paired terminal live send reaches for `inst`: the container shell when a
     /// sandboxed session is in container mode, else the host shell.
-    fn paired_terminal_target(&self, inst: &crate::session::Instance) -> live_send::LiveSendTarget {
+    pub(super) fn paired_terminal_target(
+        &self,
+        inst: &crate::session::Instance,
+    ) -> live_send::LiveSendTarget {
         if inst.is_sandboxed() && self.get_terminal_mode(&inst.id) == TerminalMode::Container {
             live_send::LiveSendTarget::ContainerTerminal
         } else {

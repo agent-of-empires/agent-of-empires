@@ -694,13 +694,17 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
     let dir = crate::plugin::plugins_dir().unwrap().join(id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
-    let capabilities: Vec<String> = aoe_plugin_api::PluginManifest::from_toml_str(manifest)
+    let parsed = aoe_plugin_api::PluginManifest::from_toml_str(manifest).ok();
+    let takeover_policy = parsed
+        .as_ref()
+        .and_then(crate::plugin::agent_integration::fixture_takeover_policy);
+    let (capabilities, run_files) = parsed
         .map(|parsed| {
-            parsed
-                .capabilities
-                .iter()
-                .map(|c| c.as_str().to_owned())
-                .collect()
+            let capabilities = parsed.capabilities.iter();
+            (
+                capabilities.map(|c| c.as_str().to_owned()).collect(),
+                crate::plugin::run_files::read(&dir, &parsed).unwrap(),
+            )
         })
         .unwrap_or_default();
     let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
@@ -716,6 +720,9 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities,
                     env_policy: None,
+                    run_files,
+                    takeover_policy,
+                    adapter_digests: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()
@@ -785,7 +792,7 @@ pub(crate) fn install_zeta_acp_plugin(extra: &str) {
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 2\nprimitive_schema_version = 3\n{extra}"
+             protocol_version = 2\nprimitive_schema_version = 4\n{extra}"
         ),
     );
 }

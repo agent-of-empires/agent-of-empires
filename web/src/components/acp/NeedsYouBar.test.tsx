@@ -144,6 +144,35 @@ describe("NeedsYouBar", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it.each([
+    ["only allows", [{ option_id: "ok", name: "Yes", kind: "allow_once" as const }], undefined],
+    [
+      "is an answer list",
+      [
+        { option_id: "ok", name: "Yes", kind: "allow_once" as const },
+        { option_id: "no", name: "No", kind: "reject_once" as const },
+      ],
+      true,
+    ],
+  ])("offers no Keep planning on a plan whose request %s", (_, options, choice) => {
+    const { show } = setup();
+    show([approval("p1", "ExitPlanMode", "2026-12-11T10:00:00Z", { plan: "# Plan", options, choice })]);
+    answer();
+    expect(sheet().getAttribute("aria-label")).toMatch(/^(Approval needed|Question):/);
+    expect(within(sheet()).queryByRole("button", { name: "Keep planning" })).toBeNull();
+  });
+
+  it("offers Keep planning when the plan's options include a reject", () => {
+    const { show } = setup();
+    const options = [
+      { option_id: "ok", name: "Yes", kind: "allow_once" as const },
+      { option_id: "no", name: "No", kind: "reject_once" as const },
+    ];
+    show([approval("p1", "ExitPlanMode", "2026-12-11T10:00:00Z", { plan: "# Plan", options })]);
+    answer();
+    expect(within(sheet()).getByRole("button", { name: "Keep planning" })).toBeTruthy();
+  });
+
   it("sends one decision on a plan at a time, across Allow and Keep planning", async () => {
     const { show, resolveApproval, onKeepPlanning } = setup();
     resolveApproval.mockImplementation(never);

@@ -24,6 +24,26 @@ pub struct FreeTextOptionsWire {
     pub labels: Vec<String>,
 }
 
+/// How a user signs the agent in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SignInWire {
+    pub command: String,
+    pub api_key_env: String,
+    /// Replaces `command` in a sandboxed session.
+    pub sandbox_command: Option<String>,
+}
+
+/// A hint shown for a startup error whose message contains `match`, ignoring case.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StartupErrorHintWire {
+    #[serde(rename = "match")]
+    pub pattern: String,
+    pub title: String,
+    /// Plain text.
+    pub body: String,
+    pub docs_url: Option<String>,
+}
+
 /// The client-facing agent profile, sent on each session as `agent_profile`.
 /// The fullscreen probe declaration, lifecycle and one-shot banner patterns are not part of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -58,6 +78,10 @@ pub struct AgentProfileWire {
     pub free_text_options: Option<FreeTextOptionsWire>,
     /// Result of the profile's fullscreen probe, evaluated by the daemon.
     pub fullscreen: bool,
+    /// Without a reset time, the usage-limit banner quotes the agent's own status.
+    pub use_agent_wording: bool,
+    pub sign_in: Option<SignInWire>,
+    pub startup_error_hints: Vec<StartupErrorHintWire>,
 }
 
 impl Default for AgentProfileWire {
@@ -87,6 +111,9 @@ impl Default for AgentProfileWire {
             mobile_monitor_only: Default::default(),
             free_text_options: Default::default(),
             fullscreen: Default::default(),
+            use_agent_wording: true,
+            sign_in: Default::default(),
+            startup_error_hints: Default::default(),
         }
     }
 }
@@ -631,6 +658,72 @@ pub struct GroupSessionFailure {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct OrphanSessionPlanBody {
+    pub profile: Option<String>,
+    pub prepare_apply: bool,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionPlan {
+    pub profile: String,
+    pub sessions: Vec<OrphanSessionCandidate>,
+    pub plan_id: Option<String>,
+    pub total_candidates: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<UncheckedOrphanSession>,
+    #[serde(default)]
+    pub more_unchecked: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct UncheckedOrphanSession {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionCandidate {
+    pub id: String,
+    pub title: String,
+    pub missing_path: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrphanSessionApplyBody {
+    pub plan_id: String,
+    #[serde(default)]
+    pub discard: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionOutcome {
+    pub removed: Vec<String>,
+    pub kept: Vec<KeptOrphanSession>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct KeptOrphanSession {
+    pub id: String,
+    pub reason: OrphanSessionKeepReason,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrphanSessionKeepReason {
+    Busy,
+    Changed,
+    WorkerUnretired,
+    TerminalUnretired,
+    SandboxUnretired,
+    HistoryRetained,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct EmptyTrashBody {
     pub profile: String,
 }
@@ -980,6 +1073,9 @@ pub struct TerminalSize {
 pub struct StartSessionBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<TerminalSize>,
+    /// Refuses a pane whose program ended instead of starting it. `/start` ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1140,6 +1236,9 @@ pub struct EnsureToolBody {
     pub size: Option<TerminalSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adoption: Option<crate::LegacyToolAdoption>,
+    /// See [`StartSessionBody::only_if_running`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
 }
 
 #[cfg(test)]
@@ -1249,6 +1348,9 @@ pub struct PluginPageTerminalBody {
     /// Ends a running program first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart: bool,
+    /// See [`StartSessionBody::only_if_running`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

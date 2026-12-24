@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { renderHook, act, cleanup } from "@testing-library/react";
 
 vi.mock("../../lib/api", () => ({ fetchSessions: vi.fn() }));
@@ -8,6 +8,7 @@ import { useSessions } from "../useSessions";
 import { fetchSessions, type SessionsEnvelope, type RuntimeCursor } from "../../lib/api";
 import {
   isServerDown,
+  onDaemonChanged,
   noteAuthRejection,
   onServerDownChange,
   setAuthLockout,
@@ -15,6 +16,7 @@ import {
   useAuthLockout,
 } from "../../lib/connectionState";
 import { RESUME_DIAL_GRACE_MS, RESUME_HIDDEN_MIN_MS } from "../domEvents";
+import { READ_RETRY_PAUSE_MS } from "../../lib/readRetry";
 
 const GAP = 3000;
 const DEADLINE = 15000;
@@ -103,6 +105,52 @@ describe("useSessions polling", () => {
     expect(isServerDown()).toBe(false);
     await act(async () => stale.resolve(envelope(["stale"], 99n)));
     expect(ids(result)).toEqual(["fresh"]);
+  });
+
+  it.each([
+    { name: "no read failed", failures: 0, signals: [] },
+    { name: "the second try hid the failed read", failures: 1, signals: [true] },
+    { name: "the Daemon was reported down", failures: 2, signals: [false, true] },
+    { name: "the failed read was refused for sign-in", failures: 1, refused: true, signals: [] },
+  ])(
+    "the first epoch counts as a possible restart only after a failed read: $name",
+    async ({ failures, refused, signals }) => {
+      const seen: boolean[] = [];
+      onTestFinished(onDaemonChanged((restarted) => seen.push(restarted)));
+      for (let i = 0; i < failures; i++) {
+        vi.mocked(fetchSessions).mockImplementationOnce(async (signal) => {
+          if (refused) noteAuthRejection(signal);
+          return null;
+        });
+      }
+      vi.mocked(fetchSessions).mockResolvedValue(envelope(["a"]));
+      const { result } = renderHook(() => useSessions());
+      await settle();
+      await settle(GAP);
+      await settle(GAP);
+      expect(ids(result)).toEqual(["a"]);
+      expect(seen).toEqual(signals);
+    },
+  );
+
+  it.each([
+    { name: "a redial that drops a hanging first read", redial: true, signals: [] },
+    { name: "a first read that hangs until its deadline", redial: false, signals: [false, true] },
+  ])("$name reports a possible restart only when the read failed", async ({ redial, signals }) => {
+    const seen: boolean[] = [];
+    onTestFinished(onDaemonChanged((restarted) => seen.push(restarted)));
+    vi.mocked(fetchSessions)
+      .mockImplementationOnce(
+        (signal) => new Promise((resolve) => signal!.addEventListener("abort", () => resolve(null), { once: true })),
+      )
+      .mockResolvedValue(envelope(["a"]));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    if (redial) act(() => void window.dispatchEvent(new Event("online")));
+    await settle(redial ? 0 : DEADLINE + GAP);
+    expect(vi.mocked(fetchSessions).mock.calls[0]![0]!.aborted).toBe(true);
+    expect(ids(result)).toEqual(["a"]);
+    expect(seen).toEqual(signals);
   });
 
   it("retry drops a hanging read and reads now, and the dropped read's deadline and late answer never land", async () => {
@@ -323,6 +371,29 @@ describe("useSessions polling", () => {
     await settle(GAP);
     expect(fetchSessions).toHaveBeenCalledTimes(5);
     expect(downs).toEqual([true]);
+    stop();
+  });
+
+  it("gives a returning phone a pause before a failed read marks the Daemon down", async () => {
+    // The page returns, its redial fails before the network is back, and the paused repeat answers.
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(envelope(["fresh"], 2n));
+    const { result } = renderHook(() => useSessions());
+    const downs: boolean[] = [];
+    const stop = onServerDownChange((down) => downs.push(down));
+    await settle();
+    await settle(GAP);
+    await settle(RESUME_DIAL_GRACE_MS);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    await settle();
+    expect(isServerDown()).toBe(false);
+    expect(ids(result)).toEqual(["initial"]);
+    await settle(READ_RETRY_PAUSE_MS);
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(downs).toEqual([]);
     stop();
   });
 

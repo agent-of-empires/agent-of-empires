@@ -165,6 +165,13 @@ pub struct SessionCaptureSpec {
 }
 
 impl SessionCaptureSpec {
+    /// Whether a fresh launch in this context mints its own id: `preassign` holds only where
+    /// the id is read from the pane.
+    pub(crate) fn preassigns_in(&self, sandboxed: bool) -> bool {
+        let context = if sandboxed { self.sandbox } else { self.host };
+        self.preassign && context == SessionCaptureContext::PaneScoped
+    }
+
     /// Whether, in `context`, the pane's conversation id is published into the AoE hook sidecar
     /// under this pane's own `AOE_INSTANCE_ID`.
     ///
@@ -1067,17 +1074,6 @@ static AGENTS: &[AgentDef<'static>] = &[
         ..agent("qwen", "qwen", "npm install -g @qwen-code/qwen-code")
     },
     AgentDef {
-        aliases: &["agy"],
-        yolo: Some(YoloMode::CliFlag("--dangerously-skip-permissions")),
-        detect_status: status_detection::detect_antigravity_status,
-        display_name: "Antigravity CLI",
-        ..agent(
-            "antigravity",
-            "agy",
-            "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        )
-    },
-    AgentDef {
         oneshot_flag: Some("-p"),
         aliases: &["kimi-code"],
         yolo: Some(YoloMode::CliFlag("--yolo")),
@@ -1152,6 +1148,7 @@ static AGENTS: &[AgentDef<'static>] = &[
     #[cfg(debug_assertions)]
     AgentDef {
         host_only: true,
+        fork_strategy: ForkStrategy::ClaudeFork,
         display_name: "Fake Agent",
         ..agent("fake-agent", "fake-agent", "test-only agent, nothing to install")
     },
@@ -1730,16 +1727,22 @@ fn builtin_agents() -> &'static [AgentDef<'static>] {
     AGENTS
 }
 
-/// Every native definition, whether or not a plugin has taken it over. Bundled
-/// Claude leads so pickers and defaults keep their order; the other bundled
-/// fallbacks trail the table.
+/// Every native definition in implicit selection order, including taken-over fallbacks.
 pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let mut bundled = crate::plugin::bundled_agents::definitions();
-    bundled
-        .next()
+    let claude = bundled.next();
+    let builtins = builtin_agents();
+    let kimi = builtins
+        .iter()
+        .position(|agent| agent.name == "kimi")
+        .unwrap_or(builtins.len());
+    let (before_kimi, remaining) = builtins.split_at(kimi);
+    claude
         .into_iter()
-        .chain(builtin_agents())
-        .chain(bundled)
+        .chain(before_kimi)
+        .chain(crate::plugin::bundled_agents::definition("antigravity"))
+        .chain(remaining)
+        .chain(bundled.filter(|agent| agent.name != "antigravity"))
 }
 
 /// Whether `agent` is a native definition, not one built from a plugin declaration.
@@ -2108,7 +2111,7 @@ fn word_token(text: String) -> Token {
 
 /// `shell_words::split`'s words, with each unquoted `&&`, `||`, `;`, `|` or `&` cut out as an
 /// operator, also when glued to a word. An `&` or `|` beside a redirection (`2>&1`, `&>`,
-/// `>|`) is not an operator, and nothing splits inside `( )`.
+/// `>|`) is not an operator, and nothing splits inside `( )`, `${ }` or backticks.
 fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     enum State {
         Delimiter,
@@ -2122,11 +2125,12 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     }
     use State::*;
     let (mut tokens, mut word, mut state) = (Vec::new(), String::new(), Delimiter);
-    // `redirect`: the last character added was an unquoted `>` or `<`.
-    let (mut depth, mut redirect) = (0usize, false);
+    // `prev`: the last character added, if it was unquoted. Inside `${ }` a `(` or `)` is text,
+    // as in `${X:-(}`; outside, each one opens or closes a group, whatever comes before it.
+    let (mut parens, mut braces, mut prev, mut backtick) = (0usize, 0usize, None, false);
     let mut chars = cmd.chars().peekable();
     loop {
-        let after_redirect = std::mem::take(&mut redirect);
+        let last = prev.take();
         state = match (state, chars.next()) {
             (Delimiter | Comment, None) => break,
             (Unquoted, None) => {
@@ -2143,7 +2147,7 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             (Delimiter | Unquoted, Some('"')) => Double,
             (Delimiter, Some('\\')) => Backslash,
             (Unquoted, Some('\\')) => {
-                redirect = after_redirect;
+                prev = last;
                 UnquotedBackslash
             }
             (Delimiter, Some(' ' | '\t' | '\n')) => Delimiter,
@@ -2154,7 +2158,7 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             (Delimiter, Some('#')) => Comment,
             (Backslash, Some('\n')) => Delimiter,
             (UnquotedBackslash, Some('\n')) => {
-                redirect = after_redirect;
+                prev = last;
                 Unquoted
             }
             (Backslash | UnquotedBackslash, Some(c)) => {
@@ -2162,8 +2166,10 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
                 Unquoted
             }
             (current @ (Delimiter | Unquoted), Some(c @ (';' | '&' | '|')))
-                if depth == 0
-                    && !(c != ';' && after_redirect)
+                if parens == 0
+                    && braces == 0
+                    && !backtick
+                    && !(c != ';' && matches!(last, Some('>' | '<')))
                     && !(c == '&' && chars.peek() == Some(&'>')) =>
             {
                 if matches!(current, Unquoted) {
@@ -2185,11 +2191,14 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             }
             (Delimiter | Unquoted, Some(c)) => {
                 match c {
-                    '(' => depth += 1,
-                    ')' => depth = depth.saturating_sub(1),
-                    '>' | '<' => redirect = true,
+                    '{' if last == Some('$') => braces += 1,
+                    '}' if braces > 0 => braces -= 1,
+                    '(' if braces == 0 => parens += 1,
+                    ')' if braces == 0 => parens = parens.saturating_sub(1),
+                    '`' => backtick = !backtick,
                     _ => {}
                 }
+                prev = Some(c);
                 word.push(c);
                 Unquoted
             }
@@ -2299,6 +2308,90 @@ pub fn resolve_default_tool(
         })
 }
 
+#[derive(Debug)]
+pub enum DefaultToolError {
+    Unresolved { name: String, held: Option<String> },
+    NoneAvailable(anyhow::Error),
+}
+
+/// The agent session create launches for the configured default. A name that matches no
+/// agent comes back, trimmed, in the error, with the remote-hold reason when one applies.
+pub fn resolve_session_default(
+    session: &crate::session::config::SessionConfig,
+    available: &[String],
+) -> Result<String, DefaultToolError> {
+    let named = session
+        .default_tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| named_default(session, available, name))
+        .transpose()?;
+    let tool = resolve_default_tool(named, available).map_err(DefaultToolError::NoneAvailable)?;
+    Ok(canonical_tool(session, tool))
+}
+
+fn named_default(
+    session: &crate::session::config::SessionConfig,
+    available: &[String],
+    name: &str,
+) -> Result<String, DefaultToolError> {
+    let has_command = |command: &String| !command.trim().is_empty();
+    if session.custom_agents.get(name).is_some_and(has_command)
+        || available.iter().any(|tool| tool == name)
+    {
+        return Ok(name.to_owned());
+    }
+    // Exact names and aliases only: substring matching is for commands, so a default of
+    // "retired-agent" must not launch Cursor.
+    if let Some(agent) = canonical_agent_name(name).and_then(get_agent) {
+        return Ok(agent.name.to_owned());
+    }
+    let custom_names = session
+        .custom_agents
+        .iter()
+        .filter(|(_, command)| has_command(command))
+        .map(|(custom, _)| custom.as_str());
+    crate::plugin::agent_integration::resolve_declared_name(
+        &crate::plugin::registry(),
+        name,
+        custom_names,
+    )
+    .map_err(|held| DefaultToolError::Unresolved {
+        name: name.to_owned(),
+        held,
+    })
+}
+
+/// The agent a session inherits from its parent. Unlike a default, an unknown name is kept.
+pub fn resolve_inherited_tool(
+    session: &crate::session::config::SessionConfig,
+    tool: String,
+    available: &[String],
+) -> anyhow::Result<String> {
+    resolve_default_tool(Some(tool), available).map(|tool| canonical_tool(session, tool))
+}
+
+/// The bundled agent `tool` names exactly, by name or alias; any custom agent keeps its name.
+fn canonical_tool(session: &crate::session::config::SessionConfig, tool: String) -> String {
+    if session.custom_agents.contains_key(&tool) {
+        return tool;
+    }
+    canonical_agent_name(tool.trim())
+        .and_then(get_agent)
+        .map_or(tool, |agent| agent.name.to_owned())
+}
+
+/// The default agent for a client that only shows it: an unresolved name stays as configured.
+pub fn session_default_or_configured(session: &crate::session::config::SessionConfig) -> String {
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(session);
+    match resolve_session_default(session, available.available_list()) {
+        Ok(tool) => tool,
+        Err(DefaultToolError::Unresolved { name, .. }) => name,
+        Err(DefaultToolError::NoneAvailable(_)) => String::new(),
+    }
+}
+
 pub fn install_hint(name: &str) -> Option<&'static str> {
     get_agent(name).map(|a| a.install_hint)
 }
@@ -2313,6 +2406,34 @@ pub fn oneshot_capable_names() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preassigning spec mints in the context in use, and only where that context is pane scoped.
+    #[test]
+    fn preassign_mints_only_in_a_pane_scoped_context_in_use() {
+        use SessionCaptureContext::{ManagedExclusiveStore, PaneScoped, Preassigned, Unsupported};
+        let spec = |host, sandbox, preassign| SessionCaptureSpec {
+            backend: SessionCaptureBackend::ExtensionSidecar,
+            host,
+            sandbox,
+            preassign,
+        };
+        for (host, sandbox, preassign, sandboxed, mints) in [
+            (PaneScoped, Unsupported, true, false, true),
+            (PaneScoped, Unsupported, true, true, false),
+            (Unsupported, PaneScoped, true, true, true),
+            (Unsupported, PaneScoped, true, false, false),
+            (PaneScoped, PaneScoped, true, true, true),
+            (Preassigned, ManagedExclusiveStore, true, false, false),
+            (Preassigned, ManagedExclusiveStore, true, true, false),
+            (PaneScoped, PaneScoped, false, false, false),
+        ] {
+            assert_eq!(
+                spec(host, sandbox, preassign).preassigns_in(sandboxed),
+                mints,
+                "{host:?} {sandbox:?} preassign={preassign} sandboxed={sandboxed}"
+            );
+        }
+    }
 
     #[test]
     #[serial_test::serial]
@@ -2329,6 +2450,85 @@ mod tests {
             let got = resolve_default_tool(configured.map(String::from), &available);
             assert_eq!(got.ok().as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn antigravity_precedes_kimi_for_an_implicit_default() {
+        let available: Vec<_> = native_agents()
+            .filter(|agent| matches!(agent.binary, "agy" | "kimi"))
+            .map(|agent| agent.name.to_owned())
+            .collect();
+        assert_eq!(
+            resolve_default_tool(None, &available).unwrap(),
+            "antigravity"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_session_default_resolves_to_the_agent_session_create_picks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "acme.zz",
+            "id = \"acme.zz\"\nname = \"Z\"\nversion = \"0.1.0\"\napi_version = 21\n\
+             [[agent_integrations]]\ntool = \"zz\"\ncommand = \"zz\"\n\
+             [agent_integrations.launch]\naliases = [\"zz-helper\"]\n",
+        );
+        let available = vec!["first".to_string(), "second".to_string()];
+        let unresolved = |name: &str| Err((name.to_string(), None));
+        let custom_claude = Some(("Claude", "my-claude"));
+        let cases = [
+            (Some("Claude"), None, Ok("claude".into())),
+            (Some("open-code"), None, Ok("opencode".into())),
+            (Some(" my-agent "), None, Ok("my-agent".into())),
+            (Some("Claude"), custom_claude, Ok("Claude".into())),
+            (Some("zz-helper"), None, Ok("zz".into())),
+            (Some("second"), None, Ok("second".into())),
+            (Some(" "), None, Ok("first".into())),
+            (None, None, Ok("first".into())),
+            (Some(" nope "), None, unresolved("nope")),
+            (Some("empty-agent"), None, unresolved("empty-agent")),
+        ];
+        let mut mismatches = Vec::new();
+        for (default, extra, expected) in cases {
+            let mut session = crate::session::config::SessionConfig::default();
+            let base = [("my-agent", "my-agent --run"), ("empty-agent", " ")];
+            for (name, command) in base.into_iter().chain(extra) {
+                session.custom_agents.insert(name.into(), command.into());
+            }
+            session.default_tool = default.map(String::from);
+            let got = match resolve_session_default(&session, &available) {
+                Ok(tool) => Ok(tool),
+                Err(DefaultToolError::Unresolved { name, held }) => Err((name, held)),
+                Err(DefaultToolError::NoneAvailable(err)) => Err((format!("none: {err}"), None)),
+            };
+            if got != expected {
+                mismatches.push(format!("{default:?}: got {got:?}, want {expected:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_default_shown_to_clients_is_the_agent_session_create_picks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        let mut mismatches = Vec::new();
+        for (default, expected) in [("Claude", "claude"), ("nope", "nope")] {
+            let session = crate::session::config::SessionConfig {
+                default_tool: Some(default.into()),
+                ..Default::default()
+            };
+            let got = session_default_or_configured(&session);
+            if got != expected {
+                mismatches.push(format!("{default}: got {got:?}, want {expected:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
@@ -2939,6 +3139,20 @@ mod tests {
             ("claude # note ; opencode", Some("claude")),
             (r"claude a\ #b ; opencode", Some("opencode")),
             ("claude $(x; opencode)", Some("claude")),
+            ("claude `echo; opencode`", Some("claude")),
+            (
+                "opencode --prompt ${PROMPT:-hello(}; claude",
+                Some("claude"),
+            ),
+            ("claude $(echo $((1)); opencode --version)", Some("claude")),
+            ("claude $(a=(x); opencode --version)", Some("claude")),
+            (
+                "claude --append-system-prompt ${PROMPT:-hello(foo|opencode|bar)}",
+                Some("claude"),
+            ),
+            ("claude @(foo|opencode|bar)", Some("claude")),
+            ("claude ${X:-a;b}", Some("claude")),
+            ("claude $(echo ${X:-)}; opencode)", Some("claude")),
             ("claude 2>\\\n&1 opencode", Some("claude")),
             ("claude path\u{00a0}#name ; opencode", Some("opencode")),
             ("claude # note\ntrue && opencode", Some("opencode")),

@@ -1,7 +1,6 @@
 import { FoldChevron } from "../icons";
 import { groupDisplayName, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
-import { compareNames, workspaceWaitingCount } from "../../lib/sidebarSort";
-import { useSidebarCountsShown } from "../../lib/sidebarCounts";
+import { compareNames } from "../../lib/sidebarSort";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
 import { GroupHeader, type ListContext } from "./GroupLists";
 import { hiddenRows } from "./filterGroups";
@@ -55,7 +54,6 @@ export function HiddenSection({
   onToggleGroup: (path: string) => void;
 }) {
   const compact = useSidebarCompact();
-  const countsShown = useSidebarCountsShown();
   const section = hiddenRows(groups);
   const rows = [...section.groups.flatMap((h) => h.views), ...section.loose];
   const hiddenIn = (path: string) => Object.keys(hiddenGroups).filter((p) => hiddenGroups[p]!.includes(path));
@@ -68,7 +66,6 @@ export function HiddenSection({
   if (rows.length === 0 && headers.length === 0) return null;
   // A filter opens the section, as it opens Group headers, so its matches show.
   const open = expanded || ctx.hasFilter;
-  const waiting = rows.reduce((n, v) => n + workspaceWaitingCount(v.workspace), 0);
   const fullByPath = new Map(hiddenRows(fullGroups).groups.map((h) => [h.path, h.views]));
   return (
     <div data-testid="sidebar-hidden-section">
@@ -84,13 +81,8 @@ export function HiddenSection({
         }`}
       >
         <FoldChevron className={`shrink-0 transition-transform duration-75 ${open ? "" : "-rotate-90"}`} />
-        {/* Only a folded section counts; the counts do not fit the compact rail. */}
+        {/* Only a folded section counts its rows, and none that need you; the count does not fit the compact rail. */}
         <span className="truncate">Hidden{compact || open || rows.length === 0 ? "" : ` (${rows.length})`}</span>
-        {countsShown && !compact && !open && waiting > 0 && (
-          <span className="shrink-0 text-status-waiting" data-testid="sidebar-hidden-waiting">
-            · {waiting} waiting
-          </span>
-        )}
       </button>
       <div id={HIDDEN_ROWS} {...{ [ROWS]: "" }}>
         {open && (

@@ -1287,6 +1287,8 @@ mod tests {
             scopes: vec![replacement.scope.clone()],
             prime: PrimeOwnership::from_record(&replacement),
             journalled: false,
+            term_grace: None,
+            exact_settlement: None,
         };
         let error = owner.ensure_retirement_target(&mut target).unwrap_err();
         assert!(error.to_string().contains("authority remains unresolved"));

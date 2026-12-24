@@ -383,6 +383,31 @@ async fn each_cloud_provider_gets_the_request_it_documents() {
     }
 }
 
+#[tokio::test]
+async fn an_answer_that_is_only_the_hints_is_no_text() {
+    let _fixture = fixture();
+    let hints = speech::clean_hints("fix(web): the login page");
+    let echo = format!("{}.", hints.join(", ").replace("aoe", "AoE"));
+    for (answer, wanted) in [
+        (echo.as_str(), ""),
+        ("Merge the pull request.", "Merge the pull request."),
+        ("commit, merge, branch", "commit, merge, branch"),
+        ("tmux", "tmux"),
+        ("Fix web the login page", "Fix web the login page"),
+    ] {
+        let body = Json(json!({ "text": answer }));
+        let app = axum::Router::new().fallback(move || async move { body });
+        let connection = Connection {
+            provider: Provider::Own,
+            address: format!("http://{}", serve(app).await),
+            model: "asr".into(),
+            sign_in: SignIn::None,
+        };
+        let text = speech::transcribe(&connection, b"sound".to_vec(), &hints).await;
+        assert!(text.is_ok_and(|text| text == wanted), "{answer}");
+    }
+}
+
 #[test]
 fn every_provider_is_listed() {
     // serde names every variant when it refuses one.

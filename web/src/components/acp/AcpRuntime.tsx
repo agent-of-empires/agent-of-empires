@@ -26,6 +26,7 @@ import {
   getDraftAttachments,
   getScheduleAttempt,
   setDraft,
+  subscribeDrafts,
   notifyAttachmentRestoreFailure,
   setDraftAttachments,
 } from "../../lib/acpDrafts";
@@ -109,7 +110,12 @@ export interface AcpContext {
   /** Removes a Not sent or Not confirmed row and its stored copy. */
   dismissLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => void;
   /** Moves a Not sent row back into an empty composer; "busy" leaves the composer and the row as they are. */
-  putBackLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => "put" | "busy";
+  putBackLabelledPrompt: (
+    id: string,
+    attempt: number | undefined,
+    browserLabel?: number | null,
+    onFree?: () => void,
+  ) => "put" | "busy";
   dismissModeSwitchFailed: () => void;
   dismissSessionNotice: (id: string) => void;
   setConfigOption: (configId: string, value: string) => Promise<void>;
@@ -144,7 +150,7 @@ function usePendingAttachments(sessionId: string) {
       const next = typeof action === "function" ? action(pendingAttachmentsRef.current) : action;
       pendingAttachmentsRef.current = next;
       setState(next);
-      if (hydratedRef.current) void setDraftAttachments(sessionId, next);
+      return hydratedRef.current ? setDraftAttachments(sessionId, next) : Promise.resolve(false);
     },
     [sessionId],
   );
@@ -262,7 +268,7 @@ export function AcpRuntime({
         if (outcome.rowId) restoreUnsentPrompt(outcome.rowId, outcome.message ?? undefined);
         else if (outcome.message) showSendFailure(outcome.message);
         owner.field.current!.load(outcome.text);
-        if (outcome.attachments?.length) owner.setAttachments(outcome.attachments);
+        if (outcome.attachments?.length) void owner.setAttachments(outcome.attachments);
         return outcome;
       }
       if (outcome.rowId) markPromptNotSent(outcome.rowId, outcome.text, outcome.attachments, outcome.reason);
@@ -271,11 +277,39 @@ export function AcpRuntime({
     },
     [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
   );
+  // One per message: a later press replaces it.
+  const freeWatches = useRef(new Map<string, { check: () => void; stop: () => void }>());
+  useEffect(() => {
+    const watches = freeWatches.current;
+    return () => {
+      for (const { stop } of watches.values()) stop();
+      watches.clear();
+    };
+  }, [sessionId]);
+  // Loading the stored files can free the box without a draft change.
+  useEffect(() => {
+    for (const { check } of [...freeWatches.current.values()]) check();
+  }, [pendingAttachments]);
   const putBackLabelledPrompt = useCallback(
-    (id: string, attempt: number | undefined, browserLabel?: number | null) => {
+    (id: string, attempt: number | undefined, browserLabel?: number | null, onFree?: () => void) => {
+      freeWatches.current.get(id)?.stop();
+      freeWatches.current.delete(id);
       const row = displayActivity.find((r) => r.id === id && r.kind === "user_prompt");
       const owner = row && composerAcceptingRestore(sessionId, row.text);
-      if (!row || !owner) return "busy" as const;
+      if (!row || !owner) {
+        // The box counts as emptied once its draft is saved empty.
+        if (onFree) {
+          const check = () => {
+            if (!composerAcceptingRestore(sessionId, "")) return;
+            stop();
+            freeWatches.current.delete(id);
+            onFree();
+          };
+          const stop = subscribeDrafts(check, new Set([sessionId]));
+          freeWatches.current.set(id, { check, stop });
+        }
+        return "busy" as const;
+      }
       // A landed server row the Daemon didn't label shows this browser's attempt, which may still hold the bytes. A
       // file is in memory as a data URL; one read back after a reload, or from the Daemon, isn't.
       const browser = acp.state.optimisticRows.find((r) => r.id === id && r.notSent);
@@ -286,12 +320,12 @@ export function AcpRuntime({
       });
       const notKept = (from.attachments?.length ?? 0) - files.length + (from.attachmentsNotKept ?? 0);
       owner.field.current!.load(row.text);
-      if (files.length > 0) owner.setAttachments(files);
-      // The row stays as the copy to retry from until the draft and its files are stored. Storing the text now also
-      // makes another tab's Put back find the box taken.
+      const filesStored = files.length > 0 ? owner.setAttachments(files) : Promise.resolve(true);
+      // The row stays as the copy to retry from until the text and files are stored. A Send meanwhile takes them, so
+      // only this write's own result counts. Storing the text now also makes another tab's Put back find the box taken.
       const textStored = setDraft(sessionId, row.text);
-      void (files.length > 0 ? getDraftAttachments(sessionId) : Promise.resolve([])).then((stored) => {
-        if (textStored && (stored?.length ?? 0) >= files.length) removeLabelledPrompt(id, attempt, browserLabel);
+      void filesStored.then((stored) => {
+        if (stored && textStored) removeLabelledPrompt(id, attempt, browserLabel);
       });
       // Timed: on a phone a toast sits over Send, and the text just put back is ready to send.
       if (notKept > 0)

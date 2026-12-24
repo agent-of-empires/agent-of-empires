@@ -180,9 +180,20 @@ pub(super) fn monitor_task_started_from_value(v: &serde_json::Value) -> Option<E
     if cc.get("toolName")?.as_str()? != "Monitor" {
         return None;
     }
+    let response = cc.get("toolResponse")?;
+    // Claude Code can put a timeout on a call that asked for `persistent`.
+    let timed = response
+        .get("persistent")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    let timeout_ms = response
+        .get("timeoutMs")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|ms| timed && *ms > 0);
     Some(Event::MonitorTaskStarted {
         tool_call_id: v.get("toolCallId")?.as_str()?.to_string(),
-        task_id: cc.get("toolResponse")?.get("taskId")?.as_str()?.to_string(),
+        task_id: response.get("taskId")?.as_str()?.to_string(),
+        timeout_ms,
     })
 }
 
@@ -250,6 +261,34 @@ mod tests {
                 ),
                 "{raw}"
             );
+        }
+    }
+
+    #[test]
+    fn a_monitor_reports_the_timeout_claude_gave_it() {
+        use serde_json::json;
+        for (response, want) in [
+            (
+                json!({"persistent": false, "timeoutMs": 1_800_000}),
+                Some(1_800_000),
+            ),
+            (json!({"persistent": true, "timeoutMs": 1_800_000}), None),
+            (json!({"persistent": false}), None),
+            (json!({"persistent": false, "timeoutMs": "1800000"}), None),
+            (json!({"persistent": false, "timeoutMs": 0}), None),
+            (json!({"timeoutMs": 1_800_000}), None),
+            (json!({"persistent": "false", "timeoutMs": 1_800_000}), None),
+        ] {
+            let mut response = response;
+            response["taskId"] = json!("t");
+            let update = json!({"toolCallId": "c",
+                "_meta": {"claudeCode": {"toolName": "Monitor", "toolResponse": response}}});
+            let mut expected = json!({"MonitorTaskStarted": {"tool_call_id": "c", "task_id": "t"}});
+            if let Some(ms) = want {
+                expected["MonitorTaskStarted"]["timeout_ms"] = json!(ms);
+            }
+            let event = monitor_task_started_from_value(&update);
+            assert_eq!(serde_json::to_value(event).unwrap(), expected, "{update}");
         }
     }
 

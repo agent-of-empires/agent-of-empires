@@ -48,8 +48,8 @@ pub(crate) use view::{
 };
 pub(in crate::server::api) use worker::rate_limit_resume_probe;
 pub use worker::{
-    get_option_catalog, list_acp_agents, restart_acp, shutdown_acp, spawn_acp, switch_acp_agent,
-    switch_acp_provider,
+    get_option_catalog, list_acp_agents, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker,
+    switch_acp_agent, switch_acp_provider,
 };
 
 /// Startup-error banner text for a failed detached structured-view spawn.
@@ -549,7 +549,9 @@ mod tests {
         );
         let group = group.into_response();
         let status = group.status();
-        let body = axum::body::to_bytes(group.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(group.into_body(), 1 << 20)
+            .await
+            .unwrap();
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(state.instances.read().await[0].group_path, "moved");

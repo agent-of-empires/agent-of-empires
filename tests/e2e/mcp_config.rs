@@ -371,13 +371,13 @@ fn configured_mcp_respects_disabled_web_across_acquisition_and_reconnect() {
 fn mcp_create_session_types_a_terminal_prompt_into_the_agents_pane() {
     crate::harness::require_tmux!();
     let mut h = TuiTestHarness::new("mcp_terminal_prompt");
-    // Stands in for `claude`: draws its input prompt (a bare `❯` line, which Claude's status
-    // rules read as Idle), then prints what it is typed, with control bytes made visible
+    // Stands in for `hermes`: draws its input prompt (a bare `❯` line, which Hermes's
+    // `ready_prompt` rule reads as at the prompt), then prints what it is typed, with control bytes made visible
     // (`cat -v` shows ESC as `^[`). The tty's own echo is off, so the pane holds only that.
     let bin = h.home_path().join("fake-agent-bin");
     std::fs::create_dir_all(&bin).unwrap();
     crate::harness::write_executable(
-        &bin.join("claude"),
+        &bin.join("hermes"),
         "#!/bin/sh\nstty -echo\nprintf '\\n\\342\\235\\257\\n'\nexec cat -v\n",
     );
     h.add_path_dir(&bin);
@@ -396,7 +396,7 @@ fn mcp_create_session_types_a_terminal_prompt_into_the_agents_pane() {
         let create = call(
             "create_session",
             json!({
-                "path": h.project_path(), "tool": "claude", "title": "mcp-terminal",
+                "path": h.project_path(), "tool": "hermes", "title": "mcp-terminal",
                 "prompt": "typed-into\u{1b}[201~-the-agent",
             }),
         );

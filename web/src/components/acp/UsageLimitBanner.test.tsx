@@ -6,6 +6,8 @@ import { MemoryRouter } from "react-router-dom";
 import type { AgentInfo } from "../../lib/types";
 import { setAgentNames } from "../../lib/agentDisplayName";
 import { clearPendingSwitchAccount, requestSwitchAccount } from "../../lib/switchAccountTrigger";
+import { AgentProfileProvider } from "../../lib/agentProfileContext";
+import { CLAUDE_PROFILE, CODEX_PROFILE } from "../../lib/__tests__/agentProfileFixtures";
 import { UsageLimitBanner, UsageLimitSection } from "./UsageLimitBanner";
 
 vi.mock("../../lib/api", () => ({
@@ -43,7 +45,7 @@ beforeEach(() => {
 
 type BannerProps = React.ComponentProps<typeof UsageLimitBanner>;
 
-function mountBanner(overrides: Partial<BannerProps> = {}) {
+function mountBanner(overrides: Partial<BannerProps> = {}, profile = CLAUDE_PROFILE) {
   const props: BannerProps = {
     agent: "claude",
     rateLimit: { status: "limited", resets_at: IN_2H, kind: "usage" },
@@ -57,7 +59,9 @@ function mountBanner(overrides: Partial<BannerProps> = {}) {
   };
   render(
     <MemoryRouter>
-      <UsageLimitBanner {...props} />
+      <AgentProfileProvider profile={profile}>
+        <UsageLimitBanner {...props} />
+      </AgentProfileProvider>
     </MemoryRouter>,
   );
   return { props, text: screen.getByTestId("usage-limit-banner").textContent ?? "" };
@@ -140,7 +144,11 @@ describe("UsageLimitBanner", () => {
       "Try again",
     ],
   ])("%s", (_label, overrides, present, absent, button) => {
-    const { text } = mountBanner(overrides);
+    // Claude's profile withholds the Agent's own wording; any other agent quotes it.
+    const { text } = mountBanner(
+      overrides,
+      "agent" in overrides && overrides.agent !== "claude" ? CODEX_PROFILE : CLAUDE_PROFILE,
+    );
     for (const p of present) expect(text).toMatch(p);
     for (const a of absent) expect(text).not.toMatch(a);
     expect(screen.getByTestId("usage-limit-resume").textContent).toBe(button);

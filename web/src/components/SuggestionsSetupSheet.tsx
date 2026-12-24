@@ -456,4 +456,4 @@ function isReady(s: SuggestionsSnapshot): boolean {
 
 const glyph = (status: "ok" | "warn" | "fail") => (status === "ok" ? "✓" : status === "warn" ? "!" : "✕");
 const glyphClass = (status: "ok" | "warn" | "fail") =>
-  status === "ok" ? "text-status-running" : status === "warn" ? "text-status-waiting" : "text-status-error-text";
+  status === "ok" ? "text-status-running" : status === "warn" ? "text-status-warning" : "text-status-error-text";

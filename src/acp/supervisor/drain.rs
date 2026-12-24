@@ -12,9 +12,10 @@ use tracing::{debug, info, warn};
 use super::agents::{launch_keys, log_wrapper_substitution};
 use super::launch::{
     admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
-    await_resume_to_completion, before_session_env, discovery_key, neutral_boot_fallback,
+    await_resume_to_completion, before_session_env, discovery_key, fall_back_after_failure,
     overlay_env, proxy_degraded_notice, publish_rejection, refresh_spawn_model_effort,
-    resolve_mcp_servers, McpAgent, McpHostEnv, McpPaths, McpSandboxScope,
+    resolve_mcp_servers, set_up_current, AdapterSetup, McpAgent, McpHostEnv, McpPaths,
+    McpSandboxScope, Readmission,
 };
 use super::sink::DrainWriteError;
 use super::teardown::{
@@ -55,6 +56,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             orphan_stops: Arc::clone(&self.orphan_stops),
             process_control: Arc::clone(&self.process_control),
             launcher: Arc::clone(&self.launcher),
+            adapter_installer: self.adapter_installer.clone(),
             notify: Arc::clone(&self.worker_notify),
             startup_failures: Arc::clone(&self.startup_failures),
             rate_limit_wake: Arc::clone(&self.rate_limit_wake),
@@ -87,6 +89,7 @@ struct Drain<S> {
     orphan_stops: Arc<OrphanStops>,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
+    adapter_installer: Option<super::AdapterInstaller>,
     notify: Arc<tokio::sync::Notify>,
     startup_failures: SharedSet,
     rate_limit_wake: Arc<tokio::sync::Notify>,
@@ -730,10 +733,20 @@ impl<S: BroadcastSink> Drain<S> {
     /// The closed worker's tailer and task tracking died with it, so the
     /// sub-agents and tasks it left open will never report their end.
     fn detach_stopped_worker_work(&self) {
+        // The runner may outlive its handle, so a monitor stays for the next attach to
+        // resume or a fresh spawn to end.
+        let task_ids = self
+            .sink
+            .unresolved_background_task_launches(&self.session_id)
+            .into_iter()
+            .filter(|launch| launch.monitor.is_none())
+            .map(|launch| launch.task_id)
+            .collect();
         super::publish::detach_orphaned_background_agents_on(
             &*self.sink,
             &self.next_seqs,
             &self.session_id,
+            task_ids,
             "the worker that was tracking this sub-agent stopped; tracking stopped",
         );
     }
@@ -1230,43 +1243,88 @@ impl<S: BroadcastSink> Drain<S> {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
+        // A respawn first catches up with the launch definition in force now; a change during
+        // its start prepares it again once more.
+        let mut readmission = Readmission::new(config.source_profile.clone(), None);
+        let setup = set_up_current(
+            self.adapter_installer.as_ref(),
+            &mut config,
+            reservation.cancellation(),
+            |event| self.publish(event.clone()),
+            &mut readmission,
+        )
+        .await;
+        match setup.unwrap_or_else(|error| AdapterSetup::Failed(acp_error(error))) {
+            AdapterSetup::Ready => {}
+            AdapterSetup::Failed(error) => {
+                self.refuse_if_dismissed(&config).await;
+                self.fail_launch(&respawn_lease, previous, &config, error)
+                    .await;
+                return None;
+            }
+            AdapterSetup::Cancelled => {
+                if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
+                    self.finish_cancelled(&respawn_lease, previous).await;
+                }
+                return None;
+            }
+        }
         // Like spawn_inner, keep the cooperative handshake result so a
         // concurrent permanent stop can retire its adapter-side session.
         let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
-        let mut degraded = None;
-        if let Err(err) = &launched {
-            if let Some(name) = neutral_boot_fallback(
-                &self.lifecycle,
-                &*self.process_control,
-                &respawn_lease,
-                &config,
-                err,
-            )
-            .await
-            {
-                config.proxy = None;
-                config.degraded = Some(name.clone());
-                // The adapter runs without the plugin's proxy, so it runs core's fields.
-                let (agent, profile, project) = (
-                    config.agent_key.clone(),
-                    config.source_profile.clone(),
-                    config.config_path.clone(),
-                );
-                if let Ok(mut core) = tokio::task::spawn_blocking(move || {
-                    super::launch::core_execution(&agent, profile.as_deref(), &project)
-                })
+        let mut redefined = false;
+        if super::launch::definition_changed(&launched) {
+            redefined = true;
+            launched = match Self::redefine(&mut config).await {
+                Ok(()) => super::launch::set_up_and_launch(
+                    &self.launcher,
+                    self.adapter_installer.as_ref(),
+                    &mut config,
+                    session_id,
+                    reservation.cancellation(),
+                    |event| self.publish(event.clone()),
+                    &mut readmission,
+                )
                 .await
-                {
-                    // The relaunch runs the same command as before.
-                    core.own_command = config
-                        .execution
-                        .as_ref()
-                        .is_some_and(|execution| execution.own_command);
-                    config.execution = Some(core);
+                .unwrap_or_else(|error| Err(acp_error(error))),
+                Err(error) => Err(error),
+            };
+        }
+        let mut degraded = None;
+        let (retry, moves) = (!redefined, readmission.moves);
+        let fallback = fall_back_after_failure(
+            &self.lifecycle,
+            &*self.process_control,
+            &self.launcher,
+            self.adapter_installer.as_ref(),
+            &mut config,
+            &mut launched,
+            retry.then_some(&mut readmission),
+            reservation.cancellation(),
+            |event| self.publish(event.clone()),
+        )
+        .await
+        .unwrap_or_else(|error| {
+            launched = Err(acp_error(error));
+            None
+        });
+        redefined |= readmission.moves > moves;
+        if let Some(name) = fallback {
+            degraded = Some(name.clone());
+            let cancellation = reservation.cancellation();
+            launched = match self.boot_neutral(&mut config, &name, cancellation).await {
+                Ok(booted) if !redefined && super::launch::definition_changed(&booted) => {
+                    match Self::redefine(&mut config).await {
+                        Ok(()) => self
+                            .boot_neutral(&mut config, &name, cancellation)
+                            .await
+                            .unwrap_or_else(Err),
+                        Err(error) => Err(error),
+                    }
                 }
-                degraded = Some(name);
-                launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
-            }
+                Ok(booted) => booted,
+                Err(refused) => Err(refused),
+            };
         }
         let mut client = match launched {
             Ok(client) => client,
@@ -1346,6 +1404,14 @@ impl<S: BroadcastSink> Drain<S> {
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.proxy.clone_from(&config.proxy);
                             spawn_config.degraded.clone_from(&config.degraded);
+                            spawn_config.spec.clone_from(&config.spec);
+                            spawn_config
+                                .command_override
+                                .clone_from(&config.command_override);
+                            spawn_config.admitted.clone_from(&config.admitted);
+                            spawn_config
+                                .adapter_compat
+                                .clone_from(&config.adapter_compat);
                         }
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.execution.clone_from(&config.execution);
@@ -1403,6 +1469,7 @@ impl<S: BroadcastSink> Drain<S> {
             &*self.sink,
             &self.next_seqs,
             session_id,
+            self.sink.unresolved_background_task_ids(session_id),
             super::publish::WORKER_REPLACED_DETACH_WARNING,
         );
         info!(
@@ -1416,6 +1483,62 @@ impl<S: BroadcastSink> Drain<S> {
             self.publish(proxy_degraded_notice(name));
         }
         Some((respawn_lease, inbound))
+    }
+
+    /// Relaunch without the proxy that failed, under core's execution. `Err` is a refusal.
+    async fn boot_neutral(
+        &self,
+        config: &mut SpawnConfig,
+        name: &str,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<Result<AcpClient, AcpError>, AcpError> {
+        super::launch::boot_neutral(config, name)?;
+        // The adapter runs without the plugin's proxy, so it runs core's fields.
+        let (agent, profile, project) = (
+            config.agent_key.clone(),
+            config.source_profile.clone(),
+            config.config_path.clone(),
+        );
+        let core = tokio::task::spawn_blocking(move || {
+            super::launch::core_execution(&agent, profile.as_deref(), &project)
+        })
+        .await
+        .ok()
+        .map(|mut core| {
+            // The relaunch runs the same command as before.
+            core.own_command = config
+                .execution
+                .as_ref()
+                .is_some_and(|execution| execution.own_command);
+            core
+        });
+        if let Some(core) = &core {
+            config.execution = Some(core.clone());
+        }
+
+        // A change during setup boots the current definition neutral instead.
+        let mut readmission = Readmission::new(config.source_profile.clone(), None);
+        readmission.neutral = Some((name.to_string(), core));
+        super::launch::set_up_and_launch(
+            &self.launcher,
+            self.adapter_installer.as_ref(),
+            config,
+            &self.session_id,
+            cancellation,
+            |event| self.publish(event.clone()),
+            &mut readmission,
+        )
+        .await
+        .map_err(acp_error)
+    }
+
+    /// [`super::launch::redefine`] for a respawn, from the inputs its config kept.
+    async fn redefine(config: &mut SpawnConfig) -> Result<(), AcpError> {
+        let source_profile = config.source_profile.clone();
+        super::launch::redefine(config, source_profile, None)
+            .await
+            .map(drop)
+            .map_err(acp_error)
     }
 
     /// Re-resolve what may have changed since the first launch: model pins,
@@ -1818,6 +1941,14 @@ async fn kill_wedged_runner(
         }
     }
     control.forget(identity);
+}
+
+/// A respawn's view of a launch refusal.
+fn acp_error(error: SupervisorError) -> AcpError {
+    match error {
+        SupervisorError::Acp(error) => error,
+        error => AcpError::Spawn(error.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -2808,6 +2939,45 @@ mod tests {
         );
     }
 
+    /// The runner outlives a rate-limit park, and a later attach can resume its monitor.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_rate_limit_park_keeps_the_wait_of_an_armed_monitor() {
+        let id = "s-park-monitor";
+        let (_home, _tmp) = isolate_home();
+        let (sink, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
+        let lease = sup.test_install_stdio(id).await;
+        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+        for event in [
+            Event::MonitorArmed {
+                description: None,
+                timeout_ms: None,
+                tool_call_id: Some("call".into()),
+            },
+            Event::MonitorTaskStarted {
+                tool_call_id: "call".into(),
+                task_id: "monitor".into(),
+                timeout_ms: None,
+            },
+            Event::Stopped {
+                reason: "rate_limited".into(),
+                initiator: None,
+            },
+        ] {
+            inbound_tx.send(event).await.unwrap();
+        }
+        drop(inbound_tx);
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("the drain parks the session")
+            .unwrap();
+
+        assert!(!sup.workers.lock().await.contains_key(id));
+        assert_eq!(store.awaits_background_wake(id, 0), Some(true));
+    }
+
     #[tokio::test]
     async fn drain_drops_the_handle_without_respawn_on_terminal_signals() {
         // (session, events, crash message expected, handed to the reconciler)
@@ -3323,6 +3493,58 @@ mod tests {
             sup.worker_state("s-late-respawn").await,
             AcpWorkerState::Absent
         );
+    }
+
+    /// A crash respawn sets up the adapter it relaunches, as a first launch does.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_crash_respawn_sets_up_its_adapter_before_relaunching() {
+        let _home = isolate_home();
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4242);
+        let steps: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let launcher: Launcher = {
+            let steps = Arc::clone(&steps);
+            Arc::new(move |_: SpawnConfig, _: AcpSessionId| {
+                steps.lock().unwrap().push("launch".into());
+                Box::pin(async { Err(AcpError::Spawn("dial deadline".into())) })
+            })
+        };
+        let installer: super::super::AdapterInstaller = {
+            let steps = Arc::clone(&steps);
+            Arc::new(move |adapter: crate::acp::adapters::AdapterRef| {
+                steps
+                    .lock()
+                    .unwrap()
+                    .push(format!("install {}", adapter.binary()));
+                Box::pin(async { Ok(()) })
+            })
+        };
+        let sup = Arc::new(
+            Supervisor::new(VecSink::new())
+                .with_process_control(control.clone())
+                .with_launcher(launcher)
+                .with_adapter_installer(installer),
+        );
+        save_attested_test_record("s-respawn-setup", 4242, 0);
+        let mut config =
+            runner_config(worker_registry::socket_path_for("s-respawn-setup").unwrap());
+        config.spec.command = "pi-acp".into();
+        let identity = Some(attested_test_identity(4242, 0));
+        let lease = sup
+            .test_install_runner("s-respawn-setup", config, identity)
+            .await;
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
+        let drain = sup.start_drain_task("s-respawn-setup".into(), lease, inbound_rx, None);
+        drop(inbound_tx);
+
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain task must finish")
+            .unwrap();
+        assert_eq!(*steps.lock().unwrap(), ["install pi-acp", "launch"]);
     }
 
     /// A failed respawn with no stop retires only its replacement and keeps
@@ -4433,6 +4655,7 @@ exit 0
                         acp_session_id: native.into(),
                         result: serde_json::json!({}),
                         adapter_frames: 0,
+                        turn_signals_kept: true,
                     },
                     ControlBody::Prompt { .. } => ControlBody::PromptStarted { prompt_req_id: 77 },
                     _ => continue,
@@ -4563,6 +4786,7 @@ exit 0
             orphan_stops: Arc::clone(&supervisor.orphan_stops),
             process_control: Arc::clone(&supervisor.process_control),
             launcher: Arc::clone(&supervisor.launcher),
+            adapter_installer: supervisor.adapter_installer.clone(),
             notify: Arc::clone(&supervisor.worker_notify),
             startup_failures: Arc::clone(&supervisor.startup_failures),
             rate_limit_wake: Arc::clone(&supervisor.rate_limit_wake),
@@ -4813,6 +5037,7 @@ exit 0
                     acp_session_id: native.into(),
                     result: serde_json::json!({}),
                     adapter_frames: 0,
+                    turn_signals_kept: true,
                 };
                 loop {
                     let (mut stream, _) = listener.accept().await.unwrap();
@@ -5198,6 +5423,19 @@ exit 0
         Plain,
         Cancelled,
         StuckRunner,
+        /// The first failed launch installs zeta 2.0.0.
+        Updated,
+        /// The first adapter install installs zeta 2.0.0.
+        UpdatedAtSetup,
+        /// The second and third adapter installs install zeta 2.0.0 and 3.0.0.
+        UpdatedTwiceAtSetup,
+    }
+
+    fn zeta_adapter(pin: &str) -> String {
+        format!(
+            "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+             upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+        )
     }
 
     struct ProxyRespawnRun {
@@ -5214,6 +5452,28 @@ exit 0
         outcomes: Vec<Result<(), AcpError>>,
         case: ProxyRespawn,
     ) -> ProxyRespawnRun {
+        respawn_runner(id, outcomes, case, |config| {
+            config.proxy = Some(crate::acp::acp_client::ProxySpec {
+                plugin_id: "fake".into(),
+                command: "/bin/proxy".into(),
+                args: Vec::new(),
+                failure_policy: policy,
+                display_name: "Fake".into(),
+                compat: Default::default(),
+                adapter: Default::default(),
+                bundled: None,
+            });
+        })
+        .await
+    }
+
+    /// Respawn a Runner worker whose config `prepare` sets up, under an isolated home.
+    async fn respawn_runner(
+        id: &str,
+        outcomes: Vec<Result<(), AcpError>>,
+        case: ProxyRespawn,
+        prepare: impl FnOnce(&mut SpawnConfig),
+    ) -> ProxyRespawnRun {
         let (_home, _tmp) = isolate_home();
         let control =
             Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
@@ -5226,9 +5486,11 @@ exit 0
             outcomes,
         )));
         let sink = VecSink::new();
-        let base = Supervisor::new(sink.clone()).with_process_control(control.clone());
+        let base = Supervisor::new(sink.clone())
+            .with_process_control(control.clone())
+            .without_adapter_installs();
         let lifecycle = Arc::clone(&base.lifecycle);
-        let sup =
+        let mut sup =
             base.with_launcher(Arc::new({
                 let (seen, control) = (seen.clone(), control.clone());
                 move |config: SpawnConfig, session_id| {
@@ -5249,6 +5511,11 @@ exit 0
                             );
                             save_attested_test_record(&session_id.0, pid, config.generation);
                             control.alive(pid);
+                            if case == ProxyRespawn::Updated && launch == 1 {
+                                crate::session::test_support::install_zeta_acp_plugin(
+                                    &zeta_adapter("2.0.0"),
+                                );
+                            }
                             if case == ProxyRespawn::Cancelled {
                                 lock_recover(&lifecycle).begin_stop(
                                     &session_id.0,
@@ -5267,16 +5534,23 @@ exit 0
                     })
                 }
             }));
+        // After `with_launcher`, which drops the installer.
+        let updates = match case {
+            ProxyRespawn::UpdatedAtSetup => vec![Some("2.0.0")],
+            ProxyRespawn::UpdatedTwiceAtSetup => vec![None, Some("2.0.0"), Some("3.0.0")],
+            _ => Vec::new(),
+        };
+        if !updates.is_empty() {
+            let updates = std::sync::Mutex::new(std::collections::VecDeque::from(updates));
+            sup = sup.with_adapter_installer(Arc::new(move |_| {
+                if let Some(Some(pin)) = updates.lock().unwrap().pop_front() {
+                    crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter(pin));
+                }
+                Box::pin(async { Ok(()) })
+            }));
+        }
         let mut config = runner_config(worker_registry::socket_path_for(id).unwrap());
-        config.proxy = Some(crate::acp::acp_client::ProxySpec {
-            plugin_id: "fake".into(),
-            command: "/bin/proxy".into(),
-            args: Vec::new(),
-            failure_policy: policy,
-            display_name: "Fake".into(),
-            compat: Default::default(),
-            adapter: Default::default(),
-        });
+        prepare(&mut config);
         save_attested_test_record(id, 4343, 0);
         let lease = sup
             .test_install_runner(id, config.clone(), Some(attested_test_identity(4343, 0)))
@@ -5328,5 +5602,140 @@ exit 0
             assert_eq!(run.configs.len(), 1, "{id}: one launch only");
             assert!(run.notices.is_empty(), "{id}: no degraded notice");
         }
+    }
+
+    /// A respawn after a plugin update, of its env alone too, runs the definition in force
+    /// now: the adapter with the env allowlist and defaults that version declares.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_respawn_runs_the_current_plugin_definition() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |[pin, region, key]: [&str; 3]| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n\
+                 [agent_integrations.acp.env]\nallowlist = [\"{key}\"]\n\
+                 defaults = {{ ZZ_REGION = \"{region}\" }}\n"
+            )
+        };
+        for update in [["2.0.0", "eu", "ZZ_KEY"], ["1.0.0", "us", "ZZ_OTHER"]] {
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let run = respawn_runner("s-redefine", vec![Ok(())], ProxyRespawn::Plain, |config| {
+                install_zeta_acp_plugin(&version(["1.0.0", "us", "ZZ_KEY"]));
+                let registry = crate::acp::AgentRegistry::with_defaults();
+                let row = registry.resolved("zeta").cloned().unwrap();
+                (config.agent_key, config.tool) = ("zeta".into(), "zeta".into());
+                (config.spec, config.proxy) = (row.spec.clone(), row.proxy.clone());
+                config.admitted = Some(Box::new(row));
+                install_zeta_acp_plugin(&version(update));
+            })
+            .await;
+            assert!(run.replacement, "{update:?}");
+            let [launched] = run.configs.as_slice() else {
+                panic!("one launch: {}", run.configs.len());
+            };
+            let spec = &launched.spec;
+            let pin = &spec.plugin_adapter.as_ref().unwrap().upstream_pin;
+            let region = &spec.plugin_env.as_ref().unwrap().defaults["ZZ_REGION"];
+            let allowlist = spec.env_allowlist.clone().unwrap().join(",");
+            assert_eq!([pin.as_str(), region, &allowlist], update);
+        }
+    }
+
+    /// A plugin update that lands while the respawn's proxy fails gets a start of its own,
+    /// which runs without a neutral boot.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_respawn_starts_the_updated_plugin_before_a_neutral_boot() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let outcomes = vec![Err(bad_proxy_hello()), Ok(())];
+        let run = respawn_runner("s-replaced", outcomes, ProxyRespawn::Updated, |config| {
+            crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter("1.0.0"));
+            let registry = crate::acp::AgentRegistry::with_defaults();
+            let row = registry.resolved("zeta").cloned().unwrap();
+            (config.agent_key, config.tool) = ("zeta".into(), "zeta".into());
+            (config.spec, config.proxy) = (row.spec.clone(), row.proxy.clone());
+            config.admitted = Some(Box::new(row));
+        })
+        .await;
+        assert!(run.replacement);
+        let launches: Vec<_> = run
+            .configs
+            .iter()
+            .map(|config| {
+                let adapter = config.spec.plugin_adapter.as_ref().unwrap();
+                (adapter.upstream_pin.as_str(), config.proxy.is_some())
+            })
+            .collect();
+        assert_eq!(launches, [("1.0.0", true), ("2.0.0", true)]);
+        assert!(run.notices.is_empty(), "{:?}", run.notices);
+    }
+
+    /// A plugin update during the respawn's cold install starts the updated adapter.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_respawn_starts_a_definition_updated_during_setup() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let run = respawn_runner(
+            "s-setup-change",
+            vec![Ok(())],
+            ProxyRespawn::UpdatedAtSetup,
+            |config| {
+                crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter("1.0.0"));
+                let registry = crate::acp::AgentRegistry::with_defaults();
+                let row = registry.resolved("zeta").cloned().unwrap();
+                (config.agent_key, config.tool) = ("zeta".into(), "zeta".into());
+                (config.spec, config.proxy) = (row.spec.clone(), row.proxy.clone());
+                config.admitted = Some(Box::new(row));
+            },
+        )
+        .await;
+        assert!(run.replacement);
+        let pins: Vec<_> = run
+            .configs
+            .iter()
+            .map(|config| {
+                config
+                    .spec
+                    .plugin_adapter
+                    .as_ref()
+                    .unwrap()
+                    .upstream_pin
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(pins, ["2.0.0"]);
+        let degraded = run
+            .notices
+            .iter()
+            .any(|title| title.ends_with("features unavailable"));
+        assert!(!degraded, "{:?}", run.notices);
+    }
+
+    /// A respawn's neutral boot whose setup sees the definition change again after its one
+    /// move fails the respawn without another start.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_neutral_respawn_setup_that_exhausts_its_move_starts_nothing() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let outcomes = vec![Err(bad_proxy_hello()), Ok(())];
+        let run = respawn_runner(
+            "s-neutral-setup",
+            outcomes,
+            ProxyRespawn::UpdatedTwiceAtSetup,
+            |config| {
+                crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter("1.0.0"));
+                let registry = crate::acp::AgentRegistry::with_defaults();
+                let row = registry.resolved("zeta").cloned().unwrap();
+                (config.agent_key, config.tool) = ("zeta".into(), "zeta".into());
+                (config.spec, config.proxy) = (row.spec.clone(), row.proxy.clone());
+                config.admitted = Some(Box::new(row));
+            },
+        )
+        .await;
+        assert!(!run.replacement);
+        assert_eq!(run.configs.len(), 1, "no launch after the setup");
     }
 }
