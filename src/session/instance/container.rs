@@ -2442,7 +2442,7 @@ mod tests {
         assert!(reused("claude", "work-claude", true, true), "same grants");
         // The switch compares the file the mount binds: the variable naming the same file
         // keeps the container, another file replaces it (the old code compared the
-        // declaration and kept it).
+        // declaration and kept it, so only that row fails there).
         let other_key = app.path().join("key.json");
         std::fs::write(&other_key, "{}").unwrap();
         for (cred, kept) in [

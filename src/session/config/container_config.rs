@@ -8959,7 +8959,8 @@ volume_ignores = ["target", "node_modules"]
             (&mounting, home, &fallback, home, None, true),
             (&fallback, home, &mounting, home, None, true),
             (&renamed, home, &mounting, home, None, true),
-            // A selector naming the fallback file, spelled another way, binds it too.
+            // A selector naming the fallback file, spelled another way, binds it too (the old
+            // code replaced it); one naming another file still differs.
             (&mounting, home, &fallback, home, Some(&adc), true),
             (&mounting, home, &fallback, home, Some(&other_key), false),
         ] {
