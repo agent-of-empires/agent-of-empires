@@ -207,7 +207,7 @@ The declaration sets the client profile's presentation fields. One it omits take
 
 The presentation fields only change the payload the web dashboard and TUI receive, and a profile never makes an agent reviewed.
 
-Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, one-shot capture patterns, native config agent, MCP handling and fullscreen probe are daemon-only and not declarable.
+Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, one-shot capture patterns, native config agent, MCP handling, silent-orphan grace floor and fullscreen probe are daemon-only and not declarable.
 
 #### Help fields (API 74)
 
