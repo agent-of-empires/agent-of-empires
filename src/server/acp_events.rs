@@ -1588,10 +1588,9 @@ async fn save_assignment(
     let assignment_seq = frame.seq;
     let saved = tokio::task::spawn_blocking(
         move || -> anyhow::Result<Option<(String, crate::time::Timestamp)>> {
-            let native = crate::server::session_store::NativeSessionStore::open(
+            let native = crate::server::session_store::NativeSessionStore::open_own_profile(
                 owner.clone(),
                 &profile,
-                None,
             )?;
             let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
             let admission = owner
@@ -4118,6 +4117,24 @@ mod tests {
             assert_eq!(restarted[0].acp_session_id, None);
             assert!(restarted[0].fork_pending.is_none());
         }
+    }
+
+    /// An assignment queued behind a kept clear lands with it once only another profile fails.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_queued_assignment_lands_past_a_broken_neighbouring_profile() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id, epoch) = refused_clear_behind_a_worker().await;
+        let frame = assigned(&id, 1, "new", epoch);
+        persist_assigned_observation(&state, &frame, "new".into(), false).await;
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+            code: crate::daemon::ReloadFailureCode::ProfileData,
+            profiles: vec!["broken".into()],
+        };
+        retry_unstored_session_changes(&state).await;
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
+        assert!(state.unstored_session_changes.lock().unwrap().is_empty());
     }
 
     /// A drain cancelled while its clear is being written keeps the clear in view: a launch
