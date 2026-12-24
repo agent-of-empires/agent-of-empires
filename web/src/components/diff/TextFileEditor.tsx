@@ -23,11 +23,13 @@ interface Props {
   onBack?(): void;
   onCancel(): void;
   onSaved(): void;
+  /** Why the draft cannot be changed or saved now, such as an archived Session; its text stays to copy. */
+  readOnly?: string;
 }
 
 const button = BUTTON_SECONDARY_SM;
 
-export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel, onSaved }: Props) {
+export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel, onSaved, readOnly }: Props) {
   const normalized = original.content.replace(/\r\n|\r/g, "\n");
   const key = fileDraftKey(sessionId, filePath);
   const [draft, setDraft] = useState(() => getFileDraft(key)?.text ?? normalized);
@@ -36,6 +38,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
   const [changed, setChanged] = useState(false);
   const [checkFailed, setCheckFailed] = useState(false);
   const [editDisabledReason, setEditDisabledReason] = useState(original.edit_disabled_reason ?? null);
+  const blocked = readOnly ?? editDisabledReason;
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
@@ -110,7 +113,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
     if (!dirty || window.confirm("Discard unsaved file changes?")) discard();
   };
   const save = () => {
-    if (pendingSave || isFileSaving(key) || !dirty || changed || editDisabledReason || !original.version) return;
+    if (pendingSave || isFileSaving(key) || !dirty || changed || blocked || !original.version) return;
     const pending = saveSessionFile(
       sessionId,
       filePath,
@@ -146,7 +149,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
         </button>
         <button
           className={BUTTON_PRIMARY_SM}
-          disabled={!dirty || saving || changed || !!editDisabledReason}
+          disabled={!dirty || saving || changed || !!blocked}
           onClick={() => void save()}
           title="Save (Ctrl/Cmd+S)"
         >
@@ -186,9 +189,9 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
           </div>
         </div>
       )}
-      {editDisabledReason && (
+      {blocked && (
         <div role="status" className="px-3 py-2 text-meta text-text-secondary">
-          {editDisabledReason}
+          {blocked}
         </div>
       )}
       {checkFailed && (
@@ -206,6 +209,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
         aria-label={`Edit ${filePath}`}
         value={draft}
         disabled={saving}
+        readOnly={!!readOnly}
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"

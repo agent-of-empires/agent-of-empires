@@ -82,7 +82,7 @@ describe("FileContentViewer", () => {
     expect(save).toHaveBeenCalledWith("s1", "/repo/a.ts", "v1", "parked draft");
   });
 
-  it("keeps an open editor and its text when the Session turns read-only, and opens no new one", async () => {
+  it("keeps a draft on screen read-only when the Session turns read-only, and opens no new editor", async () => {
     vi.spyOn(api, "getSessionFile").mockResolvedValue({
       content: "a",
       version: "v1",
@@ -95,12 +95,18 @@ describe("FileContentViewer", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Edit", exact: true }));
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "typed before archiving" } });
 
-    // Archived meanwhile: the text stays on screen to save once restored, or to copy.
+    // Archived meanwhile: the text stays on screen, read-only, to copy or save once restored.
     rerender(<FileContentViewer sessionId="s1" filePath="/repo/a.ts" readOnly="Archived" />);
-    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("typed before archiving");
+    const shown = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect([shown().value, shown().readOnly]).toEqual(["typed before archiving", true]);
+    expect(screen.getByRole("button", { name: "Save", exact: true }).hasAttribute("disabled")).toBe(true);
+    // A viewer mounted later on the parked draft shows it the same way.
+    cleanup();
+    const { rerender: again } = render(<FileContentViewer sessionId="s1" filePath="/repo/a.ts" readOnly="Archived" />);
+    expect([shown().value, shown().readOnly]).toEqual(["typed before archiving", true]);
 
     setFileDraft(fileDraftKey("s1", "/repo/a.ts"), null);
-    rerender(<FileContentViewer sessionId="s1" filePath="/repo/b.ts" readOnly="Archived" />);
+    again(<FileContentViewer sessionId="s1" filePath="/repo/b.ts" readOnly="Archived" />);
     expect((await screen.findByRole("button", { name: "Edit", exact: true })).hasAttribute("disabled")).toBe(true);
   });
 

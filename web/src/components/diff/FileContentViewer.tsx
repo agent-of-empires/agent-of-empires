@@ -36,7 +36,7 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured, readOnly }
   const [editing, setEditing] = useState<SessionFileResponse | null>(
     () => getFileDraft(fileDraftKey(sessionId, filePath))?.original ?? null,
   );
-  // Read-only blocks starting an edit; an editor already open keeps its text when the Session is archived meanwhile.
+  // Read-only blocks starting an edit; a draft, open or parked, still shows, read-only, to copy or save once restored.
   const activeEditing = settings.fileEditing ? editing : null;
   const [revision, setRevision] = useState(0);
   const [saved, setSaved] = useState(false);
@@ -141,6 +141,7 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured, readOnly }
           filePath={filePath}
           original={activeEditing}
           onBack={onBack}
+          readOnly={readOnly}
           onCancel={() => {
             setEditing(null);
             setRevision((value) => value + 1);
