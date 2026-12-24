@@ -552,4 +552,3 @@ function ProjectTree({
     </div>
   );
 }
-
