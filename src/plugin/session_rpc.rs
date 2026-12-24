@@ -49,6 +49,7 @@ pub(crate) fn required_capability(method: &str) -> Option<&'static str> {
     match method {
         "acp.capabilities.get" => Some(CAP_ACP_CAPABILITIES_READ),
         "acp.capabilities.probe" => Some(CAP_ACP_CAPABILITIES_PROBE),
+        "sessions.status.list" => Some(CAP_SESSION_READ),
         "sessions.reach.check" => Some(CAP_SESSION_READ),
         "sessions.create" => Some(CAP_SESSION_CREATE),
         "sessions.turn.send" => Some(CAP_SESSION_PROMPT),

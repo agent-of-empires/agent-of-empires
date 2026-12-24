@@ -1,5 +1,6 @@
-import type { HTMLAttributes, MouseEvent, ReactNode, Ref } from "react";
+import { useLayoutEffect, useRef, type HTMLAttributes, type MouseEvent, type ReactNode, type Ref } from "react";
 import { X } from "lucide-react";
+import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import {
   BACKDROP,
   BUTTON_DANGER,
@@ -22,6 +23,9 @@ export function Spinner() {
 
 // SHEET on phones, DIALOG from md up. Tailwind only sees literal classes, so DIALOG's are spelled out under md:.
 const PANEL = `${SHEET} relative w-full flex flex-col max-h-[calc(100dvh-env(safe-area-inset-top))] max-md:pb-[env(safe-area-inset-bottom)] md:rounded-2xl md:border md:border-surface-700/60 md:bg-surface-850 md:shadow-2xl animate-slide-up`;
+
+// A caller's `md:max-h-*` would count the keyboard's padding as content, leaving a sideways phone too little of it.
+const LIFTED = "phone-landscape:!max-h-dvh";
 
 type DivProps = HTMLAttributes<HTMLDivElement> & {
   ref?: Ref<HTMLDivElement>;
@@ -57,6 +61,15 @@ export function ModalFrame({
   outside?: ReactNode;
   children: ReactNode;
 }) {
+  const { keyboardHeight } = useMobileKeyboard();
+  const handleRef = useRef<HTMLDivElement>(null);
+  // The lift shortens the scrolling body, which can clip the field being typed in.
+  useLayoutEffect(() => {
+    const focused = document.activeElement;
+    if (keyboardHeight && handleRef.current?.parentElement?.contains(focused)) {
+      focused?.scrollIntoView({ block: "nearest" });
+    }
+  }, [keyboardHeight]);
   const onBackdropEvent = (e: MouseEvent<HTMLDivElement>) => {
     if (e.target === e.currentTarget) onBackdrop?.();
   };
@@ -69,11 +82,13 @@ export function ModalFrame({
     >
       <div
         {...panelProps}
-        className={`${PANEL} ${panelClassName}`}
+        className={`${PANEL} ${panelClassName} ${keyboardHeight ? LIFTED : ""}`}
+        // iOS lays its keyboard over the panel. keyboardHeight leaves out the home indicator's inset.
+        style={keyboardHeight ? { paddingBottom: `calc(${keyboardHeight}px + var(--safe-area-bottom))` } : undefined}
         // Clicks inside never reach the overlay or whatever the dialog is rendered within.
         onClick={(e) => e.stopPropagation()}
       >
-        <div className={`${SHEET_HANDLE} md:hidden`} aria-hidden="true" />
+        <div ref={handleRef} className={`${SHEET_HANDLE} md:hidden phone-landscape:hidden`} aria-hidden="true" />
         {children}
       </div>
       {outside}
@@ -96,7 +111,7 @@ export function DialogHeader({
   end?: ReactNode;
 }) {
   return (
-    <div className="flex items-center gap-2 min-h-12 px-5 max-md:px-4 pt-3 pb-1 max-md:pt-1">
+    <div className="flex items-center gap-2 min-h-12 px-5 max-md:px-4 pt-3 pb-1 max-md:pt-1 phone-landscape:min-h-8 phone-landscape:pt-1">
       <Heading
         id={titleId}
         className={`flex-1 min-w-0 flex items-center gap-2 text-[16px] md:text-[15px] font-semibold ${titleClassName}`}
