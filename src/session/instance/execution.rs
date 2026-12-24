@@ -1986,19 +1986,21 @@ impl Instance {
         self.execution_agent_in(&self.get_tool_command(), &config.session)
     }
 
-    /// [`Self::execution_agent_for`] this row's tool, reading the tool's own
-    /// declaration from the launch plan in force instead of the registry.
+    /// [`Self::execution_agent_for`] this row's tool, reading the registry the
+    /// launch plan in force was resolved from.
     pub(super) fn execution_agent_in(
         &self,
         command: &str,
         config: &crate::session::config::SessionConfig,
     ) -> Result<&'static AgentDef<'static>> {
-        match &self.launch_plan {
-            Some(plan) => Self::execution_agent_with(&self.tool, command, config, || {
-                plan.declaration.agent().cloned()
-            }),
-            None => Self::execution_agent_for(&self.tool, command, config),
-        }
+        Self::execution_agent_from(&self.tool, command, config, self.launch_registry())
+    }
+
+    /// The registry the launch plan in force was resolved from, else the live one.
+    fn launch_registry(&self) -> std::sync::Arc<crate::plugin::PluginRegistry> {
+        self.launch_plan
+            .as_ref()
+            .map_or_else(crate::plugin::registry, |plan| plan.registry.clone())
     }
 
     pub(crate) fn execution_agent_for(
@@ -2006,9 +2008,20 @@ impl Instance {
         command: &str,
         config: &crate::session::config::SessionConfig,
     ) -> Result<&'static AgentDef<'static>> {
-        Self::execution_agent_with(tool, command, config, || {
+        Self::execution_agent_from(tool, command, config, crate::plugin::registry())
+    }
+
+    fn execution_agent_from(
+        tool: &str,
+        command: &str,
+        config: &crate::session::config::SessionConfig,
+        registry: std::sync::Arc<crate::plugin::PluginRegistry>,
+    ) -> Result<&'static AgentDef<'static>> {
+        // Unlike the mount lookup, a profile override does not hide the
+        // declaration: an override naming its command still runs its wrapper.
+        let own_declaration = || {
             crate::plugin::agent_integration::declared_agent(
-                crate::plugin::registry(),
+                registry,
                 tool,
                 config
                     .custom_agents
@@ -2016,15 +2029,7 @@ impl Instance {
                     .filter(|(_, command)| !command.trim().is_empty())
                     .map(|(name, _)| name.as_str()),
             )
-        })
-    }
-
-    fn execution_agent_with(
-        tool: &str,
-        command: &str,
-        config: &crate::session::config::SessionConfig,
-        own_declaration: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
-    ) -> Result<&'static AgentDef<'static>> {
+        };
         if Self::contains_active_shell_syntax(command) {
             return Err(anyhow::anyhow!(
                 "managed conversation requires a direct native command or an explicitly declared wrapper"
@@ -2201,13 +2206,10 @@ impl Instance {
         {
             return Ok(None);
         }
-        let declared = match &self.launch_plan {
-            Some(plan) => plan.takeover.clone(),
-            None => crate::plugin::agent_integration::host_terminal_takeover(
-                crate::plugin::registry(),
-                &self.tool,
-            ),
-        };
+        let declared = crate::plugin::agent_integration::host_terminal_takeover(
+            self.launch_registry(),
+            &self.tool,
+        );
         let Some(declared) = declared else {
             return Ok(None);
         };

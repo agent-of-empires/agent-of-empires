@@ -470,8 +470,11 @@ impl LaunchDeclaration {
 
     /// The command a launch of `instance` runs and the declaration it selects,
     /// from one registry read, so a later update cannot split the two.
-    pub(crate) fn for_instance(instance: &crate::session::Instance) -> Self {
-        let agent = instance.declared_agent();
+    pub(crate) fn for_instance(
+        instance: &crate::session::Instance,
+        registry: &std::sync::Arc<crate::plugin::PluginRegistry>,
+    ) -> Self {
+        let agent = instance.declared_agent_from(registry);
         let command = if instance.command.is_empty() {
             instance.tool_command_with(agent.as_ref()).into_owned()
         } else {
@@ -8418,7 +8421,8 @@ sandbox = "pane_scoped"
             instance.tool = "claude".into();
             instance.command = stored.into();
             let config = super::super::Config::default();
-            let declaration = LaunchDeclaration::for_instance(&instance);
+            let declaration =
+                LaunchDeclaration::for_instance(&instance, &crate::plugin::registry());
             let store = instance_roots(&instance).unwrap().remove(0).path;
             crate::session::test_support::install_agent_plugin("aoe.claude", updated);
             let selection = ContainerAgentSelection::for_launch(&declaration);

@@ -690,18 +690,19 @@ pub struct LaunchDeclaration {
 pub(crate) struct LaunchPlan {
     stored_command: String,
     declaration: container_config::LaunchDeclaration,
-    takeover: Option<crate::plugin::agent_integration::DeclaredAgent>,
+    /// The registry the declaration was read from. The wrapper identity and
+    /// host takeover lookups read it too, without the declaration's override
+    /// suppression.
+    registry: std::sync::Arc<crate::plugin::PluginRegistry>,
 }
 
 impl LaunchPlan {
     fn for_instance(instance: &Instance) -> Self {
+        let registry = crate::plugin::registry();
         Self {
             stored_command: instance.command.clone(),
-            declaration: container_config::LaunchDeclaration::for_instance(instance),
-            takeover: crate::plugin::agent_integration::host_terminal_takeover(
-                crate::plugin::registry(),
-                &instance.tool,
-            ),
+            declaration: container_config::LaunchDeclaration::for_instance(instance, &registry),
+            registry,
         }
     }
 }

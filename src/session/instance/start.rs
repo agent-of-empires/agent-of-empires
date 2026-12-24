@@ -3126,4 +3126,33 @@ else:
             "{command}"
         );
     }
+
+    #[test]
+    fn a_profile_override_naming_the_takeover_keeps_its_wrapper_identity() {
+        use crate::session::test_support::{install_agent_plugin, isolate_app_dir_at};
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = isolate_app_dir_at(temp.path());
+        install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 75\ncapabilities = [\"session.integration\"]\n\
+             [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-x\"\n\
+             provider_versions = [\">=0.1.0\"]\n[agent_integrations.launch]\n",
+        );
+        crate::session::config::update_config(|config| {
+            let overrides = &mut config.session.agent_command_override;
+            overrides.insert("claude".into(), "claude-x".into());
+        })
+        .unwrap();
+        let mut row = Instance::new("override", temp.path().to_str().unwrap());
+        row.tool = "claude".into();
+        row.command = "claude-x".into();
+        let plan = super::super::LaunchPlan::for_instance(&row);
+        row.with_launch_plan(plan, |row| {
+            // The override keeps precedence over the declaration's mounts.
+            assert!(row.declared_agent().is_none());
+            assert_eq!(row.execution_agent().unwrap().name, "claude");
+        });
+    }
 }
