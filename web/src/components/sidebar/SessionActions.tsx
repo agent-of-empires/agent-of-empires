@@ -54,7 +54,7 @@ export interface SessionActionHandlers {
   onDelete?: (sessionIds: string[]) => void;
   onStop?: (sessionId: string) => void;
   onStart?: (sessionId: string) => void;
-  onSwitchView?: (sessionId: string, toStructured: boolean) => void;
+  onSwitchView?: (sessionId: string, toStructured: boolean, deviceLocal?: boolean) => void;
   /** Opens the wizard prefilled from this row's project, like the group header's "+". */
   onCreateSession?: (repoPath: string) => void;
   onPinToggle: (ws: Workspace, pinned: boolean) => void;
@@ -208,6 +208,7 @@ export function SessionActionsMenu({
       if (model.firstSession) owner.openAttach(model.firstSession);
     },
     offerFor,
+    deviceLocalFor,
   );
   // These list the Session in another section, which unmounts this row.
   const moving =
@@ -359,6 +360,7 @@ function buildRowActions(
   setMcpSession: (session: SessionResponse) => void,
   openAttach: () => void,
   offerFor: (session: SessionResponse) => Surface,
+  deviceLocalFor: (session: SessionResponse) => boolean,
 ): Omit<SingleRowActions, "rename" | "notify"> {
   const after = (fn: () => unknown) => () => {
     closeMenu();
@@ -384,7 +386,7 @@ function buildRowActions(
     editGroup: after(() => setModal("group")),
     editMcpAccess: after(() => setModal("mcpAccess")),
     switchView: afterTarget("switchView", (s) => {
-      void props.onSwitchView?.(s.id, offerFor(s) === "structured");
+      void props.onSwitchView?.(s.id, offerFor(s) === "structured", deviceLocalFor(s));
     }),
     // The dialog lives in the session's Composer, so navigate first; a pending latch opens it on mount.
     switchAgent: afterTarget("switchAgent", (s) => {

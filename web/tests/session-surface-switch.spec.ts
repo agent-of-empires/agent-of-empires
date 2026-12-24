@@ -83,7 +83,7 @@ test("a stale row after a cross-device conversion retries and reports a recovera
   expect(posted).toEqual([]);
 });
 
-test("a stale row that updates between attempts settles instead of erroring", async ({ page }) => {
+test("a stale row that updates between attempts asks for a new selection", async ({ page }) => {
   await installSidebarMocks(page, { sessions: [terminalSession("sess-update", "Updating row")] });
 
   const posted: string[] = [];
@@ -143,12 +143,11 @@ test("a stale row that updates between attempts settles instead of erroring", as
   await page.goto("/");
   await openSwitchItem(page, "Updating row");
 
-  await expect(page.getByText("Showing structured view on this device")).toBeVisible();
+  await expect(page.getByTestId("error-line")).toContainText("That session changed. Please try again.");
   await expect(page.locator("[data-testid='switch-view-dialog']")).toHaveCount(0);
-  await expect(page.getByTestId("error-line")).toHaveCount(0);
   expect(posted).toEqual([]);
   expect(sessionsReads).toBeGreaterThanOrEqual(2);
-  expect(surfacesReads).toBeGreaterThanOrEqual(2);
+  expect(surfacesReads).toBeGreaterThanOrEqual(3);
 });
 
 test("a failed surfaces read reports an error instead of opening the conversion dialog", async ({ page }) => {

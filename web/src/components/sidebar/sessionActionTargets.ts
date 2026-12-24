@@ -66,7 +66,8 @@ const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) =>
   // A running failover is already swapping the account, so a manual restart would race it.
   switchAccount: (s, archived) => isStructured(s) && !archived && !s.trashed_at && !s.rate_limit_failover_to,
   switchView: (s, archived) =>
-    isStructured(s) || (!!s.acp_capable && !s.structured_view_off && !archived && !s.trashed_at),
+    (isStructured(s) && !archived && !s.trashed_at) ||
+    (!!s.acp_capable && !s.structured_view_off && !archived && !s.trashed_at),
   autoName: isStructured,
   summarize: isStructured,
   showOnly: (s) => !s.trashed_at,

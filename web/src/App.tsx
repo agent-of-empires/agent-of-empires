@@ -1810,7 +1810,7 @@ function AppContent({
     : null;
 
   const handleSwitchView = useCallback(
-    async (sessionId: string, toStructured: boolean) => {
+    async (sessionId: string, toStructured: boolean, expectedDeviceLocal?: boolean) => {
       const target: Surface = toStructured ? "structured" : "terminal";
       const seq = beginSwitchView();
       let session = readSessions().find((s) => s.id === sessionId);
@@ -1819,6 +1819,11 @@ function AppContent({
       // A Worker never serves a terminal, so switching a known Worker to the terminal is always a
       // conversion. Skip the read and let the switch dialog run its terminal precheck.
       if (target === "terminal" && sessionRuntime(session) === "structured") {
+        // The displayed action must have been a conversion for this to be safe to run.
+        if (expectedDeviceLocal === true) {
+          toastBus.handler?.error("That session changed. Please try again.");
+          return;
+        }
         setSwitchViewTarget({ sessionId, toStructured: false, preferenceAtOpen: readSurfacePreference() });
         return;
       }
@@ -1860,7 +1865,14 @@ function AppContent({
         toastBus.handler?.error("Couldn't read this Session's view options. Please try again.");
         return;
       }
-      if (surfaces && surfaceSwitchIsDeviceLocal(session, surfaces, target)) {
+      const actualDeviceLocal = surfaces ? surfaceSwitchIsDeviceLocal(session, surfaces, target) : false;
+      // The surfaces read at click time must agree with the action the menu advertised; a provider
+      // change in between leaves the displayed choice stale, so ask for a new selection instead.
+      if (expectedDeviceLocal !== undefined && expectedDeviceLocal !== actualDeviceLocal) {
+        toastBus.handler?.error("That session changed. Please try again.");
+        return;
+      }
+      if (surfaces && actualDeviceLocal) {
         // Another tab changed the shared preference while this read was in flight: keep that
         // newer choice instead of overwriting it with this older action.
         if (readSurfacePreference() !== preferenceAtStart) return;
@@ -2634,7 +2646,7 @@ function AppContent({
                 ? "Switch to structured view…"
                 : "Switch to terminal…",
             icon: offer === "structured" ? Sparkles : SquareTerminal,
-            onClick: () => void handleSwitchView(s.id, offer === "structured"),
+            onClick: () => void handleSwitchView(s.id, offer === "structured", deviceLocal),
           });
         }
       }

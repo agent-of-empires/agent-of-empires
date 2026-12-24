@@ -138,7 +138,7 @@ interface RowOptions {
   idleDecayWindowMs?: number;
   onStop?: (sessionId: string) => void;
   onStart?: (sessionId: string) => void;
-  onSwitchView?: (sessionId: string, toStructured: boolean) => void;
+  onSwitchView?: (sessionId: string, toStructured: boolean, deviceLocal?: boolean) => void;
   onActivate?: RowActivate;
   activeSessionId?: string | null;
   bulkApi?: RowBulkApi;
