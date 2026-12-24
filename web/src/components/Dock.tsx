@@ -210,8 +210,10 @@ export function Dock({
   const tabElsRef = useRef(new Map<string, HTMLDivElement>());
   const isDragging = !!activeTab;
   const isDraggingRef = useRef(isDragging);
-  /** The active tab last brought into view; empty when a drag held an alignment back. */
+  /** The active tab last brought into view. */
   const alignedIdRef = useRef("");
+  /** Set when a drag held an alignment back. */
+  const alignPendingRef = useRef(false);
   /** A key press turns a mouse-focused tab `:focus-visible`, so how it got focus is recorded on arrival. */
   const focusedByKeyboardRef = useRef(false);
 
@@ -225,7 +227,7 @@ export function Dock({
 
   const alignActiveTab = useCallback(() => {
     if (isDraggingRef.current) {
-      alignedIdRef.current = "";
+      alignPendingRef.current = true;
       return;
     }
     const strip = stripRef.current;
@@ -235,6 +237,7 @@ export function Dock({
     const el = focused ?? tabElsRef.current.get(activeId);
     if (!strip || !el) return;
     alignedIdRef.current = activeId;
+    alignPendingRef.current = false;
     // Offsets ignore the transform a drag leaves on a displaced tab; client rects include it.
     const elLeft = el.offsetLeft - strip.offsetLeft;
     const elRight = elLeft + el.offsetWidth;
@@ -255,7 +258,7 @@ export function Dock({
   // Declared after the effect above, so a change landing with the drop is held back and aligned once here.
   useLayoutEffect(() => {
     isDraggingRef.current = isDragging;
-    if (!isDragging && !alignedIdRef.current) alignActiveTab();
+    if (!isDragging && alignPendingRef.current) alignActiveTab();
   }, [isDragging, alignActiveTab]);
 
   useEffect(() => {

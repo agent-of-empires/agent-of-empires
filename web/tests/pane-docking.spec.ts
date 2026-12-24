@@ -404,4 +404,28 @@ test.describe("Dockable pane system", () => {
     await resolveDiff();
     await expectWithinStrip(strip, lastClose);
   });
+
+  test("a Diff badge that lands during a drag does not scroll a keyboard-focused control out of view", async ({
+    page,
+  }) => {
+    const { resolveDiff, strip } = await terminalAfterPendingDiff(page);
+    const diffTab = page.getByTestId("pane-tab-diff");
+    // dnd-kit swallows clicks for a moment after a drop.
+    await expect(async () => {
+      await diffTab.click();
+      await expect(diffTab).toHaveAttribute("aria-selected", "true", { timeout: 100 });
+    }).toPass();
+    await page.getByLabel("New terminal for pinch-test").first().click();
+    await expect(page.getByTestId("pane-tab-terminal:pinch-test:1")).toHaveAttribute("aria-selected", "true");
+    await strip.evaluate((el) => (el.scrollLeft = 0));
+    const diffClose = page.getByLabel("Close Diff");
+    const { x, y } = await tabCenter(page, "diff");
+    await cancelDiffDrag(page, { x: x + 14, y }, async () => {
+      await page.keyboard.press("Tab");
+      await expect(diffClose).toBeFocused();
+      await resolveDiff();
+    });
+    await expect(diffClose).toBeFocused();
+    await expectWithinStrip(strip, diffClose);
+  });
 });
