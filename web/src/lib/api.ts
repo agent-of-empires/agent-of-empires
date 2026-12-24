@@ -49,8 +49,6 @@ interface Reply {
   status: number;
   /** Parsed JSON body, or null when the body is not JSON. */
   payload: Payload | null;
-  /** The refusal's `AoE-Error-Code`. */
-  code?: string;
 }
 
 type Failure = { kind: "error"; message: string };
@@ -58,7 +56,7 @@ type Failure = { kind: "error"; message: string };
 async function send(url: string, init?: RequestInit): Promise<Reply> {
   const res = await fetch(url, init);
   const payload = (await res.json().catch(() => null)) as Payload | null;
-  return { ok: res.ok, status: res.status, payload, code: res.headers.get("AoE-Error-Code") ?? undefined };
+  return { ok: res.ok, status: res.status, payload };
 }
 
 async function fetchOk(url: string, init?: RequestInit): Promise<boolean> {
@@ -649,12 +647,13 @@ export interface SessionFileResponse {
 }
 
 export async function saveSessionFile(id: string, path: string, version: string, content: string) {
-  const response = await send(`/api/sessions/${id}/file`, jsonInit("PUT", { path, version, content }));
+  const res = await fetch(`/api/sessions/${id}/file`, jsonInit("PUT", { path, version, content }));
+  const payload = (await res.json().catch(() => null)) as Payload | null;
   return {
-    ok: response.ok,
-    status: response.status,
-    code: response.code,
-    error: stringField(response.payload, "message"),
+    ok: res.ok,
+    status: res.status,
+    code: res.headers.get("AoE-Error-Code") ?? undefined,
+    error: stringField(payload, "message"),
   };
 }
 
