@@ -233,9 +233,16 @@ pub struct CapabilityGrant {
     /// Digest of the bundled env the manifest's inheriting takeovers keep; `None` when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_policy: Option<String>,
+    /// Digests of the plugin's files the manifest tells the host to run, by path.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub run_files: std::collections::BTreeMap<String, String>,
     /// Digest of the effective Terminal and ACP takeovers and sandbox mount eligibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover_policy: Option<String>,
+    /// Digest of each declared ACP adapter's `package.json` and lockfile, by ACP agent id.
+    /// Missing entries mean the grant predates the adapter and needs one re-approval.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapter_digests: BTreeMap<String, String>,
     /// When the user approved the grant.
     pub granted_at: crate::time::Timestamp,
 }
@@ -1802,7 +1809,8 @@ pub struct SessionConfig {
         widget = "toggle",
         global_only,
         web_tab = "idle-and-sleep",
-        summary = "While a Session is working or waiting on you, and for a grace time after it goes Idle, the computer won't go to sleep on its own. Needs the Daemon running; macOS and Linux only."
+        platforms = "macos,linux",
+        summary = "While a Session is working or waiting on you, and for a grace time after it goes Idle, the computer won't go to sleep on its own. Needs the Daemon running."
     )]
     pub prevent_sleep_when_active: bool,
 
@@ -1820,6 +1828,7 @@ pub struct SessionConfig {
         global_only,
         advanced,
         web_tab = "idle-and-sleep",
+        platforms = "macos,linux",
         summary = "How long after the last Session goes Idle."
     )]
     pub prevent_sleep_idle_grace_minutes: u32,
@@ -3989,13 +3998,18 @@ pub struct TmuxConfig {
     /// `set-clipboard on` and `allow-passthrough on` so OSC 52 from the wrapped
     /// agent reaches the terminal, and (unless Off) live-send's own copy
     /// forwarding to the host clipboard. Auto steps aside only when your own
-    /// tmux config sets one of those two options.
+    /// tmux config sets one of those two options. The Web dashboard's browser
+    /// clipboard forwarding does not check your tmux config: it forwards in
+    /// every mode but Off, and reads the mode once when the browser connects,
+    /// so Off reaches an open Web terminal after the browser reconnects.
+    /// It reads the global config, not a Profile's: a Profile can save this
+    /// setting, but its Off does not stop Web terminal forwarding.
     #[serde(default)]
     #[setting(
         label = "Let Agents copy to your clipboard",
         widget = "select",
         options = "auto:Auto:On unless your tmux config handles copying,enabled:On:Always on,disabled:Off:Stop AoE from copying",
-        summary = "What an Agent copies reaches your clipboard, even over SSH. Auto turns it on unless your tmux config handles copying. Off also stops copying from the Web dashboard's terminal."
+        summary = "What an Agent copies reaches your clipboard, even over SSH. Auto turns it on unless your tmux config handles copying. The Web dashboard's terminal ignores your tmux setup here and copies to the browser unless this is Off. Off takes effect there after the browser reconnects. It follows the global setting, not a Profile's."
     )]
     pub clipboard: TmuxSettingMode,
 

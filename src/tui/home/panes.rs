@@ -18,10 +18,19 @@ pub(in crate::tui) enum PaneIntent {
     Preview,
     Attach,
     LiveSend(crate::tui::home::live_send::LiveSendTarget),
+    /// Live send by a click, which must not start the pane.
+    Focus(crate::tui::home::live_send::LiveSendTarget),
     Send {
         message: String,
         target: crate::tui::home::live_send::LiveSendTarget,
     },
+}
+
+impl PaneIntent {
+    /// Whether the pane must run already: a click starts nothing.
+    fn only_if_running(&self) -> bool {
+        matches!(self, Self::Focus(_))
+    }
 }
 
 impl NativePane {
@@ -65,6 +74,9 @@ pub(super) struct PendingNativeAttachment {
     view_mode: ViewMode,
     terminal_mode: TerminalMode,
     pub(super) intent: PaneIntent,
+    size: Option<(u16, u16)>,
+    /// What `preparation` asked for. An intent that differs waits for it to settle and asks again.
+    only_if_running: bool,
     preparation: crate::tui::session_feed::NativePreparation,
     checking_recovery: bool,
 }
@@ -87,12 +99,17 @@ impl HomeView {
                 && pending.pane == pane
                 && matches!(
                     (&pending.intent, &intent),
-                    (PaneIntent::Preview, _) | (PaneIntent::LiveSend(_), PaneIntent::LiveSend(_))
+                    (PaneIntent::Preview, _)
+                        | (
+                            PaneIntent::LiveSend(_) | PaneIntent::Focus(_),
+                            PaneIntent::LiveSend(_) | PaneIntent::Focus(_)
+                        )
                 )
             {
                 // Enter or the second click of a double-click continues the same daemon
                 // preparation; the row fence would refuse a second command.
                 pending.intent = intent;
+                pending.size = size;
                 return Ok(());
             }
         }
@@ -207,12 +224,19 @@ impl HomeView {
                     .map(|inst| inst.source_profile.clone())
             })
             .ok_or_else(|| anyhow::anyhow!("Session is unknown to this view"))?;
+        let only_if_running = intent.only_if_running();
         let preparation = match &pane {
-            NativePane::Agent => self.session_feed.ensure_agent(id.into(), size)?,
-            NativePane::Auxiliary(target) => {
+            NativePane::Agent => {
                 self.session_feed
-                    .ensure_auxiliary(id.into(), target.clone(), size, adoption)?
+                    .ensure_agent(id.into(), size, only_if_running)?
             }
+            NativePane::Auxiliary(target) => self.session_feed.ensure_auxiliary(
+                id.into(),
+                target.clone(),
+                size,
+                adoption,
+                only_if_running,
+            )?,
         };
         self.pending_native_attachment = Some(PendingNativeAttachment {
             id: id.into(),
@@ -222,6 +246,8 @@ impl HomeView {
             view_mode: self.view_mode.clone(),
             terminal_mode: self.get_terminal_mode(id),
             intent,
+            size,
+            only_if_running,
             preparation,
             checking_recovery: false,
         });
@@ -238,6 +264,17 @@ impl HomeView {
     ) -> anyhow::Result<()> {
         let pane = NativePane::for_live_send(&target)?;
         self.prepare_native_attachment(id, pane, size, PaneIntent::LiveSend(target))
+    }
+
+    /// Like [`Self::prepare_live_send_target`], for a click: a pane that ended is refused.
+    pub(super) fn prepare_focus_target(
+        &mut self,
+        id: &str,
+        target: crate::tui::home::live_send::LiveSendTarget,
+        size: Option<(u16, u16)>,
+    ) -> anyhow::Result<()> {
+        let pane = NativePane::for_live_send(&target)?;
+        self.prepare_native_attachment(id, pane, size, PaneIntent::Focus(target))
     }
 
     /// Prepare the pane a message is addressed to and remember the delivery. A refusal is shown
@@ -273,6 +310,7 @@ impl HomeView {
     pub(super) fn drop_native_attachment(&mut self, why: send::Dropped) {
         self.pending_legacy_tool_preparation = None;
         self.pending_plugin_page = None;
+        self.held_input = None;
         if let Some(pending) = self.pending_native_attachment.take() {
             self.drop_pending(pending, why);
         }
@@ -337,6 +375,19 @@ impl HomeView {
             return None;
         }
         let mut pending = self.pending_native_attachment.take()?;
+        self.settle_held_input(match &result {
+            Ok(Ok(ready)) => ready.input_pane.clone(),
+            _ => None,
+        });
+        // A failed start is shown, also to a click that waited behind it.
+        let settled = pending.only_if_running || matches!(result, Ok(Ok(_)));
+        if settled
+            && pending.only_if_running != pending.intent.only_if_running()
+            && pending.preparation.lease.is_valid()
+        {
+            self.prepare_waiting_intent(pending);
+            return None;
+        }
         let error = match result {
             Ok(Ok(ready)) if pending.preparation.lease.is_valid() => {
                 if let Some(recovery) = ready.recovery.as_ref() {
@@ -417,6 +468,25 @@ impl HomeView {
         self.refuse_native_attachment(pending, &error)
     }
 
+    /// Ask for the pane again, now that the preparation the intent waited behind has settled.
+    fn prepare_waiting_intent(&mut self, pending: PendingNativeAttachment) {
+        let held = self.held_input.take();
+        match self.prepare_native_attachment(
+            &pending.id,
+            pending.pane,
+            pending.size,
+            pending.intent,
+        ) {
+            Ok(()) => self.held_input = held,
+            Err(error) => {
+                self.info_dialog = Some(InfoDialog::sized_to_fit(
+                    "Live send failed",
+                    &error.to_string(),
+                ));
+            }
+        }
+    }
+
     fn refuse_native_attachment(
         &mut self,
         pending: PendingNativeAttachment,
@@ -426,7 +496,7 @@ impl HomeView {
         let title = match pending.intent {
             PaneIntent::Preview => "Tool preview failed",
             PaneIntent::Attach => "Attachment failed",
-            PaneIntent::LiveSend(_) => "Live send failed",
+            PaneIntent::LiveSend(_) | PaneIntent::Focus(_) => "Live send failed",
             PaneIntent::Send { message, target } => {
                 let title = self.send_title(&pending.id);
                 self.refuse_send(&pending.id, target, &title, &message, error);
@@ -493,6 +563,8 @@ impl HomeView {
                     terminal_mode: self.get_terminal_mode(id),
                     pane: NativePane::Agent,
                     intent: PaneIntent::Attach,
+                    size,
+                    only_if_running: false,
                     preparation,
                     checking_recovery: false,
                 });

@@ -102,14 +102,35 @@ async fn update_source_gate(id: &str, principal: Option<&Principal>) -> Result<(
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ListedPlugin {
+    #[serde(flatten)]
+    view: plugin::view::PluginView,
+    /// The installed revision, which retires an update check made before a reinstall.
+    revision: Option<String>,
+}
+
 /// `GET /api/plugins`: every known plugin plus load errors.
 pub async fn list_plugins(State(state): State<std::sync::Arc<AppState>>) -> Response {
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
+    let lock = match tokio::task::spawn_blocking(plugin::lockfile::Lockfile::load).await {
+        Ok(Ok(lock)) => lock,
+        // The list still works without it; an update check reports the error.
+        _ => Default::default(),
+    };
     let registry = plugin::registry();
+    let plugins: Vec<_> = registry
+        .all()
+        .iter()
+        .map(|p| ListedPlugin {
+            view: p.view(),
+            revision: lock.get(p.id()).map(|l| l.revision().to_string()),
+        })
+        .collect();
     Json(json!({
-        "plugins": registry.all().iter().map(|p| p.view()).collect::<Vec<_>>(),
+        "plugins": plugins,
         "load_errors": registry.load_errors(),
     }))
     .into_response()
@@ -1403,7 +1424,7 @@ pub async fn open_plugin_page_terminal(
     Json(body): Json<PluginPageTerminalBody>,
 ) -> Response {
     use crate::daemon::ApiErrorCode;
-    use plugin::page_terminal::{input_pane, open, OpenError};
+    use plugin::page_terminal::{open, OpenError};
     if state.read_only {
         return super::read_only_response();
     }
@@ -1419,10 +1440,7 @@ pub async fn open_plugin_page_terminal(
     let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
     let plugin = id.clone();
     let opened = tokio::task::spawn_blocking(move || {
-        open(&id, &page_id, size, body.restart).map(|(name, created)| {
-            let pane = input_pane(&name);
-            (name, created, pane)
-        })
+        open(&id, &page_id, size, body.restart, body.only_if_running)
     });
     match opened.await {
         Ok(Ok((tmux_session, created, input_pane))) => Json(PluginPageTerminal {
@@ -1440,6 +1458,9 @@ pub async fn open_plugin_page_terminal(
         }
         Ok(Err(e @ OpenError::Inactive)) => {
             super::api_error_with_code_header(ApiErrorCode::PluginInactive, e.to_string())
+        }
+        Ok(Err(e @ OpenError::NotRunning(_))) => {
+            super::api_error_with_code_header(ApiErrorCode::SessionNotRunning, e.to_string())
         }
         Ok(Err(OpenError::Failed(e))) => {
             tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
@@ -2452,14 +2473,16 @@ mod tests {
         let entry = Config::load().unwrap().plugins["aoe.dev-fixture"].clone();
         assert_eq!(entry.source, Some(recorded_source));
         assert!(entry.dev);
-        assert_eq!(
-            plugin::lockfile::Lockfile::load()
-                .unwrap()
-                .get("aoe.dev-fixture")
-                .unwrap()
-                .version,
-            "3.0.0"
-        );
+        let locked = plugin::lockfile::Lockfile::load().unwrap();
+        let locked = locked.get("aoe.dev-fixture").unwrap();
+        assert_eq!(locked.version, "3.0.0");
+        let list: serde_json::Value = decode(list_plugins(State(state.clone())).await).await;
+        let listed = list["plugins"].as_array().unwrap().iter();
+        let revisions: Vec<_> = listed
+            .filter(|p| p["id"] == "aoe.dev-fixture")
+            .map(|p| p["revision"].as_str())
+            .collect();
+        assert_eq!(revisions, [Some(locked.tree_hash.as_str())]);
         let response = start_plugin_uninstall(
             State(state.clone()),
             None,
@@ -2899,6 +2922,7 @@ mod tests {
                 Json(PluginPageTerminalBody {
                     size: None,
                     restart: false,
+                    only_if_running: false,
                 }),
             )
             .await;
@@ -3243,7 +3267,9 @@ id = "voice"
                             manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                             capabilities: Vec::new(),
                             env_policy: None,
+                            run_files: Default::default(),
                             takeover_policy: None,
+                            adapter_digests: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
@@ -3422,7 +3448,9 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3488,7 +3516,9 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: vec!["browser_open".into()],
                         env_policy: None,
+                        run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -4106,7 +4136,9 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: vec!["process.spawn".into()],
                         env_policy: None,
+                        run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -4298,7 +4330,9 @@ id = "voice"
                     manifest_hash: reader_hash,
                     capabilities: reader_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
+                    run_files: Default::default(),
                     takeover_policy: None,
+                    adapter_digests: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -4311,7 +4345,9 @@ id = "voice"
                     manifest_hash: plain_hash,
                     capabilities: plain_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
+                    run_files: Default::default(),
                     takeover_policy: None,
+                    adapter_digests: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -4356,7 +4392,9 @@ id = "voice"
                         manifest_hash: hash,
                         capabilities: caps.iter().map(|cap| cap.to_string()).collect(),
                         env_policy: None,
+                        run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()

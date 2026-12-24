@@ -19,6 +19,10 @@ interface Props {
   plan: string;
   submitting: boolean;
   offline: boolean;
+  /** Which of Allow, Always and Deny the request has an option kind for; an answer list ignores them. */
+  canAllowOnce: boolean;
+  canAllowAlways: boolean;
+  canDeny: boolean;
   /** An answer list: its options are offered instead of the Allow/Always/Deny trio. */
   options?: ApprovalOption[];
   onDecide: (decision: ApprovalDecision, optionId?: string) => void;
@@ -63,7 +67,17 @@ function useModalFocus(onClose: () => void) {
 const VIEWS = ["rendered", "raw"] as const;
 type View = (typeof VIEWS)[number];
 
-export function PlanModal({ plan, submitting, offline, options, onDecide, onClose }: Props) {
+export function PlanModal({
+  plan,
+  submitting,
+  offline,
+  canAllowOnce,
+  canAllowAlways,
+  canDeny,
+  options,
+  onDecide,
+  onClose,
+}: Props) {
   const [view, setView] = useState<View>("rendered");
   const marker = useModalFocus(onClose);
   // A plan link opens the file viewer behind the dialog, so the modal closes
@@ -133,9 +147,9 @@ export function PlanModal({ plan, submitting, offline, options, onDecide, onClos
             </>
           ) : (
             <>
-              {decide("Allow", "Allow", BUTTON_PRIMARY)}
-              {decide("Always", "AllowAlways", BUTTON_SECONDARY)}
-              {decide("Deny", "Deny", BUTTON_SECONDARY)}
+              {canAllowOnce && decide("Allow", "Allow", BUTTON_PRIMARY)}
+              {canAllowAlways && decide("Always", "AllowAlways", BUTTON_SECONDARY)}
+              {canDeny && decide("Deny", "Deny", BUTTON_SECONDARY)}
             </>
           )}
         </>

@@ -18,13 +18,13 @@
 // to permit retry. Confirmed HTTP responses and broadcasts remove the card.
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { AlertTriangle, Check, ChevronDown, MessageCircleQuestion, Shield, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, Eye, MessageCircleQuestion, Shield, X } from "lucide-react";
 import type { Approval, ApprovalDecision, ApprovalOptionKind } from "../../lib/acpTypes";
 import { useServerDown, OFFLINE_TITLE } from "../../lib/connectionState";
 import { hasArgsBody, humanizePermissionTitle, parseJsonObject, previewFromArgs } from "../../lib/acpArgs";
 import { OptionPreview } from "./OptionPreview";
 import { PlanModal } from "./PlanModal";
-import { approvalLabel, isChoiceApproval } from "./approvalLabel";
+import { approvalLabel, canAllowAlways, canAllowOnce, canDeclineApproval, isChoiceApproval } from "./approvalLabel";
 import { useRequestState, type RequestPhase } from "./requestState";
 import {
   PROMPT_CARD,
@@ -51,6 +51,8 @@ export function ApprovalCard({ approval, onResolve }: Props) {
   const [held, setHeld] = useState<string | null>(null);
   const [planOpen, setPlanOpen] = useState(false);
   const [focusedOption, setFocusedOption] = useState<string | null>(null);
+  // Touch cannot hover or focus without submitting, so a Preview toggle pins one.
+  const [pinnedOption, setPinnedOption] = useState<string | null>(null);
   const pressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const progressTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const holdGeneration = useRef(0);
@@ -58,14 +60,44 @@ export function ApprovalCard({ approval, onResolve }: Props) {
   const raw = approval.tool_call.args_preview;
   const options = approval.options ?? [];
   const isChoice = isChoiceApproval(approval);
-  const focusedPreview = options.find((o) => o.option_id === focusedOption)?.preview;
+  const focusedPreview = options.find((o) => o.option_id === (pinnedOption ?? focusedOption))?.preview;
   // Allow, Always and Deny show the preview of the option of their kind on hover or focus,
   // with the backend's fallback order (pick_option_id). No match clears the preview.
+  const idOf = (...kinds: ApprovalOptionKind[]) =>
+    kinds.map((k) => options.find((o) => o.kind === k)?.option_id).find((v) => v !== undefined);
   const previewOf = (...kinds: ApprovalOptionKind[]) => {
-    const id = kinds.map((k) => options.find((o) => o.kind === k)?.option_id).find((v) => v !== undefined);
+    const id = idOf(...kinds);
     const focus = () => setFocusedOption(id ?? null);
     return { onFocus: focus, onMouseEnter: focus };
   };
+  const previewToggle = (id: string | undefined, label: string, inRow = false) =>
+    options.find((o) => o.option_id === id)?.preview ? (
+      <button
+        key={label}
+        type="button"
+        className={`${PROMPT_SECONDARY} shrink-0 gap-1`}
+        aria-expanded={pinnedOption === id}
+        aria-label={inRow ? `Preview ${label}` : undefined}
+        onClick={() => {
+          // Unpinning also drops the stale hover or focus, or the preview would stay.
+          if (pinnedOption === id) setFocusedOption(null);
+          setPinnedOption(pinnedOption === id ? null : (id ?? null));
+        }}
+      >
+        <Eye className="h-3.5 w-3.5" />
+        {inRow ? "Preview" : `Preview ${label}`}
+      </button>
+    ) : null;
+  const allowId = idOf("allow_once", "allow_always");
+  const alwaysId = idOf("allow_always", "allow_once");
+  // One option behind both Allow and Always needs one toggle.
+  const trioToggles = isChoice
+    ? []
+    : [
+        previewToggle(allowId, "Allow"),
+        approval.destructive || alwaysId === allowId ? null : previewToggle(alwaysId, "Always"),
+        previewToggle(idOf("reject_once", "reject_always"), "Deny"),
+      ].filter(Boolean);
   // A destructive tool can still ask its question through an option
   // list, and single-tapping one of those would run it. Every allowing
   // option keeps the hold; a reject-kind option is safe to tap, which
@@ -253,6 +285,9 @@ export function ApprovalCard({ approval, onResolve }: Props) {
           plan={approval.plan}
           submitting={submitting}
           offline={offline}
+          canAllowOnce={canAllowOnce(approval)}
+          canAllowAlways={canAllowAlways(approval)}
+          canDeny={canDeclineApproval(approval)}
           options={isChoice ? options : undefined}
           onDecide={(decision, optionId) => void submit(decision, optionId)}
           onClose={() => setPlanOpen(false)}
@@ -268,47 +303,51 @@ export function ApprovalCard({ approval, onResolve }: Props) {
             const needsHold = optionNeedsHold(option.kind);
             const pick = () => void submit("Allow", option.option_id);
             return (
-              <button
-                key={option.option_id}
-                type="button"
-                className={[
-                  "relative w-full overflow-hidden rounded-lg border cursor-pointer transition-colors",
-                  "px-3 py-2 max-md:py-3 text-left md:text-body max-md:text-[15px] font-medium text-text-primary break-words",
-                  needsHold
-                    ? "border-status-error/40 bg-status-error/10 enabled:hover:border-status-error/70"
-                    : "border-surface-600/70 bg-surface-800 enabled:hover:border-brand-600/60 enabled:hover:bg-brand-700/10",
-                  blockedClass,
-                ].join(" ")}
-                disabled={blocked}
-                // Mouse-leave and touch-cancel abort the hold, so a slip
-                // never runs a destructive answer.
-                onClick={needsHold ? undefined : pick}
-                onMouseDown={needsHold ? () => startLongPress(option.option_id, pick) : undefined}
-                onMouseUp={needsHold ? cancelLongPress : undefined}
-                onMouseLeave={needsHold ? cancelLongPress : undefined}
-                onTouchStart={needsHold ? () => startLongPress(option.option_id, pick) : undefined}
-                onTouchEnd={needsHold ? cancelLongPress : undefined}
-                onTouchCancel={needsHold ? cancelLongPress : undefined}
-                onKeyDown={needsHold ? (e) => holdKeyDown(e, option.option_id, pick) : undefined}
-                onKeyUp={needsHold ? holdKeyUp : undefined}
-                onFocus={() => setFocusedOption(option.option_id)}
-                onMouseEnter={() => setFocusedOption(option.option_id)}
-                onBlur={needsHold ? cancelLongPress : undefined}
-              >
-                <span className="relative z-10">{option.name}</span>
-                {needsHold && (
-                  <span
-                    className="absolute inset-0 origin-left bg-rose-500/40"
-                    style={{ transform: `scaleX(${(held === option.option_id ? progress : 0) / 100})` }}
-                    aria-hidden="true"
-                  />
-                )}
-              </button>
+              <div key={option.option_id} className="flex items-stretch gap-1.5">
+                <button
+                  type="button"
+                  className={[
+                    "relative min-w-0 flex-1 overflow-hidden rounded-lg border cursor-pointer transition-colors",
+                    "px-3 py-2 max-md:py-3 text-left md:text-body max-md:text-[15px] font-medium text-text-primary break-words",
+                    needsHold
+                      ? "border-status-error/40 bg-status-error/10 enabled:hover:border-status-error/70"
+                      : "border-surface-600/70 bg-surface-800 enabled:hover:border-brand-600/60 enabled:hover:bg-brand-700/10",
+                    blockedClass,
+                  ].join(" ")}
+                  disabled={blocked}
+                  // Mouse-leave and touch-cancel abort the hold, so a slip
+                  // never runs a destructive answer.
+                  onClick={needsHold ? undefined : pick}
+                  onMouseDown={needsHold ? () => startLongPress(option.option_id, pick) : undefined}
+                  onMouseUp={needsHold ? cancelLongPress : undefined}
+                  onMouseLeave={needsHold ? cancelLongPress : undefined}
+                  onTouchStart={needsHold ? () => startLongPress(option.option_id, pick) : undefined}
+                  onTouchEnd={needsHold ? cancelLongPress : undefined}
+                  onTouchCancel={needsHold ? cancelLongPress : undefined}
+                  onKeyDown={needsHold ? (e) => holdKeyDown(e, option.option_id, pick) : undefined}
+                  onKeyUp={needsHold ? holdKeyUp : undefined}
+                  onFocus={() => setFocusedOption(option.option_id)}
+                  onMouseEnter={() => setFocusedOption(option.option_id)}
+                  onBlur={needsHold ? cancelLongPress : undefined}
+                >
+                  <span className="relative z-10">{option.name}</span>
+                  {needsHold && (
+                    <span
+                      className="absolute inset-0 origin-left bg-rose-500/40"
+                      style={{ transform: `scaleX(${(held === option.option_id ? progress : 0) / 100})` }}
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
+                {previewToggle(option.option_id, option.name, true)}
+              </div>
             );
           })}
           {focusedPreview && <OptionPreview text={focusedPreview} />}
         </div>
       )}
+
+      {trioToggles.length > 0 && <div className="flex flex-wrap gap-1.5 px-2 pt-2">{trioToggles}</div>}
 
       {!isChoice && focusedPreview && (
         <div className="px-2 pt-1">

@@ -101,4 +101,17 @@ describe("Settings > Sandbox runtime status", () => {
     confirm({ sandbox: { container_runtime: "podman" } });
     await screen.findByText("Running");
   });
+
+  it("reads the status again when the resend of a lost save commits", async () => {
+    let commit!: (o: "committed") => void;
+    mocked.updateSettings.mockResolvedValueOnce("uncertain").mockReturnValueOnce(new Promise((r) => (commit = r)));
+    render(view);
+    await screen.findByText("Not running");
+    fireEvent.change(await picker(), { target: { value: "podman" } });
+    // The fetch after the lost save still shows Docker, so the store sends it again.
+    await waitFor(() => expect(mocked.updateSettings).toHaveBeenCalledTimes(2));
+    mocked.fetchDockerStatus.mockResolvedValue(status("podman", true));
+    commit("committed");
+    await screen.findByText("Running");
+  });
 });

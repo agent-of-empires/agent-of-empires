@@ -471,7 +471,10 @@ The option changes which events are sent, not the cursors. A failure keeps its o
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
 of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
-`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. Errors, as
+`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. With
+`"only_if_running": true` it starts nothing and answers 409 `session_not_running` when the program has
+ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same
+field. Errors, as
 `AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
 socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
 plugin is off or not approved, and 500 `terminal_failed`.
@@ -499,7 +502,7 @@ disclosures and fingerprints remain required, including update source notices.
 Generic preview failures return `502` with `AoE-Error-Code: preview_failed`.
 A reserved-namespace candidate the featured index will not vouch for names its
 reason instead, all `502`: `plugin_reserved_namespace` (the id is not in the
-index), `plugin_version_unpinned` (the version has no vetted tree in this build)
+index), `plugin_version_unpinned` (this build's index does not pin the version)
 and `plugin_tree_hash_mismatch` (the version is pinned at a different tree).
 While plugin changes are fenced for recovery, a preview returns `502` with
 `AoE-Error-Code: plugin_recovery_required`.
@@ -877,6 +880,22 @@ A featured agent declared in `provides_agents` whose plugin is not installed
 gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
 must not select it. A create naming such an agent returns `400` with
 `aoe-error-code: agent_unavailable` and the install hint in its message.
+
+An agent whose adapter a plugin declares has no `acp_install_command`: aoe
+installs that adapter itself, as it does the ones it pins, so a global copy
+would never run.
+
+## GET /api/sessions/{id}/acp/install-info and POST /api/sessions/{id}/acp/install-agent
+
+For a host Session whose adapter is aoe-managed, core-pinned or declared by a
+plugin, `install-agent` never runs npm. It returns `400` with
+`AoE-Error-Code: not_npm_installable`, and `install-info` reports `managed_by`.
+With `acp.auto_install_adapters` off, `doctor_command` is the command that
+installs it: `aoe acp doctor --fix --adapter @aoe:<adapter>` for a pinned adapter,
+`aoe acp doctor --fix --adapter <plugin>:<agent>` for a plugin's. A prebuilt
+`AOE_ACP_ADAPTERS_DIR` replaces core's adapters only, never a plugin's. Whether
+a plugin's adapter installs is decided when the Session starts or by `doctor --fix`;
+see [Structured view troubleshooting](structured-view/troubleshooting.md).
 
 ## POST /api/sessions
 
@@ -1449,7 +1468,7 @@ for preservation and inspection guidance.
 
 ## GET and PUT /api/sessions/{id}/file
 
-GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
+GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, `edit_disabled_reason`, and `tree_path`: the file's path from the session root with symlinks resolved, as the [Files tree](#apisessionsidfiles) names it, or null outside that root. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
 
 PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 text file up to 5 MB. Send the opened GET version. A successful verified atomic exchange returns 204.
 
@@ -1468,7 +1487,7 @@ The dashboard's Files tree. Every path is relative to the session's project dire
 - `GET ?path=<folder>` lists one folder (`""` for the root) as `{ "entries": [{ "name", "kind": "dir" | "file" | "symlink" }], "truncated" }`, folders first and capped at 5,000 entries. Hidden and ignored entries are included; names that are not valid UTF-8 are left out.
 - `POST { "path", "kind": "file" | "dir" }` creates an empty file or folder and returns 201. An existing entry returns 409.
 - `POST /files/move { "from", "to" }` renames or moves an entry without replacing an existing target (409) and returns 204. Moving a folder into itself returns 400.
-- `DELETE ?path=<entry>` deletes a file, a symlink (not its target) or a folder with its contents, and returns 204. A folder delete can fail after removing part of the folder; its error message says so.
+- `DELETE ?path=<entry>&kind=dir|file|symlink` deletes a file, a symlink (not its target) or a folder with its contents, and returns 204. `kind` is the entry the user confirmed, as the listing reported it; when the entry is now of another kind, the delete returns 409 and keeps it. A folder delete can fail after removing part of the folder; its error message says so.
 
 An empty write path, which names the session root, returns 400. Writes return 403 for:
 
@@ -1673,11 +1692,15 @@ turn when older rows remain.
 
 The Daemon owns native session status. The experimental TUI consumes its
 published snapshots and does not run a second local status poller.
-Status sampling runs every 500 ms while a native stream has subscribers,
-and every two seconds otherwise. Under healthy local filesystem and tmux
-conditions, the steady-state target is an observed status change within
-two seconds in the TUI. This target excludes startup grace and does not
-bound stalled filesystem or tmux operations.
+Status sampling starts at 500 ms while a native stream has subscribers,
+and runs every two seconds otherwise. Consecutive slow sampling ticks (over
+200 ms of sampling work, excluding session-store load and reload-gate waits)
+back the subscribed period up toward a 1,500 ms cap and decay back to 500 ms
+once sampling drops to 120 ms or below. Under healthy local filesystem and
+tmux conditions, the steady-state target is an observed status change within
+two seconds in the TUI. Under sustained slow sampling, the 1,500 ms cap plus
+sampling duration can exceed that target. This target excludes startup grace
+and does not bound stalled filesystem or tmux operations.
 
 For a committed launch, the Daemon retains `Starting` for up to three
 seconds from persisted pane creation time. Active lifecycle reservations
@@ -1706,7 +1729,9 @@ the mutation or rerunning creation hooks.
 Cancelling an attachment or input continuation does not revoke daemon authority.
 A confirmed mutation still settles behind its receipt, but no cancelled input or
 attachment is delivered. Genuine authority loss or an unknown outcome remains
-blocked until reconciled.
+blocked until reconciled. For a lost last-used or read stamp the TUI only stops
+waiting and blocks nothing; a stamp the daemon already committed stays. An
+attachment that waited behind the stamp is refused, not sent later.
 
 A failed launch can still commit a lifecycle generation. The finite
 `aoe-error-code` values `start_failed`, `resume_failed`, `launch_indeterminate`, and
@@ -1726,6 +1751,10 @@ explicit user submission. Readiness itself remains unconfirmed.
 
 `409 managed_resume_refused` preserves the managed conversation. Its finite
 `aoe-managed-resume-cause` header supplies an application-owned recovery reason.
+When `unsupported_managed_arguments` comes from a native session selector, the
+`aoe-managed-resume-argument` header names it, never its value, and the recovery
+message says to remove it. A missing, unknown, or repeated argument header keeps
+the general message for that cause.
 The `omp_transcript_binding_required` cause identifies an absent OMP conversation
 binding or exact transcript path. `pi_transcript_binding_required` identifies
 the refusal when a matching Pi binding lacks the required transcript path
@@ -1851,6 +1880,11 @@ End the link between two sessions, from either side. It only narrows reach, so i
 
 Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitted fields are left unchanged. For a tied worktree, `rename_branch: true` also renames the branch to match the title. See [Worktree naming](guides/worktrees.md#naming).
 
+If a prompt submission or another operation holds the Session, the Daemon
+allows up to 250 ms to retry admission without holding the Profile namespace
+between attempts. If the Session stays busy, it returns `409` with
+`AoE-Error-Code: lifecycle_locked`; the edit changes nothing.
+
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
 
 A successful response includes the published Session, its runtime cursor headers, and `outcome.warnings`. For a CLI request `outcome.cli` records `old_title` and `title`. It includes `new_branch` if the request renamed the branch and `new_path` only if the request moved the directory. Use the published Session's `project_path` for the recorded path, including when the Daemon recovers a checkout moved outside AoE. Do not retry after an unconfirmed response without inspecting the Session and checkout.
@@ -1910,6 +1944,27 @@ A prompt whose worker does not come up, or is lost, answers `503` with header `a
 A prompt that needed no start, because the worker was running when the Daemon checked, but finds no worker when it is forwarded answers `404` with the body `session has no running structured view` and no `aoe-error-code` header. As with `worker_not_ready`, the prompt may already be recorded; resend it with the same `prompt_id`. A session that does not exist answers `404` with the body `session not found`.
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
+
+`POST /api/sessions/{id}/acp/stop-worker` selects the exact Worker. The request
+requires JSON with `timeout_secs`, a nonnegative integer. It sets the grace
+period after SIGTERM before escalation to SIGKILL, not the HTTP timeout. Set
+it to `0` to skip the grace period.
+
+Success returns `200` with one of these JSON receipts:
+
+- `{"outcome":"absent","session_id":"…"}`: the Daemon proved no Worker was present and changed nothing.
+- `{"outcome":"stopped","session_id":"…","pid":1234}`: the Daemon proved the selected Worker retired.
+
+`409 acp_worker_retirement_pending` confirms a durable stop but not retirement,
+even if publishing the new Session state also failed. While the Daemon settles
+that Worker, renaming or deleting its Profile waits on that Profile's retirement
+guard, not the global namespace. Check the original Worker's state before retrying.
+
+If a Profile rename or delete already holds or is waiting for that guard, a
+new exact stop returns `409 lifecycle_locked` before changing anything. When a
+retiring Worker uses a linked Session or group data file, renaming or deleting
+another Profile can also return `409 lifecycle_locked` until retirement is
+proven. These refusals do not block sends to other Profiles.
 
 ## Held and scheduled structured prompts
 
@@ -2047,6 +2102,24 @@ row reappears with `"held": true`.
 Remove held rows with `DELETE /api/sessions/{id}/queue/{promptId}` to let
 following prompts drain. An ID whose delivery is still unconfirmed replays
 as `delivery_unknown` after removal.
+
+A removal that gets no answer can be withdrawn. Name it with
+`?removal=<token>` (1 to 64 bytes) on the `DELETE`, then send
+`POST /api/sessions/{id}/queue/{promptId}/keep` with `{"removals": [token, ...]}`
+(1 to 16 tokens). A count or length outside these limits answers `422` on either
+route and changes nothing. Once `keep` answers `200` with `{"queued": bool, "cleared": bool}`,
+none of those removals can take the row while it is queued: one that arrives
+later answers `409` with `AoE-Error-Code: queue_removal_withdrawn`. A row takes at
+most 1,024 withdrawn tokens; more answer `503` with `outcome_unconfirmed` and change
+nothing. `queued` says whether the row is in
+the queue at that point; `cleared` says it is not because a removal cleared it.
+A prompt the Daemon has no record of is removed too, since its enqueue may still
+arrive, and counts as `cleared`. With both `false`, the row left the queue
+another way, such as delivery.
+A repeated `DELETE` whose token already removed its row answers `204` again and
+changes nothing. Beside the withdrawn tokens of queued rows, the Daemon remembers
+the last 4,096 tokens across Sessions. All are in memory until it restarts, each
+for the Session it was sent to.
 
 A queue replay returns `200` with the current row or with its ID and one of
 `delivered: true`, `cleared: true`, or `delivery_unknown: true`.

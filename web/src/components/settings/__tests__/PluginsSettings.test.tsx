@@ -56,6 +56,7 @@ const STATUS: PluginView = {
   ui_contributions: [],
   granted: true,
   needs_reapproval: false,
+  revision: null,
 } as PluginView;
 const EXAMPLE: PluginView = {
   ...STATUS,
@@ -67,6 +68,7 @@ const EXAMPLE: PluginView = {
   builtin: false,
   validation: "community",
   source: "gh:example/plugin",
+  revision: "abc1234",
   capabilities: ["net"],
   ui_contributions: [
     { slot: "status-bar", id: "s" },
@@ -321,6 +323,7 @@ describe("updates", () => {
           agent_integrations: [{ tool: "session-agent", command: "TOKEN=local agent --flag" }],
           runtime_change: null,
           trust_downgrade: false,
+          replaced_files: [],
           fingerprint: "treeB||community",
           stays_active_if_declined: true,
           changelog: changelog({
@@ -374,7 +377,7 @@ describe("updates", () => {
     );
   });
 
-  it("renders removed caps, runtime change, trust downgrade, and an empty changelog", async () => {
+  it("renders removed caps, runtime change, trust downgrade, edited files, and an empty changelog", async () => {
     await openReview(
       consentPreview({
         added_capabilities: [],
@@ -383,11 +386,13 @@ describe("updates", () => {
         build_steps: [],
         runtime_change: "the worker is now a downloaded release binary",
         trust_downgrade: true,
+        replaced_files: ["bin/worker"],
         changelog: changelog(),
       }),
     );
     expect((await screen.findByTestId("plugin-update-runtime-change")).textContent).toContain("release binary");
     await screen.findByTestId("plugin-update-trust-downgrade");
+    expect((await screen.findByTestId("plugin-update-replaced-files")).textContent).toContain("bin/worker");
     await screen.findByTestId("plugin-update-changelog-empty");
   });
 
@@ -420,17 +425,33 @@ describe("updates", () => {
     expect(within(builtIn).getByTestId("plugin-aoe.status").textContent).not.toContain(STATUS.version);
     first.unmount();
 
-    // A later visit shows the stored result without checking again, until the plugin's version moves on.
+    // A later visit shows the stored result without checking again, until the plugin is reinstalled, even at the same version.
     api.fetchPluginUpdates.mockClear();
     const second = renderWith();
     expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to def5678");
     expect(screen.getByText("Checked just now")).toBeTruthy();
     expect(api.fetchPluginUpdates).not.toHaveBeenCalled();
     second.unmount();
-    renderWith([STATUS, { ...EXAMPLE, version: "0.2.0" }]);
+    renderWith([STATUS, { ...EXAMPLE, revision: "def5678" }]);
     await screen.findByTestId("plugin-example.plugin");
     expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
     expect(screen.getByTestId("plugins-yours").textContent).not.toContain("update available");
+  });
+
+  it("a check another tab started later keeps its result, whatever its clock said", async () => {
+    let finish!: (res: unknown) => void;
+    api.fetchPluginUpdates.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    renderWith();
+    await click("plugins-check-updates");
+    // Another tab starts a check after this one and saves an update, stamped earlier by its clock.
+    const later = Number(localStorage.getItem("aoe-plugin-update-checks-started")) + 1;
+    localStorage.setItem("aoe-plugin-update-checks-started", String(later));
+    const update = { id: "example.plugin", source: "gh:example/plugin", current: "abc1234", available: "def5678" };
+    const saved = { ...update, needs_update: true, error: null, installed: EXAMPLE.revision };
+    const check = { at: 0, seq: later, updates: { [update.id]: saved } };
+    localStorage.setItem("aoe-plugin-update-check", JSON.stringify(check));
+    finish({ kind: "ok", updates: [] });
+    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to def5678");
   });
 
   it("a safe update reviews a truncated changelog before applying", async () => {

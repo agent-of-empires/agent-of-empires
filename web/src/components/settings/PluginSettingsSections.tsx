@@ -1,10 +1,9 @@
-import { useMemo, type ComponentProps } from "react";
+import { useMemo, type ComponentProps, type ReactNode } from "react";
 
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import { SchemaSection } from "./SchemaSection";
 
 type FocusRequest = ComponentProps<typeof SchemaSection>["focusRequest"];
-import { SettingsGroup } from "./SettingsGroup";
 
 const PLUGIN_PREFIX = "plugin:";
 /** Plugin settings with this key prefix also show in Settings > Suggestions. */
@@ -41,14 +40,19 @@ export function PluginSettingsSection({
   settings,
   onSaveField,
   focusRequest,
-}: Props & { pluginId: string }) {
+  guard,
+}: Props & { pluginId: string; guard?: ReactNode }) {
   return (
     <SchemaSection
+      title="Settings"
+      description="Read by this plugin."
+      testId="plugin-page-settings"
       section={PLUGIN_PREFIX + pluginId}
       schema={schema}
       values={pluginValues(schema, settings, pluginId)}
       onSaveField={onSaveField}
       focusRequest={focusRequest}
+      guard={guard}
     />
   );
 }
@@ -71,13 +75,14 @@ export function PluginSuggestionSettings({
   );
   if (fields.length === 0) return null;
   return (
-    <SettingsGroup title={title} label={title}>
-      <SchemaSection
-        section={section}
-        schema={fields}
-        values={pluginValues(schema, settings, pluginId)}
-        onSaveField={onSaveField}
-      />
-    </SettingsGroup>
+    <SchemaSection
+      title={title}
+      description="Suggestions this plugin offers."
+      label={title}
+      section={section}
+      schema={fields}
+      values={pluginValues(schema, settings, pluginId)}
+      onSaveField={onSaveField}
+    />
   );
 }

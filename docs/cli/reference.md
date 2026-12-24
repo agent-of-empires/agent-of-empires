@@ -1456,7 +1456,11 @@ Cleanup orphaned worktrees
 
 ###### **Options:**
 
-* `-f`, `--force` — Actually remove worktrees (default is dry-run), except those with uncommitted changes
+* `--sessions-only` — Clean up only orphaned Session records through the Daemon; never remove checkouts
+
+   Keeps records with runtime ownership or stored history.
+* `--offset <OFFSET>` — Skip this many orphaned Session records before previewing a batch
+* `-f`, `--force` — Ask for confirmation before removing eligible items (default is dry-run)
 
 
 
@@ -2190,9 +2194,9 @@ Verify the structured view can start: Node runtime, configured agents, provider 
 ###### **Options:**
 
 * `--json` — Emit machine-readable JSON instead of a human report
-* `--fix` — Install aoe's pinned ACP adapter now rather than at a Session's first start, downloading Node if none fits (no global install, no sudo). Installs claude-agent-acp by default; pick others with --adapter
-* `--adapter <ADAPTER>` — Agent id or adapter binary to fix (repeatable). Defaults to claude-agent-acp
-* `--all-adapters` — Install every pinned adapter with --fix instead of just the default one
+* `--fix` — Install ACP adapters now rather than at a Session's first start, downloading Node if none fits (no global install, no sudo). Installs every declared adapter, including each plugin's own; pick others with --adapter
+* `--adapter <ADAPTER>` — Agent id, adapter binary, `@aoe:<binary>` for aoe's pinned copy, or `<plugin_id>:<agent_id>` for one plugin's agent (repeatable). Defaults to every declared adapter
+* `--all-adapters` — Install every pinned adapter aoe bundles with --fix, whether or not an agent uses it, plus every plugin-declared one
 
 
 
@@ -2229,7 +2233,7 @@ Stop an agent worker and settle its owned native processes. Unlike `aoe serve --
 
 ###### **Arguments:**
 
-* `<SESSION>` — Session id to stop. Mutually exclusive with `--all`
+* `<SESSION>` — Exact Session id. Stops through the Daemon, with no local fallback. Refuses if the Daemon cannot verify and take ownership of the exact worker. The stop continues if the CLI disconnects, but forced Daemon exit can interrupt it. Renaming or deleting the worker's profile waits while the stop settles. A profile request can time out after 15 seconds and still run later on the Daemon. Check its outcome before retrying. Mutually exclusive with `--all`
 
 ###### **Options:**
 
