@@ -236,14 +236,18 @@ export function Dock({
     const focusedTab = alignedIdRef.current === activeId ? focused?.parentElement : null;
     const tab = focusedTab ?? tabElsRef.current.get(activeId);
     if (!strip || !tab) return;
-    // A tab wider than the strip cannot show all its controls, so the focused one goes first.
-    const control = focused?.parentElement === tab && tab.offsetWidth > strip.clientWidth ? focused : null;
+    // A tab wider than the strip cannot show all its controls: the focused one goes first, then the close button.
+    const tooWide = tab.offsetWidth > strip.clientWidth;
+    const control = tooWide && focused?.parentElement === tab ? focused : null;
+    // A short title leaves blank space after the close button, so the tab's own right edge can hide it.
+    const last = control ?? (tooWide ? (tab.lastElementChild as HTMLElement) : null);
     alignedIdRef.current = activeId;
     alignPendingRef.current = false;
     // Offsets ignore the transform a drag leaves on a displaced tab; client rects include it.
     // The tab is `relative`, so a control's offset counts from the tab.
-    const elLeft = tab.offsetLeft - strip.offsetLeft + (control?.offsetLeft ?? 0);
-    const elRight = elLeft + (control ?? tab).offsetWidth;
+    const tabLeft = tab.offsetLeft - strip.offsetLeft;
+    const elLeft = tabLeft + (control?.offsetLeft ?? 0);
+    const elRight = tabLeft + (last ? last.offsetLeft + last.offsetWidth : tab.offsetWidth);
     const viewLeft = strip.scrollLeft;
     const viewRight = viewLeft + strip.clientWidth;
     if (elRight > viewRight) {
@@ -266,21 +270,22 @@ export function Dock({
 
   useEffect(() => {
     const strip = stripRef.current;
-    const el = tabElsRef.current.get(activeId);
+    // The tab's button, not the tab: at its minimum width a tab keeps its size while its close button moves.
+    const button = tabElsRef.current.get(activeId)?.querySelector<HTMLElement>("[role=tab]");
     if (!strip || typeof ResizeObserver === "undefined") return;
     let lastStripWidth = strip.clientWidth;
-    let lastTabWidth = el?.offsetWidth ?? 0;
+    let lastButtonWidth = button?.offsetWidth ?? 0;
     const observer = new ResizeObserver(() => {
       const nextStripWidth = strip.clientWidth;
-      const nextTabWidth = tabElsRef.current.get(activeId)?.offsetWidth ?? 0;
-      if (nextStripWidth !== lastStripWidth || nextTabWidth !== lastTabWidth) {
+      const nextButtonWidth = button?.offsetWidth ?? 0;
+      if (nextStripWidth !== lastStripWidth || nextButtonWidth !== lastButtonWidth) {
         lastStripWidth = nextStripWidth;
-        lastTabWidth = nextTabWidth;
+        lastButtonWidth = nextButtonWidth;
         alignActiveTab();
       }
     });
     observer.observe(strip);
-    if (el) observer.observe(el);
+    if (button) observer.observe(button);
     return () => observer.disconnect();
   }, [activeId, alignActiveTab]);
 

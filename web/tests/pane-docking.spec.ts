@@ -100,6 +100,24 @@ async function terminalAfterPendingDiff(page: Page) {
   };
 }
 
+/** Splits the bottom dock into Diff and a sandboxed terminal; returns the terminal's strip. */
+async function splitSandboxedTerminal(page: Page, title: string) {
+  await openSession(page);
+  await mockSessionsList(page, () => [{ id: SESSION, title, is_sandboxed: true }]);
+  await page.goto(`/session/${SESSION}`);
+  await terminalBelowDiff(page);
+  await page.getByLabel("Move diff to bottom dock").click();
+  await page.getByLabel(`Move ${title} · 1 to bottom dock`).click();
+  await expect.poll(() => dockTabOrder(page, "bottom")).toEqual(["diff", "terminal:pinch-test:0"]);
+  const target = await tabCenter(page, "diff");
+  await dragTab(page, "terminal:pinch-test:0", target, async () => {
+    const zone = (await page.getByTestId("pane-split-bottom-0-after").boundingBox())!;
+    await page.mouse.move(zone.x + zone.width / 2, zone.y + zone.height / 2, { steps: 6 });
+  });
+  await expect.poll(() => dockGroupCount(page, "bottom")).toBe(2);
+  return page.locator('[data-pane-dock="bottom"][data-pane-group="1"] [role="tablist"] > div').first();
+}
+
 async function expectWithinStrip(strip: Locator, el: Locator) {
   const stripBox = (await strip.boundingBox())!;
   const box = (await el.boundingBox())!;
@@ -432,21 +450,7 @@ test.describe("Dockable pane system", () => {
   test("shrinking a split terminal dock keeps a keyboard-focused tab button in view, not its close button", async ({
     page,
   }) => {
-    await openSession(page);
-    await mockSessionsList(page, () => [{ id: SESSION, title: "pinch-test", is_sandboxed: true }]);
-    await page.goto(`/session/${SESSION}`);
-    await terminalBelowDiff(page);
-    await page.getByLabel("Move diff to bottom dock").click();
-    await page.getByLabel("Move pinch-test · 1 to bottom dock").click();
-    await expect.poll(() => dockTabOrder(page, "bottom")).toEqual(["diff", "terminal:pinch-test:0"]);
-    const target = await tabCenter(page, "diff");
-    await dragTab(page, "terminal:pinch-test:0", target, async () => {
-      const zone = (await page.getByTestId("pane-split-bottom-0-after").boundingBox())!;
-      await page.mouse.move(zone.x + zone.width / 2, zone.y + zone.height / 2, { steps: 6 });
-    });
-    await expect.poll(() => dockGroupCount(page, "bottom")).toBe(2);
-
-    const strip = page.locator('[data-pane-dock="bottom"][data-pane-group="1"] [role="tablist"] > div').first();
+    const strip = await splitSandboxedTerminal(page, "pinch-test");
     const tab = page.getByTestId("pane-tab-terminal:pinch-test:0");
     await page.getByLabel("Close pinch-test · 1").focus();
     await page.keyboard.press("Shift+Tab");
@@ -460,5 +464,21 @@ test.describe("Dockable pane system", () => {
     // The button is wider than the strip, so it fills it.
     expect(tabBox!.x).toBeLessThanOrEqual(stripBox!.x + 1);
     expect(tabBox!.x + tabBox!.width).toBeGreaterThanOrEqual(stripBox!.x + stripBox!.width - 1);
+  });
+
+  test("a short-titled terminal's close button stays in view in a strip narrower than its tab", async ({ page }) => {
+    const strip = await splitSandboxedTerminal(page, "a");
+    await page.getByLabel("Move a · 1 to right dock").focus();
+    await page.setViewportSize({ width: 790, height: 720 });
+    await expect.poll(() => strip.evaluate((el) => el.clientWidth)).toBeLessThan(36);
+    const expectCloseInStrip = () => expectWithinStrip(strip, page.getByLabel("Close a · 1"));
+    await expect(expectCloseInStrip).toPass({ timeout: 5000 });
+
+    // A wider app font moves the close button without resizing the tab.
+    await page.evaluate(async () => {
+      await document.fonts.load('12px "JetBrains Mono"');
+      document.documentElement.style.setProperty("--aoe-app-font", '"JetBrains Mono"');
+    });
+    await expect(expectCloseInStrip).toPass({ timeout: 5000 });
   });
 });
