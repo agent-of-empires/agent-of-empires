@@ -19,7 +19,7 @@ interface Props {
   filePath: string;
   onBack?: () => void;
   structured?: boolean;
-  /** Why this file cannot be edited here, when the Daemon would not say: an archived Session or git data. */
+  /** Why this file cannot be edited here, when the Daemon would not say: an archived or trashed Session. */
   readOnly?: string;
 }
 
