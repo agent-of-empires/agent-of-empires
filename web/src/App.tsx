@@ -2662,6 +2662,7 @@ function AppContent({
     handleStopSession,
     deviceSurface.canChoose,
     deviceSurface.document,
+    deviceSurface.read,
     surface,
     handleSwitchView,
   ]);
