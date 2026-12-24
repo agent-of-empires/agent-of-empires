@@ -10,7 +10,7 @@ import {
 } from "../../lib/api";
 import { BridgeRefusal, type BridgeCall, type PageTabs } from "../../lib/pluginBridge";
 import { openExternalHref } from "../../lib/pluginHref";
-import { readOnceMore } from "../../lib/readRetry";
+import { readOnceMore, sendOnce } from "../../lib/readRetry";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import type { PageSpeechCalls } from "./usePageSpeech";
 
@@ -88,11 +88,11 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       return null;
     // Null, not the session row, which is wider than the summary sessions.list hands a page.
     case "session.archive":
-      await requireListed(pluginId, call.sessionId);
+      await requireListed(pluginId, call.sessionId, sendOnce());
       if (!(await setSessionArchive(call.sessionId, true))) throw new Error("archive failed");
       return null;
     case "session.trash":
-      await requireListed(pluginId, call.sessionId);
+      await requireListed(pluginId, call.sessionId, sendOnce());
       if (!(await trashSession(call.sessionId))) throw new Error("trash failed");
       return null;
     case "session.contextMenu": {
@@ -119,8 +119,8 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
 }
 
 /** Only an exact id from sessions.list, which is scoped to the plugin host's profile, reaches the lifecycle API. */
-async function requireListed(pluginId: string, sessionId: string) {
-  const reply = await fetchPluginSessions(pluginId);
+async function requireListed(pluginId: string, sessionId: string, init?: RequestInit) {
+  const reply = await fetchPluginSessions(pluginId, init);
   if (!reply) throw new Error("sessions unavailable");
   if (!reply.sessions.some((s) => s.id === sessionId)) {
     throw new BridgeRefusal("invalid_params", `No session ${sessionId} in this profile.`);

@@ -2771,6 +2771,12 @@ impl Storage {
         self.load_instances(ReadPolicy::Complete(files))
     }
 
+    pub fn has_data_file_aliases(&self) -> bool {
+        self.files
+            .as_ref()
+            .is_some_and(|files| files.sessions.is_alias() || files.groups.is_alias())
+    }
+
     pub fn verify_bound_profile(&self) -> Result<()> {
         self.files
             .as_deref()
