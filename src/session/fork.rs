@@ -300,6 +300,15 @@ pub struct ForkAgentMismatch {
     pub launched: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Nothing to fork: the new session would run in a sandbox, and AoE can't copy a conversation \
+     from agent '{agent}' into one yet."
+)]
+pub struct ForkIntoSandboxUnsupported {
+    pub agent: String,
+}
+
 /// Hold a fork child to the parent's identity when the parent is an
 /// unattributed id, which the launch cannot identity-check. `launched` is the
 /// agent the child's own command and profile actually resolve to, not the
@@ -333,6 +342,24 @@ pub(crate) fn apply_terminal_fork_seed(
     child_session_id: String,
     unattributed_parent_agent: Option<&str>,
 ) -> anyhow::Result<()> {
+    if instance.is_sandboxed() {
+        let agent = unattributed_parent_agent.or_else(|| {
+            parent
+                .execution
+                .as_ref()
+                .map(|execution| execution.agent.as_str())
+        });
+        // Each sandbox has its own store, and only Prime's conversation is handed off into it.
+        let copied_at_launch = agent.and_then(native_definition).is_some_and(|def| {
+            matches!(def.fork_strategy, ForkStrategy::ValueFlag(_)) && def.can_fork_in(true)
+        });
+        if !copied_at_launch {
+            return Err(ForkIntoSandboxUnsupported {
+                agent: agent.unwrap_or("unknown").to_owned(),
+            }
+            .into());
+        }
+    }
     // Only an unattributed parent needs this: the launch identity-checks a
     // qualified one itself. The parent's capability came from its own row's
     // agent, so the child must actually launch that same agent.

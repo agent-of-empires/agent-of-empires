@@ -99,11 +99,12 @@ before taking further action.
 
 | Context | `set-session-id` | Fork | Remedy |
 |---------|------------------|------|--------|
-| Unsandboxed Codex on a macOS host | Refused | Refused | Default restarts resume a [verified rollout](#supported-managed-contexts); otherwise clear the ID, restart, and run `/resume <id>` in Codex. A managed container with a local OpenAI API key supports all three |
-| Codex with a ChatGPT login, keyring, or no `auth.json` | Refused | Refused | Default restarts on a host or in a private sandbox store resume a [verified rollout](#supported-managed-contexts); a local OpenAI API key supports all three |
+| Unsandboxed Codex on a macOS host | Refused | Refused | Default restarts resume a [verified rollout](#supported-managed-contexts); otherwise clear the ID, restart, and run `/resume <id>` in Codex. A managed container with a local OpenAI API key supports resume and `set-session-id`, but not a fork |
+| Codex with a ChatGPT login, keyring, or no `auth.json` | Refused | Refused | Default restarts on a host or in a private sandbox store resume a [verified rollout](#supported-managed-contexts); a local OpenAI API key supports all three, except a fork into a sandbox |
 | OpenCode with no provable durable database | Refused | Refused | Point `OPENCODE_DB` at a durable database (`opencode debug paths` prints the current one); otherwise `OPENCODE_DISABLE_CHANNEL_DB` must be exactly `1` or `true`, and `:memory:` never qualifies, per [OpenCode](#supported-managed-contexts) |
 | OpenCode with an unlisted release/build identity | May be recorded; resume refused | Refused | Use a listed identity; Default restarts also refuse without guessing the active schema |
-| Sandboxed OpenCode fork, or a current-generation wrapper-mediated store fork | n/a | Refused | Disable the sandbox; for a current-generation store fork, launch `opencode` directly |
+| Current-generation OpenCode wrapper-mediated store fork | n/a | Refused | Launch `opencode` directly |
+| Fork into a sandbox, for any agent except Prime Agent | n/a | Refused | AoE can't copy the conversation into the new sandbox yet. Turn the sandbox off to fork a host session. A sandboxed Claude session can also be forked into a host session, from the TUI or the API |
 | Legacy-generation OpenCode with `session.opencode_preassign_session_id` | n/a | n/a | Preassignment stays disabled: generation alone cannot establish whether the build exposes the `/api` session-create endpoint |
 | Prime Agent fork on a host terminal | n/a | Refused | Run Prime in a sandbox: it mints the child id, and only the sandbox captures it. The fork launches `prime-agent --fork <parent-id>` after AoE copies the parent's persisted transcript into the child's own sandbox store; a parent whose transcript cannot be found there refuses the fork |
 | Any agent in an Apple Container sandbox | Refused | Refused | Set `sandbox.container_runtime` to Docker or Podman, per [Configuration](sandbox.md#configuration) |
