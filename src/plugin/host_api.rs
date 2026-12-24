@@ -445,6 +445,10 @@ pub fn dispatch(
             ctx.require(CAP_NOTIFICATIONS)?;
             ui_notify(state, ctx, params)
         }
+        "ui.notify.clear" => {
+            ctx.require(CAP_NOTIFICATIONS)?;
+            ui_notify_clear(state, ctx, params)
+        }
         "ui.open_url" => {
             ctx.require(CAP_BROWSER_OPEN)?;
             ui_open_url(state, ctx, params)
@@ -1368,6 +1372,34 @@ fn ui_notify(
         reply["push"] = json!(if queued { "queued" } else { "rate_limited" });
     }
     Ok(reply)
+}
+
+fn ui_notify_clear(
+    state: &HostApiState,
+    ctx: &PluginRpcContext,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    let push_param = params
+        .get("push")
+        .ok_or_else(|| DispatchError::invalid_params("missing param \"push\""))?;
+    let tag = push_tag(Some(push_param))?
+        .ok_or_else(|| DispatchError::invalid_params("missing push tag"))?;
+    let session_id = optional_str_param(params, "session_id")?.map(str::to_string);
+    let target = match &session_id {
+        Some(id) => PushTarget::Session(id.clone()),
+        None => PushTarget::Dashboard,
+    };
+    let phone_push = PhonePush {
+        clear: true,
+        toast: false,
+        session_id: session_id.clone(),
+        ..PhonePush::new(&ctx.plugin_id, tag, "", None, target)
+    };
+    if !state.ui.is_current(&ctx.plugin_id, ctx.ui_generation) {
+        return Err(ui_dispatch_error(UiError::StaleWorker));
+    }
+    let queued = state.phone_pushes.request(phone_push);
+    Ok(json!({ "push": if queued { "queued" } else { "rate_limited" } }))
 }
 
 /// The `tag` of a notification's `push` `{ tag }`: what the notification is about.

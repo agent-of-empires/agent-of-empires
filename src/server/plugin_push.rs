@@ -78,6 +78,9 @@ fn tap_url(url: &str, seq: i64) -> String {
 /// The push body for one device. Apple opens a plugin link itself; every other case keeps the worker's path.
 fn body(sub: &Subscription, message: &Message) -> serde_json::Value {
     let payload = &message.payload;
+    if payload.kind.as_deref() == Some("clear") {
+        return serde_json::to_value(message).expect("a message serializes");
+    }
     let declarative =
         crate::server::push::is_apple_endpoint(&sub.endpoint) && payload.url.contains("?link=");
     if !declarative {
@@ -182,18 +185,25 @@ async fn messages(
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
     let dashboard = ("/".to_string(), String::new());
-    let (path, session_id) = match &request.target {
-        PushTarget::Page(path) => (path.clone(), String::new()),
-        PushTarget::Session(id) => {
-            // The plugin chose the id, so only one that exists becomes a path.
-            let instances = state.instances.read().await;
-            if instances.iter().any(|i| i.id == *id) {
-                (format!("/session/{id}"), id.clone())
-            } else {
-                dashboard
+    let (path, session_id) = if request.clear {
+        (
+            String::new(),
+            request.session_id.clone().unwrap_or_default(),
+        )
+    } else {
+        match &request.target {
+            PushTarget::Page(path) => (path.clone(), String::new()),
+            PushTarget::Session(id) => {
+                // The plugin chose the id, so only one that exists becomes a path.
+                let instances = state.instances.read().await;
+                if instances.iter().any(|i| i.id == *id) {
+                    (format!("/session/{id}"), id.clone())
+                } else {
+                    dashboard
+                }
             }
+            PushTarget::Dashboard => dashboard,
         }
-        PushTarget::Dashboard => dashboard,
     };
     let registry = crate::plugin::registry();
     let name = registry
@@ -207,10 +217,31 @@ async fn messages(
     };
     subs.into_iter()
         .filter_map(|sub| {
+            if request.clear && !crate::server::push::accepts_silent_push(&sub) {
+                return None;
+            }
+            let url = if request.clear {
+                String::new()
+            } else {
+                build_push_url(&sub, &path)?
+            };
             let payload = PushPayload {
-                title: title.clone(),
-                body: request.body.clone(),
-                url: build_push_url(&sub, &path)?,
+                kind: if request.clear {
+                    Some("clear".to_string())
+                } else {
+                    None
+                },
+                title: if request.clear {
+                    String::new()
+                } else {
+                    title.clone()
+                },
+                body: if request.clear {
+                    String::new()
+                } else {
+                    request.body.clone()
+                },
+                url,
                 tag: request.tag.clone(),
                 session_id: session_id.clone(),
             };

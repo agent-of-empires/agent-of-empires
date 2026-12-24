@@ -769,8 +769,14 @@ pub async fn update_session_archive(
         tracing::warn!(target: "http.api.sessions", session = %id, %error, "archive commit failed");
         return persist_failed_response();
     }
-    if archived {
+        if archived {
         tracing::info!(target: "session.lifecycle", session = %id, kill_pane, "session archived");
+        let state = state.clone();
+        let id = id.clone();
+        let work = state.runtime.work.clone();
+        work.spawn("server.push_clear_session", async move {
+            crate::server::push::fire_clear_push(state, &format!("session-{}", id), &id).await;
+        });
     } else {
         tracing::info!(target: "session.lifecycle", session = %id, kill_pane, "session unarchived");
     }
