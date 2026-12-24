@@ -380,7 +380,14 @@ function dashboardSessionUrl(target) {
 // tap that already answered the agent does not steal focus.
 async function resolveAction(token, target) {
   let resolved = false;
-  const stalled = new Promise((resolve) => setTimeout(() => resolve(null), ACTION_TIMEOUT_MS));
+  const Controller = typeof AbortController !== "undefined" ? AbortController : null;
+  const controller = Controller ? new Controller() : { signal: undefined, abort() {} };
+  const stalled = new Promise((resolve) => {
+    setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, ACTION_TIMEOUT_MS);
+  });
   try {
     const response = await Promise.race([
       fetch("/api/push/action", {
@@ -388,6 +395,7 @@ async function resolveAction(token, target) {
         credentials: "include",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ token }),
+        signal: controller.signal,
       }),
       stalled,
     ]);

@@ -148,6 +148,12 @@ pub struct VapidKeypairFile {
     pub created_at: Timestamp,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct ActionKeyFile {
+    pub key_b64url: String,
+    pub created_at: Timestamp,
+}
+
 pub struct VapidKeypair {
     pub signing_key: p256::ecdsa::SigningKey,
     pub public_b64url: String,
@@ -250,6 +256,61 @@ impl VapidKeypair {
     }
 }
 
+/// Load or generate the random key used to sign notification action tokens.
+/// Stored beside `push.vapid.json` as `push.action.key.json`.
+pub fn load_or_generate_action_key(path: &Path) -> anyhow::Result<[u8; 32]> {
+    use fs2::FileExt;
+    use std::fs::OpenOptions;
+
+    if path.exists() {
+        return load_action_key(path);
+    }
+
+    let lock_path = path.with_extension("json.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.lock_exclusive()?;
+
+    if path.exists() {
+        let result = load_action_key(path);
+        let _ = FileExt::unlock(&lock_file);
+        return result;
+    }
+
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).map_err(|e| anyhow::anyhow!("getrandom failed: {}", e))?;
+    persist_action_key(path, &key)?;
+    let _ = FileExt::unlock(&lock_file);
+    Ok(key)
+}
+
+fn load_action_key(path: &Path) -> anyhow::Result<[u8; 32]> {
+    let raw = std::fs::read_to_string(path)?;
+    let file: ActionKeyFile = serde_json::from_str(&raw)?;
+    let bytes = base64_url_decode(&file.key_b64url)?;
+    if bytes.len() != 32 {
+        anyhow::bail!("action key has wrong length");
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
+fn persist_action_key(path: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
+    let file = ActionKeyFile {
+        key_b64url: base64_url_encode(key),
+        created_at: Timestamp::now(),
+    };
+    let body = serde_json::to_string_pretty(&file)?;
+    let tmp = path.with_extension("json.tmp");
+    write_private_file(&tmp, &body)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 // ── Subscription store ──────────────────────────────────────────────────────
 
 /// A browser push subscription. Fields mirror the browser-side
@@ -300,7 +361,12 @@ pub struct SubscriptionStore {
     /// its earlier row was removed, so an in-flight GC cannot delete the replacement.
     next_generation: AtomicU64,
     /// Set while an in-memory change has not reached disk, so a later cleanup retries the save.
-    pending_persist: AtomicBool,
+    pending_persist: std::sync::Arc<AtomicBool>,
+    /// Revision bumped every time a persist attempt starts marking pending state. Compared
+    /// against `saved_revision` to decide whether a completed write may clear the flag.
+    dirty_revision: std::sync::Arc<AtomicU64>,
+    /// Revision of the last successfully persisted snapshot.
+    saved_revision: std::sync::Arc<AtomicU64>,
     /// Serializes persistence, held from the snapshot through the rename so a later snapshot
     /// cannot be overwritten by an older write. Owned into the blocking task so a cancelled
     /// caller cannot release it mid-write.
@@ -405,7 +471,9 @@ impl SubscriptionStore {
             path,
             subs: RwLock::new(subs),
             next_generation: AtomicU64::new(next_generation),
-            pending_persist: AtomicBool::new(false),
+            pending_persist: std::sync::Arc::new(AtomicBool::new(false)),
+            dirty_revision: std::sync::Arc::new(AtomicU64::new(0)),
+            saved_revision: std::sync::Arc::new(AtomicU64::new(0)),
             persist_lock: Default::default(),
             delivery: Default::default(),
         }
@@ -632,18 +700,31 @@ impl SubscriptionStore {
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
         let path = self.path.clone();
+        // Mark a new dirty revision and set the flag while holding the lock. A later writer
+        // that acquires the lock after this one releases bumps the revision again, so this
+        // write only clears the flag if no newer revision was marked in the meantime.
+        let this_revision = self.dirty_revision.fetch_add(1, Ordering::SeqCst) + 1;
         self.pending_persist.store(true, Ordering::SeqCst);
+        let pending = self.pending_persist.clone();
+        let dirty = self.dirty_revision.clone();
+        let saved = self.saved_revision.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _serialized = serialized;
             let tmp = path.with_extension("json.tmp");
             write_private_file(&tmp, &body)?;
             std::fs::rename(&tmp, &path)?;
+            saved.store(this_revision, Ordering::SeqCst);
+            // Clear only if no newer revision was marked since this write started. Done inside
+            // the serialized section, before the guard drops, so a concurrent writer that takes
+            // the lock afterwards sets the flag after this clear.
+            if dirty.load(Ordering::SeqCst) == this_revision {
+                pending.store(false, Ordering::SeqCst);
+            }
             Ok::<(), anyhow::Error>(())
         })
         .await
         .map_err(|error| anyhow::anyhow!("push store persist task failed: {error}"))?;
         result?;
-        self.pending_persist.store(false, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -654,6 +735,10 @@ impl SubscriptionStore {
 pub struct PushState {
     pub vapid: VapidKeypair,
     pub store: SubscriptionStore,
+    /// Random key used to sign notification action tokens, stored beside
+    /// `push.vapid.json`. Kept separate from the VAPID keypair so a VAPID
+    /// rotation does not invalidate in-flight action tokens and vice versa.
+    pub action_key: [u8; 32],
     /// VAPID `sub:` claim identifying the sending application. Must be
     /// either `mailto:` or an `https://` URL per the spec. Not strongly
     /// validated by push endpoints in practice.
@@ -826,17 +911,14 @@ impl PushState {
         let encoded = base64_url_encode(&bytes);
         Some(format!(
             "{encoded}.{}",
-            action_signature(&self.vapid.private_pem, &encoded)
+            action_signature(&self.action_key, &encoded)
         ))
     }
 
     /// The payload of a token this daemon minted, if it is unexpired and untampered.
     pub fn verify_action(&self, token: &str) -> Option<ActionPayload> {
         let (encoded, signature) = token.split_once('.')?;
-        if !crate::util::constant_time_eq(
-            &action_signature(&self.vapid.private_pem, encoded),
-            signature,
-        ) {
+        if !crate::util::constant_time_eq(&action_signature(&self.action_key, encoded), signature) {
             return None;
         }
         let payload: ActionPayload =
@@ -849,9 +931,11 @@ impl PushState {
 
     pub fn init(app_dir: &Path) -> anyhow::Result<Self> {
         let vapid = VapidKeypair::load_or_generate(&app_dir.join("push.vapid.json"))?;
+        let action_key = load_or_generate_action_key(&app_dir.join("push.action.key.json"))?;
         let store = SubscriptionStore::load_or_empty(app_dir.join(SUBSCRIPTIONS_FILE));
         Ok(Self {
             vapid,
+            action_key,
             store,
             subject: VAPID_SUBJECT.to_string(),
             send_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(SEND_CONCURRENCY)),
@@ -861,11 +945,10 @@ impl PushState {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-fn action_signature(private_pem: &str, encoded: &str) -> String {
+fn action_signature(key: &[u8; 32], encoded: &str) -> String {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
-    let mut mac = Hmac::<Sha256>::new_from_slice(private_pem.as_bytes())
-        .expect("HMAC-SHA256 accepts any key length");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC-SHA256 accepts any key length");
     mac.update(b"aoe-push-action-v1.");
     mac.update(encoded.as_bytes());
     mac.finalize()
@@ -3103,6 +3186,41 @@ mod tests {
         assert_eq!(all[0].generation, 2);
         assert!(!store.gc_stale(&sub.endpoint, 1).await.unwrap());
         assert_eq!(store.snapshot().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn persist_failure_keeps_pending_flag_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("push.subscriptions.json");
+        let store = SubscriptionStore::load_or_empty(path.clone());
+        store
+            .upsert(Subscription {
+                endpoint: "https://push.example/abc".into(),
+                p256dh: "pk".into(),
+                auth: "auth".into(),
+                owner_token_hash: [1u8; 32],
+                user_agent: "UA".into(),
+                created_at: Timestamp::now(),
+                generation: 0,
+                origin: "http://localhost:8080".into(),
+                login_session: None,
+                registration: String::new(),
+                client: None,
+            })
+            .await
+            .unwrap();
+        assert!(!store.has_unsaved_changes());
+
+        // Make the store path a directory so the next write fails.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(store.persist().await.is_err());
+        assert!(store.has_unsaved_changes());
+
+        // Restore the path and retry; pending clears on success.
+        std::fs::remove_dir(&path).unwrap();
+        store.persist().await.unwrap();
+        assert!(!store.has_unsaved_changes());
     }
 
     #[test]
