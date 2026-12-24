@@ -5105,6 +5105,7 @@ mod tests {
             .unwrap()
         );
         assert_eq!(fs::read(&resume).unwrap(), b"LATEST");
+        assert!(root.join("settings.json").exists() && root.join("plugins/x").exists());
     }
 
     #[test]
