@@ -265,6 +265,7 @@ impl Instance {
         }
         let (plan, mut prepared) = self.preflight_and_prepare_start_in(storage, generation)?;
         let mut failed_birth: Option<(resume::LaunchProbe, Option<ConversationState>)> = None;
+        let pin = crate::plugin::pin_registry(plan.registry.clone());
         let outer = self.launch_plan.replace(plan);
         let result: Result<LaunchSidOutcome> = (|| {
             if corpse_pane {
@@ -294,6 +295,7 @@ impl Instance {
             Ok(outcome)
         })();
         self.launch_plan = outer;
+        drop(pin);
         if let Err(error) = result {
             if error.is::<LaunchIndeterminateCause>() {
                 let released = storage.update(|rows, _| {
@@ -3160,5 +3162,38 @@ else:
             assert_eq!(row.execution_agent().unwrap().name, "claude");
             assert!(row.resolve_launch_execution().unwrap().is_some());
         });
+    }
+
+    #[test]
+    fn a_planned_launch_resolves_its_agent_from_the_planned_registry() {
+        use crate::session::test_support::{install_agent_plugin, isolate_app_dir_at};
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = isolate_app_dir_at(temp.path());
+        let manifest = "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 75\ncapabilities = [\"session.integration\"]\n\
+             [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-x\"\n\
+             provider_versions = [\">=0.1.0\"]\n[agent_integrations.launch]\n";
+        install_agent_plugin("aoe.claude", manifest);
+        let mut config = crate::session::config::SessionConfig::default();
+        // Without the planned declaration, the mount would fall back to this alias.
+        config
+            .agent_detect_as
+            .insert("claude".into(), "codex".into());
+        let mut row = Instance::new("pinned", temp.path().to_str().unwrap());
+        row.tool = "claude".into();
+        row.command = "claude-x".into();
+        let plan = super::super::LaunchPlan::for_instance(&row);
+        install_agent_plugin("aoe.claude", &manifest.replace("claude-x", "claude-y"));
+        let resolve = || {
+            crate::session::config::container_config::resolve_active_agent(
+                "claude",
+                Some("claude-x"),
+                &config,
+            )
+            .map(|agent| agent.name)
+        };
+        assert_eq!(row.with_launch_plan(plan, |_| resolve()), Some("claude"));
+        assert_eq!(resolve(), Some("codex"));
     }
 }

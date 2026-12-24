@@ -198,7 +198,32 @@ pub fn registry_revision() -> u64 {
     REGISTRY_REVISION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+thread_local! {
+    /// The registry a launch plan in force on this thread was resolved from.
+    static PINNED_REGISTRY: std::cell::RefCell<Option<Arc<PluginRegistry>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previous pin when dropped.
+pub(crate) struct RegistryPin(Option<Arc<PluginRegistry>>);
+
+impl Drop for RegistryPin {
+    fn drop(&mut self) {
+        let outer = self.0.take();
+        PINNED_REGISTRY.with(|pinned| *pinned.borrow_mut() = outer);
+    }
+}
+
+/// Make [`registry`] answer `registry` on this thread until the pin drops, so
+/// every lookup of one launch reads the snapshot its plan was resolved from.
+pub(crate) fn pin_registry(registry: Arc<PluginRegistry>) -> RegistryPin {
+    RegistryPin(PINNED_REGISTRY.with(|pinned| pinned.borrow_mut().replace(registry)))
+}
+
 pub fn registry() -> Arc<PluginRegistry> {
+    if let Some(reg) = PINNED_REGISTRY.with(|pinned| pinned.borrow().clone()) {
+        return reg;
+    }
     if let Some(reg) = REGISTRY.read_safe().as_ref() {
         return reg.clone();
     }

@@ -626,6 +626,8 @@ impl Instance {
         let plan = super::LaunchPlan::for_instance(self);
         self.planned_launch = Some(plan.clone());
         self.launch_plan = Some(plan.clone());
+        // Held to the end of the come-up, where the caller restores the outer plan.
+        let _pin = crate::plugin::pin_registry(plan.registry.clone());
         let super::LaunchPlan {
             stored_command,
             declaration,

@@ -1055,6 +1055,7 @@ impl Instance {
             }
         };
         // Preflight through spawn read the plan the come-up resolved.
+        let pin = crate::plugin::pin_registry(plan.registry.clone());
         let outer = self.launch_plan.replace(plan);
         let skipped_failed_resume_sid =
             self.capture_then_apply_resume_policy(storage, resume_policy);
@@ -1082,6 +1083,7 @@ impl Instance {
         };
         if let Err(error) = preflight {
             self.launch_plan = outer;
+            drop(pin);
             if preflight_owned_fresh && retired.is_none() {
                 self.restore_capture_after_refused_revival(storage, generation, prior);
             } else {
@@ -1115,6 +1117,7 @@ impl Instance {
             self.spawn_prepared_launch(size, storage, prepared)
         })();
         self.launch_plan = outer;
+        drop(pin);
         let (launch_outcome, probe) = match spawned {
             Ok(spawned) => spawned,
             Err(failure) => {

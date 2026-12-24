@@ -1233,9 +1233,11 @@ impl Instance {
         plan: super::LaunchPlan,
         step: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        let pin = crate::plugin::pin_registry(plan.registry.clone());
         let outer = self.launch_plan.replace(plan);
         let result = step(self);
         self.launch_plan = outer;
+        drop(pin);
         result
     }
 
