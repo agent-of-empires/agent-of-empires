@@ -24,6 +24,9 @@ export function Spinner() {
 // SHEET on phones, DIALOG from md up. Tailwind only sees literal classes, so DIALOG's are spelled out under md:.
 const PANEL = `${SHEET} relative w-full flex flex-col max-h-[calc(100dvh-env(safe-area-inset-top))] max-md:pb-[env(safe-area-inset-bottom)] md:rounded-2xl md:border md:border-surface-700/60 md:bg-surface-850 md:shadow-2xl animate-slide-up`;
 
+// A caller's `md:max-h-*` would count the keyboard's padding as content, leaving a sideways phone too little of it.
+const LIFTED = "phone-landscape:!max-h-dvh";
+
 type DivProps = HTMLAttributes<HTMLDivElement> & {
   ref?: Ref<HTMLDivElement>;
   "data-testid"?: string;
@@ -79,7 +82,7 @@ export function ModalFrame({
     >
       <div
         {...panelProps}
-        className={`${PANEL} ${panelClassName}`}
+        className={`${PANEL} ${panelClassName} ${keyboardHeight ? LIFTED : ""}`}
         // iOS lays its keyboard over the panel. keyboardHeight leaves out the home indicator's inset.
         style={keyboardHeight ? { paddingBottom: `calc(${keyboardHeight}px + var(--safe-area-bottom))` } : undefined}
         // Clicks inside never reach the overlay or whatever the dialog is rendered within.

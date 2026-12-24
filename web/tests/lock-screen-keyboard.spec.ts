@@ -1,8 +1,9 @@
 // The iOS keyboard shrinks only the visual viewport. The box that takes a secret, its error and its button must stay
 // above it on the token, passphrase and step-up screens, and so must the focused field and buttons of a long dialog.
 
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { mockSettingsApis, mockStaticApis } from "./helpers/apiMocks";
+import { diffFilesResponse, openDiffSession, setupDiffSession } from "./helpers/diffMocks";
 import { test, expect } from "./helpers/mockedTest";
 import { iPhone13 } from "./helpers/viewports";
 
@@ -20,6 +21,18 @@ async function openKeyboard(page: Page, keyboard: number) {
     Object.defineProperty(vv, "height", { get: () => window.innerHeight - keyboard, configurable: true });
     vv.dispatchEvent(new Event("resize"));
   }, keyboard);
+}
+
+/** Above the keyboard, and not clipped by a dialog's own scrolling body or footer. */
+async function expectWhole(part: Locator, limit: number) {
+  await expect
+    .poll(async () => {
+      const rect = (await part.boundingBox())!;
+      return rect.y >= 0 && rect.y + rect.height <= limit;
+    })
+    .toBe(true);
+  // Scroll positions round, which can hide a fraction of a pixel.
+  await expect(part).toBeInViewport({ ratio: 0.99 });
 }
 
 const SCREENS = [
@@ -56,14 +69,7 @@ for (const screen of SCREENS) {
 
       await openKeyboard(page, size.keyboard);
       for (const part of [box, error, button]) {
-        await expect
-          .poll(async () => {
-            const rect = (await part.boundingBox())!;
-            return rect.y >= 0 && rect.y + rect.height <= size.height - size.keyboard;
-          })
-          .toBe(true);
-        // Not scrolled out of a dialog's body either.
-        await expect(part).toBeInViewport({ ratio: 1 });
+        await expectWhole(part, size.height - size.keyboard);
       }
       if (!screen.moves) expect(await box.boundingBox()).toEqual(before);
       expect(await box.evaluate((el) => parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(16);
@@ -100,15 +106,33 @@ test("a dialog longer than the space left keeps the focused field and its button
   await command.click();
   await openKeyboard(page, 336);
 
-  // The ratio counts what the dialog's own scrolling body and footer clip.
-  const save = dialog.getByRole("button", { name: "Save" });
-  for (const part of [command, save]) {
-    await expect
-      .poll(async () => {
-        const rect = (await part.boundingBox())!;
-        return rect.y >= 0 && rect.y + rect.height <= 664 - 336;
-      })
-      .toBe(true);
-    await expect.soft(part).toBeInViewport({ ratio: 1 });
-  }
+  await expectWhole(command, 664 - 336);
+  await expectWhole(dialog.getByRole("button", { name: "Save" }), 664 - 336);
+});
+
+test("a two-row field stays whole in a dialog on a wide phone held sideways", async ({ page }) => {
+  await page.setViewportSize({ width: 844, height: 390 });
+  await setupDiffSession(page, { files: diffFilesResponse([{ path: "src/sample.ts" }]) });
+  await page.addInitScript(() => {
+    const comment = { id: "c1", filePath: "src/sample.ts", side: "new", startLine: 1, endLine: 1, body: "Sample" };
+    localStorage.setItem(
+      "aoe:diff-comments:v1:pinch-test",
+      JSON.stringify({
+        version: 1,
+        comments: [{ ...comment, capturedSnippet: "a", createdAt: "2026-01-01T00:00:00Z" }],
+        clearAfterSend: true,
+        introDraft: "",
+        outroDraft: "",
+      }),
+    );
+  });
+  await openDiffSession(page);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Send diff comments" });
+  const outro = dialog.getByPlaceholder("Please address these comments.");
+  await outro.click();
+  await openKeyboard(page, 221);
+
+  await expectWhole(outro, 390 - 221);
+  await expectWhole(dialog.getByRole("button", { name: "Send", exact: true }), 390 - 221);
 });
