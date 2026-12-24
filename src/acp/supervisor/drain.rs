@@ -1630,7 +1630,6 @@ impl<S: BroadcastSink> Drain<S> {
             McpHostEnv {
                 session_env: config.host_environment.clone(),
                 native_config_override: claude_config_dir,
-                provider_env: config.provider_env.clone(),
             },
             McpSandboxScope {
                 sandbox_info: config.sandbox_info.as_ref(),

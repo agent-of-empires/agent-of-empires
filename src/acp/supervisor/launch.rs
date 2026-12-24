@@ -756,7 +756,6 @@ impl<S: BroadcastSink> Supervisor<S> {
             McpHostEnv {
                 session_env: host_environment.clone(),
                 native_config_override: claude_config_dir,
-                provider_env: provider_env.clone(),
             },
             McpSandboxScope {
                 sandbox_info: req.sandbox_info.as_ref(),
@@ -2256,54 +2255,6 @@ pub(super) fn apply_claude_store_pin(
     }
 }
 
-/// The directory holding the config an adapter loads its own MCP servers from, or `None` when it
-/// loads none. For a sandbox it is the copy its container mounts, which follows the stored session
-/// and its profile, not an agent switch or the repo's own settings.
-fn self_loaded_config_dir(
-    session_id: &str,
-    source_profile: &str,
-    adapter: &str,
-    sandboxed: bool,
-    cwd: &std::path::Path,
-    provider_env: &[(String, String)],
-    host_environment: &[(String, String)],
-) -> Option<PathBuf> {
-    use crate::session::config::container_config::content_role_agent;
-
-    let profile = crate::acp::agent_profiles::resolve(adapter);
-    if !profile.loads_native_mcp_servers {
-        return None;
-    }
-    if sandboxed {
-        let storage = crate::session::Storage::new_unwatched(source_profile).ok()?;
-        let rows = storage.load_instances_readonly().ok()?;
-        let row = rows.iter().find(|row| row.id == session_id)?;
-        let roots = crate::migrations::v033_isolate_sandbox_content::instance_roots(row).ok()?;
-        let holds = |role: &String| content_role_agent(role) == profile.native_config_agent;
-        let root = roots
-            .into_iter()
-            .find(|root| root.roles.iter().any(holds))?;
-        return Some(root.path);
-    }
-    let last = |env: &[(String, String)], key: &str| {
-        let pair = env.iter().rev().find(|(name, _)| name == key);
-        pair.map(|(_, value)| value.clone())
-    };
-    let codex_home = last(host_environment, "CODEX_HOME")
-        .or_else(|| last(provider_env, "CODEX_HOME"))
-        .or_else(|| std::env::var("CODEX_HOME").ok())
-        .filter(|dir| !dir.is_empty());
-    let dir = match codex_home {
-        Some(dir) => PathBuf::from(dir),
-        None => last(host_environment, "HOME")
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
-            .or_else(dirs::home_dir)?
-            .join(".codex"),
-    };
-    Some(cwd.join(dir))
-}
-
 /// The agent key native MCP discovery reads. A sandbox applies no directory override, so the
 /// base key would read a different account's store than the wrapper the container launches.
 pub(super) fn discovery_key<'a>(sandboxed: bool, agent: &'a str, native: &'a str) -> &'a str {
@@ -2335,7 +2286,6 @@ pub(super) struct McpSandboxScope<'a> {
 pub(super) struct McpHostEnv {
     pub session_env: Vec<(String, String)>,
     pub native_config_override: Option<PathBuf>,
-    pub provider_env: Vec<(String, String)>,
 }
 
 /// The ACP servers for a launch and the `(variable, credential)` pairs their entries
@@ -2404,7 +2354,6 @@ pub(super) async fn resolve_mcp_servers(
     let McpHostEnv {
         session_env,
         native_config_override,
-        provider_env,
     } = host;
     let sandboxed = paths.sandboxed;
     let sandbox_info = scope.sandbox_info.filter(|info| info.enabled).cloned();
@@ -2414,9 +2363,8 @@ pub(super) async fn resolve_mcp_servers(
     let scope_runtime = scope.runtime;
     let expands_refs = crate::acp::agent_profiles::resolve(adapter).expands_mcp_env_refs;
     let resolved = {
-        let (agent_key, adapter_key, session, profile, paths) = (
+        let (agent_key, session, profile, paths) = (
             agent_key.to_string(),
-            adapter.to_string(),
             session_id.to_string(),
             profile.clone(),
             McpPaths {
@@ -2443,17 +2391,6 @@ pub(super) async fn resolve_mcp_servers(
                 native_config_override.as_deref(),
                 &toggles,
             );
-            let self_loaded = self_loaded_config_dir(
-                &session,
-                profile.as_deref().unwrap_or_default(),
-                &adapter_key,
-                sandboxed,
-                &paths.cwd,
-                &provider_env,
-                &session_env,
-            )
-            .map(|dir| crate::session::mcp::mcp_model::native_server_names(&adapter_key, &dir))
-            .unwrap_or_default();
             let logins = oauth_logins(&paths.config_path);
             let login_route = sandboxed && expands_refs && logins.matches_any(&defs);
             let runtime = if hook_applies || login_route {
@@ -2470,11 +2407,11 @@ pub(super) async fn resolve_mcp_servers(
                     runtime,
                 )
             });
-            (defs, self_loaded, sandbox, toggles, unreadable, logins)
+            (defs, sandbox, toggles, unreadable, logins)
         })
         .await
     };
-    let (resolved, self_loaded, sandbox, toggles, toggles_unreadable, mut logins) = match resolved {
+    let (resolved, sandbox, toggles, toggles_unreadable, mut logins) = match resolved {
         Ok(resolved) => resolved,
         Err(e) => {
             warn!(
@@ -2620,7 +2557,7 @@ pub(super) async fn resolve_mcp_servers(
         })
         .collect();
     let resolved = screen_daemon_servers(resolved, daemon.as_ref());
-    let resolved = drop_self_loaded_servers(resolved, &self_loaded, session_id);
+    let resolved = drop_self_loaded_servers(resolved, adapter, session_id);
     let sandbox_socket = sandboxed.then(|| {
         ctx.sandbox_socket()
             .unwrap_or(crate::session::mcp::daemon_endpoint::SandboxSocket::Unchecked)
@@ -2723,27 +2660,27 @@ fn screen_daemon_servers(
         .collect()
 }
 
-/// Drops the agent-native servers whose names the adapter's own config defines, which it refuses
-/// when forwarded. Runs after the rewrite hook, so a hook still sees them and one it redefines
-/// is forwarded.
+/// Drops the agent-native servers an adapter loads by itself. Runs after the rewrite hook, so
+/// a hook still sees them and one it redefines is forwarded.
 fn drop_self_loaded_servers(
     mut resolved: Vec<ResolvedMcpServer>,
-    self_loaded: &std::collections::BTreeSet<String>,
+    adapter: &str,
     session_id: &str,
 ) -> Vec<ResolvedMcpServer> {
-    resolved.retain(|server| {
-        let drop = matches!(server.provenance, McpProvenance::AgentNative { .. })
-            && self_loaded.contains(&server.def.name);
-        if drop {
-            debug!(
-                target: "acp.mcp",
-                session = %session_id,
-                server = %server.def.name,
-                "not forwarding an MCP server the agent loads from its own config"
-            );
-        }
-        !drop
-    });
+    if crate::acp::agent_profiles::resolve(adapter).loads_native_mcp_servers {
+        resolved.retain(|server| {
+            let native = matches!(server.provenance, McpProvenance::AgentNative { .. });
+            if native {
+                debug!(
+                    target: "acp.mcp",
+                    session = %session_id,
+                    server = %server.def.name,
+                    "not forwarding an MCP server the agent loads from its own config"
+                );
+            }
+            !native
+        });
+    }
     resolved
 }
 
@@ -3207,18 +3144,15 @@ time.sleep(60)
         ));
     }
 
-    /// Stores a sandboxed structured row launched as `command`, with the config copies its
-    /// container mounts.
-    fn store_sandboxed_row(id: &str, tool: &str, command: &str) -> crate::session::SandboxInfo {
-        use crate::session::config::container_config;
-
+    /// Stores a sandboxed structured row of `tool` whose isolated config roots exist.
+    fn store_sandboxed_row(id: &str, tool: &str) -> crate::session::SandboxInfo {
         let mut row = crate::session::Instance::new(id, "/tmp");
         row.id = id.into();
         row.tool = tool.into();
-        row.command = command.into();
         row.view = crate::session::View::Structured;
         row.sandbox_info = Some(sandbox_info());
-        row.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;
+        row.sandbox_store_generation =
+            crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
         let app = crate::session::get_app_dir().unwrap();
         for root in crate::migrations::v033_isolate_sandbox_content::instance_roots(&row).unwrap() {
             std::fs::create_dir_all(&root.path).unwrap();
@@ -3228,16 +3162,6 @@ time.sleep(60)
             )
             .unwrap();
         }
-        container_config::refresh_agent_configs_for_instance(
-            &crate::session::config::profile_config::resolve_config(&row.effective_profile())
-                .unwrap(),
-            id,
-            tool,
-            Some(command),
-            // Never reads the developer's Keychain.
-            container_config::CredentialFold::SeparateLogin,
-            false,
-        );
         crate::session::Storage::new_unwatched(&row.source_profile)
             .unwrap()
             .update(|rows, _| {
@@ -3271,7 +3195,7 @@ time.sleep(60)
             request.agent = "work-codex".into();
             request.tool = "work-codex".into();
             request.sandbox_info =
-                sandboxed.then(|| store_sandboxed_row("codex-wrapper", "work-codex", "acme"));
+                sandboxed.then(|| store_sandboxed_row("codex-wrapper", "work-codex"));
             let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
 
             assert_eq!(
@@ -3296,107 +3220,57 @@ time.sleep(60)
     #[tokio::test]
     #[serial_test::serial]
     async fn codex_is_not_forwarded_the_servers_of_its_own_config() {
+        use super::super::drain::Drain;
+        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
+        use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
+
         let (_home, _temp) = isolate_home();
-        let codex = dirs::home_dir().unwrap().join(".codex");
-        std::fs::create_dir_all(&codex).unwrap();
-        std::fs::write(
-            codex.join("config.toml"),
-            "[mcp_servers.native]\ncommand = \"n\"\n[mcp_servers.shared]\ncommand = \"n\"\n",
-        )
-        .unwrap();
+        let home = dirs::home_dir().unwrap();
         let global = crate::session::get_app_dir().unwrap();
         let profile = crate::session::get_profile_dir_path("default").unwrap();
-        for (dir, name) in [(global, "shared"), (profile, "profile")] {
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("mcp.json"),
-                format!(r#"{{ "mcpServers": {{ "{name}": {{ "command": "aoe" }} }} }}"#),
-            )
-            .unwrap();
-        }
-        let supervisor = Supervisor::new(VecSink::new());
-        for sandboxed in [false, true] {
-            let mut request = spawn_request("codex-native");
-            request.agent = "codex".into();
-            request.tool = "codex".into();
-            request.source_profile = Some("default".into());
-            request.sandbox_info =
-                sandboxed.then(|| store_sandboxed_row("codex-native", "codex", "codex"));
-            let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
-            assert_eq!(
-                mcp_names(&config.mcp_servers),
-                ["profile", "shared"],
-                "sandboxed={sandboxed}"
-            );
-        }
-    }
-
-    /// Codex refuses a forwarded server only when the config it was launched against defines the
-    /// name, so one read from another config is still forwarded, at launch and at respawn.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn codex_is_forwarded_the_native_servers_its_launched_config_lacks() {
-        use super::super::drain::Drain;
-        use crate::session::test_support::EnvGuard;
-
-        let (_home, temp) = isolate_home();
-        let app = crate::session::get_app_dir().unwrap();
-        let other = temp.path().join("other-codex");
-        let repo = temp.path().join("repo");
-        let write = |dir: &std::path::Path, config: &str| {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join("config.toml"), config).unwrap();
-        };
-        let [base, both] =
-            ["base", "both"].map(|name| format!("[mcp_servers.{name}]\ncommand = \"n\"\n"));
-        write(&dirs::home_dir().unwrap().join(".codex"), &(base + &both));
-        write(&other, &both);
-        // The repo's aliases do not reach the container.
-        write(
-            &repo.join(".agent-of-empires"),
-            "[session.agent_detect_as]\ncorp = \"codex\"\nclaude-corp = \"codex\"\n",
-        );
-        let agents = format!(
-            "[session.custom_agents]\ncorp = \"acme\"\nclaude-corp = \"acme\"\n\
-             direct = \"codex --search\"\n\
-             [session.agent_detect_as]\nwork-codex = \"codex\"\nclaude-corp = \"claude\"\n\
-             [session.agent_config_dir]\nwork-codex = {other:?}\n"
-        );
-        let supervisor = Supervisor::new(VecSink::new());
-        // A stored command means a sandbox built from it, whatever the config says. The rows share
-        // one session, so an earlier container's copies stay behind.
-        for (tool, stored, codex_home, expected) in [
-            ("codex", None, "unset", vec![]),
-            ("codex", None, "daemon", vec!["base"]),
-            ("codex", None, "profile", vec!["base"]),
-            ("direct", Some("codex --search"), "unset", vec![]),
-            ("direct", Some("acme"), "unset", vec!["base", "both"]),
-            ("claude", Some("claude"), "unset", vec!["base", "both"]),
-            ("work-codex", Some("acme"), "unset", vec!["base"]),
-            ("work-codex", Some("claude"), "unset", vec!["base", "both"]),
-            ("corp", Some("acme"), "unset", vec!["base", "both"]),
-            ("claude-corp", Some("acme"), "unset", vec!["base", "both"]),
+        let json = |name: &str| format!(r#"{{"mcpServers":{{"{name}":{{"command":"n"}}}}}}"#);
+        let codex = ["native", "swapped", "shared"]
+            .map(|name| format!("[mcp_servers.{name}]\ncommand = \"n\"\n"));
+        for (dir, file, config) in [
+            (home.join(".codex"), "config.toml", codex.concat()),
+            (home.join(".gemini"), "settings.json", json("native")),
+            (global, "mcp.json", json("shared")),
+            (profile, "mcp.json", json("profile")),
         ] {
-            let _daemon =
-                (codex_home == "daemon").then(|| EnvGuard::set(&[("CODEX_HOME", &other)]));
-            let environment = match codex_home {
-                "profile" => format!("environment = [\"CODEX_HOME={}\"]\n", other.display()),
-                _ => String::new(),
-            };
-            write(&app, &(environment + &agents));
-            let id = "codex-elsewhere";
-            let mut request = spawn_request(id);
-            request.agent = "codex".into();
-            request.tool = tool.into();
-            request.config_path = repo.clone();
-            request.sandbox_info = stored.map(|command| store_sandboxed_row(id, tool, command));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), config).unwrap();
+        }
+        let server = |name: &str, command: &str| ProjectMcpServer {
+            name: name.into(),
+            transport: ProjectMcpTransport::Stdio {
+                command: command.into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+        };
+        let hook = vec![server("native", "n"), server("swapped", "gateway")];
+        let supervisor = Supervisor::new(VecSink::new());
+        for (agent, sandboxed, hook, expected) in [
+            ("codex", false, None, vec!["profile", "shared"]),
+            ("codex", true, None, vec!["profile", "shared"]),
+            // A server the hook redefines is no longer Codex's own.
+            ("codex", false, Some(hook), vec!["swapped"]),
+            ("gemini", false, None, vec!["native", "profile", "shared"]),
+        ] {
+            let _slot = hook.map(|set| SlotGuard::install(RecordingRewriter::returning(set)));
+            let mut request = spawn_request("codex-native");
+            request.agent = agent.into();
+            request.tool = agent.into();
+            request.source_profile = Some("default".into());
+            request.sandbox_info = sandboxed.then(|| store_sandboxed_row("codex-native", agent));
             let (mut config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
             let launched = config.mcp_servers.clone();
-            Drain::<VecSink>::refresh_launch_env(id, &mut config, Default::default()).await;
+            Drain::<VecSink>::refresh_launch_env("codex-native", &mut config, Default::default())
+                .await;
             assert_eq!(
                 [&launched, &config.mcp_servers].map(|servers| mcp_names(servers)),
                 [expected.clone(), expected],
-                "[launch, respawn] {tool} {stored:?} {codex_home}"
+                "[launch, respawn] {agent} sandboxed={sandboxed}"
             );
         }
     }
@@ -5329,7 +5203,7 @@ time.sleep(60)
             },
             McpHostEnv {
                 session_env: vec![("FAKE_TOKEN".into(), "fake-value".into())],
-                ..Default::default()
+                native_config_override: None,
             },
             McpSandboxScope::default(),
             "failed",
