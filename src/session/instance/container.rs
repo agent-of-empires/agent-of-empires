@@ -945,8 +945,8 @@ impl Instance {
     /// Whether the session's existing container was built with other provider grants than a
     /// container built now: another agent's provider (a switch that never took over), on a
     /// switch any grant but the one the target gets under the host's environment now, or
-    /// mounts and routing a plugin update has since changed. A container without the label
-    /// predates it and is kept.
+    /// mounts, routing or activation rules a plugin update has since changed while a build
+    /// now applies something else. A container without the label predates it and is kept.
     pub fn provider_binding_stale(&self, store: &dyn SessionStore) -> Result<bool> {
         let sandbox = self
             .sandbox_info
@@ -2372,6 +2372,9 @@ mod tests {
             ("codex", "claude", false, false, true),
             ("claude", "codex", true, true, false),
             ("claude", "claude", true, false, true),
+            // A resume, restart or view enable keeps it when nothing effective changed.
+            ("claude", "claude", true, true, true),
+            ("claude", "claude", false, false, true),
         ] {
             let case = format!("{stored} -> {target}, flag {built_flag} -> {flag}");
             assert_eq!(reused(stored, target, built_flag, flag), kept, "{case}");

@@ -2984,19 +2984,20 @@ pub(crate) fn container_provider_binding(
 
 /// The environment and provider mounts a container gets, and its provider binding: the
 /// label is `{declared}.{applied}`, each `none` when empty, so two providers that apply the
-/// same thing share a label.
+/// same thing share an applied digest.
 ///
-/// - `applied` digests what the provider changes in the container created from these inputs:
-///   the environment entries that differ from the common environment alone (key names, plus
-///   values only for routing flags the plugin declares) and the mounts that survive
-///   `extra_volumes` (declared source, container path, read-only flag). A container holding
-///   the applied digest a build gets now is always reused, on a switch too.
-/// - `declared` digests the provider in effect as declared (routing flags when picked,
-///   forwarded names, mounts, and the `active_when` key name when it was not picked). A
-///   launch of the same agent also reuses one with any declared digest it could get under
-///   any host environment: the picked provider's alone, else `none` or that of a provider a
-///   host variable activates, so a daemon restarted under another environment keeps its
-///   container while a changed activation rule falls back to the applied comparison. A
+/// - `applied` digests what the provider changes in the container created from these inputs,
+///   comparing what each key delivers: an environment entry counts when the common
+///   environment alone delivers another value or none for its key, whether either is
+///   inherited or literal, and enters the label by key name (with its value only for routing
+///   flags the plugin declares); a mount counts when no `extra_volumes` entry replaces it
+///   (declared source, container path, read-only flag). A container holding the applied
+///   digest a build gets now is always reused, on a switch too.
+/// - `declared` digests the selection policy: the picked provider's grants, else every
+///   activation rule in declared order with the grants it selects (`active_when` key names,
+///   forwarded names, mounts). A launch of the same agent also reuses a container with the
+///   declared digest a build gets now, so a daemon restarted under another environment keeps
+///   it while a changed rule, order or grant falls back to the applied comparison. A
 ///   `switch` to another agent accepts no declared digest.
 ///
 /// Host values and resolved host paths never enter the label. Other inputs and what
@@ -3005,9 +3006,10 @@ pub(crate) fn container_provider_binding(
 /// | Input | Compared by |
 /// |---|---|
 /// | common environment, `extra_env`, before-start values | this label, only where a provider key collides |
-/// | `extra_volumes` | this label, only where one shadows a provider mount |
-/// | grant (the profile-resolved agent), pick, activation rule, runtime read-only support | this label |
-/// | AoE-managed variables and mounts the build adds later | not compared; a provider entry they shadow still counts |
+/// | `extra_volumes` | this label, only where one replaces a provider mount |
+/// | grant (the profile-resolved agent), pick, activation rules, runtime read-only support | this label |
+/// | AoE-managed variables the build adds later | never override a provider entry: the first entry of a key wins |
+/// | AoE-managed mounts the build adds later | not compared; a provider mount they replace still counts |
 /// | agent tool, sandbox store generation, shared credential mounts | their own labels |
 /// | workspace mount | the project check before a launch |
 /// | image and other `extra_volumes` | not compared; a running container is always reused |
@@ -3023,9 +3025,11 @@ fn resolve_provider_inputs(
     let effective = crate::session::environment::effective_provider(providers, pick);
     let environment = collect_environment(sandbox_config, sandbox_info, providers);
     let common = collect_environment(sandbox_config, sandbox_info, &[]);
+    // An entry counts by the value it delivers, inherited or literal alike.
+    let delivered: BTreeMap<_, _> = common.iter().map(|e| (e.key(), e.value())).collect();
     let applied_env: BTreeMap<_, _> = environment
         .iter()
-        .filter(|entry| !common.contains(entry))
+        .filter(|entry| delivered.get(entry.key()) != Some(&entry.value()))
         .map(|entry| match entry {
             EnvEntry::Literal { key, value } => (key, Some(value)),
             EnvEntry::Inherit { key, .. } => (key, None),
@@ -3086,7 +3090,10 @@ fn provider_binding(
     switch: bool,
     applied: &str,
 ) -> crate::containers::container_interface::ProviderBinding {
-    let declared = |p: &aoe_plugin_api::agent_integration::AgentProvider, picked: bool| {
+    fn grants(
+        p: &aoe_plugin_api::agent_integration::AgentProvider,
+        picked: bool,
+    ) -> Option<impl serde::Serialize + '_> {
         let routing = if picked {
             p.env.clone()
         } else {
@@ -3098,28 +3105,27 @@ fn provider_binding(
             .iter()
             .map(|m| (&m.host_path_env, &m.host_path, &m.container_path))
             .collect();
-        if routing.is_empty() && forward.is_empty() && mounts.is_empty() {
-            return "none".to_string();
+        let empty = routing.is_empty() && forward.is_empty() && mounts.is_empty();
+        (!empty).then_some((routing, forward, mounts))
+    }
+    let declared = match pick.and_then(|pick| providers.iter().find(|p| p.id == pick)) {
+        Some(picked) => grants(picked, true).map(|grants| grants_digest(&grants)),
+        // Without a pick the host selects the first provider whose rule it meets, so this
+        // digests every rule in declared order with what it selects.
+        None => {
+            let policy: Vec<_> = providers
+                .iter()
+                .filter_map(|p| Some((p.active_when.as_ref()?, grants(p, false))))
+                .collect();
+            policy
+                .iter()
+                .any(|(_, grants)| grants.is_some())
+                .then(|| grants_digest(&policy))
         }
-        let rule = (!picked).then_some(&p.active_when);
-        grants_digest(&(routing, forward, mounts, rule))
-    };
-    let label = match crate::session::environment::effective_provider(providers, pick) {
-        Some((p, picked)) => format!("{}.{applied}", declared(p, picked)),
-        None => format!("none.{applied}"),
-    };
-    let accepted = match pick.and_then(|pick| providers.iter().find(|p| p.id == pick)) {
-        _ if switch => Vec::new(),
-        Some(picked) => vec![declared(picked, true)],
-        None => std::iter::once("none".to_string())
-            .chain(
-                providers
-                    .iter()
-                    .filter(|p| p.active_when.is_some())
-                    .map(|p| declared(p, false)),
-            )
-            .collect(),
-    };
+    }
+    .unwrap_or_else(|| "none".to_string());
+    let label = format!("{declared}.{applied}");
+    let accepted = if switch { Vec::new() } else { vec![declared] };
     crate::containers::container_interface::ProviderBinding { label, accepted }
 }
 
@@ -8856,7 +8862,7 @@ volume_ignores = ["target", "node_modules"]
         // under the same plugin.
         let home = temp_home.path();
         let nothing = binding(providers, None, false, home);
-        assert_eq!(nothing.label, "none.none");
+        assert!(nothing.label.ends_with(".none"));
         assert!(binding(&[], None, false, home).accepts(&nothing.label));
         std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1");
         let activated = binding(providers, None, false, home).label;
@@ -8955,14 +8961,21 @@ volume_ignores = ["target", "node_modules"]
         // nothing, so a switch keeps the container.
         let mut bare = other.clone();
         bare.forward.clear();
-        let covering = crate::session::config::SandboxConfig {
-            environment: vec!["AOE_TEST_KEY".to_string()],
+        let covering = |entry: &str| crate::session::config::SandboxConfig {
+            environment: vec![entry.to_string()],
             extra_volumes: (mounting.mounts.iter())
                 .map(|m| format!("/elsewhere:{CONTAINER_HOME}/{}", m.container_path))
                 .collect(),
             ..Default::default()
         };
-        for (sandbox, reused) in [(Default::default(), false), (covering, true)] {
+        // A literal entry of the host's value delivers what the forward does; the old code
+        // compared the entry kinds and replaced the container. Another value differs.
+        for (sandbox, reused) in [
+            (Default::default(), false),
+            (covering("AOE_TEST_KEY"), true),
+            (covering("AOE_TEST_KEY=1"), true),
+            (covering("AOE_TEST_KEY=2"), false),
+        ] {
             let label = |p: &aoe_plugin_api::agent_integration::AgentProvider| {
                 binding_in(&sandbox, std::slice::from_ref(p), Some("other"), true, home)
             };
@@ -8972,17 +8985,27 @@ volume_ignores = ["target", "node_modules"]
         // A launch of the same agent keeps a container whose activation rule changed only
         // when what the new rule selects applies the same; an unchanged rule keeps it across
         // a host change, and a switch to a provider applying the same reuses it.
-        let mut ruled = forwarding.clone();
+        let mut ruled = mounting.clone();
         ruled.active_when = Some("AOE_TEST_RULE_A".to_string());
         std::env::set_var("AOE_TEST_RULE_A", "1");
         let built = binding(std::slice::from_ref(&ruled), None, false, home).label;
-        assert!(binding(std::slice::from_ref(&other), Some("other"), true, home).accepts(&built));
-        // (rule now, host sets it, reused)
-        for (rule, set, reused) in [
-            ("AOE_TEST_RULE_B", false, false),
-            ("AOE_TEST_RULE_B", true, true),
-            ("AOE_TEST_RULE_A", false, true),
+        assert!(
+            binding(std::slice::from_ref(&mounting), Some("other"), true, home).accepts(&built)
+        );
+        // (host sets the rule at build, rule now, host sets it now, reused)
+        for (built_set, rule, set, reused) in [
+            (true, "AOE_TEST_RULE_B", false, false),
+            (true, "AOE_TEST_RULE_B", true, true),
+            (true, "AOE_TEST_RULE_A", false, true),
+            // Built with no provider active: the old code accepted its `none` declared digest
+            // though the new rule now mounts a file.
+            (false, "AOE_TEST_RULE_B", true, false),
         ] {
+            ruled.active_when = Some("AOE_TEST_RULE_A".to_string());
+            if built_set {
+                std::env::set_var("AOE_TEST_RULE_A", "1");
+            }
+            let built = binding(std::slice::from_ref(&ruled), None, false, home).label;
             std::env::remove_var("AOE_TEST_RULE_A");
             if set {
                 std::env::set_var(rule, "1");
@@ -8990,7 +9013,7 @@ volume_ignores = ["target", "node_modules"]
             ruled.active_when = Some(rule.to_string());
             let now = binding(std::slice::from_ref(&ruled), None, false, home);
             std::env::remove_var(rule);
-            assert_eq!(now.accepts(&built), reused, "{rule} {set}");
+            assert_eq!(now.accepts(&built), reused, "{built_set} {rule} {set}");
         }
         std::env::remove_var("AOE_TEST_KEY");
     }
