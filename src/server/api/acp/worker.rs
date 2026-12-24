@@ -868,6 +868,11 @@ async fn publish_unreadable_config(
     };
     tracing::warn!(target: "http.api.acp", session = %instance.id,
         "sandbox container ensure failed: {error:#}");
+    if state.acp_supervisor.worker_state(&instance.id).await
+        != crate::daemon::AcpWorkerState::Absent
+    {
+        return;
+    }
     publish_startup_error_with_cause_if_current(
         state,
         &instance.id,

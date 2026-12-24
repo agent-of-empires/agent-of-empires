@@ -1076,6 +1076,7 @@ mod tests {
         );
         tick.run(&state).await;
         assert!(tick.parked.contains(&id));
+        assert_eq!(test_fixtures::startup_errors(&state, &id), 1, "park notice");
 
         restart_fixture(state.clone(), &id).await;
         assert_eq!(
@@ -1867,8 +1868,8 @@ mod tests {
                 .into();
             }
             let newest = || {
-                let (message, got) =
-                    test_fixtures::newest_startup_error(&state, id).unwrap_or_default();
+                let (message, _, got) =
+                    (state.acp_event_store.unassigned_startup_error(id)).unwrap_or_default();
                 let got = serde_json::to_value(got).unwrap();
                 let named = message.contains(path) && message.contains("Permission denied");
                 (!(named && got == cause)).then(|| format!("{message:?} cause {got}"))

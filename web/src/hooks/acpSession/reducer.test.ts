@@ -8,6 +8,7 @@ import {
   type ActivityRow,
   type Approval,
   type Elicitation,
+  type StartupCause,
 } from "../../lib/acpTypes";
 import type { ServerQueuedPrompt } from "../../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./reducer";
@@ -600,16 +601,17 @@ describe("a diagnosed startup cause", () => {
     );
   });
 
-  const unreadable = {
+  const unreadable: StartupCause = {
     kind: "sandbox_config_unreadable",
     path: "/sandbox/s-1/.claude",
     repair: "sudo chown -R 1000:1000 /sandbox/s-1/.claude",
   };
-  const published = frame(2, { AgentStartupError: { message: "denied", cause: unreadable as never } });
+  const published = (seq: number) => frame(seq, { AgentStartupError: { message: "denied", cause: unreadable } });
   const answered: Action = { kind: "restart_failed", epoch: 1, message: "Server returned 500." };
   it.each<[string, Action[]]>([
-    ["event, then the 500", [published, answered]],
-    ["500, then the event", [answered, published]],
+    ["event, then the 500", [published(2), answered]],
+    ["500, then the event", [answered, published(2)]],
+    ["two events, then the 500", [published(2), published(3), answered]],
   ])("keeps a Retry's unreadable config cause, with no sent message stopped: %s", (_label, actions) => {
     const state = run(empty(), failed(1), retry, ...actions);
     expect(state.startupCause).toEqual(unreadable);

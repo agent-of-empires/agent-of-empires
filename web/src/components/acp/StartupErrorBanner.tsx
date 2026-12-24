@@ -24,6 +24,8 @@ const RETRY = (
 
 // Matches STOP_FENCE_MESSAGE in src/server/acp_reconciler/mod.rs
 const STOP_FENCE = /\(aoe acp stop\)/;
+// Matches the context in src/server/acp_sandbox.rs. What follows is the runtime's text, which can say "login".
+const SANDBOX_START = /ensuring sandbox container/;
 
 /** The Daemon's repair line; a cause stored before it carried one names core's copy. */
 const repairCommand = (adapter: string, repair?: string) => repair ?? `aoe acp doctor --fix --adapter @aoe:${adapter}`;
@@ -108,7 +110,7 @@ function specificRemediation(
       </>
     );
   }
-  if (/authentic|login|api[_ -]?key/i.test(message)) {
+  if (!SANDBOX_START.test(message) && /authentic|login|api[_ -]?key/i.test(message)) {
     const steps = signInSteps(sandboxed === undefined ? null : profile.sign_in, name, sandboxed === true);
     // Retry respawns the Agent, which reads a new sign-in.
     return (

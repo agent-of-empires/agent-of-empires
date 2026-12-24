@@ -1725,9 +1725,12 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     const cause = event.AgentStartupError.cause;
     // A kind from a newer Daemon reads as none, as an old client would see it.
     next.startupCause = cause && STARTUP_CAUSE_KINDS.includes(cause.kind) ? cause : null;
-    // A diagnosed cause doesn't compare errors; an unreadable config keeps it so the late 500 isn't a failed restart.
-    const keepsRetried = !next.startupCause || next.startupCause.kind === "sandbox_config_unreadable";
-    const retried = state.restartInFlight && keepsRetried ? state.retriedError : null;
+    // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error. An unreadable
+    // config is also published before the Retry's 500, which must still find the error it retried.
+    const retried =
+      next.startupCause?.kind === "sandbox_config_unreadable" || (state.restartInFlight && !next.startupCause)
+        ? state.retriedError
+        : null;
     endRestart(next);
     next.retriedError = retried;
     next.restartFailedStart = state.restartInFlight && state.retriedError === null;

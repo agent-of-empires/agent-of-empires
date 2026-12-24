@@ -1092,6 +1092,9 @@ mod tests {
             }
             let leaked = |m: &String| m.contains("authentication required");
             assert!(!messages.iter().any(leaked), "{case}: {messages:?}");
+            if prepare == "pull" {
+                assert!(messages[0].ends_with("couldn't pull image alpine:latest"));
+            }
             // A parked launch goes on past its preparation, which other tests cover.
             let errors = messages
                 .iter()

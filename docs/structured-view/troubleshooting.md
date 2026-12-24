@@ -75,6 +75,7 @@ Some adapters finish a turn, stream the final message and end-of-turn usage, but
 - Check the connection chrome at the top of the view for reconnect status.
 - A new session whose agent hasn't started after 30 seconds offers **Restart** on its startup line, which replaces the start in progress. A message you sent while it was starting is delivered once after Restart. If the replacement fails to start, that message is stopped; send it again once the agent is ready.
 - A repeatedly-failing worker is parked with a red "session parked" banner: retry from the dashboard or run `aoe acp restart <session>`.
+- A banner that says AoE can't open a folder is a permission problem, not a connector one. A sandbox container runs as root and can leave folders only root can open. Run the `chown` command the banner shows, then retry.
   `aoe acp restart` rejects a blank `AOE_DAEMON_URL` instead of selecting the local
   Daemon. Unset the variable to use the local Daemon.
 
