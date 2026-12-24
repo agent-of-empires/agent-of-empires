@@ -61,6 +61,13 @@ export function historyWindowStart(rows: readonly ActivityRow[], visibleRows: nu
   return snapBackToSubagentParent(rows, start);
 }
 
+/** `visibleRows` for one "Load earlier": a single step inside a long turn would snap forward to `start` again. */
+export function growHistoryWindow(rows: readonly ActivityRow[], visibleRows: number, start: number): number {
+  let grown = visibleRows + HISTORY_WINDOW_STEP;
+  while (grown < rows.length && historyWindowStart(rows, grown) >= start) grown += HISTORY_WINDOW_STEP;
+  return grown;
+}
+
 /** The fold pins to the last `/clear`; the message tree, runtime key, and banner all measure from here. */
 export function lastClearIndex(rows: readonly ActivityRow[]): number {
   for (let i = rows.length - 1; i >= 0; i -= 1) {
