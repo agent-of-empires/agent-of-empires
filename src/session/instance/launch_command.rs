@@ -1433,9 +1433,10 @@ impl Instance {
             );
         }
         self.absorb_published_prime_session(publication);
-        self.planned_launch = Some(prepared.plan);
-        let mut refreshed =
-            self.prepare_launch_command_in(stores, prepared.expected_conversation)?;
+        let expected = prepared.expected_conversation;
+        let mut refreshed = self.with_launch_plan(prepared.plan, |this| {
+            this.prepare_launch_command_in(stores, expected)
+        })?;
         refreshed.require_conversation_publication |= prepared.require_conversation_publication;
         refreshed.expected_prior_omp_generation = prepared.expected_prior_omp_generation;
         Ok(refreshed)

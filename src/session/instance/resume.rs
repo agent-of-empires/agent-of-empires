@@ -1081,12 +1081,12 @@ impl Instance {
             self.preflight_resume_launch()
         };
         if let Err(error) = preflight {
+            self.launch_plan = outer;
             if preflight_owned_fresh && retired.is_none() {
                 self.restore_capture_after_refused_revival(storage, generation, prior);
             } else {
                 self.adopt_conversation_state(prior);
             }
-            self.launch_plan = outer;
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
