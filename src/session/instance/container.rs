@@ -738,8 +738,7 @@ impl Instance {
                 // mounts only the store, whose copy the come-up no longer
                 // refreshes; or with other provider grants.
                 recreate = container.shared_credential_mounts_match(&config)? == Some(false)
-                    || container.provider_binding_matches(&config.provider_binding.accepted)?
-                        == Some(false);
+                    || container.provider_binding_matches(&config.provider_binding)? == Some(false);
                 if recreate {
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
@@ -968,7 +967,7 @@ impl Instance {
             sandbox,
             &config.profile.session,
         )?;
-        Ok(container.provider_binding_matches(&binding.accepted)? == Some(false))
+        Ok(container.provider_binding_matches(&binding)? == Some(false))
     }
 
     fn container_agent_identity(&self) -> Result<String> {
@@ -2304,9 +2303,10 @@ mod tests {
             // A launch of the outgoing agent refuses the container built for the target.
             inst.forget_switch_admission(target);
             let outgoing = inst.build_container_config_for_test().unwrap();
-            let accepted = &outgoing.provider_binding.accepted;
             assert!(
-                !accepted.contains(&config.provider_binding.label),
+                !outgoing
+                    .provider_binding
+                    .accepts(&config.provider_binding.label),
                 "{stored} -> {target}"
             );
         }
@@ -2333,7 +2333,9 @@ mod tests {
             set_flag(flag);
             let accepted = inst.build_container_config_for_test().unwrap();
             set_flag(false);
-            (accepted.provider_binding.accepted).contains(&built.provider_binding.label)
+            accepted
+                .provider_binding
+                .accepts(&built.provider_binding.label)
         };
         for (stored, target, built_flag, flag, kept) in [
             ("codex", "claude", true, true, false),

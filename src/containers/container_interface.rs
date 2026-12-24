@@ -186,12 +186,25 @@ pub struct RunPolicy {
     pub extra_run_args: Vec<String>,
 }
 
-/// The provider grant a container is labelled with, and the labels a container of the same
+/// The provider grant a container is labelled with, and which labels a container of the same
 /// selection may carry to be reused.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderBinding {
+    /// `{declared}.{applied}`: digests of what the provider in effect declares and of what a
+    /// build applies under the host's environment now.
     pub label: String,
+    /// Declared digests a launch of the same agent reuses; empty on a switch.
     pub accepted: Vec<String>,
+}
+
+impl ProviderBinding {
+    /// Whether a container labelled `label` may serve this selection: it holds what a build
+    /// applies now, or its declared digest is accepted.
+    pub fn accepts(&self, label: &str) -> bool {
+        let (declared, applied) = label.split_once('.').unwrap_or((label, ""));
+        self.label.split_once('.').map(|(_, own)| own) == Some(applied)
+            || self.accepted.iter().any(|accepted| accepted == declared)
+    }
 }
 
 #[derive(Default)]

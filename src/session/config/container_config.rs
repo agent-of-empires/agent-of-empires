@@ -2948,7 +2948,7 @@ impl<'a> ContainerAgentSelection<'a> {
             home,
             crate::containers::get_container_runtime().supports_read_only_volumes(),
         );
-        let binding = provider_binding(&providers, pick, self.agent_switch);
+        let binding = provider_binding(&providers, pick, self.agent_switch, home);
         ProviderGrant {
             providers,
             mounts,
@@ -2975,53 +2975,66 @@ pub(crate) fn container_provider_binding(
         .binding)
 }
 
-/// What a container takes from its agent's providers: a digest of the configuration the
-/// provider in effect applies (routing flags when picked, forwarded names, declared mounts),
-/// or `none` when that is empty, so two providers that apply the same thing share a label. A
-/// launch of the same agent reuses a container with any label it could get under any host
-/// environment: the picked provider's alone, else `none` or that of a provider a host
-/// variable activates, so a daemon restarted under another environment keeps its container.
-/// A `switch` to another agent reuses only the label a build gets now, so the target never
-/// runs with more or fewer grants than its own. The agent's name is left out: an alias
-/// reaches the same grants under another name.
+/// What a container takes from its agent's providers: digests of the configuration the
+/// provider in effect declares and of what a build applies now (routing flags when picked,
+/// forwarded names the host sets, mounts whose file exists), each `none` when empty, so two
+/// providers that apply the same thing share a label. A container holding what a build applies
+/// now is always reused. A launch of the same agent also reuses one with any declared digest
+/// it could get under any host environment: the picked provider's alone, else `none` or that
+/// of a provider a host variable activates, so a daemon restarted under another environment
+/// keeps its container. A `switch` to another agent reuses only the applied configuration, so
+/// the target never runs with more or fewer grants than its own. The agent's name is left out:
+/// an alias reaches the same grants under another name.
 fn provider_binding(
     providers: &[aoe_plugin_api::agent_integration::AgentProvider],
     pick: Option<&str>,
     switch: bool,
+    home: &Path,
 ) -> crate::containers::container_interface::ProviderBinding {
     use sha2::{Digest, Sha256};
-    let digest = |p: &aoe_plugin_api::agent_integration::AgentProvider, picked: bool| -> String {
+    let digest = |p: &aoe_plugin_api::agent_integration::AgentProvider,
+                  picked: bool,
+                  applied: bool|
+     -> String {
         let routing = if picked {
             p.env.clone()
         } else {
             Default::default()
         };
-        let forward: std::collections::BTreeSet<_> = p.forward.iter().collect();
+        // The routing flags claim a key before its forward does.
+        let forward: std::collections::BTreeSet<_> = p
+            .forward
+            .iter()
+            .filter(|key| !applied || (!routing.contains_key(*key) && std::env::var(key).is_ok()))
+            .collect();
         let mounts: std::collections::BTreeSet<_> = p
             .mounts
             .iter()
+            .filter(|m| !applied || provider_mount_source(m, home).is_some())
             .map(|m| (&m.host_path_env, &m.host_path, &m.container_path))
             .collect();
         if routing.is_empty() && forward.is_empty() && mounts.is_empty() {
             return "none".to_string();
         }
-        let applied = serde_json::to_vec(&(routing, forward, mounts)).expect("grants serialize");
-        Sha256::digest(applied)
+        let grants = serde_json::to_vec(&(routing, forward, mounts)).expect("grants serialize");
+        Sha256::digest(grants)
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
     };
-    let label = crate::session::environment::effective_provider(providers, pick)
-        .map_or_else(|| "none".to_string(), |(p, picked)| digest(p, picked));
+    let label = crate::session::environment::effective_provider(providers, pick).map_or_else(
+        || "none.none".to_string(),
+        |(p, picked)| format!("{}.{}", digest(p, picked, false), digest(p, picked, true)),
+    );
     let accepted = match pick.and_then(|pick| providers.iter().find(|p| p.id == pick)) {
-        _ if switch => vec![label.clone()],
-        Some(picked) => vec![digest(picked, true)],
+        _ if switch => Vec::new(),
+        Some(picked) => vec![digest(picked, true, false)],
         None => std::iter::once("none".to_string())
             .chain(
                 providers
                     .iter()
                     .filter(|p| p.active_when.is_some())
-                    .map(|p| digest(p, false)),
+                    .map(|p| digest(p, false, false)),
             )
             .collect(),
     };
@@ -3348,20 +3361,15 @@ pub(crate) fn provider_mounts(
 ) -> Vec<VolumeMount> {
     let mut volumes = Vec::new();
     for mount in provider.map_or(&[][..], |provider| &provider.mounts) {
-        let from_env = mount
-            .host_path_env
-            .as_deref()
-            .and_then(|key| Some((key, std::env::var(key).ok()?)));
-        let host_path = match from_env {
-            Some((_, path)) if Path::new(&path).is_file() => PathBuf::from(path),
-            Some((key, _)) => {
+        let Some(host_path) = provider_mount_source(mount, home) else {
+            if let Some(key) = mount
+                .host_path_env
+                .as_deref()
+                .filter(|key| std::env::var(key).is_ok())
+            {
                 tracing::warn!(target: "session.profile", key, "credential file named by the variable does not exist; not mounting it");
-                continue;
             }
-            None => match mount.host_path.as_deref().map(|rel| home.join(rel)) {
-                Some(path) if path.is_file() => path,
-                _ => continue,
-            },
+            continue;
         };
         volumes.push(VolumeMount {
             host_path: host_path.to_string_lossy().to_string(),
@@ -3370,6 +3378,19 @@ pub(crate) fn provider_mounts(
         });
     }
     volumes
+}
+
+/// The host file `mount` reads now: the one its variable names when set, else `host_path`
+/// under `home`; `None` when that file is missing.
+fn provider_mount_source(
+    mount: &aoe_plugin_api::agent_integration::AgentProviderMount,
+    home: &Path,
+) -> Option<PathBuf> {
+    match mount.host_path_env.as_deref().map(std::env::var) {
+        Some(Ok(path)) => Some(PathBuf::from(path)),
+        _ => mount.host_path.as_deref().map(|rel| home.join(rel)),
+    }
+    .filter(|path| path.is_file())
 }
 
 /// The active plugin declaration that runs `tool` in a sandbox when no built-in or
@@ -8689,11 +8710,11 @@ volume_ignores = ["target", "node_modules"]
 
             let project_dir = TempDir::new().unwrap();
             let config = run_build_for_vertex_test(tool, None, provider, project_dir.path());
-            let accepted = bindings
+            let first = bindings
                 .entry((provider, tool))
-                .or_insert(config.provider_binding.accepted.clone());
-            assert_eq!(*accepted, config.provider_binding.accepted, "{label}");
-            assert!(accepted.contains(&config.provider_binding.label), "{label}");
+                .or_insert(config.provider_binding.clone());
+            assert_eq!(first.accepted, config.provider_binding.accepted, "{label}");
+            assert!(first.accepts(&config.provider_binding.label), "{label}");
             let mount = config.volumes.iter().find(|v| v.container_path == TARGET);
             assert_eq!(mount.is_some(), mounted, "{label}");
             if let Some(mount) = mount {
@@ -8733,36 +8754,31 @@ volume_ignores = ["target", "node_modules"]
         // Without a pick, a launch of the same agent reuses a container granted nothing or
         // anything it can get; one holding a grant serves only a selection that can get it,
         // under the same plugin.
-        let nothing = provider_binding(providers, None, false);
-        assert_eq!(nothing.label, "none");
-        assert!(provider_binding(&[], None, false)
-            .accepted
-            .contains(&nothing.label));
+        let home = temp_home.path();
+        let nothing = provider_binding(providers, None, false, home);
+        assert_eq!(nothing.label, "none.none");
+        assert!(provider_binding(&[], None, false, home).accepts(&nothing.label));
         std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1");
-        let activated = provider_binding(providers, None, false).label;
+        let activated = provider_binding(providers, None, false, home).label;
         std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
-        let picked = provider_binding(providers, Some("vertex"), false).label;
-        assert!(nothing.accepted.contains(&activated));
+        let picked = provider_binding(providers, Some("vertex"), false, home).label;
+        assert!(nothing.accepts(&activated));
         // A grant change replaces the container either way: Claude's Vertex grant to Codex,
         // and Codex's empty grant to Claude picking Vertex.
-        assert!(!provider_binding(&[], None, false)
-            .accepted
-            .contains(&activated));
-        let vertex_pick = provider_binding(providers, Some("vertex"), false).accepted;
-        assert!(!vertex_pick.contains(&nothing.label));
-        assert!(!nothing.accepted.contains(&picked));
+        assert!(!provider_binding(&[], None, false, home).accepts(&activated));
+        let vertex_pick = provider_binding(providers, Some("vertex"), false, home);
+        assert!(!vertex_pick.accepts(&nothing.label));
+        assert!(!nothing.accepts(&picked));
         let mut withdrawn = providers.to_vec();
         withdrawn.iter_mut().for_each(|p| p.mounts.clear());
-        assert!(!provider_binding(&withdrawn, None, false)
-            .accepted
-            .contains(&activated));
+        assert!(!provider_binding(&withdrawn, None, false, home).accepts(&activated));
         let mut rerouted = providers.to_vec();
         let vertex = rerouted.iter_mut().find(|p| p.id == "vertex").unwrap();
         vertex
             .env
             .insert("CLOUD_ML_REGION".to_string(), "eu".to_string());
         assert_ne!(
-            provider_binding(&rerouted, Some("vertex"), false).label,
+            provider_binding(&rerouted, Some("vertex"), false, home).label,
             picked
         );
 
@@ -8776,23 +8792,64 @@ volume_ignores = ["target", "node_modules"]
         plain.mounts.clear();
         std::env::set_var("AOE_TEST_PLAIN_ACTIVE", "1");
         for switch in [true, false] {
-            let binding = provider_binding(std::slice::from_ref(&plain), None, switch);
-            assert_eq!(binding.label, "none");
-            assert!(binding.accepted.contains(&nothing.label), "switch {switch}");
+            let binding = provider_binding(std::slice::from_ref(&plain), None, switch, home);
+            assert_eq!(binding.label, "none.none");
+            assert!(binding.accepts(&nothing.label), "switch {switch}");
         }
+        // A forwarded variable the host leaves unset is not applied.
         let mut forwarding = plain.clone();
         forwarding.forward = vec!["AOE_TEST_KEY".to_string()];
-        let forwarded = provider_binding(std::slice::from_ref(&forwarding), None, true);
+        let unset = provider_binding(std::slice::from_ref(&forwarding), None, true, home);
+        assert!(unset.accepts(&nothing.label));
+        std::env::set_var("AOE_TEST_KEY", "1");
+        let forwarded = provider_binding(std::slice::from_ref(&forwarding), None, true, home);
         std::env::remove_var("AOE_TEST_PLAIN_ACTIVE");
-        assert!(!forwarded.accepted.contains(&nothing.label));
+        assert!(!forwarded.accepts(&nothing.label));
         // Picked, `other` also writes its routing flags; without them it applies the same.
         let mut other = forwarding.clone();
         other.id = "other".to_string();
-        let routed = provider_binding(std::slice::from_ref(&other), Some("other"), true);
+        let routed = provider_binding(std::slice::from_ref(&other), Some("other"), true, home);
         assert_ne!(routed.label, forwarded.label);
         other.env.clear();
-        let unrouted = provider_binding(&[other], Some("other"), true);
+        let unrouted = provider_binding(std::slice::from_ref(&other), Some("other"), true, home);
         assert_eq!(unrouted.label, forwarded.label);
+
+        // A switch compares the mounts a build applies now, not those declared; a launch of
+        // the same agent keeps the container whether the file is there or not.
+        let no_file = TempDir::new().unwrap();
+        let mut mounting = other.clone();
+        mounting.mounts = providers
+            .iter()
+            .find(|p| p.id == "vertex")
+            .unwrap()
+            .mounts
+            .clone();
+        let label = |p: &aoe_plugin_api::agent_integration::AgentProvider, home: &Path| {
+            provider_binding(std::slice::from_ref(p), Some("other"), true, home).label
+        };
+        // (built for, built home, target, target home, reused on a switch)
+        for (built, built_home, target, target_home, reused) in [
+            (&other, no_file.path(), &mounting, no_file.path(), true),
+            (&mounting, home, &mounting, no_file.path(), false),
+            (&mounting, no_file.path(), &mounting, home, false),
+            (&mounting, home, &mounting, home, true),
+        ] {
+            let built = label(built, built_home);
+            for switch in [true, false] {
+                let binding = provider_binding(
+                    std::slice::from_ref(target),
+                    Some("other"),
+                    switch,
+                    target_home,
+                );
+                assert_eq!(
+                    binding.accepts(&built),
+                    reused || !switch,
+                    "{built} {switch}"
+                );
+            }
+        }
+        std::env::remove_var("AOE_TEST_KEY");
     }
 
     // --- named_volume_for tests ---

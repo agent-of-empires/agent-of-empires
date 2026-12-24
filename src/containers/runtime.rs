@@ -823,12 +823,12 @@ impl ContainerRuntime {
     pub fn provider_binding_matches(
         &self,
         name: &str,
-        accepted: &[String],
+        binding: &crate::containers::container_interface::ProviderBinding,
     ) -> Result<Option<bool>> {
         self.label_matches(
             name,
             crate::containers::container_interface::PROVIDER_BINDING_LABEL,
-            |value| value.is_none_or(|value| accepted.iter().any(|label| label == value)),
+            |value| value.is_none_or(|value| binding.accepts(value)),
         )
     }
 
