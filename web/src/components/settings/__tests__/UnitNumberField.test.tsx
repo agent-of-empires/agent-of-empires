@@ -26,12 +26,27 @@ describe("number units", () => {
   });
 });
 
-describe("one draft for the number and its unit", () => {
+describe("one edit for the number, its unit and its 0", () => {
   const field = (value: number, onChange = vi.fn(), max?: number) => {
     const view = render(
-      <UnitNumberField label="Wait" value={value} onChange={onChange} row={ROW} unit="minutes" max={max} />,
+      <UnitNumberField
+        label="Wait"
+        value={value}
+        onChange={onChange}
+        row={ROW}
+        unit="minutes"
+        max={max}
+        zero="forever"
+        fill={43200}
+      />,
     );
-    return { onChange, view, box: screen.getByRole("spinbutton"), picker: screen.getByLabelText("Wait unit") };
+    return {
+      onChange,
+      view,
+      box: screen.getByRole("spinbutton"),
+      picker: screen.getByLabelText("Wait unit"),
+      toggle: screen.getByRole("switch"),
+    };
   };
 
   it.each<[string, number, (f: ReturnType<typeof field>) => void, number]>([
@@ -59,10 +74,71 @@ describe("one draft for the number and its unit", () => {
       },
       45,
     ],
-  ])("%s saves once, when the pair is done", (_, value, steps, saved) => {
+    // 30 days: pick min, leave. An untouched number converts, so the policy is unchanged.
+    [
+      "pick only, leave",
+      43200,
+      ({ box, picker }) => {
+        fireEvent.change(picker, { target: { value: "1" } });
+        expect((box as HTMLInputElement).value).toBe("43200");
+        fireEvent.focusOut(picker, { relatedTarget: null });
+      },
+      null,
+    ],
+    // 30 days: type 5, click Keep forever. The typed amount never reaches the Daemon.
+    [
+      "type, then Keep forever",
+      43200,
+      ({ box, toggle }) => {
+        fireEvent.change(box, { target: { value: "5" } });
+        fireEvent.focusOut(box, { relatedTarget: toggle });
+        fireEvent.click(toggle);
+      },
+      0,
+    ],
+  ])("%s saves once, when the edit is done", (_, value, steps, saved) => {
     const f = field(value);
     steps(f);
-    expect(f.onChange.mock.calls).toEqual([[saved]]);
+    expect(f.onChange.mock.calls).toEqual(saved === null ? [] : [[saved]]);
+  });
+
+  it("leaving Keep forever opens the box on the fill and saves it only when the edit is done", () => {
+    const onChange = vi.fn();
+    render(
+      <UnitNumberField
+        label="Wait"
+        value={0}
+        onChange={onChange}
+        row={ROW}
+        unit="minutes"
+        zero="forever"
+        fill={43200}
+      />,
+    );
+    const toggle = screen.getByRole("switch");
+    fireEvent.click(toggle);
+    const box = screen.getByRole("spinbutton");
+    expect([(box as HTMLInputElement).value, document.activeElement === box, onChange.mock.calls]).toEqual([
+      "30",
+      true,
+      [],
+    ]);
+    fireEvent.click(toggle); // back to Keep forever: nothing was saved, nothing is
+    fireEvent.click(toggle);
+    fireEvent.focusOut(screen.getByRole("spinbutton"), { relatedTarget: null });
+    expect(onChange.mock.calls).toEqual([[43200]]);
+  });
+
+  it("drops a draft when the saved value becomes 0", () => {
+    const f = field(60);
+    fireEvent.change(f.box, { target: { value: "2" } });
+    const at = (value: number) =>
+      f.view.rerender(
+        <UnitNumberField label="Wait" value={value} onChange={f.onChange} row={ROW} unit="minutes" zero="forever" />,
+      );
+    at(0);
+    at(180);
+    expect((screen.getByRole("spinbutton") as HTMLInputElement).value).toBe("3");
   });
 
   it("keeps a typed number and its unit when the saved value changes under it", () => {
@@ -73,8 +149,9 @@ describe("one draft for the number and its unit", () => {
     expect(f.onChange.mock.calls).toEqual([[180]]);
   });
 
-  it("saves no pair outside the range, and goes back to the saved value", () => {
+  it("saves no typed amount outside the range, and goes back to the saved value", () => {
     const f = field(10, vi.fn(), 600);
+    fireEvent.change(f.box, { target: { value: "1" } });
     fireEvent.change(f.picker, { target: { value: "1440" } });
     fireEvent.focusOut(f.picker, { relatedTarget: null });
     expect(f.onChange).not.toHaveBeenCalled();
@@ -88,7 +165,7 @@ describe("what a 0 means", () => {
     ["off", 60, true, 0],
     ["unlimited", 0, true, 3600], // a named 0: the switch is on at 0, and leaving it fills in
     ["default", 4096, false, 0],
-  ])("%s at %d: switch %s, a click saves %d", (zero, value, on, saved) => {
+  ])("%s at %d: switch %s, a click and leaving save %d", (zero, value, on, saved) => {
     const onChange = vi.fn();
     render(
       <UnitNumberField label="L" value={value} onChange={onChange} row={ROW} unit="tasks" zero={zero} fill={3600} />,
@@ -97,7 +174,8 @@ describe("what a 0 means", () => {
     const toggle = screen.getByRole("switch");
     expect(toggle.getAttribute("aria-checked")).toBe(String(on));
     fireEvent.click(toggle);
-    expect(onChange).toHaveBeenCalledWith(saved);
+    fireEvent.focusOut(toggle, { relatedTarget: null });
+    expect(onChange.mock.calls).toEqual([[saved]]);
   });
 
   it("names a named switch by its setting, and at 0 the row's label points at it", () => {

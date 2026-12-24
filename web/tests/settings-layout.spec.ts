@@ -353,7 +353,38 @@ for (const width of [375, 1280]) {
         expect(control.y, key).toBeGreaterThanOrEqual(label.y + label.height - 1);
       else expect(control.y, key).toBeLessThan(label.y + label.height);
       const input = r.getByRole("spinbutton");
-      if (await input.count()) expect((await box(input)).width, key).toBeGreaterThanOrEqual(60);
+      if (await input.count()) {
+        expect((await box(input)).width, key).toBeGreaterThanOrEqual(60);
+        // Five digits fit: picking minutes on 30 days shows 43200.
+        // A span, not a canvas: the shorthand font is empty once tabular-nums is set.
+        const room = await input.evaluate((el: HTMLInputElement) => {
+          const css = getComputedStyle(el);
+          const probe = document.createElement("span");
+          for (const k of ["fontFamily", "fontSize", "fontWeight", "fontVariantNumeric", "letterSpacing"] as const)
+            probe.style[k] = css[k];
+          probe.style.position = "absolute";
+          probe.textContent = "43200";
+          document.body.append(probe);
+          const text = probe.getBoundingClientRect().width;
+          probe.remove();
+          return el.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight) - text;
+        });
+        expect(room, key).toBeGreaterThanOrEqual(0);
+      }
+      // The unit picker fits its longest unit, with room on the right for the native arrow.
+      const picker = r.locator("select");
+      if (await picker.count()) {
+        const fit = await picker.evaluate((el: HTMLSelectElement) => {
+          const css = getComputedStyle(el);
+          const ctx = document.createElement("canvas").getContext("2d")!;
+          ctx.font = css.font;
+          const words = Math.max(...Array.from(el.options, (o) => ctx.measureText(o.text).width));
+          const [left, right] = [parseFloat(css.paddingLeft), parseFloat(css.paddingRight)];
+          return { room: el.clientWidth - left - right - words, right };
+        });
+        expect(fit.room, key).toBeGreaterThanOrEqual(0);
+        expect(fit.right, key).toBeGreaterThanOrEqual(24);
+      }
       edges.push(Math.round(control.x + control.width));
     }
     expect(new Set(edges).size, edges.join(",")).toBe(1);
