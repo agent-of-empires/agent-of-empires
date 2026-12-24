@@ -210,7 +210,7 @@ export function SingleRowMenuItems({
   unreadEnabled: boolean;
   actions: SingleRowActions;
   offerFor: (session: SessionResponse) => Surface;
-  deviceLocalFor: (session: SessionResponse) => boolean;
+  deviceLocalFor: (session: SessionResponse) => boolean | undefined;
   /** Plugin-contributed items, placed above Move to Trash…. */
   extraItems?: React.ReactNode;
   /** Closes the menu after a link item is picked. */

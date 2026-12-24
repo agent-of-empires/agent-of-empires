@@ -174,8 +174,13 @@ export function SessionActionsMenu({
     const resolved = resolveSurface(menuDocument(session).document, surfacePreference, sessionRuntime(session));
     return switchOffer(resolved);
   };
-  const deviceLocalFor = (session: SessionResponse): boolean =>
-    surfaceSwitchIsDeviceLocal(session, menuDocument(session).document, offerFor(session));
+  const deviceLocalFor = (session: SessionResponse): boolean | undefined => {
+    const { known, document } = menuDocument(session);
+    // An unknown menu document carries no advertised expectation, so a later click-time read
+    // cannot be declared stale against it.
+    if (!known) return undefined;
+    return surfaceSwitchIsDeviceLocal(session, document, offerFor(session));
+  };
   const switchViewTargets = [
     ...model.actionTargets.switchView.filter((session) => {
       if (sessionRuntime(session) !== "terminal") return true;
@@ -360,7 +365,7 @@ function buildRowActions(
   setMcpSession: (session: SessionResponse) => void,
   openAttach: () => void,
   offerFor: (session: SessionResponse) => Surface,
-  deviceLocalFor: (session: SessionResponse) => boolean,
+  deviceLocalFor: (session: SessionResponse) => boolean | undefined,
 ): Omit<SingleRowActions, "rename" | "notify"> {
   const after = (fn: () => unknown) => () => {
     closeMenu();

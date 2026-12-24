@@ -2632,8 +2632,9 @@ function AppContent({
       if (!(sessionRuntime(s) === "terminal" && deviceSurface.read === "pending")) {
         const offer = switchOffer(surface);
         const deviceLocal = surfaceSwitchIsDeviceLocal(s, deviceSurface.document, offer);
-        // Archived or trashed rows cannot be converted; the Daemon refuses them.
-        const archivedConversion = (s.archived_at || s.trashed_at) && !deviceLocal;
+        // Archived rows keep the no-launch Worker-to-Terminal conversion; trashed rows and
+        // archived Pane-to-Worker conversions stay blocked, since the Daemon refuses them.
+        const archivedConversion = !deviceLocal && (s.trashed_at || (s.archived_at && offer !== "terminal"));
         // A Terminal conversion needs the terminal capability; a writable CityHall client has none.
         if (!archivedConversion && !(offer === "terminal" && !deviceLocal && !caps.canUseTerminal)) {
           items.push({
