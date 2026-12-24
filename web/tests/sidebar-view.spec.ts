@@ -250,6 +250,18 @@ test.describe("shared sidebar view (#5896)", () => {
     expect(covered).toEqual([]);
   });
 
+  test("List options scrolls inside a window too short for it", async ({ page }) => {
+    await open(page);
+    await page.setViewportSize({ width: 1280, height: 360 });
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    const box = (await menu.boundingBox())!;
+    expect(box.y + box.height).toBeLessThanOrEqual(352);
+    expect(await menu.evaluate((m) => m.scrollHeight > m.clientHeight)).toBe(true);
+    await page.keyboard.press("End");
+    await expect(menu.locator(":focus")).toBeInViewport({ ratio: 1 });
+  });
+
   test("List options closes with the sidebar it opened from", async ({ page }) => {
     await open(page);
     await page.locator(TOGGLE).click();

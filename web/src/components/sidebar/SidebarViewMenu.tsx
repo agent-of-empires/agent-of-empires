@@ -97,10 +97,11 @@ export function SidebarViewMenu({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
   // Portalled and fixed, so neither the sidebar's scroll box nor its stacking context cuts it off, and clamped to
   // the window: 15rem can be wider than a narrow sidebar. Checked every frame while open, so it follows the trigger
-  // through a scroll, a resize or a banner above, and closes with the sidebar that hides it (Cmd/Ctrl+B).
+  // through a scroll, a resize or a banner above, and closes with the sidebar that hides it (Cmd/Ctrl+B). Its height
+  // stops at the window's bottom edge, so a long list scrolls inside it.
   useLayoutEffect(() => {
     const menu = menuRef.current;
     const anchor = anchorRef.current;
@@ -122,7 +123,8 @@ export function SidebarViewMenu({
         viewportHeight: window.innerHeight,
       });
       const top = a.bottom + 4;
-      setPos((p) => (p?.left === x && p.top === top ? p : { left: x, top }));
+      const maxHeight = Math.max(0, window.innerHeight - top - 8);
+      setPos((p) => (p?.left === x && p.top === top && p.maxHeight === maxHeight ? p : { left: x, top, maxHeight }));
       frame = requestAnimationFrame(place);
     };
     place();
@@ -182,7 +184,7 @@ export function SidebarViewMenu({
               }
               moveMenuFocus(e);
             }}
-            className="fixed z-50 w-60 max-h-[calc(100vh-8rem)]"
+            className="fixed z-50 w-60"
             style={pos ?? undefined}
           >
             {lockReason && (
