@@ -643,6 +643,48 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_sandboxed_claude_fork_is_refused_before_a_session_is_stored() -> anyhow::Result<()> {
+    let home = crate::session::test_support::isolate_app_dir();
+    let (_runtime, _calls) = crate::session::test_support::probing_container_runtime(home.path());
+    let project = tempfile::tempdir()?;
+    let mut parent = Instance::new("parent", project.path().to_str().unwrap());
+    parent.tool = "claude".into();
+    parent.agent_session_id = Some("parent-uuid".into());
+    parent.agent_session_binding = Some(qualified_parent_binding());
+    parent.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "img", "container_name": "parent",
+    }))?);
+    let state = crate::server::test_support::build_test_app_state(vec![parent.clone()]);
+    let storage = Storage::new(&state.served_profile(), state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(parent);
+        Ok(())
+    })?;
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let (status, _, body) = post_create_raw(
+        &state,
+        serde_json::json!({
+            "path": project.path(), "tool": "claude", "view": "terminal",
+            "sandbox": true, "fork_from": "parent-uuid",
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "fork_unsupported", "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("sandbox"),
+        "{body}"
+    );
+    assert_eq!(state.instances.read().await.len(), 1);
+    assert_eq!(storage.load()?.len(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {

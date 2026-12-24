@@ -571,6 +571,51 @@ mod tests {
         assert!(matches!(seed(false), Ok(ForkSeed::Terminal { .. })));
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_fork_into_a_sandbox_is_refused_unless_the_conversation_can_be_copied_there() {
+        use ConversationProvenance::{Observed, Unknown};
+        let home = crate::session::test_support::isolate_app_dir();
+        // The carry inspects the runtime for a sandboxed Claude child.
+        let _runtime = crate::session::test_support::failing_container_runtime(home.path());
+        let sandbox = serde_json::json!({"enabled": true, "image": "i", "container_name": "c"});
+        let unattributed = ConversationBinding::unknown("parent-uuid");
+        for (agent, sandboxed, mut parent, parent_agent, refused) in [
+            ("claude", true, bound(Observed), None, true),
+            ("codex", true, bound(Observed), None, true),
+            ("pi", true, bound(Observed), None, true),
+            ("opencode", true, bound(Observed), None, true),
+            ("omp", true, bound(Observed), None, true),
+            ("claude", true, unattributed, Some("claude"), true),
+            ("prime-agent", true, bound(Observed), None, false),
+            // Unqualified, so the carry leaves the host's Claude alone.
+            ("claude", false, bound(Unknown), None, false),
+        ] {
+            if let Some(execution) = parent.execution.as_mut() {
+                execution.agent = agent.into();
+            }
+            let mut child = crate::session::Instance::new("child", "/work");
+            child.tool = agent.into();
+            child.sandbox_info =
+                sandboxed.then(|| serde_json::from_value(sandbox.clone()).unwrap());
+            let session = Default::default();
+            let id = "child-uuid".into();
+            let result =
+                apply_terminal_fork_seed(&mut child, &session, "default", parent, id, parent_agent);
+            if refused {
+                let error = result.expect_err(agent).to_string();
+                assert!(
+                    error.contains("sandbox") && error.contains(agent),
+                    "{error}"
+                );
+                assert_eq!(child.resume_binding, None, "{agent}");
+            } else {
+                result.expect(agent);
+            }
+        }
+    }
+
     /// A printed remedy has to reach the shell as one command line, so both
     /// values are quoted. Tokenising it is what a shell hands to `execve`;
     /// that the CLI still accepts this command line is the e2e's property.
