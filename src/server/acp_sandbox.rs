@@ -66,8 +66,8 @@ impl LaunchExclusion {
     /// Takes back what [`Self::release_for_hook`] gave up, then re-validates the launch: the
     /// session may have been deleted, trashed or restarted while the guards were out, and
     /// another launch may have reserved, started or respawned its worker, which then owns
-    /// the container: that refuses this launch before it can discard anything. Does nothing
-    /// when the guards were not released.
+    /// the container: that supersedes this launch before it can discard anything. Does
+    /// nothing when the guards were not released.
     fn reacquire(&mut self, instance: &Instance, store: &NativeSessionStore) -> Result<()> {
         let Some(submission) = self.released else {
             return Ok(());
@@ -84,7 +84,7 @@ impl LaunchExclusion {
         if owner.is_some_and(|before| before != now)
             && matches!(now.1, WorkerPhase::Resuming | WorkerPhase::Running)
         {
-            return Err(crate::session::DestinationContainerDeferred.into());
+            return Err(crate::session::LifecycleReservationError::Superseded.into());
         }
         Ok(())
     }
@@ -205,8 +205,9 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             .sandbox_info
             .as_ref()
             .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
-        // A swap discards the container anyway: no hook runs to judge it. A hook run gives the
-        // guards up; taking them back refuses the launch if another one took the worker.
+        // A swap discards the container whatever the hook emits, so its run only has to pass
+        // the gate (below). A hook run gives the guards up; taking them back refuses the
+        // launch if another one took the worker.
         let rebind = !provider_swap
             && instance
                 .provider_binding_stale(&*store, &mut exclusion.before_start_hook(&store))?;
@@ -217,6 +218,9 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             .is_some();
         if worker_up && (provider_swap || rebind) {
             return Err(crate::session::DestinationContainerDeferred.into());
+        }
+        if provider_swap {
+            instance.resolve_before_discard(&*store, &mut exclusion.before_start_hook(&store))?;
         }
         instance.ensure_workspace_mount_is_project(&*store, provider_swap || rebind)?;
         reconcile_provider_container_with(&mut instance, &*store, rebind, |id| {
@@ -1190,8 +1194,9 @@ mod tests {
             .unwrap()
             .err()
             .expect("the replacement is refused");
-        assert!(
-            error.is::<crate::session::DestinationContainerDeferred>(),
+        assert_eq!(
+            error.downcast_ref::<crate::session::LifecycleReservationError>(),
+            Some(&crate::session::LifecycleReservationError::Superseded),
             "{error:#}"
         );
         assert!(old.join("layer").exists());

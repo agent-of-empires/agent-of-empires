@@ -1001,15 +1001,29 @@ impl Instance {
             return stale(self);
         }
         // The row's hook result (none after a Daemon restart) may not be the one a
-        // replacement comes up with, so a discard waits for that one. It may postdate the
-        // admission, so it is gated first, and kept fresh for the come-up after a discard.
+        // replacement comes up with, so a discard waits for that one.
         if !stale(self)? {
             return Ok(false);
         }
+        self.resolve_before_discard(store, run_hook)?;
+        stale(self)
+    }
+
+    /// Before a launch discards its container: resolves the `before_start` environment the
+    /// replacement comes up with, kept fresh for that come-up, and refuses it as the
+    /// admission would, so a refusal discards nothing. It may postdate the admission.
+    pub fn resolve_before_discard(
+        &mut self,
+        store: &dyn SessionStore,
+        run_hook: &mut impl BeforeStartHook,
+    ) -> Result<()> {
+        let config = store.launch_configuration(self.repo_config_path())?;
+        if config.profile.host_hooks.before_start.is_empty() {
+            return Ok(());
+        }
         let env =
             self.resolve_before_start_in_slot(&config, RESTART_RESOLUTION_MARGIN, run_hook)?;
-        self.gate_before_start_env(&config, env)?;
-        stale(self)
+        self.gate_before_start_env(&config, env)
     }
 
     fn container_agent_identity(&self) -> Result<String> {
