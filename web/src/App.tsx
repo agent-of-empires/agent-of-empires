@@ -1837,12 +1837,14 @@ function AppContent({
         if (latestIdentity !== identity || latestCapability !== capability) {
           identity = latestIdentity;
           capability = latestCapability;
+          await new Promise((resolve) => setTimeout(resolve, 25));
           continue;
         }
         // A surfaces document whose runtime disagrees with this row is a stale row (for example after
         // a conversion from another device); retry a few times, then report a recoverable error.
         const expectedRuntime = sessionRuntime(session) === "structured" ? "worker" : "pane";
         if (surfaces && surfaces.runtime !== expectedRuntime) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
           continue;
         }
         if (surfaces) {
@@ -1855,6 +1857,8 @@ function AppContent({
         return;
       }
       if (surfaces && surfaceSwitchIsDeviceLocal(session, surfaces, target)) {
+        // Another tab changed the shared preference while this read was in flight: keep that
+        // newer choice instead of overwriting it with this older action.
         if (readSurfacePreference() !== preferenceAtStart) return;
         publishSessionSurfaces(session, surfaces, capability);
         const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";

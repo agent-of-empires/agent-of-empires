@@ -130,7 +130,19 @@ export function SessionActionsMenu({
   useEffect(() => {
     if (menuSurfaceKey.length === 0) return;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]);
+    const timeoutSignal = AbortSignal.timeout(5_000);
+    // AbortSignal.any is unavailable on Safari < 17.4; fall back to a manual combination.
+    const signal =
+      typeof AbortSignal.any === "function"
+        ? AbortSignal.any([controller.signal, timeoutSignal])
+        : (() => {
+            const combined = new AbortController();
+            const abort = () => combined.abort();
+            if (controller.signal.aborted || timeoutSignal.aborted) combined.abort();
+            controller.signal.addEventListener("abort", abort, { once: true });
+            timeoutSignal.addEventListener("abort", abort, { once: true });
+            return combined.signal;
+          })();
     let active = true;
     for (const id of menuSurfaceKey.split("\u0000")) {
       void fetchSessionSurfaces(id, signal).then((document) => {
