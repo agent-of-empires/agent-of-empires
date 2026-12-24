@@ -1560,14 +1560,18 @@ fn stage_receipt_with(
         workspace_info.as_ref(),
     );
     let tool = receipt.tool.clone();
-    let declaration = match pinned.filter(|pinned| pinned.tool() == tool) {
-        Some(pinned) => std::borrow::Cow::Borrowed(pinned),
-        None => {
-            let command = stored_command(&receipt.retired_identity, &tool, config);
-            container_config::ContainerAgentSelection::new(&tool, command)
-                .declaration(&config.session)
-        }
-    };
+    let row = &receipt.retired_identity;
+    let declaration = receipt_declaration(&tool, row, config, pinned);
+    // A shared root another tool's receipt seeds still gives the row's own
+    // tool's roles that tool's declaration.
+    let active = pinned
+        .map(container_config::LaunchDeclaration::tool)
+        .or_else(|| row.get("tool").and_then(Value::as_str))
+        .filter(|active| *active != tool)
+        .map(|active| receipt_declaration(active, row, config, pinned));
+    let declarations: Vec<&container_config::LaunchDeclaration> = std::iter::once(&*declaration)
+        .chain(active.as_deref())
+        .collect();
     for part in &mut receipt.roots {
         if let Some(published) = &part.published {
             let certificate = owned_root(app, &receipt.instance, &part.root.path)?.context(
@@ -1582,7 +1586,7 @@ fn stage_receipt_with(
                 .retain(|role| !certificate.root.roles.contains(role));
             if !missing.roles.is_empty() {
                 container_config::extend_owned_content(
-                    &declaration,
+                    &declarations,
                     &missing,
                     home,
                     &config.session,
@@ -1621,7 +1625,7 @@ fn stage_receipt_with(
             anchor.remove_staged_dir(leaf)?;
             let stage = anchor.create_child(leaf)?;
             let carried = container_config::seed_content_stage(
-                &declaration,
+                &declarations,
                 &capability,
                 &part.root,
                 stage.path(),
@@ -1637,6 +1641,23 @@ fn stage_receipt_with(
     }
     receipt.phase = Phase::Staged;
     write_receipt(path, receipt)
+}
+
+/// The declaration `tool`'s rows seed with: the launch's `pinned` one when it
+/// was resolved for `tool`, else one read from `row`'s stored command.
+fn receipt_declaration<'a>(
+    tool: &'a str,
+    row: &'a Value,
+    config: &'a crate::session::Config,
+    pinned: Option<&'a container_config::LaunchDeclaration>,
+) -> std::borrow::Cow<'a, container_config::LaunchDeclaration> {
+    match pinned.filter(|pinned| pinned.tool() == tool) {
+        Some(pinned) => std::borrow::Cow::Borrowed(pinned),
+        None => {
+            container_config::ContainerAgentSelection::new(tool, stored_command(row, tool, config))
+                .declaration(&config.session)
+        }
+    }
 }
 
 /// Drop a stage that was built while a writer could still appear and return the
@@ -5156,6 +5177,64 @@ mod tests {
         );
         assert_eq!(fs::read(&resume).unwrap(), b"LATEST");
         assert!(root.join("settings.json").exists() && root.join("plugins/x").exists());
+    }
+
+    /// A prior tool that shares the active tool's root and sorts first seeds
+    /// the active role from the launch's planned declaration.
+    #[test]
+    #[serial_test::serial]
+    fn a_prior_tool_seeds_a_shared_root_with_the_planned_declaration() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let host = home.join(".claude");
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("settings.json"), "{}").unwrap();
+        fs::write(host.join("CLAUDE.md"), "bundled only").unwrap();
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 75\n\
+             capabilities = [\"session.integration\"]\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\nprovider_versions = [\">=0.1.0\"]\n\
+             [agent_integrations.launch]\n[[agent_integrations.sandbox_mounts]]\n\
+             host_dir = \".claude\"\ncontainer_dir = \".claude\"\ncopy_files = [\"settings.json\"]\n",
+        );
+        // `aaa` runs the native claude binary, so it shares claude's root.
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("aaa".into(), "claude".into());
+        })
+        .unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut instance = crate::session::Instance::new("shared", project.to_str().unwrap());
+        instance.tool = "claude".into();
+        let mut row = serde_json::to_value(&instance).unwrap();
+        row["sandbox_info"] =
+            serde_json::json!({"enabled": true, "image": "img", "container_name": "aoe-shared"});
+        row["prior_tool_session_ids"] = serde_json::json!({"aaa": {"agent_session_id": null}});
+        let registry = app.join("sessions.json");
+        fs::write(&registry, serde_json::to_vec(&vec![row]).unwrap()).unwrap();
+        let planned = container_config::LaunchDeclaration::for_instance(
+            &instance,
+            &crate::plugin::registry(),
+        );
+        let probes: ReconcileProbes<'_> = (&|_| Ok(false), &|_| Ok(true), &|_| Ok(Vec::new()));
+        reconcile_in_with(
+            &app,
+            &home,
+            Some(&instance.id),
+            true,
+            probes,
+            Some(&planned),
+        )
+        .unwrap();
+        let root = &instance_roots(&instance).unwrap()[0].path;
+        assert!(root.join("settings.json").exists() && !root.join("CLAUDE.md").exists());
     }
 
     #[test]

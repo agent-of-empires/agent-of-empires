@@ -1629,7 +1629,7 @@ enum ContentSeedMode {
 }
 
 pub(crate) fn seed_content_stage(
-    declaration: &LaunchDeclaration,
+    declarations: &[&LaunchDeclaration],
     input: &crate::migrations::v033_isolate_sandbox_content::ContentSeed<'_>,
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     destination: &Path,
@@ -1638,7 +1638,7 @@ pub(crate) fn seed_content_stage(
     workspace: &Path,
 ) -> Result<BTreeSet<String>> {
     seed_content_roles(
-        declaration,
+        declarations,
         input.path(),
         root,
         destination,
@@ -1652,14 +1652,14 @@ pub(crate) fn seed_content_stage(
 /// Add only absent configuration for newly required roles. This does not
 /// construct a fresh-stage capability or replace an owned native store.
 pub(crate) fn extend_owned_content(
-    declaration: &LaunchDeclaration,
+    declarations: &[&LaunchDeclaration],
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     home: &Path,
     session: &super::SessionConfig,
     workspace: &Path,
 ) -> Result<()> {
     seed_content_roles(
-        declaration,
+        declarations,
         &root.host,
         root,
         &root.path,
@@ -1697,9 +1697,45 @@ fn merged_json_seed(
     ))?))
 }
 
-/// Seed `root`'s roles with the rows of the launch's `declaration`, so a
-/// takeover's lists and rewrite apply before that launch finds the store
-/// already seeded. Roles of other tools sharing the root keep their bundled rows.
+/// The rows a receipt seeds: the first declaration's, with each later one
+/// deciding its own tool's rows. A role then takes its own tool's declaration
+/// whichever tool's receipt seeds it, and roles of other tools keep their
+/// bundled rows.
+fn receipt_rows(
+    declarations: &[&LaunchDeclaration],
+) -> std::borrow::Cow<'static, [AgentConfigMount]> {
+    let Some((first, rest)) = declarations.split_first() else {
+        return agent_config_mounts().into();
+    };
+    let mut rows = first.rows();
+    for declaration in rest
+        .iter()
+        .filter(|declaration| declaration.tool != first.tool)
+    {
+        let tool = declaration.tool.as_str();
+        let mut own = Some(
+            declaration
+                .rows()
+                .iter()
+                .filter(|row| row.tool_name == tool)
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        let mut merged = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            if row.tool_name != tool {
+                merged.push(row.clone());
+            } else if let Some(own) = own.take() {
+                merged.extend(own);
+            }
+        }
+        rows = merged.into();
+    }
+    rows
+}
+
+/// Seed `root`'s roles with the rows of [`receipt_rows`], so a takeover's
+/// lists and rewrite apply before that launch finds the store already seeded.
 /// A stopped original keeps the bundled carry rules: a takeover's narrower
 /// host lists must not drop content the store already holds.
 #[expect(
@@ -1707,7 +1743,7 @@ fn merged_json_seed(
     reason = "seeding keeps the launch declaration with the store and session context"
 )]
 fn seed_content_roles(
-    declaration: &LaunchDeclaration,
+    declarations: &[&LaunchDeclaration],
     source: &Path,
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     destination: &Path,
@@ -1724,7 +1760,7 @@ fn seed_content_roles(
     };
     let rows = match mode {
         ContentSeedMode::StoppedOriginal => agent_config_mounts().into(),
-        _ => declaration.rows(),
+        _ => receipt_rows(declarations),
     };
     let mounts = rows
         .iter()
