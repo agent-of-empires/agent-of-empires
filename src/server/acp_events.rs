@@ -1120,29 +1120,16 @@ pub(crate) async fn flush_unstored_session_changes(state: &Arc<AppState>, id: &s
 
 /// Retry every kept change whose row still holds the same launch; drop the others.
 pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
-    let ids: Vec<String> = {
-        let instances = state.instances.read().await;
-        let mut kept = state
-            .unstored_session_changes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        kept.retain(|id, kept| {
-            let held = instances.iter().any(|row| {
-                row.id == *id
-                    && row.source_profile == kept.profile
-                    && row.lifecycle_generation == kept.generation
-            });
-            if !held {
-                tracing::warn!(target: "acp.event_listener", session = %id,
-                    profile = %kept.profile, generation = kept.generation,
-                    "dropping identity changes kept for a launch the row no longer holds");
-            }
-            held
-        });
-        kept.keys().cloned().collect()
-    };
+    let ids: Vec<String> = state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
     for id in ids {
-        // A busy session waits for the next tick rather than stalling this one.
+        // A busy session waits for the next tick rather than stalling this one. Its owner may
+        // be moving the kept changes to the row's new generation, so a drop waits too.
         let Ok(_namespace) = state.profile_namespace.try_read() else {
             continue;
         };
@@ -1150,7 +1137,31 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
         let Ok(_identity) = lock.try_lock() else {
             continue;
         };
-        drain_unstored_session_changes(state, &id).await;
+        let held = {
+            let instances = state.instances.read().await;
+            let mut kept = state
+                .unstored_session_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = kept.get(&id) else {
+                continue;
+            };
+            let held = instances.iter().any(|row| {
+                row.id == id
+                    && row.source_profile == entry.profile
+                    && row.lifecycle_generation == entry.generation
+            });
+            if !held {
+                tracing::warn!(target: "acp.event_listener", session = %id,
+                    profile = %entry.profile, generation = entry.generation,
+                    "dropping identity changes kept for a launch the row no longer holds");
+                kept.remove(&id);
+            }
+            held
+        };
+        if held {
+            drain_unstored_session_changes(state, &id).await;
+        }
     }
 }
 
