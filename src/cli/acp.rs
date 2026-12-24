@@ -436,16 +436,18 @@ fn version_verdict(
     let Some((min, plugin)) = required_version(row) else {
         return (None, notes);
     };
-    let starts_without_plugin = command_present
-        && row.proxy.as_ref().is_some_and(|proxy| {
-            proxy.failure_policy == ProxyFailurePolicy::NeutralBoot && proxy.bundled.is_some()
-        });
-    let requires = match plugin {
-        Some(plugin) if starts_without_plugin => {
-            format!("plugin {plugin} requires >={min}, so sessions start without it")
-        }
-        Some(plugin) => format!("plugin {plugin} requires >={min}"),
-        None => format!("requires >={min}"),
+    let fallback = row
+        .proxy
+        .as_ref()
+        .filter(|proxy| command_present && proxy.failure_policy == ProxyFailurePolicy::NeutralBoot)
+        .and_then(|proxy| proxy.bundled.as_ref());
+    let requires = match (plugin, fallback) {
+        (Some(plugin), Some(bundled)) => format!(
+            "plugin {plugin} requires >={min}, so sessions fall back to aoe's `{}` agent",
+            bundled.command
+        ),
+        (Some(plugin), None) => format!("plugin {plugin} requires >={min}"),
+        (None, _) => format!("requires >={min}"),
     };
     let too_old = |version: &semver::Version| version.cmp_precedence(&min).is_lt();
 
@@ -458,7 +460,7 @@ fn version_verdict(
             ),
         };
         let version = pinned_version(&adapter, prebuilt);
-        if version.is_none() && plugin.is_some() {
+        if version.is_none() {
             notes.push(format!(
                 "prebuilt copy's version is unknown; only a session's handshake checks >={min}"
             ));
@@ -1578,19 +1580,18 @@ mod tests {
         proxy.bundled = Some(base.spec.clone());
         let issue = version_verdict(&pinned, true, false, ver("9.0.0").as_ref()).0;
         let issue = issue.unwrap();
-        for part in ["1.2.3", ">=2.0.0", "sessions start without it"] {
+        for part in ["1.2.3", ">=2.0.0", "fall back to aoe's `claude-agent-acp`"] {
             assert!(issue.reason.contains(part), "{issue:?}");
         }
         assert!(issue.install_command.is_none());
         let refused = version_verdict(&pinned, false, false, None).0.unwrap();
-        assert!(!refused.reason.contains("sessions start"), "{refused:?}");
+        assert!(!refused.reason.contains("fall back"), "{refused:?}");
         let unknown = version_verdict(&tool("wraptool", min("2.0.0")), true, false, weird.as_ref());
         assert!(unknown.0.is_none() && unknown.1.len() == 1, "{unknown:?}");
-        let prebuilt = version_verdict(&tool("claude-agent-acp", min("99.0.0")), true, true, None);
-        assert!(
-            prebuilt.0.is_none() && prebuilt.1.len() == 1,
-            "{prebuilt:?}"
-        );
+        for row in [&tool("claude-agent-acp", min("99.0.0")), base] {
+            let (issue, notes) = version_verdict(row, true, true, None);
+            assert!(issue.is_none() && notes.len() == 1, "{issue:?} {notes:?}");
+        }
     }
 
     #[test]
