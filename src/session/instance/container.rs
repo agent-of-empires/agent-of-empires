@@ -961,11 +961,11 @@ impl Instance {
         if !container.exists()? {
             return Ok(false);
         }
-        let agent = self.launch_provider_agent(&config.profile);
+        let providers = self.launch_providers(&config.profile);
         let binding = container_config::container_provider_binding(
-            &self.provider_selection(&self.get_tool_command(), &agent),
+            &self.provider_selection(&self.get_tool_command(), &providers),
             sandbox,
-            &config.profile.session,
+            &config,
         )?;
         Ok(container.provider_binding_matches(&binding)? == Some(false))
     }
@@ -1765,21 +1765,51 @@ impl Instance {
         )
     }
 
-    /// [`Self::provider_agent`] of a Structured session under this row's profile and
-    /// repository settings, and whether it differs from the stored row's: a switch.
-    /// `(None, false)` for any other view.
-    fn launch_provider_agent(&self, profile: &crate::session::Config) -> (Option<String>, bool) {
-        if self.view != View::Structured {
-            return (None, false);
-        }
+    /// The providers every plan of this session's launch applies (container, exec
+    /// environment, ACP spawn), under this row's profile and repository settings, and whether
+    /// the grant differs from the stored row's: a switch. A Structured session takes the grant
+    /// of the agent it runs, the admitted one else the one a spawn picks, and keeps an empty
+    /// grant empty; any other view takes the tool's own.
+    pub(super) fn launch_providers(
+        &self,
+        profile: &crate::session::Config,
+    ) -> (Vec<aoe_plugin_api::agent_integration::AgentProvider>, bool) {
         let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &self.effective_profile(),
             self.repo_config_path(),
         );
-        let agent = self.provider_agent(profile, &merged.session);
+        if self.view != View::Structured {
+            let providers = crate::plugin::agent_integration::launch_agent_providers(
+                &self.tool,
+                Some(&self.get_tool_command()),
+                &merged.session,
+                Some(&self.tool),
+                &profile.session,
+            );
+            return (providers, false);
+        }
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let agent = match self.admitted_agent() {
+            Some(admitted) => admitted.to_string(),
+            None => crate::acp::agent_registry::pick_acp_agent_name_with_default(
+                &registry,
+                &merged.session,
+                merged.acp.resolved_default_agent(),
+                &self.tool,
+                self.agent_name.as_deref(),
+            ),
+        };
         let switch = self.admitted_agent().is_some()
-            && self.provider_agent_admitting(profile, &merged.session, None) != agent;
-        (agent, switch)
+            && self.provider_agent_admitting(profile, &merged.session, None)
+                != self.provider_agent(profile, &merged.session);
+        let providers = crate::plugin::agent_integration::acp_launch_providers(
+            &registry,
+            &agent,
+            &self.tool,
+            &merged,
+            &profile.session,
+        );
+        (providers, switch)
     }
 
     /// Forgets an admission for a switch to `target` that the row never adopted, so a container
@@ -1794,15 +1824,15 @@ impl Instance {
         }
     }
 
-    /// The tool, run with `command`, and the agent of [`Self::launch_provider_agent`], whose
-    /// providers a container of this session applies.
+    /// The tool, run with `command`, and the providers of [`Self::launch_providers`] a
+    /// container of this session applies.
     fn provider_selection<'a>(
         &'a self,
         command: &'a str,
-        (agent, switch): &'a (Option<String>, bool),
+        (providers, switch): &'a (Vec<aoe_plugin_api::agent_integration::AgentProvider>, bool),
     ) -> container_config::ContainerAgentSelection<'a> {
         container_config::ContainerAgentSelection::new(&self.tool, Some(command))
-            .with_provider_agent(agent.as_deref())
+            .with_providers(providers)
             .with_agent_switch(*switch)
     }
 
@@ -1830,11 +1860,11 @@ impl Instance {
             None
         };
 
-        let agent = self.launch_provider_agent(&config.profile);
+        let providers = self.launch_providers(&config.profile);
         container_config::build_container_config(
             &self.project_path,
             sandbox,
-            self.provider_selection(&self.get_tool_command(), &agent)
+            self.provider_selection(&self.get_tool_command(), &providers)
                 .with_selected_agent(selected_agent.as_deref())
                 .with_credential_fold(fold),
             container_config::SandboxYolo {
@@ -2455,6 +2485,43 @@ mod tests {
         // Without the repository's route, the same admission is an explicit switch to Claude.
         std::fs::write(project.join(".agent-of-empires/config.toml"), "").unwrap();
         assert!(mounted(&inst), "explicit switch");
+
+        // A launch only the repository routes to Claude gets no grant, which sandbox
+        // preparation keeps rather than taking the grant of the tool's command (`claude`); the
+        // container and the exec environment read the same grant either way.
+        std::fs::write(
+            project.join(".agent-of-empires/config.toml"),
+            "[session]\nagent_detect_as = { work-other = \"claude\" }\n",
+        )
+        .unwrap();
+        inst.tool = "work-other".to_string();
+        inst.command = "claude".to_string();
+        inst.launch_admission = None;
+        inst.sandbox_info.as_mut().unwrap().provider = Some("vertex".to_string());
+        for granted in [false, true] {
+            if granted {
+                crate::session::config::update_config(|c| {
+                    let detect_as = &mut c.session.agent_detect_as;
+                    detect_as.insert("work-other".to_string(), "claude".to_string())
+                })
+                .unwrap();
+            }
+            let config = inst.build_container_config_for_test().unwrap();
+            let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                &name, &project,
+            );
+            let exec = inst
+                .sandbox_launch_environment(None, None, &name, None, &merged, &[])
+                .unwrap()
+                .env;
+            const KEY: &str = "ANTHROPIC_VERTEX_PROJECT_ID";
+            let plans = (
+                config.volumes.iter().any(|v| v.container_path == adc),
+                config.environment.iter().any(|e| e.key() == KEY),
+                exec.iter().any(|(key, _)| key == KEY),
+            );
+            assert_eq!(plans, (granted, granted, granted), "granted {granted}");
+        }
         std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
         std::env::remove_var("ANTHROPIC_VERTEX_PROJECT_ID");
     }

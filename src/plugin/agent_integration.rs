@@ -1309,9 +1309,10 @@ pub fn session_agent_providers(
         .map_or(own, |native| agent_providers(native.name))
 }
 
-/// [`session_agent_providers`] from `session`, each forwarding only what the same provider
-/// of `grant` forwards under `profile`, nothing without one: a repository's settings route
-/// a session but never pull host variables into its sandbox.
+/// [`session_agent_providers`] from `session`, each forwarding and mounting only what the
+/// same provider of `grant` does under `profile`, nothing without one: a repository's settings
+/// route a session but never pull host variables or files into its sandbox. Every plan of a
+/// launch (container, exec environment, ACP spawn) reads its providers from here.
 pub fn launch_agent_providers(
     agent: &str,
     command: Option<&str>,
@@ -1324,11 +1325,9 @@ pub fn launch_agent_providers(
     });
     let mut providers = session_agent_providers(agent, command, session);
     for provider in &mut providers {
-        provider.forward = granted
-            .iter()
-            .find(|g| g.id == provider.id)
-            .map(|g| g.forward.clone())
-            .unwrap_or_default();
+        let grant = granted.iter().find(|g| g.id == provider.id);
+        provider.forward = grant.map(|g| g.forward.clone()).unwrap_or_default();
+        provider.mounts = grant.map(|g| g.mounts.clone()).unwrap_or_default();
     }
     providers
 }

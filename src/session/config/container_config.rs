@@ -2876,9 +2876,10 @@ pub(crate) struct ContainerAgentSelection<'a> {
     selected_agent: Option<&'a str>,
     /// How the launch treats the credential file the agent's sandboxes share.
     credential_fold: CredentialFold,
-    /// The ACP agent a structured session runs, whose providers the container
-    /// applies; `None` applies the tool's.
-    provider_agent: Option<&'a str>,
+    /// The providers the launch resolved (see
+    /// [`crate::plugin::agent_integration::launch_agent_providers`]), kept as resolved even
+    /// when they grant nothing; `None` applies the tool's own.
+    providers: Option<&'a [aoe_plugin_api::agent_integration::AgentProvider]>,
     /// The launch runs another agent than the stored row's.
     agent_switch: bool,
 }
@@ -2890,14 +2891,17 @@ impl<'a> ContainerAgentSelection<'a> {
             command,
             selected_agent: None,
             credential_fold: CredentialFold::Freshest,
-            provider_agent: None,
+            providers: None,
             agent_switch: false,
         }
     }
 
-    /// Set the ACP agent whose providers apply (see [`Self::provider_agent`]).
-    pub(crate) fn with_provider_agent(mut self, agent: Option<&'a str>) -> Self {
-        self.provider_agent = agent;
+    /// Set the providers the launch resolved (see [`Self::providers`]).
+    pub(crate) fn with_providers(
+        mut self,
+        providers: &'a [aoe_plugin_api::agent_integration::AgentProvider],
+    ) -> Self {
+        self.providers = Some(providers);
         self
     }
 
@@ -2921,44 +2925,42 @@ impl<'a> ContainerAgentSelection<'a> {
         self
     }
 
-    /// The provider in effect for a container of this selection, the agent that declares
-    /// it, and the mounts it grants, as [`build_container_config`] applies them. `session`
-    /// is the profile's: a repository's `agent_detect_as` never grants a custom agent the
-    /// forwarded keys and mounts of the agent it names.
-    fn provider_grant(
+    /// [`resolve_provider_inputs`] for this selection; `session` is the profile's.
+    fn provider_inputs(
         &self,
+        sandbox_config: &super::SandboxConfig,
         sandbox_info: &SandboxInfo,
         session: &super::SessionConfig,
         home: &Path,
-    ) -> ProviderGrant {
-        let providers = match self.provider_agent {
-            Some(agent) => {
-                crate::plugin::agent_integration::session_agent_providers(agent, None, session)
+    ) -> ProviderInputs {
+        let own;
+        let providers = match self.providers {
+            Some(providers) => providers,
+            None => {
+                own = crate::plugin::agent_integration::session_agent_providers(
+                    self.tool,
+                    self.command,
+                    session,
+                );
+                &own
             }
-            None => crate::plugin::agent_integration::session_agent_providers(
-                self.tool,
-                self.command,
-                session,
-            ),
         };
-        let pick = sandbox_info.provider.as_deref();
-        let effective = crate::session::environment::effective_provider(&providers, pick);
-        let mounts = provider_mounts(
-            effective.map(|(provider, _)| provider),
-            home,
-            crate::containers::get_container_runtime().supports_read_only_volumes(),
-        );
-        let binding = provider_binding(&providers, pick, self.agent_switch, home);
-        ProviderGrant {
+        resolve_provider_inputs(
             providers,
-            mounts,
-            binding,
-        }
+            sandbox_config,
+            sandbox_info,
+            self.agent_switch,
+            home,
+        )
     }
 }
 
-struct ProviderGrant {
-    providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
+/// What a container takes from its agent's providers, as [`build_container_config`] creates
+/// it.
+struct ProviderInputs {
+    /// The common environment with the provider's routing flags and forwards merged in.
+    environment: Vec<EnvEntry>,
+    /// The provider's mounts that no `extra_volumes` entry shadows.
     mounts: Vec<VolumeMount>,
     binding: crate::containers::container_interface::ProviderBinding,
 }
@@ -2967,74 +2969,154 @@ struct ProviderGrant {
 pub(crate) fn container_provider_binding(
     agent_selection: &ContainerAgentSelection<'_>,
     sandbox_info: &SandboxInfo,
-    session: &super::SessionConfig,
+    launch_config: &crate::session::LaunchConfig,
 ) -> Result<crate::containers::container_interface::ProviderBinding> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?;
     Ok(agent_selection
-        .provider_grant(sandbox_info, session, &home)
+        .provider_inputs(
+            launch_config.sandbox(),
+            sandbox_info,
+            &launch_config.profile.session,
+            &home,
+        )
         .binding)
 }
 
-/// What a container takes from its agent's providers: digests of the configuration the
-/// provider in effect declares and of what a build applies now (routing flags when picked,
-/// forwarded names the host sets, mounts whose file exists), each `none` when empty, so two
-/// providers that apply the same thing share a label. A container holding what a build applies
-/// now is always reused. A launch of the same agent also reuses one with any declared digest
-/// it could get under any host environment: the picked provider's alone, else `none` or that
-/// of a provider a host variable activates, so a daemon restarted under another environment
-/// keeps its container. A `switch` to another agent reuses only the applied configuration, so
-/// the target never runs with more or fewer grants than its own. The agent's name is left out:
-/// an alias reaches the same grants under another name.
+/// The environment and provider mounts a container gets, and its provider binding: the
+/// label is `{declared}.{applied}`, each `none` when empty, so two providers that apply the
+/// same thing share a label.
+///
+/// - `applied` digests what the provider changes in the container created from these inputs:
+///   the environment entries that differ from the common environment alone (key names, plus
+///   values only for routing flags the plugin declares) and the mounts that survive
+///   `extra_volumes` (declared source, container path, read-only flag). A container holding
+///   the applied digest a build gets now is always reused, on a switch too.
+/// - `declared` digests the provider in effect as declared (routing flags when picked,
+///   forwarded names, mounts, and the `active_when` key name when it was not picked). A
+///   launch of the same agent also reuses one with any declared digest it could get under
+///   any host environment: the picked provider's alone, else `none` or that of a provider a
+///   host variable activates, so a daemon restarted under another environment keeps its
+///   container while a changed activation rule falls back to the applied comparison. A
+///   `switch` to another agent accepts no declared digest.
+///
+/// Host values and resolved host paths never enter the label. Other inputs and what
+/// compares them for reuse:
+///
+/// | Input | Compared by |
+/// |---|---|
+/// | common environment, `extra_env`, before-start values | this label, only where a provider key collides |
+/// | `extra_volumes` | this label, only where one shadows a provider mount |
+/// | grant (the profile-resolved agent), pick, activation rule, runtime read-only support | this label |
+/// | AoE-managed variables and mounts the build adds later | not compared; a provider entry they shadow still counts |
+/// | agent tool, sandbox store generation, shared credential mounts | their own labels |
+/// | workspace mount | the project check before a launch |
+/// | image and other `extra_volumes` | not compared; a running container is always reused |
+fn resolve_provider_inputs(
+    providers: &[aoe_plugin_api::agent_integration::AgentProvider],
+    sandbox_config: &super::SandboxConfig,
+    sandbox_info: &SandboxInfo,
+    switch: bool,
+    home: &Path,
+) -> ProviderInputs {
+    use std::collections::{BTreeMap, BTreeSet};
+    let pick = sandbox_info.provider.as_deref();
+    let effective = crate::session::environment::effective_provider(providers, pick);
+    let environment = collect_environment(sandbox_config, sandbox_info, providers);
+    let common = collect_environment(sandbox_config, sandbox_info, &[]);
+    let applied_env: BTreeMap<_, _> = environment
+        .iter()
+        .filter(|entry| !common.contains(entry))
+        .map(|entry| match entry {
+            EnvEntry::Literal { key, value } => (key, Some(value)),
+            EnvEntry::Inherit { key, .. } => (key, None),
+        })
+        .collect();
+    let shadowed: BTreeSet<_> = sandbox_config
+        .extra_volumes
+        .iter()
+        .filter_map(|entry| parse_extra_volume(entry))
+        .map(|volume| volume.container_path)
+        .collect();
+    let (declared_mounts, mounts): (Vec<_>, Vec<_>) = provider_mounts(
+        effective.map(|(provider, _)| provider),
+        home,
+        crate::containers::get_container_runtime().supports_read_only_volumes(),
+    )
+    .into_iter()
+    .filter(|(_, volume)| !shadowed.contains(&volume.container_path))
+    .unzip();
+    let applied_mounts: BTreeSet<_> = declared_mounts
+        .iter()
+        .zip(&mounts)
+        .map(|(m, v)| {
+            (
+                &m.host_path_env,
+                &m.host_path,
+                &v.container_path,
+                v.read_only,
+            )
+        })
+        .collect();
+    let applied = if applied_env.is_empty() && applied_mounts.is_empty() {
+        "none".to_string()
+    } else {
+        grants_digest(&(applied_env, applied_mounts))
+    };
+    let binding = provider_binding(providers, pick, switch, &applied);
+    ProviderInputs {
+        environment,
+        mounts,
+        binding,
+    }
+}
+
+fn grants_digest(grants: &impl serde::Serialize) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(serde_json::to_vec(grants).expect("grants serialize"))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The binding of [`resolve_provider_inputs`] for the `applied` digest. The agent's name is
+/// left out: an alias reaches the same grants under another name.
 fn provider_binding(
     providers: &[aoe_plugin_api::agent_integration::AgentProvider],
     pick: Option<&str>,
     switch: bool,
-    home: &Path,
+    applied: &str,
 ) -> crate::containers::container_interface::ProviderBinding {
-    use sha2::{Digest, Sha256};
-    let digest = |p: &aoe_plugin_api::agent_integration::AgentProvider,
-                  picked: bool,
-                  applied: bool|
-     -> String {
+    let declared = |p: &aoe_plugin_api::agent_integration::AgentProvider, picked: bool| {
         let routing = if picked {
             p.env.clone()
         } else {
             Default::default()
         };
-        // The routing flags claim a key before its forward does.
-        let forward: std::collections::BTreeSet<_> = p
-            .forward
-            .iter()
-            .filter(|key| !applied || (!routing.contains_key(*key) && std::env::var(key).is_ok()))
-            .collect();
+        let forward: std::collections::BTreeSet<_> = p.forward.iter().collect();
         let mounts: std::collections::BTreeSet<_> = p
             .mounts
             .iter()
-            .filter(|m| !applied || provider_mount_source(m, home).is_some())
             .map(|m| (&m.host_path_env, &m.host_path, &m.container_path))
             .collect();
         if routing.is_empty() && forward.is_empty() && mounts.is_empty() {
             return "none".to_string();
         }
-        let grants = serde_json::to_vec(&(routing, forward, mounts)).expect("grants serialize");
-        Sha256::digest(grants)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        let rule = (!picked).then_some(&p.active_when);
+        grants_digest(&(routing, forward, mounts, rule))
     };
-    let label = crate::session::environment::effective_provider(providers, pick).map_or_else(
-        || "none.none".to_string(),
-        |(p, picked)| format!("{}.{}", digest(p, picked, false), digest(p, picked, true)),
-    );
+    let label = match crate::session::environment::effective_provider(providers, pick) {
+        Some((p, picked)) => format!("{}.{applied}", declared(p, picked)),
+        None => format!("none.{applied}"),
+    };
     let accepted = match pick.and_then(|pick| providers.iter().find(|p| p.id == pick)) {
         _ if switch => Vec::new(),
-        Some(picked) => vec![digest(picked, true, false)],
+        Some(picked) => vec![declared(picked, true)],
         None => std::iter::once("none".to_string())
             .chain(
                 providers
                     .iter()
                     .filter(|p| p.active_when.is_some())
-                    .map(|p| digest(p, false, false)),
+                    .map(|p| declared(p, false)),
             )
             .collect(),
     };
@@ -3354,11 +3436,14 @@ fn mount_hook_status_dir(
 
 /// The files `provider` mounts, read-only where the runtime can (`read_only_volumes`). A set
 /// variable naming a missing file mounts nothing rather than the home fallback.
-pub(crate) fn provider_mounts(
-    provider: Option<&aoe_plugin_api::agent_integration::AgentProvider>,
+pub(crate) fn provider_mounts<'a>(
+    provider: Option<&'a aoe_plugin_api::agent_integration::AgentProvider>,
     home: &Path,
     read_only_volumes: bool,
-) -> Vec<VolumeMount> {
+) -> Vec<(
+    &'a aoe_plugin_api::agent_integration::AgentProviderMount,
+    VolumeMount,
+)> {
     let mut volumes = Vec::new();
     for mount in provider.map_or(&[][..], |provider| &provider.mounts) {
         let Some(host_path) = provider_mount_source(mount, home) else {
@@ -3371,11 +3456,14 @@ pub(crate) fn provider_mounts(
             }
             continue;
         };
-        volumes.push(VolumeMount {
-            host_path: host_path.to_string_lossy().to_string(),
-            container_path: format!("{CONTAINER_HOME}/{}", mount.container_path),
-            read_only: read_only_volumes,
-        });
+        volumes.push((
+            mount,
+            VolumeMount {
+                host_path: host_path.to_string_lossy().to_string(),
+                container_path: format!("{CONTAINER_HOME}/{}", mount.container_path),
+                read_only: read_only_volumes,
+            },
+        ));
     }
     volumes
 }
@@ -3809,10 +3897,13 @@ pub(crate) fn build_container_config(
 
     let sandbox_config = launch_config.sandbox();
 
-    let provider_grant =
-        agent_selection.provider_grant(sandbox_info, profile_session_config, &home);
-    let mut environment =
-        collect_environment(sandbox_config, sandbox_info, &provider_grant.providers);
+    let provider_inputs = agent_selection.provider_inputs(
+        sandbox_config,
+        sandbox_info,
+        profile_session_config,
+        &home,
+    );
+    let mut environment = provider_inputs.environment;
     // Pin the home used to place agent hooks. Container images may declare a
     // different ENV HOME, so absence is not proof that `/root` is effective.
     if !environment.iter().any(|entry| entry.key() == "HOME") {
@@ -3888,7 +3979,7 @@ pub(crate) fn build_container_config(
         }
     }
 
-    volumes.extend(provider_grant.mounts);
+    volumes.extend(provider_inputs.mounts);
 
     // Bind only the resolved agent's config, including declared custom roots.
     let declared_config_dir =
@@ -4448,7 +4539,7 @@ pub(crate) fn build_container_config(
         identity_publisher_installed,
         shared_credential_mounts,
         agent_tool: agent_identity(agent_selection.tool, config_tool),
-        provider_binding: provider_grant.binding,
+        provider_binding: provider_inputs.binding,
         workspace_root_identity: None,
         run_policy: RunPolicy {
             privileged: sandbox_config.privileged,
@@ -8648,17 +8739,21 @@ volume_ignores = ["target", "node_modules"]
 
     fn run_build_for_vertex_test(
         tool: &str,
-        provider_agent: Option<&str>,
+        providers: Option<&[aoe_plugin_api::agent_integration::AgentProvider]>,
         provider: Option<&str>,
         project_dir: &std::path::Path,
     ) -> ContainerConfig {
         git2::Repository::init(project_dir).unwrap();
         let mut info = build_minimal_sandbox_info();
         info.provider = provider.map(str::to_owned);
+        let selection = ContainerAgentSelection::new(tool, None);
         build_container_config(
             project_dir.to_str().unwrap(),
             &info,
-            ContainerAgentSelection::new(tool, None).with_provider_agent(provider_agent),
+            match providers {
+                Some(providers) => selection.with_providers(providers),
+                None => selection,
+            },
             SandboxYolo { enabled: false },
             "test-instance-id",
             None,
@@ -8733,9 +8828,10 @@ volume_ignores = ["target", "node_modules"]
         write_adc_at(temp_home.path());
         for (agent, mounted) in [("codex", false), ("claude", true)] {
             let project_dir = TempDir::new().unwrap();
+            let providers = crate::plugin::bundled_agents::providers(agent);
             let config = run_build_for_vertex_test(
                 "claude",
-                Some(agent),
+                Some(providers),
                 Some("vertex"),
                 project_dir.path(),
             );
@@ -8748,7 +8844,10 @@ volume_ignores = ["target", "node_modules"]
         let vertex = providers.iter().find(|p| p.id == "vertex");
         for read_only_volumes in [true, false] {
             let mounts = provider_mounts(vertex, temp_home.path(), read_only_volumes);
-            let mount = mounts.iter().find(|v| v.container_path == TARGET).unwrap();
+            let (_, mount) = mounts
+                .iter()
+                .find(|(_, v)| v.container_path == TARGET)
+                .unwrap();
             assert_eq!(mount.read_only, read_only_volumes);
         }
 
@@ -8756,30 +8855,30 @@ volume_ignores = ["target", "node_modules"]
         // anything it can get; one holding a grant serves only a selection that can get it,
         // under the same plugin.
         let home = temp_home.path();
-        let nothing = provider_binding(providers, None, false, home);
+        let nothing = binding(providers, None, false, home);
         assert_eq!(nothing.label, "none.none");
-        assert!(provider_binding(&[], None, false, home).accepts(&nothing.label));
+        assert!(binding(&[], None, false, home).accepts(&nothing.label));
         std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1");
-        let activated = provider_binding(providers, None, false, home).label;
+        let activated = binding(providers, None, false, home).label;
         std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
-        let picked = provider_binding(providers, Some("vertex"), false, home).label;
+        let picked = binding(providers, Some("vertex"), false, home).label;
         assert!(nothing.accepts(&activated));
         // A grant change replaces the container either way: Claude's Vertex grant to Codex,
         // and Codex's empty grant to Claude picking Vertex.
-        assert!(!provider_binding(&[], None, false, home).accepts(&activated));
-        let vertex_pick = provider_binding(providers, Some("vertex"), false, home);
+        assert!(!binding(&[], None, false, home).accepts(&activated));
+        let vertex_pick = binding(providers, Some("vertex"), false, home);
         assert!(!vertex_pick.accepts(&nothing.label));
         assert!(!nothing.accepts(&picked));
         let mut withdrawn = providers.to_vec();
         withdrawn.iter_mut().for_each(|p| p.mounts.clear());
-        assert!(!provider_binding(&withdrawn, None, false, home).accepts(&activated));
+        assert!(!binding(&withdrawn, None, false, home).accepts(&activated));
         let mut rerouted = providers.to_vec();
         let vertex = rerouted.iter_mut().find(|p| p.id == "vertex").unwrap();
         vertex
             .env
             .insert("CLOUD_ML_REGION".to_string(), "eu".to_string());
         assert_ne!(
-            provider_binding(&rerouted, Some("vertex"), false, home).label,
+            binding(&rerouted, Some("vertex"), false, home).label,
             picked
         );
 
@@ -8793,27 +8892,27 @@ volume_ignores = ["target", "node_modules"]
         plain.mounts.clear();
         std::env::set_var("AOE_TEST_PLAIN_ACTIVE", "1");
         for switch in [true, false] {
-            let binding = provider_binding(std::slice::from_ref(&plain), None, switch, home);
+            let binding = binding(std::slice::from_ref(&plain), None, switch, home);
             assert_eq!(binding.label, "none.none");
             assert!(binding.accepts(&nothing.label), "switch {switch}");
         }
         // A forwarded variable the host leaves unset is not applied.
         let mut forwarding = plain.clone();
         forwarding.forward = vec!["AOE_TEST_KEY".to_string()];
-        let unset = provider_binding(std::slice::from_ref(&forwarding), None, true, home);
+        let unset = binding(std::slice::from_ref(&forwarding), None, true, home);
         assert!(unset.accepts(&nothing.label));
         std::env::set_var("AOE_TEST_KEY", "1");
-        let forwarded = provider_binding(std::slice::from_ref(&forwarding), None, true, home);
+        let forwarded = binding(std::slice::from_ref(&forwarding), None, true, home);
         std::env::remove_var("AOE_TEST_PLAIN_ACTIVE");
         assert!(!forwarded.accepts(&nothing.label));
         // Picked, `other` also writes its routing flags; without them it applies the same.
         let mut other = forwarding.clone();
         other.id = "other".to_string();
-        let routed = provider_binding(std::slice::from_ref(&other), Some("other"), true, home);
-        assert_ne!(routed.label, forwarded.label);
+        let routed = binding(std::slice::from_ref(&other), Some("other"), true, home);
+        assert!(!routed.accepts(&forwarded.label));
         other.env.clear();
-        let unrouted = provider_binding(std::slice::from_ref(&other), Some("other"), true, home);
-        assert_eq!(unrouted.label, forwarded.label);
+        let unrouted = binding(std::slice::from_ref(&other), Some("other"), true, home);
+        assert!(unrouted.accepts(&forwarded.label));
 
         // A switch compares the mounts a build applies now, not those declared; a launch of
         // the same agent keeps the container whether the file is there or not.
@@ -8826,7 +8925,7 @@ volume_ignores = ["target", "node_modules"]
             .mounts
             .clone();
         let label = |p: &aoe_plugin_api::agent_integration::AgentProvider, home: &Path| {
-            provider_binding(std::slice::from_ref(p), Some("other"), true, home).label
+            binding(std::slice::from_ref(p), Some("other"), true, home).label
         };
         // (built for, built home, target, target home, reused on a switch)
         for (built, built_home, target, target_home, reused) in [
@@ -8837,7 +8936,7 @@ volume_ignores = ["target", "node_modules"]
         ] {
             let built = label(built, built_home);
             for switch in [true, false] {
-                let binding = provider_binding(
+                let binding = binding(
                     std::slice::from_ref(target),
                     Some("other"),
                     switch,
@@ -8850,7 +8949,72 @@ volume_ignores = ["target", "node_modules"]
                 );
             }
         }
+
+        // The applied digest reads the container's final inputs: a forward the common
+        // environment already supplies and a mount an `extra_volumes` entry shadows change
+        // nothing, so a switch keeps the container.
+        let mut bare = other.clone();
+        bare.forward.clear();
+        let covering = crate::session::config::SandboxConfig {
+            environment: vec!["AOE_TEST_KEY".to_string()],
+            extra_volumes: (mounting.mounts.iter())
+                .map(|m| format!("/elsewhere:{CONTAINER_HOME}/{}", m.container_path))
+                .collect(),
+            ..Default::default()
+        };
+        for (sandbox, reused) in [(Default::default(), false), (covering, true)] {
+            let label = |p: &aoe_plugin_api::agent_integration::AgentProvider| {
+                binding_in(&sandbox, std::slice::from_ref(p), Some("other"), true, home)
+            };
+            assert_eq!(label(&bare).accepts(&label(&mounting).label), reused);
+        }
+
+        // A launch of the same agent keeps a container whose activation rule changed only
+        // when what the new rule selects applies the same; an unchanged rule keeps it across
+        // a host change, and a switch to a provider applying the same reuses it.
+        let mut ruled = forwarding.clone();
+        ruled.active_when = Some("AOE_TEST_RULE_A".to_string());
+        std::env::set_var("AOE_TEST_RULE_A", "1");
+        let built = binding(std::slice::from_ref(&ruled), None, false, home).label;
+        assert!(binding(std::slice::from_ref(&other), Some("other"), true, home).accepts(&built));
+        // (rule now, host sets it, reused)
+        for (rule, set, reused) in [
+            ("AOE_TEST_RULE_B", false, false),
+            ("AOE_TEST_RULE_B", true, true),
+            ("AOE_TEST_RULE_A", false, true),
+        ] {
+            std::env::remove_var("AOE_TEST_RULE_A");
+            if set {
+                std::env::set_var(rule, "1");
+            }
+            ruled.active_when = Some(rule.to_string());
+            let now = binding(std::slice::from_ref(&ruled), None, false, home);
+            std::env::remove_var(rule);
+            assert_eq!(now.accepts(&built), reused, "{rule} {set}");
+        }
         std::env::remove_var("AOE_TEST_KEY");
+    }
+
+    /// [`resolve_provider_inputs`]'s binding under the default sandbox settings.
+    fn binding(
+        providers: &[aoe_plugin_api::agent_integration::AgentProvider],
+        pick: Option<&str>,
+        switch: bool,
+        home: &Path,
+    ) -> crate::containers::container_interface::ProviderBinding {
+        binding_in(&Default::default(), providers, pick, switch, home)
+    }
+
+    fn binding_in(
+        sandbox: &crate::session::config::SandboxConfig,
+        providers: &[aoe_plugin_api::agent_integration::AgentProvider],
+        pick: Option<&str>,
+        switch: bool,
+        home: &Path,
+    ) -> crate::containers::container_interface::ProviderBinding {
+        let mut info = build_minimal_sandbox_info();
+        info.provider = pick.map(str::to_owned);
+        resolve_provider_inputs(providers, sandbox, &info, switch, home).binding
     }
 
     // --- named_volume_for tests ---
