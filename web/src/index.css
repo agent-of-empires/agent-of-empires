@@ -177,6 +177,7 @@
   --color-status-error-count-text: var(--color-status-error-text);
   --color-status-unread-count: color-mix(in oklab, var(--color-status-unread) 10%, transparent);
   --color-status-unread-count-text: var(--color-status-unread-text);
+  --color-status-unread-badge-text: var(--color-status-unread-text);
   --color-status-waiting-count: color-mix(in oklab, var(--color-status-waiting) 15%, transparent);
   --color-status-waiting-count-text: var(--color-status-waiting-text);
   --color-status-starting: #f59e0b;

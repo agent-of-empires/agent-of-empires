@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { SidebarGroupHeader } from "../sidebar/SidebarGroupHeader";
+import { SidebarCompactContext } from "../../lib/sidebarCompact";
 import type { SidebarGroup } from "../../lib/sidebarGroups";
 import type { SessionStatus, Workspace } from "../../lib/types";
 import { makeSession, makeWorkspace } from "./fixtures";
@@ -109,14 +110,59 @@ describe("SidebarGroupHeader", () => {
     renderHeader({ group: group({ workspaces }) });
     expect(text("sidebar-group-error-badge")).toBe(errors);
     const pill = screen.queryByTestId("sidebar-group-needs-you-badge");
-    expect(pill?.querySelector("[aria-hidden]:not(.rounded-full)")?.textContent).toBe(count);
+    expect(pill?.querySelector("[data-count]")?.textContent).toBe(count);
     expect(pill?.className.match(/text-status-(waiting|unread)/)?.[1]).toBe(tone);
+    // Waiting also shows its status glyph, so it differs by more than colour.
+    expect(!!pill?.querySelector("[data-testid=sidebar-group-waiting-mark]")).toBe(tone === "waiting");
     expect(pill?.querySelector(".sr-only")?.textContent).toBe(tip);
     if (!pill) return;
     // Inside the header's button, so a collapsed group still shows it and names it.
     expect(pill.closest("button")?.getAttribute("aria-expanded")).not.toBeNull();
     fireEvent.mouseEnter(pill.parentElement!);
     expect(screen.getByRole("tooltip").textContent).toBe(tip);
+  });
+
+  it("keeps the Waiting glyph in the compact rail, where the counts drop their dots", () => {
+    render(
+      <SidebarCompactContext.Provider value>
+        <SidebarGroupHeader
+          group={group({ workspaces: views(workspace("a", ["Waiting"])) })}
+          hasActiveChild={false}
+          onClick={() => {}}
+          onNewSession={() => {}}
+          offline={false}
+          rowsId="sidebar-rows-test"
+        />
+      </SidebarCompactContext.Provider>,
+    );
+    const pill = screen.getByTestId("sidebar-group-needs-you-badge");
+    expect([
+      !!pill.querySelector("[data-testid=sidebar-group-waiting-mark]"),
+      !!pill.querySelector(".rounded-full"),
+    ]).toEqual([true, false]);
+  });
+
+  it("animates the Waiting glyph in the count, as rows do", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("matchMedia", (media: string) => ({
+      matches: false,
+      media,
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    try {
+      renderHeader({ group: group({ workspaces: views(workspace("a", ["Waiting"])) }) });
+      const mark = screen.getByTestId("sidebar-group-waiting-mark");
+      const seen = new Set<string | null>();
+      for (let i = 0; i < 20; i++) {
+        seen.add(mark.textContent);
+        act(() => void vi.advanceTimersByTime(100));
+      }
+      expect(seen.size).toBeGreaterThan(1);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("offers 'Edit settings' for the synthetic Scratch group despite capabilities.create being 'generic'", () => {

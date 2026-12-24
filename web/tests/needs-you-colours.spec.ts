@@ -1,6 +1,6 @@
 // #7679: what needs you is counted in the unread colour, turning to the waiting colour when a Session waits; errors
 // are counted in red. The unread and error counts read at 4.5:1 on the sidebar. Checked in a dark and a light builtin,
-// on a phone and a desktop.
+// on a phone and a desktop, and the toggles' counts in a grey user palette.
 
 import type { Locator } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
@@ -21,6 +21,7 @@ const THEMES = {
       "--color-status-waiting-text": "#fbbf24",
       "--color-status-unread": "#38bdf8",
       "--color-status-unread-text": "#38bdf8",
+      "--color-status-unread-badge-text": "#38bdf8",
       "--color-status-error": "#ef4444",
       "--color-status-error-text": "#f15757",
       "--color-status-error-count": "#ef44441a",
@@ -46,6 +47,7 @@ const THEMES = {
       "--color-status-waiting-text": "#943a06",
       "--color-status-unread": "#7287fd",
       "--color-status-unread-text": "#445198",
+      "--color-status-unread-badge-text": "#445198",
       "--color-status-error": "#d20f39",
       "--color-status-error-text": "#ac0c2f",
       "--color-status-error-count": "#d20f391a",
@@ -98,15 +100,15 @@ const ink = (el: Locator) =>
     return { color, contrast: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) };
   });
 
-for (const [name, theme] of Object.entries(THEMES)) {
-  const vars = theme.cssVars;
-  const serve = async (page: import("@playwright/test").Page) => {
+/** Serves `vars` as the current theme and SESSIONS as the session list. */
+const serveTheme =
+  (name: string, appearance: string, vars: Record<string, string>) => async (page: import("@playwright/test").Page) => {
     await page.route("**/api/theme/current", (route) =>
       route.fulfill({
         json: {
           name,
           source: "builtin",
-          appearance: theme.appearance,
+          appearance,
           web: { cssVars: vars },
           terminal: { cssVars: {} },
           syntax: { shikiTheme: "github-dark" },
@@ -120,6 +122,10 @@ for (const [name, theme] of Object.entries(THEMES)) {
       }),
     );
   };
+
+for (const [name, theme] of Object.entries(THEMES)) {
+  const vars = theme.cssVars;
+  const serve = serveTheme(name, theme.appearance, vars);
 
   const expectGroupCounts = async (page: import("@playwright/test").Page) => {
     const header = (text: string) => page.getByTestId("sidebar-group-header").filter({ hasText: text });
@@ -146,7 +152,7 @@ for (const [name, theme] of Object.entries(THEMES)) {
       const badge = page.getByTestId("topbar-needs-you-badge");
       await expect(badge).toHaveText("4");
       const { color, contrast } = await ink(badge);
-      expect(color).toBe(rgb(vars["--color-status-unread-text"]));
+      expect(color).toBe(rgb(vars["--color-status-unread-badge-text"]));
       expect(contrast).toBeGreaterThanOrEqual(4.5);
       await expect(page.getByRole("button", { name: "Toggle sidebar, 4 need you" })).toBeVisible();
     });
@@ -162,7 +168,7 @@ for (const [name, theme] of Object.entries(THEMES)) {
         await expect(menu).toHaveAccessibleName("Show sessions, 4 need you");
         const badge = menu.locator("span[aria-hidden]").filter({ hasText: "4" });
         const { color, contrast } = await ink(badge);
-        expect(color).toBe(rgb(vars["--color-status-unread-text"]));
+        expect(color).toBe(rgb(vars["--color-status-unread-badge-text"]));
         expect(contrast).toBeGreaterThanOrEqual(4.5);
 
         await menu.click();
@@ -171,3 +177,36 @@ for (const [name, theme] of Object.entries(THEMES)) {
     });
   });
 }
+
+// A user palette whose unread text stays white because no step reads on both its grey page and darker sidebar: at
+// 4.17:1 on the toggles' page-coloured fill, so their counts take the token stepped for that fill (resolved.rs).
+test.describe("a grey custom palette", () => {
+  const vars = {
+    "--color-surface-900": "#7c7c7c",
+    "--color-status-unread": "#ffffff",
+    "--color-status-unread-text": "#ffffff",
+    "--color-status-unread-badge-text": "#0f0f0f",
+  };
+  const serve = serveTheme("grey", "dark", vars);
+
+  test("desktop: the sidebar toggle's count reads on its fill", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await serve(page);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Toggle sidebar" }).click();
+    const { color, contrast } = await ink(page.getByTestId("topbar-needs-you-badge"));
+    expect([color, contrast >= 4.5]).toEqual([rgb("#0f0f0f"), true]);
+  });
+
+  test.describe("phone", () => {
+    test.use(iPhone13);
+
+    test("☰'s count reads on its fill", async ({ page }) => {
+      await serve(page);
+      await page.goto("/");
+      const badge = page.getByTestId("topbar-menu").locator("span[aria-hidden]").filter({ hasText: "4" });
+      const { color, contrast } = await ink(badge);
+      expect([color, contrast >= 4.5]).toEqual([rgb("#0f0f0f"), true]);
+    });
+  });
+});

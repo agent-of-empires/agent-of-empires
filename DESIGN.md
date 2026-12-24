@@ -105,7 +105,7 @@ content. It is denser and quieter than the marketing site.
   `text-status-running`, and `border-surface-700`.
 - Each status colour means one thing. `waiting` is a Session that needs you:
   its glyph, "Needs you", the needs-you bar and a group's count while one
-  waits. `unread` is unseen work and the needs-you counts otherwise. `running` is work in progress, `warning` a plain warning and
+  waits, which also shows the Waiting glyph, moving as in rows, so it differs by more than colour. `unread` is unseen work and the needs-you counts otherwise. `running` is work in progress, `warning` a plain warning and
   `error` an error. The accent is the main action, never a state.
   `statusWaitingUses.test.ts` keeps `status-waiting` to its uses.
 - Primary and secondary text meet WCAG AAA (7:1) against every surface they
@@ -125,7 +125,8 @@ content. It is denser and quieter than the marketing site.
   best worst case. A group header's counts have their own text token,
   stepped toward black or white, whichever first reads at 4.5:1 on the count
   over the header at rest and hovered; where neither does, the count is its
-  hue, opaque. Running has no `-text` token; the raw hues are for fills,
+  hue, opaque. The sidebar toggle's count, on the page colour, steps the same
+  way against that fill alone. Running has no `-text` token; the raw hues are for fills,
   glyphs and borders.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
   to existing fade, slide, and terminal-cursor behavior, and to the dictation

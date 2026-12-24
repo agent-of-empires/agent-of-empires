@@ -333,6 +333,11 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
             css.insert(format!("--color-status-{role}-count"), fill);
             css.insert(format!("--color-status-{role}-count-text"), hex(count_text));
         }
+        // The top bar's sidebar toggle counts on the page colour alone (`TopBar.tsx`).
+        if role == "unread" {
+            let badge = first_readable(text, &[bg]).unwrap_or_else(|| readable_on(bg));
+            css.insert("--color-status-unread-badge-text".into(), hex(badge));
+        }
     }
     css.insert(
         "--color-status-starting".into(),
@@ -606,19 +611,24 @@ fn toward(color: Color, pole: Color) -> [Color; 51] {
 }
 
 /// A group header's count (`SidebarGroupHeader.tsx`): its fill, `hue` at `percent` over the header's backdrops, and
-/// its text. The text is `text` stepped toward black or white, whichever first reads at 4.5:1 on every backdrop, since
-/// a mid-grey theme's sidebar can want the pole its page does not. Where neither does, the count is the hue opaque.
+/// its text, from `first_readable`, since a mid-grey theme's sidebar can want the pole its page does not. Where no step
+/// reads, the count is the hue opaque.
 fn count_pill(hue: Color, text: Color, percent: u8, backdrops: [Color; 4]) -> (String, Color) {
     // The fill's alpha as a byte, so the model composites what the browser paints.
     let byte = (f32::from(percent) * 2.55).round() as u8;
     let pills = backdrops.map(|b| composite(hue, b, f32::from(byte) / 255.0));
+    first_readable(text, &pills)
+        .map(|c| (format!("{}{byte:02x}", hex(hue)), c))
+        .unwrap_or_else(|| (hex(hue), readable_on(hue)))
+}
+
+/// `text` stepped toward black and white in turn, the first step that reads at 4.5:1 on every one of `surfaces`.
+fn first_readable(text: Color, surfaces: &[Color]) -> Option<Color> {
     let [dark, light] = [BLACK, WHITE].map(|pole| toward(text, pole));
     dark.into_iter()
         .zip(light)
         .flat_map(|(d, l)| [d, l])
-        .find(|c| worst_contrast(*c, &pills) >= TEXT_CONTRAST_RATIO)
-        .map(|c| (format!("{}{byte:02x}", hex(hue)), c))
-        .unwrap_or_else(|| (hex(hue), readable_on(hue)))
+        .find(|c| worst_contrast(*c, surfaces) >= TEXT_CONTRAST_RATIO)
 }
 
 /// `c`'s lowest contrast against any of `surfaces`.
@@ -1001,8 +1011,8 @@ mod tests {
     /// OKLab distance kept between the four role colours: the accent, waiting, unread and running.
     const ROLE_GAP: f32 = 0.05;
 
-    /// Each group header count's text on its fill over every header backdrop, the fill's alpha as the browser reads it,
-    /// and, where `tinted` names it, whether a count kept its tint.
+    /// The sidebar toggle's count on the page, and each group header count's text on its fill over every header
+    /// backdrop, the fill's alpha as the browser reads it, and, where `tinted` names it, whether a count kept its tint.
     fn assert_counts_readable(
         name: &str,
         vars: &BTreeMap<String, String>,
@@ -1011,6 +1021,11 @@ mod tests {
         let var = |k: &str| color_from_hex(&vars[k]);
         let [page, sidebar, hover] =
             ["900", "950", "800"].map(|s| var(&format!("--color-surface-{s}")));
+        let badge = contrast_ratio(var("--color-status-unread-badge-text"), page);
+        assert!(
+            badge >= TEXT_CONTRAST_RATIO,
+            "{name}: the sidebar toggle's count on surface-900 is {badge:.2}"
+        );
         for role in ["error", "unread", "waiting"] {
             let fill = &vars[&format!("--color-status-{role}-count")];
             let alpha = fill.get(7..9).map_or(1.0, |a| {
@@ -1037,22 +1052,28 @@ mod tests {
 
     #[test]
     fn user_themes_group_counts_stay_readable() {
-        // Dark user themes whose error count fell short: by 0.1 hovered near the top of the sidebar; at 2:1 at rest on
-        // mid grey, where the sidebar wants the pole the page does not; and on a lighter grey with a white error, where
-        // no text reads on the tint and the count turns opaque.
+        // Dark user themes whose counts fell short: the error count by 0.1 hovered near the top of the sidebar; at 2:1
+        // at rest on mid grey, where the sidebar wants the pole the page does not; on a lighter grey with a white
+        // error, where no text reads on the tint and the count turns opaque; and the toggle's white unread count at
+        // 4.17:1 on a grey page with a darker sidebar.
         for (palette, tinted) in [
-            ("#101010/#c34141", true),
-            ("#808080/#000000", true),
-            ("#8a8a8a/#ffffff", false),
+            ("#101010/#c34141/", Some(true)),
+            ("#808080/#000000/", Some(true)),
+            ("#8a8a8a/#ffffff/", Some(false)),
+            ("#7c7c7c/#000000/#ffffff", None),
         ] {
-            let (background, error) = palette.split_once('/').unwrap();
-            let theme = Theme {
+            let mut parts = palette.split('/');
+            let [background, error, unread] = [(); 3].map(|_| parts.next().unwrap());
+            let mut theme = Theme {
                 background: color_from_hex(background),
                 error: color_from_hex(error),
                 ..Theme::default()
             };
+            if !unread.is_empty() {
+                theme.unread = color_from_hex(unread);
+            }
             let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
-            assert_counts_readable(palette, &vars, |role| (role == "error").then_some(tinted));
+            assert_counts_readable(palette, &vars, |role| tinted.filter(|_| role == "error"));
         }
     }
 

@@ -18,6 +18,7 @@ import { OFFLINE_TITLE } from "../../lib/connectionState";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ContextMenu";
 import { OwnerAvatar } from "../OwnerAvatar";
 import { Tooltip } from "../Tooltip";
+import { StatusGlyph } from "../StatusGlyph";
 import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
 import { useContextMenu } from "../useContextMenu";
 import { useLongPress } from "./useLongPress";
@@ -219,7 +220,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           >
             {group.displayName}
           </span>
-          {/* The compact rail fits one badge's width, so there both stack and the counts drop their dots. */}
+          {/* The compact rail fits one badge's width, so there both stack and the counts drop their dots, not the Waiting glyph. */}
           {/* A hidden Group needs you only through its rows' own markers. */}
           {countsShown && !props.hidden && (errorCount > 0 || needsYou > 0) && (
             <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>
@@ -245,13 +246,21 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
                     }`}
                     data-testid="sidebar-group-needs-you-badge"
                   >
-                    {!compact && (
+                    {waitingCount > 0 ? (
+                      // The Waiting status glyph rows show, so a waiting count differs by more than colour.
                       <span
                         aria-hidden="true"
-                        className={`size-1.5 rounded-full ${waitingCount > 0 ? "bg-status-waiting" : "bg-status-unread"}`}
-                      />
+                        className="font-mono leading-none"
+                        data-testid="sidebar-group-waiting-mark"
+                      >
+                        <StatusGlyph status="Waiting" createdAt={null} />
+                      </span>
+                    ) : (
+                      !compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-unread" />
                     )}
-                    <span aria-hidden="true">{needsYou}</span>
+                    <span aria-hidden="true" data-count>
+                      {needsYou}
+                    </span>
                     <span className="sr-only">{needsYouText}</span>
                   </span>
                 </Tooltip>

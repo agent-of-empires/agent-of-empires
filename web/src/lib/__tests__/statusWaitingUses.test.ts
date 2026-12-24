@@ -28,7 +28,7 @@ it("keeps the waiting colour to the uses that show a Session needing you", () =>
     "components/acp/subagents/SubagentDetail.tsx": 1,
     "components/plugin/paneBlocks.tsx": 3,
     "components/sidebar/SessionRow.tsx": 1,
-    "components/sidebar/SidebarGroupHeader.tsx": 3,
+    "components/sidebar/SidebarGroupHeader.tsx": 2,
     "index.css": 7,
     "lib/pluginUi.ts": 2,
     "lib/session.ts": 2,
