@@ -6590,6 +6590,44 @@ time.sleep(60)
         assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
     }
 
+    /// A roster write through an admission captured before its profile was renamed is refused
+    /// rather than recreating the old profile, and the moved row keeps its pending fork for the
+    /// next launch to record.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_roster_write_after_a_profile_rename_is_refused() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("fork", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.source_profile = "work".into();
+        row.fork_pending = Some("parent".into());
+        let id = row.id.clone();
+        crate::session::Storage::new_unwatched("work")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(row);
+                Ok(())
+            })
+            .unwrap();
+        let (admission, _) = capture_durable_launch(Some("work"), &id, None, false)
+            .await
+            .unwrap();
+        let admission = admission.expect("an admission for the stored row");
+        let root = crate::session::get_app_dir().unwrap();
+        crate::session::purge_owners::initialize(&root).unwrap();
+        crate::session::rename_profile("work", "renamed").unwrap();
+
+        let generation = admission.generation;
+        record_fork_children(&*admission.store, generation, &id, "parent", &[]).unwrap_err();
+        assert!(!root.join("profiles/work").exists());
+        let moved = crate::session::Storage::new_unwatched("renamed")
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(moved[0].fork_pending.as_deref(), Some("parent"));
+        assert!(moved[0].fork_children.is_none());
+    }
+
     /// A plugin update between setup and startup, of its env alone too, prepares the launch
     /// again from the current definition, once, so the adapter starts with the env that
     /// version declares; a second update fails it before anything starts, and so does the
