@@ -1815,6 +1815,64 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_folder_the_daemon_cannot_open_is_named_in_the_startup_error() {
+        use crate::server::acp_sandbox::test_support as docker;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let id = "s-unreadable-config";
+        let store = format!(".claude/sandbox-v2/{id}");
+        let inside = format!("{store}/sessions");
+        let mut failures = Vec::new();
+        for (folder, in_store) in [(&*inside, true), (".claude/projects/blocked", false)] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let (_runtime, _path) = docker::construction_runtime();
+            let _hooks = docker::ConstructionHookCleanup(id.into());
+            let project = tempfile::TempDir::new().unwrap();
+            let project_path = project.path().to_string_lossy();
+            let inst = test_fixtures::sandboxed_instance(home.path(), id, &project_path, true);
+            let blocked =
+                crate::session::test_support::block_config_folder(home.path(), &inst, folder);
+            let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+            let path = blocked.0.to_str().unwrap();
+            let mut cause = serde_json::json!({"kind": "sandbox_config_unreadable", "path": path});
+            if in_store {
+                let store = home.path().join(&store).canonicalize().unwrap();
+                cause["repair"] = format!(
+                    "sudo chown -R {}:{} {}",
+                    nix::unistd::geteuid(),
+                    nix::unistd::getegid(),
+                    shell_words::quote(store.to_str().unwrap())
+                )
+                .into();
+            }
+            let newest = || {
+                let (message, got) =
+                    test_fixtures::newest_startup_error(&state, id).unwrap_or_default();
+                let got = serde_json::to_value(got).unwrap();
+                let named = message.contains(path) && message.contains("Permission denied");
+                (!(named && got == cause)).then(|| format!("{message:?} cause {got}"))
+            };
+
+            let mut tick = Tick::default();
+            tick.run(&state).await;
+            failures.extend(newest().map(|e| format!("in_store={in_store}: {e}")));
+            if in_store {
+                for _ in 0..RECONCILER_MAX_RESPAWNS_IN_WINDOW + 1 {
+                    state.acp_supervisor.note_startup_failure(id);
+                    tick.run(&state).await;
+                }
+                assert!(tick.parked.contains(id), "the respawn budget parks it");
+                failures.extend(newest().map(|e| format!("after the park: {e}")));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// A sandboxed row in `separate_login` mode with a `{}` shared credential,
     /// re-armed by a startup failure before every tick, after enough ticks to
     /// spend the respawn budget.

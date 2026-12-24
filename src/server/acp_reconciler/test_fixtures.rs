@@ -142,17 +142,23 @@ pub(super) fn log_events(state: &AppState, id: &str, events: &[Logged]) {
     }
 }
 
-pub(super) fn newest_startup_cause(state: &AppState, id: &str) -> Option<StartupCause> {
+pub(super) fn newest_startup_error(
+    state: &AppState,
+    id: &str,
+) -> Option<(String, Option<StartupCause>)> {
     state
         .acp_event_store
         .replay_from(id, 0)
         .into_iter()
         .rev()
         .find_map(|(_, e)| match e {
-            Event::AgentStartupError { cause, .. } => Some(cause),
+            Event::AgentStartupError { message, cause, .. } => Some((message, cause)),
             _ => None,
         })
-        .flatten()
+}
+
+pub(super) fn newest_startup_cause(state: &AppState, id: &str) -> Option<StartupCause> {
+    newest_startup_error(state, id).and_then(|(_, cause)| cause)
 }
 
 /// Logs a rate limit whose reset is long past, after a removed container when `container_gone`,

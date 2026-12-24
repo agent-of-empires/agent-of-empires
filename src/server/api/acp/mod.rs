@@ -615,6 +615,76 @@ mod tests {
         (change.old, change.new)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_retry_from_error_publishes_why_the_sandbox_config_is_unreadable() {
+        use crate::server::{acp_sandbox::test_support as docker, test_support as support};
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, _path) = docker::construction_runtime();
+        let project = tempfile::tempdir().unwrap();
+        let mut got = Vec::new();
+        for endpoint in ["spawn", "restart"] {
+            let id = format!("sess-unreadable-{endpoint}");
+            let _hooks = docker::ConstructionHookCleanup(id.clone());
+            let mut inst = crate::session::Instance::new(&id, project.path().to_str().unwrap());
+            inst.id = id.clone();
+            inst.source_profile = "default".into();
+            inst.view = crate::session::View::Structured;
+            inst.status = crate::session::Status::Error;
+            let shared =
+                crate::session::test_support::sandbox_needing_login(home.path(), &mut inst);
+            crate::session::test_support::write_fake_shared_credential(&shared);
+            let folder = format!(".claude/sandbox-v2/{id}/sessions");
+            let _blocked =
+                crate::session::test_support::block_config_folder(home.path(), &inst, &folder);
+            support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+            let (launcher, _launches) = support::counting_failing_launcher();
+            let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let request = Ok(Json(worker::SpawnAcpRequest {
+                agent: Some("claude".into()),
+                model: None,
+                additional_dirs: Vec::new(),
+                provider_env: Vec::new(),
+            }));
+            let response = if endpoint == "spawn" {
+                spawn_acp(State(state.clone()), Path(id.clone()), request)
+                    .await
+                    .into_response()
+            } else {
+                restart_acp(State(state.clone()), Path(id.clone()), request)
+                    .await
+                    .into_response()
+            };
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                state.runtime.work.drain(),
+            )
+            .await
+            .expect("the launch settles");
+            state.acp_supervisor.flush_events();
+            let causes: Vec<serde_json::Value> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    crate::acp::Event::AgentStartupError { cause, .. } => {
+                        Some(serde_json::to_value(cause).unwrap()["kind"].clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            got.push((endpoint, response.status().as_u16(), causes));
+        }
+        let kind = vec![serde_json::json!("sandbox_config_unreadable")];
+        assert_eq!(got, [("spawn", 500, kind.clone()), ("restart", 500, kind)]);
+    }
+
     /// A Retry from a Stopped row shows `Starting` through either handler, and its failed
     /// launch lands in the log as the Agent's startup error: the row ends `Error`, boot's fold
     /// says so, and it notifies once. A dormant `Idle` row's Retry shows no `Starting`.
@@ -750,6 +820,15 @@ mod tests {
         fn store_unavailable() -> anyhow::Error {
             crate::session::NativeStoreUnavailable.into()
         }
+        fn pull_failed() -> anyhow::Error {
+            anyhow::Error::from(crate::containers::error::DockerError::ImagePullFailed {
+                runtime: "docker",
+                image: "alpine:latest".into(),
+                detail: "authentication required".into(),
+                reason: crate::containers::image_pull::PullFailureReason::Auth,
+            })
+            .context("ensuring sandbox container")
+        }
         fn login_required() -> anyhow::Error {
             crate::session::SandboxLoginRequired {
                 tool: "claude".into(),
@@ -807,6 +886,16 @@ mod tests {
                 "prepare-failed-restart",
                 "restart",
                 "fail",
+                &failed,
+                Error,
+                1,
+                1,
+                None,
+            ),
+            (
+                "prepare-pull-failed",
+                "spawn",
+                "pull",
                 &failed,
                 Error,
                 1,
@@ -901,6 +990,7 @@ mod tests {
                 "superseded" => fail_next_preparation(&id, superseded),
                 "login" => fail_next_preparation(&id, login_required),
                 "store" => fail_next_preparation(&id, store_unavailable),
+                "pull" => fail_next_preparation(&id, pull_failed),
                 _ => {}
             }
             let (launch_state, launch_id) = (state.clone(), id.clone());
@@ -1000,6 +1090,8 @@ mod tests {
             if prepare == "fail" {
                 assert!(messages.iter().all(preparation), "{case}: {messages:?}");
             }
+            let leaked = |m: &String| m.contains("authentication required");
+            assert!(!messages.iter().any(leaked), "{case}: {messages:?}");
             // A parked launch goes on past its preparation, which other tests cover.
             let errors = messages
                 .iter()
