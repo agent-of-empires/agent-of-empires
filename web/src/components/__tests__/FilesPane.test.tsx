@@ -130,6 +130,7 @@ describe("FilesPane", () => {
     // Cmd+Backspace too, since a Mac laptop's delete key sends Backspace.
     // Drafts opened under another spelling or through a symlinked folder are the same file.
     const aliases = [draft("s4", ".//.env", null), draft("s4", "link/env", ".env")];
+    const outside = draft("s4", "/.env/notes.md", "docs/notes.md");
     fireEvent.keyDown(screen.getByRole("button", { name: ".env" }), { key: "Backspace", metaKey: true });
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText(/Unsaved changes to its files are discarded too/)).toBeTruthy();
@@ -137,6 +138,9 @@ describe("FilesPane", () => {
     await waitFor(() => expect(onEntryDeleted).toHaveBeenCalledWith(".env"));
     expect(del).toHaveBeenCalledWith("s4", ".env", "file");
     for (const k of [key, ...aliases]) expect(getFileDraft(k)).toBeUndefined();
+    // An absolute path's first folder is not the tree's entry of that name.
+    expect(getFileDraft(outside)).toBeDefined();
+    setFileDraft(outside, null);
 
     // The index may carry a lossy name, so a file found only through it is never changed.
     fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
