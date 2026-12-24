@@ -108,7 +108,7 @@ function SortableTab({
     <div
       ref={setRefs}
       style={style}
-      className={`group flex items-center ${minWidth} transition-colors ${
+      className={`group relative flex items-center ${minWidth} transition-colors ${
         isDragging ? "opacity-40" : ""
       } ${isActive ? "text-text-primary" : "text-text-dim hover:text-text-secondary"}`}
     >
@@ -231,22 +231,25 @@ export function Dock({
       return;
     }
     const strip = stripRef.current;
+    const focused = focusedByKeyboardRef.current ? strip?.querySelector<HTMLElement>(":focus-visible") : null;
     // Unless the active tab changed, a tab with keyboard focus is the one to keep in view.
-    const followFocus = focusedByKeyboardRef.current && alignedIdRef.current === activeId;
-    const focused = followFocus ? strip?.querySelector<HTMLElement>(":focus-visible")?.parentElement : null;
-    const el = focused ?? tabElsRef.current.get(activeId);
-    if (!strip || !el) return;
+    const focusedTab = alignedIdRef.current === activeId ? focused?.parentElement : null;
+    const tab = focusedTab ?? tabElsRef.current.get(activeId);
+    if (!strip || !tab) return;
+    // A tab wider than the strip cannot show all its controls, so the focused one goes first.
+    const control = focused?.parentElement === tab && tab.offsetWidth > strip.clientWidth ? focused : null;
     alignedIdRef.current = activeId;
     alignPendingRef.current = false;
     // Offsets ignore the transform a drag leaves on a displaced tab; client rects include it.
-    const elLeft = el.offsetLeft - strip.offsetLeft;
-    const elRight = elLeft + el.offsetWidth;
+    // The tab is `relative`, so a control's offset counts from the tab.
+    const elLeft = tab.offsetLeft - strip.offsetLeft + (control?.offsetLeft ?? 0);
+    const elRight = elLeft + (control ?? tab).offsetWidth;
     const viewLeft = strip.scrollLeft;
     const viewRight = viewLeft + strip.clientWidth;
     if (elRight > viewRight) {
       strip.scrollLeft = elRight - strip.clientWidth;
     } else if (elLeft < viewLeft) {
-      // A tab wider than the strip keeps its right edge, where the close button is.
+      // Anything wider than the strip keeps its right edge, where a tab's close button is.
       strip.scrollLeft = Math.max(elLeft, elRight - strip.clientWidth);
     }
   }, [activeId]);

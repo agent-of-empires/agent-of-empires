@@ -428,4 +428,37 @@ test.describe("Dockable pane system", () => {
     await expect(diffClose).toBeFocused();
     await expectWithinStrip(strip, diffClose);
   });
+
+  test("shrinking a split terminal dock keeps a keyboard-focused tab button in view, not its close button", async ({
+    page,
+  }) => {
+    await openSession(page);
+    await mockSessionsList(page, () => [{ id: SESSION, title: "pinch-test", is_sandboxed: true }]);
+    await page.goto(`/session/${SESSION}`);
+    await terminalBelowDiff(page);
+    await page.getByLabel("Move diff to bottom dock").click();
+    await page.getByLabel("Move pinch-test · 1 to bottom dock").click();
+    await expect.poll(() => dockTabOrder(page, "bottom")).toEqual(["diff", "terminal:pinch-test:0"]);
+    const target = await tabCenter(page, "diff");
+    await dragTab(page, "terminal:pinch-test:0", target, async () => {
+      const zone = (await page.getByTestId("pane-split-bottom-0-after").boundingBox())!;
+      await page.mouse.move(zone.x + zone.width / 2, zone.y + zone.height / 2, { steps: 6 });
+    });
+    await expect.poll(() => dockGroupCount(page, "bottom")).toBe(2);
+
+    const strip = page.locator('[data-pane-dock="bottom"][data-pane-group="1"] [role="tablist"] > div').first();
+    const tab = page.getByTestId("pane-tab-terminal:pinch-test:0");
+    await page.getByLabel("Close pinch-test · 1").focus();
+    await page.keyboard.press("Shift+Tab");
+    await expect(tab).toBeFocused();
+
+    await page.setViewportSize({ width: 770, height: 720 });
+    await expect.poll(() => strip.evaluate((el) => el.clientWidth)).toBeLessThan(24);
+    // The strip realigns after the first frame's callbacks, so the second one sees the result.
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const [stripBox, tabBox] = await Promise.all([strip, tab].map(async (l) => (await l.boundingBox())!));
+    // The button is wider than the strip, so it fills it.
+    expect(tabBox!.x).toBeLessThanOrEqual(stripBox!.x + 1);
+    expect(tabBox!.x + tabBox!.width).toBeGreaterThanOrEqual(stripBox!.x + stripBox!.width - 1);
+  });
 });
