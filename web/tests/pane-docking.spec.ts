@@ -1,9 +1,10 @@
 // Dockable panes: tab strips, activity-bar toggles, moves between docks, split groups, and plugin panes.
 
 import { test, expect } from "./helpers/mockedTest";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
 import { openPanelsByDefault } from "./helpers/apiMocks";
+import { mockSessionsList } from "./helpers/sessions";
 
 const SESSION = "pinch-test";
 
@@ -205,5 +206,120 @@ test.describe("Dockable pane system", () => {
     await expect(page.getByTestId("pane-tab-files")).toHaveCount(0);
     await expect.poll(() => dockGroupCount(page, "right")).toBe(2);
     await expect(page.getByTestId("pane-tab-diff")).toBeVisible();
+  });
+
+  test("narrow dock shrinks tab titles so the active close button stays visible, and scrolls when full", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => localStorage.setItem("aoe-split-ratio", "280"));
+    await openSession(page);
+    await mockSessionsList(page, () => [{ id: SESSION, title: "very-long-session-title-that-overflows" }]);
+    await page.goto(`/session/${SESSION}`);
+    await terminalBelowDiff(page);
+
+    const expectTabInStrip = async (strip: Locator, tab: Locator, close: Locator) => {
+      const stripBox = (await strip.boundingBox())!;
+      const tabBox = (await tab.boundingBox())!;
+      const closeBox = (await close.boundingBox())!;
+      expect(tabBox.x).toBeGreaterThanOrEqual(stripBox.x - 1);
+      expect(tabBox.x + tabBox.width).toBeLessThanOrEqual(stripBox.x + stripBox.width + 1);
+      expect(closeBox.x).toBeGreaterThanOrEqual(stripBox.x - 1);
+      expect(closeBox.x + closeBox.width).toBeLessThanOrEqual(stripBox.x + stripBox.width + 1);
+    };
+
+    const strip = page.locator('[data-pane-dock="right"][data-pane-group="1"] [role="tablist"] > div').first();
+    const firstTab = page.getByTestId("pane-tab-terminal:pinch-test:0");
+    const firstClose = page.getByLabel("Close very-long-session-title-that-overflows · 1");
+    await expectTabInStrip(strip, firstTab, firstClose);
+    expect(await strip.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+
+    // Too many tabs: strip scrolls, and the newly active tab (with its close button) scrolls into view.
+    for (let i = 0; i < 4; i++) {
+      await page.getByLabel("New terminal for very-long-session-title-that-overflows").first().click();
+    }
+    const lastTab = page.getByTestId("pane-tab-terminal:pinch-test:4");
+    const lastClose = page.getByLabel("Close very-long-session-title-that-overflows · 5");
+    await expect(lastTab).toHaveAttribute("aria-selected", "true");
+    expect(await strip.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+    await expectTabInStrip(strip, lastTab, lastClose);
+
+    // Switching back to an off-screen earlier tab via the terminal switcher scrolls it into view.
+    await page.getByTestId("terminal-switcher-toggle").first().click();
+    await page.getByTestId("terminal-switcher-menu").getByTestId(`terminal-switcher-item-${SESSION}-0-host`).click();
+    await expect(firstTab).toHaveAttribute("aria-selected", "true");
+    await expectTabInStrip(strip, firstTab, firstClose);
+
+    // Maximizing, picking the last tab, then restoring back to 280px keeps the active tab in view.
+    await page.getByTestId("dock-maximize").click();
+    await lastTab.click();
+    await expect(lastTab).toHaveAttribute("aria-selected", "true");
+    await page.getByTestId("dock-maximize").click();
+    await expect(() => expectTabInStrip(strip, lastTab, lastClose)).toPass();
+  });
+
+  test("badged tabs keep readable titles and never overlap the close button at 280px", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("aoe-split-ratio", "280"));
+    await openSession(page);
+    await mockSessionsList(page, () => [{ id: SESSION, title: "sandboxed-session-title", is_sandboxed: true }]);
+    await page.goto(`/session/${SESSION}`);
+    await terminalBelowDiff(page);
+
+    const strip = page.locator('[data-pane-dock="right"][data-pane-group="1"] [role="tablist"] > div').first();
+    const tab = page.getByTestId("pane-tab-terminal:pinch-test:0");
+    const title = tab.locator("span").first();
+    const badge = tab.locator("span").nth(1);
+    const close = page.getByLabel("Close sandboxed-session-title · 1");
+
+    const stripBox = (await strip.boundingBox())!;
+    const titleBox = (await title.boundingBox())!;
+    const badgeBox = (await badge.boundingBox())!;
+    const closeBox = (await close.boundingBox())!;
+
+    expect(titleBox.width).toBeGreaterThanOrEqual(28);
+    expect(badgeBox.x + badgeBox.width).toBeLessThanOrEqual(closeBox.x + 1);
+    expect(closeBox.x).toBeGreaterThanOrEqual(stripBox.x - 1);
+    expect(closeBox.x + closeBox.width).toBeLessThanOrEqual(stripBox.x + stripBox.width + 1);
+  });
+
+  test("active tab close button stays visible when an earlier Diff tab gains a count badge", async ({ page }) => {
+    let resolveDiff!: () => void;
+    const diffReady = new Promise<void>((r) => {
+      resolveDiff = r;
+    });
+    await page.addInitScript(() => localStorage.setItem("aoe-split-ratio", "280"));
+    await openSession(page);
+    await mockSessionsList(page, () => [{ id: SESSION, title: "pinch-test" }]);
+    await page.route("**/api/sessions/*/diff/files", async (r) => {
+      await diffReady;
+      const files = Array.from({ length: 123 }, (_, i) => ({
+        path: `src/file-${i}.ts`,
+        status: "modified",
+        additions: 1,
+        deletions: 0,
+      }));
+      await r.fulfill({ json: { files, per_repo_bases: [], warning: null } });
+    });
+    await page.goto(`/session/${SESSION}`);
+    await terminalBelowDiff(page);
+
+    // Move terminal:pinch-test:0 into group 0 after Diff and keep it active.
+    const diff = await tabCenter(page, "diff");
+    await dragTab(page, "terminal:pinch-test:0", { x: diff.x + 24, y: diff.y });
+    await expect.poll(() => dockGroupCount(page, "right")).toBe(1);
+    const activeTerminal = page.getByTestId("pane-tab-terminal:pinch-test:0");
+    await expect(activeTerminal).toHaveAttribute("aria-selected", "true");
+
+    // Resolve async Diff files so Diff grows to min-w-[7.5rem] for badge "123".
+    resolveDiff();
+    await expect(page.getByTestId("pane-tab-diff")).toContainText("123");
+
+    const strip = page.locator('[data-pane-dock="right"][data-pane-group="0"] [role="tablist"] > div').first();
+    const activeClose = page.getByLabel("Close pinch-test · 1");
+    await expect(async () => {
+      const stripBox = (await strip.boundingBox())!;
+      const closeBox = (await activeClose.boundingBox())!;
+      expect(closeBox.x).toBeGreaterThanOrEqual(stripBox.x - 1);
+      expect(closeBox.x + closeBox.width).toBeLessThanOrEqual(stripBox.x + stripBox.width + 1);
+    }).toPass();
   });
 });
