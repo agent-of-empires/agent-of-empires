@@ -1056,7 +1056,8 @@ pub(crate) struct UnstoredSessionChange {
 type QueuedAssignment = (crate::acp::protocol::AcpBroadcastFrame, String, bool);
 
 /// Commit `change` after the changes still kept for the row, keeping them all on a refusal.
-/// The caller holds the profile namespace read guard and the session's instance lock.
+/// The caller holds the session's instance lock and keeps a profile rename out, through the
+/// profile namespace or the profile's retirement lane.
 pub(super) fn persist_or_keep(
     state: &Arc<AppState>,
     profile: String,
@@ -1144,7 +1145,8 @@ impl Drop for WriteDone<'_> {
 }
 
 /// Retry the changes kept for `id`; true once nothing is left, a queued assignment included.
-/// The caller holds the profile namespace read guard and the session's instance lock.
+/// The caller holds the session's instance lock and keeps a profile rename out, through the
+/// profile namespace or the profile's retirement lane.
 pub(crate) async fn flush_unstored_session_changes(state: &Arc<AppState>, id: &str) -> bool {
     let (profile, generation) = match state
         .unstored_session_changes
