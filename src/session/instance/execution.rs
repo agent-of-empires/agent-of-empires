@@ -1997,7 +1997,7 @@ impl Instance {
     }
 
     /// The registry the launch plan in force was resolved from, else the live one.
-    fn launch_registry(&self) -> std::sync::Arc<crate::plugin::PluginRegistry> {
+    pub(super) fn launch_registry(&self) -> std::sync::Arc<crate::plugin::PluginRegistry> {
         self.launch_plan
             .as_ref()
             .map_or_else(crate::plugin::registry, |plan| plan.registry.clone())

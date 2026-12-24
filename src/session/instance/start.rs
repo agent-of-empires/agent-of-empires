@@ -3129,10 +3129,15 @@ else:
 
     #[test]
     fn a_profile_override_naming_the_takeover_keeps_its_wrapper_identity() {
-        use crate::session::test_support::{install_agent_plugin, isolate_app_dir_at};
+        use crate::session::test_support::{
+            install_agent_plugin, install_login_shell_path_command, isolate_app_dir_at,
+            isolate_home,
+        };
         let temp = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _app = isolate_app_dir_at(temp.path());
+        let _home = isolate_home(temp.path());
+        let _bin = install_login_shell_path_command(temp.path(), "claude-x", "#!/bin/sh\n");
         install_agent_plugin(
             "aoe.claude",
             "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
@@ -3153,6 +3158,7 @@ else:
             // The override keeps precedence over the declaration's mounts.
             assert!(row.declared_agent().is_none());
             assert_eq!(row.execution_agent().unwrap().name, "claude");
+            assert!(row.resolve_launch_execution().unwrap().is_some());
         });
     }
 }

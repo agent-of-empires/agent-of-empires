@@ -698,7 +698,7 @@ pub(crate) struct LaunchPlan {
 
 impl LaunchPlan {
     fn for_instance(instance: &Instance) -> Self {
-        let registry = crate::plugin::registry();
+        let registry = instance.launch_registry();
         Self {
             stored_command: instance.command.clone(),
             declaration: container_config::LaunchDeclaration::for_instance(instance, &registry),
