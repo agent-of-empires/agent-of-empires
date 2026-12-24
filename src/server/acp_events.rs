@@ -104,6 +104,49 @@ async fn pause_assignment_for_test(
     ack
 }
 
+#[cfg(test)]
+static IDENTITY_SAVE_PAUSE: std::sync::Mutex<Option<AssignmentPause>> = std::sync::Mutex::new(None);
+
+/// Pauses the listener after it captured `session_id`'s profile for a reset or clear, before
+/// it keeps the change.
+#[cfg(test)]
+fn identity_save_gate_for_test(session_id: &str) -> AssignmentListenerGate {
+    let (arrived, arrival) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let (applied, application) = tokio::sync::oneshot::channel();
+    *IDENTITY_SAVE_PAUSE.lock().unwrap() = Some(AssignmentPause {
+        session_id: session_id.to_owned(),
+        seq: None,
+        arrived,
+        release: released,
+        applied,
+    });
+    AssignmentListenerGate {
+        arrived: arrival,
+        release,
+        applied: application,
+    }
+}
+
+#[cfg(test)]
+async fn pause_identity_save_for_test(id: &str) -> AssignmentApplicationAck {
+    let pause = {
+        let mut pending = IDENTITY_SAVE_PAUSE.lock().unwrap();
+        if pending.as_ref().is_some_and(|pause| pause.session_id == id) {
+            pending.take()
+        } else {
+            None
+        }
+    };
+    let Some(pause) = pause else {
+        return AssignmentApplicationAck(None);
+    };
+    let ack = AssignmentApplicationAck(Some(pause.applied));
+    let _ = pause.arrived.send(());
+    let _ = pause.release.await;
+    ack
+}
+
 /// Applies live status, unread and session-id observations.
 /// One line per lifecycle frame. Approval lines carry the call id, never the
 /// title: for Bash-style tools the title is the full command.
@@ -757,6 +800,12 @@ async fn listen_to_acp_events(
         {
             seed_boot_status(&state, &frame.session_id).await;
         }
+        // A profile rename must not move the row between capturing its profile and keeping the
+        // change for it.
+        let _namespace = match &acp_change {
+            Some(_) => Some(state.profile_namespace.read().await),
+            None => None,
+        };
         // Identity and capability updates share lifecycle snapshot exclusion.
         let mutation_lock = if acp_change.is_some() || load_session_capability.is_some() {
             Some(state.instance_lock(&frame.session_id).await)
@@ -921,6 +970,8 @@ async fn listen_to_acp_events(
         // Sync FS (file copy + JSON write) goes through spawn_blocking
         // so the runtime stays responsive under large session lists.
         if let Some((profile, generation)) = profile_to_save {
+            #[cfg(test)]
+            let _identity_saved = pause_identity_save_for_test(&frame.session_id).await;
             let session_id_for_log = frame.session_id.clone();
             let session_id_for_save = frame.session_id.clone();
             let save_state = state.clone();
@@ -1005,7 +1056,7 @@ pub(crate) struct UnstoredSessionChange {
 type QueuedAssignment = (crate::acp::protocol::AcpBroadcastFrame, String, bool);
 
 /// Commit `change` after the changes still kept for the row, keeping them all on a refusal.
-/// The caller holds the session's instance lock.
+/// The caller holds the profile namespace read guard and the session's instance lock.
 pub(super) fn persist_or_keep(
     state: &Arc<AppState>,
     profile: String,
@@ -1093,7 +1144,7 @@ impl Drop for WriteDone<'_> {
 }
 
 /// Retry the changes kept for `id`; true once nothing is left, a queued assignment included.
-/// The caller holds the session's instance lock.
+/// The caller holds the profile namespace read guard and the session's instance lock.
 pub(crate) async fn flush_unstored_session_changes(state: &Arc<AppState>, id: &str) -> bool {
     let (profile, generation) = match state
         .unstored_session_changes
@@ -4346,6 +4397,76 @@ mod tests {
             let stored = if stuck { Some("old") } else { None };
             assert_eq!(row.acp_session_id.as_deref(), stored, "{stuck}");
         }
+    }
+
+    /// A clear whose profile the listener captured lands under the new name of a profile renamed
+    /// before it is kept, so a restart does not resume the cleared conversation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn a_clear_lands_under_a_profile_renamed_after_its_capture() {
+        use axum::response::IntoResponse;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("fork", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.source_profile = "work".into();
+        row.acp_session_id = Some("old".into());
+        let id = row.id.clone();
+        let state = test_support::build_native_test_app_state(vec![row]).await;
+        let listener = tokio::spawn(acp_event_listener(state.clone()));
+        let gate = identity_save_gate_for_test(&id);
+        let frame = AcpBroadcastFrame {
+            session_id: id.clone(),
+            seq: 1,
+            event: Arc::new(crate::acp::Event::SessionCleared),
+            worker_generation: None,
+            sidebar_status: Some(Status::Idle),
+            recorded_at: None,
+        };
+        state
+            .acp_events_tx
+            .send(frame)
+            .expect("listener is subscribed");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let arrived = tokio::time::timeout_at(deadline, gate.arrived).await;
+        arrived.expect("the clear reached its save").unwrap();
+        assert!(
+            state.profile_namespace.try_write().is_err(),
+            "a rename can move the captured profile"
+        );
+
+        let body = crate::daemon::RenameProfileBody {
+            new_name: "renamed".into(),
+        };
+        let (rename_state, path) = (state.clone(), axum::extract::Path("work".to_owned()));
+        let rename = tokio::spawn(async move {
+            let state = axum::extract::State(rename_state);
+            crate::server::api::rename_profile(state, path, Ok(axum::Json(body)))
+                .await
+                .into_response()
+        });
+        while state.profile_namespace.try_read().is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the rename never queued"
+            );
+            tokio::task::yield_now().await;
+        }
+        gate.release.send(()).unwrap();
+        let applied = tokio::time::timeout_at(deadline, gate.applied).await;
+        applied.expect("the clear was kept").unwrap();
+        let renamed = tokio::time::timeout_at(deadline, rename).await;
+        assert!(renamed
+            .expect("the rename ended")
+            .unwrap()
+            .status()
+            .is_success());
+        listener.abort();
+
+        retry_unstored_session_changes(&state).await;
+        let disk = test_support::load_instances_from_disk_for_test("renamed");
+        let row = disk.iter().find(|row| row.id == id).expect("the row");
+        assert_eq!(row.acp_session_id, None);
+        assert!(state.unstored_session_changes.lock().unwrap().is_empty());
     }
 
     // Applying Cleared must null the stored id and force a clean restart by
