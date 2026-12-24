@@ -1256,6 +1256,22 @@ impl KeptSessionChanges {
     }
 }
 
+/// Rebind the changes kept for `from`'s rows to `to` once the profile was renamed. The caller
+/// holds the profile namespace write guard.
+pub(crate) fn rename_unstored_session_changes(state: &AppState, from: &str, to: &str) {
+    for entry in state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values_mut()
+        .filter(|entry| entry.profile == from)
+    {
+        entry.profile = to.to_owned();
+        // A write still in flight targets the old profile's store and must not end this one.
+        entry.writing = false;
+    }
+}
+
 pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &str) {
     use crate::acp::state::Event;
     use std::sync::atomic::Ordering;

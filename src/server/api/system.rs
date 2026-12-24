@@ -2939,6 +2939,11 @@ async fn commit_profile_owned(
         if let ProfileMutation::Rename { name, body } = &mutation {
             state.rename_served_profile(name, &body.new_name);
             crate::server::rename_profile_disk_watch(&state, name, &body.new_name).await;
+            crate::server::acp_events::rename_unstored_session_changes(
+                &state,
+                name,
+                &body.new_name,
+            );
         }
     }
     let loaded = match loaded {
