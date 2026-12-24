@@ -10760,21 +10760,37 @@ async fn create_refuses_an_agent_whose_featured_plugin_is_missing() {
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"], "agent_unavailable", "{body}");
     }
-    // A configured default is classified before the view is validated.
     crate::session::config::update_config(|config| {
-        config.session.default_tool = Some("zzmissing".into());
+        let agents = &mut config.session.custom_agents;
+        agents.insert("blank-command".into(), " ".into());
     })
     .unwrap();
-    let (status, body) = post_create(
-        &state,
-        serde_json::json!({
-            "title": "missing", "path": "", "tool": "", "scratch": true,
-            "view": "structured", "profile": "test", "cli": {},
-        }),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"], "agent_unavailable", "{body}");
+    // A configured default is classified before the view is validated.
+    for (default, code, text) in [
+        ("zzmissing", "agent_unavailable", "aoe plugin install"),
+        ("nope", "default_agent_unresolved", "Unknown tool: nope"),
+        (
+            "blank-command",
+            "default_agent_unresolved",
+            "custom agent 'blank-command' has an empty command",
+        ),
+    ] {
+        crate::session::config::update_config(|config| {
+            config.session.default_tool = Some(default.into());
+        })
+        .unwrap();
+        let (status, body) = post_create(
+            &state,
+            serde_json::json!({
+                "title": "missing", "path": "", "tool": "", "scratch": true,
+                "view": "structured", "profile": "test", "cli": {},
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], code, "{body}");
+        assert!(body["message"].as_str().unwrap().contains(text), "{body}");
+    }
     assert!(state.instances.read().await.is_empty());
 }
 
