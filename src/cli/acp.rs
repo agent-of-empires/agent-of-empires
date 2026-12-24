@@ -460,7 +460,7 @@ fn version_verdict(
             ),
         };
         let version = pinned_version(&adapter, prebuilt);
-        if version.is_none() {
+        if version.is_none() && command_present {
             notes.push(format!(
                 "prebuilt copy's version is unknown; only a session's handshake checks >={min}"
             ));
@@ -1586,12 +1586,16 @@ mod tests {
         assert!(issue.install_command.is_none());
         let refused = version_verdict(&pinned, false, false, None).0.unwrap();
         assert!(!refused.reason.contains("fall back"), "{refused:?}");
+        pinned.proxy.as_mut().unwrap().failure_policy = ProxyFailurePolicy::Refuse;
+        let refused = version_verdict(&pinned, true, false, None).0.unwrap();
+        assert!(!refused.reason.contains("fall back"), "{refused:?}");
         let unknown = version_verdict(&tool("wraptool", min("2.0.0")), true, false, weird.as_ref());
         assert!(unknown.0.is_none() && unknown.1.len() == 1, "{unknown:?}");
         for row in [&tool("claude-agent-acp", min("99.0.0")), base] {
             let (issue, notes) = version_verdict(row, true, true, None);
             assert!(issue.is_none() && notes.len() == 1, "{issue:?} {notes:?}");
         }
+        assert!(version_verdict(base, false, true, None).1.is_empty());
     }
 
     #[test]
