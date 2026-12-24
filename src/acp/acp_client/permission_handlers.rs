@@ -272,7 +272,7 @@ pub(super) async fn handle_permission_request(
     // A destructive approval keeps the card's hold-to-allow, which the plan
     // modal's Allow would bypass.
     if !approval.destructive {
-        approval.plan = approval_plan_text(profile, enriched_raw_input.as_ref());
+        approval.plan = approval_plan_text(profile, enriched_raw_input.as_ref(), &request.meta);
     }
     let nonce = approval.nonce.clone();
 
