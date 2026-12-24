@@ -247,6 +247,23 @@ describe("FilesPane", () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "x.ts" })));
   });
 
+  it("moves only an entry this page started dragging, whatever a drop's payload names", async () => {
+    editingOn();
+    const move = vi.spyOn(api, "moveSessionEntry").mockResolvedValue({ ok: true });
+    render(<FilesPane sessionId="s12" onOpenFile={vi.fn()} />);
+    const folder = await screen.findByRole("button", { name: "src" });
+    // Another page can set the tree's drag type and name any entry of this Session.
+    const forged = { types: ["application/x-aoe-project-path"], getData: () => '{"sessionId":"s12","path":".env"}' };
+    fireEvent.dragOver(folder, { dataTransfer: forged });
+    fireEvent.drop(folder, { dataTransfer: forged });
+    expect(move).not.toHaveBeenCalled();
+
+    const own = { types: forged.types, getData: () => ".env", setData: vi.fn(), effectAllowed: "" };
+    fireEvent.dragStart(screen.getByRole("button", { name: ".env" }), { dataTransfer: own });
+    fireEvent.drop(folder, { dataTransfer: own });
+    await waitFor(() => expect(move).toHaveBeenCalledWith("s12", ".env", "src/.env"));
+  });
+
   it("shows the Daemon's refusal and keeps the unsaved edits", async () => {
     editingOn();
     const error = vi.fn();

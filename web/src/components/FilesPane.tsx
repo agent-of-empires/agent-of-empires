@@ -44,8 +44,10 @@ export type FileTreeProps = Omit<Props, "sessionId">;
 
 type Editing = { kind: "file" | "dir"; parent: string } | { kind: "rename"; path: string };
 
-// Carries the dragged entry's Session and path; a separate type keeps drops of outside files and text out.
+// Marks a tree drag; a separate type keeps drops of outside files and text out.
 const DRAG_TYPE = "application/x-aoe-project-path";
+/** The entry this page is dragging. A drop names no entry itself, since another page can build any payload. */
+let dragging: { sessionId: string; path: string } | null = null;
 const ROW =
   "w-full flex items-center gap-1.5 pr-3 py-1 max-md:py-2.5 text-left font-mono md:text-meta max-md:text-[13px]";
 const indent = (depth: number) => ({ paddingLeft: `${depth * 16 + 12}px` });
@@ -297,8 +299,9 @@ function ProjectTree({
             e.preventDefault();
             e.stopPropagation();
             setDropTarget(null);
-            // Other windows of this origin receive the drag too; only this Session's entries move.
-            const dragged = parseDrag(e.dataTransfer.getData(DRAG_TYPE));
+            // Only an entry this page started dragging moves; its row may be gone before dragend.
+            const dragged = dragging;
+            dragging = null;
             if (dragged?.sessionId !== sessionId || isWithin(dragged.path, folder)) return;
             void move(dragged.path, joinPath(folder, dragged.path.slice(dragged.path.lastIndexOf("/") + 1)));
           },
@@ -359,9 +362,11 @@ function ProjectTree({
         }}
         draggable={writableRow(row)}
         onDragStart={(e) => {
-          e.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ sessionId, path: row.path }));
+          e.dataTransfer.setData(DRAG_TYPE, row.path);
           e.dataTransfer.effectAllowed = "move";
+          dragging = { sessionId, path: row.path };
         }}
+        onDragEnd={() => (dragging = null)}
         {...dropProps(row.kind === "dir" ? row.path : parentOf(row.path), row)}
         onClick={() => {
           if (!longPress.fired.current) activate(row);
@@ -546,12 +551,3 @@ function ProjectTree({
   );
 }
 
-function parseDrag(data: string): { sessionId: string; path: string } | null {
-  try {
-    const parsed: unknown = JSON.parse(data);
-    const { sessionId, path } = (parsed ?? {}) as Record<string, unknown>;
-    return typeof sessionId === "string" && typeof path === "string" && path ? { sessionId, path } : null;
-  } catch {
-    return null;
-  }
-}
