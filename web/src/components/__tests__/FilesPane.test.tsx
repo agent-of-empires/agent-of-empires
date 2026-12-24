@@ -100,6 +100,12 @@ describe("FilesPane", () => {
     fireEvent.keyDown(screen.getByRole("button", { name: "notes" }), { key: "F2" });
     fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
     expect(move).toHaveBeenCalledTimes(2);
+
+    // A trailing "/" is a slip, not a path from the root.
+    fireEvent.keyDown(screen.getByRole("button", { name: "main.rs" }), { key: "F2" });
+    fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "lib.rs/" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    await waitFor(() => expect(move).toHaveBeenCalledWith("s2", "src/main.rs", "src/lib.rs"));
   });
 
   it("asks again for edits typed while a move is in flight, and keeps them when declined", async () => {
