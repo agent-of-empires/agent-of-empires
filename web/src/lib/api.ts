@@ -49,6 +49,8 @@ interface Reply {
   status: number;
   /** Parsed JSON body, or null when the body is not JSON. */
   payload: Payload | null;
+  /** The refusal's `AoE-Error-Code`. */
+  code?: string;
 }
 
 type Failure = { kind: "error"; message: string };
@@ -56,7 +58,7 @@ type Failure = { kind: "error"; message: string };
 async function send(url: string, init?: RequestInit): Promise<Reply> {
   const res = await fetch(url, init);
   const payload = (await res.json().catch(() => null)) as Payload | null;
-  return { ok: res.ok, status: res.status, payload };
+  return { ok: res.ok, status: res.status, payload, code: res.headers.get("AoE-Error-Code") ?? undefined };
 }
 
 async function fetchOk(url: string, init?: RequestInit): Promise<boolean> {
@@ -651,7 +653,7 @@ export async function saveSessionFile(id: string, path: string, version: string,
   return {
     ok: response.ok,
     status: response.status,
-    code: stringField(response.payload, "error"),
+    code: response.code,
     error: stringField(response.payload, "message"),
   };
 }
