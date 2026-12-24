@@ -172,6 +172,27 @@ async fn native_flock_contention_releases_global_guards_and_rechecks_before_publ
                             if frame.session_id == client.id && matches!(frame.event.as_ref(), Event::ThinkingStarted) { break; }
                         }
                     }).await.expect("actual admission is durable before physical exclusion");
+                    let started_window = tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            let snapshot = inspection.query("producer-snapshot").await;
+                            for event in snapshot["events"].as_array().unwrap() {
+                                if event["stage"] != "committed" {
+                                    continue;
+                                }
+                                if let Some(body) = event.get("body") {
+                                    if let crate::acp::control_protocol::ControlBody::PromptStarted {
+                                        prompt_req_id, window_id, ..
+                                    } = serde_json::from_value(body.clone()).unwrap()
+                                    {
+                                        if Some(prompt_req_id) == request_id.as_i64() {
+                                            return window_id;
+                                        }
+                                    }
+                                }
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    }).await.expect("capture the original prompt window before adoption or completion");
                     let original_row = crate::session::Storage::open_unwatched("test").unwrap()
                         .load_instances_complete().unwrap().into_iter().find(|row| row.id == client.id).unwrap();
                     if profile_writer {
@@ -216,7 +237,7 @@ async fn native_flock_contention_releases_global_guards_and_rechecks_before_publ
                     let _observation = PublicationObservation;
                     peer.send(serde_json::json!({"jsonrpc":"2.0","id":request_id,
                         "error":{"code":-32603,"message":"retain this completed outcome exactly once"}})).await;
-                    let (completion, started_window) = tokio::time::timeout(Duration::from_secs(10), async {
+                    let completion = tokio::time::timeout(Duration::from_secs(10), async {
                         loop {
                             let snapshot = inspection.query("producer-snapshot").await;
                             let frames: Vec<crate::acp::control_protocol::ControlBody> = snapshot["events"]
@@ -236,13 +257,7 @@ async fn native_flock_contention_releases_global_guards_and_rechecks_before_publ
                                 _ => None,
                             });
                             if let Some(completion) = completed {
-                                let started_window = frames.iter().find_map(|frame| match frame {
-                                    crate::acp::control_protocol::ControlBody::PromptStarted {
-                                        prompt_req_id, window_id, ..
-                                    } if Some(*prompt_req_id) == request_id.as_i64() => Some(*window_id),
-                                    _ => None,
-                                }).expect("actual original prompt start precedes its captured completion");
-                                break (completion, started_window);
+                                break completion;
                             }
                             tokio::task::yield_now().await;
                         }
