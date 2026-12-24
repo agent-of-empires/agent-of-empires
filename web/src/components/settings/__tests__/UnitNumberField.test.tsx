@@ -8,7 +8,7 @@ import { UnitNumberField } from "../UnitNumberField";
 
 afterEach(cleanup);
 
-const ROW = { labelId: "l", controlId: "c" };
+const ROW = { labelId: "l", controlId: "c", describedBy: "d" };
 
 describe("number units", () => {
   it.each<[NumberUnit, number, number, number]>([
@@ -24,16 +24,61 @@ describe("number units", () => {
   it("never offers a unit smaller than the stored one", () => {
     expect(unitScale("minutes")!.map(([w]) => w)).not.toContain("sec");
   });
+});
 
-  it("saves in the stored unit, from the box and from the picker", () => {
-    const onChange = vi.fn();
-    render(<UnitNumberField label="Purge after" value={60} onChange={onChange} row={ROW} unit="minutes" />);
-    const box = screen.getByRole("spinbutton");
-    fireEvent.change(box, { target: { value: "3" } });
-    fireEvent.blur(box);
-    expect(onChange).toHaveBeenLastCalledWith(180);
-    fireEvent.change(screen.getByLabelText("Purge after unit"), { target: { value: "1440" } });
-    expect(onChange).toHaveBeenLastCalledWith(1440);
+describe("one draft for the number and its unit", () => {
+  const field = (value: number, onChange = vi.fn(), max?: number) => {
+    const view = render(
+      <UnitNumberField label="Wait" value={value} onChange={onChange} row={ROW} unit="minutes" max={max} />,
+    );
+    return { onChange, view, box: screen.getByRole("spinbutton"), picker: screen.getByLabelText("Wait unit") };
+  };
+
+  it.each<[string, number, (f: ReturnType<typeof field>) => void, number]>([
+    // 1 h: type 24, open the picker, pick min, leave
+    [
+      "type, pick, leave",
+      60,
+      ({ box, picker }) => {
+        fireEvent.change(box, { target: { value: "24" } });
+        fireEvent.focusOut(box, { relatedTarget: picker });
+        fireEvent.change(picker, { target: { value: "1" } });
+        fireEvent.focusOut(picker, { relatedTarget: null });
+      },
+      24,
+    ],
+    // 30 days: pick min, type 45, press Enter
+    [
+      "pick, type, Enter",
+      43200,
+      ({ box, picker }) => {
+        fireEvent.change(picker, { target: { value: "1" } });
+        fireEvent.focusOut(picker, { relatedTarget: box });
+        fireEvent.change(box, { target: { value: "45" } });
+        fireEvent.keyDown(box, { key: "Enter" });
+      },
+      45,
+    ],
+  ])("%s saves once, when the pair is done", (_, value, steps, saved) => {
+    const f = field(value);
+    steps(f);
+    expect(f.onChange.mock.calls).toEqual([[saved]]);
+  });
+
+  it("keeps a typed number and its unit when the saved value changes under it", () => {
+    const f = field(120);
+    fireEvent.change(f.box, { target: { value: "3" } });
+    f.view.rerender(<UnitNumberField label="Wait" value={90} onChange={f.onChange} row={ROW} unit="minutes" />);
+    fireEvent.focusOut(f.box, { relatedTarget: null });
+    expect(f.onChange.mock.calls).toEqual([[180]]);
+  });
+
+  it("saves no pair outside the range, and goes back to the saved value", () => {
+    const f = field(10, vi.fn(), 600);
+    fireEvent.change(f.picker, { target: { value: "1440" } });
+    fireEvent.focusOut(f.picker, { relatedTarget: null });
+    expect(f.onChange).not.toHaveBeenCalled();
+    expect((f.box as HTMLInputElement).value).toBe("10");
   });
 });
 
@@ -53,5 +98,34 @@ describe("what a 0 means", () => {
     expect(toggle.getAttribute("aria-checked")).toBe(String(on));
     fireEvent.click(toggle);
     expect(onChange).toHaveBeenCalledWith(saved);
+  });
+
+  it("names a named switch by its setting, and at 0 the row's label points at it", () => {
+    const { rerender } = render(
+      <UnitNumberField label="Purge" value={30} onChange={vi.fn()} row={ROW} unit="minutes" zero="forever" />,
+    );
+    const toggle = screen.getByRole("switch");
+    const [label, words] = toggle.getAttribute("aria-labelledby")!.split(" ");
+    expect([label, document.getElementById(words!)?.textContent, toggle.getAttribute("aria-describedby")]).toEqual([
+      "l",
+      "Keep forever",
+      "d",
+    ]);
+    rerender(<UnitNumberField label="Purge" value={0} onChange={vi.fn()} row={ROW} unit="minutes" zero="forever" />);
+    expect(screen.getByRole("switch").id).toBe("c");
+  });
+
+  it("moves focus to the switch when Enter saves 0", () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <UnitNumberField label="Purge" value={30} onChange={onChange} row={ROW} unit="minutes" zero="forever" />,
+    );
+    const box = screen.getByRole("spinbutton");
+    box.focus();
+    fireEvent.change(box, { target: { value: "0" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    rerender(<UnitNumberField label="Purge" value={0} onChange={onChange} row={ROW} unit="minutes" zero="forever" />);
+    expect(onChange.mock.calls).toEqual([[0]]);
+    expect(document.activeElement).toBe(screen.getByRole("switch"));
   });
 });
