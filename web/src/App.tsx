@@ -1837,6 +1837,8 @@ function AppContent({
         if (latestIdentity !== identity || latestCapability !== capability) {
           identity = latestIdentity;
           capability = latestCapability;
+          // The row moved while this read was in flight; give React a tick to commit it before re-reading.
+          // This is not a poll wait: a row that has not updated by the last attempt is a stale read.
           await new Promise((resolve) => setTimeout(resolve, 25));
           continue;
         }
@@ -1851,6 +1853,8 @@ function AppContent({
           settled = true;
           break;
         }
+        // A failed or timed-out read: wait briefly too, so three of them do not fire back to back.
+        await new Promise((resolve) => setTimeout(resolve, 25));
       }
       if (!settled) {
         toastBus.handler?.error("Couldn't read this Session's view options. Please try again.");

@@ -6,6 +6,7 @@ import { test, expect } from "./helpers/mockedTest";
 import { iPhone13 } from "./helpers/viewports";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 import { installSidebarMocks, type MockSessionInput } from "./helpers/sidebarMocks";
+import { sessionResponse } from "./helpers/sessions";
 
 const ROW = "[data-testid='sidebar-session-row']";
 const MENU = "[data-testid='sidebar-context-menu']";
@@ -80,6 +81,74 @@ test("a stale row after a cross-device conversion retries and reports a recovera
   await expect(page.locator("[data-testid='switch-view-dialog']")).toHaveCount(0);
   expect(reads).toBeGreaterThanOrEqual(2);
   expect(posted).toEqual([]);
+});
+
+test("a stale row that updates between attempts settles instead of erroring", async ({ page }) => {
+  await installSidebarMocks(page, { sessions: [terminalSession("sess-update", "Updating row")] });
+
+  const posted: string[] = [];
+  await page.route("**/api/sessions/*/acp/*", (r) => {
+    posted.push(r.request().url());
+    return r.fulfill({ status: 500 });
+  });
+
+  let sessionsReads = 0;
+  let resolveGate: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    resolveGate = resolve;
+  });
+
+  let surfacesReads = 0;
+  await page.route("**/api/sessions/sess-update/surfaces", async (r) => {
+    surfacesReads += 1;
+    if (surfacesReads === 2) {
+      await gate;
+    }
+    return r.fulfill({ json: WORKER_SURFACES });
+  });
+
+  // Registered after installSidebarMocks so it takes precedence over its sessions route.
+  await page.route(/\/api\/sessions(\?.*)?$/, async (r) => {
+    if (r.request().method() !== "GET") return r.fulfill({ status: 400 });
+    sessionsReads += 1;
+    const view = sessionsReads >= 2 ? "structured" : "terminal";
+    const body = {
+      sessions: [
+        sessionResponse({
+          id: "sess-update",
+          title: "Updating row",
+          project_path: "/tmp/repo",
+          branch: null,
+          acp_agent: "claude",
+          view,
+          acp_capable: true,
+          keeps_context: true,
+          smart_rename: "inactive",
+          default_name: false,
+        }),
+      ],
+      trashed_count: 0,
+      workspace_ordering: ["/tmp/repo::__session__::sess-update"],
+      repository_order: [],
+      sidebar_view: { group_by: "project", sort: "custom" },
+      group_order: {},
+    };
+    if (sessionsReads === 2) resolveGate();
+    return r.fulfill({
+      headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+      json: body,
+    });
+  });
+
+  await page.goto("/");
+  await openSwitchItem(page, "Updating row");
+
+  await expect(page.getByText("Showing structured view on this device")).toBeVisible();
+  await expect(page.locator("[data-testid='switch-view-dialog']")).toHaveCount(0);
+  await expect(page.getByTestId("error-line")).toHaveCount(0);
+  expect(posted).toEqual([]);
+  expect(sessionsReads).toBeGreaterThanOrEqual(2);
+  expect(surfacesReads).toBeGreaterThanOrEqual(2);
 });
 
 test("a failed surfaces read reports an error instead of opening the conversion dialog", async ({ page }) => {
