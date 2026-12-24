@@ -196,9 +196,10 @@ export function Dock({
   const tabElsRef = useRef(new Map<string, HTMLDivElement>());
   const isDragging = !!activeTab;
   const isDraggingRef = useRef(isDragging);
-  useLayoutEffect(() => {
-    isDraggingRef.current = isDragging;
-  }, [isDragging]);
+  /** The active tab last brought into view; empty when a drag held an alignment back. */
+  const alignedIdRef = useRef("");
+  /** A key press turns a mouse-focused tab `:focus-visible`, so how it got focus is recorded on arrival. */
+  const focusedByKeyboardRef = useRef(false);
 
   const registerTabEl = useCallback((id: string, el: HTMLDivElement | null) => {
     if (el) {
@@ -209,25 +210,39 @@ export function Dock({
   }, []);
 
   const alignActiveTab = useCallback(() => {
+    if (isDraggingRef.current) {
+      alignedIdRef.current = "";
+      return;
+    }
     const strip = stripRef.current;
-    const el = tabElsRef.current.get(activeId);
-    if (!strip || !el || isDraggingRef.current) return;
-    const stripRect = strip.getBoundingClientRect();
-    const elRect = el.getBoundingClientRect();
-    const elLeft = elRect.left - stripRect.left + strip.scrollLeft;
-    const elRight = elLeft + elRect.width;
+    // Unless the active tab changed, a tab with keyboard focus is the one to keep in view.
+    const followFocus = focusedByKeyboardRef.current && alignedIdRef.current === activeId;
+    const focused = followFocus ? strip?.querySelector<HTMLElement>(":focus-visible")?.parentElement : null;
+    const el = focused ?? tabElsRef.current.get(activeId);
+    if (!strip || !el) return;
+    alignedIdRef.current = activeId;
+    // Offsets ignore the transform a drag leaves on a displaced tab; client rects include it.
+    const elLeft = el.offsetLeft - strip.offsetLeft;
+    const elRight = elLeft + el.offsetWidth;
     const viewLeft = strip.scrollLeft;
     const viewRight = viewLeft + strip.clientWidth;
     if (elRight > viewRight) {
       strip.scrollLeft = elRight - strip.clientWidth;
     } else if (elLeft < viewLeft) {
-      strip.scrollLeft = elLeft;
+      // A tab wider than the strip keeps its right edge, where the close button is.
+      strip.scrollLeft = Math.max(elLeft, elRight - strip.clientWidth);
     }
   }, [activeId]);
 
   useLayoutEffect(() => {
     alignActiveTab();
   }, [alignActiveTab, tabsLayoutKey]);
+
+  // Declared after the effect above, so a change landing with the drop is held back and aligned once here.
+  useLayoutEffect(() => {
+    isDraggingRef.current = isDragging;
+    if (!isDragging && !alignedIdRef.current) alignActiveTab();
+  }, [isDragging, alignActiveTab]);
 
   useEffect(() => {
     const strip = stripRef.current;
@@ -280,7 +295,13 @@ export function Dock({
         role="tablist"
         className="flex items-stretch h-8 shrink-0 px-1 border-b border-surface-700/30"
       >
-        <div ref={stripRef} className="flex items-stretch min-w-0 overflow-x-auto">
+        <div
+          ref={stripRef}
+          onFocus={(e) => {
+            focusedByKeyboardRef.current = e.target.matches(":focus-visible");
+          }}
+          className="flex items-stretch min-w-0 overflow-x-auto"
+        >
           <SortableContext items={tabs} strategy={horizontalListSortingStrategy}>
             {tabs.map((id, i) => (
               <Fragment key={id}>

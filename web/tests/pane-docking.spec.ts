@@ -49,10 +49,62 @@ async function dragTab(page: Page, fromId: string, target: { x: number; y: numbe
   await page.mouse.up();
 }
 
+/** Drag Diff to `target`, run `mid` while held, then cancel with Escape. */
+async function cancelDiffDrag(page: Page, target: { x: number; y: number }, mid?: () => Promise<void>) {
+  const dragging = page.getByTestId("pane-split-right-0-before");
+  await dragTab(page, "diff", target, async () => {
+    await expect(dragging).toBeAttached();
+    await mid?.();
+    await page.keyboard.press("Escape");
+    await expect(dragging).toHaveCount(0);
+  });
+}
+
 async function tabCenter(page: Page, id: string): Promise<{ x: number; y: number }> {
   const b = await page.getByTestId(`pane-tab-${id}`).boundingBox();
   if (!b) throw new Error(`missing tab ${id}`);
   return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+}
+
+/** Diff and the active terminal share one 280px-wide group; `resolveDiff` lands Diff's "123" count badge. */
+async function terminalAfterPendingDiff(page: Page) {
+  let release!: () => void;
+  const diffReady = new Promise<void>((r) => {
+    release = r;
+  });
+  await page.addInitScript(() => localStorage.setItem("aoe-split-ratio", "280"));
+  await openSession(page);
+  await mockSessionsList(page, () => [{ id: SESSION, title: "pinch-test" }]);
+  await page.route("**/api/sessions/*/diff/files", async (r) => {
+    await diffReady;
+    const files = Array.from({ length: 123 }, (_, i) => ({
+      path: `src/file-${i}.ts`,
+      status: "modified",
+      additions: 1,
+      deletions: 0,
+    }));
+    await r.fulfill({ json: { files, per_repo_bases: [], warning: null } });
+  });
+  await page.goto(`/session/${SESSION}`);
+  await terminalBelowDiff(page);
+  const diff = await tabCenter(page, "diff");
+  await dragTab(page, "terminal:pinch-test:0", { x: diff.x + 24, y: diff.y });
+  await expect.poll(() => dockGroupCount(page, "right")).toBe(1);
+  await expect(page.getByTestId("pane-tab-terminal:pinch-test:0")).toHaveAttribute("aria-selected", "true");
+  return {
+    strip: page.locator('[data-pane-dock="right"][data-pane-group="0"] [role="tablist"] > div').first(),
+    resolveDiff: async () => {
+      release();
+      await expect(page.getByTestId("pane-tab-diff")).toContainText("123");
+    },
+  };
+}
+
+async function expectWithinStrip(strip: Locator, el: Locator) {
+  const stripBox = (await strip.boundingBox())!;
+  const box = (await el.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(stripBox.x - 1);
+  expect(box.x + box.width).toBeLessThanOrEqual(stripBox.x + stripBox.width + 1);
 }
 
 test.describe("Dockable pane system", () => {
@@ -270,56 +322,70 @@ test.describe("Dockable pane system", () => {
     const badge = tab.locator("span").nth(1);
     const close = page.getByLabel("Close sandboxed-session-title · 1");
 
-    const stripBox = (await strip.boundingBox())!;
-    const titleBox = (await title.boundingBox())!;
+    await expectWithinStrip(strip, close);
     const badgeBox = (await badge.boundingBox())!;
     const closeBox = (await close.boundingBox())!;
-
-    expect(titleBox.width).toBeGreaterThanOrEqual(28);
     expect(badgeBox.x + badgeBox.width).toBeLessThanOrEqual(closeBox.x + 1);
-    expect(closeBox.x).toBeGreaterThanOrEqual(stripBox.x - 1);
-    expect(closeBox.x + closeBox.width).toBeLessThanOrEqual(stripBox.x + stripBox.width + 1);
+
+    // The mode switch changes the badge but not the tab's width, which is more than the strip's.
+    await page.getByRole("button", { name: "Container", exact: true }).click();
+    await expect(badge).toHaveText("ctr");
+    await expectWithinStrip(strip, close);
+
+    // The Host/Container switch leaves less strip than one tab needs, so the title is read by scrolling back.
+    await strip.evaluate((el) => (el.scrollLeft = 0));
+    const boxes = await Promise.all([title, tab, strip].map(async (l) => (await l.boundingBox())!));
+    const visibleTitle = Math.min(...boxes.map((b) => b.x + b.width)) - Math.max(...boxes.map((b) => b.x));
+    expect(visibleTitle).toBeGreaterThanOrEqual(28);
   });
 
   test("active tab close button stays visible when an earlier Diff tab gains a count badge", async ({ page }) => {
-    let resolveDiff!: () => void;
-    const diffReady = new Promise<void>((r) => {
-      resolveDiff = r;
+    const { resolveDiff, strip } = await terminalAfterPendingDiff(page);
+    await resolveDiff();
+    await expect(() => expectWithinStrip(strip, page.getByLabel("Close pinch-test · 1"))).toPass();
+  });
+
+  test("a Diff badge that lands while a drag displaces the active tab leaves its close button visible", async ({
+    page,
+  }) => {
+    const { resolveDiff, strip } = await terminalAfterPendingDiff(page);
+    const terminal = page.getByTestId("pane-tab-terminal:pinch-test:0");
+    const shift = () => terminal.evaluate((el) => getComputedStyle(el.parentElement!).transform);
+    const { x, y } = await tabCenter(page, "terminal:pinch-test:0");
+    await cancelDiffDrag(page, { x: x + 10, y }, async () => {
+      await expect.poll(shift).not.toBe("none");
+      await resolveDiff();
     });
-    await page.addInitScript(() => localStorage.setItem("aoe-split-ratio", "280"));
-    await openSession(page);
-    await mockSessionsList(page, () => [{ id: SESSION, title: "pinch-test" }]);
-    await page.route("**/api/sessions/*/diff/files", async (r) => {
-      await diffReady;
-      const files = Array.from({ length: 123 }, (_, i) => ({
-        path: `src/file-${i}.ts`,
-        status: "modified",
-        additions: 1,
-        deletions: 0,
-      }));
-      await r.fulfill({ json: { files, per_repo_bases: [], warning: null } });
-    });
-    await page.goto(`/session/${SESSION}`);
-    await terminalBelowDiff(page);
+    await expect.poll(shift).toBe("none");
+    await expectWithinStrip(strip, page.getByLabel("Close pinch-test · 1"));
+  });
 
-    // Move terminal:pinch-test:0 into group 0 after Diff and keep it active.
-    const diff = await tabCenter(page, "diff");
-    await dragTab(page, "terminal:pinch-test:0", { x: diff.x + 24, y: diff.y });
-    await expect.poll(() => dockGroupCount(page, "right")).toBe(1);
-    const activeTerminal = page.getByTestId("pane-tab-terminal:pinch-test:0");
-    await expect(activeTerminal).toHaveAttribute("aria-selected", "true");
+  test("a tab focused by a cancelled mouse drag does not keep the strip from the active tab", async ({ page }) => {
+    const { resolveDiff, strip } = await terminalAfterPendingDiff(page);
+    const { x, y } = await tabCenter(page, "diff");
+    await cancelDiffDrag(page, { x: x + 14, y });
+    await expect(page.getByTestId("pane-tab-diff")).toBeFocused();
+    await resolveDiff();
+    await expectWithinStrip(strip, page.getByLabel("Close pinch-test · 1"));
+  });
 
-    // Resolve async Diff files so Diff grows to min-w-[7.5rem] for badge "123".
-    resolveDiff();
-    await expect(page.getByTestId("pane-tab-diff")).toContainText("123");
-
-    const strip = page.locator('[data-pane-dock="right"][data-pane-group="0"] [role="tablist"] > div').first();
-    const activeClose = page.getByLabel("Close pinch-test · 1");
+  test("a Diff badge does not scroll a keyboard-focused tab out of view", async ({ page }) => {
+    const { resolveDiff, strip } = await terminalAfterPendingDiff(page);
+    const diffTab = page.getByTestId("pane-tab-diff");
+    // dnd-kit swallows clicks for a moment after a drop.
     await expect(async () => {
-      const stripBox = (await strip.boundingBox())!;
-      const closeBox = (await activeClose.boundingBox())!;
-      expect(closeBox.x).toBeGreaterThanOrEqual(stripBox.x - 1);
-      expect(closeBox.x + closeBox.width).toBeLessThanOrEqual(stripBox.x + stripBox.width + 1);
+      await diffTab.click();
+      await expect(diffTab).toHaveAttribute("aria-selected", "true", { timeout: 100 });
     }).toPass();
+    await page.getByLabel("New terminal for pinch-test").first().click();
+    await expect(page.getByTestId("pane-tab-terminal:pinch-test:1")).toHaveAttribute("aria-selected", "true");
+    await diffTab.click();
+    const lastClose = page.getByLabel("Close pinch-test · 2");
+    for (let i = 0; i < 5; i++) await page.keyboard.press("Tab");
+    await expect(lastClose).toBeFocused();
+    await expectWithinStrip(strip, lastClose);
+
+    await resolveDiff();
+    await expectWithinStrip(strip, lastClose);
   });
 });
