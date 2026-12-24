@@ -18,6 +18,18 @@ export interface TreeRow {
 /** Expanded folders per session for this page load, so remounting the pane keeps the tree open. */
 const expandedBySession = new Map<string, Set<string>>();
 
+/** What a change made through the tree updates in it once the Daemon answered. */
+interface TreeUpdates {
+  load(path: string): void;
+  relocate(from: string, to: string | null): void;
+  refresh(): void;
+}
+/**
+ * The mounted trees per session. A change can outlive the tree that started it, as when a sheet closes and
+ * reopens, so its result goes to the trees mounted when it lands.
+ */
+const mountedTrees = new Map<string, Set<{ current: TreeUpdates }>>();
+
 export const joinPath = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
 /** Git data: the Daemon refuses changes to it, and the dashboard offers none. */
 export const isGitPath = (path: string) => path.split("/").some((part) => part.toLowerCase() === ".git");
@@ -122,6 +134,22 @@ export function useFileTree(sessionId: string) {
     [openNow, load, saveExpanded],
   );
 
+  const updates = useRef<TreeUpdates>({ load, relocate, refresh });
+  useEffect(() => {
+    updates.current = { load, relocate, refresh };
+  });
+  useEffect(() => {
+    const trees = mountedTrees.get(sessionId) ?? new Set();
+    mountedTrees.set(sessionId, trees.add(updates));
+    return () => void trees.delete(updates);
+  }, [sessionId]);
+  const everywhere = useCallback(
+    (apply: (tree: TreeUpdates) => void) => {
+      for (const tree of mountedTrees.get(sessionId) ?? []) apply(tree.current);
+    },
+    [sessionId],
+  );
+
   const rows = useMemo(() => {
     const out: TreeRow[] = [];
     const walk = (dir: string, depth: number) => {
@@ -180,8 +208,11 @@ export function useFileTree(sessionId: string) {
     status,
     setOpen,
     reveal,
-    load,
-    refresh,
-    relocate,
+    load: useCallback((path: string) => everywhere((tree) => tree.load(path)), [everywhere]),
+    refresh: useCallback(() => everywhere((tree) => tree.refresh()), [everywhere]),
+    relocate: useCallback(
+      (from: string, to: string | null) => everywhere((tree) => tree.relocate(from, to)),
+      [everywhere],
+    ),
   };
 }

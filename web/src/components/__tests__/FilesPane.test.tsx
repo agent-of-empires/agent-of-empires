@@ -226,6 +226,23 @@ describe("FilesPane", () => {
     expect(screen.getByText("No matching files")).toBeTruthy();
   });
 
+  it("updates the tree mounted when a change lands, not the one that started it", async () => {
+    editingOn();
+    let settle!: (result: { ok: boolean }) => void;
+    vi.spyOn(api, "deleteSessionEntry").mockReturnValue(new Promise((r) => (settle = r)));
+    const { unmount } = render(<FilesPane sessionId="s16" onOpenFile={vi.fn()} />);
+    fireEvent.keyDown(await screen.findByRole("button", { name: ".env" }), { key: "Delete" });
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+
+    // The sheet closes and reopens while the Daemon works; the new tree lists the file before it goes.
+    unmount();
+    render(<FilesPane sessionId="s16" onOpenFile={vi.fn()} />);
+    await screen.findByRole("button", { name: ".env" });
+    vi.mocked(api.listSessionDir).mockResolvedValue(listing([{ name: "src", kind: "dir" }]));
+    await act(async () => settle({ ok: true }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: ".env" })).toBeNull());
+  });
+
   it("drops a listing still loading for a folder a refresh closed", async () => {
     render(<FilesPane sessionId="s10" onOpenFile={vi.fn()} />);
     const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
