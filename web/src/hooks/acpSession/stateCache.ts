@@ -62,17 +62,21 @@ const persistedKeys = () => keysWithPrefix(STORAGE_KEY_PREFIX);
 
 /** What an evicted transcript leaves in its place, since the Daemon can't rebuild it: its pending rows, and the dismissed
  *  labels with no entry of their own. */
-function evictedRemains(key: string, { savedAt, state }: PersistedEntry): string | null {
-  if (!Array.isArray(state?.queuedPrompts)) return null;
-  const sessionId = key.slice(STORAGE_KEY_PREFIX.length);
-  const queuedPrompts = state.queuedPrompts.filter((q) => q.pending);
-  const dismissedLabels = (state.dismissedLabels ?? []).filter((id) => {
-    const own = labelledKey(sessionId, id);
-    // Renewed, so that it lasts at least as long as this copy would.
-    return !isDismissal(own) || !safeSetItem(own, dismissal());
-  });
-  if (queuedPrompts.length + dismissedLabels.length === 0) return null;
-  return JSON.stringify({ savedAt, state: { lastSeq: 0, activity: [], queuedPrompts, dismissedLabels } });
+function evictedRemains(
+  key: string,
+  { savedAt, state }: PersistedEntry,
+  hasOwnEntry: (key: string) => boolean = isDismissal,
+): string | null {
+  try {
+    const sessionId = key.slice(STORAGE_KEY_PREFIX.length);
+    const queuedPrompts = state.queuedPrompts.filter((q) => q.pending);
+    const dismissedLabels = (state.dismissedLabels ?? []).filter((id) => !hasOwnEntry(labelledKey(sessionId, id)));
+    if (queuedPrompts.length + dismissedLabels.length === 0) return null;
+    return JSON.stringify({ savedAt, state: { lastSeq: 0, activity: [], queuedPrompts, dismissedLabels } });
+  } catch {
+    // Malformed: nothing to keep.
+    return null;
+  }
 }
 
 // Only ever touches `aoe:acp-state:v1:*`: drafts and other keys are authoritative and must survive.
@@ -80,8 +84,7 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
   if (typeof window === "undefined") return false;
   try {
     let oldestKey: string | null = null;
-    let oldestTime = Infinity;
-    let remains: string | null = null;
+    let oldest: PersistedEntry | null = null;
     let firstCorruptKey: string | null = null;
     for (const k of persistedKeys()) {
       if (k === currentKey) continue;
@@ -89,19 +92,18 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
       if (raw === null) continue;
       const parsed = parseEntry(raw);
       if (!parsed) firstCorruptKey ??= k;
-      else if (parsed.savedAt < oldestTime) {
-        const left = evictedRemains(k, parsed);
+      else if (!oldest || parsed.savedAt < oldest.savedAt) {
         // Evicted before: nothing more to free.
-        if (left && left.length >= raw.length) continue;
-        oldestTime = parsed.savedAt;
+        if ((evictedRemains(k, parsed)?.length ?? 0) >= raw.length) continue;
         oldestKey = k;
-        remains = left;
+        oldest = parsed;
       }
     }
     const victim = firstCorruptKey ?? oldestKey;
     if (!victim) return false;
     const before = window.localStorage.getItem(victim);
-    if (victim === oldestKey && remains) safeSetItem(victim, remains);
+    const remains = oldest && victim === oldestKey ? evictedRemains(victim, oldest, renewDismissal) : null;
+    if (remains) safeSetItem(victim, remains);
     else window.localStorage.removeItem(victim);
     // Only a real change counts, so a caller that evicts until its write fits always ends.
     return window.localStorage.getItem(victim) !== before;
@@ -462,6 +464,8 @@ const storedDismissals = new Map<string, readonly string[]>();
 
 const dismissal = () => JSON.stringify({ savedAt: Date.now(), dismissed: true });
 const storeDismissal = (key: string) => setAuthoritativeItem(key, dismissal());
+/** Whether `key` holds a dismissal, renewed so that it lasts at least as long as the transcript being evicted would. */
+const renewDismissal = (key: string) => isDismissal(key) && safeSetItem(key, dismissal());
 
 function syncDismissedLabels(sessionId: string, labels: readonly string[]): void {
   const before = storedDismissals.get(sessionId) ?? [];

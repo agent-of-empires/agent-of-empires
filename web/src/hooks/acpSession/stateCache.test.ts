@@ -411,6 +411,7 @@ describe("pending queued rows", () => {
   });
 
   it("evicts a transcript down to its pending rows and the dismissed labels only it holds", async () => {
+    writeEntry("pr-malformed", { queuedPrompts: [null] });
     cacheSet("pr-only", { ...withRows(), dismissedLabels: ["own entry"] });
     vi.setSystemTime(T + 6 * DAY_MS);
     const rows = withRows(row("a"), row("b", { pending: false }));
@@ -418,6 +419,7 @@ describe("pending queued rows", () => {
     while (evictOldestPersistedAcpState(""));
     const { queuedPrompts, dismissedLabels } = JSON.parse(localStorage.getItem(key("pr-only"))!).state;
     expect([queuedPrompts, dismissedLabels]).toEqual([[row("a")], ["d"]]);
+    expect(localStorage.getItem(key("pr-malformed"))).toBeNull();
     // Past the first expiry of the label's own entry, but not of the transcript.
     vi.setSystemTime(T + 8 * DAY_MS);
     vi.resetModules();
