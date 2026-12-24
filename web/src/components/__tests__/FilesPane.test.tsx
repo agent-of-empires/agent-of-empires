@@ -98,20 +98,26 @@ describe("FilesPane", () => {
     fireEvent.keyDown(screen.getByRole("button", { name: "notes" }), { key: "F2" });
     fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
     expect(move).toHaveBeenCalledTimes(2);
+  });
 
+  it("asks again for edits typed while a move is in flight, and keeps them when declined", async () => {
+    editingOn();
+    const move = vi.spyOn(api, "moveSessionEntry");
+    const onEntryMoved = vi.fn();
+    render(<FilesPane sessionId="s13" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
     // Consent covers the text confirmed, not what is typed while the move is in flight: declining keeps that.
     let settle!: (result: { ok: boolean }) => void;
     move.mockReturnValueOnce(new Promise((r) => (settle = r)));
     vi.spyOn(window, "confirm").mockReturnValueOnce(true).mockReturnValueOnce(false);
-    const key = draft("s2", ".env");
-    fireEvent.keyDown(screen.getByRole("button", { name: ".env" }), { key: "F2" });
+    const key = draft("s13", ".env");
+    fireEvent.keyDown(await screen.findByRole("button", { name: ".env" }), { key: "F2" });
     fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "moved" } });
     fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
     setFileDraft(key, { ...getFileDraft(key)!, text: "typed meanwhile" });
     settle({ ok: true });
     await waitFor(() => expect(window.confirm).toHaveBeenCalledTimes(2));
     expect(getFileDraft(key)?.text).toBe("typed meanwhile");
-    expect(onEntryMoved).toHaveBeenCalledTimes(2);
+    expect(onEntryMoved).not.toHaveBeenCalled();
     setFileDraft(key, null);
   });
 
@@ -157,7 +163,12 @@ describe("FilesPane", () => {
     // An absolute path's first folder is not the tree's entry of that name.
     expect(getFileDraft(outside)).toBeDefined();
     setFileDraft(outside, null);
+  });
 
+  it("never changes a file found only through the project index", async () => {
+    editingOn();
+    render(<FilesPane sessionId="s14" onOpenFile={vi.fn()} />);
+    await screen.findByRole("button", { name: ".env" });
     // The index may carry a lossy name, so a file found only through it is never changed.
     fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
     const found = await screen.findByRole("button", { name: "docs/guide.md" });
