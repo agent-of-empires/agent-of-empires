@@ -416,7 +416,7 @@ async fn native_purge_never_starts_the_managed_container() {
         "purge-entrypoint",
         "--new-branch",
         "--tool",
-        "claude",
+        "codex",
         "--sandbox-image",
         IMAGE,
     ]);

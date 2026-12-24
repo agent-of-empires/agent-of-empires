@@ -23,7 +23,9 @@ pub struct Session {
     name: String,
 }
 #[derive(Debug, thiserror::Error)]
-#[error("aoe-input-refused: terminal input target changed")]
+#[error(
+    "aoe-input-refused: the terminal changed, its input is off, or tmux synchronize-panes is on"
+)]
 pub struct InputTargetChanged;
 
 /// How [`Session::wait_until_ready_in_unless`] ended.
@@ -561,8 +563,16 @@ impl Session {
         profile: &str,
         extra_env: &[PaneEnvMutation],
     ) -> Result<()> {
-        self.create_with_size_env_inner(working_dir, command, size, profile, extra_env, &[], None)
-            .map(|_| ())
+        self.create_with_size_env_and_container_env(
+            working_dir,
+            command,
+            size,
+            profile,
+            extra_env,
+            &[],
+            None,
+        )
+        .map(|_| ())
     }
 
     /// Create a pane whose container runtime reads target environment values
@@ -579,7 +589,7 @@ impl Session {
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
-        self.create_with_size_env_inner(
+        self.create_with_pane_spawn(
             working_dir,
             command,
             size,
@@ -587,12 +597,13 @@ impl Session {
             extra_env,
             container_env,
             scope,
+            std::process::Command::spawn,
         )
     }
 
     /// The scope is frozen and durably recorded by the caller before physical pane birth.
     #[allow(clippy::too_many_arguments)]
-    fn create_with_size_env_inner(
+    pub(crate) fn create_with_pane_spawn(
         &self,
         working_dir: &str,
         command: Option<&str>,
@@ -601,6 +612,7 @@ impl Session {
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
+        spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<std::process::Child>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
         if self.exists_live() {
             return Ok(None);
@@ -698,7 +710,10 @@ impl Session {
             ]);
         }
 
-        let output = crate::tmux::tmux_command().arg("-u").args(&args).output()?;
+        let output = super::run_new_session_with_spawn(
+            crate::tmux::tmux_command().arg("-u").args(&args),
+            spawn,
+        )?;
 
         // Never log argv: the pane command can contain legacy credentials.
         tracing::debug!(
@@ -2351,10 +2366,17 @@ impl Session {
         #[cfg(test)]
         crate::tmux::test_helpers::after_input_check(&receipt.identity.pane_id);
         let input = InputPane::Observed(&receipt);
-        for token in tokens {
-            match token {
-                crate::agents::KeyToken::Literal(text) => input.send_literal(text)?,
-                crate::agents::KeyToken::Named(name) => input.send_keys(&[name])?,
+        for (sent, token) in tokens.iter().enumerate() {
+            let result = match token {
+                crate::agents::KeyToken::Literal(text) => input.send_literal(text),
+                crate::agents::KeyToken::Named(name) => input.send_keys(&[name]),
+            };
+            match result {
+                Err(error) if sent > 0 => bail!(
+                    "some keys were sent and some may not have been, so check the selection in \
+                     the terminal ({error})"
+                ),
+                other => other?,
             }
         }
 
@@ -5512,6 +5534,29 @@ mod tests {
             "one complete input line",
             |session| session.capture_pane(20),
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_reply_refused_after_its_first_key_says_so() {
+        super::super::test_helpers::require_tmux!();
+        let guard = TmuxTestSession::new("aoe_test_partial_reply");
+        let session = start_composite_session(guard.name(), 80, 24, "cat");
+        // The first key turns on what makes tmux refuse the second.
+        let hook = format!("set-window-option -t {} synchronize-panes on", guard.name());
+        assert!(crate::tmux::tmux_command()
+            .args(["set-hook", "-t", guard.name(), "after-send-keys", &hook])
+            .status()
+            .unwrap()
+            .success());
+        let deny = ["Down", "Enter"].map(crate::agents::KeyToken::Named);
+        let partial = session.send_key_tokens(&deny).unwrap_err();
+        assert!(
+            partial.to_string().contains("some keys were sent"),
+            "{partial:#}"
+        );
+        let refused = session.send_key_tokens(&deny).unwrap_err();
+        assert!(refused.is::<InputTargetChanged>(), "{refused:#}");
     }
 
     /// A new server starts its pane ids over, so the pane found for an approval reply can

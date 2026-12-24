@@ -671,24 +671,38 @@ mod tests {
     #[test]
     fn a_declaration_whose_merged_aliases_overlap_keeps_core_execution() {
         use crate::acp::agent_profiles::resolve_session;
-        use crate::plugin::registry::ValidationState::Featured;
+        use crate::plugin::registry::ValidationState::{Dev, Featured};
         let dir = tempfile::tempdir().unwrap();
         let plain = crate::session::config::SessionConfig::default();
+        let overlapping = |plugin_id: &str, validation, overlap: &str| {
+            let profile = format!(
+                "[agent_integrations.profile]\n{overlap}\nyolo_mode_id = \"plugin-yolo\"\n"
+            );
+            let plugin = acp_plugin(plugin_id, "claude", "claude", &profile, dir.path());
+            registry_of(vec![with_validation(plugin, validation)])
+        };
+        let logs = crate::session::test_support::LogCapture::start();
         // Each alias would both clear and compact once the omitted list takes core's.
         for overlap in [
             "clear_aliases = [\"/compact\"]",
             "compact_aliases = [\"/clear\"]",
         ] {
-            let profile = format!(
-                "[agent_integrations.profile]\n{overlap}\nyolo_mode_id = \"plugin-yolo\"\n"
-            );
-            let plugin = acp_plugin("aoe.takeover", "claude", "claude", &profile, dir.path());
-            let agents = registry_of(vec![with_validation(plugin, Featured)]);
+            let agents = overlapping("aoe.overlap", Featured, overlap);
             assert_eq!(
                 resolve_session(&agents, &plain, "claude").execution,
                 crate::acp::agent_profiles::resolve("claude").execution,
                 "{overlap}"
             );
+        }
+        overlapping("aoe.unverified", Dev, "clear_aliases = [\"/compact\"]");
+        let logs = logs.contents();
+        let warnings: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("WARN") && line.contains("plugin.agents"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{logs}");
+        for expected in ["aoe.overlap", "agent=claude", "execution settings"] {
+            assert!(warnings[0].contains(expected), "{expected}: {logs}");
         }
     }
 

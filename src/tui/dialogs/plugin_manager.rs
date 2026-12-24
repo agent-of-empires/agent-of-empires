@@ -18,7 +18,8 @@ use super::{centered_rect, DialogResult};
 use crate::plugin::changelog::{ChangelogEntry, UpdateChangelog};
 use crate::plugin::discover::{DiscoveryBadge, DiscoveryResult};
 use crate::plugin::install::{
-    capability_note, InstallConsent, LiveToggle, ReapproveConsent, UpdateConsent, UpdatePreview,
+    capability_note, InstallConsent, LiveRestart, LiveToggle, ReapproveConsent, UpdateConsent,
+    UpdatePreview,
 };
 use crate::plugin::update_check::UpdateStatus;
 use crate::tui::components::hint_buttons::ListMouse;
@@ -91,8 +92,8 @@ enum Pending {
     Discover(oneshot::Receiver<Result<Vec<DiscoveryResult>, String>>),
     Preview(oneshot::Receiver<Result<(crate::acp::client::HttpClient, UpdatePreview), String>>),
     Apply(tokio::sync::watch::Receiver<UpdateObservation>),
-    /// An enable/disable; the Ok string says whether the daemon reconciled.
-    Toggle(oneshot::Receiver<Result<String, String>>),
+    /// A plugin change and its daemon reconciliation result.
+    Mutation(oneshot::Receiver<Result<String, String>>),
     InstallPreview(oneshot::Receiver<Result<InstallConsent, String>>),
     InstallApply(oneshot::Receiver<Result<String, String>>),
     Uninstall(oneshot::Receiver<Result<String, String>>),
@@ -680,17 +681,7 @@ impl PluginManagerDialog {
             },
             Popup::Reapprove(consent) => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
-                    match crate::plugin::install::approve_installed(
-                        &consent.id,
-                        &consent.manifest_hash,
-                    ) {
-                        Ok(()) => {
-                            self.info = Some(format!("Approved {}.", consent.id));
-                            self.error = None;
-                            self.reload();
-                        }
-                        Err(e) => self.error = Some(format!("{e:#}")),
-                    }
+                    self.start_reapproval(consent);
                     DialogResult::Continue
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => DialogResult::Continue,
@@ -843,7 +834,47 @@ impl PluginManagerDialog {
             };
             let _ = tx.send(message);
         });
-        self.pending = Some(Pending::Toggle(rx));
+        self.pending = Some(Pending::Mutation(rx));
+        self.loading = Some("Applying…");
+        self.error = None;
+    }
+
+    fn start_reapproval(&mut self, consent: ReapproveConsent) {
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let ReapproveConsent {
+                id,
+                fingerprint,
+                adapter_digests,
+                ..
+            } = consent;
+            let approval = tokio::task::spawn_blocking({
+                let id = id.clone();
+                move || {
+                    crate::plugin::install::approve_installed(&id, &fingerprint, &adapter_digests)
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| format!("{error:#}")));
+            let result = match approval {
+                Err(error) => Err(error),
+                Ok(()) => Ok(match crate::plugin::install::restart_worker_live(&id).await {
+                    LiveRestart::Daemon => format!("Approved {id}; daemon refreshed."),
+                    LiveRestart::NoDaemon => {
+                        format!("Approved {id} locally; restart a running daemon to apply it.")
+                    }
+                    LiveRestart::ReadOnlyDaemon => format!(
+                        "Approved {id} locally. The read-only daemon still shows it as inactive; restart it."
+                    ),
+                    LiveRestart::DaemonStale { reason } => format!(
+                        "Approved {id} locally. Daemon not refreshed ({reason}); restart it before launching affected sessions."
+                    ),
+                }),
+            };
+            let _ = tx.send(result);
+        });
+        self.pending = Some(Pending::Mutation(rx));
         self.loading = Some("Applying…");
         self.error = None;
     }
@@ -935,6 +966,9 @@ impl PluginManagerDialog {
 
     /// Re-approval consent for a grant that no longer covers the manifest.
     fn open_reapprove(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
         let Some(row) = self.rows.get(self.selected) else {
             return;
         };
@@ -1322,7 +1356,7 @@ impl PluginManagerDialog {
                 }
                 true
             }
-            Pending::Toggle(rx) => match rx.try_recv() {
+            Pending::Mutation(rx) => match rx.try_recv() {
                 Ok(result) => {
                     self.pending = None;
                     self.loading = None;
@@ -1338,7 +1372,7 @@ impl PluginManagerDialog {
                 }
                 Err(TryRecvError::Empty) => false,
                 Err(TryRecvError::Closed) => {
-                    self.error = Some("Toggle failed.".to_string());
+                    self.error = Some("Plugin change interrupted.".to_string());
                     self.pending = None;
                     self.loading = None;
                     true
@@ -1537,6 +1571,15 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
         }
+        if !consent.replaced_files.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Changed on disk, will be replaced from the source: {}",
+                    consent.replaced_files.join(", ")
+                ),
+                Style::default().fg(theme.waiting),
+            )));
+        }
         if consent.trust_downgrade {
             lines.push(Line::from(Span::styled(
                 "No longer a verified featured plugin (community trust).",
@@ -1613,7 +1656,7 @@ impl PluginManagerDialog {
         )));
         if consent.unverified {
             lines.push(Line::from(Span::styled(
-                "Unverified source: not an audited release (explicit ref or default branch).",
+                "Unverified source: an explicit ref or the default branch.",
                 Style::default().fg(theme.waiting),
             )));
         }
@@ -1691,9 +1734,18 @@ impl PluginManagerDialog {
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ))];
         lines.push(Line::from(Span::styled(
-            "Its manifest changed since the last approval; it stays inactive until re-approved.",
+            "Changed since the last approval; inactive until re-approved.",
             Style::default().fg(theme.dimmed),
         )));
+        if !consent.changed_files.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Changed files it runs: {}",
+                    consent.changed_files.join(", ")
+                ),
+                Style::default().fg(theme.waiting),
+            )));
+        }
         lines.push(Line::from(Span::styled(
             format!("Validation: {}", consent.validation),
             Style::default().fg(theme.dimmed),
@@ -2419,6 +2471,7 @@ mod mouse_tests {
                         agent_integrations: vec![],
                         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.into(),
                         runtime_change: None,
+                        replaced_files: Vec::new(),
                         trust_downgrade: false,
                         fingerprint: "reviewed".into(),
                         stays_active_if_declined: true,
@@ -2503,7 +2556,9 @@ mod mouse_tests {
                     ..Default::default()
                 },
             ],
-            manifest_hash: "sha256:hash".into(),
+            fingerprint: "sha256:hash".into(),
+            adapter_digests: Default::default(),
+            changed_files: vec!["bin/worker".into()],
         }));
         let buffer = draw(100, 30, |f, theme| dialog.render(f, f.area(), theme));
         // The command renders with visible escapes and its plain text intact,
@@ -2529,6 +2584,31 @@ mod daemon_update_tests {
         })
         .await
         .unwrap();
+    }
+
+    /// It refuses the reload, so the approval must not pass for one that needs no restart.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_read_only_daemon_is_not_taken_for_an_absent_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir_in(std::fs::canonicalize("/tmp").unwrap()).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+            |state| state.read_only = true,
+        );
+        let socket = dir.path().join("daemon.sock");
+        let server =
+            crate::server::test_support::serve_local_plugin_fixture(state, &socket, Arc::default())
+                .await;
+        let endpoint = crate::daemon::local_unix_endpoint(socket, None);
+        let answer = crate::plugin::install::restart_worker_at(endpoint, "acme.widget").await;
+        server.abort();
+        assert!(matches!(answer, LiveRestart::ReadOnlyDaemon), "{answer:?}");
     }
 
     #[tokio::test]

@@ -421,6 +421,7 @@ mod tests {
             display_name: "P".into(),
             compat: Default::default(),
             adapter: Default::default(),
+            bundled: None,
         };
 
         let argv = super::super::runner::agent_argv(

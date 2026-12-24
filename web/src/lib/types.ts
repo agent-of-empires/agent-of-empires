@@ -512,8 +512,8 @@ export interface ProjectInfo {
 }
 
 export interface DockerStatusResponse {
-  /** The runtime's command answers; absent when the Daemon could not be asked. */
-  installed?: boolean;
+  /** Whether the runtime's command is there; null when the check could not tell, absent from an older Daemon. */
+  installed?: boolean | null;
   available: boolean;
   runtime: string | null;
   /** The configured runtime's display name ("Apple Container"), also when it is down. */
@@ -648,10 +648,11 @@ export type QueueReasonWire = "turn_active" | "cancelling" | "compacting" | "wor
 
 // Settings schema mirrors `crate::session::config::settings_schema` (`GET /api/settings/schema`).
 
-/** `value` is written to disk; `label` is shown. */
+/** `value` is written to disk; `label` is shown; `description` says what the option does. */
 export interface SettingsSelectOption {
   value: string;
   label: string;
+  description?: string;
 }
 
 export type SettingsWidget =
@@ -731,6 +732,8 @@ export type SettingsValidation =
       max_items?: number;
     };
 
+export type Platform = "macos" | "linux";
+
 /** The dotted `${section}.${field}` is its stable id. */
 export interface SettingsFieldDescriptor {
   section: string;
@@ -752,6 +755,8 @@ export interface SettingsFieldDescriptor {
   web_only?: boolean;
   /** Read once when an AoE process starts; sent only when set. */
   restart?: boolean;
+  /** The OSes it works on; sent only when it doesn't work on all. */
+  platforms?: Platform[];
   /** Dashboard tab id overriding the section's tab; sent only when set. */
   web_tab?: string;
   /** The value when unset: the manifest default for plugin fields, the `Default` value for core fields. */

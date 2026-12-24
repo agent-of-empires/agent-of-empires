@@ -671,6 +671,7 @@
       "risk": "high",
       "specs": [
         "tests/live-terminal-dictation.spec.ts",
+        "tests/dictation-opening.spec.ts",
         "src/components/__tests__/TerminalComposeSheet.test.tsx",
         "src/lib/__tests__/terminalComposeDrafts.test.ts",
         "src/lib/__tests__/speechRecorder.test.ts"
@@ -682,7 +683,7 @@
         "web/src/lib/speechWorklet.js",
         "web/src/components/TerminalComposeSheet.tsx"
       ],
-      "notes": "The compose sheet's microphone writes a draft at the caret after each pause, also about every second where the Daemon's live_drafts allows it (an own Speech server), and the final text replaces it. No sound leaves before the provider is known; if it stays unknown, only Try again asks again. A switch to another provider ends the recording: the new one gets only the sound without text, at Try again. A new address for an own server applies at once. A cloud provider hears each second once: at Stop it gets only the rest, and the final text waits for a piece still out and sends a failed one again. Cancel brings the old text back. Send waits for the final text, which dictation never sends by itself. A failed final text keeps the draft and offers Try again, which replaces only that draft and goes away once it is edited. A sound input that never starts ends with a message, and a tap cancels the opening. After Cancel, also while the final text comes, no request starts, and a password prompt ends dictation and hides the microphone. Cancel during Try again keeps edits made after the failure, also after a failure that wrote nothing. A Session switch that hides a kept terminal ends its dictation. A late dictation write leaves a newer draft another tab stored and keeps its own text until a reload, through later saves from that tab, and Undo of its discard brings that text back over theirs. An edit dictation took back never makes the draft look like another tab's. At Stop failed pieces go again one at a time."
+      "notes": "The compose sheet's microphone writes a draft at the caret after each pause, also about every second where the Daemon's live_drafts allows it (an own Speech server), and the final text replaces it. No sound leaves before the provider is known; if it stays unknown, only Try again asks again. A switch to another provider ends the recording: the new one gets only the sound without text, at Try again. A new address for an own server applies at once. A cloud provider hears each second once: at Stop it gets only the rest, and the final text waits for a piece still out and sends a failed one again. Cancel brings the old text back. While it runs, an arrow takes Send's place: it stops, waits for the final text and sends that; nothing else sends. Try again never sends. A failed final text keeps the draft and offers Try again, which replaces only that draft and goes away once it is edited. The microphone comes first, then the page's only sound context: the one of its status sounds is closed until the recording ends. A microphone not given within 30 seconds, a sound worklet not loaded within 5 after it, no sound within 5 after that, or a page out of sight by then ends the opening with a message and Try again, which records anew, as after nothing heard at Stop. A recording without any more sound for 5 seconds ends too; one of nothing but zeros goes on and says that there is no sound yet. A tap cancels the opening. After Cancel, also while the final text comes, no request starts, and a password prompt ends dictation and hides the microphone. Cancel during Try again keeps edits made after the failure, also after a failure that wrote nothing. A Session switch that hides a kept terminal ends its dictation. A late dictation write leaves a newer draft another tab stored and keeps its own text until a reload, through later saves from that tab, and Undo of its discard brings that text back over theirs. An edit dictation took back never makes the draft look like another tab's. At Stop failed pieces go again one at a time."
     },
     {
       "id": "terminal.compose-and-keys",
@@ -708,6 +709,9 @@
         "web/src/components/live-terminal/ForwardScrollbar.tsx",
         "web/src/lib/forwardScrollbar.ts",
         "web/src/components/TerminalComposeSheet.tsx",
+        "web/src/components/MessageField.tsx",
+        "web/src/components/messageFieldClasses.ts",
+        "web/src/components/SendButton.tsx",
         "web/src/components/live-terminal/useTerminalInput.ts",
         "web/src/lib/terminalComposeDrafts.ts",
         "web/src/hooks/useSwipeToClose.ts",
@@ -971,7 +975,7 @@
       "risk": "medium",
       "specs": ["src/lib/fetchInterceptor.test.ts"],
       "components": ["web/src/lib/fetchInterceptor.ts"],
-      "notes": "A 401 for a request sent under no token or the previous one, landing after Connect saved and verified a new token, leaves the new token and fires no TOKEN_EXPIRED_EVENT; a 401 under the current token still expires the session. A rotated X-Aoe-Token is adopted only while the request's token is still the stored one, so a slow response cannot overwrite a newer token (#5574). A request that sends its own `Authorization` header neither adopts a rotated `X-Aoe-Token` nor fires `TOKEN_EXPIRED_EVENT` on a 401, with or without a stored token. A 401 whose body is aborted before it is read, as the dashboard's sessions poll is when LoginPage replaces it after a sign-out, keeps the token and does not bring up the token page."
+      "notes": "A 401 for a request sent under no token or the previous one, landing after Connect saved and verified a new token, leaves the new token and fires no TOKEN_EXPIRED_EVENT; a 401 under the current token still expires the session. A rotated X-Aoe-Token is adopted only while the request's token is still the stored one, so a slow response cannot overwrite a newer token (#5574). A request that sends its own `Authorization` header neither adopts a rotated `X-Aoe-Token` nor fires `TOKEN_EXPIRED_EVENT` on a 401, with or without a stored token. A 401 whose body is aborted before it is read, as the dashboard's sessions poll is when LoginPage replaces it after a sign-out, keeps the token and does not bring up the token page. A login_required answer to a read sent before the last sign-in in this tab does not end the new login, whose own rejection still counts."
     },
     {
       "id": "auth.token-rotation",
@@ -1032,15 +1036,21 @@
       "id": "settings.plugin-pages",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/plugin-settings.spec.ts", "src/components/settings/__tests__/PluginsSettings.test.tsx"],
+      "specs": [
+        "tests/plugin-settings.spec.ts",
+        "tests/plugins-installed.spec.ts",
+        "src/components/settings/__tests__/PluginsSettings.test.tsx",
+        "src/components/settings/installedPlugins.test.ts"
+      ],
       "components": [
         "web/src/App.tsx",
         "web/src/components/settings/PluginsSettings.tsx",
         "web/src/components/settings/PluginRow.tsx",
         "web/src/components/settings/PluginPage.tsx",
-        "web/src/components/settings/PluginBadges.tsx"
+        "web/src/components/settings/PluginBadges.tsx",
+        "web/src/components/settings/installedPlugins.ts"
       ],
-      "notes": "Browser: a plugin's own address, the way back on a wide screen and a phone, and a ?field= link."
+      "notes": "Browser: a plugin's own address, the way back on a wide screen and a phone, and a ?field= link. Installed: Yours and Built in, an update offered and counted after a check, nothing of your own, and a phone's row. Vitest: the lists, the update count and the stored last check."
     },
     {
       "id": "settings.structured-widgets",
@@ -1143,7 +1153,8 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/settings/__tests__/SchemaSection.test.tsx"],
-      "components": ["web/src/components/settings/SchemaSection.tsx"]
+      "components": ["web/src/components/settings/SchemaSection.tsx", "web/src/components/settings/SettingsFolds.tsx"],
+      "notes": "A page's terminal-app-only rows collect into one Terminal app section at its end, behind a Show terminal app settings line; a page with only one such row keeps it open in its block with its Terminal app only tag."
     },
     {
       "id": "settings.header-branches",
@@ -1361,7 +1372,7 @@
       "risk": "medium",
       "specs": ["tests/live/settings-persistence.spec.ts"],
       "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/SchemaSection.tsx"],
-      "notes": "The Terminal UI fold's Shortcut bar and Show Structured view badge switches default on, save off, and stay off after reload and restart. Shortcut bar is global-only: it saves machine-wide and a profile override is refused. Show Structured view badge is profile-overridable: the switch writes a profile override while the machine layer keeps the default."
+      "notes": "The Terminal app section's Shortcut bar and Show Structured view badge switches default on, save off, and stay off after reload and restart. Shortcut bar is global-only: it saves machine-wide and a profile override is refused. Show Structured view badge is profile-overridable: the switch writes a profile override while the machine layer keeps the default."
     },
     {
       "id": "settings.tmux-persistence",
@@ -1569,11 +1580,16 @@
       "id": "settings.advanced-fold",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/SettingsView.folds.test.tsx"],
+      "specs": [
+        "src/components/__tests__/SettingsView.folds.test.tsx",
+        "src/components/__tests__/SettingsView.sections.test.tsx"
+      ],
       "components": [
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/FormFields.tsx",
-        "web/src/components/settings/SchemaSection.tsx"
+        "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/SettingsFolds.tsx",
+        "web/src/components/settings/foldsContext.ts"
       ],
       "notes": "The Updates tab shows the Daemon port (`serve.port`) under a Daemon heading; editing it saves `{ serve: { port } }` through the normal settings path. Global only; a new value applies after a stop and start. The same block renders the Funnel port select (`serve.funnel_port`) from the schema with no web code of its own. Folder-ignore entries (`sandbox.volume_ignores`) are checked client-side from the schema's `volume_ignore_list` rule: an absolute path, a `:` or a `..` segment is rejected inline and not saved, while a relative entry such as node_modules saves as `{ sandbox: { volume_ignores } }`. Port mappings (`sandbox.port_mappings`) reject a port above 65535 on either side inline and keep the draft, while `65535:65535` saves as `{ sandbox: { port_mappings } }`."
     },
@@ -1633,13 +1649,16 @@
         "web/src/components/settings/FormFields.tsx",
         "src/session/config/mod.rs"
       ],
-      "notes": "The breakpoint is a number control in the Terminal UI group with the 0 to 1000 range the TUI accepts, patching { session: { narrow_breakpoint } } sparsely like its neighbours, so a config holding a value below the 50-column floor still saves."
+      "notes": "The breakpoint is a number control in the Terminal app section with the 0 to 1000 range the TUI accepts, patching { session: { narrow_breakpoint } } sparsely like its neighbours, so a config holding a value below the 50-column floor still saves."
     },
     {
       "id": "settings.schema-renderer",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/SchemaSection.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SchemaSection.test.tsx",
+        "src/components/settings/__tests__/ChoiceField.test.tsx"
+      ],
       "components": [
         "web/src/components/settings/SchemaSection.tsx",
         "web/src/components/SettingsView.tsx",
@@ -1760,7 +1779,7 @@
         "web/src/lib/soundPlayer.ts",
         "web/src/App.tsx"
       ],
-      "notes": "Sounds are built in and fetched per event from `/api/sounds/{event}`. They play through one Web Audio context that each click or key press resumes; a sound that comes while it is suspended stays silent and fires `onSoundBlocked` once. The tests fake the context, so they cover this logic, not a real browser's autoplay policy or App's toast. The Daemon plays the host sounds itself (`server::sound_cues`). An Idle entered from Stopped or Starting (a resume, a launch reaching its prompt, or a cancelled Retry's rollback) ended no turn and never sounds, as the server's idle push rule; an Idle after a turn does."
+      "notes": "Sounds are built in and fetched per event from `/api/sounds/{event}`. They play through one Web Audio context that each click or key press resumes, closed while a dictation records. Where `navigator.audioSession` exists (Safari), it runs only for the click that unlocks it and while a chime plays, as `ambient`, so that iOS does not pause other apps' music, and Voice mode leaves that type alone; a sound that comes before that first click stays silent and fires `onSoundBlocked` once. The tests fake the context, so they cover this logic, not a real browser's autoplay policy or App's toast. The Daemon plays the host sounds itself (`server::sound_cues`). An Idle entered from Stopped or Starting (a resume, a launch reaching its prompt, or a cancelled Retry's rollback) ended no turn and never sounds, as the server's idle push rule; an Idle after a turn does."
     },
     {
       "id": "notifications.linked-toasts",
@@ -1958,7 +1977,7 @@
       "id": "app-shell.last-session-restore",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/hooks/useLastSessionRestore.test.tsx"],
+      "specs": ["src/hooks/useLastSessionRestore.test.tsx", "tests/plugin-pages.spec.ts"],
       "components": []
     },
     {
@@ -2432,12 +2451,16 @@
       "id": "settings.sandbox-runtime-status",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/settings/__tests__/sandboxRuntimeStatus.test.ts"],
+      "specs": [
+        "src/components/settings/__tests__/sandboxRuntimeStatus.test.ts",
+        "src/components/__tests__/SettingsView.sandboxRuntime.test.tsx"
+      ],
       "components": [
+        "web/src/components/SettingsView.tsx",
         "web/src/components/settings/RuntimeStatus.tsx",
         "web/src/components/settings/sandboxRuntimeStatus.ts"
       ],
-      "notes": "Settings > Sandbox reads /api/docker/status on opening the page and again after the Container runtime picker saves, and shows Running, Not running or Not installed before the picker, with what to do under the row when it isn't running. A Daemon whose answer has no installed field shows nothing."
+      "notes": "Settings > Sandbox reads /api/docker/status on opening the page and again after the Container runtime picker saves, and again when a fetch confirms an uncertain save, and shows Running, Not running, Not installed or Couldn't check before the picker, with what to do under the row when it isn't running. A Daemon whose answer has no installed field shows nothing."
     },
     {
       "id": "wizard.pull-latest-image",
@@ -3494,9 +3517,20 @@
       "id": "plugins.lazy-pane",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/plugin-lazy-pane.spec.ts"],
-      "components": ["web/src/components/plugin/PluginPane.tsx", "web/src/hooks/useLazyPane.ts", "web/src/lib/api.ts"],
-      "notes": "The fetch on open and the rendered content are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx."
+      "specs": [
+        "tests/plugin-lazy-pane.spec.ts",
+        "src/hooks/usePluginUiState.test.tsx",
+        "src/hooks/__tests__/useSessionsPolling.test.tsx"
+      ],
+      "components": [
+        "web/src/components/plugin/PluginPane.tsx",
+        "web/src/hooks/useLazyPane.ts",
+        "web/src/lib/api.ts",
+        "web/src/hooks/usePluginUiState.ts",
+        "web/src/hooks/useSessions.ts",
+        "web/src/lib/connectionState.ts"
+      ],
+      "notes": "The fetch on open and the rendered content are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx. Vitest also covers an open pane after a Daemon restart: it loads again, also when no plugin poll failed, and keeps its content when the same Daemon comes back. A first sessions read that follows a failed one counts as a possible restart, since no epoch was seen before it. A read dropped for a newer one, or refused for sign-in, does not count as failed."
     },
     {
       "id": "plugins.page-back-focus",
@@ -3535,15 +3569,17 @@
       "risk": "high",
       "specs": [
         "tests/plugin-page-speech.spec.ts",
+        "tests/plugin-page-tap.spec.ts",
         "src/components/plugin/__tests__/PluginPageView.test.tsx",
         "src/lib/__tests__/pluginBridge.test.ts"
       ],
       "components": [
         "web/src/components/plugin/usePageSpeech.ts",
+        "web/src/components/plugin/PageDictation.tsx",
         "web/src/components/plugin/PluginPageView.tsx",
         "web/src/lib/pluginBridge.ts"
       ],
-      "notes": "A tap in a page whose plugin holds speech.input records in the dashboard, and the page gets the text as it grows, the sound level to draw, and the final text; the dashboard draws nothing. Vitest covers the refusals, a second recording, a failure with another try, Cancel, and the end of a recording when the page reloads, the maximized session hides it, or the dashboard turns read-only."
+      "notes": "A tap in a page whose plugin holds speech.input records in the dashboard, and the page gets the text as it grows and the final text. The dashboard draws its own row on the strip the page names, and at the bottom of the page while there is none in sight or that fits; a tap on it keeps the focus in the page's field, and its arrow tells the page to send. In WebKit, getUserMedia runs with the tap that the page got. Vitest covers the refusals, a second recording, a failure in the row with Try again and Close, Cancel, and the end of a recording when the page reloads, the maximized session hides it, or the dashboard turns read-only."
     },
     {
       "id": "plugins.page-count",
@@ -4438,7 +4474,12 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/lib/fetchInterceptor.test.ts"],
-      "components": ["web/src/lib/fetchInterceptor.ts"]
+      "components": [
+        "web/src/lib/fetchInterceptor.ts",
+        "web/src/lib/readRetry.ts",
+        "web/src/components/plugin/pageBridgeCalls.ts"
+      ],
+      "notes": "A same-origin GET under /api whose connection is cut goes out once more, after a pause when the page has just returned, and gives one message only when both tries fail. A write, an aborted read, another origin's and one while the Daemon is known down go out once, and so does the session read that a plugin page's archive or trash waits on: when it is cut, nothing is written."
     },
     {
       "id": "acp.spawn-prompt",
@@ -4527,8 +4568,10 @@
       "specs": [
         "tests/live/acp-transcript.spec.ts",
         "tests/acp-composer-attachment-only-enter.spec.ts",
+        "tests/acp-sent-attachments.spec.ts",
         "src/components/acp/Composer.test.tsx",
-        "src/components/acp/ThreadMessages.test.tsx"
+        "src/components/acp/ThreadMessages.test.tsx",
+        "src/components/acp/attachmentCaption.test.ts"
       ],
       "components": [
         "web/src/components/acp/Composer.tsx",
@@ -4536,7 +4579,8 @@
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/ComposerControls.tsx",
         "web/src/components/acp/ThreadMessages.tsx",
-        "web/src/components/acp/artifactMedia.tsx"
+        "web/src/components/acp/artifactMedia.tsx",
+        "web/src/components/acp/attachmentCaption.ts"
       ]
     },
     {
@@ -5092,6 +5136,14 @@
       "notes": "Destructive holds run by mouse, touch, or Space/Enter held 800ms; release, button blur, window blur, and page hiding cancel. Offline buttons are disabled and dimmed. A rejected submit re-enables every decision. Card and modal order decisions Allow, Always, Deny."
     },
     {
+      "id": "acp.approval-option-preview",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/acp/ApprovalCard.test.tsx"],
+      "components": ["web/src/components/acp/ApprovalCard.tsx", "web/src/components/acp/OptionPreview.tsx"],
+      "notes": "In jsdom, labelled Preview Allow, Always and Deny toggles (one when Allow and Always share an option) and per-option toggles pin a preview, never submit, keep it under competing focus or hover, and hide it on unpin. Touch behavior and layout on a narrow viewport are not exercised in a browser."
+    },
+    {
       "id": "acp.approval-hold-browser",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -5109,7 +5161,7 @@
         "web/src/components/acp/NeedsYouSheet.tsx",
         "web/src/components/acp/needsYou.ts"
       ],
-      "notes": "On a phone, pending approvals, plans and questions show in a bar just above the composer that stays while the composer is folded, oldest first by requested_at across kinds with a count; a new request never opens the sheet. Answer opens the sheet on the oldest, answering with the inline card's own buttons (a destructive one keeps its hold: a tap sends nothing); an answer, here or elsewhere, shows the next at the same place, and the last closes sheet and bar. Show in chat, Escape and a swipe down fold it, keeping typed answers and returning focus to Answer; Show in chat scrolls to the card; a reopened sheet sits at the bottom. An answer in the sheet sends one request while the chat's card is also mounted. A refused answer keeps the sheet on that request. Keep planning denies a plan and focuses the composer, sending nothing else, unless the user opened, folded or stepped the sheet, or pressed, clicked or typed in it, before the reply, however the queue moved on by itself (a press counts from its start, so holding the next request's Allow keeps the sheet open); like the card's buttons it is disabled while the Daemon is disconnected. The folded sheet stays mounted, hidden and inert, and is not aria-modal while folded (a plan viewer left open in it still is); every open-modal check counts only shown modals, so another modal's focus trap passes over it, and the aoe tools dialog opened over it from the sidebar takes Tab and Escape with focus on the page (the closed More picker is not aria-modal either). The sheet and the chat's card share one draft, one decision in flight and one link launch per request; the sheet stays on the request shown as others come and go; focus stays on a stepping arrow, and moves to the composer's collapse control when the last request goes while the sheet holds it, or while it is open and the focused answer button, disabled while it sends, has dropped focus to the page. Wide screens show the inline cards only."
+      "notes": "On a phone, pending approvals, plans and questions show in a bar just above the composer that stays while the composer is folded, oldest first by requested_at across kinds with a count; a new request never opens the sheet. Answer opens the sheet on the oldest, answering with the inline card's own buttons (a destructive one keeps its hold: a tap sends nothing); an answer, here or elsewhere, shows the next at the same place, and the last closes sheet and bar. Show in chat, Escape and a swipe down fold it, keeping typed answers and returning focus to Answer; Show in chat scrolls to the card; a reopened sheet sits at the bottom. An answer in the sheet sends one request while the chat's card is also mounted. A refused answer keeps the sheet on that request. Keep planning denies a plan and focuses the composer, sending nothing else, unless the user opened, folded or stepped the sheet, or pressed, clicked or typed in it, before the reply, however the queue moved on by itself (a press counts from its start, so holding the next request's Allow keeps the sheet open); like the card's buttons it is disabled while the Daemon is disconnected. The folded sheet stays mounted, hidden and inert, and is not aria-modal while folded (a plan viewer left open in it still is); every open-modal check counts only shown modals, so another modal's focus trap passes over it, and the aoe tools dialog opened over it from the sidebar takes Tab and Escape with focus on the page (the closed More picker is not aria-modal either). The sheet and the chat's card share one draft, one decision in flight and one link launch per request; the sheet stays on the request shown as others come and go; focus stays on a stepping arrow, and moves to the composer's collapse control when the last request goes while the sheet holds it, or while it is open and the focused answer button, disabled while it sends, has dropped focus to the page. Wide screens show the inline cards only. A plan whose request is an answer list or has no reject option shows as a plain approval without Keep planning (jsdom)."
     },
     {
       "id": "acp.plan-modal",
@@ -5838,7 +5890,7 @@
       "risk": "medium",
       "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
       "components": ["web/src/components/settings/SchemaSection.tsx", "web/src/components/settings/FormFields.tsx"],
-      "notes": "Terminal UI sizing controls, labelled Paired terminal share of the split (%), Split only when at least this wide and Split only when at least this tall, expose bounds and global scope and save sparse numeric patches."
+      "notes": "Terminal app sizing controls, labelled Paired terminal share of the split (%), Split only when at least this wide and Split only when at least this tall, expose bounds and global scope and save sparse numeric patches."
     },
     {
       "id": "story.settings-tmux-select",
@@ -6465,8 +6517,13 @@
       "id": "acp.story.queue-delete-message",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/hooks/useAcpSession.test.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx"]
+      "specs": ["src/hooks/useAcpSession.test.ts", "src/lib/api.test.ts"],
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/lib/api.ts"
+      ],
+      "notes": "Only the Daemon's own 204, 404 text or error code answers a removal, not a sign-in page or a proxy's error. A removal with no answer by its deadline holds edits of its row until its own late answer or the Daemon's keep settles it: keep withdraws the DELETE, so an edit made afterwards is safe. Against a Daemon without keep, the hold ends when every DELETE has answered; one that ended without an answer keeps it, since it may still run. The removal that follows a late POST is never withdrawn; it is sent again under the same token until one takes the row or all have failed with an answer. A refusal ends the retries, but not the hold while an earlier one has no answer. When the row is gone, keep says whether it was removed or delivered. Later sends wait 30 seconds at most, after which its own send reports an uncertain outcome."
     },
     {
       "id": "acp.story.queue-clear-reconcile",
@@ -7082,18 +7139,6 @@
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/SessionBanners.tsx"]
     },
     {
-      "id": "onboarding.settings-tab-intros",
-      "kind": "vitest",
-      "risk": "low",
-      "specs": ["src/lib/__tests__/webUiSync.test.ts"],
-      "components": [
-        "web/src/components/settings/SettingsIntro.tsx",
-        "web/src/components/SettingsView.tsx",
-        "web/src/lib/settingsIntros.ts",
-        "web/src/lib/webUiSync.ts"
-      ]
-    },
-    {
       "id": "onboarding.first-run",
       "kind": "mocked-playwright",
       "risk": "medium",
@@ -7462,7 +7507,7 @@
         "web/src/components/settings/SettingsHeader.tsx",
         "web/src/lib/surfaces.ts"
       ],
-      "notes": "A Settings page other than Skills starts beside the nav with no panel around it, one column up to 760px at every width. Each section is a heading (14px from md up, the uppercase caption on a phone), an optional 13px line under it, then one card of rows (Layout's Diff rows too); a row with a one-line summary is about 60px with a mouse, and its hover tint runs to the card's edges. When most open rows of a section need a restart the heading carries one Needs restart, the rows that need it leave it off and are described by the heading's tag, and the rest say Applies now (Server defaults' plugin row); a section where fewer do keeps it per row, and folded rows keep their own. At 1440px and wider a titled section is two columns 920px wide, a 240px heading column and 640px rows with a 40px gap; untitled content (rows and standalone cards such as Default profile and This device) keeps 760px. The custom pages follow the same rule: Security's one card has no caption repeating the title; Devices & passkeys, City Hall, Suggestions (Sources, each provider's Kinds and source settings) and each plugin's settings on Plugins are titled sections with their rows, states and buttons in one card; Suggestions' first three rows are one untitled card and its Advanced is the folded card the schema pages use, closed by default, holding the same rows. Across 768px, focus on the Back that closes Settings moves to the other layout's Back both ways, and focus on nothing is left alone. #7044, #7314."
+      "notes": "A Settings page other than Skills starts beside the nav with no panel around it, one column up to 760px, with one line under its title saying what it is for. Each section is a heading (14px from md up, the uppercase caption on a phone), an optional 13px line under it, then one card of rows (Layout's Diff rows too); a row with a one-line summary is about 60px with a mouse, and its hover tint runs to the card's edges. When most open rows of a section need a restart the heading carries one Needs restart, the rows that need it leave it off and are described by the heading's tag, and the rest say Applies now (Server defaults' plugin row); a section where fewer do keeps it per row, and folded rows keep their own. A row drops a tag its heading or page already says (Structured view only under a Structured view heading, Terminal app only in the Terminal app section, Web dashboard only on an all-dashboard page). At 1440px and wider a titled section is two columns 920px wide, a 240px heading column and 640px rows with a 40px gap; untitled content keeps 760px. A sweep over every page captures it at 1280, 1440 and 390 and finds every card ending at one right edge (Logs, MCP servers, Plugins, Skills, Speech and Suggestions excepted). The custom pages follow the same rule: Security's one card has no caption repeating the title; Devices & passkeys, City Hall, Suggestions (Sources, each provider's Kinds and source settings) and each plugin's settings on Plugins are titled sections with their rows, states and buttons in one card; Suggestions' first three rows are one untitled card and its Advanced is the folded card the schema pages use, closed by default, holding the same rows. Across 768px, focus on the Back that closes Settings moves to the other layout's Back both ways, and focus on nothing is left alone. #7044, #7314, #7683."
     },
     {
       "id": "settings.row-key-reveal",
@@ -7641,7 +7686,7 @@
         "src/components/settings/__tests__/settingsRoutes.test.ts"
       ],
       "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/settingsRoutes.ts"],
-      "notes": "A Settings page that opts in (everyProfile on its route; only Theme so far) shows a dashed Every Profile chip with '<Page> can't be customized per Profile.' in place of the Profile picker while every field it shows is global-only, and the picker otherwise; a page that hasn't opted in never shows the chip; CityHall shows neither (table in settingsRoutes.test.ts). Theme also shows its intro line. Layout renders the Layout fields of any section, so theme.idle_decay_minutes (web_tab layout, Terminal app only) shows and saves to the selected Profile there, and Theme no longer shows it or the picker."
+      "notes": "A Settings page that shows fields, none of which can differ per Profile, shows a dashed Same for every Profile chip with '<Page> can't be customized per Profile.' in place of the Profile picker, and the picker otherwise; a page with no schema fields, and Plugins, never shows the chip; CityHall shows neither (table in settingsRoutes.test.ts). Every page shows its intro line. Layout renders the Layout fields of any section, so theme.idle_decay_minutes (web_tab layout, Terminal app only) shows and saves to the selected Profile there, and Theme no longer shows it or the picker."
     },
     {
       "id": "acp.voice-mode",
@@ -7663,7 +7708,7 @@
       "risk": "medium",
       "specs": ["src/components/acp/Composer.test.tsx", "src/lib/acpDrafts.test.ts"],
       "components": ["web/src/components/acp/Composer.tsx", "web/src/hooks/useDictation.ts"],
-      "notes": "While the composer's microphone listens and until the final text is in the field, neither Enter nor Send sends, also mid-turn. Sending takes a failed dictation's Try again away. The agent's Stop stays, Escape ends dictation before it leaves a recalled message, leaving it or a Clear drops a pending final text and Try again, submitting the Speech server's setup saves no recalled message, and dictated text leaves a newer draft another tab stored, kept on the page and counted as a draft until Send. A Send later saved during a recording leaves the box and Try again to it, and a Send waiting on Clear goes once a dictation that changed nothing ends. terminal.dictation covers the recording itself."
+      "notes": "While the composer's microphone listens and until the final text is in the field, Enter does not send, also mid-turn, and an arrow takes Send's place: it stops and sends the final text, or saves a recalled message; a failure, nothing heard or a cancel sends nothing, nor does Try again, and a box that closes before the final text says that nothing was sent. While an unconfirmed Clear or a pending Send later holds Send off, there is no arrow. Sending takes a failed dictation's Try again away. The agent's Stop stays, Escape ends dictation before it leaves a recalled message, leaving it or a Clear drops a pending final text and Try again, submitting the Speech server's setup saves no recalled message, and dictated text leaves a newer draft another tab stored, kept on the page and counted as a draft until Send. A Send later saved during a recording leaves the box and Try again to it, and a Send waiting on Clear goes once a dictation that changed nothing ends. terminal.dictation covers the recording itself."
     },
     {
       "id": "acp.voice-mode-read-only",

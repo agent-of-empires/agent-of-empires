@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, Columns2, ExternalLink, Maximize2, Minimize2, Rows2, X } from "lucide-react";
 import { mintPluginPageTicket } from "../../lib/api";
@@ -19,6 +19,7 @@ import { ErrorCount } from "../ErrorBar";
 import { PageTabs } from "./PageTabs";
 import { runCall, type MenuArgs, type PageHost } from "./pageBridgeCalls";
 import { DictationNotices } from "../Dictation";
+import { PageDictation } from "./PageDictation";
 import { usePageSpeech } from "./usePageSpeech";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
@@ -94,6 +95,11 @@ function loadSplit(side: SplitSide): number {
   const saved = parseFloat(safeGetItem(SPLIT_SIDES[side].storageKey) ?? "");
   return Number.isFinite(saved) ? clampSplit(saved) : DEFAULT_SPLIT;
 }
+
+const onFullscreen = (changed: () => void) => {
+  document.addEventListener("fullscreenchange", changed);
+  return () => document.removeEventListener("fullscreenchange", changed);
+};
 
 /** By route, not just id, so a session the dashboard has not loaded, such as one in Trash, still opens. */
 function navigateToSession(id: string) {
@@ -252,6 +258,8 @@ export function PluginPageView({
   const pushedModes = useRef<string | null>(null);
   // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
   const nonce = useRef<string | null>(null);
+  // Sent over the open port alone, so a speech call through the window with it comes from the document that has the port, or from one that document gave it to.
+  const tapNonce = useRef<string | null>(null);
 
   const wide = useIsWideViewport();
   const roomForBeside = useMediaQuery(BESIDE_MEDIA_QUERY, true);
@@ -284,19 +292,23 @@ export function PluginPageView({
   const [wantsMaximized, setMaximized] = useState(false);
   const splitOpen = shown !== null;
   const maximized = splitOpen && wantsMaximized;
+  const fullscreen = useSyncExternalStore(onFullscreen, () => !!document.fullscreenElement);
   const {
     calls: speechCalls,
     dictation,
     offered: speech,
+    row: dictationRow,
   } = usePageSpeech({
     enabled: mayDictate && !!ticket?.speech && !readOnly && !cityhall,
-    hidden: maximized,
+    // In full screen the frame covers the row.
+    hidden: maximized || fullscreen,
     push: (data) => port.current?.postMessage(bridgePush("speech", data)),
-    pushLevel: (data) => port.current?.postMessage(bridgePush("speechLevel", data)),
   });
   const { keyboardHeight } = useMobileKeyboard();
   // A session below the page is where the keyboard opens, and clears it by itself.
   const coveredHeight = splitOpen && side === "below" ? 0 : keyboardHeight;
+  // The hook leaves out the home indicator, which the frame reaches under.
+  const keyboardTop = coveredHeight > 0 ? `calc(${coveredHeight}px + var(--safe-area-bottom))` : undefined;
   const selectionRef = useRef({ sessionId: shown, splitView });
   const openSessionRef = useRef<(id: string) => void>(navigateToSession);
   useEffect(() => {
@@ -503,8 +515,13 @@ export function PluginPageView({
     const onMessage = (event: MessageEvent) => {
       // `event.origin` is "null" for the sandboxed frame; only the window identifies it.
       const frame = frameRef.current?.contentWindow;
-      if (!frame || event.source !== frame || loads.current > 1 || port.current) return;
+      if (!frame || event.source !== frame || loads.current > 1) return;
       const req = parseRequest(event.data);
+      if (port.current) {
+        // The page script's way for a tap to reach getUserMedia, which must run before anything is awaited.
+        if (req?.method.startsWith("speech.") && event.data.tapNonce === tapNonce.current) serve(port.current)(event);
+        return;
+      }
       // Sent by the Daemon's 401 page, whose status the dashboard cannot read.
       if (req?.method === "signInFailed") {
         setMinted((m) => m && { ...m, refused: true });
@@ -520,8 +537,9 @@ export function PluginPageView({
       )
         return;
       port.current = channel;
+      tapNonce.current = newNonce();
       channel.onmessage = serve(channel);
-      channel.postMessage(bridgeReply(req.id, null));
+      channel.postMessage({ ...bridgeReply(req.id, null), tapNonce: tapNonce.current });
       pushedModes.current = null;
       pushChangedModes(port, pushedModes, {
         readOnly,
@@ -614,14 +632,19 @@ export function PluginPageView({
             // Invisible until loaded: WebKit paints a loading frame white over any background.
             // No pointer events mid-drag: the frame would swallow the divider's mousemoves.
             className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
-            // The hook leaves out the home indicator, which the frame reaches under.
-            style={
-              coveredHeight > 0 ? { marginBottom: `calc(${coveredHeight}px + var(--safe-area-bottom))` } : undefined
-            }
+            style={{ marginBottom: keyboardTop }}
             data-aoe-plugin-page=""
             data-testid="plugin-page-frame"
           />
         )}
+        row={
+          <PageDictation
+            {...dictationRow}
+            dictation={dictation}
+            focusFrame={() => frameRef.current?.focus()}
+            keyboardTop={keyboardTop}
+          />
+        }
         session={
           shown && (
             <SessionPane
@@ -649,7 +672,7 @@ export function PluginPageView({
         tabs={tabs?.tabs.length ? tabs : null}
         onPickTab={pickTab}
       />
-      {/* The setup form only: what went wrong with a recording is the page's to show. */}
+      {/* The setup form only: the row over the frame shows what went wrong. */}
       <DictationNotices dictation={{ ...dictation, problem: null }} />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
@@ -722,12 +745,15 @@ function SplitLayout({
   side,
   maximized,
   page,
+  row,
   session,
 }: {
   side: SplitSide;
   /** The session pane takes the whole split; the page stays mounted, hidden. */
   maximized: boolean;
   page: (dragging: boolean) => ReactNode;
+  /** Over the page. */
+  row: ReactNode;
   /** Null leaves the page at full size. */
   session: ReactNode;
 }) {
@@ -798,7 +824,10 @@ function SplitLayout({
 
   return (
     <div ref={ref} className={`flex-1 min-h-0 flex ${side === "below" ? "flex-col" : ""}`}>
-      <div className={maximized ? "hidden" : "flex-1 min-w-0 min-h-0 flex flex-col"}>{page(dragging)}</div>
+      <div className={maximized ? "hidden" : "relative flex-1 min-w-0 min-h-0 flex flex-col"}>
+        {page(dragging)}
+        {row}
+      </div>
       {session && (
         <>
           <div

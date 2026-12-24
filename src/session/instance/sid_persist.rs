@@ -265,6 +265,8 @@ impl Instance {
                 .retroactive_capture_excludes
                 .clone_from(&self.retroactive_capture_excludes);
             instance.resume_probe_failed_sid = None;
+            instance.minted_launch.clone_from(&self.minted_launch);
+            instance.unwritten_pin = None;
             if promote_one_shot {
                 instance.resume_intent = ResumeIntent::Default;
                 instance.resume_binding = None;
@@ -558,6 +560,7 @@ mod tests {
             resume_binding: None,
             active: None,
             pi_session_path: None,
+            minted_launch: None,
         }
     }
 

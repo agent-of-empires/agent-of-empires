@@ -43,8 +43,11 @@ for (const [how, width] of [
     await page.goto("/settings/plugins");
     await page.getByTestId("plugin-open-acme.kit").click();
     await expect(page).toHaveURL(/\/settings\/plugins\/acme\.kit$/);
-    await page.getByRole("button", { name: "Advanced" }).click();
+    await page.getByRole("button", { name: /^Show 1 more setting/ }).click();
     await expect(page.getByRole("spinbutton", { name: "Retries" })).toHaveCount(1);
+    // The folds stay with the settings, above About and Uninstall.
+    const top = async (name: string) => (await page.getByRole("heading", { name, exact: true }).boundingBox())!.y;
+    expect(await top("Advanced")).toBeLessThan(await top("About"));
     await page
       .getByRole("button", { name: how === "phone" ? "Back to Plugins" : "Plugins", exact: true })
       .last()
