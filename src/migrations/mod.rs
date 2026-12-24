@@ -472,13 +472,14 @@ pub fn migrate_sandbox_store_for_with(
     reporter: Option<progress::Reporter>,
     store: &dyn crate::session::SessionStore,
     runtime: &crate::containers::ContainerRuntime,
+    planned: Option<&crate::session::config::container_config::LaunchDeclaration>,
 ) -> Result<()> {
     if get_current_version() < 27 {
         return Ok(());
     }
     let _installed = progress::install(reporter);
     v027_isolate_sandbox_stores::migrate_instance(id, store, runtime)?;
-    v033_isolate_sandbox_content::migrate_instance(id, runtime)
+    v033_isolate_sandbox_content::migrate_instance(id, runtime, planned)
 }
 
 /// A live daemon or concurrent migration blocks the schema write. Callers

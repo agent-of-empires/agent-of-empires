@@ -3757,8 +3757,9 @@ mod tests {
             &self,
             id: &str,
             runtime: &crate::containers::ContainerRuntime,
+            planned: Option<&crate::session::config::container_config::LaunchDeclaration>,
         ) -> Result<()> {
-            self.storage.migrate_sandbox_store(id, runtime)
+            self.storage.migrate_sandbox_store(id, runtime, planned)
         }
     }
 

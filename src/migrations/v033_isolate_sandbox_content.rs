@@ -1516,6 +1516,7 @@ fn resume_candidates(
     Ok(candidates)
 }
 
+#[cfg(test)]
 fn stage_receipt(
     app: &Path,
     receipt: &mut Receipt,
@@ -1528,7 +1529,8 @@ fn stage_receipt(
 }
 
 /// Seeds every part from one read of the declaration: the launch's own,
-/// `pinned`, when it was resolved for the receipt's tool and command.
+/// `pinned`, when it was resolved for the receipt's tool. The launch's plan
+/// decides its rows even when the profile changed since it was resolved.
 fn stage_receipt_with(
     app: &Path,
     receipt: &mut Receipt,
@@ -1558,11 +1560,14 @@ fn stage_receipt_with(
         workspace_info.as_ref(),
     );
     let tool = receipt.tool.clone();
-    let command = stored_command(&receipt.retired_identity, &tool, config).map(str::to_owned);
-    let selection = container_config::ContainerAgentSelection::new(&tool, command.as_deref());
-    let declaration = selection
-        .with_declaration(pinned)
-        .declaration(&config.session);
+    let declaration = match pinned.filter(|pinned| pinned.tool() == tool) {
+        Some(pinned) => std::borrow::Cow::Borrowed(pinned),
+        None => {
+            let command = stored_command(&receipt.retired_identity, &tool, config);
+            container_config::ContainerAgentSelection::new(&tool, command)
+                .declaration(&config.session)
+        }
+    };
     for part in &mut receipt.roots {
         if let Some(published) = &part.published {
             let certificate = owned_root(app, &receipt.instance, &part.root.path)?.context(
@@ -2202,6 +2207,7 @@ fn report_changed_row(
     Ok(())
 }
 
+#[cfg(test)]
 fn migrate_target(
     app: &Path,
     home: &Path,
@@ -2209,6 +2215,17 @@ fn migrate_target(
     running: &dyn Fn(&str) -> Result<bool>,
     reap: &dyn Fn(&str) -> Result<bool>,
     exposure: &ExposureProbe<'_>,
+) -> Result<bool> {
+    migrate_target_with(app, home, target, (running, reap, exposure), None)
+}
+
+/// [`migrate_target`], seeding the first fill with `planned` when given.
+fn migrate_target_with(
+    app: &Path,
+    home: &Path,
+    target: (&Path, &str, &str),
+    (running, reap, exposure): ReconcileProbes<'_>,
+    planned: Option<&container_config::LaunchDeclaration>,
 ) -> Result<bool> {
     let (registry, id, tool) = target;
     let profile = layout::profile_for_registry(app, registry);
@@ -2285,7 +2302,7 @@ fn migrate_target(
             .and_then(Value::as_str)
             .context("sandbox row has no project path")?,
     );
-    stage_receipt(app, &mut receipt, &path, home, &config, workspace)?;
+    stage_receipt_with(app, &mut receipt, &path, home, &config, workspace, planned)?;
     #[cfg(test)]
     AFTER_STAGE_HOOK.with(|hook| {
         if let Some(hook) = hook.borrow_mut().take() {
@@ -2382,6 +2399,32 @@ fn reconcile_in(
     reap: &dyn Fn(&str) -> Result<bool>,
     exposure: &ExposureProbe<'_>,
 ) -> Result<()> {
+    reconcile_in_with(
+        app,
+        home,
+        only,
+        move_stores,
+        (running, reap, exposure),
+        None,
+    )
+}
+
+/// The probes [`reconcile_in`] runs: container liveness, reaping and recovery exposure.
+type ReconcileProbes<'a> = (
+    &'a dyn Fn(&str) -> Result<bool>,
+    &'a dyn Fn(&str) -> Result<bool>,
+    &'a ExposureProbe<'a>,
+);
+
+/// [`reconcile_in`], seeding the `only` row's first fill with `planned` when given.
+fn reconcile_in_with(
+    app: &Path,
+    home: &Path,
+    only: Option<&str>,
+    move_stores: bool,
+    (running, reap, exposure): ReconcileProbes<'_>,
+    planned: Option<&container_config::LaunchDeclaration>,
+) -> Result<()> {
     let registries = match read_registries(app) {
         Ok(registries) => registries,
         Err(error) => {
@@ -2426,9 +2469,14 @@ fn reconcile_in(
     }
     for ((path, id, tool), ()) in targets {
         if move_stores || only.is_some() {
-            if let Err(error) =
-                migrate_target(app, home, (&path, &id, &tool), running, reap, exposure)
-            {
+            let planned = planned.filter(|_| only == Some(id.as_str()));
+            if let Err(error) = migrate_target_with(
+                app,
+                home,
+                (&path, &id, &tool),
+                (running, reap, exposure),
+                planned,
+            ) {
                 if !container_config::source_changed(&error) {
                     return Err(error);
                 }
@@ -2533,22 +2581,24 @@ fn reconcile_pending_with_home(move_stores: bool, home: Option<PathBuf>) -> Resu
     )
 }
 
+/// Move `id`'s stores. A launch passes the declaration it `planned`, so the
+/// first fill seeds its rows rather than reading the profile again.
 pub(crate) fn migrate_instance(
     id: &str,
     runtime: &crate::containers::ContainerRuntime,
+    planned: Option<&container_config::LaunchDeclaration>,
 ) -> Result<()> {
     let app = crate::session::get_app_dir()?;
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
     let running = layout::batched_running_probe(runtime, false);
     let reap = |id: &str| layout::reap_migrated_container(id, runtime);
-    reconcile_in(
+    reconcile_in_with(
         &app,
         &home,
         Some(id),
         true,
-        &running,
-        &reap,
-        &live_bind_sources,
+        (&running, &reap, &live_bind_sources),
+        planned,
     )
 }
 

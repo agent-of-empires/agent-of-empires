@@ -398,12 +398,13 @@ impl Instance {
         &self,
         store: &dyn SessionStore,
         container: &DockerContainer,
+        planned: &container_config::LaunchDeclaration,
     ) -> Result<bool> {
         if container.is_running()? {
             return Ok(false);
         }
         store
-            .migrate_sandbox_store(&self.id, container.runtime())
+            .migrate_sandbox_store(&self.id, container.runtime(), Some(planned))
             .map_err(|error| {
                 if error.is::<crate::session::NativeStoreUnavailable>()
                     || error.is::<LifecycleReservationError>()
@@ -584,7 +585,7 @@ impl Instance {
             if acp_workspace_guard && container.exists()? && !container.is_running()? {
                 self.ensure_planned_mount_is_project(&launch_config)?;
             }
-            if self.move_sandbox_store_in(store, &container)? {
+            if self.move_sandbox_store_in(store, &container, &plan.declaration)? {
                 self.reconcile_from_store(store)?;
             }
         }
@@ -2448,51 +2449,6 @@ mod tests {
         Ok(())
     }
 
-    /// Installs `update` once the store move has published its first copy.
-    struct UpdatesAfterMove(Storage, String);
-
-    impl SessionStore for UpdatesAfterMove {
-        fn storage(&self) -> &Storage {
-            &self.0
-        }
-        fn load(&self) -> Result<Vec<Instance>> {
-            self.0.load()
-        }
-        fn check_available(&self) -> Result<()> {
-            self.0.check_available()
-        }
-        fn configuration(&self, profile: Option<&str>) -> Result<crate::session::config::Config> {
-            self.0.configuration(profile)
-        }
-        fn commit(&self, mutation: &mut crate::session::SessionMutation<'_>) -> Result<()> {
-            self.0.commit(mutation)
-        }
-        fn managed_capture_store_is_exclusive(
-            &self,
-            current: &Instance,
-            backend: crate::agents::SessionCaptureBackend,
-            store: &Path,
-        ) -> Result<bool> {
-            self.0
-                .managed_capture_store_is_exclusive(current, backend, store)
-        }
-        fn commit_sandbox_checkpoint(
-            &self,
-            checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<'_>,
-        ) -> Result<()> {
-            self.0.commit_sandbox_checkpoint(checkpoint)
-        }
-        fn migrate_sandbox_store(
-            &self,
-            id: &str,
-            runtime: &crate::containers::ContainerRuntime,
-        ) -> Result<()> {
-            self.0.migrate_sandbox_store(id, runtime)?;
-            crate::session::test_support::install_agent_plugin("aoe.claude", &self.1);
-            Ok(())
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -2518,6 +2474,12 @@ mod tests {
         )?;
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755))?;
         let _path = crate::session::test_support::path_prepended(&bin);
+        // At the current schema, so the come-up's store move runs.
+        let version = crate::migrations::current_schema_version().to_string();
+        std::fs::write(
+            crate::session::get_app_dir()?.join(".schema_version"),
+            version,
+        )?;
         let host = dirs::home_dir().unwrap().join(".claude");
         std::fs::create_dir_all(&host)?;
         std::fs::write(host.join("settings.json"), "{}")?;
@@ -2531,14 +2493,28 @@ mod tests {
         let updated = manifest
             .replace("claude-x", "claude-y")
             .replace("settings.json", "CLAUDE.md");
-        let store = UpdatesAfterMove(Storage::new_unwatched("default")?, updated);
+        // A profile override before the move and a declaration update after it.
+        let store = crate::session::test_support::MoveHookStore {
+            storage: Storage::new_unwatched("default")?,
+            hook: Box::new(move |moved| {
+                if moved {
+                    crate::session::test_support::install_agent_plugin("aoe.claude", &updated);
+                } else {
+                    crate::session::config::update_config(|config| {
+                        let overrides = &mut config.session.agent_command_override;
+                        overrides.insert("claude".into(), "claude-z".into());
+                    })
+                    .unwrap();
+                }
+            }),
+        };
         let project = root.path().join("project");
         std::fs::create_dir(&project)?;
         let mut instance = Instance::new("tracked", project.to_str().unwrap());
         instance.tool = "claude".into();
-        instance.source_profile = store.0.profile().into();
+        instance.source_profile = store.storage.profile().into();
         instance.sandbox_info = Some(super::super::test_helpers::test_sandbox("tracked", None));
-        store.0.update(|rows, _| {
+        store.storage.update(|rows, _| {
             *rows = vec![instance.clone()];
             Ok(())
         })?;

@@ -1613,10 +1613,13 @@ pub trait SessionStore: Send + Sync {
         &self,
         checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<'_>,
     ) -> Result<()>;
+    /// `planned` is the declaration of the launch the move runs for, which its
+    /// first fill seeds with.
     fn migrate_sandbox_store(
         &self,
         id: &str,
         runtime: &crate::containers::ContainerRuntime,
+        planned: Option<&crate::session::config::container_config::LaunchDeclaration>,
     ) -> Result<()>;
 }
 
@@ -1781,12 +1784,14 @@ impl SessionStore for Storage {
         &self,
         id: &str,
         runtime: &crate::containers::ContainerRuntime,
+        planned: Option<&crate::session::config::container_config::LaunchDeclaration>,
     ) -> Result<()> {
         crate::migrations::migrate_sandbox_store_for_with(
             id,
             Some(crate::migrations::progress::tracing_reporter()),
             self,
             runtime,
+            planned,
         )
     }
 

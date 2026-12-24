@@ -1007,6 +1007,58 @@ pub(crate) fn assert_matches_snapshot(path: &Path, actual: &serde_json::Value) {
     }
 }
 
+/// A store that runs `hook` before (`false`) and after (`true`) its sandbox store move.
+#[cfg(test)]
+pub(crate) struct MoveHookStore {
+    pub(crate) storage: crate::session::Storage,
+    pub(crate) hook: Box<dyn Fn(bool) + Send + Sync>,
+}
+
+#[cfg(test)]
+impl crate::session::SessionStore for MoveHookStore {
+    fn storage(&self) -> &crate::session::Storage {
+        &self.storage
+    }
+    fn load(&self) -> anyhow::Result<Vec<crate::session::Instance>> {
+        self.storage.load()
+    }
+    fn check_available(&self) -> anyhow::Result<()> {
+        self.storage.check_available()
+    }
+    fn configuration(&self, profile: Option<&str>) -> anyhow::Result<crate::session::Config> {
+        self.storage.configuration(profile)
+    }
+    fn commit(&self, mutation: &mut crate::session::SessionMutation<'_>) -> anyhow::Result<()> {
+        self.storage.commit(mutation)
+    }
+    fn managed_capture_store_is_exclusive(
+        &self,
+        current: &crate::session::Instance,
+        backend: crate::agents::SessionCaptureBackend,
+        store: &Path,
+    ) -> anyhow::Result<bool> {
+        self.storage
+            .managed_capture_store_is_exclusive(current, backend, store)
+    }
+    fn commit_sandbox_checkpoint(
+        &self,
+        checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<'_>,
+    ) -> anyhow::Result<()> {
+        self.storage.commit_sandbox_checkpoint(checkpoint)
+    }
+    fn migrate_sandbox_store(
+        &self,
+        id: &str,
+        runtime: &crate::containers::ContainerRuntime,
+        planned: Option<&crate::session::config::container_config::LaunchDeclaration>,
+    ) -> anyhow::Result<()> {
+        (self.hook)(false);
+        self.storage.migrate_sandbox_store(id, runtime, planned)?;
+        (self.hook)(true);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -449,7 +449,7 @@ fn launch_config_mounts(
 /// One registry read of the declaration a launch of `tool` running `command`
 /// selects, so its mount plan and the store it seeds use the same revision.
 #[derive(Clone)]
-pub(crate) struct LaunchDeclaration {
+pub struct LaunchDeclaration {
     tool: String,
     command: Option<String>,
     agent: Option<crate::plugin::agent_integration::DeclaredAgent>,
