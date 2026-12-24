@@ -31,9 +31,9 @@ use crate::acp::acp_client::rate_limit::{
 use crate::acp::acp_client::session_identity::{Admitted, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
 use crate::acp::acp_client::tool_context::{
-    apply_restored_presentation, fold_reemit_of_completed_call, restore_presentation,
-    restore_wake_tool_title, shell_command, update_tool_context_cache, ToolCallContextCache,
-    ToolContextCache,
+    apply_restored_presentation, fold_reemit_of_completed_call, is_reemit_of_completed_call,
+    restore_presentation, restore_wake_tool_title, shell_command, update_tool_context_cache,
+    ToolCallContextCache, ToolContextCache,
 };
 use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
 use crate::acp::acp_client::turns::TurnTracker;
@@ -622,13 +622,17 @@ impl Shared {
         });
         // `epoch` is the prompt current when the frame arrived, so its signals
         // belong to that prompt even if the frame was held.
-        let (lifecycle, wakeup) = classify_watchdog_notification_signals(
+        let (mut lifecycle, mut wakeup) = classify_watchdog_notification_signals(
             &notification.update,
             restored_title.as_deref(),
             self.profile,
             handled,
             suppressing,
         );
+        // A folded re-emit starts no work: it must not register outstanding tools.
+        if is_reemit_of_completed_call(&self.tool_context_cache, &notification.update) {
+            (lifecycle, wakeup) = (None, None);
+        }
         if lifecycle.is_some() || wakeup.is_some() {
             self.first_event_after_attach.store(true, Ordering::Relaxed);
         }
