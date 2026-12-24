@@ -960,6 +960,7 @@ async fn listen_to_acp_events(
 
 /// Commit the changes in order to the row of `generation` only, through the daemon store, so a
 /// stale change cannot clear a newer launch's markers and an unreadable neighbouring row is kept.
+/// Another profile's load failure does not hold the write back.
 fn persist_acp_session_change(
     state: Arc<AppState>,
     profile: &str,
@@ -968,7 +969,8 @@ fn persist_acp_session_change(
     changes: &[AcpSessionChange],
 ) -> anyhow::Result<()> {
     use crate::session::SessionStore;
-    let native = crate::server::session_store::NativeSessionStore::open(state, profile, None)?;
+    let native =
+        crate::server::session_store::NativeSessionStore::open_own_profile(state, profile)?;
     let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
     native.commit_metadata(&mut |rows, _| {
         if let Some(row) = rows
@@ -4057,6 +4059,65 @@ mod tests {
         let disk = test_support::load_instances_from_disk_for_test("default");
         assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
         assert!(state.unstored_session_changes.lock().unwrap().is_empty());
+    }
+
+    /// A clear lands on its own profile while another profile's data is unreadable, so a restart
+    /// does not resume the cleared conversation; an unreadable row in its own profile keeps it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_clear_lands_past_a_broken_neighbouring_profile() {
+        for own_unreadable in [false, true] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let mut row = Instance::new("fork", "/tmp");
+            row.view = crate::session::View::Structured;
+            row.acp_session_id = Some("old".into());
+            row.fork_pending = Some("parent".into());
+            let (id, generation) = (row.id.clone(), row.lifecycle_generation);
+            let state = test_support::build_native_test_app_state(vec![row]).await;
+            let broken = crate::session::get_profile_dir("broken").unwrap();
+            std::fs::write(broken.join("sessions.json"), b"{").unwrap();
+            let Err(failure) = crate::server::reload::load_all_profiles(&state.file_watch) else {
+                panic!("the broken profile must fail the load");
+            };
+            assert!(matches!(&failure.health,
+                crate::daemon::RuntimeHealth::Degraded { profiles, .. } if profiles == &["broken"]));
+            *state.canonical_health.write().await = failure.health.clone();
+            let path = crate::session::get_profile_dir("default")
+                .unwrap()
+                .join("sessions.json");
+            if own_unreadable {
+                let mut data: Vec<serde_json::Value> =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                data.push(serde_json::json!({"id": 5, "path": 5}));
+                std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            }
+            let before = std::fs::read(&path).unwrap();
+            let (owner, wanted) = (state.clone(), id.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                let cleared = Some(AcpSessionChange::Cleared);
+                persist_or_keep(&owner, "default".into(), &wanted, generation, cleared)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_err(), own_unreadable);
+            let kept = state
+                .unstored_session_changes
+                .lock()
+                .unwrap()
+                .contains_key(&id);
+            assert_eq!(kept, own_unreadable);
+            assert_eq!(*state.canonical_health.read().await, failure.health);
+            if own_unreadable {
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
+                continue;
+            }
+            // A restart drops the kept changes and launches from the disk row alone.
+            drop(state);
+            let restarted = test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(restarted[0].acp_session_id, None);
+            assert!(restarted[0].fork_pending.is_none());
+        }
     }
 
     /// A drain cancelled while its clear is being written keeps the clear in view: a launch
