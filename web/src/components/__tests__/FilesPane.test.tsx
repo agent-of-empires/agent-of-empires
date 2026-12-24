@@ -187,6 +187,20 @@ describe("FilesPane", () => {
     expect(screen.getByText("No matching files")).toBeTruthy();
   });
 
+  it("focuses the row App names once it is listed, or the filter when it is gone", async () => {
+    const onFocused = vi.fn();
+    const { rerender } = render(
+      <FilesPane sessionId="s9" onOpenFile={vi.fn()} focusPath=".env" onFocused={onFocused} />,
+    );
+    const row = await screen.findByRole("button", { name: ".env" });
+    await waitFor(() => expect(document.activeElement).toBe(row));
+    expect(onFocused).toHaveBeenCalledOnce();
+
+    row.blur();
+    rerender(<FilesPane sessionId="s9" onOpenFile={vi.fn()} focusPath="gone.txt" onFocused={onFocused} />);
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Filter files" }));
+  });
+
   it("shows the Daemon's refusal and keeps the unsaved edits", async () => {
     editingOn();
     const error = vi.fn();
