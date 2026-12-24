@@ -344,6 +344,10 @@ pub async fn apply_plugins(
     report: &mut ApplyReport,
     log: &crate::plugin::install::OperationLog,
 ) {
+    // Repositories handled earlier in this run: a second plugin from the same repository may be
+    // a distinct plugin id installed from a different pin, so do not treat it as a changed pin
+    // of the first before its manifest id is known.
+    let mut seen_repos: std::collections::HashSet<String> = std::collections::HashSet::new();
     for plugin in wanted {
         let source = plugin.source.trim();
         if source.is_empty() {
@@ -358,18 +362,35 @@ pub async fn apply_plugins(
             ));
             continue;
         }
-        match installed_plugin(source) {
+        let repo_key = repo_key_of(source);
+        let is_changed_pin = match installed_plugin(source) {
             InstalledPlugin::Same(source) => {
                 report.preserved.push(source);
+                if let Some(key) = &repo_key {
+                    seen_repos.insert(key.clone());
+                }
                 continue;
             }
             InstalledPlugin::DifferentPin { id, installed } => {
-                report.failures.push(format!(
-                    "plugins: {source}: plugin {id} is installed from {installed} with a different ref; run `aoe plugin uninstall {id}` and apply the bundle again"
-                ));
-                continue;
+                // A plugin from the same repository handled earlier in this run may be a
+                // distinct id installed from a different pin; fetch to learn its id instead of
+                // refusing before it is known.
+                if repo_key
+                    .as_ref()
+                    .is_some_and(|key| seen_repos.contains(key))
+                {
+                    false
+                } else {
+                    report
+                        .failures
+                        .push(changed_pin_failure(source, &id, &installed, approval));
+                    true
+                }
             }
-            InstalledPlugin::None => {}
+            InstalledPlugin::None => false,
+        };
+        if is_changed_pin {
+            continue;
         }
         if let Some(refusal) = plugin_source_refusal(source) {
             report.failures.push(refusal);
@@ -399,7 +420,12 @@ pub async fn apply_plugins(
         )
         .await
         {
-            Ok(install) => report.plugins_installed.push(install.id),
+            Ok(install) => {
+                if let Some(key) = &repo_key {
+                    seen_repos.insert(key.clone());
+                }
+                report.plugins_installed.push(install.id);
+            }
             Err(e)
                 if e.downcast_ref::<crate::plugin::install::PluginAlreadyInstalled>()
                     .is_some() =>
@@ -407,8 +433,8 @@ pub async fn apply_plugins(
                 match installed_plugin(source) {
                     InstalledPlugin::Same(source) => report.preserved.push(source),
                     InstalledPlugin::DifferentPin { id, installed } => {
-                        report.failures.push(format!(
-                            "plugins: {source}: plugin {id} is installed from {installed} with a different ref; run `aoe plugin uninstall {id}` and apply the bundle again"
+                        report.failures.push(changed_pin_failure(
+                            source, &id, &installed, approval,
                         ));
                     }
                     InstalledPlugin::None => report.failures.push(format!(
@@ -478,6 +504,39 @@ fn same_source(a: &str, b: &str) -> bool {
             crate::plugin::source::PluginSource::Github { .. },
         ) => same_repository(&pa, &pb) && same_reference(pa.reference(), pb.reference()),
         _ => a.trim() == b.trim(),
+    }
+}
+
+/// Normalized `owner/repo` key for tracking repositories handled in one apply run.
+fn repo_key_of(source: &str) -> Option<String> {
+    let parsed = crate::plugin::source::PluginSource::parse(source).ok()?;
+    match parsed {
+        crate::plugin::source::PluginSource::Github { owner, repo, .. } => Some(format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        )),
+        _ => None,
+    }
+}
+
+/// Format the refusal for a bundle plugin installed from a different ref pin.
+fn changed_pin_failure(
+    source: &str,
+    id: &str,
+    installed: &str,
+    approval: PluginApproval,
+) -> String {
+    if let Some(refusal) = plugin_source_refusal(source) {
+        return refusal;
+    }
+    match approval {
+        PluginApproval::Interactive => format!(
+            "plugins: {source}: plugin {id} is installed from {installed} with a different ref; run `aoe plugin uninstall {id}` and then `aoe plugin install {source}` to review and approve it"
+        ),
+        PluginApproval::Publisher => format!(
+            "plugins: {source}: plugin {id} is installed from {installed} with a different ref; run `aoe plugin uninstall {id}` and apply the bundle again"
+        ),
     }
 }
 
