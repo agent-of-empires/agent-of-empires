@@ -5,8 +5,8 @@ use aoe_daemon_client::{
     WIRE_VERSION,
 };
 use aoe_plugin_api::agent_integration::{
-    parse_tool_template, AgentToolOutputFormat, AgentToolPresentationDeclaration, AgentToolRole,
-    ToolTemplateFormat, ToolTemplatePart, TOOL_PRESENTATION_CHIPS_MAX, TOOL_PRESENTATION_CHIP_MAX,
+    parse_tool_template, AgentToolPresentationDeclaration, AgentToolRole, ToolTemplateFormat,
+    ToolTemplatePart, TOOL_PRESENTATION_CHIPS_MAX, TOOL_PRESENTATION_CHIP_MAX,
     TOOL_PRESENTATION_PRIMARY_MAX,
 };
 use std::collections::BTreeMap;
@@ -87,7 +87,6 @@ pub fn tool_presentation(
         chips,
         role: decl.role.map(Into::into),
         omit_args: decl.omit_args.clone(),
-        output_format: decl.output_format,
         synthesized: true,
     })
 }
@@ -650,9 +649,13 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
                 header("SendMessage", "send", "send message", &["to"], "agent"),
                 |d| d.primary_templates = strs(&["{to}: {summary}", "agent: {summary}"]),
             ),
-            with(
-                header("advisor", "sparkles", "Advisor", &[], "consulted"),
-                |d| d.output_format = Some(AgentToolOutputFormat::Markdown),
+            (
+                "advisor".into(),
+                AgentToolPresentationDeclaration {
+                    icon: Some("sparkles".into()),
+                    label: Some("Advisor".into()),
+                    ..Default::default()
+                },
             ),
             role("TodoWrite", AgentToolRole::TodoList),
             role("Workflow", AgentToolRole::Workflow),
@@ -1153,7 +1156,6 @@ mod tests {
                 vec![],
             ),
             ("CronList", json!({}), "list active schedules", vec![]),
-            ("advisor", json!({}), "consulted", vec![]),
         ];
         let table = &CLAUDE.execution.tool_presentations;
         for (title, input, primary, chips) in cases {
@@ -1163,9 +1165,6 @@ mod tests {
         }
         let wakeup = tool_presentation(table, "ScheduleWakeup", None).unwrap();
         assert_eq!(wakeup.omit_args, ["prompt"]);
-        let advisor = tool_presentation(table, "advisor", None).unwrap();
-        assert_eq!(advisor.label.as_deref(), Some("Advisor"));
-        assert_eq!(advisor.output_format, Some(AgentToolOutputFormat::Markdown));
     }
 
     #[test]

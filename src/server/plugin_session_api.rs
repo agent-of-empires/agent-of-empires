@@ -1353,7 +1353,6 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
                         memory_recall: None,
                         tool_presentation: None,
                         diffs: Vec::new(),
-                        output_redacted: None,
                     },
                 });
                 events.push(Event::ToolCallCompleted {

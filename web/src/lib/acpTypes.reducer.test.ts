@@ -6,8 +6,6 @@ import {
   applyReducedState,
   emptyAcpState,
   isVisiblyBusy,
-  mergePrependedActivity,
-  mergeServerRows,
   mergeSnapshotRows,
   mergeToolPresentation,
   patchServerRow,
@@ -396,81 +394,6 @@ describe("patchServerRow (Tier 4 delta Patch)", () => {
     expect(patched[0]!.text).toBe("Terminal");
     const appended = patchServerRow(existing, { id: "msg-9", kind: "message", text: "hi", at: "t" });
     expect(appended.map((r) => r.id)).toEqual(["start-a", "msg-9"]);
-  });
-});
-
-describe("mergeServerRows / repeated tool_start", () => {
-  it("clears output_redacted when the repeated start sets it false", () => {
-    const start = (output_redacted?: boolean) => ({
-      id: "start-a",
-      kind: "tool_start" as const,
-      text: "advisor",
-      toolCallId: "a",
-      at: "2026-05-12T00:00:00Z",
-      tool: {
-        id: "a",
-        name: "advisor",
-        kind: "other",
-        args_preview: "{}",
-        started_at: "2026-05-12T00:00:00Z",
-        output_redacted,
-      },
-    });
-    const marked = mergeServerRows([], [start(true)]);
-    expect(marked[0]!.tool!.output_redacted).toBe(true);
-    expect(mergeServerRows(marked, [start(false)])[0]!.tool!.output_redacted).toBe(false);
-  });
-
-  it("keeps output_redacted when the repeated start does not carry it", () => {
-    const start = (output_redacted?: boolean) => ({
-      id: "start-a",
-      kind: "tool_start" as const,
-      text: "advisor",
-      toolCallId: "a",
-      at: "2026-05-12T00:00:00Z",
-      tool: {
-        id: "a",
-        name: "advisor",
-        kind: "other",
-        args_preview: "{}",
-        started_at: "2026-05-12T00:00:00Z",
-        output_redacted,
-      },
-    });
-    const marked = mergeServerRows([], [start(true)]);
-    expect(mergeServerRows(marked, [start()])[0]!.tool!.output_redacted).toBe(true);
-  });
-
-  it("keeps the older real start's marker when the tail holds a placeholder start", () => {
-    const at = "2026-05-12T00:00:00Z";
-    const start = (name: string, output_redacted?: boolean) => ({
-      id: "start-a",
-      kind: "tool_start" as const,
-      text: name,
-      toolCallId: "a",
-      at,
-      tool: { id: "a", name, kind: "other", args_preview: "{}", started_at: at, output_redacted },
-    });
-    const merged = mergePrependedActivity([start("advisor", true)], [start("tool call")]);
-    expect(merged[0]!.tool!.output_redacted).toBe(true);
-  });
-
-  it.each<[boolean | undefined, boolean | undefined, boolean | undefined]>([
-    [false, true, false],
-    [true, false, true],
-    [undefined, true, true],
-  ])("a real newer start marker %s beats the older page's %s", (newer, older, want) => {
-    const at = "2026-05-12T00:00:00Z";
-    const start = (output_redacted?: boolean) => ({
-      id: "start-a",
-      kind: "tool_start" as const,
-      text: "advisor",
-      toolCallId: "a",
-      at,
-      tool: { id: "a", name: "advisor", kind: "other", args_preview: "{}", started_at: at, output_redacted },
-    });
-    const merged = mergePrependedActivity([start(older)], [start(newer)]);
-    expect(merged[0]!.tool!.output_redacted).toBe(want);
   });
 });
 

@@ -809,7 +809,6 @@ impl TranscriptModel {
                 diffs,
                 parent_tool_call_id,
                 tool_presentation,
-                output_redacted,
             } => {
                 let parent = parent_tool_call_id.as_deref();
                 let adopted = parent.is_some_and(|p| self.adopt_tool_parent(tool_call_id, p));
@@ -822,7 +821,6 @@ impl TranscriptModel {
                         // A non-empty diff list replaces wholesale; none or empty keeps earlier diffs.
                         diffs: diffs.as_deref().filter(|d| !d.is_empty()),
                         presentation: tool_presentation.as_ref(),
-                        output_redacted: *output_redacted,
                     },
                     *started_at,
                 );
@@ -1134,7 +1132,6 @@ impl TranscriptModel {
             }
             tool.tool_presentation =
                 ToolPresentation::merged(update.presentation, tool.tool_presentation.as_ref());
-            tool.output_redacted = update.output_redacted.or(tool.output_redacted);
         }
         vec![patch(row)]
     }
@@ -1171,7 +1168,6 @@ impl TranscriptModel {
             memory_recall: None,
             tool_presentation: update.presentation.cloned(),
             diffs: update.diffs.map(<[_]>::to_vec).unwrap_or_default(),
-            output_redacted: update.output_redacted,
         };
         vec![self.append(tool_start_row(tool))]
     }
@@ -1496,7 +1492,6 @@ pub(crate) fn merge_tool_start(prev: &ToolCall, incoming: &ToolCall) -> ToolCall
             &incoming.diffs
         })
         .clone(),
-        output_redacted: incoming.output_redacted.or(prev.output_redacted),
     }
 }
 
@@ -1574,7 +1569,6 @@ fn placeholder_start(row: &TranscriptRow) -> Option<TranscriptRow> {
         memory_recall: None,
         tool_presentation: None,
         diffs: Vec::new(),
-        output_redacted: None,
     }))
 }
 
@@ -1630,7 +1624,6 @@ pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<Transcr
             prev_tool.tool_presentation.as_ref(),
             start.tool_presentation.as_ref(),
         );
-        merged.output_redacted = prev_tool.output_redacted.or(start.output_redacted);
         let mut row = prev.clone();
         row.text = merged.name.clone();
         row.at = merged.started_at;
@@ -1725,7 +1718,6 @@ struct ToolUpdate<'a> {
     prompt: Option<&'a str>,
     diffs: Option<&'a [DiffPreview]>,
     presentation: Option<&'a ToolPresentation>,
-    output_redacted: Option<bool>,
 }
 
 #[cfg(test)]
@@ -1752,7 +1744,6 @@ mod tests {
             memory_recall: None,
             tool_presentation: None,
             diffs: Vec::new(),
-            output_redacted: None,
         }
     }
 
@@ -1919,33 +1910,6 @@ mod tests {
             diffs,
             parent_tool_call_id: None,
             tool_presentation: None,
-            output_redacted: None,
-        }
-    }
-
-    #[test]
-    fn redaction_marker_is_assigned_from_each_tool_start() {
-        let mut m = TranscriptModel::new();
-        let marks = |m: &TranscriptModel| {
-            m.rows()
-                .iter()
-                .find(|r| r.id == "start-t")
-                .and_then(|r| r.tool.as_ref())
-                .unwrap()
-                .output_redacted
-        };
-        // A start with no marker keeps the held one; an explicit `false` clears it.
-        let steps = [
-            (Some(true), Some(true)),
-            (None, Some(true)),
-            (Some(false), Some(false)),
-            (None, Some(false)),
-        ];
-        for (seq, (incoming, expected)) in (1..).zip(steps) {
-            let mut tc = tool("t", "advisor");
-            tc.output_redacted = incoming;
-            m.apply_event(seq, &started(tc));
-            assert_eq!(marks(&m), expected, "start {seq}");
         }
     }
 
@@ -1961,7 +1925,6 @@ mod tests {
             diffs: None,
             parent_tool_call_id: Some("p1".into()),
             tool_presentation: None,
-            output_redacted: None,
         };
         let deltas = m.apply_event(1, &event);
         let parent_of = |r: &TranscriptRow| r.tool.as_ref().unwrap().parent_tool_call_id.clone();
@@ -2183,7 +2146,6 @@ mod tests {
                 diffs: None,
                 parent_tool_call_id: None,
                 tool_presentation: None,
-                output_redacted: None,
             }),
             vec![
                 caps.clone(),
@@ -3236,7 +3198,6 @@ mod tests {
     fn a_tool_straddling_pages_keeps_one_card_with_the_real_start() {
         let mut started_tool = tool("t", "Bash");
         started_tool.started_at = at(100);
-        started_tool.output_redacted = Some(true);
         started_tool.args_preview = r#"{"command":"ls"}"#.into();
         let older = page([chunk_at(1), (2, started(started_tool))]);
         // The newer page holds only the completion, so it synthesizes the start.
@@ -3253,31 +3214,7 @@ mod tests {
             ("Bash", r#"{"command":"ls"}"#)
         );
         assert_eq!(card.started_at, at(100), "the real start time wins");
-        assert_eq!(
-            card.output_redacted,
-            Some(true),
-            "the real start's marker survives the placeholder"
-        );
         assert_eq!(rows[1].at, at(100));
-    }
-
-    #[test]
-    fn a_real_newer_start_marker_beats_the_older_pages() {
-        for (newer, older, want) in [
-            (Some(false), Some(true), Some(false)),
-            (Some(true), Some(false), Some(true)),
-            (None, Some(true), Some(true)),
-        ] {
-            let real = |secs, marker| {
-                let mut t = tool("t", "Bash");
-                t.started_at = at(secs);
-                t.output_redacted = marker;
-                started(t)
-            };
-            let mut rows = page([(3, real(200, newer))]);
-            prepend_transcript_rows(&mut rows, page([(2, real(100, older))]));
-            assert_eq!(tool_of_rows(&rows, "start-t").output_redacted, want);
-        }
     }
 
     fn tool_of_rows<'a>(rows: &'a [TranscriptRow], id: &str) -> &'a ToolCall {

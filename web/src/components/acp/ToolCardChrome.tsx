@@ -48,7 +48,6 @@ export function isAcpBookkeepingKey(key: string): boolean {
     key === "_aoe_raw_tool_name" ||
     key === "_aoe_diffs" ||
     key === "_aoe_tool_presentation" ||
-    key === "_aoe_output_redacted" ||
     key === "_aoe_question"
   );
 }

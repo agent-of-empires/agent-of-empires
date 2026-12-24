@@ -39,8 +39,6 @@ export interface ToolCall {
   tool_presentation?: ToolPresentation | null;
   /** Structured diffs from ACP `ToolCallContent::Diff` (Codex `apply_patch`); preferred over the args shape. */
   diffs?: DiffPreview[] | null;
-  /** The agent never gave the client this call's real output; the result text is a placeholder. Absent means unknown. */
-  output_redacted?: boolean;
 }
 
 export interface ToolPresentation {
@@ -52,8 +50,6 @@ export interface ToolPresentation {
   role?: "todo_list" | "workflow";
   /** Input arguments the card leaves out of its input block. */
   omit_args?: string[];
-  /** How the card draws the call's output; absent draws the raw block. */
-  output_format?: "markdown";
   /** Built by AoE rather than sent by the agent; never replaces the agent's own header. */
   synthesized?: true;
 }
@@ -411,7 +407,6 @@ export type AcpEvent =
         /** Adopted only while the call has no parent yet. */
         parent_tool_call_id?: string | null;
         tool_presentation?: ToolPresentation | null;
-        output_redacted?: boolean | null;
       };
     }
   | { ApprovalRequested: { approval: Approval } }
@@ -2306,8 +2301,6 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
     parent_tool_call_id: incoming.parent_tool_call_id ?? prev.parent_tool_call_id,
     memory_recall: incoming.memory_recall ?? prev.memory_recall,
     tool_presentation: mergeToolPresentation(incoming.tool_presentation, prev.tool_presentation),
-    // Absent means unknown; an explicit false clears.
-    output_redacted: incoming.output_redacted ?? prev.output_redacted,
   };
 }
 
@@ -2334,8 +2327,6 @@ export function mergePrependedActivity(olderRows: ActivityRow[], tailRows: Activ
     const existing = tail[idx];
     if (existing && existing.kind === "tool_start" && existing.tool && row.tool) {
       const merged = mergeToolStart(existing.tool, row.tool);
-      // The tail start is newer, so its marker wins when it has one.
-      merged.output_redacted = existing.tool.output_redacted ?? row.tool.output_redacted;
       // The placeholder carried the completion time, which would zero the duration.
       if (row.tool.started_at) merged.started_at = row.tool.started_at;
       tail = tail.slice();

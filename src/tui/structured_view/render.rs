@@ -2741,12 +2741,6 @@ fn note_line(kind: NoteKind, text: &str) -> Line<'static> {
     ))
 }
 
-const WITHHELD_REPLY: &str = "Reply withheld by the agent";
-
-fn is_reply_withheld(tool: &crate::acp::state::ToolCall) -> bool {
-    tool.output_redacted == Some(true)
-}
-
 fn retained_tool_lines(
     start: &TranscriptRow,
     completion: Option<&TranscriptRow>,
@@ -2777,15 +2771,9 @@ fn retained_tool_lines(
             }
         }
     }
-    let withheld = start.tool.as_ref().is_some_and(is_reply_withheld);
     if let Some(completion) = completion {
         if completion.async_subagent {
             lines.push(Line::from("runs in background"));
-        } else if withheld && completion.kind != TranscriptRowKind::ToolError {
-            lines.push(Line::styled(
-                WITHHELD_REPLY,
-                Style::default().add_modifier(Modifier::DIM),
-            ));
         } else if completion.output.is_empty() {
             lines.extend(styled_output_lines(&completion.text));
         } else {
@@ -2816,7 +2804,7 @@ fn tool_card_from_rows(
         .tool_call_id
         .as_deref()
         .and_then(|id| completions.get(id))
-        .map(|term| tool_completion_from_row(term, tool.is_some_and(is_reply_withheld)));
+        .map(|term| tool_completion_from_row(term));
     ToolCallRow {
         name: tool
             .map(|t| t.name.clone())
@@ -2830,11 +2818,9 @@ fn tool_card_from_rows(
 }
 
 /// Only `tool_complete` is ok. An async sub-agent launch hides its internal id.
-fn tool_completion_from_row(term: &TranscriptRow, withheld: bool) -> ToolCompletion {
+fn tool_completion_from_row(term: &TranscriptRow) -> ToolCompletion {
     let content = if term.async_subagent {
         "runs in background".to_string()
-    } else if withheld && term.kind != TranscriptRowKind::ToolError {
-        WITHHELD_REPLY.to_string()
     } else if term.output.is_empty() {
         term.text.clone()
     } else {
@@ -4145,7 +4131,6 @@ mod tests {
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
-                output_redacted: None,
             },
         }
     }
@@ -4170,7 +4155,6 @@ mod tests {
                 new_text: Some(new.into()),
                 created_at: crate::time::Timestamp::now(),
             }],
-            output_redacted: None,
         });
         let mut rows = vec![start];
         if done {
@@ -4241,32 +4225,6 @@ mod tests {
             (5, 4),
             "the replaced texts drop their old entry"
         );
-    }
-
-    #[test]
-    fn retained_tool_lines_withhold_a_redacted_reply_unless_the_call_failed() {
-        for (kind, redacted, withheld) in [
-            (TranscriptRowKind::ToolComplete, Some(true), true),
-            (TranscriptRowKind::ToolComplete, Some(false), false),
-            (TranscriptRowKind::ToolStopped, Some(true), true),
-            (TranscriptRowKind::ToolError, Some(true), false),
-        ] {
-            let mut rows = edit_call(0, "a\n", "b\n", true);
-            rows[0].tool.as_mut().unwrap().output_redacted = redacted;
-            rows[1].kind = kind;
-            rows[1].text = "placeholder".into();
-            let lines = retained_tool_lines(&rows[0], Some(&rows[1]), &Theme::default(), None);
-            let out = joined(&lines);
-            assert_eq!(
-                out.contains("Reply withheld by the agent"),
-                withheld,
-                "{out}"
-            );
-            assert_eq!(out.contains("placeholder"), !withheld, "{out}");
-            let done = HashMap::from([("tc-0", &rows[1])]);
-            let card = tool_card_from_rows(&rows[0], &done).completed.unwrap();
-            assert_eq!(card.content.contains("placeholder"), !withheld);
-        }
     }
 
     #[test]
@@ -4435,7 +4393,6 @@ mod tests {
                         } else {
                             Vec::new()
                         },
-                        output_redacted: None,
                     });
                     let mut done =
                         bench_row(id + 1, id, TranscriptRowKind::ToolComplete, "ok".into());

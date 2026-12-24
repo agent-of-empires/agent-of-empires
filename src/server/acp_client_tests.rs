@@ -226,7 +226,6 @@ async fn retained_replay_preserves_reducer_state_across_pages() {
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
-                output_redacted: None,
             },
         },
         Event::ElicitationRequested {

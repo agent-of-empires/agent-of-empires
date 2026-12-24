@@ -218,13 +218,12 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 && (env.parent_tool_call.is_some()
                     || env.memory_recall.is_some()
                     || env.plan_proposal.is_some()
-                    || env.tool_presentation.is_some()
-                    || env.output_redacted.is_some())
+                    || env.tool_presentation.is_some())
             {
                 add(
                     seen.line,
                     "primitive_on_wrong_update",
-                    "parent_tool_call, memory_recall, plan_proposal, tool_presentation and output_redacted are read on tool_call updates only"
+                    "parent_tool_call, memory_recall, plan_proposal and tool_presentation are read on tool_call updates only"
                         .into(),
                 );
             }

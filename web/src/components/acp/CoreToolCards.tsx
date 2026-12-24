@@ -84,7 +84,7 @@ export function ExecuteToolCard({ tool, result }: ToolCardProps) {
           <HighlightedBlock text={command} language="bash" maxLines={6} />
           {output && status !== "err" ? (
             <HighlightedBlock text={output} language="bash" maxLines={20} />
-          ) : status !== "err" && (status === "running" || !tool.output_redacted) ? (
+          ) : status !== "err" ? (
             <PlaceholderLine>{status === "running" ? "Running…" : "(no output)"}</PlaceholderLine>
           ) : null}
         </ToolErrorBody>
@@ -117,9 +117,7 @@ export function ReadToolCard({ tool, result }: ToolCardProps) {
   const { fileRefSession } = useAcpFileRef();
   // An adapter that sends a Read no text leaves the card empty; the session still has the file.
   const fetchFrom =
-    status === "ok" && !content && !result?.output?.length && !tool.output_redacted && argPath?.startsWith("/")
-      ? fileRefSession?.id
-      : undefined;
+    status === "ok" && !content && !result?.output?.length && argPath?.startsWith("/") ? fileRefSession?.id : undefined;
   const [open, setOpen] = useToolCardExpansion(status);
 
   return (

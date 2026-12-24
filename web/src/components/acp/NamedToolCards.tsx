@@ -453,7 +453,7 @@ export function PresentedToolCard({ tool, result }: ToolCardProps) {
   const [open, setOpen] = useToolCardExpansion(status);
   const args = useToolArgs(tool);
   const output = result?.text ?? "";
-  const { icon, label, primary, chips, omit_args: omit, output_format } = tool.tool_presentation ?? {};
+  const { icon, label, primary, chips, omit_args: omit } = tool.tool_presentation ?? {};
   const Icon = (icon && Object.hasOwn(PRESENTATION_ICONS, icon) ? PRESENTATION_ICONS[icon] : undefined) ?? Wrench;
   const hasRawInput = args
     ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !omit?.includes(k))
@@ -478,7 +478,7 @@ export function PresentedToolCard({ tool, result }: ToolCardProps) {
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
           {hasRawInput && <ToolInputBlock rawText={tool.args_preview} omit={omit} />}
-          {output && status !== "err" && <ToolOutputBlock text={output} prose={output_format === "markdown"} />}
+          {output && status !== "err" && <ToolOutputBlock text={output} />}
         </ToolErrorBody>
       }
     />

@@ -3,7 +3,6 @@
 
 use super::tool_output::full_prompt;
 use crate::acp::acp_client::update_events::is_wake_tool_title;
-use crate::acp::aoe_meta;
 use crate::acp::state::Event;
 use agent_client_protocol::v1::schema::{SessionUpdate, ToolCallStatus};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -25,9 +24,6 @@ pub(super) struct ToolCallContextCache {
     /// Calls with a start event and no completion yet. Never evicted: a live
     /// call must keep its marker, so completion and denial remove it.
     started: HashSet<String>,
-    /// Calls this connection saw complete (ids only). A later `tool_call` for one is a
-    /// reuse or, when a tailer re-emits it, an enrichment.
-    completed: BoundedTitles,
 }
 
 /// Call titles with the same oldest-first eviction as the raw inputs, so a call that
@@ -55,10 +51,6 @@ impl BoundedTitles {
         self.titles.get(id).cloned()
     }
 
-    fn contains(&self, id: &str) -> bool {
-        self.titles.contains_key(id)
-    }
-
     fn remove(&mut self, id: &str) {
         if self.titles.remove(id).is_some() {
             self.insertion_order.retain(|i| i != id);
@@ -79,7 +71,6 @@ impl ToolCallContextCache {
     }
 
     fn record_started(&mut self, tool_call_id: String) {
-        self.completed.remove(&tool_call_id);
         if self.started.insert(tool_call_id) && self.started.len() == TOOL_CONTEXT_CACHE_LIMIT + 1 {
             warn!(
                 limit = TOOL_CONTEXT_CACHE_LIMIT,
@@ -209,66 +200,12 @@ pub(super) fn update_tool_context_cache(
             }
         }
         Event::ToolCallCompleted { tool_call_id, .. } => {
-            let mut cache = cache.lock().expect("tool context cache mutex poisoned");
-            cache.remove(tool_call_id);
-            cache.completed.insert(tool_call_id.clone(), String::new());
+            cache
+                .lock()
+                .expect("tool context cache mutex poisoned")
+                .remove(tool_call_id);
         }
         _ => {}
-    }
-}
-
-/// A tailer's `tool_call` for a call this connection already saw complete, whatever its
-/// status, as on a replay or a late proxy re-emit.
-pub(super) fn is_reemit_of_completed_call(
-    cache: &ToolContextCache,
-    source_update: &SessionUpdate,
-) -> bool {
-    let SessionUpdate::ToolCall(tc) = source_update else {
-        return false;
-    };
-    aoe_meta::envelope_of(&tc.meta).is_some_and(|e| e.after_adapter_sequence.is_some())
-        && cache
-            .lock()
-            .expect("tool context cache mutex poisoned")
-            .completed
-            .contains(tc.tool_call_id.0.as_ref())
-}
-
-/// Folds such a re-emit into its card as an enrichment. Starting and completing it
-/// again would reopen the call.
-pub(super) fn fold_reemit_of_completed_call(
-    cache: &ToolContextCache,
-    source_update: &SessionUpdate,
-    events: &mut Vec<Event>,
-) {
-    if !is_reemit_of_completed_call(cache, source_update) {
-        return;
-    }
-    let SessionUpdate::ToolCall(tc) = source_update else {
-        return;
-    };
-    let id = tc.tool_call_id.0.as_ref();
-    events.retain(
-        |e| !matches!(e, Event::ToolCallCompleted { tool_call_id, .. } if tool_call_id == id),
-    );
-    for event in events.iter_mut() {
-        if let Event::ToolCallStarted { tool_call: call } = event {
-            if call.id != id {
-                continue;
-            }
-            let call = call.clone();
-            *event = Event::ToolCallUpdated {
-                tool_call_id: call.id,
-                title: Some(call.name).filter(|n| !n.is_empty()),
-                args_preview: Some(call.args_preview).filter(|a| !a.is_empty()),
-                prompt: call.prompt,
-                started_at: None,
-                diffs: Some(call.diffs).filter(|d| !d.is_empty()),
-                parent_tool_call_id: call.parent_tool_call_id,
-                tool_presentation: call.tool_presentation,
-                output_redacted: call.output_redacted,
-            };
-        }
     }
 }
 
@@ -414,72 +351,6 @@ mod tests {
         assert!(cache.is_started("t0"));
         cache.remove("t0");
         assert!(!cache.is_started("t0"));
-    }
-
-    #[test]
-    fn a_tailers_repeat_of_a_completed_call_enriches_it_without_reopening() {
-        use crate::acp::acp_client::update_events::map_update_to_events;
-        use crate::acp::agent_profiles::CLAUDE;
-        use crate::acp::aoe_meta::Handled;
-        use crate::acp::state::AcpState;
-        use crate::acp::transcript::{TranscriptModel, TranscriptRowKind};
-
-        let frame = |status: &str, aoe: serde_json::Value| -> SessionUpdate {
-            serde_json::from_value(json!({
-                "sessionUpdate": "tool_call", "toolCallId": "t", "title": "advisor",
-                "status": status, "_meta": { "aoe": aoe },
-            }))
-            .unwrap()
-        };
-        let anchored =
-            json!({ "v": 5, "key": "k", "after_adapter_sequence": 1, "output_redacted": true });
-        let map = |update: &SessionUpdate| {
-            map_update_to_events(
-                update.clone(),
-                &CLAUDE,
-                Handled::default(),
-                &CLAUDE.execution.tool_presentations,
-            )
-        };
-        // A re-emit keeps the adapter frame's status, so a late live start must fold too.
-        for status in ["pending", "in_progress", "completed"] {
-            let (adapter, reemit) = (
-                frame("completed", json!({})),
-                frame(status, anchored.clone()),
-            );
-            let cache = ToolContextCache::default();
-            let (mut transcript, mut state, mut seq) =
-                (TranscriptModel::new(), AcpState::default(), 0);
-            for update in [&adapter, &reemit] {
-                let mut events = map(update);
-                fold_reemit_of_completed_call(&cache, update, &mut events);
-                for mut event in events {
-                    update_tool_context_cache(&cache, &mut event, update);
-                    seq += 1;
-                    transcript.apply_event(seq, &event);
-                    state.apply_event(seq, event).unwrap();
-                }
-            }
-            let rows = transcript.rows();
-            let kinds = |kind| rows.iter().filter(|r| r.kind == kind).count();
-            assert_eq!(kinds(TranscriptRowKind::ToolStart), 1, "{status}");
-            assert_eq!(kinds(TranscriptRowKind::ToolComplete), 1, "{status}");
-            assert_eq!(rows[0].tool.as_ref().unwrap().output_redacted, Some(true));
-            assert!(state.in_flight_tool.is_none(), "{status}");
-            assert!(is_reemit_of_completed_call(&cache, &reemit));
-        }
-
-        // After a reconnect nothing is known complete, so the same frame is a reused id.
-        let reemit = frame("completed", anchored);
-        let mut events = map(&reemit);
-        fold_reemit_of_completed_call(&ToolContextCache::default(), &reemit, &mut events);
-        assert!(matches!(
-            events.as_slice(),
-            [
-                Event::ToolCallStarted { .. },
-                Event::ToolCallCompleted { .. }
-            ]
-        ));
     }
 
     #[test]

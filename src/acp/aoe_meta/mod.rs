@@ -59,7 +59,7 @@ pub struct ProxyHello {
     pub plugin_id: String,
     #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
-    #[schemars(range(min = 3, max = 5))]
+    #[schemars(range(min = 3, max = 4))]
     pub primitive_schema_version: u32,
     /// The primitives the proxy owns for this connection: core skips its own
     /// agent-specific parsing for each. Empty hands every one to core.
@@ -382,13 +382,6 @@ pub enum ToolRole {
     Workflow,
 }
 
-/// How a card draws the call's output (new in v5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum OutputFormat {
-    Markdown,
-}
-
 /// A tool card header. `icon` is a name; a client draws its default icon for
 /// one it does not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -408,8 +401,6 @@ pub struct ToolPresentation {
     pub chips: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<ToolRole>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_format: Option<OutputFormat>,
 }
 
 impl ToolPresentation {
@@ -431,14 +422,6 @@ impl ToolPresentation {
             Some("chips")
         } else {
             None
-        }
-    }
-}
-
-impl From<OutputFormat> for aoe_plugin_api::agent_integration::AgentToolOutputFormat {
-    fn from(format: OutputFormat) -> Self {
-        match format {
-            OutputFormat::Markdown => Self::Markdown,
         }
     }
 }
@@ -476,7 +459,6 @@ impl From<ToolPresentation> for crate::acp::state::ToolPresentation {
                 .collect(),
             role: p.role,
             omit_args: Vec::new(),
-            output_format: p.output_format.map(Into::into),
             synthesized: false,
         }
     }
@@ -499,7 +481,7 @@ pub struct OptionPreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
-    #[schemars(range(min = 3, max = 5))]
+    #[schemars(range(min = 3, max = 4))]
     pub v: u32,
     #[schemars(length(min = 1))]
     pub key: String,
@@ -535,10 +517,6 @@ pub struct Envelope {
     pub rate_limit: Option<RateLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_error: Option<TurnError>,
-    /// Read on `tool_call`: the call's output will not reach the client, so its content is a
-    /// placeholder.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_redacted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -611,7 +589,6 @@ impl Envelope {
             monitor,
             rate_limit,
             turn_error,
-            output_redacted: _,
         } = self;
         [
             (parent_tool_call.is_some(), Primitive::ParentToolCall),
@@ -647,11 +624,6 @@ impl Envelope {
             }
         }
         if let Some(presentation) = &self.tool_presentation {
-            if self.v < 5 && presentation.output_format.is_some() {
-                return Err(EnvelopeError::Malformed(
-                    "tool_presentation.output_format needs v 5".into(),
-                ));
-            }
             if self.v < 4 {
                 if presentation.role.is_some() {
                     return Err(EnvelopeError::Malformed(
@@ -666,9 +638,6 @@ impl Envelope {
             return Err(EnvelopeError::Malformed(
                 "rate_limit and turn_error need v 4".into(),
             ));
-        }
-        if self.v < 5 && self.output_redacted.is_some() {
-            return Err(EnvelopeError::Malformed("output_redacted needs v 5".into()));
         }
         if let Some(task) = &self.background_task {
             validate_run("background_task", &task.id, task.state, task.ttl_ms)?;
@@ -808,8 +777,7 @@ pub fn schema_json() -> String {
 }
 
 /// Matches `Envelope::validate`: a v3 `tool_presentation` has no `role` and no limits,
-/// a v3 frame has no `rate_limit` or `turn_error`, and a frame below v5 has no `output_redacted`
-/// or `tool_presentation.output_format`.
+/// and a v3 frame has no `rate_limit` or `turn_error`.
 fn split_v3(schema: &mut serde_json::Value) {
     let defs = &mut schema["$defs"];
     let mut v3 = defs["ToolPresentation"].clone();
@@ -817,7 +785,6 @@ fn split_v3(schema: &mut serde_json::Value) {
         .as_object_mut()
         .expect("presentation properties");
     props.remove("role");
-    props.remove("output_format");
     for prop in props.values_mut().filter_map(|p| p.as_object_mut()) {
         prop.remove("maxLength");
         prop.remove("maxItems");
@@ -826,12 +793,6 @@ fn split_v3(schema: &mut serde_json::Value) {
         }
     }
     defs["ToolPresentationV3"] = v3;
-    let mut v4 = defs["ToolPresentation"].clone();
-    v4["properties"]
-        .as_object_mut()
-        .expect("presentation properties")
-        .remove("output_format");
-    defs["ToolPresentationV4"] = v4;
     let envelope = &mut defs["Envelope"];
     let v4 = envelope["properties"]["tool_presentation"].take();
     let v3 =
@@ -843,18 +804,6 @@ fn split_v3(schema: &mut serde_json::Value) {
         "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent
     }});
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
-    envelope["allOf"] = serde_json::json!([
-        {
-            "if": {"properties": {"v": {"maximum": 4}}},
-            "then": {"properties": {"output_redacted": {"type": "null"}}}
-        },
-        {
-            "if": {"properties": {"v": {"const": 4}}},
-            "then": {"properties": {"tool_presentation": {
-                "anyOf": [{"$ref": "#/$defs/ToolPresentationV4"}, {"type": "null"}]
-            }}}
-        }
-    ]);
 }
 
 #[cfg(test)]
@@ -1116,26 +1065,6 @@ mod tests {
                 Some("need v 4"),
             ),
             (
-                "output_redacted on a v4 frame",
-                json!({"v": 4, "key": "k", "output_redacted": true}),
-                Some("needs v 5"),
-            ),
-            (
-                "output_redacted on a v5 frame",
-                json!({"v": 5, "key": "k", "output_redacted": true}),
-                None,
-            ),
-            (
-                "output_format on a v4 frame",
-                json!({"v": 4, "key": "k", "tool_presentation": {"output_format": "markdown"}}),
-                Some("needs v 5"),
-            ),
-            (
-                "output_format on a v5 frame",
-                json!({"v": 5, "key": "k", "tool_presentation": {"output_format": "markdown"}}),
-                None,
-            ),
-            (
                 "unknown tool role",
                 json!({"v": 4, "key": "k", "tool_presentation": {"role": "kanban"}}),
                 Some("malformed"),
@@ -1172,7 +1101,7 @@ mod tests {
     fn published_schema_is_current() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../assets/aoe-meta-v5.schema.json"
+            "/../assets/aoe-meta-v4.schema.json"
         );
         let on_disk = std::fs::read_to_string(path).expect("schema file present");
         assert_eq!(on_disk, schema_json(), "run `cargo xtask gen-meta-schema`");

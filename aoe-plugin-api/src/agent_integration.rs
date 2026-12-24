@@ -118,7 +118,7 @@ pub const TOOL_PRESENTATION_OMIT_ARG_MAX: usize = 48;
 
 /// The only `compat.capability_min_versions` key the host enforces: it floors `_session/steering`.
 pub const ACP_STEERING_CAPABILITY: &str = "steering";
-pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 5;
+pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 4;
 
 /// How a plugin supplies an agent's ACP adapter and proxy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -450,8 +450,6 @@ pub struct AgentToolPresentationDeclaration {
     /// Input arguments the card leaves out of its input block.
     pub omit_args: Vec<String>,
     pub role: Option<AgentToolRole>,
-    /// How the card draws the tool's output; absent draws the raw block.
-    pub output_format: Option<AgentToolOutputFormat>,
 }
 
 /// One piece of a tool presentation template.
@@ -518,13 +516,6 @@ pub fn parse_tool_template(template: &str) -> Option<Vec<ToolTemplatePart<'_>>> 
 pub enum AgentToolRole {
     TodoList,
     Workflow,
-}
-
-/// How a card draws a tool's output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentToolOutputFormat {
-    Markdown,
 }
 
 /// Agent hooks installed into the agent's JSON settings file.

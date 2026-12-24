@@ -803,7 +803,6 @@ mod retained_tests {
                             new_text: Some("after".into()),
                             created_at: at,
                         }],
-                        output_redacted: None,
                     },
                 },
             )
@@ -1001,7 +1000,6 @@ mod retained_tests {
                         new_text: Some("after".into()),
                         created_at: at,
                     }],
-                    output_redacted: None,
                 },
             },
         );
@@ -1139,7 +1137,6 @@ mod retained_tests {
                             } else {
                                 Vec::new()
                             },
-                            output_redacted: None,
                         },
                     },
                 );
@@ -1449,7 +1446,6 @@ mod retained_tests {
                                 memory_recall: None,
                                 tool_presentation: None,
                                 diffs: Vec::new(),
-                                output_redacted: None,
                             },
                         },
                     )
@@ -1544,7 +1540,6 @@ mod retained_tests {
                             memory_recall: None,
                             tool_presentation: None,
                             diffs: Vec::new(),
-                            output_redacted: None,
                         },
                     },
                 )

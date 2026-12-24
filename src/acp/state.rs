@@ -72,10 +72,6 @@ pub struct ToolCall {
     /// File diffs attached via ACP `ToolCallContent::Diff`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diffs: Vec<DiffPreview>,
-    /// The client never receives this call's real output; its content is a placeholder.
-    /// `None` when no real `tool_call` frame has set it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_redacted: Option<bool>,
 }
 
 /// Structured payload for a `memory_recall` tool call.
@@ -105,8 +101,6 @@ pub struct ToolPresentation {
     /// Input arguments the card leaves out of its input block.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_format: Option<aoe_plugin_api::agent_integration::AgentToolOutputFormat>,
     /// Built by AoE rather than sent by the agent, so it never replaces the agent's own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub synthesized: bool,
@@ -1201,9 +1195,6 @@ pub enum Event {
         /// A header the agent profile builds once the call's input arrives.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_presentation: Option<ToolPresentation>,
-        /// Set when a completed call's repeated `tool_call` marks its output as a placeholder.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        output_redacted: Option<bool>,
     },
     ApprovalRequested {
         approval: Approval,
@@ -1683,7 +1674,6 @@ impl AcpState {
                 diffs,
                 parent_tool_call_id,
                 tool_presentation,
-                output_redacted: _,
             } => {
                 if let Some(tool) = self
                     .in_flight_tool
@@ -2477,7 +2467,6 @@ pub mod test_support {
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
-                output_redacted: None,
             },
         }
     }
@@ -2558,7 +2547,6 @@ mod tests {
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
-                output_redacted: None,
             },
             Vec::new(),
         );
@@ -2890,7 +2878,6 @@ mod tests {
             memory_recall: None,
             tool_presentation: None,
             diffs: Vec::new(),
-            output_redacted: None,
         };
         let approval = build_approval(tool(), Vec::new());
         let nonce = approval.nonce.clone();
@@ -3169,7 +3156,6 @@ mod tests {
             memory_recall: None,
             tool_presentation: None,
             diffs: Vec::new(),
-            output_redacted: None,
         }
     }
 
@@ -3387,7 +3373,6 @@ mod tests {
             diffs: None,
             parent_tool_call_id: None,
             tool_presentation: None,
-            output_redacted: None,
         };
         assert!(
             !applied([compact_tool(), retitle, tool_done("tc-compact", false)]).compacting,

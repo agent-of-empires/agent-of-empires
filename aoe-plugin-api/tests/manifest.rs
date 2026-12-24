@@ -1607,11 +1607,6 @@ fn tool_presentations_are_validated() {
             74,
             "tool_presentations require acp",
         ),
-        (
-            table("Wake", "output_format = \"markdown\""),
-            74,
-            "output_format requires api_version >= 75",
-        ),
         (format!("{PROFILE}{titles}"), 74, "at most 32 tools"),
         (table(&"x".repeat(65), ""), 74, "at most 64 bytes"),
         (table("Wake", "icon = \"Bad_Icon\""), 74, ".icon"),
@@ -1716,7 +1711,6 @@ fn tool_presentations_are_validated() {
         ),
     );
     parse(74, &ok);
-    parse(75, &table("Wake", "output_format = \"markdown\""));
     for (body, api, want) in cases {
         let errors = invalid(api, &body);
         assert!(
@@ -2220,7 +2214,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
         ("protocol_version = 2", "protocol_version = 3", "protocol_version"),
         ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
-        ("primitive_schema_version = 3", "primitive_schema_version = 6", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 5", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),

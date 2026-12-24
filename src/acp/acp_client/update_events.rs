@@ -451,7 +451,6 @@ fn checklist_events(entries: Vec<PlanEntry>, plan_id: Option<String>) -> Vec<Eve
                     ..Default::default()
                 }),
                 diffs: Vec::new(),
-                output_redacted: None,
             },
         },
         Event::PlanUpdated {
@@ -580,10 +579,6 @@ pub(super) fn map_update_to_events(
                         )
                     }),
                 diffs,
-                output_redacted: Some(
-                    aoe.as_ref()
-                        .is_some_and(|e| e.output_redacted == Some(true)),
-                ),
             };
             let mut events = vec![Event::ToolCallStarted { tool_call }];
             // History replay reports a final status on the initial call (#5206).
@@ -703,7 +698,6 @@ pub(super) fn map_update_to_events(
                     diffs: new_diffs,
                     parent_tool_call_id: None,
                     tool_presentation: new_presentation,
-                    output_redacted: None,
                 });
             }
             if completed {
@@ -1915,10 +1909,10 @@ mod tests {
         }
     }
 
-    fn started_call(
+    fn started_presentation(
         tc: AcpToolCall,
         profile: &'static agent_profiles::AgentProfile,
-    ) -> crate::acp::state::ToolCall {
+    ) -> Option<crate::acp::state::ToolPresentation> {
         let presentations = &profile.execution.tool_presentations;
         match map_update_to_events(
             SessionUpdate::ToolCall(tc),
@@ -1926,47 +1920,28 @@ mod tests {
             Handled::default(),
             presentations,
         )
-        .into_iter()
-        .next()
+        .first()
         {
-            Some(Event::ToolCallStarted { tool_call }) => tool_call,
+            Some(Event::ToolCallStarted { tool_call }) => tool_call.tool_presentation.clone(),
             other => panic!("expected a tool start, got {other:?}"),
         }
-    }
-
-    fn started_presentation(
-        tc: AcpToolCall,
-        profile: &'static agent_profiles::AgentProfile,
-    ) -> Option<crate::acp::state::ToolPresentation> {
-        started_call(tc, profile).tool_presentation
     }
 
     #[test]
     fn envelope_tool_presentation_reaches_the_tool_call() {
         let mut tc = AcpToolCall::new("tc-1", "Deploy");
-        tc.meta =
-            json!({"aoe": {"v": 5, "key": "k", "output_redacted": true, "tool_presentation": {
-            "icon": "rocket", "label": "deploy", "primary": "prod", "chips": ["fast"],
-            "output_format": "markdown"}}})
-            .as_object()
-            .cloned();
-        let call = started_call(tc, &agent_profiles::DEFAULT);
-        assert_eq!(call.output_redacted, Some(true));
-        let got = call.tool_presentation.expect("carried");
+        tc.meta = json!({"aoe": {"v": 4, "key": "k", "tool_presentation": {
+            "icon": "rocket", "label": "deploy", "primary": "prod", "chips": ["fast"]}}})
+        .as_object()
+        .cloned();
+        let got = started_presentation(tc, &agent_profiles::DEFAULT).expect("carried");
         assert_eq!(
-            (
-                got.icon,
-                got.label,
-                got.primary,
-                got.chips,
-                got.output_format
-            ),
+            (got.icon, got.label, got.primary, got.chips),
             (
                 Some("rocket".into()),
                 Some("deploy".into()),
                 Some("prod".into()),
-                vec!["fast".to_string()],
-                Some(aoe_plugin_api::agent_integration::AgentToolOutputFormat::Markdown)
+                vec!["fast".to_string()]
             )
         );
     }

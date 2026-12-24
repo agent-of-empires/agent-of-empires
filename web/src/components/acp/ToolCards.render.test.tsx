@@ -327,36 +327,6 @@ describe("presentation icon", () => {
   });
 });
 
-describe("presented card output", () => {
-  // (name, tool fields, markdown elements expected, text expected, text excluded)
-  it.each<[string, Partial<ToolCall>, boolean, string, string]>([
-    ["markdown", { tool_presentation: { label: "Advisor", output_format: "markdown" } }, true, "bold", "**"],
-    ["raw", { tool_presentation: { label: "Advisor" } }, false, "**bold**", ""],
-  ])("%s", (_name, fields, markdown, contains, excludes) => {
-    const tool = makeToolCall({ name: "advisor", kind: "other", args_preview: "{}", ...fields });
-    const { container, text, toggle } = renderCard(tool, makeCompletion({ text: "**bold** placeholder" }));
-    toggle();
-    expect(container.querySelector("strong") !== null).toBe(markdown);
-    expect(text()).toContain(contains);
-    if (excludes) expect(text()).not.toContain(excludes);
-  });
-});
-
-describe("ToolCard withheld reply", () => {
-  it.each<[string, Partial<ToolCall>, boolean]>([
-    ["execute", { kind: "execute", name: "bash", args_preview: args({ command: "ls" }) }, false],
-    ["presented", { kind: "other", name: "advisor", tool_presentation: { label: "Advisor" } }, false],
-    ["failed call keeps its error", { kind: "execute", name: "bash", args_preview: args({ command: "ls" }) }, true],
-  ])("%s", (_name, fields, failed) => {
-    const tool = makeToolCall({ output_redacted: true, ...fields });
-    const done = failed ? makeError({ text: "boom" }) : makeCompletion({ text: "placeholder text" });
-    const { text } = renderCard(tool, done);
-    expect(text().includes("Reply withheld by the agent")).toBe(!failed);
-    expect(text().includes("placeholder text")).toBe(false);
-    expect(text().includes("boom")).toBe(failed);
-  });
-});
-
 describe("ToolCard expanded bodies", () => {
   it.each<[string, ToolCall, ActivityRow | undefined, RenderOpts, string[], string[]]>([
     ["bash output", fixtures.bash, makeCompletion({ text: "hello world\n" }), {}, ["hello world"], []],

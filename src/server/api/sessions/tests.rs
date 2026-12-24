@@ -7328,7 +7328,6 @@ mod open_file {
             memory_recall: None,
             tool_presentation: None,
             diffs: Vec::new(),
-            output_redacted: None,
         };
         state
             .acp_event_store
@@ -9963,7 +9962,6 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
             memory_recall: None,
             tool_presentation: None,
             diffs: Vec::new(),
-            output_redacted: None,
         },
         Vec::new(),
     );

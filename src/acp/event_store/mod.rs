@@ -1260,7 +1260,6 @@ pub(super) mod test_support {
             memory_recall: None,
             tool_presentation: None,
             diffs: Vec::new(),
-            output_redacted: None,
         }
     }
 
