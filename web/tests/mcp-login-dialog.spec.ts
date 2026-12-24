@@ -18,7 +18,7 @@ async function openMcpSettings(page: Page) {
     (r) =>
       r.fulfill({
         json: {
-          agent: "claude",
+          agent: "fake-agent",
           effective: [
             {
               name: "docs",

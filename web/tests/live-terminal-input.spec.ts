@@ -222,7 +222,7 @@ async function setupLink(
     );
   const handle = await mockTerminalApis(page);
   await page.goto("/");
-  await seedSettings(page, { mobileFontSize: 14, desktopFontSize: 14 });
+  await seedSettings(page, { mobileFontSize: 14, desktopFontSize: 14, autoOpenKeyboard: false });
   await page.reload();
   if (mobile) await openMobileSidebar(page);
   await clickSidebarSession(page, "pinch-test");

@@ -545,21 +545,35 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
     })?;
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    for (row, raw, tool, expected) in [
+    for (row, raw, tool, expected, error) in [
         (
             Some("missing-parent"),
             None,
             "claude",
             StatusCode::NOT_FOUND,
+            None,
         ),
-        (Some(id.as_str()), None, "codex", StatusCode::BAD_REQUEST),
+        (
+            Some(id.as_str()),
+            None,
+            "codex",
+            StatusCode::BAD_REQUEST,
+            None,
+        ),
         (
             Some(id.as_str()),
             Some("parent-id"),
-            "claude",
+            "codex",
             StatusCode::BAD_REQUEST,
+            Some("invalid_request"),
         ),
-        (None, Some("../escape"), "claude", StatusCode::BAD_REQUEST),
+        (
+            None,
+            Some("../escape"),
+            "codex",
+            StatusCode::BAD_REQUEST,
+            Some("fork_invalid"),
+        ),
     ] {
         let response = request(
             state.clone(),
@@ -570,6 +584,11 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
         )
         .await;
         assert_eq!(response.status(), expected);
+        if let Some(error) = error {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(json["error"], error);
+        }
     }
     state.instances.write().await[0].try_acquire_lifecycle_reservation(
         crate::session::LifecycleOperation::Launch,

@@ -41,6 +41,7 @@ test("advertised pickers render; switching the model posts it and the chip follo
   page,
 }) => {
   const mock = await mockAcpSession(page, {
+    agent: "claude",
     title: "ui-pickers-switch-model",
     initialEvents: [snapshot("claude-opus-4-7", "default")],
     // The adapter accepts the switch and resends the full snapshot with
