@@ -660,6 +660,14 @@ pub fn load_native_mcp_servers(agent_key: &str, home: &Path) -> Result<Vec<Proje
     read_native(agent_key, home, None, None).map(NativeRead::into_enabled)
 }
 
+/// Every server name `agent_key`'s config in `config_dir` defines, disabled ones included.
+pub fn native_server_names(agent_key: &str, config_dir: &Path) -> BTreeSet<String> {
+    let read = read_native(agent_key, config_dir, Some(config_dir), None);
+    let read = or_warn(read, &format!("native ({agent_key})"));
+    let names = read.servers.into_iter().map(|server| server.name);
+    names.chain(read.skipped).collect()
+}
+
 pub fn load_native_mcp_servers_checked_from_home(
     agent_key: &str,
     profile: Option<&str>,

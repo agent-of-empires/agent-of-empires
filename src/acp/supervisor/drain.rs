@@ -79,7 +79,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
 type EnqueueDrain<'a> = dyn FnMut(&Event, Option<u64>, bool) -> Option<Persisted> + 'a;
 
-struct Drain<S> {
+pub(super) struct Drain<S> {
     session_id: String,
     sink: Arc<S>,
     workers: Workers,
@@ -1543,7 +1543,7 @@ impl<S: BroadcastSink> Drain<S> {
 
     /// Re-resolve what may have changed since the first launch: model pins,
     /// host hook env, and MCP servers.
-    async fn refresh_launch_env(
+    pub(super) async fn refresh_launch_env(
         session_id: &str,
         config: &mut SpawnConfig,
         runtime: crate::acp::mcp_rewrite::RuntimeUse,
@@ -1630,6 +1630,7 @@ impl<S: BroadcastSink> Drain<S> {
             McpHostEnv {
                 session_env: config.host_environment.clone(),
                 native_config_override: claude_config_dir,
+                provider_env: config.provider_env.clone(),
             },
             McpSandboxScope {
                 sandbox_info: config.sandbox_info.as_ref(),
