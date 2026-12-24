@@ -1459,8 +1459,11 @@ export interface PluginUiState {
 }
 
 /** A plugin's sessions in its worker's `sessions.list` row shape; null unless it declares `session.read`. */
-export function fetchPluginSessions(pluginId: string): Promise<{ sessions: Record<string, unknown>[] } | null> {
-  return fetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/sessions`);
+export function fetchPluginSessions(
+  pluginId: string,
+  init?: RequestInit,
+): Promise<{ sessions: Record<string, unknown>[] } | null> {
+  return fetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/sessions`, init);
 }
 
 /** The host's aggregated UI-state snapshot. Returns an empty state (not null)
