@@ -34,6 +34,9 @@ test.describe("Desktop live terminal input", () => {
     await page.route("**/api/sessions/pinch-test/acp/files", (route) =>
       route.fulfill({ json: { files: ["notes.txt"] } }),
     );
+    await page.route("**/api/sessions/pinch-test/files?*", (route) =>
+      route.fulfill({ json: { entries: [{ name: "notes.txt", kind: "file" }], truncated: false } }),
+    );
     await page.route("**/api/sessions/pinch-test/file?*", (route) =>
       route.fulfill({ json: { content: "", version: "v1", is_binary: false, truncated: false } }),
     );
@@ -45,7 +48,8 @@ test.describe("Desktop live terminal input", () => {
     const editor = page.getByRole("textbox", { name: "Edit notes.txt" });
     await expect(editor).toBeFocused();
     release();
-    await handle.waitForLiveReady();
+    // The file covers the main area, so the hidden terminal attaches without a size to report.
+    await expect(page.locator("[data-live-content]").first()).toContainText("$ ready");
 
     await page.keyboard.type("keep this edit");
     await expect.soft(editor).toHaveValue("keep this edit");
