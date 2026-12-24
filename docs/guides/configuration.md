@@ -53,6 +53,7 @@ Updates use a locked read-modify-write operation, preserving concurrent changes.
 | `AGENT_OF_EMPIRES_DEBUG` | Legacy alias for `AOE_LOG_LEVEL=debug` |
 | `AOE_DEFER_SANDBOX_MIGRATION` | Start without moving sandboxed sessions' agent stores; retried later or by `aoe migrate`. See [Per-session agent stores](sandbox.md#per-session-agent-stores) |
 | `AOE_SERVE_PORT` | Port for a newly started `aoe serve` daemon, below `--port` and above `[serve] port`. See [Serve](#serve) |
+| `AOE_TMUX_SOCKET` | Path of the tmux socket AoE uses, over `tmux.socket_name`. Use an absolute path. See [Relative tmux paths](#relative-tmux-paths) |
 
 ## Theme
 
@@ -499,6 +500,20 @@ vt_live = true
 Detection for the per-option modes (`mouse`, `clipboard`) reads `~/.tmux.conf`, `$XDG_CONFIG_HOME/tmux/tmux.conf`, and `~/.config/tmux/tmux.conf`, looking for a `set` / `setw` of the option. It is deliberately conservative: an option reached via `source-file`, wrapped in `if-shell`, guarded by a false `%if`, or set from inside a key binding (`bind m set -g mouse`) is not detected, and aoe applies its own value. Set the mode to `"disabled"` if you keep yours in one of those places. `/etc/tmux.conf` is not consulted; it is not your file.
 | `socket_name` | unset | Private tmux server name (`tmux -L <name>`), separating AoE from hand-managed sessions. Leave unset to share the default server. Bare names only; `/` or `\` is ignored. Applied at the next AoE start. Global/profile only. |
 | `vt_live` | `true` | Stream agent terminal output through a persistent [VT channel](live-mode.md#the-vt-live-transport). Disabling it switches rendering to `capture-pane` snapshots; it does not change managed input delivery. Applies on the next TUI capture cycle and when a web terminal reconnects. |
+
+### Relative tmux paths
+
+Use absolute paths for `AOE_TMUX_SOCKET` and `TMUX_TMPDIR` (tmux's own folder for its sockets). AoE runs tmux from its [app directory](#file-locations), so a relative path starts there. If a relative `TMUX_TMPDIR` folder doesn't exist there, tmux uses `/tmp` instead.
+
+Before v1.31.0 a relative path started from the folder you launched AoE in, so after an upgrade AoE can miss sessions that are still running. For a server started from `/srv/aoe`:
+
+- `TMUX_TMPDIR=sockets`: run `aoe serve --stop`, quit the TUI, then start AoE with `TMUX_TMPDIR=/srv/aoe/sockets`.
+- `AOE_TMUX_SOCKET=aoe.sock`: the absolute path finds the sessions, but AoE can't start or stop them, because that server reports its socket as `aoe.sock`.
+  1. Finish your work with `tmux -S /srv/aoe/aoe.sock attach`.
+  2. Run `tmux -S /srv/aoe/aoe.sock kill-server`. This ends the sessions left on it.
+  3. Run `aoe serve --stop`, quit the TUI, then start AoE with `AOE_TMUX_SOCKET=/srv/aoe/aoe.sock`.
+
+AoE started inside a pane of a server with a relative socket misses it too, even with neither variable set. Use the `AOE_TMUX_SOCKET` steps.
 
 ## systemd
 
