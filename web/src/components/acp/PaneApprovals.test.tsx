@@ -106,14 +106,21 @@ describe("PaneApprovals", () => {
     expect(screen.getByRole("button", { name: /Allow/ })).toBeTruthy();
   });
 
-  it("shows the refusal and keeps the card answerable", async () => {
+  it("shows the refusal in a mounted live status and keeps the card answerable", async () => {
     fetchMock.mockResolvedValue(jsonResponse(409, "that approval is no longer pending"));
     render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
 
+    const card = screen.getByTestId("pane-approval");
+    const status = screen.getByTestId("pane-approval-error");
+    expect(status.getAttribute("role")).toBe("status");
+    expect(status.getAttribute("aria-live")).toBe("polite");
+    expect(status.textContent).toBe("");
+
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("that approval is no longer pending");
-    expect(screen.getByTestId("pane-approval")).toBeTruthy();
+    await waitFor(() => expect(status.textContent).toBe("that approval is no longer pending"));
+    expect(screen.getByTestId("pane-approval")).toBe(card);
+    expect(status.isConnected).toBe(true);
     expect((screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement).disabled).toBe(false);
   });
 
@@ -211,14 +218,20 @@ describe("PaneApprovals", () => {
     expect(screen.queryByRole("button", { name: /^Deny$/ })).toBeNull();
   });
 
-  it("re-enables the card when the answer is not confirmed", async () => {
+  it("re-enables the card and keeps focus on Allow when the answer is not confirmed", async () => {
     fetchMock.mockRejectedValue(new DOMException("The operation timed out.", "TimeoutError"));
     render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
 
-    fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
+    const allow = screen.getByRole("button", { name: /Allow/ });
+    allow.focus();
+    fireEvent.click(allow);
 
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toContain("not confirmed");
+    const status = await screen.findByTestId("pane-approval-error");
+    expect(status.textContent).toContain("not confirmed");
+    expect(status.getAttribute("role")).toBe("status");
+    expect(status.getAttribute("aria-live")).toBe("polite");
     expect((screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement).disabled).toBe(false);
+    expect(document.activeElement).toBe(allow);
   });
 
   it("refuses to answer on a read-only server", () => {

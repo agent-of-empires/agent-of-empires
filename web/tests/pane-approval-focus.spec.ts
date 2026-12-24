@@ -24,13 +24,19 @@ function paneApproval(nonce: string, tool_name: string) {
   return { nonce, tool_name, target: "", destructive: false, choice: false };
 }
 
-async function openPaneCards(
-  page: Page,
-  approvals: unknown[],
-  hold?: Promise<void>,
-  onRequest?: () => void,
-  refusal?: { status: number; body: string },
-): Promise<AcpSessionMock> {
+interface PaneRequest {
+  nonce: string;
+  decision: string;
+}
+
+interface PaneReply {
+  status: number;
+  body?: string;
+}
+
+type ReplyHandler = (request: PaneRequest, index: number) => PaneReply | Promise<PaneReply>;
+
+async function openPaneCards(page: Page, approvals: unknown[], reply?: ReplyHandler): Promise<AcpSessionMock> {
   await page.addInitScript(() => localStorage.setItem("aoe-web-surface-preference", "structured"));
   const mock = await mockAcpSession(page, {
     title: "pane-approval-focus",
@@ -38,10 +44,14 @@ async function openPaneCards(
     sessionFields: { view: "terminal", pending_approvals: approvals },
   });
   await page.route("**/api/sessions/*/surfaces", (r) => r.fulfill({ json: SURFACES }));
+  let requestIndex = 0;
   await page.route("**/api/sessions/*/acp/approvals/*", async (r) => {
-    onRequest?.();
-    await hold;
-    await r.fulfill(refusal ?? { status: 204 });
+    const request = {
+      nonce: decodeURIComponent(new URL(r.request().url()).pathname.split("/").pop() ?? ""),
+      decision: (r.request().postDataJSON() as { decision?: string }).decision ?? "",
+    };
+    const response = await (reply?.(request, requestIndex++) ?? { status: 204 });
+    await r.fulfill(response.body === undefined ? { status: response.status } : response);
   });
   await openStructuredSession(page, mock);
   await expect(page.getByTestId("pane-approval")).toHaveCount(approvals.length);
@@ -88,7 +98,11 @@ test("focus moved elsewhere while the answer is in flight stays there", async ({
   const hold = new Promise<void>((resolve) => (release = resolve));
   let requestStarted!: () => void;
   const started = new Promise<void>((resolve) => (requestStarted = resolve));
-  const mock = await openPaneCards(page, [paneApproval("pane-held", "Allow edit?")], hold, requestStarted);
+  const mock = await openPaneCards(page, [paneApproval("pane-held", "Allow edit?")], async () => {
+    requestStarted();
+    await hold;
+    return { status: 204 };
+  });
   const card = page.getByTestId("pane-approval");
   const allow = card.getByRole("button", { name: "Allow", exact: true });
   await allow.focus();
@@ -116,61 +130,69 @@ test("focus moved elsewhere while the answer is in flight stays there", async ({
   await expect(page.locator("#elsewhere")).toBeFocused();
 });
 
-test("a refused keyboard Deny keeps focus on Deny while pending and after the refusal", async ({ page }) => {
-  let release!: () => void;
-  const hold = new Promise<void>((resolve) => (release = resolve));
-  let requestStarted!: () => void;
-  const started = new Promise<void>((resolve) => (requestStarted = resolve));
-  await openPaneCards(page, [paneApproval("pane-refused", "Allow edit?")], hold, requestStarted, {
-    status: 409,
-    body: "that approval is no longer pending",
+for (const decision of ["Allow", "Deny"] as const) {
+  test(`a held Enter on ${decision} needs fresh activations after a refusal and for Retry`, async ({ page }) => {
+    const requests: PaneRequest[] = [];
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => (releaseFirst = resolve));
+    let releaseAccept!: () => void;
+    const acceptHeld = new Promise<void>((resolve) => (releaseAccept = resolve));
+    let releaseRetry!: () => void;
+    const retryHeld = new Promise<void>((resolve) => (releaseRetry = resolve));
+    const mock = await openPaneCards(page, [paneApproval("pane-fresh", "Allow edit?")], async (request, index) => {
+      requests.push(request);
+      if (index === 0) {
+        await firstHeld;
+        return { status: 409, body: "that approval is no longer pending" };
+      }
+      if (index === 1) await acceptHeld;
+      else await retryHeld;
+      return { status: 204 };
+    });
+    const card = page.getByTestId("pane-approval");
+    const choice = card.getByRole("button", { name: decision, exact: true });
+    await expect(card).toContainText("Allow edit?");
+    await choice.focus();
+    await page.keyboard.down("Enter");
+    await expect.poll(() => requests.length).toBe(1);
+    await expect(choice).toHaveAttribute("aria-disabled", "true");
+    await expect(choice).toBeFocused();
+
+    releaseFirst();
+    await expect(card.getByRole("status")).toContainText("no longer pending");
+    await expect(choice).toBeFocused();
+    await expect(choice).not.toHaveAttribute("aria-disabled", "true");
+
+    // Held repeats must not resend the refused answer while the key stays down.
+    for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+    await expect(choice).not.toHaveAttribute("aria-disabled", "true");
+    await page.keyboard.up("Enter");
+    expect(requests).toEqual([{ nonce: "pane-fresh", decision }]);
+
+    // A fresh press is accepted and moves focus to Retry while that Enter is still held.
+    releaseAccept();
+    await page.keyboard.down("Enter");
+    const retry = card.getByRole("button", { name: `Retry ${decision}` });
+    await expect(retry).toBeFocused();
+    await expect(card).toContainText("Allow edit?");
+
+    // Repeats on Retry do not send the decision again.
+    for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+    await expect(retry).not.toHaveAttribute("aria-disabled", "true");
+    await page.keyboard.up("Enter");
+    expect(requests).toEqual([
+      { nonce: "pane-fresh", decision },
+      { nonce: "pane-fresh", decision },
+    ]);
+
+    // A fresh activation of Retry sends the same chosen decision for this prompt.
+    await page.keyboard.press("Enter");
+    await expect.poll(() => requests.length).toBe(3);
+    expect(requests[2]).toEqual({ nonce: "pane-fresh", decision });
+    releaseRetry();
+    await expect(retry).not.toHaveAttribute("aria-disabled", "true");
+
+    mock.setSessionFields({ pending_approvals: [] });
+    await expect(page.getByTestId("pane-approval")).toHaveCount(0, { timeout: ROW_POLL_TIMEOUT });
   });
-
-  const card = page.getByTestId("pane-approval");
-  const deny = card.getByRole("button", { name: "Deny", exact: true });
-  await deny.focus();
-  await page.keyboard.press("Enter");
-  await started;
-
-  await expect(deny).toHaveAttribute("aria-disabled", "true");
-  await expect(deny).toBeFocused();
-
-  release();
-  await expect(card.getByTestId("pane-approval-error")).toContainText("no longer pending");
-  await expect(deny).not.toHaveAttribute("aria-disabled", "true");
-  await expect(deny).toBeFocused();
-});
-
-test("a held Enter across focus transfer does not retrigger Retry, but an intentional Retry still works", async ({ page }) => {
-  const mock = await openPaneCards(page, [paneApproval("pane-retry-hold", "Allow edit?")]);
-  const cards = page.getByTestId("pane-approval");
-  const allow = cards.nth(0).getByRole("button", { name: "Allow", exact: true });
-  await allow.focus();
-  await allow.click();
-
-  // A 204 keeps the card retryable until the row stops publishing the nonce.
-  const retry = cards.nth(0).getByRole("button", { name: /Retry Allow/ });
-  await expect(retry).toBeVisible();
-  await expect(retry).toBeFocused();
-
-  // Dispatch a repeat Enter keydown on the Retry button; this should be ignored
-  // (ignoreRepeat prevents default on repeat events).
-  await page.evaluate((label) => {
-    const btn = Array.from(document.querySelectorAll("button")).find((b) => (b.textContent ?? "").includes(label));
-    if (!btn) throw new Error("Retry button not found");
-    btn.focus();
-    const repeatEvent = new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true });
-    btn.dispatchEvent(repeatEvent);
-  }, "Retry Allow");
-
-  // The card should still be retryable; no second request should fire.
-  await expect(retry).toBeVisible();
-  await expect(cards).toHaveCount(1);
-
-  // Now press Enter intentionally (without repeat) to submit Retry.
-  await page.keyboard.press("Enter");
-
-  // After the retry, the row should clear the nonce and the card should disappear.
-  mock.setSessionFields({ pending_approvals: [] });
-  await expect(cards).toHaveCount(0, { timeout: ROW_POLL_TIMEOUT });
-});
+}

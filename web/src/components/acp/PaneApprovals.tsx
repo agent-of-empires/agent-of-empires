@@ -16,7 +16,7 @@ import { PROMPT_CARD, PROMPT_CARD_HEADER, PROMPT_ERROR, PROMPT_PRIMARY, PROMPT_R
 
 const ENABLED_BUTTON = 'button:not([disabled]):not([aria-disabled="true"])';
 
-/** A held key's repeats do not press Retry; each answer takes its own key press. */
+/** A held key's repeats do not press a decision; each answer takes its own key press. */
 function ignoreRepeat(e: KeyboardEvent) {
   if (e.repeat) e.preventDefault();
 }
@@ -159,6 +159,7 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
                     disabled={readOnly}
                     aria-disabled={blocked || undefined}
                     onClick={() => void answer(approval.nonce, "Allow")}
+                    onKeyDown={ignoreRepeat}
                     className={PROMPT_PRIMARY}
                   >
                     <Check className="h-4 w-4" aria-hidden="true" /> Allow
@@ -168,6 +169,7 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
                     disabled={readOnly}
                     aria-disabled={blocked || undefined}
                     onClick={() => void answer(approval.nonce, "Deny")}
+                    onKeyDown={ignoreRepeat}
                     className={PROMPT_REFUSE}
                   >
                     <X className="h-4 w-4" aria-hidden="true" /> Deny
@@ -176,11 +178,15 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
               )}
               {readOnly ? <span className="text-meta text-text-muted">The server is read-only.</span> : null}
             </div>
-            {failed?.nonce === approval.nonce ? (
-              <p data-testid="pane-approval-error" className={PROMPT_ERROR}>
-                {failed.message}
-              </p>
-            ) : null}
+            {/* A mounted live status announces refusals while focus stays on the decision button. */}
+            <p
+              role="status"
+              aria-live="polite"
+              data-testid="pane-approval-error"
+              className={failed?.nonce === approval.nonce ? PROMPT_ERROR : "sr-only"}
+            >
+              {failed?.nonce === approval.nonce ? failed.message : ""}
+            </p>
           </div>
         );
       })}
