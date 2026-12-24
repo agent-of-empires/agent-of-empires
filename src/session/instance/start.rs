@@ -263,24 +263,9 @@ impl Instance {
         if let Some((key, _)) = handoff {
             self.validate_terminal_handoff_target(storage, key)?;
         }
-        self.reconcile_sidecar_into_disk_in(storage)?;
-        let expected = self.apply_fresh_launch_intent();
-        self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
-        if let Err(error) = self.preflight_resume_launch() {
-            self.adopt_conversation_state(expected);
-            self.fail_reserved_launch(storage, generation, &error, None, None);
-            return Err(error);
-        }
-
-        let mut prepared =
-            match self.prepare_launch_command_in(CaptureStorage::Scoped(storage), expected) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    self.fail_reserved_launch(storage, generation, &error, None, None);
-                    return Err(error);
-                }
-            };
+        let (plan, mut prepared) = self.preflight_and_prepare_start_in(storage, generation)?;
         let mut failed_birth: Option<(resume::LaunchProbe, Option<ConversationState>)> = None;
+        let outer = self.launch_plan.replace(plan);
         let result: Result<LaunchSidOutcome> = (|| {
             if corpse_pane {
                 let publication = self.prime_root_publication(true);
@@ -308,6 +293,7 @@ impl Instance {
             }
             Ok(outcome)
         })();
+        self.launch_plan = outer;
         if let Err(error) = result {
             if error.is::<LaunchIndeterminateCause>() {
                 let released = storage.update(|rows, _| {
@@ -345,6 +331,40 @@ impl Instance {
             return Err(error);
         }
         result
+    }
+
+    /// Takes this launch's plan and runs preflight and preparation under it, so
+    /// both read the executable and resume arguments the come-up resolved.
+    fn preflight_and_prepare_start_in(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        generation: u64,
+    ) -> Result<(super::LaunchPlan, PreparedLaunch)> {
+        let plan = match self.take_launch_plan() {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.fail_reserved_launch(storage, generation, &error, None, None);
+                return Err(error);
+            }
+        };
+        let prepared = self.with_launch_plan(plan.clone(), |this| {
+            this.reconcile_sidecar_into_disk_in(storage)?;
+            let expected = this.apply_fresh_launch_intent();
+            this.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
+            if let Err(error) = this.preflight_resume_launch() {
+                this.adopt_conversation_state(expected);
+                this.fail_reserved_launch(storage, generation, &error, None, None);
+                return Err(error);
+            }
+            match this.prepare_launch_command_in(CaptureStorage::Scoped(storage), expected) {
+                Ok(prepared) => Ok(prepared),
+                Err(error) => {
+                    this.fail_reserved_launch(storage, generation, &error, None, None);
+                    Err(error)
+                }
+            }
+        })?;
+        Ok((plan, prepared))
     }
 
     pub fn start_terminal_handoff_in(
@@ -3051,5 +3071,59 @@ else:
                 "no tmux session must exist after refusal for id={poisoned:?}"
             );
         }
+    }
+
+    /// A start's preflight reads the executable its come-up planned, so a manifest
+    /// update in between cannot refuse the stored conversation.
+    #[test]
+    #[serial_test::serial]
+    fn a_start_preflights_the_executable_it_planned_with() {
+        use crate::session::test_support::{
+            install_agent_plugin, install_login_shell_path_command, isolate_app_dir_at,
+            isolate_home,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = isolate_app_dir_at(temp.path());
+        let _home = isolate_home(temp.path());
+        let _bin = install_login_shell_path_command(temp.path(), "claude-x", "#!/bin/sh\n");
+        let manifest = "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 75\ncapabilities = [\"session.integration\"]\n\
+             [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-x\"\n\
+             provider_versions = [\">=0.1.0\"]\n[agent_integrations.launch]\n";
+        install_agent_plugin("aoe.claude", manifest);
+        let mut row = Instance::new("planned", temp.path().to_str().unwrap());
+        row.tool = "claude".into();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let execution = row.resolve_launch_execution().unwrap().unwrap();
+        row.set_agent_conversation(
+            Some(sid.into()),
+            Some(ConversationBinding {
+                session_id: sid.into(),
+                execution: Some(execution.binding),
+                provenance: ConversationProvenance::Observed,
+                transcript_path: None,
+            }),
+            None,
+        );
+        let storage = crate::session::Storage::new_unwatched(&row.effective_profile()).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        row.planned_launch = Some(super::super::LaunchPlan::for_instance(&row));
+        // The update's default no longer invokes the agent directly.
+        install_agent_plugin(
+            "aoe.claude",
+            &manifest.replace("claude-x", "claude-y | cat"),
+        );
+        let (_, prepared) = row.preflight_and_prepare_start_in(&storage, 0).unwrap();
+        let command = prepared.command.unwrap();
+        assert!(
+            command.contains("claude-x") && !command.contains("claude-y"),
+            "{command}"
+        );
     }
 }

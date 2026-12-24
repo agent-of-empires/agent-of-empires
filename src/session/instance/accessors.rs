@@ -322,7 +322,7 @@ impl Instance {
             } else {
                 std::borrow::Cow::Borrowed(self.command.as_str())
             };
-            Self::execution_agent_for(&self.tool, &command, config)
+            self.execution_agent_in(&command, config)
                 .map_or_else(|_| self.tool.clone(), |agent| agent.name.to_string())
         };
         crate::agents::acp_transcript_cli_resumable(&identity, acp_agent)

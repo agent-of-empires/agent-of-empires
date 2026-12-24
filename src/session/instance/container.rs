@@ -629,6 +629,7 @@ impl Instance {
         let super::LaunchPlan {
             stored_command,
             declaration,
+            ..
         } = plan;
         let selection = container_config::ContainerAgentSelection::for_launch(&declaration);
         let command = selection.command.unwrap_or_default();

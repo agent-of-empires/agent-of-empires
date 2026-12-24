@@ -690,6 +690,7 @@ pub struct LaunchDeclaration {
 pub(crate) struct LaunchPlan {
     stored_command: String,
     declaration: container_config::LaunchDeclaration,
+    takeover: Option<crate::plugin::agent_integration::DeclaredAgent>,
 }
 
 impl LaunchPlan {
@@ -697,6 +698,10 @@ impl LaunchPlan {
         Self {
             stored_command: instance.command.clone(),
             declaration: container_config::LaunchDeclaration::for_instance(instance),
+            takeover: crate::plugin::agent_integration::host_terminal_takeover(
+                crate::plugin::registry(),
+                &instance.tool,
+            ),
         }
     }
 }

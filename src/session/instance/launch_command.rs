@@ -1201,26 +1201,30 @@ impl Instance {
         self.prepare_launch_command_in(CaptureStorage::Profiles(&file_watch), expected_conversation)
     }
 
-    /// Prepares with the plan the sandbox come-up resolved, else one resolved here.
     pub(super) fn prepare_launch_command_in(
         &mut self,
         stores: CaptureStorage<'_>,
         expected_conversation: ConversationState,
     ) -> Result<PreparedLaunch> {
-        let plan = match self.planned_launch.take() {
-            Some(plan) => {
-                anyhow::ensure!(
-                    plan.declaration.tool() == self.tool && plan.stored_command == self.command,
-                    "session {} changed its agent during launch; relaunch it",
-                    self.id
-                );
-                plan
-            }
-            None => super::LaunchPlan::for_instance(self),
-        };
+        let plan = self.take_launch_plan()?;
         self.with_launch_plan(plan.clone(), |this| {
             this.prepare_planned_launch_in(stores, expected_conversation, plan)
         })
+    }
+
+    /// The plan in force, else the one the sandbox come-up resolved, else one
+    /// resolved now. A row whose tool or stored command moved off it fails.
+    pub(super) fn take_launch_plan(&mut self) -> Result<super::LaunchPlan> {
+        let planned = self.planned_launch.take();
+        let Some(plan) = self.launch_plan.clone().or(planned) else {
+            return Ok(super::LaunchPlan::for_instance(self));
+        };
+        anyhow::ensure!(
+            plan.declaration.tool() == self.tool && plan.stored_command == self.command,
+            "session {} changed its agent during launch; relaunch it",
+            self.id
+        );
+        Ok(plan)
     }
 
     /// Runs `step` with declaration lookups answering from `plan`.

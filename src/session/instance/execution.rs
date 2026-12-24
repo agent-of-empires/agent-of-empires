@@ -1983,13 +1983,47 @@ impl Instance {
     pub(super) fn execution_agent(&self) -> Result<&'static AgentDef<'static>> {
         let config =
             crate::session::config::profile_config::resolve_config(&self.effective_profile())?;
-        Self::execution_agent_for(&self.tool, &self.get_tool_command(), &config.session)
+        self.execution_agent_in(&self.get_tool_command(), &config.session)
+    }
+
+    /// [`Self::execution_agent_for`] this row's tool, reading the tool's own
+    /// declaration from the launch plan in force instead of the registry.
+    pub(super) fn execution_agent_in(
+        &self,
+        command: &str,
+        config: &crate::session::config::SessionConfig,
+    ) -> Result<&'static AgentDef<'static>> {
+        match &self.launch_plan {
+            Some(plan) => Self::execution_agent_with(&self.tool, command, config, || {
+                plan.declaration.agent().cloned()
+            }),
+            None => Self::execution_agent_for(&self.tool, command, config),
+        }
     }
 
     pub(crate) fn execution_agent_for(
         tool: &str,
         command: &str,
         config: &crate::session::config::SessionConfig,
+    ) -> Result<&'static AgentDef<'static>> {
+        Self::execution_agent_with(tool, command, config, || {
+            crate::plugin::agent_integration::declared_agent(
+                crate::plugin::registry(),
+                tool,
+                config
+                    .custom_agents
+                    .iter()
+                    .filter(|(_, command)| !command.trim().is_empty())
+                    .map(|(name, _)| name.as_str()),
+            )
+        })
+    }
+
+    fn execution_agent_with(
+        tool: &str,
+        command: &str,
+        config: &crate::session::config::SessionConfig,
+        own_declaration: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
     ) -> Result<&'static AgentDef<'static>> {
         if Self::contains_active_shell_syntax(command) {
             return Err(anyhow::anyhow!(
@@ -2017,17 +2051,7 @@ impl Instance {
         // proved the command's direct invocation, so that command runs the
         // tool's retained native identity and needs no separate namespace.
         let own_declaration = (direct.is_none() && declared.is_none())
-            .then(|| {
-                crate::plugin::agent_integration::declared_agent(
-                    crate::plugin::registry(),
-                    tool,
-                    config
-                        .custom_agents
-                        .iter()
-                        .filter(|(_, command)| !command.trim().is_empty())
-                        .map(|(name, _)| name.as_str()),
-                )
-            })
+            .then(own_declaration)
             .flatten()
             .filter(|declared| declared.contribution().command.as_deref() == Some(command))
             .and_then(|_| crate::agents::native_definition(tool));
@@ -2155,8 +2179,7 @@ impl Instance {
                 return resolved.context("invalid agent declaration")?;
             }
         }
-        let agent =
-            Self::execution_agent_for(&self.tool, &self.get_tool_command(), &config.session)?;
+        let agent = self.execution_agent_in(&self.get_tool_command(), &config.session)?;
         self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent), None)
     }
 
@@ -2178,10 +2201,14 @@ impl Instance {
         {
             return Ok(None);
         }
-        let Some(declared) = crate::plugin::agent_integration::host_terminal_takeover(
-            crate::plugin::registry(),
-            &self.tool,
-        ) else {
+        let declared = match &self.launch_plan {
+            Some(plan) => plan.takeover.clone(),
+            None => crate::plugin::agent_integration::host_terminal_takeover(
+                crate::plugin::registry(),
+                &self.tool,
+            ),
+        };
+        let Some(declared) = declared else {
             return Ok(None);
         };
         if self.prime_agent_requests_unmanaged_launch() {
