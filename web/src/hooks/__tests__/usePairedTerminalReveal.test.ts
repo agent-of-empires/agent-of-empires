@@ -138,7 +138,7 @@ describe("usePairedTerminalReveal", () => {
     const key = fileDraftKey("s1", "notes.txt");
     const original = { content: "", version: "v1", is_binary: false, truncated: false };
     setFileDraft(key, { original, text: "draft", pendingSave: null });
-    const release = registerFileEditor(key, null, vi.fn());
+    const release = registerFileEditor(key, vi.fn());
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     const showMobileShell = vi.fn();
     const prepare = vi.fn(() => false);
