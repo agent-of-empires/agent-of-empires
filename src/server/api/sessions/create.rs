@@ -2360,12 +2360,12 @@ pub(crate) async fn create_session_with(
         }
     }
 
-    if let Some(source_id) = body
+    let fork_source_id = body
         .fork_session_id
         .as_deref()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
+        .filter(|id| !id.is_empty());
+    if let Some(source_id) = fork_source_id {
         fork_seed = Some(
             match resolve_canonical_fork_seed(&state, &body, source_id).await {
                 Ok(seed) => seed,
@@ -2386,28 +2386,23 @@ pub(crate) async fn create_session_with(
         parent_acp_session_id,
     }) = &fork_seed
     {
-        let source_id = body
-            .fork_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty());
-        let source_sandboxed = {
-            let rows = state.instances.read().await;
-            let mut sources = rows
-                .iter()
-                .filter(|row| match source_id {
-                    Some(id) => row.id == id,
-                    None => row.acp_session_id.as_ref() == Some(parent_acp_session_id),
-                })
-                .peekable();
-            sources.peek().is_some() && sources.all(|row| row.is_sandboxed())
-        };
-        let refusal = if source_sandboxed {
-            Some(crate::session::fork::SANDBOXED_SOURCE_STRUCTURED_FORK)
-        } else {
-            body.sandbox
-                .then_some(crate::session::fork::SANDBOXED_CHILD_STRUCTURED_FORK)
-        };
+        let source_sandboxed = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .filter(|row| match fork_source_id {
+                Some(id) => row.id == id,
+                None => row.acp_session_id.as_ref() == Some(parent_acp_session_id),
+            })
+            .map(|row| row.is_sandboxed())
+            .reduce(|a, b| a && b)
+            == Some(true);
+        let refusal = source_sandboxed
+            .then_some(crate::session::fork::SANDBOXED_SOURCE_STRUCTURED_FORK)
+            .or(body
+                .sandbox
+                .then_some(crate::session::fork::SANDBOXED_CHILD_STRUCTURED_FORK));
         if let Some(message) = refusal {
             return api_error(StatusCode::BAD_REQUEST, "fork_unsupported", message);
         }

@@ -165,12 +165,7 @@ fn fork_is_not_offered_for_a_sandboxed_structured_session() {
         inst.tool = "claude".into();
         inst.view = crate::session::View::Structured;
         inst.acp_session_id = Some("acp-parent".into());
-        inst.sandbox_info = sandboxed.then(|| {
-            serde_json::from_value(serde_json::json!({
-                "enabled": true, "image": "fixture", "container_name": "fixture",
-            }))
-            .unwrap()
-        });
+        inst.sandbox_info = sandboxed.then(crate::session::test_support::sandbox_fixture);
         let id = inst.id.clone();
         env.view.add_instance(inst);
         id
