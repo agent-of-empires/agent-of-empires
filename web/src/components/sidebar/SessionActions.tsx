@@ -111,7 +111,6 @@ export function SessionActionsMenu({
     key: string;
     documents: ReadonlyMap<string, SessionSurfaces | null>;
   }>({ key: "", documents: new Map() });
-  const switchViewIds = new Set(model.actionTargets.switchView.map((session) => session.id));
   // A pane can feed cards from a plugin without being in the ACP registry, so this read, not
   // `acp_capable`, is what tells a local switch from a conversion.
   const menuPaneRows = menu
@@ -131,9 +130,10 @@ export function SessionActionsMenu({
   useEffect(() => {
     if (menuSurfaceKey.length === 0) return;
     const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]);
     let active = true;
     for (const id of menuSurfaceKey.split("\u0000")) {
-      void fetchSessionSurfaces(id, controller.signal).then((document) => {
+      void fetchSessionSurfaces(id, signal).then((document) => {
         if (!active) return;
         setMenuSurfaceCache((previous) => {
           const base = previous.key === menuSurfaceKey ? previous.documents : new Map();
@@ -174,7 +174,7 @@ export function SessionActionsMenu({
     // A pane whose plugin feeds its transcript serves cards without ACP, so the row gets the
     // local switch even though `acp_capable` keeps it out of `actionTargets`.
     ...menuPaneRows.filter((session) => {
-      if (switchViewIds.has(session.id)) return false;
+      if (model.actionTargets.switchView.some((t) => t.id === session.id)) return false;
       const { document } = menuDocument(session);
       return document !== null && hasStructuredSurface(document);
     }),
@@ -182,10 +182,11 @@ export function SessionActionsMenu({
   // An installed dashboard on a phone cannot open a second window.
   const canOpenWindows = !useIsCoarsePointer();
   const { label } = model;
+  const modelWithSwitchTargets = { ...model, actionTargets: { ...model.actionTargets, switchView: switchViewTargets } };
   const rowActions = buildRowActions(
     workspace,
     handlers,
-    model,
+    modelWithSwitchTargets,
     closeMenu,
     setModal,
     setRecreating,
@@ -195,7 +196,6 @@ export function SessionActionsMenu({
       if (model.firstSession) owner.openAttach(model.firstSession);
     },
     offerFor,
-    new Set(switchViewTargets.map((session) => session.id)),
   );
   // These list the Session in another section, which unmounts this row.
   const moving =
@@ -270,13 +270,12 @@ export function SessionActionsMenu({
             <BulkTriageMenuItems buckets={menu.scope.buckets} api={bulkApi} onDone={moving(closeMenu, "sunk")} />
           ) : (
             <SingleRowMenuItems
-              model={model}
+              model={modelWithSwitchTargets}
               readOnly={readOnly}
               unreadEnabled={unreadEnabled}
               actions={actions}
               offerFor={offerFor}
               deviceLocalFor={deviceLocalFor}
-              switchViewTargets={switchViewTargets}
               extraItems={extraItems}
               onClose={closeMenu}
               menuRef={menuRef}
@@ -348,7 +347,6 @@ function buildRowActions(
   setMcpSession: (session: SessionResponse) => void,
   openAttach: () => void,
   offerFor: (session: SessionResponse) => Surface,
-  switchViewIds: ReadonlySet<string>,
 ): Omit<SingleRowActions, "rename" | "notify"> {
   const after = (fn: () => unknown) => () => {
     closeMenu();
@@ -373,17 +371,9 @@ function buildRowActions(
     addProject: after(openAttach),
     editGroup: after(() => setModal("group")),
     editMcpAccess: after(() => setModal("mcpAccess")),
-    switchView: (sessionId: string) => {
-      closeMenu();
-      const session = workspace.sessions.find((s) => s.id === sessionId);
-      // The offered rows include panes `acp_capable` reports nothing for, so this list, not
-      // `actionTargets`, is what a click is checked against.
-      if (!session || !switchViewIds.has(sessionId)) {
-        reportError("That session changed. Please try again.");
-        return;
-      }
-      void props.onSwitchView?.(session.id, offerFor(session) === "structured");
-    },
+    switchView: afterTarget("switchView", (s) => {
+      void props.onSwitchView?.(s.id, offerFor(s) === "structured");
+    }),
     // The dialog lives in the session's Composer, so navigate first; a pending latch opens it on mount.
     switchAgent: afterTarget("switchAgent", (s) => {
       if (s.view !== "structured") return setSwitchingTool(s);

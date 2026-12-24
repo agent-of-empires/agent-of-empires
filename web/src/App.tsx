@@ -1815,6 +1815,7 @@ function AppContent({
       const seq = beginSwitchView();
       let session = readSessions().find((s) => s.id === sessionId);
       if (!session) return;
+      const preferenceAtStart = readSurfacePreference();
       // A Worker never serves a terminal, so switching a known Worker to the terminal is always a
       // conversion. Skip the read and let the switch dialog run its terminal precheck.
       if (target === "terminal" && sessionRuntime(session) === "structured") {
@@ -1839,7 +1840,7 @@ function AppContent({
           continue;
         }
         // A surfaces document whose runtime disagrees with this row is a stale row (for example after
-        // a conversion from another device); retry within the deadline rather than converting.
+        // a conversion from another device); retry a few times, then report a recoverable error.
         const expectedRuntime = sessionRuntime(session) === "structured" ? "worker" : "pane";
         if (surfaces && surfaces.runtime !== expectedRuntime) {
           continue;
@@ -1854,6 +1855,7 @@ function AppContent({
         return;
       }
       if (surfaces && surfaceSwitchIsDeviceLocal(session, surfaces, target)) {
+        if (readSurfacePreference() !== preferenceAtStart) return;
         publishSessionSurfaces(session, surfaces, capability);
         const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";
         setSurfacePreference(preferenceFor(target, runtimeView));
@@ -2605,11 +2607,16 @@ function AppContent({
       });
     }
     if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
-      const offer = switchOffer(surface);
-      const deviceLocal = surfaceSwitchIsDeviceLocal(s, deviceSurface.document, offer);
-      // A Terminal conversion needs the terminal capability; a writable CityHall client has none.
-      if (!(offer === "terminal" && !deviceLocal && !caps.canUseTerminal)) {
-        items.push({
+      // A pane (terminal runtime) waits for the surfaces read before offering, so a pending read
+      // does not label a device-local switch as a runtime conversion.
+      if (!(sessionRuntime(s) === "terminal" && deviceSurface.read === "pending")) {
+        const offer = switchOffer(surface);
+        const deviceLocal = surfaceSwitchIsDeviceLocal(s, deviceSurface.document, offer);
+        // Archived or trashed rows cannot be converted; the Daemon refuses them.
+        const archivedConversion = (s.archived_at || s.trashed_at) && !deviceLocal;
+        // A Terminal conversion needs the terminal capability; a writable CityHall client has none.
+        if (!archivedConversion && !(offer === "terminal" && !deviceLocal && !caps.canUseTerminal)) {
+          items.push({
           id: `switch-view:${s.id}`,
           label: deviceLocal
             ? offer === "structured"
@@ -2621,6 +2628,7 @@ function AppContent({
           icon: offer === "structured" ? Sparkles : SquareTerminal,
           onClick: () => void handleSwitchView(s.id, offer === "structured"),
         });
+      }
       }
     }
     items.push(

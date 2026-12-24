@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
+import { useLatestReader } from "./useLatestRef";
+
 import { fetchSessionSurfaces, type SessionSurfaces } from "../lib/api";
 import {
   usePluginUiConfigRevision,
@@ -83,11 +85,7 @@ export function useSurfaceCapabilityReader(): () => string {
   const registryRevision = usePluginUiRegistryRevision();
   const configRevision = usePluginUiConfigRevision();
   const revision = surfaceCapabilityRevision(entries, generation, registryRevision, configRevision);
-  const revisionRef = useRef(revision);
-  useLayoutEffect(() => {
-    revisionRef.current = revision;
-  }, [revision]);
-  return useCallback(() => revisionRef.current, []);
+  return useLatestReader(revision);
 }
 
 export function sessionSurfaceIdentity(session: SessionResponse | null): string | null {

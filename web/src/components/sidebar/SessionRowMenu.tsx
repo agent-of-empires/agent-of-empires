@@ -201,7 +201,6 @@ export function SingleRowMenuItems({
   actions: a,
   offerFor,
   deviceLocalFor,
-  switchViewTargets,
   extraItems,
   onClose,
   menuRef,
@@ -212,7 +211,6 @@ export function SingleRowMenuItems({
   actions: SingleRowActions;
   offerFor: (session: SessionResponse) => Surface;
   deviceLocalFor: (session: SessionResponse) => boolean;
-  switchViewTargets: SessionResponse[];
   /** Plugin-contributed items, placed above Move to Trash…. */
   extraItems?: React.ReactNode;
   /** Closes the menu after a link item is picked. */
@@ -476,12 +474,13 @@ export function SingleRowMenuItems({
                 }
                 return structured ? "Switch to structured view…" : "Switch to terminal…";
               },
-              targetDetail: (s) => `${s.status}, to ${offerFor(s) === "structured" ? "structured view" : "terminal"}`,
+              targetDetail: (s) =>
+                `${s.status}, ${deviceLocalFor(s) ? "on this device" : "for everyone"}`,
               testId: "sidebar-context-menu-switch-view",
               glyph: icon(SquareTerminal),
             },
             write ? a.switchView : undefined,
-            switchViewTargets,
+            model.actionTargets.switchView,
           ),
         ],
         [
