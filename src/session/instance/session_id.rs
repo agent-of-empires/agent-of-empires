@@ -385,6 +385,7 @@ impl Instance {
     /// Attest the store-minted child after the server is reaped, before adoption.
     pub(super) fn fork_session_in_store(
         &mut self,
+        stores: CaptureStorage<'_>,
         execution: Option<&super::execution::NativeExecution>,
         parent_id: &str,
         expected: &mut ConversationState,
@@ -427,7 +428,7 @@ impl Instance {
         );
         // Keep Fork as the in-memory validation target until launch finalization.
         if let SidPersistOutcome::Skip =
-            self.persist_fork_adoption(&self.effective_profile(), expected)
+            self.persist_fork_adoption(stores, &self.effective_profile(), expected)
         {
             tracing::warn!(target: "session.store", instance = %self.id,
                 "the adopted fork child could not be written to the durable row; \
@@ -967,7 +968,7 @@ impl Instance {
             );
             if matches!(fork_strategy, crate::agents::ForkStrategy::ServeFork) {
                 if self.stored_fork_child().is_none() {
-                    self.fork_session_in_store(execution, &from, expected)
+                    self.fork_session_in_store(stores, execution, &from, expected)
                         .with_context(|| format!("{} could not fork this conversation, so the fork was refused rather than started as a fresh session", agent.name))?;
                 }
                 append_resume_flags(
