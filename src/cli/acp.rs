@@ -418,6 +418,7 @@ fn pinned_version(
 /// installs; a pinned copy is judged by its pin.
 fn version_verdict(
     row: &ResolvedAcpAgent,
+    command_present: bool,
     prebuilt: bool,
     probe: Option<&crate::acp::version_probe::ProbeStatus>,
 ) -> (Option<AgentVersionIssue>, Vec<String>) {
@@ -435,9 +436,10 @@ fn version_verdict(
     let Some((min, plugin)) = required_version(row) else {
         return (None, notes);
     };
-    let starts_without_plugin = row.proxy.as_ref().is_some_and(|proxy| {
-        proxy.failure_policy == ProxyFailurePolicy::NeutralBoot && proxy.bundled.is_some()
-    });
+    let starts_without_plugin = command_present
+        && row.proxy.as_ref().is_some_and(|proxy| {
+            proxy.failure_policy == ProxyFailurePolicy::NeutralBoot && proxy.bundled.is_some()
+        });
     let requires = match plugin {
         Some(plugin) if starts_without_plugin => {
             format!("plugin {plugin} requires >={min}, so sessions start without it")
@@ -685,7 +687,8 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
             } else {
                 None
             };
-        let (version_issue, notes) = version_verdict(row, prebuilt, probe.as_ref());
+        let (version_issue, notes) =
+            version_verdict(row, command_present, prebuilt, probe.as_ref());
         agent_entries.push(AgentDoctorEntry {
             lifecycle: registry_lifecycle(name),
             name: name.clone(),
@@ -1554,6 +1557,7 @@ mod tests {
 
         let cases = [
             (own("claude-agent-acp", "0.1.0", None), None, true),
+            (own("acme-acp", "1.2.3", min("1.2.3")), None, false),
             (tool("claude-agent-acp", min("99.0.0")), None, true),
             (tool("wraptool", min("2.0.0")), ver("1.0.0"), true),
             (tool("opencode", min("1.0.0")), ver("1.2.0"), false),
@@ -1563,7 +1567,7 @@ mod tests {
             (opencode.clone(), weird.clone(), true),
         ];
         for (row, probe, has_issue) in cases {
-            let (issue, notes) = version_verdict(&row, false, probe.as_ref());
+            let (issue, notes) = version_verdict(&row, true, false, probe.as_ref());
             let label = format!("{} {:?} {probe:?}", row.spec.command, row.proxy);
             assert_eq!(issue.is_some(), has_issue, "{label}: {issue:?}");
             assert!(notes.is_empty(), "{label}: {notes:?}");
@@ -1572,15 +1576,17 @@ mod tests {
         let proxy = pinned.proxy.as_mut().unwrap();
         proxy.failure_policy = ProxyFailurePolicy::NeutralBoot;
         proxy.bundled = Some(base.spec.clone());
-        let issue = version_verdict(&pinned, false, ver("9.0.0").as_ref()).0;
+        let issue = version_verdict(&pinned, true, false, ver("9.0.0").as_ref()).0;
         let issue = issue.unwrap();
         for part in ["1.2.3", ">=2.0.0", "sessions start without it"] {
             assert!(issue.reason.contains(part), "{issue:?}");
         }
         assert!(issue.install_command.is_none());
-        let unknown = version_verdict(&tool("wraptool", min("2.0.0")), false, weird.as_ref());
+        let refused = version_verdict(&pinned, false, false, None).0.unwrap();
+        assert!(!refused.reason.contains("sessions start"), "{refused:?}");
+        let unknown = version_verdict(&tool("wraptool", min("2.0.0")), true, false, weird.as_ref());
         assert!(unknown.0.is_none() && unknown.1.len() == 1, "{unknown:?}");
-        let prebuilt = version_verdict(&tool("claude-agent-acp", min("99.0.0")), true, None);
+        let prebuilt = version_verdict(&tool("claude-agent-acp", min("99.0.0")), true, true, None);
         assert!(
             prebuilt.0.is_none() && prebuilt.1.len() == 1,
             "{prebuilt:?}"
