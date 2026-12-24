@@ -1569,14 +1569,11 @@ mod tests {
         proxy.failure_policy = ProxyFailurePolicy::NeutralBoot;
         proxy.bundled = Some(base.spec.clone());
         let issue = version_verdict(&pinned, false, ver("9.0.0").as_ref()).0;
-        let AgentVersionIssue {
-            reason,
-            install_command,
-        } = issue.unwrap();
+        let issue = issue.unwrap();
         for part in ["1.2.3", ">=2.0.0", "sessions start without it"] {
-            assert!(reason.contains(part), "{reason}");
+            assert!(issue.reason.contains(part), "{issue:?}");
         }
-        assert!(install_command.is_none());
+        assert!(issue.install_command.is_none());
         let unknown = version_verdict(&tool("wraptool", min("2.0.0")), false, weird.as_ref());
         assert!(unknown.0.is_none() && unknown.1.len() == 1, "{unknown:?}");
         let prebuilt = version_verdict(&tool("claude-agent-acp", min("99.0.0")), true, None);
