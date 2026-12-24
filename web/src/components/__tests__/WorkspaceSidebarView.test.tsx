@@ -523,16 +523,23 @@ describe("Rename group", () => {
     fetchSpy.mockImplementation(async (url, init) =>
       init?.method === "PATCH" ? new Response(null, { status: patches++ === 0 ? 204 : 409 }) : answer(url, init),
     );
-    const before = [ws("a", { group_path: "team" }), ws("b", { group_path: "team/child", profile: "work" })];
+    const other = ws("c", { group_path: "other" });
+    const before = [ws("a", { group_path: "team" }), ws("b", { group_path: "team/child", profile: "work" }), other];
     const { rerender } = render(sidebar(before, sidebarProps(before)));
     const field = openRename("team");
     fireEvent.change(field, { target: { value: "crew" } });
     fireEvent.keyDown(field, { key: "Enter" });
     const notice = await screen.findByTestId("sidebar-rename-notice");
-    const after = [ws("a", { group_path: "crew" }), ws("b", { group_path: "team/child", profile: "work" })];
+    const after = [ws("a", { group_path: "crew" }), ws("b", { group_path: "team/child", profile: "work" }), other];
     rerender(sidebar(after, sidebarProps(after)));
     expect(screen.getByTestId("sidebar-rename-notice")).toBe(notice);
     expect(notice.textContent).toContain(`Not renamed in the work profile: ${TAKEN}`);
+    // Another Group's rename refused for a taken name leaves the notice.
+    const second = openRename("other");
+    fireEvent.change(second, { target: { value: "crew" } });
+    fireEvent.keyDown(second, { key: "Enter" });
+    await waitFor(() => expect(second.getAttribute("aria-invalid")).toBe("true"));
+    expect(screen.getByTestId("sidebar-rename-notice")).toBe(notice);
     fireEvent.click(within(notice).getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByTestId("sidebar-rename-notice")).toBeNull();
   });

@@ -251,8 +251,9 @@ export function WorkspaceSidebar(props: Props) {
   const everySession = useMemo(() => triageWorkspaces.flatMap((ws) => ws.sessions), [triageWorkspaces]);
   const { onGroupCreated, onGroupRenamed, hiddenGroups } = props;
   const pathTaken = useMemo(() => groupPathTaken(everySession, hiddenGroups), [everySession, hiddenGroups]);
-  // A partial rename's result, kept here because the header that started it can go with the refresh.
-  const [renameNotice, setRenameNotice] = useState<string | null>(null);
+  // A partial rename's result, kept here because the header that started it can go with the refresh. Only renaming
+  // the same Group again clears it; other renames and refusals leave it.
+  const [renameNotice, setRenameNotice] = useState<{ text: string; from: string } | null>(null);
   // With the header gone and nothing focused, focus goes to the notice rather than the page.
   const noticeDismissRef = useCallback((button: HTMLButtonElement | null) => {
     if (button && (!document.activeElement || document.activeElement === document.body)) button.focus();
@@ -263,7 +264,7 @@ export function WorkspaceSidebar(props: Props) {
       // Every Session in the Group or under it, whichever header or view the rename started from.
       const { refusal, notice, moved } = await renameGroupInProfiles(from, to, everySession, pathTaken);
       if (moved) onGroupRenamed?.(from, to, { keepOld: notice !== null, clearNew });
-      setRenameNotice(notice);
+      setRenameNotice((was) => (notice ? { text: notice, from } : !refusal && was?.from === from ? null : was));
       onGroupCreated?.();
       return refusal;
     },
@@ -592,7 +593,7 @@ export function WorkspaceSidebar(props: Props) {
                 data-testid="sidebar-rename-notice"
                 className="mb-1 flex items-start gap-1 rounded-md border border-status-error/30 bg-status-error/10 py-1.5 pl-2.5 text-meta text-text-primary"
               >
-                <p className="min-w-0 flex-1">{renameNotice}</p>
+                <p className="min-w-0 flex-1">{renameNotice.text}</p>
                 <button
                   ref={noticeDismissRef}
                   type="button"
