@@ -599,6 +599,22 @@ describe("a diagnosed startup cause", () => {
       expected,
     );
   });
+
+  const unreadable = {
+    kind: "sandbox_config_unreadable",
+    path: "/sandbox/s-1/.claude",
+    repair: "sudo chown -R 1000:1000 /sandbox/s-1/.claude",
+  };
+  const published = frame(2, { AgentStartupError: { message: "denied", cause: unreadable as never } });
+  const answered: Action = { kind: "restart_failed", epoch: 1, message: "Server returned 500." };
+  it.each<[string, Action[]]>([
+    ["event, then the 500", [published, answered]],
+    ["500, then the event", [answered, published]],
+  ])("keeps a Retry's unreadable config cause, with no sent message stopped: %s", (_label, actions) => {
+    const state = run(empty(), failed(1), retry, ...actions);
+    expect(state.startupCause).toEqual(unreadable);
+    expect(state.restartFailedStart).toBe(false);
+  });
 });
 
 describe("a restart of a start in progress", () => {

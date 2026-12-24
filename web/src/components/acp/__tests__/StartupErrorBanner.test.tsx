@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 
+import * as api from "../../../lib/api";
 import type { AgentInstallInfo } from "../../../lib/api";
 import type { AcpWorkerState } from "../../../lib/types";
 import type { StartupCause } from "../../../lib/acpTypes";
@@ -292,6 +293,28 @@ describe("StartupErrorBanner cause", () => {
     stubApi({ info: json(claude()) });
     const { container } = renderBanner({ cause });
     expect(container.textContent).toContain(repair);
+  });
+
+  it.each([
+    {
+      label: "with the Daemon's chown line",
+      path: "/home/u/.agent-of-empires/sandbox/s-1/.claude/projects",
+      repair: "sudo chown -R 1000:1000 /home/u/.agent-of-empires/sandbox/s-1/.claude",
+    },
+    { label: "without one", path: "/home/u/.claude/skills", repair: undefined },
+  ])("names an unreadable sandbox config folder, not the connector: $label", async ({ path, repair }) => {
+    const installInfo = vi
+      .spyOn(api, "fetchAgentInstallInfo")
+      .mockResolvedValue(claude({ sandboxed: true, install_allowed: true }));
+    onTestFinished(() => installInfo.mockRestore());
+    const cause = { kind: "sandbox_config_unreadable", path, repair } as unknown as StartupCause;
+    const { container, queryByTestId } = renderBanner({ cause });
+    await act(async () => {});
+    expect(container.textContent).toContain(path);
+    expect(queryByTestId("startup-error-banner-command")?.textContent ?? null).toBe(repair ?? null);
+    expect(container.textContent).not.toMatch(/connector.*didn't start|isn't installed/i);
+    expect(queryByTestId("startup-error-banner-install")).toBeNull();
+    expect(queryByTestId("startup-error-banner-sandbox-note")).toBeNull();
   });
 });
 
