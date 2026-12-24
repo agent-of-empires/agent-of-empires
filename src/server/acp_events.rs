@@ -1127,11 +1127,17 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         kept.retain(|id, kept| {
-            instances.iter().any(|row| {
+            let held = instances.iter().any(|row| {
                 row.id == *id
                     && row.source_profile == kept.profile
                     && row.lifecycle_generation == kept.generation
-            })
+            });
+            if !held {
+                tracing::warn!(target: "acp.event_listener", session = %id,
+                    profile = %kept.profile, generation = kept.generation,
+                    "dropping identity changes kept for a launch the row no longer holds");
+            }
+            held
         });
         kept.keys().cloned().collect()
     };
