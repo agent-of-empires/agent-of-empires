@@ -251,10 +251,20 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 };
                 // The launch records the fork's roster on disk, which the cache may not hold yet.
                 let fork = if fork_pending {
-                    // A kept clear still off disk would leave a dropped roster there.
+                    // A kept clear still off disk would leave a dropped roster there. A profile
+                    // rename must not rebind it mid-flush or move the row from the snapshot.
+                    let _namespace = state.profile_namespace.read().await;
                     let lock = state.instance_lock(&id).await;
                     let _guard = lock.lock().await;
-                    if !crate::server::acp_events::flush_unstored_session_changes(&state, &id).await
+                    let moved = !state
+                        .instances
+                        .read()
+                        .await
+                        .iter()
+                        .any(|row| row.id == id && row.source_profile == target.source_profile);
+                    if moved
+                        || !crate::server::acp_events::flush_unstored_session_changes(&state, &id)
+                            .await
                     {
                         return ResumeOutcome::Retry;
                     }
