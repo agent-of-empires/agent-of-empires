@@ -2040,9 +2040,38 @@ pub(super) async fn dispatch_from_worker(
         }
         "suggestions.auto_start.set" => {
             write_guard(state)?;
-            // TODO: this persists without an owner or grant; a revoked grant
-            // leaves the setting in place (see PR #7833 review).
             let body: AutoStartBody = parse_params(params)?;
+            // Enabling auto start for a kind whose preset supplies a prompt
+            // sends that prompt unattended; the worker needs session.prompt.
+            if body.enabled {
+                let host = handler(state)?.clone();
+                let provider_id = body.provider_id.clone();
+                let criterion = body.criterion.clone();
+                let needs_prompt = tokio::task::spawn_blocking(move || {
+                    host.with_suggestions_db(|conn, profile| {
+                        crate::plugin::suggestions::preset(conn, profile, &provider_id, &criterion)
+                            .ok()
+                            .flatten()
+                            .and_then(|preset| preset.prompt)
+                            .is_some_and(|prompt| !prompt.trim().is_empty())
+                    })
+                })
+                .await
+                .unwrap_or(false);
+                if needs_prompt {
+                    let cap = crate::plugin::session_rpc::CAP_SESSION_PROMPT;
+                    if ctx.require(cap).is_err() {
+                        return Err(DispatchError {
+                            code: codes::POLICY_DENIED,
+                            message: "Enabling auto start for a preset with a prompt needs the session.prompt grant".into(),
+                            data: Some(json!({
+                                "kind": "prompt_grant_required",
+                                "required_capability": cap,
+                            })),
+                        });
+                    }
+                }
+            }
             response_value(
                 put_suggestion_auto_start(
                     State(state.clone()),
