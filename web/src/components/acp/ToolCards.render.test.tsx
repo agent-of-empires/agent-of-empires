@@ -932,6 +932,26 @@ describe("WorkflowToolCard", () => {
   });
 });
 
+describe("GenericToolCard", () => {
+  it("keeps aoe bookkeeping keys out of a generic tool's input", () => {
+    const tool = makeToolCall({
+      name: "Frobnicate",
+      kind: "other",
+      args_preview: args({ _aoe_title: "Frobnicate", _aoe_started_at: "2026-01-01", real: "kept" }),
+    });
+    const { text, toggle } = renderCard(tool, makeCompletion({ text: "ok" }));
+    toggle();
+    expect(text()).toContain("kept");
+    expect(text()).not.toContain("_aoe_");
+    cleanup();
+    // The header is a button only when the card can expand.
+    expect(renderCard(tool).container.querySelector("button")).not.toBeNull();
+    cleanup();
+    const bare = renderCard({ ...tool, args_preview: args({ _aoe_title: "Frobnicate" }) });
+    expect(bare.container.querySelector("button")).toBeNull();
+  });
+});
+
 describe("HighlightedBlock stale-content transitions (#3974)", () => {
   afterEach(() => {
     vi.mocked(highlightSnippet).mockReset();
