@@ -505,13 +505,15 @@ Detection for the per-option modes (`mouse`, `clipboard`) reads `~/.tmux.conf`, 
 
 Use absolute paths for `AOE_TMUX_SOCKET` and `TMUX_TMPDIR` (tmux's own folder for its sockets). AoE runs tmux from its [app directory](#file-locations), so a relative path starts there. If a relative `TMUX_TMPDIR` folder doesn't exist there, tmux uses `/tmp` instead.
 
-Before v1.31.0 a relative path started from the folder you launched AoE in, so after an upgrade AoE can miss sessions that are still running. For a server started from `/srv/aoe`:
+Before v1.31.0 a relative path started from the folder you launched AoE in, so after an upgrade AoE can miss sessions that are still running. From a terminal outside that server, for one started from `/srv/aoe`:
 
-- `TMUX_TMPDIR=sockets`: run `aoe serve --stop`, quit the TUI, then start AoE with `TMUX_TMPDIR=/srv/aoe/sockets`.
+- `TMUX_TMPDIR=sockets`: quit the TUI, run `aoe serve --stop`, then start AoE with `TMUX_TMPDIR=/srv/aoe/sockets`.
 - `AOE_TMUX_SOCKET=aoe.sock`: the absolute path finds the sessions, but AoE can't start or stop them, because that server reports its socket as `aoe.sock`.
   1. Finish your work with `tmux -S /srv/aoe/aoe.sock attach`.
   2. Run `tmux -S /srv/aoe/aoe.sock kill-server`. This ends the sessions left on it.
-  3. Run `aoe serve --stop`, quit the TUI, then start AoE with `AOE_TMUX_SOCKET=/srv/aoe/aoe.sock`.
+  3. Quit the TUI, run `aoe serve --stop`, then start AoE with `AOE_TMUX_SOCKET=/srv/aoe/aoe.sock`.
+
+If a service manager runs the Daemon, set the variable in its service and restart that instead of `aoe serve --stop`. If the absolute path is over about 100 bytes, tmux can't open it; use a shorter symlink to the folder.
 
 AoE started inside a pane of a server with a relative socket misses it too, even with neither variable set. Use the `AOE_TMUX_SOCKET` steps.
 
