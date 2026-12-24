@@ -164,7 +164,7 @@ fn is_empty_object(v: &Value) -> bool {
     v.as_object().is_some_and(|o| o.is_empty())
 }
 
-/// What [`apply`] did, so the CLI can print it and the serve path can log it.
+/// What applying a bundle did, so the CLI can print it and the serve path can log it.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyReport {
     /// Settings leaves merged into `config.toml`.
@@ -282,46 +282,6 @@ pub fn export() -> Result<CityHallBundle> {
         mcp_servers: None,
         plugins,
     })
-}
-
-/// Apply a bundle to this install: merge its settings, install its git identity, clone and
-/// register its projects, reconcile its MCP servers, then install its plugins under the
-/// publisher approval policy.
-pub fn apply(bundle: &CityHallBundle) -> Result<ApplyReport> {
-    apply_with_approval(
-        bundle,
-        PluginApproval::Publisher,
-        &crate::plugin::install::OperationLog::Inherit,
-    )
-}
-
-fn apply_with_approval(
-    bundle: &CityHallBundle,
-    approval: PluginApproval,
-    log: &crate::plugin::install::OperationLog,
-) -> Result<ApplyReport> {
-    let mut report = apply_base(bundle)?;
-    if bundle.plugins.is_empty() {
-        return Ok(report);
-    }
-    let plugins = bundle.plugins.clone();
-    let log = log.try_clone()?;
-    let report = std::thread::Builder::new()
-        .name("cityhall-plugin-install".into())
-        .spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("plugin install runtime")
-                .block_on(async move {
-                    apply_plugins(&plugins, approval, &mut report, &log).await;
-                    report
-                })
-        })
-        .context("spawning plugin install thread")?
-        .join()
-        .map_err(|_| anyhow!("plugin install thread panicked"))?;
-    Ok(report)
 }
 
 /// Apply the parts of a bundle that do not touch the plugin lifecycle: settings, git identity,
@@ -494,6 +454,25 @@ fn installed_plugin(source: &str) -> InstalledPlugin {
     if eligible_exact {
         return InstalledPlugin::Same(source.to_string());
     }
+    if wanted.reference().is_none() {
+        let satisfied = config.plugins.iter().any(|(id, entry)| {
+            let Some(installed) = entry.source.as_deref().map(str::trim) else {
+                return false;
+            };
+            if installed == source {
+                return false;
+            }
+            let Ok(parsed) = crate::plugin::source::PluginSource::parse(installed) else {
+                return false;
+            };
+            parsed.slug() == wanted.slug()
+                && crate::plugin::registry::installed_plugin_state(&config, id, &dir.join(id))
+                    .is_some()
+        });
+        if satisfied {
+            return InstalledPlugin::Same(source.to_string());
+        }
+    }
     let different_pin = config.plugins.iter().find_map(|(id, entry)| {
         let installed = entry.source.as_deref()?.trim();
         if installed == source {
@@ -533,9 +512,8 @@ fn plugin_source_refusal(source: &str) -> Option<String> {
 }
 
 /// The install's external plugins a bundle can apply, so an exported bundle round-trips what an
-/// operator provisioned on another machine. Only enabled entries whose installation is loader-eligible
-/// and carries an eligible `gh:` source are exported — the same predicate publisher installation applies
-/// when deciding whether a plugin is eligible for unattended install or preservation.
+/// operator provisioned on another machine. Only enabled entries whose installation is loader-eligible,
+/// carries an eligible `gh:` source, and whose current grant covers the installed manifest are exported.
 fn export_plugins() -> Result<Vec<BundlePlugin>> {
     let config = Config::load()?;
     let Ok(dir) = crate::plugin::plugins_dir() else {
@@ -552,12 +530,10 @@ fn export_plugins() -> Result<Vec<BundlePlugin>> {
             if plugin_source_refusal(source).is_some() {
                 return None;
             }
-            // Same eligibility as publisher installation: an already-installed plugin is
-            // preserved only when its source matches and its directory holds a loader-eligible
-            // manifest. The grant itself is not required here because a restore installs and
-            // grants fresh when missing.
+            // A plugin is exported only when its current grant covers the installed manifest, so an
+            // approval never travels to another machine unattended.
             if !crate::plugin::registry::installed_plugin_state(&config, id, &dir.join(id))
-                .is_some()
+                .is_some_and(|state| state.granted)
             {
                 return None;
             }
@@ -895,7 +871,7 @@ mod tests {
         let mut bundle = mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])]);
         bundle.schema_version = BASE_SCHEMA_VERSION;
         bundle.settings = json!({"acp": {"max_concurrent_workers": 7}});
-        let err = apply(&bundle).unwrap_err().to_string();
+        let err = apply_base(&bundle).unwrap_err().to_string();
         assert!(err.contains("schema_version 2"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let workers = Config::load().unwrap().acp.max_concurrent_workers;
@@ -1059,7 +1035,7 @@ headers = { Authorization = "Bearer secret-token" }
         }
 
         let docs = mcp("docs", "https://e/mcp", &[("Authorization", "Bearer t")]);
-        let report = apply(&mcp_bundle(vec![
+        let report = apply_base(&mcp_bundle(vec![
             docs.clone(),
             mcp("old", "https://e/old", &[]),
         ]))
@@ -1089,13 +1065,13 @@ headers = { Authorization = "Bearer secret-token" }
         }
 
         // Idempotent, and the entry the bundle dropped goes away while user entries stay.
-        apply(&mcp_bundle(vec![
+        apply_base(&mcp_bundle(vec![
             docs.clone(),
             mcp("old", "https://e/old", &[]),
         ]))
         .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), after_first);
-        let report = apply(&mcp_bundle(vec![docs])).unwrap();
+        let report = apply_base(&mcp_bundle(vec![docs])).unwrap();
         assert_eq!(report.mcp_removed, vec!["old"]);
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(root["mcpServers"].get("old").is_none());
@@ -1103,7 +1079,7 @@ headers = { Authorization = "Bearer secret-token" }
         assert!(root["mcpServers"].get("mine").is_some());
 
         // An empty section removes everything the bundle owned.
-        let report = apply(&mcp_bundle(vec![])).unwrap();
+        let report = apply_base(&mcp_bundle(vec![])).unwrap();
         assert_eq!(report.mcp_removed, vec!["docs"]);
         assert!(report.mcp_servers.is_empty());
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1115,7 +1091,7 @@ headers = { Authorization = "Bearer secret-token" }
     fn a_v1_bundle_leaves_managed_mcp_servers_alone_and_an_empty_v2_removes_them() {
         let _home = crate::session::test_support::isolate_app_dir();
         let path = mcp_json();
-        apply(&mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])])).unwrap();
+        apply_base(&mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])])).unwrap();
         let provisioned = std::fs::read_to_string(&path).unwrap();
 
         let exported = export().unwrap();
@@ -1128,14 +1104,14 @@ headers = { Authorization = "Bearer secret-token" }
         ];
         for bundle in v1_bundles {
             assert_eq!(bundle.schema_version, BASE_SCHEMA_VERSION);
-            let report = apply(&bundle).unwrap();
+            let report = apply_base(&bundle).unwrap();
             assert!(report.mcp_servers.is_empty());
             assert!(report.mcp_removed.is_empty());
             assert!(report.failures.is_empty(), "{:?}", report.failures);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), provisioned);
         }
 
-        let report = apply(&mcp_bundle(vec![])).unwrap();
+        let report = apply_base(&mcp_bundle(vec![])).unwrap();
         assert_eq!(report.mcp_removed, vec!["docs"]);
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(root["mcpServers"].get("docs").is_none());
@@ -1171,7 +1147,7 @@ headers = { Authorization = "Bearer secret-token" }
         for (label, servers) in cases {
             let mut bundle = mcp_bundle(servers);
             bundle.settings = json!({"acp": {"max_concurrent_workers": 7}});
-            let report = apply(&bundle).unwrap();
+            let report = apply_base(&bundle).unwrap();
             assert_eq!(report.settings_applied, 1, "{label}");
             assert!(report.mcp_servers.is_empty(), "{label}");
             assert_eq!(report.failures.len(), 1, "{label}: {:?}", report.failures);
@@ -1183,7 +1159,7 @@ headers = { Authorization = "Bearer secret-token" }
     #[serial_test::serial]
     fn an_apply_error_never_echoes_a_header_value() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let report = apply(&mcp_bundle(vec![mcp(
+        let report = apply_base(&mcp_bundle(vec![mcp(
             "h",
             "https://e/x",
             &[("K", "tok\u{7}en-secret")],
@@ -1216,7 +1192,9 @@ headers = { Authorization = "Bearer secret-token" }
                         ),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -1272,9 +1250,9 @@ source = "gh:acme/widget"
         assert!(err.contains("needs schema_version 3"), "{err}");
     }
 
-    #[test]
+    #[tokio::test]
     #[serial_test::serial]
-    fn a_bad_plugin_source_is_recorded_and_the_rest_still_applies() {
+    async fn a_bad_plugin_source_is_recorded_and_the_rest_still_applies() {
         let _home = crate::session::test_support::isolate_app_dir();
         // Each of these would need a network fetch, so the rejection paths that stay local
         // are the ones a bundle apply can guarantee deterministically.
@@ -1293,7 +1271,14 @@ source = "gh:acme/widget"
             settings: json!({"acp": {"max_concurrent_workers": 7}}),
             ..Default::default()
         };
-        let report = apply(&bundle).unwrap();
+        let mut report = apply_base(&bundle).unwrap();
+        apply_plugins(
+            &bundle.plugins,
+            PluginApproval::Publisher,
+            &mut report,
+            &crate::plugin::install::OperationLog::Inherit,
+        )
+        .await;
         assert_eq!(report.settings_applied, 1);
         assert_eq!(report.plugins_installed.len(), 0);
         assert_eq!(report.failures.len(), 2, "{:?}", report.failures);
@@ -1346,17 +1331,11 @@ source = "gh:acme/widget"
         let bundle = export().unwrap();
         assert_eq!(
             bundle.plugins,
-            vec![
-                BundlePlugin {
-                    source: pinned_ungranted.into(),
-                    fingerprint: None,
-                },
-                BundlePlugin {
-                    source: pinned.into(),
-                    fingerprint: None,
-                },
-            ],
-            "only an enabled, loader-eligible gh: source round-trips, grant not required"
+            vec![BundlePlugin {
+                source: pinned.into(),
+                fingerprint: None,
+            }],
+            "only an enabled, granted, eligible gh: source round-trips"
         );
         assert_eq!(
             bundle.schema_version, PLUGINS_SCHEMA_VERSION,
@@ -1366,9 +1345,9 @@ source = "gh:acme/widget"
         assert_eq!(parsed, bundle);
     }
 
-    #[test]
+    #[tokio::test]
     #[serial_test::serial]
-    fn an_exported_plugin_bundle_applies_and_preserves_an_installed_plugin() {
+    async fn an_exported_plugin_bundle_applies_and_preserves_an_installed_plugin() {
         let _home = crate::session::test_support::isolate_app_dir();
         let source = "gh:acme/widget@0123456789abcdef0123456789abcdef01234567";
         let dir = crate::plugin::plugins_dir().unwrap().join("acme.widget");
@@ -1395,7 +1374,9 @@ source = "gh:acme/widget"
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities: Vec::new(),
                     env_policy: None,
+                    run_files: Default::default(),
                     takeover_policy: None,
+                    adapter_digests: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 });
         })
@@ -1403,7 +1384,14 @@ source = "gh:acme/widget"
 
         let bundle = export().unwrap();
         let parsed = CityHallBundle::from_toml(&bundle.to_toml().unwrap()).unwrap();
-        let report = apply(&parsed).unwrap();
+        let mut report = apply_base(&parsed).unwrap();
+        apply_plugins(
+            &parsed.plugins,
+            PluginApproval::Publisher,
+            &mut report,
+            &crate::plugin::install::OperationLog::Inherit,
+        )
+        .await;
         assert_eq!(report.preserved, vec![source]);
         assert!(report.plugins_installed.is_empty());
         // No fetch: a re-download would either fail or refuse the existing install.
@@ -1428,6 +1416,11 @@ source = "gh:acme/widget"
             installed_plugin(wanted),
             InstalledPlugin::Same(source) if source == wanted
         ));
+        let unpinned = "gh:acme/widget";
+        assert!(matches!(
+            installed_plugin(unpinned),
+            InstalledPlugin::Same(source) if source == unpinned
+        ));
     }
 
     #[test]
@@ -1445,9 +1438,9 @@ source = "gh:acme/widget"
         assert!(matches!(installed_plugin(source), InstalledPlugin::None));
     }
 
-    #[test]
+    #[tokio::test]
     #[serial_test::serial]
-    fn a_changed_pin_reports_an_update_failure_without_fetching() {
+    async fn a_changed_pin_reports_an_update_failure_without_fetching() {
         let _home = crate::session::test_support::isolate_app_dir();
         let installed = "gh:acme/widget@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let wanted = "gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1470,7 +1463,14 @@ source = "gh:acme/widget"
             }],
             ..Default::default()
         };
-        let report = apply(&bundle).unwrap();
+        let mut report = apply_base(&bundle).unwrap();
+        apply_plugins(
+            &bundle.plugins,
+            PluginApproval::Publisher,
+            &mut report,
+            &crate::plugin::install::OperationLog::Inherit,
+        )
+        .await;
         assert!(report.preserved.is_empty(), "{:?}", report.preserved);
         assert!(report.plugins_installed.is_empty());
         assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
@@ -1511,14 +1511,14 @@ source = "gh:acme/widget"
     fn a_v3_bundle_reconciles_mcp_servers_only_when_the_section_is_present() {
         let _home = crate::session::test_support::isolate_app_dir();
         let path = mcp_json();
-        apply(&mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])])).unwrap();
+        apply_base(&mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])])).unwrap();
         let provisioned = std::fs::read_to_string(&path).unwrap();
 
         let omitted = CityHallBundle {
             schema_version: PLUGINS_SCHEMA_VERSION,
             ..Default::default()
         };
-        let report = apply(&omitted).unwrap();
+        let report = apply_base(&omitted).unwrap();
         assert!(report.mcp_removed.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), provisioned);
 
@@ -1527,7 +1527,7 @@ source = "gh:acme/widget"
             mcp_servers: Some(vec![]),
             ..Default::default()
         };
-        let report = apply(&explicit_empty).unwrap();
+        let report = apply_base(&explicit_empty).unwrap();
         assert_eq!(report.mcp_removed, vec!["docs"]);
     }
 }

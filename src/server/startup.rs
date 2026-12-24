@@ -1653,12 +1653,9 @@ pub(crate) async fn start_server(
         "daemon ready"
     );
     notify_ready("daemon ready").await;
-    // Wait for the auto-update sweep to finish before provisioning bundle plugins: both take the
-    // plugin storage lock, and a sweep that wins it would make a one-shot bundle install fail and
-    // leave the bundle unprovisioned until the next boot.
-    let _ = auto_update_complete_rx.await;
     // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
-    // slow first install never holds the readiness deadline.
+    // slow first install never holds the readiness deadline. The job waits out the auto-update
+    // sweep itself, so the daemon is not blocked while plugins download/build.
     if !cityhall_plugins.is_empty() {
         let started = super::api::plugins::start_bundle_plugins_job(
             state.clone(),
@@ -1666,6 +1663,7 @@ pub(crate) async fn start_server(
             crate::session::cityhall_bundle::PluginApproval::Publisher,
             crate::session::cityhall_bundle::ApplyReport::default(),
             None,
+            Some(auto_update_complete_rx),
         );
         if !started {
             tracing::warn!(

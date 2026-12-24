@@ -453,9 +453,6 @@ impl PluginRegistry {
     }
 }
 
-/// `Featured` is re-derived from the embedded index and tree hash, never trusted from the
-/// user-writable lockfile, because it also lifts the reserved-namespace gate. `Dev` needs a
-/// local source and outranks `Featured`, so a dev install never reads as verified.
 /// Whether the loader loads the external plugin directory `dir` as `id`, and whether the
 /// configured grant covers its installed manifest.
 pub(crate) struct InstalledPluginState {
@@ -489,10 +486,13 @@ pub(crate) fn installed_plugin_state(
     let granted = entry
         .grant
         .as_ref()
-        .is_some_and(|grant| grant_covers(grant, &manifest, &manifest_hash));
+        .is_some_and(|grant| grant_covers(grant, &manifest, &manifest_hash, dir));
     Some(InstalledPluginState { granted })
 }
 
+/// `Featured` is re-derived from the embedded index and tree hash, never trusted from the
+/// user-writable lockfile, because it also lifts the reserved-namespace gate. `Dev` needs a
+/// local source and outranks `Featured`, so a dev install never reads as verified.
 fn validation_for(
     featured: &FeaturedIndex,
     id: &str,

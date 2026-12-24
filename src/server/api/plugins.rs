@@ -1679,6 +1679,7 @@ fn spawn_bundle_job(
     finished: Option<
         tokio::sync::oneshot::Sender<anyhow::Result<crate::session::cityhall_bundle::ApplyReport>>,
     >,
+    auto_update_complete: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> bool {
     let task_state = state.clone();
     spawn_tracked_job(
@@ -1686,6 +1687,9 @@ fn spawn_bundle_job(
         PluginJobKind::Install,
         "cityhall bundle".into(),
         move |log| async move {
+            if let Some(rx) = auto_update_complete {
+                let _ = rx.await;
+            }
             let mut report = match base {
                 Some(bundle) => match tokio::task::spawn_blocking(move || {
                     crate::session::cityhall_bundle::apply_base(&bundle)
@@ -1747,6 +1751,7 @@ pub(crate) fn start_bundle_apply_job(
         crate::session::cityhall_bundle::ApplyReport::default(),
         Some(bundle),
         finished,
+        None,
     )
 }
 
@@ -1760,8 +1765,17 @@ pub(crate) fn start_bundle_plugins_job(
     finished: Option<
         tokio::sync::oneshot::Sender<anyhow::Result<crate::session::cityhall_bundle::ApplyReport>>,
     >,
+    auto_update_complete: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> bool {
-    spawn_bundle_job(state, plugins, approval, report, None, finished)
+    spawn_bundle_job(
+        state,
+        plugins,
+        approval,
+        report,
+        None,
+        finished,
+        auto_update_complete,
+    )
 }
 
 /// `POST /api/plugins/install/preview`: disclose a candidate before approval.
