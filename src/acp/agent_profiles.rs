@@ -265,6 +265,9 @@ pub struct AgentProfile {
     /// The adapter accepts `mcpServers` but never connects them, so withholding plugin
     /// entries loses nothing and needs no notice.
     pub ignores_mcp_servers: bool,
+    /// The adapter loads the agent's own MCP config and reports a forwarded server that
+    /// config already defines as a failed startup.
+    pub loads_native_mcp_servers: bool,
     /// The agent's todo tool is trusted, so title heuristics may render a todo card.
     pub todos: bool,
     /// The agent has a Skill tool, so title heuristics may render a skill card.
@@ -456,6 +459,7 @@ impl AgentProfile {
             supports_subagents: false,
             expands_mcp_env_refs: false,
             ignores_mcp_servers: false,
+            loads_native_mcp_servers: false,
             todos: false,
             skills: false,
             subagent_tool_names: Vec::new(),
@@ -739,6 +743,7 @@ pub static CODEX: CoreProfile = LazyLock::new(|| {
             sandbox_command: Some("codex login --device-auth".into()),
         });
         p.supports_subagents = true;
+        p.loads_native_mcp_servers = true;
         p.card_aliases = CardAliases {
             execute: strs(&["shell", "bash"]),
             edit: strs(&["apply_patch"]),

@@ -2557,6 +2557,7 @@ pub(super) async fn resolve_mcp_servers(
         })
         .collect();
     let resolved = screen_daemon_servers(resolved, daemon.as_ref());
+    let resolved = drop_self_loaded_servers(resolved, adapter, session_id);
     let sandbox_socket = sandboxed.then(|| {
         ctx.sandbox_socket()
             .unwrap_or(crate::session::mcp::daemon_endpoint::SandboxSocket::Unchecked)
@@ -2657,6 +2658,30 @@ fn screen_daemon_servers(
             _ => crate::acp::mcp_config::drop_daemon_servers(vec![server], daemon),
         })
         .collect()
+}
+
+/// Drops the agent-native servers an adapter loads by itself. Runs after the rewrite hook, so
+/// a hook still sees them and one it redefines is forwarded.
+fn drop_self_loaded_servers(
+    mut resolved: Vec<ResolvedMcpServer>,
+    adapter: &str,
+    session_id: &str,
+) -> Vec<ResolvedMcpServer> {
+    if crate::acp::agent_profiles::resolve(adapter).loads_native_mcp_servers {
+        resolved.retain(|server| {
+            let native = matches!(server.provenance, McpProvenance::AgentNative { .. });
+            if native {
+                debug!(
+                    target: "acp.mcp",
+                    session = %session_id,
+                    server = %server.def.name,
+                    "not forwarding an MCP server the agent loads from its own config"
+                );
+            }
+            !native
+        });
+    }
+    resolved
 }
 
 fn same_url(
@@ -3119,16 +3144,49 @@ time.sleep(60)
         ));
     }
 
+    /// Stores a sandboxed structured row of `tool` whose isolated config roots exist.
+    fn store_sandboxed_row(id: &str, tool: &str) -> crate::session::SandboxInfo {
+        let mut row = crate::session::Instance::new(id, "/tmp");
+        row.id = id.into();
+        row.tool = tool.into();
+        row.view = crate::session::View::Structured;
+        row.sandbox_info = Some(sandbox_info());
+        row.sandbox_store_generation =
+            crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+        let app = crate::session::get_app_dir().unwrap();
+        for root in crate::migrations::v033_isolate_sandbox_content::instance_roots(&row).unwrap() {
+            std::fs::create_dir_all(&root.path).unwrap();
+            let roles: Vec<&str> = root.roles.iter().map(String::as_str).collect();
+            crate::migrations::v033_isolate_sandbox_content::certify_test_content(
+                &app, &row.id, &root.path, &roles,
+            )
+            .unwrap();
+        }
+        crate::session::Storage::new_unwatched(&row.source_profile)
+            .unwrap()
+            .update(|rows, _| {
+                *rows = vec![row];
+                Ok(())
+            })
+            .unwrap();
+        sandbox_info()
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn declared_codex_wrapper_dir_controls_spawn_environment_and_native_mcp() {
+        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
+
         let (_home, _temp, account) = codex_wrapper_fixture();
+        // Codex servers are not forwarded, so the rewrite hook's input shows what was read.
+        let rewriter = RecordingRewriter::returning(vec![]);
+        let _slot = SlotGuard::install(rewriter.clone());
         let supervisor = Supervisor::new(VecSink::new());
         // A sandbox applies no override, so it must not read the base store or export CODEX_HOME.
         for (sandboxed, expected, codex_home) in [
             (
                 false,
-                vec!["account"],
+                vec!["account".to_string()],
                 account.join(".codex-work").to_str().map(String::from),
             ),
             (true, vec![], None),
@@ -3136,39 +3194,13 @@ time.sleep(60)
             let mut request = spawn_request("codex-wrapper");
             request.agent = "work-codex".into();
             request.tool = "work-codex".into();
-            if sandboxed {
-                let mut row = crate::session::Instance::new("codex-wrapper", "/tmp");
-                row.id = "codex-wrapper".into();
-                row.tool = "work-codex".into();
-                row.view = crate::session::View::Structured;
-                row.sandbox_info = Some(sandbox_info());
-                row.sandbox_store_generation =
-                    crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
-                let app = crate::session::get_app_dir().unwrap();
-                for root in
-                    crate::migrations::v033_isolate_sandbox_content::instance_roots(&row).unwrap()
-                {
-                    std::fs::create_dir_all(&root.path).unwrap();
-                    let roles: Vec<&str> = root.roles.iter().map(String::as_str).collect();
-                    crate::migrations::v033_isolate_sandbox_content::certify_test_content(
-                        &app, &row.id, &root.path, &roles,
-                    )
-                    .unwrap();
-                }
-                request.sandbox_info = row.sandbox_info.clone();
-                crate::session::Storage::new_unwatched(&row.source_profile)
-                    .unwrap()
-                    .update(|rows, _| {
-                        *rows = vec![row];
-                        Ok(())
-                    })
-                    .unwrap();
-            }
+            request.sandbox_info =
+                sandboxed.then(|| store_sandboxed_row("codex-wrapper", "work-codex"));
             let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
 
             assert_eq!(
-                mcp_names(&config.mcp_servers),
-                expected,
+                rewriter.input_names().last(),
+                Some(&expected),
                 "sandboxed={sandboxed}"
             );
             assert_eq!(
@@ -3178,6 +3210,45 @@ time.sleep(60)
                     .find(|(key, _)| key == "CODEX_HOME")
                     .map(|(_, value)| value.clone()),
                 codex_home,
+                "sandboxed={sandboxed}"
+            );
+        }
+    }
+
+    /// `codex-acp` reports a forwarded server its own config already defines as a failed
+    /// startup (#7925).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn codex_is_not_forwarded_the_servers_of_its_own_config() {
+        let (_home, _temp) = isolate_home();
+        let codex = dirs::home_dir().unwrap().join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(
+            codex.join("config.toml"),
+            "[mcp_servers.native]\ncommand = \"n\"\n[mcp_servers.shared]\ncommand = \"n\"\n",
+        )
+        .unwrap();
+        let global = crate::session::get_app_dir().unwrap();
+        let profile = crate::session::get_profile_dir_path("default").unwrap();
+        for (dir, name) in [(global, "shared"), (profile, "profile")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("mcp.json"),
+                format!(r#"{{ "mcpServers": {{ "{name}": {{ "command": "aoe" }} }} }}"#),
+            )
+            .unwrap();
+        }
+        let supervisor = Supervisor::new(VecSink::new());
+        for sandboxed in [false, true] {
+            let mut request = spawn_request("codex-native");
+            request.agent = "codex".into();
+            request.tool = "codex".into();
+            request.source_profile = Some("default".into());
+            request.sandbox_info = sandboxed.then(|| store_sandboxed_row("codex-native", "codex"));
+            let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+            assert_eq!(
+                mcp_names(&config.mcp_servers),
+                ["profile", "shared"],
                 "sandboxed={sandboxed}"
             );
         }
