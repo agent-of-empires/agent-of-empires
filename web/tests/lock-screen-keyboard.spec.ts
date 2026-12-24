@@ -102,7 +102,13 @@ test("a dialog longer than the space left keeps the focused field and its button
 
   // The ratio counts what the dialog's own scrolling body and footer clip.
   const save = dialog.getByRole("button", { name: "Save" });
-  await expect.poll(async () => (await save.boundingBox())!.y).toBeLessThan(664 - 336);
-  await expect.soft(command).toBeInViewport({ ratio: 1 });
-  await expect.soft(save).toBeInViewport({ ratio: 1 });
+  for (const part of [command, save]) {
+    await expect
+      .poll(async () => {
+        const rect = (await part.boundingBox())!;
+        return rect.y >= 0 && rect.y + rect.height <= 664 - 336;
+      })
+      .toBe(true);
+    await expect.soft(part).toBeInViewport({ ratio: 1 });
+  }
 });
