@@ -2113,7 +2113,11 @@ function AppContent({
   );
 
   const filesReadOnly = caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at;
-  const viewerReadOnly = filesReadOnly ? "Archived and trashed Sessions are read-only" : undefined;
+  const viewerReadOnly = caps.readOnly
+    ? "The dashboard is read-only"
+    : filesReadOnly
+      ? "Archived and trashed Sessions are read-only"
+      : undefined;
   const fileTreeProps: FileTreeProps = {
     readOnly: filesReadOnly,
     selectedPath: selectedTreePath,
