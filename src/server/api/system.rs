@@ -3044,7 +3044,8 @@ async fn commit_bound_profile(
                 &state,
                 name,
                 &body.new_name,
-            );
+            )
+            .await;
         }
     }
     let loaded = match loaded {
@@ -3085,7 +3086,7 @@ async fn commit_bound_profile(
             }
             ProfileMutation::Rename { .. } => {}
             ProfileMutation::Delete { name, .. } => {
-                crate::server::acp_events::forget_unstored_session_changes(&state, name);
+                crate::server::acp_events::forget_unstored_session_changes(&state, name).await;
                 crate::server::remove_profile_disk_watch(&state, name).await
             }
             ProfileMutation::SetDefault(_) => {}

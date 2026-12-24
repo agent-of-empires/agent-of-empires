@@ -1057,6 +1057,7 @@ mod tests {
                 &id,
                 generation,
                 Some(AcpSessionChange::Cleared),
+                Some("old".into()),
             )
         })
         .await

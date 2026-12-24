@@ -697,6 +697,7 @@ pub(crate) async fn refused_clear_for_test(
             &wanted,
             generation,
             cleared,
+            Some("old".into()),
         )
     })
     .await
@@ -723,7 +724,14 @@ pub(crate) async fn refused_fork_clear_in_for_test(profile: &str) -> (Arc<AppSta
     let (owner, wanted, profile) = (state.clone(), id.clone(), profile.to_owned());
     let refused = tokio::task::spawn_blocking(move || {
         let cleared = Some(crate::server::acp_events::AcpSessionChange::Cleared);
-        crate::server::acp_events::persist_or_keep(&owner, profile, &wanted, generation, cleared)
+        crate::server::acp_events::persist_or_keep(
+            &owner,
+            profile,
+            &wanted,
+            generation,
+            cleared,
+            Some("old".into()),
+        )
     })
     .await
     .unwrap();
