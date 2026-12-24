@@ -127,13 +127,14 @@ pub(crate) fn kept_change_gate_for_test(session_id: &str) -> AssignmentListenerG
     }
 }
 
-/// Parks the next blocking kept-change write for a session before it takes the write fence.
+/// Parks the next blocking kept-change or queued-assignment write for a session before it opens
+/// its store.
 #[cfg(test)]
 pub(crate) struct KeptWriteGate {
     pub(crate) entered: tokio::sync::oneshot::Receiver<()>,
     pub(crate) resume: std::sync::mpsc::Sender<()>,
-    /// Closed once the write returned.
-    pub(crate) done: tokio::sync::oneshot::Receiver<()>,
+    /// Whether the write landed; closed without a value by a write that does not report one.
+    pub(crate) done: tokio::sync::oneshot::Receiver<bool>,
 }
 
 #[cfg(test)]
@@ -141,7 +142,7 @@ struct KeptWritePause {
     session_id: String,
     entered: tokio::sync::oneshot::Sender<()>,
     resume: std::sync::mpsc::Receiver<()>,
-    done: tokio::sync::oneshot::Sender<()>,
+    done: tokio::sync::oneshot::Sender<bool>,
 }
 
 #[cfg(test)]
@@ -166,7 +167,7 @@ pub(crate) fn kept_write_gate_for_test(session_id: &str) -> KeptWriteGate {
 }
 
 #[cfg(test)]
-fn pause_kept_write_for_test(id: &str) -> Option<tokio::sync::oneshot::Sender<()>> {
+fn pause_kept_write_for_test(id: &str) -> Option<tokio::sync::oneshot::Sender<bool>> {
     let pause = {
         let mut pending = KEPT_WRITE_PAUSE.lock().unwrap();
         pending.take_if(|pause| pause.session_id == id)
@@ -1127,7 +1128,11 @@ pub(super) fn persist_or_keep(
     change: Option<AcpSessionChange>,
 ) -> anyhow::Result<()> {
     #[cfg(test)]
-    let _paused = pause_kept_write_for_test(id);
+    if let Some(done) = pause_kept_write_for_test(id) {
+        let result = persist_or_keep(state, profile, id, generation, change);
+        let _ = done.send(result.is_ok());
+        return result;
+    }
     // Held to the end: the write can outlive its cancelled caller's guards.
     let fence = state.profile_write_fence(&profile).try_read_owned();
     let (changes, _fence) = {
@@ -1139,9 +1144,10 @@ pub(super) fn persist_or_keep(
             .get(id)
             .filter(|kept| kept.profile != profile || kept.generation != generation)
         {
-            // A rename rebound the entry, or a commit advanced it, after the snapshot.
+            // A rename rebound the entry, or a commit advanced it, after the snapshot. Only a
+            // change from a newer launch replaces it.
             anyhow::ensure!(
-                change.is_some(),
+                change.is_some() && stale.generation != generation,
                 "the session's kept changes moved on since this write was scheduled"
             );
             tracing::warn!(target: "acp.event_listener", session = %id,
@@ -1153,13 +1159,20 @@ pub(super) fn persist_or_keep(
         let entry = match kept.entry(id.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(_) if change.is_none() => return Ok(()),
-            Entry::Vacant(entry) => entry.insert(UnstoredSessionChange {
-                profile: profile.clone(),
-                generation,
-                changes: Vec::new(),
-                assignment: None,
-                writing: false,
-            }),
+            Entry::Vacant(entry) => {
+                // Never bring back an entry a rename or delete of `profile` already moved on.
+                anyhow::ensure!(
+                    fence.is_ok() && profile_exists(&profile),
+                    "the session's profile was renamed or deleted"
+                );
+                entry.insert(UnstoredSessionChange {
+                    profile: profile.clone(),
+                    generation,
+                    changes: Vec::new(),
+                    assignment: None,
+                    writing: false,
+                })
+            }
         };
         if let Some(change) = change {
             entry.changes.push(change);
@@ -1187,6 +1200,10 @@ pub(super) fn persist_or_keep(
         done.written = changes.len();
     }
     result
+}
+
+fn profile_exists(profile: &str) -> bool {
+    crate::session::get_profile_dir_path(profile).is_ok_and(|dir| dir.is_dir())
 }
 
 /// Ends a write on drop, a panic included: clears `writing` and drops the written prefix.
@@ -1739,6 +1756,8 @@ async fn save_assignment(
     let assignment_seq = frame.seq;
     let saved = tokio::task::spawn_blocking(
         move || -> anyhow::Result<Option<(String, crate::time::Timestamp)>> {
+            #[cfg(test)]
+            let _paused = pause_kept_write_for_test(&id);
             let native = crate::server::session_store::NativeSessionStore::open_own_profile(
                 owner.clone(),
                 &profile,
@@ -4741,14 +4760,20 @@ mod tests {
             assert!(status.is_success(), "{delete}: {status}");
             gate.resume.send(()).unwrap();
             let done = tokio::time::timeout_at(deadline, gate.done).await;
-            done.expect("the orphaned write returned").unwrap_err();
+            let landed = done.expect("the orphaned write returned").unwrap();
+            // A rebound clear is refused; a deleted profile's clear is gone with nothing to write.
+            assert_eq!(landed, delete);
             let health = state.canonical_health.read().await.clone();
             assert_eq!(health, crate::daemon::RuntimeHealth::Healthy, "{delete}");
             if !delete {
-                let kept = state.unstored_session_changes.lock().unwrap();
-                let entry = kept.get(&id).expect("the rebound clear stays kept");
-                assert_eq!(entry.profile, "renamed");
-                assert!(!entry.changes.is_empty() && !entry.writing);
+                {
+                    let kept = state.unstored_session_changes.lock().unwrap();
+                    let entry = kept.get(&id).expect("the rebound clear stays kept");
+                    assert_eq!(entry.profile, "renamed");
+                    assert!(!entry.changes.is_empty() && !entry.writing);
+                }
+                let disk = test_support::load_instances_from_disk_for_test("renamed");
+                assert_eq!(disk[0].acp_session_id.as_deref(), Some("old"));
             }
 
             retry_unstored_session_changes(&state).await;
@@ -4820,6 +4845,161 @@ mod tests {
         let disk = test_support::load_instances_from_disk_for_test("renamed");
         let row = disk.iter().find(|row| row.id == id).expect("the row");
         assert_eq!(row.acp_session_id, None);
+    }
+
+    /// A drain's assignment write that outlives its cancelled caller opens a profile renamed or
+    /// deleted since: a plain refusal that leaves health alone, and the retry lands the
+    /// assignment under the new name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn an_orphaned_assignment_write_to_a_vanished_profile_keeps_health() {
+        use axum::response::IntoResponse;
+        for delete in [false, true] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (state, id) = test_support::refused_fork_clear_in_for_test("work").await;
+            retry_unstored_session_changes(&state).await;
+            let generation = state.instances.read().await[0].lifecycle_generation;
+            let mut frame = assigned(&id, 1, "new", 0);
+            frame.worker_generation = None;
+            state.unstored_session_changes.lock().unwrap().insert(
+                id.clone(),
+                UnstoredSessionChange {
+                    profile: "work".into(),
+                    generation,
+                    changes: Vec::new(),
+                    assignment: Some((frame, "new".into(), false)),
+                    writing: false,
+                },
+            );
+            let gate = kept_write_gate_for_test(&id);
+            let (caller_state, caller_id) = (state.clone(), id.clone());
+            let caller = tokio::spawn(async move {
+                let _namespace = caller_state.profile_namespace.read().await;
+                let lock = caller_state.instance_lock(&caller_id).await;
+                let _guard = lock.lock().await;
+                drain_unstored_session_changes(&caller_state, &caller_id).await;
+            });
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let entered = tokio::time::timeout_at(deadline, gate.entered).await;
+            entered.expect("the drain scheduled its write").unwrap();
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+
+            let path = axum::extract::Path("work".to_owned());
+            let state_arg = axum::extract::State(state.clone());
+            let status = if delete {
+                crate::session::create_profile("other").unwrap();
+                let query = crate::daemon::DeleteProfileQuery {
+                    replacement_default: None,
+                };
+                let query = Ok(axum::extract::Query(query));
+                let deleted = crate::server::api::delete_profile(state_arg, path, query);
+                deleted.await.into_response().status()
+            } else {
+                let body = crate::daemon::RenameProfileBody {
+                    new_name: "renamed".into(),
+                };
+                let renamed =
+                    crate::server::api::rename_profile(state_arg, path, Ok(axum::Json(body)));
+                renamed.await.into_response().status()
+            };
+            assert!(status.is_success(), "{delete}: {status}");
+            gate.resume.send(()).unwrap();
+            let done = tokio::time::timeout_at(deadline, gate.done).await;
+            assert!(done.expect("the orphaned write returned").is_err());
+            let health = state.canonical_health.read().await.clone();
+            assert_eq!(health, crate::daemon::RuntimeHealth::Healthy, "{delete}");
+
+            retry_unstored_session_changes(&state).await;
+            assert!(state.unstored_session_changes.lock().unwrap().is_empty());
+            let work = crate::session::get_app_dir().unwrap().join("profiles/work");
+            assert!(!work.exists(), "{delete}");
+            if !delete {
+                let disk = test_support::load_instances_from_disk_for_test("renamed");
+                assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
+            }
+        }
+    }
+
+    /// A Stop refuses a kept change bound to another profile than the row's, and goes ahead once
+    /// the reconciler's retry drops it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stop_refuses_a_kept_change_bound_to_another_profile() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id, _) = refused_clear_behind_a_worker().await;
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+        let elsewhere = |entry: &mut UnstoredSessionChange| entry.profile = "elsewhere".into();
+        elsewhere(
+            state
+                .unstored_session_changes
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap(),
+        );
+        let stop = || {
+            let target = crate::server::api::sessions::StructuredStopTarget::Session {
+                turn: None,
+                highest_seq: None,
+            };
+            crate::server::api::sessions::stop_structured_with_commit(
+                &state,
+                "default".into(),
+                &id,
+                target,
+                None,
+            )
+        };
+        assert!(KeptSessionChanges::of(&state, &id, "default").is_err());
+        assert!(stop().await.is_err());
+        assert_eq!(
+            *state.canonical_health.read().await,
+            crate::daemon::RuntimeHealth::Healthy
+        );
+
+        retry_unstored_session_changes(&state).await;
+        assert!(state.unstored_session_changes.lock().unwrap().is_empty());
+        assert!(stop().await.is_ok());
+    }
+
+    /// A change captured for a profile before its rename neither replaces the rebound entry nor,
+    /// once the profile is gone, brings back an entry for it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_late_change_never_replaces_or_resurrects_a_moved_entry() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id) = test_support::refused_fork_clear_in_for_test("work").await;
+        let generation = state.instances.read().await[0].lifecycle_generation;
+        let rebound = |entry: &mut UnstoredSessionChange| entry.profile = "renamed".into();
+        rebound(
+            state
+                .unstored_session_changes
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap(),
+        );
+        let work = crate::session::get_app_dir().unwrap().join("profiles/work");
+        let late = || {
+            let (owner, wanted) = (state.clone(), id.clone());
+            tokio::task::spawn_blocking(move || {
+                let cleared = Some(AcpSessionChange::Cleared);
+                persist_or_keep(&owner, "work".into(), &wanted, generation, cleared)
+            })
+        };
+        assert!(late().await.unwrap().is_err());
+        let kept = |profile: &str| {
+            let kept = state.unstored_session_changes.lock().unwrap();
+            kept.get(&id).is_some_and(|entry| entry.profile == profile)
+        };
+        assert!(kept("renamed"));
+
+        state.unstored_session_changes.lock().unwrap().clear();
+        std::fs::remove_dir_all(&work).unwrap();
+        assert!(late().await.unwrap().is_err());
+        assert!(state.unstored_session_changes.lock().unwrap().is_empty());
+        assert!(!work.exists());
     }
 
     // Applying Cleared must null the stored id and force a clean restart by

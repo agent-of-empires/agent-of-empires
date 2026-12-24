@@ -188,6 +188,8 @@ pub struct AppState {
     pub cityhall_mode: bool,
     pub instances: Arc<RwLock<Vec<Instance>>>,
     pub(crate) profile_namespace: Arc<RwLock<()>>,
+    /// One small lock per profile name a kept write or a rename or delete has named in this
+    /// daemon's life; never pruned, so a stale writer and a later same-name profile share one.
     pub(crate) profile_write_fences:
         std::sync::Mutex<std::collections::HashMap<String, Arc<RwLock<()>>>>,
     pub(crate) profile_retirements: std::sync::Mutex<ProfileRetirementLanes>,
