@@ -82,6 +82,28 @@ describe("FileContentViewer", () => {
     expect(save).toHaveBeenCalledWith("s1", "/repo/a.ts", "v1", "parked draft");
   });
 
+  it("keeps an open editor and its text when the Session turns read-only, and opens no new one", async () => {
+    vi.spyOn(api, "getSessionFile").mockResolvedValue({
+      content: "a",
+      version: "v1",
+      is_binary: false,
+      truncated: false,
+    });
+    const settings = renderHook(() => useWebSettings());
+    act(() => settings.result.current.update({ fileEditing: true }));
+    const { rerender } = render(<FileContentViewer sessionId="s1" filePath="/repo/a.ts" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit", exact: true }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "typed before archiving" } });
+
+    // Archived meanwhile: the text stays on screen to save once restored, or to copy.
+    rerender(<FileContentViewer sessionId="s1" filePath="/repo/a.ts" readOnly="Archived" />);
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("typed before archiving");
+
+    setFileDraft(fileDraftKey("s1", "/repo/a.ts"), null);
+    rerender(<FileContentViewer sessionId="s1" filePath="/repo/b.ts" readOnly="Archived" />);
+    expect((await screen.findByRole("button", { name: "Edit", exact: true })).hasAttribute("disabled")).toBe(true);
+  });
+
   it("uses a late parked draft's opened version instead of the viewer's newer snapshot", async () => {
     const original = { content: "original", version: "v1", is_binary: false, truncated: false };
     vi.spyOn(api, "getSessionFile").mockResolvedValue({ ...original, content: "new disk content", version: "v2" });
