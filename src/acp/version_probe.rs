@@ -36,10 +36,13 @@ pub async fn probe_binary_version(binary: &str) -> ProbeStatus {
 }
 
 async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
-    let child = tokio::process::Command::new(path)
+    let mut command = tokio::process::Command::new(path);
+    for name in crate::tmux::env::SECRET_ENV {
+        command.env_remove(name);
+    }
+    let child = command
         .arg("--version")
         .env_remove("AOE_TOKEN")
-        .env_remove("AOE_DAEMON_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -111,12 +114,12 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn probe_path_version_withholds_aoe_tokens() {
+    async fn probe_path_version_withholds_aoe_credentials() {
         let _env = crate::session::test_support::EnvGuard::set(&[
             ("AOE_TOKEN", "1.1.1"),
-            ("AOE_DAEMON_TOKEN", "2.2.2"),
+            ("AOE_DAEMON_PASSPHRASE", "2.2.2"),
         ]);
-        let status = probe_script("echo \"$AOE_TOKEN $AOE_DAEMON_TOKEN 3.3.3\"").await;
+        let status = probe_script("echo \"$AOE_TOKEN $AOE_DAEMON_PASSPHRASE 3.3.3\"").await;
         assert_eq!(
             status,
             ProbeStatus::Version {
