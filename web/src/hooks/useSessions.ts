@@ -530,7 +530,7 @@ export function useSessions() {
       if (document.visibilityState !== "visible") return;
       resumedAt = Date.now();
       // A read in flight across a network change may be hanging, so online always redials.
-      if (event !== "online" && Date.now() - lastReadStartedAt < RESUME_DIAL_GRACE_MS) {
+      if (event !== "online" && !isServerDown() && Date.now() - lastReadStartedAt < RESUME_DIAL_GRACE_MS) {
         logLifecycle("resume skip deduped");
         return;
       }
