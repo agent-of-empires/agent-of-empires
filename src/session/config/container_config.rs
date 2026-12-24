@@ -1660,6 +1660,8 @@ fn merged_json_seed(
 /// Seed `root`'s roles with the rows of the launch's `declaration`, so a
 /// takeover's lists and rewrite apply before that launch finds the store
 /// already seeded. Roles of other tools sharing the root keep their bundled rows.
+/// A stopped original keeps the bundled carry rules: a takeover's narrower
+/// host lists must not drop content the store already holds.
 #[expect(
     clippy::too_many_arguments,
     reason = "seeding keeps the launch declaration with the store and session context"
@@ -1675,15 +1677,18 @@ fn seed_content_roles(
     input: Option<&crate::migrations::v033_isolate_sandbox_content::ContentSeed<'_>>,
 ) -> Result<BTreeSet<String>> {
     use std::os::unix::fs::PermissionsExt;
-    let rows = declaration.rows();
-    let mounts = rows
-        .iter()
-        .filter(|mount| root.roles.contains(&mount.container_suffix));
     let mode = match input {
         Some(input) if input.is_stopped_original() => ContentSeedMode::StoppedOriginal,
         Some(_) => ContentSeedMode::Fresh,
         None => ContentSeedMode::OwnedExtension,
     };
+    let rows = match mode {
+        ContentSeedMode::StoppedOriginal => agent_config_mounts().into(),
+        _ => declaration.rows(),
+    };
+    let mounts = rows
+        .iter()
+        .filter(|mount| root.roles.contains(&mount.container_suffix));
     let output = crate::session::anchored_fs::AnchoredDir::open(destination)?;
     let mut carried = BTreeSet::new();
     for mount in mounts {

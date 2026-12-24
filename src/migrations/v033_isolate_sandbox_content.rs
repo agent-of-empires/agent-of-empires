@@ -5036,7 +5036,17 @@ mod tests {
     #[serial_test::serial]
     fn a_staged_receipt_is_rebuilt_from_the_latest_stopped_content() {
         let temporary = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        // A takeover whose host lists omit the store's settings and plugins.
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 75\n\
+             capabilities = [\"session.integration\"]\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\nprovider_versions = [\">=0.1.0\"]\n\
+             [agent_integrations.launch]\n[[agent_integrations.sandbox_mounts]]\n\
+             host_dir = \".claude\"\ncontainer_dir = \".claude\"\ncopy_files = [\"CLAUDE.md\"]\n",
+        );
         let home = dirs::home_dir().unwrap();
         let app = crate::session::get_app_dir().unwrap();
         let project = temporary.path().join("project");
@@ -5060,6 +5070,9 @@ mod tests {
         let resume = root.join("projects/proj/session.jsonl");
         fs::create_dir_all(resume.parent().unwrap()).unwrap();
         fs::write(&resume, b"OLD").unwrap();
+        fs::write(root.join("settings.json"), b"{}").unwrap();
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        fs::write(root.join("plugins/x"), b"X").unwrap();
         let mut row = serde_json::to_value(&instance).unwrap();
         row["sandbox_info"] = serde_json::json!({
             "enabled": true,
@@ -5071,14 +5084,17 @@ mod tests {
         let (receipt_path, mut receipt) = checked_receipt(&app, &row, "claude", &roots).unwrap();
         stage_receipt(&app, &mut receipt, &receipt_path, &home, &config, &project).unwrap();
         assert_eq!(receipt.phase, Phase::Staged);
-        let staged_resume = receipt
+        let stage = &receipt
             .roots
             .iter()
             .find(|part| part.root.path == *root)
             .unwrap()
-            .stage
-            .join("projects/proj/session.jsonl");
-        assert_eq!(fs::read(staged_resume).unwrap(), b"OLD");
+            .stage;
+        assert_eq!(
+            fs::read(stage.join("projects/proj/session.jsonl")).unwrap(),
+            b"OLD"
+        );
+        assert!(stage.join("settings.json").exists() && stage.join("plugins/x").exists());
 
         fs::write(&resume, b"LATEST").unwrap();
         let target = (registry.as_path(), instance.id.as_str(), "claude");
