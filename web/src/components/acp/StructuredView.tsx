@@ -276,11 +276,6 @@ function AcpChrome({
   const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.trashedAt || !!view.archivedAt;
-  const { editPrompt, resendPrompt } = ctx;
-  const promptActions = useMemo(
-    () => (readOnly || view.serverReadOnly ? null : { edit: editPrompt, resend: resendPrompt }),
-    [readOnly, view.serverReadOnly, editPrompt, resendPrompt],
-  );
   // Rows before the latest `/clear` divider are the hidden history.
   const hiddenCount = lastClearIndex(state.activity);
   const [primerPrefill, setPrimerPrefill] = useState<Prefill>(null);
@@ -327,6 +322,23 @@ function AcpChrome({
       }) === "generic",
   });
   const [composerCollapsed, setComposerCollapsed] = useState(false);
+  const { editPrompt, resendPrompt } = ctx;
+  // Off where the composer can't send: no box in a feed, or a reason blocking it.
+  const promptsOff = readOnly || !!view.serverReadOnly || feedOnly || !!session.reason?.blocking;
+  const promptActions = useMemo(
+    () =>
+      promptsOff
+        ? null
+        : {
+            edit: (id: string, onFree: () => void) => {
+              const result = editPrompt(id, onFree);
+              if (result === "put") setComposerCollapsed(false);
+              return result;
+            },
+            resend: resendPrompt,
+          },
+    [promptsOff, editPrompt, resendPrompt],
+  );
   const {
     viewportRef,
     belowViewportRef,

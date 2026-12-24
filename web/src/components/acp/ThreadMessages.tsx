@@ -35,7 +35,7 @@ import { Markdown } from "./Markdown";
 import { MessageCopyMenu } from "./MessageCopyMenu";
 import { messageActionRows, PromptActionsContext, type MessageAction } from "./messageActions";
 import { messageToMarkdown, type MessagePart } from "./messageMarkdown";
-import { selectMessageText, useMessageMenu } from "./useMessageMenu";
+import { messageBodyText, selectMessageText, useMessageMenu } from "./useMessageMenu";
 import { useCopy } from "./useCopy";
 import { MessageTime } from "./MessageTime";
 import { AsyncSubagentCard, SubagentCard, ToolGroupCard } from "./GroupToolCards";
@@ -203,14 +203,14 @@ export function UserMessage() {
     label: notSent === true ? "notSent" : labelled ? "unconfirmed" : null,
     canSend: !!promptActions && (notSent !== true || !!putBack),
   });
-  const act = (action: MessageAction, root: HTMLElement) => {
+  const act = (action: MessageAction, root: HTMLElement, at: Element | null) => {
     if (action === "copy") void copy(promptText);
     else if (action === "putBack" && putBack)
       setPutBackBusy(putBack(messageId, attempt, browserLabel, () => setPutBackBusy(false)) === "busy");
     else if (action === "edit" && promptActions)
       setEditBusy(promptActions.edit(messageId, () => setEditBusy(false)) === "busy");
     else if (action === "resend") promptActions?.resend(messageId);
-    else if (action === "select") selectMessageText(root);
+    else if (action === "select") selectMessageText(root, at);
   };
   const { rootRef, rootProps, menu } = useMessageMenu(rows, act);
   const parts = <MessagePrimitive.Parts components={{ Text: UserText, Image: UserImage, File: UserFile }} />;
@@ -430,12 +430,11 @@ function UserText({ text }: { text: string }) {
 export function AssistantMessage() {
   const parts = useAuiState((s) => s.message.content) as readonly MessagePart[];
   const [, copy] = useCopy();
-  const act = (action: MessageAction, root: HTMLElement) => {
+  const act = (action: MessageAction, root: HTMLElement, at: Element | null) => {
     // What the reader sees: the rendered text parts, without tool calls or thinking.
-    if (action === "copy")
-      void copy([...root.querySelectorAll<HTMLElement>("[data-message-body]")].map((b) => b.innerText).join("\n\n"));
+    if (action === "copy") void copy(messageBodyText(root));
     else if (action === "copyMarkdown") void copy(messageToMarkdown(parts, { includeTools: false }));
-    else if (action === "select") selectMessageText(root);
+    else if (action === "select") selectMessageText(root, at);
   };
   const hasText = parts.some((p) => p.type === "text" && p.text?.trim());
   const { rootRef, rootProps, menu } = useMessageMenu(hasText ? messageActionRows({ role: "assistant" }) : [], act);
@@ -474,7 +473,7 @@ function AssistantText({ text }: { text: string }) {
         <summary className="cursor-pointer select-none px-3 py-1 text-text-secondary hover:text-text-primary">
           📝 Compaction summary
         </summary>
-        <div className="px-3 pb-2">
+        <div data-message-body className="px-3 pb-2">
           <Markdown text={text} smooth={false} />
         </div>
       </details>

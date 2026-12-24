@@ -246,7 +246,10 @@ function CodeHeader({
   onToggleWrap: () => void;
 }) {
   return (
-    <div className="flex items-center justify-between border-b border-surface-800 bg-surface-950 px-3 py-1 text-[0.79em] font-mono uppercase tracking-wider text-text-dim">
+    <div
+      data-copy-skip
+      className="flex items-center justify-between border-b border-surface-800 bg-surface-950 px-3 py-1 text-[0.79em] font-mono uppercase tracking-wider text-text-dim"
+    >
       <span>{language ?? "text"}</span>
       <span className="flex items-center">
         <WrapToggle wrapped={wrapped} onToggle={onToggleWrap} />

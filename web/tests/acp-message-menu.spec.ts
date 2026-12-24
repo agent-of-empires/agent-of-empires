@@ -6,7 +6,10 @@ import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped } fro
 import { DESKTOP, iPhone13 } from "./helpers/viewports";
 
 const PROMPT = "Fix the **flaky** test";
-const REPLY = "Done: the **flaky** test now waits for its `ready` event.";
+const REPLY = [
+  "Done: the **flaky** test now waits for its `ready` event, as [the log](https://example.invalid/log) shows.",
+  "```ts\nawait ready;\n```",
+].join("\n\n");
 
 async function open(page: Page, running = false) {
   await page.clock.install();
@@ -29,10 +32,10 @@ const reply = (page: Page) => page.getByText("Done: the");
 const menu = (page: Page) => page.getByTestId("message-menu");
 const rows = (page: Page) => menu(page).getByRole("menuitem");
 
-/** A touch hold on `target`; `slide` moves the finger first, past the touch slop. */
+/** A touch hold on `target`'s first line; `slide` moves the finger first, past the touch slop. */
 async function hold(page: Page, target: Locator, slide = 0) {
   const box = (await target.boundingBox())!;
-  const at = { x: box.x + 16, y: box.y + box.height / 2, id: 1 };
+  const at = { x: box.x + 16, y: box.y + Math.min(box.height / 2, 10), id: 1 };
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [at] });
   const moved = { ...at, x: at.x + slide };
@@ -51,13 +54,33 @@ test.describe("phone", () => {
     await expect(rows(page)).toHaveText(["Copy", "Edit and send again", "Send again", "Select text"]);
     await page.keyboard.press("Escape");
     await expect(menu(page)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Copy prompt" })).toBeFocused();
 
     await hold(page, reply(page), 40);
     await expect(menu(page)).toHaveCount(0);
     await hold(page, reply(page));
     await expect(rows(page)).toHaveText(["Copy", "Copy as Markdown", "Select text"]);
     const copied = await copiedBy(page, () => page.getByTestId("message-menu-copy").tap());
-    expect(copied).toBe("Done: the flaky test now waits for its ready event.");
+    expect(copied).toContain("Done: the flaky test now waits for its ready event, as the log shows.");
+    expect(copied).toContain("await ready;");
+    // The code block's language label and copy button are controls, not the reply.
+    expect(copied).not.toMatch(/\bts\b|\bcopy\b/i);
+
+    // Last, as the hold ends in a tap that opens the link: a link keeps the browser's own long press.
+    await hold(page, page.getByRole("link", { name: "the log" }));
+    await expect(menu(page)).toHaveCount(0);
+  });
+
+  test("Edit and send again unfolds a folded composer and loads the prompt into it", async ({ page }) => {
+    await open(page);
+    const toggle = page.getByTestId("composer-collapse-toggle");
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-label", "Expand message composer");
+    await hold(page, prompt(page));
+    await page.getByTestId("message-menu-edit").tap();
+    await expect(toggle).toHaveAttribute("aria-label", "Collapse message composer");
+    await expect(page.locator("textarea").first()).toHaveValue(PROMPT);
+    await expect(page.locator("textarea").first()).toBeFocused();
   });
 
   test("Send again while a turn that can't steer runs lands in the queued strip", async ({ page }) => {
@@ -91,8 +114,10 @@ test.describe("desktop", () => {
     const placed = (await menu(page).boundingBox())!;
     expect(Math.abs(placed.x - at.x)).toBeLessThanOrEqual(2);
     expect(Math.abs(placed.y - at.y)).toBeLessThanOrEqual(2);
-    // A menu the mouse opened holds no focus, so a click elsewhere closes it, as on a sidebar row.
-    await page.mouse.click(at.x, at.y);
+    // A menu the mouse opened holds no focus, so a click elsewhere closes it, as on a sidebar row. The listener for
+    // that click starts on the next frame, which the installed clock holds back.
+    await page.clock.runFor(50);
+    await page.mouse.click(at.x, placed.y + placed.height + 120);
     await expect(menu(page)).toHaveCount(0);
 
     // React handles the event before it bubbles to the document, so this sees whether ours took it.
@@ -100,11 +125,21 @@ test.describe("desktop", () => {
       const record = (e: Event) => document.body.setAttribute("data-took", String(e.defaultPrevented));
       document.addEventListener("contextmenu", record);
     });
-    await reply(page).selectText();
+    // Dragged from the prompt into the reply: the selection starts in another message.
+    await page.evaluate(() => {
+      const bodies = document.querySelectorAll("[data-message-body]");
+      const range = document.createRange();
+      range.setStartBefore(bodies[0]);
+      range.setEndAfter(bodies[bodies.length - 1]);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+    });
     const words = (await reply(page).boundingBox())!;
     await page.mouse.click(words.x + 8, words.y + words.height / 2, { button: "right" });
     await expect(page.locator("body")).toHaveAttribute("data-took", "false");
     await expect(menu(page)).toHaveCount(0);
-    expect(await page.evaluate(() => window.getSelection()?.toString())).toContain("Done: the flaky test");
+    const selected = await page.evaluate(() => window.getSelection()?.toString());
+    expect(selected).toContain("Fix the flaky test");
+    expect(selected).toContain("Done: the flaky test");
   });
 });

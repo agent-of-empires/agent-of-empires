@@ -2,7 +2,7 @@
 import { act, render } from "@testing-library/react";
 import { useAui } from "@assistant-ui/react";
 import { useEffect } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setDraft, setDraftAttachments, getDraftAttachments } from "../../../lib/acpDrafts";
 import { toastBus } from "../../../lib/toastBus";
@@ -575,7 +575,9 @@ describe("AcpRuntime", () => {
       },
     ];
     const notes = { info: [] as string[], error: [] as string[] };
+    let reads: (() => void)[] = [];
     const serve = (...urls: string[]) => {
+      reads = [];
       session.activity = sent(...urls);
       session.optimistic = [];
       notes.info = [];
@@ -587,15 +589,15 @@ describe("AcpRuntime", () => {
         openLink: () => {},
       };
       // jsdom's FileReader reads only jsdom's Blob, not the one a Node Response gives.
-      vi.stubGlobal("fetch", async (url: string) => ({
-        ok: !url.includes("gone"),
-        blob: async () => new Blob(["png"]),
-      }));
+      vi.stubGlobal("fetch", async (url: string) => {
+        if (url.includes("slow")) await new Promise<void>((done) => reads.push(done));
+        return { ok: !url.includes("gone"), blob: async () => new Blob(["png"]) };
+      });
     };
-    afterEach(() => {
-      vi.unstubAllGlobals();
+    beforeEach(() => {
       sendPrompt.mockClear();
     });
+    afterEach(() => vi.unstubAllGlobals());
 
     it.each([
       ["an empty message box takes its text and files, sending nothing", "", "put", "f0.png", 0],
@@ -613,6 +615,23 @@ describe("AcpRuntime", () => {
       else expect(field.load).not.toHaveBeenCalled();
       expect(notes.info).toEqual(missing ? [expect.stringContaining("without one attachment")] : []);
       expect(sendPrompt).not.toHaveBeenCalled();
+    });
+
+    it("Edit and send again fills the box once its files are read, and only for the latest Edit", async () => {
+      serve("/api/slow");
+      const field = { occupied: () => false, load: vi.fn() };
+      const view = mount("sess-edit-slow", field);
+      await flush();
+      await click(view, "edit");
+      await click(view, "edit");
+      await vi.waitFor(() => expect(reads).toHaveLength(2));
+      // Nothing to send yet: the text waits for its file.
+      expect(field.load).not.toHaveBeenCalled();
+      for (const done of reads) done();
+      await vi.waitFor(() => expect(names(view)).toBe("f0.png"));
+      expect(field.load).toHaveBeenCalledTimes(1);
+      // The first Edit gave way, rather than filling the box and turning the second away.
+      expect(notes.info).toEqual([]);
     });
 
     it.each([

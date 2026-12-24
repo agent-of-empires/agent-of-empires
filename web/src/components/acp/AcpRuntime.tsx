@@ -23,7 +23,6 @@ import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   clearSentDraft,
   exclusiveRestore,
-  getDraft,
   getDraftAttachments,
   getScheduleAttempt,
   setDraft,
@@ -285,11 +284,14 @@ export function AcpRuntime({
   );
   // One per message: a later press replaces it.
   const freeWatches = useRef(new Map<string, { check: () => void; stop: () => void }>());
+  // Each Edit's file read; only the latest, in a runtime still mounted, fills the box.
+  const editSeq = useRef(0);
   useEffect(() => {
     const watches = freeWatches.current;
     return () => {
       for (const { stop } of watches.values()) stop();
       watches.clear();
+      editSeq.current++;
     };
   }, [sessionId]);
   // Loading the stored files can free the box without a draft change.
@@ -358,16 +360,19 @@ export function AcpRuntime({
         watchFree(id, onFree);
         return "busy" as const;
       }
-      owner.field.current!.load(row.text, true);
-      setDraft(sessionId, row.text);
       const stored = row.attachments ?? [];
       const lost = row.attachmentsNotKept ?? 0;
+      const seq = ++editSeq.current;
+      // Text and files go in together once the files are read, so Send never goes out without them.
       void Promise.all(stored.map(loadStoredAttachment)).then((loaded) => {
+        if (seq !== editSeq.current) return;
+        const box = composerAcceptingRestore(sessionId, row.text);
+        if (!box) return reportInfo("Not loaded: the message box was used meanwhile. Edit again once it's empty.");
+        box.field.current!.load(row.text, true);
+        setDraft(sessionId, row.text);
         const files = loaded.filter((a): a is PromptAttachmentInput => a !== null);
-        // Only into the box this filled: a send or an edit meanwhile has moved on from it.
-        const same = getDraft(sessionId) === row.text && owner.attachments.current.length === 0;
-        if (same && files.length > 0) void owner.setAttachments(files);
-        const missing = stored.length - (same ? files.length : 0) + lost;
+        if (files.length > 0) void box.setAttachments(files);
+        const missing = stored.length - files.length + lost;
         if (missing > 0)
           reportInfo(
             missing === 1
