@@ -375,17 +375,15 @@ pub async fn apply_plugins(
             report.failures.push(refusal);
             continue;
         }
-        let install_approval = match (approval, plugin.fingerprint.as_deref()) {
-            (PluginApproval::Publisher, _) => {
-                crate::plugin::install::BundleInstallApproval::Publisher
-            }
-            (PluginApproval::Interactive, Some(fingerprint)) => {
-                crate::plugin::install::BundleInstallApproval::Fingerprint(fingerprint.to_string())
-            }
-            (PluginApproval::Interactive, None) => {
+        // A candidate decision is obtained through the standard operator approval flow, not from the
+        // imported document: an interactive import never auto-approves from a carried fingerprint.
+        let install_approval = match approval {
+            PluginApproval::Publisher => crate::plugin::install::BundleInstallApproval::Publisher,
+            PluginApproval::Interactive => {
                 crate::plugin::install::BundleInstallApproval::Interactive
             }
         };
+
         let plugin_log = match log.try_clone() {
             Ok(log) => log,
             Err(e) => {
@@ -423,6 +421,66 @@ pub async fn apply_plugins(
     }
 }
 
+/// Whether two plugin sources refer to the same GitHub repository, comparing owner and repo
+/// names without regard to case (GitHub treats them case-insensitively) while keeping tag and
+/// branch names case-sensitive.
+fn same_repository(
+    wanted: &crate::plugin::source::PluginSource,
+    installed: &crate::plugin::source::PluginSource,
+) -> bool {
+    match (wanted, installed) {
+        (
+            crate::plugin::source::PluginSource::Github {
+                owner: o1,
+                repo: r1,
+                ..
+            },
+            crate::plugin::source::PluginSource::Github {
+                owner: o2,
+                repo: r2,
+                ..
+            },
+        ) => o1.eq_ignore_ascii_case(o2) && r1.eq_ignore_ascii_case(r2),
+        _ => false,
+    }
+}
+
+/// Whether two references denote the same commit or tag: full commit shas compare case-insensitively,
+/// while tags and branches keep their case.
+fn same_reference(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            if crate::plugin::fetch::is_full_commit_sha(x)
+                && crate::plugin::fetch::is_full_commit_sha(y)
+            {
+                x.eq_ignore_ascii_case(y)
+            } else {
+                x == y
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether two source strings denote the same installation, canonicalizing GitHub owner/repo case
+/// and full-commit case while preserving case-sensitive tag names.
+fn same_source(a: &str, b: &str) -> bool {
+    let Ok(pa) = crate::plugin::source::PluginSource::parse(a) else {
+        return a.trim() == b.trim();
+    };
+    let Ok(pb) = crate::plugin::source::PluginSource::parse(b) else {
+        return a.trim() == b.trim();
+    };
+    match (&pa, &pb) {
+        (
+            crate::plugin::source::PluginSource::Github { .. },
+            crate::plugin::source::PluginSource::Github { .. },
+        ) => same_repository(&pa, &pb) && same_reference(pa.reference(), pb.reference()),
+        _ => a.trim() == b.trim(),
+    }
+}
+
 enum InstalledPlugin {
     None,
     /// The same source is installed with a manifest the loader accepts, so a later boot can
@@ -448,7 +506,11 @@ fn installed_plugin(source: &str) -> InstalledPlugin {
     // Prefer an exact, loader-eligible installation with matching provenance before reporting
     // a different pin, so one repository installed under two manifest ids is not refused wrongly.
     let eligible_exact = config.plugins.iter().any(|(id, entry)| {
-        entry.source.as_deref().map(str::trim) == Some(source)
+        entry
+            .source
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|installed| same_source(installed, source))
             && crate::plugin::registry::installed_plugin_state(&config, id, &dir.join(id)).is_some()
     });
     if eligible_exact {
@@ -459,13 +521,13 @@ fn installed_plugin(source: &str) -> InstalledPlugin {
             let Some(installed) = entry.source.as_deref().map(str::trim) else {
                 return false;
             };
-            if installed == source {
+            if same_source(installed, source) {
                 return false;
             }
             let Ok(parsed) = crate::plugin::source::PluginSource::parse(installed) else {
                 return false;
             };
-            parsed.slug() == wanted.slug()
+            same_repository(&parsed, &wanted)
                 && crate::plugin::registry::installed_plugin_state(&config, id, &dir.join(id))
                     .is_some()
         });
@@ -475,11 +537,11 @@ fn installed_plugin(source: &str) -> InstalledPlugin {
     }
     let different_pin = config.plugins.iter().find_map(|(id, entry)| {
         let installed = entry.source.as_deref()?.trim();
-        if installed == source {
+        if same_source(installed, source) {
             return None;
         }
         let parsed = crate::plugin::source::PluginSource::parse(installed).ok()?;
-        (parsed.slug() == wanted.slug()).then(|| (id.clone(), installed.to_string()))
+        same_repository(&parsed, &wanted).then(|| (id.clone(), installed.to_string()))
     });
     match different_pin {
         Some((id, installed)) => InstalledPlugin::DifferentPin { id, installed },

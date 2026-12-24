@@ -1596,7 +1596,15 @@ async fn apply_cityhall_bundle(
                 error = %e,
                 "could not refresh the CityHall config bundle; serving the cached configuration"
             );
-            return Ok(Vec::new());
+            // The cache was written before deferred plugin provisioning, so it may carry plugins that
+            // never finished installing. Preserve that pending intent without reapplying settings,
+            // projects or MCP servers, which the previous boot already applied.
+            let cached_plugins = std::fs::read_to_string(&cache)
+                .ok()
+                .and_then(|raw| CityHallBundle::from_toml(&raw).ok())
+                .map(|bundle| bundle.plugins)
+                .unwrap_or_default();
+            return Ok(cached_plugins);
         }
         Err(e) => {
             return Err(e.context(
