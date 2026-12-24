@@ -2,7 +2,7 @@
 import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { copiedBy } from "./helpers/clipboard";
-import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMock";
+import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped, toolCallStarted } from "./helpers/acpMock";
 import { DESKTOP, iPhone13 } from "./helpers/viewports";
 
 const PROMPT = "Fix the **flaky** test";
@@ -11,7 +11,7 @@ const REPLY = [
   "```ts\nawait ready;\n```",
 ].join("\n\n");
 
-async function open(page: Page, running = false) {
+async function open(page: Page, running = false, turn = [agentMessageChunk(REPLY), stopped()]) {
   await page.clock.install();
   const mock = await mockAcpSession(page, {
     title: "story-message-menu",
@@ -19,8 +19,7 @@ async function open(page: Page, running = false) {
       { AcpSessionAssigned: { acp_session_id: "acp-story" } },
       { PromptCapabilities: { image: false, audio: false, embedded_context: true, steering: false } },
       { UserPromptSent: { text: PROMPT, prompt_id: "p-1" } },
-      agentMessageChunk(REPLY),
-      stopped(),
+      ...turn,
       ...(running ? [{ UserPromptSent: { text: "Now run the suite", prompt_id: "p-2" } }] : []),
     ],
   });
@@ -141,5 +140,20 @@ test.describe("desktop", () => {
     const selected = await page.evaluate(() => window.getSelection()?.toString());
     expect(selected).toContain("Fix the flaky test");
     expect(selected).toContain("Done: the flaky test");
+  });
+
+  test("Select text off a text part selects the nearest part, without the tool card between", async ({ page }) => {
+    await open(page, false, [
+      agentMessageChunk("First part of the reply."),
+      toolCallStarted({ id: "t1", name: "Read", kind: "read", args_preview: "src/ready.ts" }),
+      agentMessageChunk("Second part of the reply."),
+      stopped(),
+    ]);
+    // A press on the tool card between the parts: one range over both would take the card in.
+    await page.getByText("read", { exact: true }).click({ button: "right" });
+    await page.getByTestId("message-menu-select").click();
+    const selected = await page.evaluate(() => window.getSelection()!.toString());
+    expect(selected.includes("First part") !== selected.includes("Second part")).toBe(true);
+    expect(selected).not.toMatch(/\bread\b/i);
   });
 });

@@ -23,8 +23,10 @@ import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   clearSentDraft,
   exclusiveRestore,
+  getDraft,
   getDraftAttachments,
   getScheduleAttempt,
+  hasDraftAttachments,
   setDraft,
   subscribeDrafts,
   notifyAttachmentRestoreFailure,
@@ -133,6 +135,20 @@ export interface AcpContext {
 }
 
 const identityMessage: ExternalStoreAdapter<ThreadMessageLike>["convertMessage"] = (m) => m;
+
+const NOT_LOADED = "Not loaded: the message box was used meanwhile. Edit again once it's empty.";
+
+// Per Session, the sends taken in order at a click that are still reading their files; a later send waits for them.
+const heldSends = new Map<string, Promise<void>>();
+function holdSendPlace(sessionId: string) {
+  const ahead = heldSends.get(sessionId);
+  let free!: () => void;
+  const mine = new Promise<void>((resolve) => (free = resolve));
+  const place = ahead ? ahead.then(() => mine) : mine;
+  heldSends.set(sessionId, place);
+  void place.then(() => heldSends.get(sessionId) === place && heldSends.delete(sessionId));
+  return { ahead, free };
+}
 
 /** Owns the external store so a new `key` builds a fresh runtime. A `/clear`
  *  shortens a kept message's parts, and assistant-ui's store would otherwise read
@@ -264,7 +280,7 @@ export function AcpRuntime({
       }),
     [sessionId, pendingAttachmentsRef, hydratedRef, setPendingAttachments],
   );
-  const sendPrompt = useCallback(
+  const sendNow = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]) => {
       const outcome = await send(text, attachments);
       if (outcome.kind !== "unsent") return outcome;
@@ -282,10 +298,18 @@ export function AcpRuntime({
     },
     [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
   );
+  const sendPrompt = useCallback(
+    async (text: string, attachments?: PromptAttachmentInput[]) => {
+      await heldSends.get(sessionId);
+      return sendNow(text, attachments);
+    },
+    [sendNow, sessionId],
+  );
   // One per message: a later press replaces it.
   const freeWatches = useRef(new Map<string, { check: () => void; stop: () => void }>());
-  // Each Edit's file read; only the latest, in a runtime still mounted, fills the box.
+  // Each Edit's file read; only the latest, in a runtime still mounted, fills the box. A send meanwhile cancels it.
   const editSeq = useRef(0);
+  const editPending = useRef(false);
   useEffect(() => {
     const watches = freeWatches.current;
     return () => {
@@ -363,11 +387,20 @@ export function AcpRuntime({
       const stored = row.attachments ?? [];
       const lost = row.attachmentsNotKept ?? 0;
       const seq = ++editSeq.current;
+      editPending.current = true;
+      // Text or files put in the box meanwhile turn the Edit away, even once the box is empty again.
+      let used = false;
+      const stopWatch = subscribeDrafts(
+        () => (used ||= getDraft(sessionId) !== "" || hasDraftAttachments(sessionId)),
+        new Set([sessionId]),
+      );
       // Text and files go in together once the files are read, so Send never goes out without them.
       void Promise.all(stored.map(loadStoredAttachment)).then((loaded) => {
+        stopWatch();
         if (seq !== editSeq.current) return;
-        const box = composerAcceptingRestore(sessionId, row.text);
-        if (!box) return reportInfo("Not loaded: the message box was used meanwhile. Edit again once it's empty.");
+        editPending.current = false;
+        const box = !used && composerAcceptingRestore(sessionId, row.text);
+        if (!box) return reportInfo(NOT_LOADED);
         box.field.current!.load(row.text, true);
         setDraft(sessionId, row.text);
         const files = loaded.filter((a): a is PromptAttachmentInput => a !== null);
@@ -389,17 +422,23 @@ export function AcpRuntime({
       const row = displayActivity.find((r) => r.id === id && r.kind === "user_prompt");
       if (!row) return;
       const stored = row.attachments ?? [];
-      void Promise.all(stored.map(loadStoredAttachment)).then((loaded) => {
+      // Its place in the send order is taken at the click, ahead of anything sent while its files are read.
+      const { ahead, free } = holdSendPlace(sessionId);
+      void Promise.all([Promise.all(stored.map(loadStoredAttachment)), ahead]).then(([loaded]) => {
         const files = loaded.filter((a): a is PromptAttachmentInput => a !== null);
         // A partial resend would differ from what was sent, as Retry says.
-        if (files.length < stored.length || row.attachmentsNotKept)
+        if (files.length < stored.length || row.attachmentsNotKept) {
+          free();
           return reportError(
             "Could not reload this prompt's attachments, so it was not resent. Copy its text to send it without them.",
           );
-        void sendPrompt(row.text, files.length > 0 ? files : undefined);
+        }
+        // The Session's order is taken as the send starts, so the next send can go once it has.
+        void sendNow(row.text, files.length > 0 ? files : undefined);
+        free();
       });
     },
-    [displayActivity, sendPrompt],
+    [displayActivity, sendNow, sessionId],
   );
 
   const visiblyBusy = isVisiblyBusy(acp.state);
@@ -443,6 +482,11 @@ export function AcpRuntime({
       if (scheduled?.text.trim() === text) {
         composerFieldRef.current?.load(scheduled.text);
         return;
+      }
+      if (editPending.current) {
+        editPending.current = false;
+        editSeq.current++;
+        reportInfo(NOT_LOADED);
       }
       // Clear drafts before awaiting: an unmount mid-send must not rehydrate what was sent.
       clearSentDraft(sessionId);

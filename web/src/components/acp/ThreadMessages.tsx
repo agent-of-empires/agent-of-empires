@@ -19,7 +19,11 @@ import { attachmentCaption } from "./attachmentCaption";
 import { ArtifactImage } from "./artifactMedia";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
-import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
+import {
+  diffCommentsPromptText,
+  isDiffCommentsCardPayload,
+  parseDiffCommentsSentinel,
+} from "../diff/comments/buildPrompt";
 import {
   type GroupReasoning,
   OUTCOME_UNKNOWN,
@@ -186,6 +190,14 @@ export function UserMessage() {
   const promptText = useAuiState((s) =>
     s.message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n"),
   );
+  const typedComments = useAuiState(
+    (s) => (s.message.metadata?.custom as { diffComments?: unknown } | undefined)?.diffComments,
+  );
+  // A diff-comments card copies the prompt it shows, as its own Copy prompt does, not a legacy prompt's sentinel.
+  const copyText = useMemo(() => {
+    const comments = isDiffCommentsCardPayload(typedComments) ? typedComments : parseDiffCommentsSentinel(promptText);
+    return comments ? diffCommentsPromptText(comments) : promptText;
+  }, [typedComments, promptText]);
   const card = useAuiState((s) => {
     const custom = s.message.metadata?.custom as { diffComments?: unknown; elicitationAnswers?: unknown } | undefined;
     return (
@@ -204,7 +216,7 @@ export function UserMessage() {
     canSend: !!promptActions && (notSent !== true || !!putBack),
   });
   const act = (action: MessageAction, root: HTMLElement, at: Element | null) => {
-    if (action === "copy") void copy(promptText);
+    if (action === "copy") void copy(copyText);
     else if (action === "putBack" && putBack)
       setPutBackBusy(putBack(messageId, attempt, browserLabel, () => setPutBackBusy(false)) === "busy");
     else if (action === "edit" && promptActions)

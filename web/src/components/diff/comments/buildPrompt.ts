@@ -36,6 +36,11 @@ export interface BuiltDiffCommentsPrompt extends DiffCommentsCardPayload {
   assembledMarkdown: string;
 }
 
+/** The text the agent received for a diff-comments card, rebuilt from its payload: what both Copy actions give. */
+export function diffCommentsPromptText({ comments, intro, outro, isMultiRepo }: DiffCommentsCardPayload) {
+  return buildDiffCommentsPrompt(comments, intro, outro, { isMultiRepo }).assembledMarkdown;
+}
+
 /** Decodes a legacy prompt that starts with the base64 sentinel; null otherwise or when malformed. */
 export function parseDiffCommentsSentinel(text: string): DiffCommentsCardPayload | null {
   if (!text.startsWith(SENTINEL_PREFIX)) return null;

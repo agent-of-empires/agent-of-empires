@@ -634,6 +634,42 @@ describe("AcpRuntime", () => {
       expect(notes.info).toEqual([]);
     });
 
+    it("a send while an Edit reads its files cancels the Edit, and says so once", async () => {
+      serve("/api/slow");
+      const field = { occupied: () => false, load: vi.fn() };
+      const view = mount("sess-edit-sent", field);
+      await flush();
+      await click(view, "edit");
+      await vi.waitFor(() => expect(reads).toHaveLength(1));
+      await click(view, "append");
+      await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalledWith("go", []));
+      reads[0]();
+      await flush();
+      expect(field.load).not.toHaveBeenCalled();
+      expect(names(view)).toBe("");
+      expect(notes.info).toEqual([expect.stringContaining("used meanwhile")]);
+    });
+
+    it.each([
+      ["goes out before a send made while its files are read", "/api/slow", 2],
+      ["lets that send go when a file can't be reloaded", "/api/slow-gone", 1],
+    ] as const)("Send again %s", async (_label, url, sends) => {
+      serve(url);
+      const view = mount(`sess-resend-order-${sends}`);
+      await flush();
+      await click(view, "resend");
+      await vi.waitFor(() => expect(reads).toHaveLength(1));
+      await click(view, "append");
+      await flush();
+      // The later send waits for the resend's place.
+      expect(sendPrompt).not.toHaveBeenCalled();
+      reads[0]();
+      await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalledTimes(sends));
+      const first = sends === 2 ? ["go", [expect.objectContaining({ name: "f0.png" })]] : ["go", []];
+      expect(sendPrompt.mock.calls[0]).toEqual(first);
+      expect(sendPrompt.mock.calls.at(-1)).toEqual(["go", []]);
+    });
+
     it.each([
       ["sends its text and every file", "/api/b", ["f0.png", "f1.png"]],
       ["refuses when a file can't be reloaded, as Retry does", "/api/gone", null],
