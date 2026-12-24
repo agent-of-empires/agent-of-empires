@@ -324,7 +324,9 @@ function ProjectTree({
         aria-label={editing?.kind === "rename" ? "New name" : editing?.kind === "dir" ? "Folder name" : "File name"}
         className={`${INPUT} !py-0.5 font-mono flex-1 min-w-0`}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !isImeComposing(e)) void commit(e.currentTarget.value);
+          // A name left as it was commits nothing, though trimming would change it.
+          if (e.key === "Enter" && !isImeComposing(e))
+            void commit(e.currentTarget.value === initial ? "" : e.currentTarget.value);
           else if (e.key === "Escape") setEditing(null);
           else return;
           e.preventDefault();

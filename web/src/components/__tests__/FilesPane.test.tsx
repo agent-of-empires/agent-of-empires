@@ -70,6 +70,11 @@ describe("FilesPane", () => {
     editingOn();
     const move = vi.spyOn(api, "moveSessionEntry").mockResolvedValue({ ok: true });
     const onEntryMoved = vi.fn();
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    vi.mocked(api.listSessionDir).mockImplementation(async (id, path) => {
+      const shown = await base(id, path);
+      return path === "" ? listing([...shown!.entries, { name: "notes ", kind: "file" }]) : shown;
+    });
     render(<FilesPane sessionId="s2" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
     fireEvent.contextMenu(await screen.findByRole("button", { name: ".env" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
@@ -82,6 +87,11 @@ describe("FilesPane", () => {
 
     await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", ".env.local"));
     expect(move).toHaveBeenCalledWith("s2", ".env", ".env.local");
+
+    // A name left as it was is no rename, even one the trimming would change.
+    fireEvent.keyDown(screen.getByRole("button", { name: "notes" }), { key: "F2" });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    expect(move).toHaveBeenCalledOnce();
 
     // Consent covers the text confirmed, not what is typed while the move is in flight: declining keeps that.
     let settle!: (result: { ok: boolean }) => void;
