@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::acp::control_cache::ControlStateCache;
 use crate::plugin::ask_user::AskUser;
-use crate::plugin::host_api::{DispatchError, PluginRpcContext};
+use crate::plugin::host_api::{DispatchError, PluginRpcContext, CAP_SESSION_READ};
 
 pub const CAP_ACP_CAPABILITIES_READ: &str = "acp.capabilities.read";
 pub const CAP_ACP_CAPABILITIES_PROBE: &str = "acp.capabilities.probe";
@@ -49,6 +49,7 @@ pub(crate) fn required_capability(method: &str) -> Option<&'static str> {
     match method {
         "acp.capabilities.get" => Some(CAP_ACP_CAPABILITIES_READ),
         "acp.capabilities.probe" => Some(CAP_ACP_CAPABILITIES_PROBE),
+        "sessions.reach.check" => Some(CAP_SESSION_READ),
         "sessions.create" => Some(CAP_SESSION_CREATE),
         "sessions.turn.send" => Some(CAP_SESSION_PROMPT),
         "sessions.message.send" => Some(CAP_SESSION_MESSAGE),

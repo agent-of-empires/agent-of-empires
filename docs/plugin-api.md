@@ -458,7 +458,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | Capability | Grants |
 |---|---|
 | `runtime.worker` | Launching a plugin worker and using its base host RPCs. Required for either runtime kind. |
-| `session.read` | Reading sessions of the host's profile: the attached session, `sessions.list`, `projects.list` (`api_version >= 23`, the registered projects), and the `session.status.changed` (`api_version >= 14`) and `session.lifecycle.changed` (`api_version >= 19`) notifications. |
+| `session.read` | Reading sessions of the host's profile: the attached session, `sessions.list`, `sessions.reach.check` (`api_version >= 75`, see [Checking a session's reach](#checking-a-sessions-reach)), `projects.list` (`api_version >= 23`, the registered projects), and the `session.status.changed` (`api_version >= 14`) and `session.lifecycle.changed` (`api_version >= 19`) notifications. |
 | `session.write` | Mutating any session of the profile: `session.meta.set`/`cas`, `session.capture.set` and `session.capture.exists` for a tool the plugin owns and declares `session_id` for, and archive/trash from a plugin page. |
 | `config.read` | Reading host or other-plugin configuration (not the plugin's own settings). |
 | `config.write` | Writing host or other-plugin configuration. |
@@ -939,6 +939,12 @@ max_bytes = 1048576
 The host sends a JSON-RPC request with method `provider.<name>`, the params as sent, and a string id like `h-1`; answer with the same id. A worker that does not implement the method replies with JSON-RPC "method not found".
 
 Failures keep their cause and map to distinct statuses and `AoE-Error-Code` values: plugin not active or call not declared (404), params over `max_bytes` (413), reply over `max_bytes` (502), no running worker (503), worker exited, method not found or request rejected (502), timeout (504), worker launched from a different manifest (409).
+
+## Checking a session's reach
+
+`sessions.reach.check` (`api_version >= 75`, `session.read`) answers whether a session may reach others, so a plugin that acts for a session (for example from `mcp.tools.call`) does not widen what that session can see. It takes `{ session_id, target_session_ids }` with 1 to 50 targets and returns `{ reachable }`: the targets `session_id` may send to and read through the built-in MCP server, in request order and within the host's profile, by its [`mcp.access`](guides/mcp-control.md#how-far-a-sessions-tools-reach) level, parent tree, links and sandbox.
+
+A target that does not exist, one in another profile and one outside the caller's reach are all left out, and a `session_id` that is unknown, in another profile, trashed or archived, or whose level cannot be read, reaches nothing. Take `session_id` from the params of `mcp.tools.call`, which the host fills from the session's own credential, never from the tool's arguments; `null` there means no session is calling. Access can be revoked at any time, so ask again before each later disclosure.
 
 ## Reading the last turn
 
