@@ -146,7 +146,7 @@ test("read-only refuses every suggestions write", async ({ spawnServe }) => {
       {
         provider_id: "acme.sugg",
         criterion: "assigned",
-        preset: { agent: "claude", view: "terminal", worktree: false, sandbox: false, yolo: false, prompt: "x" },
+        preset: { agent: "fake-agent", view: "terminal", worktree: false, sandbox: false, yolo: false, prompt: "x" },
       },
     ],
     ["POST", "/start", { provider_id: "acme.sugg", id: "issue-1" }],

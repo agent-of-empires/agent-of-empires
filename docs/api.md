@@ -1746,7 +1746,9 @@ the mutation or rerunning creation hooks.
 Cancelling an attachment or input continuation does not revoke daemon authority.
 A confirmed mutation still settles behind its receipt, but no cancelled input or
 attachment is delivered. Genuine authority loss or an unknown outcome remains
-blocked until reconciled.
+blocked until reconciled. For a lost last-used or read stamp the TUI only stops
+waiting and blocks nothing; a stamp the daemon already committed stays. An
+attachment that waited behind the stamp is refused, not sent later.
 
 A failed launch can still commit a lifecycle generation. The finite
 `aoe-error-code` values `start_failed`, `resume_failed`, `launch_indeterminate`, and
@@ -1895,6 +1897,11 @@ End the link between two sessions, from either side. It only narrows reach, so i
 
 Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitted fields are left unchanged. For a tied worktree, `rename_branch: true` also renames the branch to match the title. See [Worktree naming](guides/worktrees.md#naming).
 
+If a prompt submission or another operation holds the Session, the Daemon
+allows up to 250 ms to retry admission without holding the Profile namespace
+between attempts. If the Session stays busy, it returns `409` with
+`AoE-Error-Code: lifecycle_locked`; the edit changes nothing.
+
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
 
 A successful response includes the published Session, its runtime cursor headers, and `outcome.warnings`. For a CLI request `outcome.cli` records `old_title` and `title`. It includes `new_branch` if the request renamed the branch and `new_path` only if the request moved the directory. Use the published Session's `project_path` for the recorded path, including when the Daemon recovers a checkout moved outside AoE. Do not retry after an unconfirmed response without inspecting the Session and checkout.
@@ -1954,6 +1961,27 @@ A prompt whose worker does not come up, or is lost, answers `503` with header `a
 A prompt that needed no start, because the worker was running when the Daemon checked, but finds no worker when it is forwarded answers `404` with the body `session has no running structured view` and no `aoe-error-code` header. As with `worker_not_ready`, the prompt may already be recorded; resend it with the same `prompt_id`. A session that does not exist answers `404` with the body `session not found`.
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
+
+`POST /api/sessions/{id}/acp/stop-worker` selects the exact Worker. The request
+requires JSON with `timeout_secs`, a nonnegative integer. It sets the grace
+period after SIGTERM before escalation to SIGKILL, not the HTTP timeout. Set
+it to `0` to skip the grace period.
+
+Success returns `200` with one of these JSON receipts:
+
+- `{"outcome":"absent","session_id":"…"}`: the Daemon proved no Worker was present and changed nothing.
+- `{"outcome":"stopped","session_id":"…","pid":1234}`: the Daemon proved the selected Worker retired.
+
+`409 acp_worker_retirement_pending` confirms a durable stop but not retirement,
+even if publishing the new Session state also failed. While the Daemon settles
+that Worker, renaming or deleting its Profile waits on that Profile's retirement
+guard, not the global namespace. Check the original Worker's state before retrying.
+
+If a Profile rename or delete already holds or is waiting for that guard, a
+new exact stop returns `409 lifecycle_locked` before changing anything. When a
+retiring Worker uses a linked Session or group data file, renaming or deleting
+another Profile can also return `409 lifecycle_locked` until retirement is
+proven. These refusals do not block sends to other Profiles.
 
 ## Held and scheduled structured prompts
 
