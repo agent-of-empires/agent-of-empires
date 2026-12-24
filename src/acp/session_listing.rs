@@ -13,9 +13,7 @@ pub async fn list_agent_sessions(
 ) -> Result<ImportableList, ListSessionsError> {
     let mut spec = in_proc_spec(&AgentRegistry::with_defaults(), agent)?;
     // A pinned adapter is checked at spawn, against the profile's launch environment.
-    if !crate::acp::adapters::is_bundled(&spec.command)
-        && !crate::acp::command_lookup::command_present(&spec.command)
-    {
+    if spec.adapter_ref().is_none() && !crate::acp::command_lookup::command_present(&spec) {
         return Err(ListSessionsError::NotInstalled);
     }
     if spec.command.contains("${aoe_data_dir}") {
@@ -97,6 +95,8 @@ async fn list_with_spec(
         degraded: None,
         execution: None,
         adapter_compat: None,
+        admitted: None,
+        command_override: None,
         claude_store_pin: None,
         base_host_environment,
     };
@@ -126,6 +126,7 @@ mod tests {
             display_name: "P".into(),
             compat: Default::default(),
             adapter: None,
+            bundled: None,
         });
         assert!(matches!(
             in_proc_spec(&registry, "codex"),
@@ -165,6 +166,7 @@ done
             description: "list env stub".into(),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         };
         let cfg = crate::session::Config {
             environment: vec![

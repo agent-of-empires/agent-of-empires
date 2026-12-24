@@ -359,6 +359,7 @@ mod tests {
             )
             .unwrap(),
             takeover_policy: None,
+            adapter_digests: Default::default(),
             granted_at: crate::time::Timestamp::now(),
         };
         let entry = PluginConfig {

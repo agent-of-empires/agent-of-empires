@@ -726,6 +726,7 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
                     env_policy,
                     run_files,
                     takeover_policy,
+                    adapter_digests: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()

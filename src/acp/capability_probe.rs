@@ -20,7 +20,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         return Ok(false);
     };
     // Absent adapter would just ENOENT at exec; skip the spawn entirely.
-    if !crate::acp::command_lookup::command_present(&spec.command) {
+    if !crate::acp::command_lookup::command_present(&spec) {
         return Ok(false);
     }
     if spec.command.contains("${aoe_data_dir}") {
@@ -70,6 +70,8 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         degraded: None,
         execution: None,
         adapter_compat: None,
+        admitted: None,
+        command_override: None,
         claude_store_pin: None,
         provider_routing: Vec::new(),
         agent_providers: Vec::new(),
@@ -157,6 +159,7 @@ mod tests {
             display_name: "P".into(),
             compat: Default::default(),
             adapter: None,
+            bundled: None,
         });
         assert!(in_proc_spec(&registry, "codex").is_none());
         let codex = registry.agents.get_mut("codex").unwrap();

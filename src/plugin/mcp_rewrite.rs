@@ -541,7 +541,12 @@ command = "agy-next"
             sandbox: None,
             ..ctx()
         };
-        for paused_by in ["takeover policy", "edited file", "edited file, pin lost"] {
+        for paused_by in [
+            "takeover policy",
+            "adapter lock",
+            "edited file",
+            "edited file, pin lost",
+        ] {
             std::fs::write(bin.join("filter"), "approved").unwrap();
             crate::session::test_support::install_agent_plugin(ID, manifest);
             assert!(crate::plugin::registry().get(ID).unwrap().active());
@@ -552,6 +557,10 @@ command = "agy-next"
                 let plugin = config.plugins.get_mut(ID).unwrap();
                 match paused_by {
                     "takeover policy" => plugin.grant.as_mut().unwrap().takeover_policy = None,
+                    "adapter lock" => {
+                        plugin.grant.as_mut().unwrap().adapter_digests =
+                            [("agy".into(), "sha256:stale".into())].into()
+                    }
                     // Its reserved id then keeps it out of the registry.
                     "edited file, pin lost" => plugin.dev = false,
                     _ => {}

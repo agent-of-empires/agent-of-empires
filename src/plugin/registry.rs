@@ -1,6 +1,6 @@
 //! Plugin registry: the compiled-in first-party plugins, the externally
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -169,6 +169,11 @@ fn grant_covers_files(grant: &CapabilityGrant, manifest: &PluginManifest, dir: &
     }
 }
 
+fn grant_covers_adapters(grant: &CapabilityGrant, manifest: &PluginManifest, dir: &Path) -> bool {
+    super::agent_integration::adapter_digests(dir, &manifest.agent_integrations)
+        == grant.adapter_digests
+}
+
 fn grant_covers_manifest(
     grant: &CapabilityGrant,
     manifest: &PluginManifest,
@@ -200,6 +205,7 @@ pub(super) fn grant_covers(
     grant_covers_manifest(grant, manifest, manifest_hash)
         && grant_covers_takeover(grant, manifest)
         && grant_covers_files(grant, manifest, plugin_dir)
+        && grant_covers_adapters(grant, manifest, plugin_dir)
 }
 
 type FolderListing = std::sync::OnceLock<Option<Arc<PageFolder>>>;
@@ -216,6 +222,8 @@ pub struct PluginRegistry {
     page_revisions: HashMap<String, String>,
     /// Listed when first asked for, by plugin and folder; `None` when it could not be.
     page_folders: std::sync::Mutex<HashMap<(String, String), Arc<FolderListing>>>,
+    /// A granted plugin's approved adapter digests, by plugin id then ACP agent id.
+    adapter_grants: HashMap<String, BTreeMap<String, String>>,
 }
 
 fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
@@ -242,7 +250,18 @@ impl PluginRegistry {
             paused_sandbox_rewrites: Vec::new(),
             page_revisions: HashMap::new(),
             page_folders: Default::default(),
+            adapter_grants: HashMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_adapter_grant(
+        mut self,
+        plugin_id: &str,
+        digests: BTreeMap<String, String>,
+    ) -> Self {
+        self.adapter_grants.insert(plugin_id.to_string(), digests);
+        self
     }
 
     pub fn load(config: &Config) -> Self {
@@ -288,6 +307,14 @@ impl PluginRegistry {
             &mut load_errors,
             &mut paused_sandbox_rewrites,
         );
+        let adapter_grants = plugins
+            .iter()
+            .filter(|p| p.granted && p.dir.is_some())
+            .filter_map(|p| {
+                let grant = config.plugins.get(p.id())?.grant.as_ref()?;
+                Some((p.id().to_string(), grant.adapter_digests.clone()))
+            })
+            .collect();
 
         let edited = plugins
             .iter()
@@ -295,10 +322,11 @@ impl PluginRegistry {
             .filter(|p| p.needs_reapproval())
             .filter(|p| {
                 let grant = config.plugins.get(p.id()).and_then(|c| c.grant.as_ref());
-                grant.is_some_and(|g| {
-                    grant_covers_manifest(g, &p.manifest, &p.manifest_hash)
-                        && grant_covers_takeover(g, &p.manifest)
-                })
+                p.dir.is_some()
+                    && grant.is_some_and(|g| {
+                        grant_covers_manifest(g, &p.manifest, &p.manifest_hash)
+                            && grant_covers_takeover(g, &p.manifest)
+                    })
             })
             .cloned()
             .collect();
@@ -306,6 +334,7 @@ impl PluginRegistry {
             edited,
             page_revisions: page_revisions(&plugins),
             page_folders: Default::default(),
+            adapter_grants,
             plugins,
             load_errors,
             paused_sandbox_rewrites,
@@ -374,6 +403,14 @@ impl PluginRegistry {
             .map(|(id, _)| id.as_str())
             // A leftover copy of an active plugin pauses nothing.
             .find(|id| !self.get(id).is_some_and(LoadedPlugin::active))
+    }
+
+    /// The adapter lock digest the user approved for `acp_id`, fixed when the registry loaded.
+    pub fn granted_adapter_digest(&self, plugin_id: &str, acp_id: &str) -> Option<&str> {
+        self.adapter_grants
+            .get(plugin_id)?
+            .get(acp_id)
+            .map(String::as_str)
     }
 
     pub fn load_errors(&self) -> &[String] {
@@ -532,7 +569,9 @@ fn load_external(
             .and_then(|p| p.grant.as_ref())
             .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash));
         let granted = prior_grant.is_some_and(|g| {
-            grant_covers_takeover(g, &manifest) && grant_covers_files(g, &manifest, &dir)
+            grant_covers_takeover(g, &manifest)
+                && grant_covers_files(g, &manifest, &dir)
+                && grant_covers_adapters(g, &manifest, &dir)
         });
         if enabled
             && prior_grant.is_some()
@@ -668,6 +707,7 @@ capabilities = ["net", "fs.read"]
             env_policy: None,
             run_files: Default::default(),
             takeover_policy: None,
+            adapter_digests: Default::default(),
             granted_at: crate::time::Timestamp::now(),
         };
         assert!(grant_covers(&full, &manifest, hash, Path::new(".")));
@@ -685,8 +725,83 @@ capabilities = ["net", "fs.read"]
             env_policy: None,
             run_files: Default::default(),
             takeover_policy: None,
+            adapter_digests: Default::default(),
             granted_at: crate::time::Timestamp::now(),
         };
         assert!(!grant_covers(&partial, &manifest, hash, Path::new(".")));
+    }
+
+    #[test]
+    fn grant_stops_covering_when_adapter_lock_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = dir.path().join("adapter");
+        std::fs::create_dir(&adapter).unwrap();
+        std::fs::write(adapter.join("package.json"), b"{}").unwrap();
+        std::fs::write(adapter.join("package-lock.json"), b"v1").unwrap();
+        let manifest = PluginManifest::from_toml_str(
+            r#"
+id = "acme.thing"
+name = "Thing"
+version = "1.0.0"
+api_version = 63
+capabilities = ["acp.agent.provide"]
+[[agent_integrations]]
+tool = "example"
+command = "example"
+[agent_integrations.acp]
+id = "example"
+display_name = "Example"
+failure_policy = "neutral_boot"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 2
+primitive_schema_version = 3
+[agent_integrations.acp.adapter]
+upstream_package = "@example/acp"
+upstream_pin = "1.2.3"
+package_dir = "adapter"
+"#,
+        )
+        .unwrap();
+        let digests = || {
+            super::super::agent_integration::adapter_digests(
+                dir.path(),
+                &manifest.agent_integrations,
+            )
+        };
+        let grant = CapabilityGrant {
+            manifest_hash: "sha256:abc".to_string(),
+            capabilities: vec!["acp.agent.provide".into()],
+            env_policy: None,
+            run_files: Default::default(),
+            takeover_policy: super::super::agent_integration::fixture_takeover_policy(&manifest),
+            adapter_digests: digests(),
+            granted_at: crate::time::Timestamp::now(),
+        };
+        assert!(grant_covers(&grant, &manifest, "sha256:abc", dir.path()));
+        // A grant from before adapters were approved: the load counts it as edited, not never approved.
+        let upgraded = CapabilityGrant {
+            adapter_digests: Default::default(),
+            ..grant.clone()
+        };
+        std::fs::write(adapter.join("package-lock.json"), b"v2").unwrap();
+        for stale in [&grant, &upgraded] {
+            assert!(!grant_covers(stale, &manifest, "sha256:abc", dir.path()));
+            assert!(grant_covers_manifest(stale, &manifest, "sha256:abc"));
+        }
+
+        // An unreadable lock drops only that adapter, so the plugin stays approvable.
+        std::fs::remove_file(adapter.join("package-lock.json")).unwrap();
+        let reapproved = CapabilityGrant {
+            adapter_digests: digests(),
+            ..grant
+        };
+        assert!(reapproved.adapter_digests.is_empty());
+        assert!(grant_covers(
+            &reapproved,
+            &manifest,
+            "sha256:abc",
+            dir.path()
+        ));
     }
 }

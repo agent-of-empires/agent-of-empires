@@ -334,10 +334,7 @@ pub(super) async fn spawn_runner_detached(
         // A get_app_dir failure only costs the bundled-adapter lookup; PATH
         // and the node-manager scan still run.
         let app_dir = crate::session::get_app_dir().ok();
-        Some(resolve_agent_command(
-            &config.spec.command,
-            app_dir.as_deref(),
-        ))
+        Some(resolve_agent_command(&config.spec, app_dir.as_deref()))
     };
     // Trusted `Config.environment`, then the provider pick that outranks it, for
     // the adapter only: they ride a carrier key the runner strips and applies to
@@ -464,6 +461,23 @@ pub(super) async fn spawn_runner_detached(
     }
     if let Some(path) = &launch_config {
         cmd.arg("--proxy-launch-config").arg(path);
+    }
+    let explicit_version_dir = || {
+        if sandbox_argv.is_some() {
+            return None;
+        }
+        crate::acp::adapters::explicit_version_dir(
+            &crate::session::get_app_dir().ok()?,
+            std::iter::once(config.spec.command.as_str())
+                .chain(config.spec.args.iter().map(String::as_str)),
+        )
+    };
+    if let Some(dir) = resolved
+        .as_ref()
+        .and_then(|r| r.version_dir.clone())
+        .or_else(explicit_version_dir)
+    {
+        cmd.arg("--adapter-version-dir").arg(dir);
     }
     cmd.arg("--");
     let (command, args) = match &sandbox_argv {
@@ -754,6 +768,7 @@ mod tests {
             display_name: "Gone".into(),
             compat: Default::default(),
             adapter: None,
+            bundled: None,
         });
         let socket = home.path().join("runner.sock");
         let error = spawn_runner_detached(&config, &socket, "proxy-check".into(), None)

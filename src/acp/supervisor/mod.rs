@@ -63,6 +63,16 @@ pub type Launcher = Arc<
         + Sync,
 >;
 
+/// Installs the adapter a launch needs; swapped in tests to observe the setup step.
+pub type AdapterInstaller = Arc<
+    dyn Fn(
+            crate::acp::adapters::AdapterRef,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AcpError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 type Workers = Arc<Mutex<HashMap<String, WorkerHandle>>>;
 /// Per-session seq counter; outlives workers so every publisher shares one sequence.
 /// Each session's last allocated seq, under its own lock so sessions publish independently.
@@ -312,8 +322,8 @@ pub struct Supervisor<S: BroadcastSink> {
     next_stop_request_id: AtomicU64,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
-    /// Off in tests that must not run npm.
-    installs_adapters: bool,
+    /// `None` under a test launcher, which spawns no real adapter.
+    adapter_installer: Option<AdapterInstaller>,
     native_admission_required: bool,
     /// Agents whose first spawn finished; until then spawns serialize on a
     /// per-agent lock so a lazy adapter install is not raced.
@@ -655,7 +665,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             next_stop_request_id: AtomicU64::new(1),
             process_control: Arc::new(SystemProcessControl::default()),
             launcher: Arc::new(|config, session_id| Box::pin(AcpClient::spawn(config, session_id))),
-            installs_adapters: true,
+            adapter_installer: Some(Arc::new(|adapter| {
+                Box::pin(
+                    async move { crate::acp::acp_client::install_pinned_adapter(&adapter).await },
+                )
+            })),
             native_admission_required: false,
             warmed_up_agents: Arc::default(),
             agent_warmup_locks: Arc::default(),
