@@ -24,6 +24,8 @@ async function openSessionWhileStarting(page: Page) {
 test.describe("Desktop live terminal input", () => {
   test.use({ viewport: { width: 1280, height: 800 }, hasTouch: false });
 
+  // The opened file covers the Agent terminal, so this case cannot reach the #7888 focus latch race;
+  // terminalFocus.test.ts covers the latch.
   test("late session startup leaves typed text in the file editor, not in the terminal", async ({ page }) => {
     const handle = await mockTerminalApis(page);
     await page.route("**/api/app-state/web-ui-state", (route) =>
