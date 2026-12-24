@@ -18,10 +18,10 @@ use tracing::{debug, warn};
 const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 
 use super::pane::CLOSE_CODE_TRY_AGAIN_LATER;
-use super::session_service::SessionService;
+
 use super::{AcpBroadcastFrame, AppState};
-use crate::acp::event_store::last_replay_gap_end;
-use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName, Event};
+use crate::acp::event_store::{last_replay_gap_end, StoredEvent};
+use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName};
 use crate::acp::transcript::TranscriptModel;
 use crate::daemon::RUNTIME_PROTOCOL_VERSION;
 
@@ -147,6 +147,7 @@ async fn handle(
     // Subscribe BEFORE the replay snapshot so events published in the window between
     // snapshot and live-loop entry land in `rx`.
     let mut rx = state.acp_events_tx.subscribe();
+    let mut runtime_snapshots = state.runtime.subscribe_snapshots();
 
     // Agent and model seed identity until an event changes it; the drain
     // replaces both folds with their stored seeds.
@@ -178,8 +179,7 @@ async fn handle(
     drain.report_cursor = since != 0;
     drain.bounded = bounded;
     drain.handoffs = handoffs;
-    let Some(replay_count) =
-        drain_replay_into_socket(&mut socket, drain, &mut folds, &state.session_service).await
+    let Some(replay_count) = drain_replay_into_socket(&mut socket, drain, &mut folds, &state).await
     else {
         let _ = socket
             .send(Message::Close(Some(replay_incomplete_close())))
@@ -257,13 +257,23 @@ async fn handle(
                     break;
                 }
             }
+            changed = runtime_snapshots.changed() => {
+                if changed.is_err() { break; }
+                if !send_native_state(
+                    &state, &mut socket, &session_id, last_applied_seq, &reduced, &mut cold, true,
+                ).await {
+                    break;
+                }
+            }
             event = rx.recv() => {
                 match event {
                     Ok(frame) => {
                         if frame.session_id != session_id {
                             continue;
                         }
-                        if frame.event.in_raw_stream(forward_frames, handoffs) {
+                        if frame.native_autonomous.is_none()
+                            && frame.event.in_raw_stream(forward_frames, handoffs)
+                        {
                             let payload = match serde_json::to_string(&frame) {
                                 Ok(s) => s,
                                 Err(e) => {
@@ -275,21 +285,25 @@ async fn handle(
                                 break;
                             }
                         }
+                        let metadata = frame.view_metadata();
                         // Reduce this event into the connection's control state and push
                         // the updated snapshot.
                         if frame.seq > last_applied_seq {
                             last_applied_seq = frame.seq;
-                            let _ = reduced.apply_event(frame.seq, (*frame.event).clone());
+                            if let Err(error) = reduced.apply_scoped_event(frame.seq, &frame.event, &metadata) {
+                                warn!(target: "acp.ws", session = %session_id, %error, "live control fold failed");
+                                break;
+                            }
                         }
                         if projects_control_state(&frame.event)
-                            && !send_reduced_state(&mut socket, &session_id, last_applied_seq, &reduced, &mut cold).await
+                            && !send_reduced_state(&state,&mut socket, &session_id, last_applied_seq, &reduced, &mut cold).await
                         {
                             break;
                         }
                         // Fold the same event into the transcript render model and push
                         // each resulting row change as a `transcript_delta`.
                         let deltas =
-                            transcript.apply_recorded_event(frame.seq, &frame.event, frame.recorded_at);
+                            transcript.apply_recorded_event(frame.seq, &frame.event, frame.recorded_at,&metadata);
                         let mut socket_dead = false;
                         for delta in &deltas {
                             if !send_transcript_delta(&mut socket, &session_id, frame.seq, delta)
@@ -355,8 +369,7 @@ async fn handle(
                         last_applied_seq = highest;
                         // The cold-field cache still describes what this socket
                         // holds, so an unchanged command list stays omitted.
-                        if !send_reduced_state(
-                            &mut socket,
+                        if !send_reduced_state(&state,&mut socket,
                             &session_id,
                             highest,
                             &reduced,
@@ -436,6 +449,7 @@ struct ReplayDrain {
     page_rows: usize,
     after: u64,
     through: Option<u64>,
+    autonomous: Option<crate::acp::event_store::establishment::AutonomousCommit>,
     replay_boundary: Option<u64>,
     restarts: u8,
     done: bool,
@@ -486,6 +500,7 @@ impl ReplayDrain {
             page_rows: REPLAY_PAGE_ROWS,
             after: 0,
             through: None,
+            autonomous: None,
             replay_boundary: None,
             restarts: 0,
             done: false,
@@ -542,7 +557,7 @@ impl ReplayDrain {
     }
 
     /// Fold the next page into `folds`. Returns the events to forward, or `None` once drained.
-    async fn next_page(&mut self, folds: &mut ConnectionFolds<'_>) -> Option<Vec<(u64, Event)>> {
+    async fn next_page(&mut self, folds: &mut ConnectionFolds<'_>) -> Option<Vec<StoredEvent>> {
         loop {
             if self.done {
                 return None;
@@ -639,10 +654,13 @@ impl ReplayDrain {
                 self.since_lost = true;
                 self.fold_since = 0;
             }
+            if pass_start {
+                self.autonomous = page.autonomous;
+            }
             let through = *self.through.get_or_insert(highest);
             let times = page.recorded_at;
             let mut events = page.events;
-            events.retain(|(seq, _)| *seq <= through);
+            events.retain(|stored| stored.seq <= through);
             if let Some(gap_end) = last_replay_gap_end(folds.last_applied_seq, &events) {
                 self.replay_boundary = Some(gap_end);
             }
@@ -656,16 +674,30 @@ impl ReplayDrain {
                 folds.transcript.hold_no_prior_rows();
             }
             let forward_after = self.since.max(self.forwarded_through).max(self.fold_since);
-            let to_forward = fold_connect_history(
+            let to_forward = match fold_connect_history(
                 events,
                 &times,
                 self.fold_since,
                 forward_after,
                 folds,
                 |event| event.in_raw_stream(self.forward_frames, self.handoffs),
-            );
-            if let Some((seq, _)) = to_forward.last() {
-                self.forwarded_through = *seq;
+            ) {
+                Ok(events) => events,
+                Err(error) => {
+                    warn!(target:"acp.ws", session=%self.session_id,%error,"replay fold failed");
+                    self.done = true;
+                    self.incomplete = true;
+                    return None;
+                }
+            };
+            if self.done {
+                if let Some(fact) = self.autonomous.take() {
+                    fact.restore_state(folds.reduced);
+                }
+                folds.last_applied_seq = folds.last_applied_seq.max(through);
+            }
+            if let Some(stored) = to_forward.last() {
+                self.forwarded_through = stored.seq;
             }
             return Some(to_forward);
         }
@@ -704,7 +736,7 @@ fn pass_start(
             reset: false,
         });
     }
-    let head = store.highest_seq_checked(session_id)?;
+    let head = store.highest_seq(session_id)?;
     let reset = bounded && (fresh || head.saturating_sub(since) > CATCHUP_BUDGET);
     let at_most = if reset { head } else { since.min(head) };
     let mut rung = transcript_rung::load(store, session_id, at_most)?;
@@ -746,7 +778,7 @@ pub(crate) async fn warm_connect_seeds(state: Arc<AppState>) {
     let cold = tokio::task::spawn_blocking(move || cold_connect_seeds(&store, ids))
         .await
         .map_err(anyhow::Error::from)
-        .and_then(|cold| Ok(cold?));
+        .and_then(|cold| cold);
     let cold = match cold {
         Ok(cold) => cold,
         Err(e) => {
@@ -786,10 +818,10 @@ pub(crate) async fn warm_connect_seeds(state: Arc<AppState>) {
 fn cold_connect_seeds(
     store: &crate::acp::event_store::EventStore,
     ids: Vec<String>,
-) -> rusqlite::Result<Vec<(String, bool, bool)>> {
+) -> anyhow::Result<Vec<(String, bool, bool)>> {
     use crate::acp::control_cache::CHECKPOINT_INTERVAL;
     use crate::acp::state::FOLD_VERSION;
-    let heads: std::collections::HashMap<_, _> = store.all_session_seqs().into_iter().collect();
+    let heads: std::collections::HashMap<_, _> = store.all_session_seqs()?.into_iter().collect();
     let checkpoints = store.checkpoint_heads();
     let rungs = store.transcript_rung_heads()?;
     let active = store.last_event_at_for_sessions(&ids);
@@ -833,7 +865,7 @@ async fn drain_replay_into_socket(
     socket: &mut WebSocket,
     mut drain: ReplayDrain,
     folds: &mut ConnectionFolds<'_>,
-    service: &SessionService,
+    state: &AppState,
 ) -> Option<usize> {
     let mut sent = 0usize;
     let session_id = drain.session_id.clone();
@@ -849,15 +881,16 @@ async fn drain_replay_into_socket(
             forwarded_since_report = false;
             send_cursor_lost(socket, since, lowest, highest).await;
         }
-        for (seq, event) in to_forward {
-            let frame = AcpBroadcastFrame {
-                session_id: session_id.to_string(),
-                seq,
-                event: Arc::new(event),
-                worker_generation: None,
-                sidebar_status: None,
-                recorded_at: None,
-            };
+        for stored in to_forward {
+            let frame = AcpBroadcastFrame::from_qualified(
+                session_id.to_owned(),
+                stored.seq,
+                stored.event,
+                &stored.metadata,
+                None,
+                None,
+                None,
+            );
             let payload = match serde_json::to_string(&frame) {
                 Ok(s) => s,
                 Err(e) => {
@@ -885,13 +918,23 @@ async fn drain_replay_into_socket(
     } else {
         folds.last_applied_seq.max(since)
     };
-    service
+    state
+        .session_service
         .confirm_replayed_turn(session_id, folds.reduced, drain.replay_boundary)
         .await;
-    // Connect snapshot.
-    let _ = send_reduced_state(socket, session_id, snapshot_seq, folds.reduced, folds.cold).await;
-    // Transcript connect snapshot.
-    let _ = send_transcript_snapshot(
+    if !send_reduced_state(
+        state,
+        socket,
+        session_id,
+        snapshot_seq,
+        folds.reduced,
+        folds.cold,
+    )
+    .await
+    {
+        return None;
+    }
+    if !send_transcript_snapshot(
         socket,
         session_id,
         snapshot_seq,
@@ -899,19 +942,23 @@ async fn drain_replay_into_socket(
         drain.has_more_history(),
         folds.transcript,
     )
-    .await;
+    .await
+    {
+        return None;
+    }
     Some(sent)
 }
 
 /// State fields large enough, and static enough, to be worth suppressing when they have not
 /// changed since the last frame on this connection.
-const COLD_STATE_FIELDS: [&str; 5] = [
+const COLD_STATE_FIELDS: [&str; 6] = [
     "available_commands",
     "available_modes",
     "config_options",
     // Not static, but big and bursty.
     "recent_diffs",
     "background_agents",
+    "establishment_revision",
 ];
 
 async fn seed_identity(state: &AppState, session_id: &str) -> (AgentName, Option<String>) {
@@ -931,31 +978,41 @@ async fn seed_identity(state: &AppState, session_id: &str) -> (AgentName, Option
 /// Fold a session's stored history into the connection's projections and return the entries
 /// the client still needs as raw frames.
 fn fold_connect_history(
-    entries: Vec<(u64, Event)>,
+    mut entries: Vec<StoredEvent>,
     recorded: &std::collections::HashMap<u64, crate::time::Timestamp>,
     since: u64,
     forward_after: u64,
     folds: &mut ConnectionFolds<'_>,
-    forwards: impl Fn(&Event) -> bool,
-) -> Vec<(u64, Event)> {
-    let mut to_forward = Vec::new();
-    for (seq, event) in entries {
-        // Each fold skips what its seed already holds.
-        if seq <= since {
-            folds.transcript.observe_prior(seq, &event);
-        } else {
-            folds
-                .transcript
-                .apply_recorded_event(seq, &event, recorded.get(&seq).copied());
-        }
-        let forward = (seq > forward_after && forwards(&event)).then(|| (seq, event.clone()));
+    forwards: impl Fn(&crate::acp::Event) -> bool,
+) -> anyhow::Result<Vec<StoredEvent>> {
+    for stored in &entries {
+        let StoredEvent {
+            seq,
+            event,
+            metadata,
+        } = stored;
+        let seq = *seq;
         if seq > folds.last_applied_seq {
+            folds.reduced.apply_scoped_event(seq, event, metadata)?;
             folds.last_applied_seq = seq;
-            let _ = folds.reduced.apply_event(seq, event);
         }
-        to_forward.extend(forward);
+        if seq <= since {
+            folds.transcript.observe_prior(seq, event, metadata);
+        } else {
+            folds.transcript.apply_recorded_event(
+                seq,
+                event,
+                recorded.get(&seq).copied(),
+                metadata,
+            );
+        }
     }
-    to_forward
+    entries.retain(|stored| {
+        stored.seq > forward_after
+            && stored.metadata.native_autonomous.is_none()
+            && forwards(&stored.event)
+    });
+    Ok(entries)
 }
 
 /// The three folds a connection maintains over the event stream.
@@ -972,6 +1029,11 @@ struct ConnectionFolds<'a> {
 #[derive(Default)]
 struct ColdFieldCache {
     hashes: std::collections::HashMap<&'static str, u64>,
+    native: Option<crate::acp::state::NativeAvailabilityProjection>,
+    establishment_revision: Option<crate::acp::establishment::EstablishmentRevision>,
+    rate_limit_park: Option<&'static str>,
+    original_decision_nonces: Vec<crate::acp::approvals::Nonce>,
+    snapshot_seq: u64,
 }
 
 impl ColdFieldCache {
@@ -1002,21 +1064,246 @@ impl ColdFieldCache {
     }
 }
 
-/// Build the `kind`-tagged `reduced_state` frame body, or `None` when serialization fails.
+/// Serialize and send the reduced control state as a `kind`-tagged `reduced_state` frame.
+async fn send_reduced_state(
+    owner: &AppState,
+    socket: &mut WebSocket,
+    session_id: &str,
+    seq: u64,
+    reduced: &AcpState,
+    cold: &mut ColdFieldCache,
+) -> bool {
+    send_native_state(owner, socket, session_id, seq, reduced, cold, false).await
+}
+
+async fn send_native_state(
+    owner: &AppState,
+    socket: &mut WebSocket,
+    session_id: &str,
+    seq: u64,
+    reduced: &AcpState,
+    cold: &mut ColdFieldCache,
+    only_if_changed: bool,
+) -> bool {
+    let store = std::sync::Arc::clone(&owner.acp_event_store);
+    let id = session_id.to_owned();
+    let park = match tokio::task::spawn_blocking(move || store.rate_limit_park_snapshot(&id)).await
+    {
+        Ok(Ok((frontier, park))) => projected_rate_limit_park(
+            frontier,
+            seq.max(cold.snapshot_seq).max(reduced.last_seq),
+            park,
+        ),
+        error => {
+            warn!(target: "acp.ws", "read reduced_state quota projection: {error:?}");
+            return false;
+        }
+    };
+    let observation = owner
+        .session_service
+        .native_control_observation(
+            session_id,
+            reduced.native_availability,
+            reduced.native_control_seq,
+        )
+        .await;
+    let contended = observation.is_contended();
+    if contended {
+        let original = crate::acp::control_cache::OriginalDecisions::default();
+        if (cold.native != Some(observation.projection)
+            || cold.establishment_revision != observation.establishment_revision
+            || cold.rate_limit_park != park
+            || !cold.original_decision_nonces.is_empty())
+            && !send_projected_reduced_state(
+                socket,
+                session_id,
+                seq,
+                reduced,
+                cold,
+                LiveControlProjection {
+                    native: observation.projection,
+                    establishment_revision: None,
+                    rate_limit_park: park,
+                    original: &original,
+                },
+            )
+            .await
+        {
+            return false;
+        }
+    }
+    let mut original = match owner
+        .session_service
+        .acp_control_cache
+        .original_decisions(session_id, seq.max(cold.snapshot_seq).max(reduced.last_seq))
+        .await
+    {
+        Ok(original) => original,
+        Err(error) => {
+            warn!(target: "acp.ws", %error, "read original decision projection");
+            return false;
+        }
+    };
+    if !contended
+        && only_if_changed
+        && cold.native == Some(observation.projection)
+        && cold.establishment_revision == observation.establishment_revision
+        && cold.rate_limit_park == park
+        && cold.original_decision_nonces == original.nonces
+    {
+        return true;
+    }
+    let (native, establishment_revision) = owner
+        .session_service
+        .settle_native_control_observation(session_id, observation)
+        .await;
+    // A native exclusion can outlast a human answer or retirement. Re-read
+    // actual responder custody after that wait; never resend a stale capability.
+    if contended {
+        original = match owner
+            .session_service
+            .acp_control_cache
+            .original_decisions(session_id, seq.max(cold.snapshot_seq).max(reduced.last_seq))
+            .await
+        {
+            Ok(original) => original,
+            Err(error) => {
+                warn!(target: "acp.ws", %error, "refresh original decision projection");
+                return false;
+            }
+        };
+    }
+    send_projected_reduced_state(
+        socket,
+        session_id,
+        seq,
+        reduced,
+        cold,
+        LiveControlProjection {
+            native,
+            establishment_revision,
+            rate_limit_park: park,
+            original: &original,
+        },
+    )
+    .await
+}
+
+fn projected_rate_limit_park(
+    frontier: u64,
+    snapshot_seq: u64,
+    park: crate::acp::event_store::ControlKnowledge<Option<bool>>,
+) -> Option<&'static str> {
+    use crate::acp::event_store::ControlKnowledge::{Indeterminate, Known};
+    if frontier != snapshot_seq {
+        return None;
+    }
+    match park {
+        Known(None) => Some("none"),
+        Known(Some(false)) => Some("armed"),
+        Known(Some(true)) => Some("exhausted"),
+        Indeterminate => None,
+    }
+}
+
+struct LiveControlProjection<'a> {
+    native: crate::acp::state::NativeAvailabilityProjection,
+    establishment_revision: Option<crate::acp::establishment::EstablishmentRevision>,
+    rate_limit_park: Option<&'static str>,
+    original: &'a crate::acp::control_cache::OriginalDecisions,
+}
+
+async fn send_projected_reduced_state(
+    socket: &mut WebSocket,
+    session_id: &str,
+    seq: u64,
+    reduced: &AcpState,
+    cold: &mut ColdFieldCache,
+    projection: LiveControlProjection<'_>,
+) -> bool {
+    match reduced_state_payload(session_id, seq, reduced, cold, projection) {
+        Ok(Some(payload)) => socket.send(Message::Text(payload.into())).await.is_ok(),
+        Ok(None) => true,
+        Err(()) => false,
+    }
+}
+
+/// Build a reduced-state frame, skipping serialization failures and rejecting an invalid decision overlay.
 fn reduced_state_payload(
     session_id: &str,
     seq: u64,
     reduced: &AcpState,
     cold: &mut ColdFieldCache,
-) -> Option<String> {
+    projection: LiveControlProjection<'_>,
+) -> Result<Option<String>, ()> {
+    let LiveControlProjection {
+        native,
+        establishment_revision,
+        rate_limit_park,
+        original,
+    } = projection;
     let mut state = match serde_json::to_value(reduced) {
         Ok(v) => v,
         Err(e) => {
             warn!(target: "acp.ws", "serialise reduced_state: {e}");
-            return None;
+            return Ok(None);
         }
     };
     state["prompt_failed"] = reduced.prompt_failed().into();
+    state["connection_ready"] = serde_json::json!(native.ready);
+    state["connection_unavailable"] = serde_json::json!(native.unavailable);
+    state["prompt_wake_eligible"] = serde_json::json!(native.prompt_wake_eligible);
+    state["host_prompt_intent"] = serde_json::json!(native.host_prompt_intent);
+    state["establishment_revision"] = serde_json::json!(establishment_revision);
+    state["rate_limit_park"] = serde_json::json!(rate_limit_park);
+    let channel_loss = native
+        .unavailable
+        .is_some_and(|unavailable| unavailable.source.is_channel_loss());
+    if channel_loss || native.control_failure.is_some() {
+        for field in ["turn_active", "cancelling", "compacting"] {
+            state[field] = serde_json::Value::Bool(false);
+        }
+    }
+    if channel_loss {
+        for field in ["pending_approvals", "pending_elicitations"] {
+            state[field] = serde_json::json!([]);
+        }
+        for field in ["in_flight_tool", "thinking", "compacting_tool_call_id"] {
+            state[field] = serde_json::Value::Null;
+        }
+    }
+    state["original_decision_nonces"] = serde_json::json!(original.nonces);
+    for (field, requests) in [
+        (
+            "pending_approvals",
+            serde_json::to_value(&original.approvals),
+        ),
+        (
+            "pending_elicitations",
+            serde_json::to_value(&original.elicitations),
+        ),
+    ] {
+        let Ok(serde_json::Value::Array(requests)) = requests else {
+            return Err(());
+        };
+        let Some(pending) = state[field].as_array_mut() else {
+            return Err(());
+        };
+        for request in requests {
+            if !pending
+                .iter()
+                .any(|existing| existing["nonce"] == request["nonce"])
+            {
+                pending.push(request);
+            }
+        }
+    }
+    cold.original_decision_nonces.clone_from(&original.nonces);
+    cold.native = Some(native);
+    cold.establishment_revision = establishment_revision;
+    cold.rate_limit_park = rate_limit_park;
+    let seq = seq.max(cold.snapshot_seq).max(reduced.last_seq);
+    cold.snapshot_seq = seq;
     let unchanged = cold.strip_unchanged(&mut state);
     let frame = serde_json::json!({
         "kind": "reduced_state",
@@ -1026,25 +1313,11 @@ fn reduced_state_payload(
         "unchanged": unchanged,
     });
     match serde_json::to_string(&frame) {
-        Ok(payload) => Some(payload),
+        Ok(payload) => Ok(Some(payload)),
         Err(e) => {
             warn!(target: "acp.ws", "serialise reduced_state: {e}");
-            None
+            Ok(None)
         }
-    }
-}
-
-/// Send the reduced control state as a `reduced_state` frame.
-async fn send_reduced_state(
-    socket: &mut WebSocket,
-    session_id: &str,
-    seq: u64,
-    reduced: &AcpState,
-    cold: &mut ColdFieldCache,
-) -> bool {
-    match reduced_state_payload(session_id, seq, reduced, cold) {
-        Some(payload) => socket.send(Message::Text(payload.into())).await.is_ok(),
-        None => true,
     }
 }
 
@@ -1449,9 +1722,1886 @@ where
 }
 
 #[cfg(test)]
+pub(super) fn replay_fixture_metadata() -> crate::acp::event_sender::EventMetadata {
+    use crate::acp::event_sender::{EventMetadata, EventScope};
+    use crate::acp::state::NativeEventOrigin;
+
+    // Provenance for projection tests only. It does not identify a live worker.
+    static ORIGIN: std::sync::OnceLock<NativeEventOrigin> = std::sync::OnceLock::new();
+    let origin = ORIGIN.get_or_init(|| NativeEventOrigin {
+        context: serde_json::from_value(serde_json::to_value([0_u8; 32]).unwrap()).unwrap(),
+        generation: 1,
+        attempt_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+        producer: uuid::Uuid::from_u128(2),
+        owner: None,
+    });
+    EventMetadata {
+        scope: EventScope::SessionCurrent,
+        native_origin: Some(*origin),
+        ..EventMetadata::history()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::event_sender::EventMetadata;
+    use crate::acp::state::Event;
 
+    fn fixture_operation() -> crate::acp::protocol::AcpOperationMetadata {
+        crate::acp::protocol::AcpOperationMetadata {
+            correlation: crate::acp::establishment::NativeOperationCorrelation {
+                operation_id: serde_json::from_value(serde_json::json!(uuid::Uuid::from_u128(3)))
+                    .unwrap(),
+                request_nonce: None,
+            },
+            outcome: None,
+        }
+    }
+
+    fn fixture_frame(seq: u64, event: Event, metadata: &EventMetadata) -> AcpBroadcastFrame {
+        AcpBroadcastFrame::from_qualified(
+            "s-1".into(),
+            seq,
+            Arc::new(event),
+            metadata,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn sensitive_recovery_row() -> crate::session::Instance {
+        let mut row = crate::session::Instance::new("recovery privacy", "/tmp/recovery-privacy");
+        row.id = "recovery-privacy".into();
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        crate::server::test_support::select_retained_for_test(&mut row);
+        let binding = serde_json::json!({
+            "agent": "claude", "stores": ["SENSITIVE_REVISION_STORE"],
+            "configuration": [{"filesystem":"host","path":"SENSITIVE_REVISION_CONFIG"}],
+            "cwd":"SENSITIVE_REVISION_CWD", "cwd_filesystem":"host", "filesystem":"host",
+            "exported_default_store": false
+        });
+        let runtime = serde_json::json!({
+            "kind": crate::session::ContainerRuntimeName::Docker,
+            "program":"SENSITIVE_REVISION_PROGRAM", "cwd":"SENSITIVE_REVISION_RUNTIME_CWD",
+            "endpoint":"ssh://user:SENSITIVE_REVISION_PASSWORD@example",
+            "local_mounts":false,
+            "routing":[["DOCKER_HOST","SENSITIVE_REVISION_ROUTE"],
+                ["CONTAINER_SSHKEY","SENSITIVE_REVISION_KEY"],
+                ["SSH_AUTH_SOCK","SENSITIVE_REVISION_SOCKET"]],
+            "global_arguments":["--config","SENSITIVE_REVISION_ARGUMENT"]
+        });
+        row.active_execution = Some(serde_json::from_value(serde_json::json!({
+            "launch_id":"SENSITIVE_REVISION_LAUNCH", "binding":binding,
+            "capture":{"PrimeStatus":{
+                "directory":"SENSITIVE_REVISION_PRIME_DIRECTORY",
+                "program":"SENSITIVE_REVISION_PRIME_PROGRAM",
+                "agent_dir":"SENSITIVE_REVISION_PRIME_AGENT",
+                "proof_path":"SENSITIVE_REVISION_PRIME_PROOF",
+                "container":{"transport":runtime,"id":"SENSITIVE_REVISION_PRIME_CONTAINER",
+                    "cwd":"SENSITIVE_REVISION_PRIME_CWD"}
+            }},
+            "container":{"runtime":runtime,"name":"SENSITIVE_REVISION_CONTAINER_NAME",
+                "id":"SENSITIVE_REVISION_CONTAINER_ID",
+                "mounts":[{"host_path":"SENSITIVE_REVISION_MOUNT","container_path":"/project","read_only":false}],
+                "shadow_mounts":["SENSITIVE_REVISION_SHADOW"]}
+        })).unwrap());
+        let session_id = match &row.resume_intent {
+            crate::session::ResumeIntent::Use(session_id) => session_id.clone(),
+            _ => panic!("the comparison fixture selects an existing retained session"),
+        };
+        row.agent_session_id = Some(session_id.clone());
+        row.agent_session_binding = Some(crate::session::ConversationBinding {
+            session_id,
+            execution: Some(row.active_execution.as_ref().unwrap().binding.clone()),
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: Some("SENSITIVE_REVISION_TRANSCRIPT".into()),
+        });
+        row.resume_binding = row.agent_session_binding.clone();
+        row
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn public_recovery_revision_hides_complete_container_and_prime_comparison() {
+        use crate::acp::establishment::{
+            EstablishmentExpected, EstablishmentRecoveryAction, EstablishmentRecoveryRequest,
+        };
+        let _home = crate::session::test_support::isolate_app_dir();
+        // Comparison-only metadata: this fixture never creates a Native receipt or Current source.
+        let row = sensitive_recovery_row();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let storage = crate::session::Storage::open_reference("default").unwrap();
+        let expected = EstablishmentExpected::capture(&row, &storage).unwrap();
+        let revision = expected.revision().unwrap();
+        let recovery = EstablishmentRecoveryRequest {
+            revision,
+            action: EstablishmentRecoveryAction::Fresh,
+        };
+        assert!(recovery
+            .resolve(&row, &storage)
+            .unwrap()
+            .expected
+            .matches(&row, &storage)
+            .unwrap());
+        let wire = serde_json::to_value(recovery).unwrap();
+        assert!(!wire.to_string().contains("SENSITIVE_REVISION_"));
+        assert!(wire.get("expected").is_none());
+        assert!(serde_json::from_value::<EstablishmentRecoveryRequest>(
+            serde_json::json!({"expected":expected,"action":"fresh"})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<EstablishmentRecoveryRequest>(
+            serde_json::json!({"revision":revision,"expected":expected,"action":"fresh"})
+        )
+        .is_err());
+        for target in 0..3 {
+            let mut changed = expected.clone();
+            let execution = match target {
+                0 => changed
+                    .choice
+                    .choice
+                    .binding
+                    .as_mut()
+                    .unwrap()
+                    .execution
+                    .as_mut()
+                    .unwrap(),
+                1 => changed
+                    .choice
+                    .choice
+                    .resume_binding
+                    .as_mut()
+                    .unwrap()
+                    .execution
+                    .as_mut()
+                    .unwrap(),
+                _ => &mut changed.choice.choice.active.as_mut().unwrap().binding,
+            };
+            execution.exported_default_store = None;
+            assert_ne!(
+                changed.revision().unwrap(),
+                revision,
+                "checkpoint namespace marker {target}"
+            );
+            let stale = EstablishmentRecoveryRequest {
+                revision: changed.revision().unwrap(),
+                action: EstablishmentRecoveryAction::Fresh,
+            };
+            assert!(stale.resolve(&row, &storage).is_err());
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    let mut cold = ColdFieldCache::default();
+                    let original = crate::acp::control_cache::OriginalDecisions::default();
+                    let reduced = AcpState::new(
+                        AcpSessionId("recovery-privacy".into()),
+                        AgentName("claude".into()),
+                        None,
+                    );
+                    assert!(
+                        send_projected_reduced_state(
+                            &mut socket,
+                            "recovery-privacy",
+                            0,
+                            &reduced,
+                            &mut cold,
+                            LiveControlProjection {
+                                native: Default::default(),
+                                establishment_revision: Some(revision),
+                                rate_limit_park: None,
+                                original: &original,
+                            },
+                        )
+                        .await
+                    );
+                })
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        let public = receive_kind(&mut socket, "reduced_state").await;
+        drop(socket);
+        server.abort();
+        assert_eq!(
+            public["state"]["establishment_revision"],
+            serde_json::json!(revision)
+        );
+        assert!(public["state"].get("establishment_expected").is_none());
+        assert!(!public.to_string().contains("SENSITIVE_REVISION_"));
+        assert_eq!(public["state"]["connection_ready"], false);
+        assert!(public["state"]["host_prompt_intent"].is_null());
+    }
+    #[test]
+    fn quota_snapshot_never_claims_knowledge_at_a_different_frontier() {
+        use crate::acp::event_store::ControlKnowledge::{Indeterminate, Known};
+        for park in [
+            Known(None),
+            Known(Some(false)),
+            Known(Some(true)),
+            Indeterminate,
+        ] {
+            assert_eq!(projected_rate_limit_park(21, 20, park), None);
+            assert_eq!(projected_rate_limit_park(19, 20, park), None);
+        }
+        assert_eq!(projected_rate_limit_park(20, 20, Indeterminate), None);
+    }
+    #[tokio::test]
+    async fn quota_snapshots_ignore_history_and_follow_real_host_boundaries() {
+        use crate::acp::event_sender::EventMetadata;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let (mut socket, server) = connect_for_session(state.clone(), "s-1", "frames=0").await;
+        let initial = receive_kind(&mut socket, "reduced_state").await;
+        assert_eq!(initial["state"]["rate_limit_park"], "none");
+        receive_kind(&mut socket, "transcript_snapshot").await;
+        for (seq, event, host, expected) in [
+            (
+                1,
+                Event::Stopped {
+                    initiator: None,
+                    reason: "rate_limit_exhausted_retries".into(),
+                },
+                false,
+                "none",
+            ),
+            (
+                2,
+                Event::Stopped {
+                    initiator: None,
+                    reason: "rate_limited".into(),
+                },
+                false,
+                "none",
+            ),
+            (
+                3,
+                Event::Stopped {
+                    initiator: None,
+                    reason: "rate_limit_exhausted_retries".into(),
+                },
+                true,
+                "exhausted",
+            ),
+            (
+                4,
+                Event::Stopped {
+                    initiator: None,
+                    reason: "rate_limited".into(),
+                },
+                false,
+                "exhausted",
+            ),
+            (
+                5,
+                Event::UserPromptSent {
+                    merged_prompt_ids: Vec::new(),
+                    text: "new explicit input".into(),
+                    prompt_id: None,
+                    origin_plugin: None,
+                    origin_session: None,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                    attachments: Vec::new(),
+                    synthesized: false,
+                },
+                true,
+                "none",
+            ),
+        ] {
+            let metadata = if host {
+                EventMetadata::host(&event)
+            } else {
+                EventMetadata::history()
+            };
+            state
+                .acp_event_store
+                .record("s-1", seq, &event, &metadata)
+                .unwrap();
+            publish(
+                &state,
+                AcpBroadcastFrame::from_qualified(
+                    "s-1".into(),
+                    seq,
+                    Arc::new(event),
+                    &metadata,
+                    None,
+                    None,
+                    None,
+                ),
+            );
+            let snapshot = receive_kind(&mut socket, "reduced_state").await;
+            assert_eq!(snapshot["seq"], seq);
+            assert_eq!(snapshot["state"]["rate_limit_park"], expected);
+        }
+        state.shutdown.cancel();
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn contended_native_observation_requalifies_at_the_same_frontier_without_holding_guards()
+    {
+        use crate::server::managed::with_managed;
+        use futures_util::StreamExt;
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            None,
+            Loss,
+            Producer,
+            Incarnation,
+            Profile,
+        }
+        for (lifecycle_contention, registry_contention, change) in [
+            (false, true, Change::None),
+            (false, false, Change::None),
+            (true, false, Change::None),
+            (false, false, Change::Loss),
+            (true, false, Change::Loss),
+            (false, false, Change::Producer),
+            (true, false, Change::Incarnation),
+            (true, false, Change::Profile),
+        ] {
+            with_managed(|managed| {
+                Box::pin(async move {
+                    let live = crate::server::test_support::managed_control_session(
+                        managed,
+                        "contended-ws",
+                        "claude",
+                        None,
+                    )
+                    .await;
+                    let state = live.state.clone();
+                    let id = live.id().to_owned();
+                    let setup_submission = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        state.session_service.prompt_submission(&id),
+                    )
+                    .await
+                    .expect("actual creation releases prompt admission before lock contention");
+                    drop(setup_submission);
+                    let row = state
+                        .instances
+                        .read()
+                        .await
+                        .iter()
+                        .find(|row| row.id == id)
+                        .unwrap()
+                        .clone();
+                    let storage =
+                        Arc::new(crate::session::Storage::open_reference("test").unwrap());
+                    let original = state
+                        .acp_supervisor
+                        .current_native_availability(&id)
+                        .await
+                        .unwrap();
+                    assert!(
+                        !original.ready && original.unavailable.is_none(),
+                        "raw capture is not qualified availability"
+                    );
+                    let scope = original.scope.clone();
+                    let drain_pause = live.client.pause_drain().await;
+                    let frontier = state.acp_event_store.highest_seq(&id).unwrap();
+                    let native_requests = live.native.requests();
+                    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                    let (release, released) = std::sync::mpsc::channel();
+                    let held_lifecycle = original.lifecycle.clone();
+                    let held_scope = scope.clone();
+                    let held_id = id.clone();
+                    let blocker = tokio::task::spawn_blocking(move || {
+                        if lifecycle_contention {
+                            let _held = held_lifecycle.lock().unwrap();
+                            entered_tx.send(()).unwrap();
+                            released
+                                .recv_timeout(std::time::Duration::from_secs(10))
+                                .expect("qualification lock requires explicit release");
+                        } else if registry_contention {
+                            let _held =
+                                crate::process::worker_registry::acquire_registry_lock(&held_id)
+                                    .unwrap();
+                            entered_tx.send(()).unwrap();
+                            released
+                                .recv_timeout(std::time::Duration::from_secs(10))
+                                .expect("registry qualification requires explicit release");
+                        } else {
+                            let _held = held_scope.fence.lock_observation().unwrap();
+                            entered_tx.send(()).unwrap();
+                            released
+                                .recv_timeout(std::time::Duration::from_secs(10))
+                                .expect("qualification lock requires explicit release");
+                        }
+                    });
+                    entered.await.unwrap();
+                    let (mut socket, server) =
+                        connect_for_session(state.clone(), &id, "frames=0").await;
+                    let unknown = receive_kind(&mut socket, "reduced_state").await;
+                    assert_eq!(unknown["seq"], frontier);
+                    assert_eq!(
+                        unknown["state"]["connection_ready"], false,
+                        "{lifecycle_contention}/{change:?}"
+                    );
+                    assert!(unknown["state"]["connection_unavailable"].is_null());
+                    assert_eq!(unknown["state"]["prompt_wake_eligible"], false);
+                    assert!(
+                        state.instances.try_write().is_ok(),
+                        "instances must be free during qualification"
+                    );
+                    assert!(
+                        state.publication.try_write().is_ok(),
+                        "publication must be free during qualification"
+                    );
+                    assert!(state
+                        .session_service
+                        .try_prompt_submission(&id)
+                        .await
+                        .is_some());
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        state.acp_supervisor.current_native_availability(&id),
+                    )
+                    .await
+                    .expect("worker map stays free")
+                    .unwrap();
+                    let cache = state.session_service.acp_control_cache.clone();
+                    let cache_id = id.clone();
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::task::spawn_blocking(move || cache.native_metadata(&cache_id)),
+                    )
+                    .await
+                    .expect("cache slot stays free")
+                    .unwrap();
+                    if lifecycle_contention {
+                        assert!(
+                            scope
+                                .fence
+                                .try_lock_observation_matching(|_| true)
+                                .unwrap()
+                                .is_some(),
+                            "lifecycle contention must release native fence"
+                        );
+                    } else {
+                        assert!(
+                            original.lifecycle.try_lock().is_ok(),
+                            "native contention must release lifecycle"
+                        );
+                    }
+                    let mut expected_loss = None;
+                    match change {
+                        Change::None => {}
+                        Change::Loss => {
+                            live.native.close_stdout().await;
+                            let loss = tokio::time::timeout(Duration::from_secs(10), async {
+                                loop {
+                                    if let Some(loss) = live.client.connection_unavailable() {
+                                        break loss;
+                                    }
+                                    tokio::task::yield_now().await;
+                                }
+                            })
+                            .await
+                            .expect("real Native EOF becomes observable during qualification");
+                            assert_eq!(loss.source, crate::acp::state::AcpConnectionSource::Native);
+                            assert_eq!(
+                                loss.cause,
+                                crate::acp::state::AcpConnectionCause::StdoutEof
+                            );
+                            expected_loss = Some(loss);
+                        }
+                        Change::Producer => {
+                            state.acp_supervisor.test_respawn_worker(&id).await;
+                        }
+                        Change::Incarnation => {
+                            let created = row.created_at + crate::time::Duration::seconds(1);
+                            let disk = storage.clone();
+                            let disk_id = id.clone();
+                            tokio::task::spawn_blocking(move || {
+                                disk.update(|rows, _| {
+                                    rows.iter_mut()
+                                        .find(|row| row.id == disk_id)
+                                        .unwrap()
+                                        .created_at = created;
+                                    Ok(())
+                                })
+                            })
+                            .await
+                            .unwrap()
+                            .unwrap();
+                            state
+                                .instances
+                                .write()
+                                .await
+                                .iter_mut()
+                                .find(|row| row.id == id)
+                                .unwrap()
+                                .created_at = created;
+                        }
+                        Change::Profile => {
+                            let mut moved = row.clone();
+                            moved.source_profile = "superseded-profile".into();
+                            let disk = storage.clone();
+                            let disk_id = id.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::session::Storage::new_unwatched("superseded-profile")
+                                    .unwrap()
+                                    .update(|rows, _| {
+                                        rows.push(moved);
+                                        Ok(())
+                                    })
+                                    .unwrap();
+                                disk.update(|rows, _| {
+                                    rows.retain(|row| row.id != disk_id);
+                                    Ok(())
+                                })
+                                .unwrap();
+                            })
+                            .await
+                            .unwrap();
+                            state
+                                .instances
+                                .write()
+                                .await
+                                .iter_mut()
+                                .find(|row| row.id == id)
+                                .unwrap()
+                                .source_profile = "superseded-profile".into();
+                        }
+                    }
+                    // The physical side effect must happen inside the exclusion window,
+                    // not after a timed-out blocker silently let qualification finish.
+                    if lifecycle_contention {
+                        assert!(
+                            matches!(
+                                original.lifecycle.try_lock(),
+                                Err(std::sync::TryLockError::WouldBlock)
+                            ),
+                            "lifecycle exclusion must remain held until explicit release"
+                        );
+                    } else if registry_contention {
+                        assert!(
+                            crate::process::worker_registry::try_registry_lock(&id)
+                                .unwrap()
+                                .is_none(),
+                            "registry exclusion must remain held until explicit release"
+                        );
+                    } else if matches!(change, Change::None | Change::Loss) {
+                        assert!(
+                            scope
+                                .fence
+                                .try_lock_observation_matching(|_| true)
+                                .unwrap()
+                                .is_none(),
+                            "native exclusion must remain held until explicit release"
+                        );
+                    }
+                    release.send(()).unwrap();
+                    blocker.await.unwrap();
+                    // Only the connect snapshot's settlement counts. A later runtime
+                    // snapshot must not hide a failed qualification at this frontier.
+                    let settled = tokio::time::timeout(Duration::from_secs(10), async {
+                        let mut settled = None;
+                        loop {
+                            let message =
+                                socket.next().await.expect("socket remains open").unwrap();
+                            let tokio_tungstenite::tungstenite::Message::Text(text) = message
+                            else {
+                                continue;
+                            };
+                            let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                            match frame["kind"].as_str() {
+                                Some("reduced_state") => {
+                                    assert!(
+                                        settled.is_none(),
+                                        "connect must emit exactly one settled snapshot: {frame}"
+                                    );
+                                    settled = Some(frame);
+                                }
+                                Some("transcript_snapshot") => {
+                                    break settled
+                                        .expect("connect sends settlement before transcript");
+                                }
+                                _ => panic!("unexpected connect frame: {frame}"),
+                            }
+                        }
+                    })
+                    .await
+                    .expect("contended connect completes after explicit release");
+                    let current = state.acp_supervisor.current_native_availability(&id).await;
+                    let same_actor = current
+                        .as_ref()
+                        .is_some_and(|current| original.same_actor(current));
+                    assert_eq!(
+                        live.native.requests(),
+                        native_requests,
+                        "same-frontier qualification must issue no Native RPC"
+                    );
+                    assert_eq!(settled["seq"], frontier, "qualification needs no new event");
+                    assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), frontier);
+                    assert_eq!(settled["state"]["prompt_wake_eligible"], false);
+                    match change {
+                        Change::None => assert_eq!(settled["state"]["connection_ready"], true),
+                        Change::Loss => {
+                            assert_eq!(settled["state"]["connection_ready"], false);
+                            assert!(same_actor, "physical EOF must retain the original actor");
+                            assert_eq!(
+                                settled["state"]["connection_unavailable"],
+                                serde_json::json!(expected_loss),
+                                "qualification must report actual sticky Native loss; \
+                                 lifecycle_contention={lifecycle_contention}, \
+                                 same_actor={same_actor}, \
+                                 current_loss={:?}, snapshot={settled}",
+                                live.client.connection_unavailable()
+                            );
+                        }
+                        Change::Producer | Change::Incarnation | Change::Profile => {
+                            assert_eq!(settled["state"]["connection_ready"], false);
+                            assert!(settled["state"]["connection_unavailable"].is_null());
+                        }
+                    }
+                    drop(socket);
+                    server.abort();
+                    let _ = server.await;
+                    if matches!(change, Change::Incarnation | Change::Profile) {
+                        let disk = storage.clone();
+                        let restore = row.clone();
+                        let restore_id = id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if matches!(change, Change::Profile) {
+                                crate::session::Storage::open_reference("superseded-profile")
+                                    .unwrap()
+                                    .update(|rows, _| {
+                                        rows.retain(|row| row.id != restore_id);
+                                        Ok(())
+                                    })?;
+                            }
+                            disk.update(|rows, _| {
+                                rows.retain(|row| row.id != restore_id);
+                                rows.push(restore);
+                                Ok(())
+                            })
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        *state
+                            .instances
+                            .write()
+                            .await
+                            .iter_mut()
+                            .find(|row| row.id == id)
+                            .unwrap() = row;
+                    }
+                    drop(drain_pause);
+                })
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn physical_owner_replacement_during_native_wait_cannot_restore_old_ready() {
+        use crate::acp::supervisor::test_support::HeldAttachRunner;
+        use crate::process::worker_registry;
+        use crate::server::managed::with_managed;
+        with_managed(|managed| {
+            Box::pin(async move {
+                let mut live = crate::server::test_support::managed_control_session(
+                    managed,
+                    "physical-ws",
+                    "claude",
+                    None,
+                )
+                .await;
+                let state = live.state.clone();
+                let id = live.id().to_owned();
+                crate::session::set_unread_enabled(true);
+                let request = live.start_prompt("original actual turn").await;
+                live.finish_prompt(&request, None).await;
+                let current = state
+                    .acp_supervisor
+                    .current_native_availability(&id)
+                    .await
+                    .unwrap();
+                let owner = current.owner.unwrap();
+                let original_record = worker_registry::registry_lock_until(
+                    &id,
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                )
+                .await
+                .unwrap()
+                .record()
+                .unwrap()
+                .unwrap();
+                assert_eq!(Some(owner), live.client.connected_runner());
+                assert!(owner.birth_fingerprint.is_some());
+                assert!(
+                    state
+                        .session_service
+                        .native_control_projection(&id, None, 0)
+                        .await
+                        .ready
+                );
+                let drain_pause = live.client.pause_drain().await;
+                let frontier = state.acp_event_store.highest_seq(&id).unwrap();
+                let held_scope = current.scope.clone();
+                let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                let (release, released) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    let _held = held_scope.fence.lock_observation().unwrap();
+                    entered_tx.send(()).unwrap();
+                    let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+                });
+                entered.await.unwrap();
+                let (mut socket, server) =
+                    connect_for_session(state.clone(), &id, "frames=0").await;
+                let unknown = receive_kind(&mut socket, "reduced_state").await;
+                assert_eq!(unknown["seq"], frontier);
+                assert_eq!(unknown["state"]["connection_ready"], false);
+                let project = std::path::PathBuf::from(
+                    state
+                        .instances
+                        .read()
+                        .await
+                        .iter()
+                        .find(|row| row.id == id)
+                        .unwrap()
+                        .project_path
+                        .clone(),
+                );
+                // The replacement is a real physical sentinel, not a certified Native source.
+                // No attach or positive availability is requested from it.
+                let replacement =
+                    HeldAttachRunner::new(&id, &project, owner.generation, Some("test")).await;
+                assert_ne!(replacement.identity, owner);
+                assert_eq!(replacement.identity.generation, owner.generation);
+                assert!(worker_registry::is_record_live(&original_record));
+                assert!(worker_registry::is_record_live(&replacement.record));
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                let invalidated = receive_kind(&mut socket, "reduced_state").await;
+                assert_eq!(invalidated["seq"], frontier);
+                assert_eq!(invalidated["state"]["connection_ready"], false);
+                assert_eq!(invalidated["state"]["prompt_wake_eligible"], false);
+                assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), frontier);
+                assert!(state.acp_supervisor.current_lease(&id) == Some(current.lease.clone()));
+                assert!(
+                    worker_registry::is_record_live(&original_record),
+                    "projection never retires the original actor"
+                );
+                assert!(worker_registry::is_record_live(&replacement.record));
+                state
+                    .instances
+                    .write()
+                    .await
+                    .iter_mut()
+                    .find(|row| row.id == id)
+                    .unwrap()
+                    .status = crate::session::Status::Running;
+                assert_eq!(
+                    crate::server::acp_events::folded_sidebar_status(&state.session_service, &id)
+                        .await,
+                    None,
+                    "an older source outcome cannot qualify through a different physical actor"
+                );
+                crate::server::acp_events::seed_acp_statuses(state.clone())
+                    .await
+                    .await
+                    .unwrap();
+                let marked = crate::server::acp_events::recover_structured_unread_after_lag(
+                    &state.instances,
+                    &state.session_service,
+                    &state.instance_locks,
+                    state.file_watch.clone(),
+                    &state.status_tx,
+                    &state.retry_starting,
+                    &state.boot_seeds,
+                )
+                .await;
+                assert_eq!(marked, 0);
+                let row = state
+                    .instances
+                    .read()
+                    .await
+                    .iter()
+                    .find(|row| row.id == id)
+                    .unwrap()
+                    .clone();
+                assert_eq!(row.status, crate::session::Status::Running);
+                assert!(!row.unread);
+                drop(socket);
+                server.abort();
+                let _ = server.await;
+                drop(replacement);
+                worker_registry::save(&original_record).unwrap();
+                drop(drain_pause);
+            })
+        })
+        .await;
+    }
+
+    async fn request_native_attention(
+        live: &mut crate::server::test_support::ManagedControlSession,
+        question: bool,
+    ) {
+        live.native
+            .send(serde_json::json!({"jsonrpc":"2.0","id":"ws-permission",
+            "method":"session/request_permission","params":{"sessionId":live.sid,
+                "toolCall":{"toolCallId":"ws-tool","title":"Wait for user"},
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}))
+            .await;
+        if question {
+            live.native
+                .send(serde_json::json!({"jsonrpc":"2.0","id":"ws-question",
+                "method":"elicitation/create","params":{"sessionId":live.sid,"mode":"form",
+                    "message":"Pick","requestedSchema":{"type":"object","properties":{}}}}))
+                .await;
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut permission_seen = false;
+            let mut question_seen = !question;
+            while !permission_seen || !question_seen {
+                match live.client.next_event().await.unwrap() {
+                    Event::ApprovalRequested { .. } => permission_seen = true,
+                    Event::ElicitationRequested { .. } => question_seen = true,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("actual Native callbacks reach the durable event lane");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn current_loss_refreshes_the_same_frontier_and_retires_impossible_controls() {
+        use crate::server::managed::with_managed;
+        with_managed(|scope| {
+            Box::pin(async move {
+                let mut live = crate::server::test_support::managed_control_session(
+                    scope, "ws-loss", "claude", None,
+                )
+                .await;
+                let state = live.state.clone();
+                let id = live.id().to_owned();
+                let request = live.start_prompt("original").await;
+                request_native_attention(&mut live, true).await;
+                live.finish_prompt(&request, Some("request_failed")).await;
+                let frontier = state.acp_event_store.highest_seq(&id).unwrap();
+                let (mut socket, server) =
+                    connect_for_session(state.clone(), &id, "frames=0").await;
+                let initial = receive_kind(&mut socket, "reduced_state").await;
+                assert_eq!(initial["seq"], frontier);
+                assert_eq!(
+                    initial["state"]["connection_ready"], true,
+                    "actual Available survives an ordinary original request error"
+                );
+                assert_eq!(
+                    initial["state"]["pending_approvals"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    initial["state"]["pending_elicitations"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                receive_kind(&mut socket, "transcript_snapshot").await;
+                let drain_pause = live.client.pause_drain().await;
+                live.native.close_stdout().await;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while live.client.connection_unavailable().is_none() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("real Native EOF invalidates the installed connection");
+                state.runtime.publish(&state).await.unwrap();
+                let lost = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let frame = receive_kind(&mut socket, "reduced_state").await;
+                        if !frame["state"]["connection_unavailable"].is_null() {
+                            break frame;
+                        }
+                    }
+                })
+                .await
+                .expect("socket publishes qualified Native loss");
+                assert_eq!(
+                    lost["seq"], frontier,
+                    "qualification never fabricates a durable event"
+                );
+                assert_eq!(lost["state"]["connection_ready"], false);
+                assert_eq!(
+                    lost["state"]["connection_unavailable"]["cause"],
+                    "stdout_eof"
+                );
+                assert_eq!(lost["state"]["pending_approvals"], serde_json::json!([]));
+                assert_eq!(lost["state"]["pending_elicitations"], serde_json::json!([]));
+                assert_eq!(lost["state"]["turn_active"], false);
+                assert_eq!(
+                    state.acp_event_store.highest_seq(&id).unwrap(),
+                    frontier,
+                    "retiring controls synthesizes no human decisions"
+                );
+                drop(socket);
+                server.abort();
+                let _ = server.await;
+                drop(drain_pause);
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn actual_native_ready_survives_fence_contention_without_another_event_or_rpc() {
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentBlockReason};
+        use crate::server::managed::with_managed;
+        use futures_util::FutureExt as _;
+        with_managed(|managed| {
+            Box::pin(async move {
+                for uncertain_selection in [false, true] {
+                    let live = crate::server::test_support::managed_control_session(
+                        managed,
+                        if uncertain_selection {
+                            "websocket-uncertain-selection"
+                        } else {
+                            "websocket-final-ready"
+                        },
+                        "claude",
+                        None,
+                    )
+                    .await;
+                    let id = live.id().to_owned();
+                    let state = live.state.clone();
+                    let current = state
+                        .acp_supervisor
+                        .current_native_availability(&id)
+                        .await
+                        .unwrap();
+                    assert_eq!(current.owner, live.client.lease.spawned_runner());
+                    assert!(current.owner.unwrap().birth_fingerprint.is_some());
+                    let applied = live
+                        .client
+                        .actual()
+                        .establishment_projection()
+                        .and_then(|projection| projection.applied())
+                        .expect("actual Native result has a certified Applied postimage");
+                    assert_eq!(current.scope.context, applied.context);
+                    assert_eq!(current.scope.choice.as_deref(), Some(&applied.choice));
+                    let disk = crate::session::Storage::open_reference("test").unwrap();
+                    let preimage = disk
+                        .load_instances_complete()
+                        .unwrap()
+                        .into_iter()
+                        .find(|row| row.id == id)
+                        .unwrap();
+                    assert!(applied.matches(&preimage, &disk).unwrap());
+                    let preimage = serde_json::to_value(preimage).unwrap();
+                    let frontier = state.acp_event_store.highest_seq(&id).unwrap();
+                    let requests = live.native.requests();
+                    let mut events = state.acp_events_tx.subscribe();
+                    let scope = current.scope.clone();
+                    let held_id = id.clone();
+                    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                    let (release, released) = std::sync::mpsc::channel();
+                    let mut release = Some(release);
+                    let mut blocker = Some(tokio::task::spawn_blocking(move || {
+                        let _held = scope.fence.lock_observation().unwrap();
+                        entered_tx.send(()).unwrap();
+                        released
+                            .recv_timeout(std::time::Duration::from_secs(10))
+                            .unwrap();
+                        if uncertain_selection {
+                            let disk = crate::session::Storage::open_reference("test").unwrap();
+                            disk.update(|rows, _| {
+                                let row = rows.iter_mut().find(|row| row.id == held_id).unwrap();
+                                let selected = "different-uncertain-native".to_owned();
+                                row.acp_session_id = Some(selected.clone());
+                                row.resume_intent = crate::session::ResumeIntent::Use(selected);
+                                let attempt = row.arm_acp_establishment(&disk, None)?;
+                                row.acp_establishment = Some(AcpEstablishment::Blocked {
+                                    attempt: Box::new(attempt),
+                                    reason: EstablishmentBlockReason::OutcomeUnknown,
+                                });
+                                Ok(())
+                            })
+                            .unwrap();
+                        }
+                    }));
+                    let mut servers = Vec::new();
+                    let checked = std::panic::AssertUnwindSafe(async {
+                        entered.await.unwrap();
+                        let (mut socket, server) =
+                            connect_for_session(state.clone(), &id, "frames=0").await;
+                        servers.push(server);
+                        let fenced = receive_kind(&mut socket, "reduced_state").await;
+                        assert_eq!(fenced["seq"], frontier);
+                        assert_eq!(fenced["state"]["connection_ready"], false);
+                        assert!(fenced["state"]["connection_unavailable"].is_null());
+                        assert_eq!(fenced["state"]["prompt_wake_eligible"], false);
+                        let captured = state
+                            .acp_supervisor
+                            .current_native_availability(&id)
+                            .await
+                            .expect("physical contention must retain the actual actor");
+                        assert!(current.same_actor(&captured));
+                        assert!(state.instances.try_write().is_ok());
+                        assert!(state.publication.try_write().is_ok());
+                        assert!(current.lifecycle.try_lock().is_ok());
+                        release.take().unwrap().send(()).unwrap();
+                        blocker.take().unwrap().await.unwrap();
+                        let settled = receive_kind(&mut socket, "reduced_state").await;
+                        assert_eq!(settled["seq"], frontier);
+                        assert_eq!(
+                            settled["state"]["connection_ready"], !uncertain_selection,
+                            "only the frozen actual selection may regain Ready"
+                        );
+                        assert!(settled["state"]["connection_unavailable"].is_null());
+                        assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), frontier);
+                        assert_eq!(live.native.requests(), requests);
+                        assert!(matches!(
+                            events.try_recv(),
+                            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                        ));
+                        if uncertain_selection {
+                            let (mut fresh, fresh_server) =
+                                connect_for_session(state.clone(), &id, "frames=0").await;
+                            servers.push(fresh_server);
+                            let snapshot = receive_kind(&mut fresh, "reduced_state").await;
+                            assert_eq!(snapshot["seq"], frontier);
+                            assert_eq!(snapshot["state"]["connection_ready"], false);
+                            assert!(live.client.actual().connection_ready());
+                            assert_eq!(live.native.requests(), requests);
+                            drop(fresh);
+                        }
+                        drop(socket);
+                    })
+                    .catch_unwind()
+                    .await;
+                    // Settle the fault producer before restoring its certified preimage,
+                    // including when a contention assertion failed before releasing it.
+                    if let Some(release) = release.take() {
+                        let _ = release.send(());
+                    }
+                    if let Some(blocker) = blocker.take() {
+                        let _ = blocker.await;
+                    }
+                    for server in servers {
+                        server.abort();
+                        let _ = server.await;
+                    }
+                    if uncertain_selection {
+                        // The deliberately inconsistent authority cannot pass Storage's
+                        // validated read. Repair only the three fields this case changed.
+                        {
+                            let _transition = disk.acquire_write_transition().unwrap();
+                            let _storage = crate::session::acquire_storage_flock(
+                                disk.sessions_path().parent().unwrap(),
+                                crate::session::STORAGE_LOCK_FILENAME,
+                            )
+                            .unwrap();
+                            let mut rows: serde_json::Value = serde_json::from_slice(
+                                &std::fs::read(disk.sessions_path()).unwrap(),
+                            )
+                            .unwrap();
+                            let row = rows
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|row| row["id"].as_str() == Some(id.as_str()))
+                                .unwrap()
+                                .as_object_mut()
+                                .unwrap();
+                            for field in ["acp_session_id", "resume_intent", "acp_establishment"] {
+                                match preimage.get(field) {
+                                    Some(value) => {
+                                        row.insert(field.to_owned(), value.clone());
+                                    }
+                                    None => {
+                                        row.remove(field);
+                                    }
+                                }
+                            }
+                            crate::session::atomic_write(
+                                disk.sessions_path(),
+                                &serde_json::to_vec_pretty(&rows).unwrap(),
+                            )
+                            .unwrap();
+                        }
+                        // Re-read repaired disk through the real canonical health commit.
+                        crate::server::test_support::accept_runtime_read_cache_for_test(&state)
+                            .await;
+                    }
+                    if let Err(panic) = checked {
+                        std::panic::resume_unwind(panic);
+                    }
+                }
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn native_loss_refuses_input_without_erasing_retained_control_history() {
+        use crate::acp::event_store::ControlKnowledge::Known;
+        use crate::server::managed::with_managed;
+        with_managed(|scope| {
+            Box::pin(async move {
+                let mut live = crate::server::test_support::managed_control_session(
+                    scope,
+                    "websocket-native-loss",
+                    "claude",
+                    None,
+                )
+                .await;
+                let id = live.id().to_owned();
+                let _request = live.start_prompt("original retained work").await;
+                let before = live.state.acp_event_store.highest_seq(&id).unwrap();
+                let budget = live
+                    .state
+                    .acp_event_store
+                    .rate_limit_redelivery_streak(&id)
+                    .unwrap();
+                assert_eq!(
+                    live.state.acp_event_store.has_in_flight_turn(&id).unwrap(),
+                    Known(true)
+                );
+                let requests = live.native.requests();
+                live.client.actual().test_observe_native_loss();
+                // Admission uses the same real client as websocket projection; no fake Ready or row is installed.
+                let response = crate::server::api::acp_prompt(
+                    axum::extract::State(live.state.clone()),
+                    axum::extract::Path(id.clone()),
+                    axum::http::HeaderMap::new(),
+                    Ok(axum::Json(
+                        serde_json::from_value(serde_json::json!({
+                            "text":"must not be delivered","prompt_id":"blocked",
+                        }))
+                        .unwrap(),
+                    )),
+                )
+                .await
+                .into_response();
+                assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+                assert_eq!(live.state.acp_event_store.highest_seq(&id).unwrap(), before);
+                assert_eq!(
+                    live.state
+                        .acp_event_store
+                        .rate_limit_redelivery_streak(&id)
+                        .unwrap(),
+                    budget
+                );
+                assert_eq!(
+                    live.state.acp_event_store.has_in_flight_turn(&id).unwrap(),
+                    Known(true)
+                );
+                assert!(live
+                    .state
+                    .instances
+                    .read()
+                    .await
+                    .iter()
+                    .find(|row| row.id == id)
+                    .unwrap()
+                    .queued_prompts
+                    .is_empty());
+                assert_eq!(live.native.requests(), requests);
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn control_fold_skips_events_the_drain_already_applied() {
+        use crate::server::managed::with_managed;
+        with_managed(|scope| {
+            Box::pin(async move {
+                let mut live = crate::server::test_support::managed_control_session(
+                    scope,
+                    "ws-overlap",
+                    "claude",
+                    None,
+                )
+                .await;
+                let state = live.state.clone();
+                let id = live.id().to_owned();
+                let mut publications = live.client.subscribe_publications();
+                live.start_prompt("ask permission").await;
+                request_native_attention(&mut live, false).await;
+                let frame = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let frame = publications.recv().await.unwrap();
+                        if frame.session_id == id
+                            && matches!(frame.event.as_ref(), Event::ApprovalRequested { .. })
+                        {
+                            return frame;
+                        }
+                    }
+                })
+                .await
+                .expect("capture the genuine published callback before replay overlap");
+                let frontier = state.acp_event_store.highest_seq(&id).unwrap();
+                let (mut socket, server) =
+                    connect_for_session(state.clone(), &id, "frames=0").await;
+                let initial = receive_kind(&mut socket, "reduced_state").await;
+                assert_eq!(
+                    initial["state"]["pending_approvals"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                receive_kind(&mut socket, "transcript_snapshot").await;
+                publish(&state, frame);
+                let repeated = receive_kind(&mut socket, "reduced_state").await;
+                assert_eq!(repeated["seq"], frontier);
+                assert_eq!(
+                    repeated["state"]["pending_approvals"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1,
+                    "drain/replay overlap cannot duplicate the actual Native request"
+                );
+                drop(socket);
+                server.abort();
+                let _ = server.await;
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn chunks_send_no_reduced_state_but_control_events_do() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let (mut socket, server) = connect_for_session(state.clone(), "s-1", "frames=0").await;
+        receive_kind(&mut socket, "reduced_state").await;
+        receive_kind(&mut socket, "transcript_snapshot").await;
+        for (seq, event) in [
+            (
+                1,
+                Event::AgentMessageChunk {
+                    text: "hi".into(),
+                    message_id: None,
+                },
+            ),
+            (2, Event::ThinkingStarted),
+        ] {
+            publish(
+                &state,
+                AcpBroadcastFrame::from_qualified(
+                    "s-1".into(),
+                    seq,
+                    Arc::new(event),
+                    &crate::acp::event_sender::EventMetadata::history(),
+                    None,
+                    None,
+                    None,
+                ),
+            );
+            let frame = next_text_frame(&mut socket).await;
+            let expected = if seq == 1 {
+                "transcript_delta"
+            } else {
+                "reduced_state"
+            };
+            assert_eq!(frame["kind"], expected, "frame after seq {seq}");
+            assert_eq!(frame["seq"], seq);
+        }
+        state.shutdown.cancel();
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+    #[tokio::test]
+    async fn lagged_broadcast_restores_a_missed_plan_update() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        {
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            let plan = |version, status| Event::PlanUpdated {
+                plan: crate::acp::state::Plan {
+                    plan_id: "lagged-plan".into(),
+                    version,
+                    steps: vec![crate::acp::state::PlanStep {
+                        id: "step".into(),
+                        title: "work".into(),
+                        detail: None,
+                        status,
+                    }],
+                },
+            };
+            state
+                .acp_event_store
+                .record(
+                    "s-1",
+                    1,
+                    &plan(1, crate::acp::state::PlanStepStatus::Pending),
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
+            let (mut socket, server) = connect_test_socket(state.clone()).await;
+            let initial = receive_kind(&mut socket, "reduced_state").await;
+            assert_eq!(
+                initial["state"]["current_plan"]["steps"][0]["status"],
+                "Pending"
+            );
+            receive_kind(&mut socket, "transcript_snapshot").await;
+            // No await in this burst: the current-thread receiver cannot drain its eight slots.
+            for seq in 2..=17 {
+                let event = if seq == 2 {
+                    plan(2, crate::acp::state::PlanStepStatus::Done)
+                } else {
+                    Event::ThinkingEnded
+                };
+                state
+                    .acp_event_store
+                    .record(
+                        "s-1",
+                        seq,
+                        &event,
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    )
+                    .unwrap();
+                publish(
+                    &state,
+                    AcpBroadcastFrame::from_qualified(
+                        "s-1".into(),
+                        seq,
+                        Arc::new(event),
+                        &crate::acp::event_sender::EventMetadata::history(),
+                        None,
+                        None,
+                        None,
+                    ),
+                );
+            }
+            let gap = receive_kind(&mut socket, "lagged").await;
+            assert_eq!(gap["skipped"], 8);
+            let rebuilt = receive_kind(&mut socket, "reduced_state").await;
+            assert_eq!(rebuilt["seq"], 17);
+            assert_eq!(
+                rebuilt["state"]["current_plan"]["steps"][0]["status"], "Done",
+                "the missed plan update must be recovered from durable history"
+            );
+            state.shutdown.cancel();
+            drop(socket);
+            server.abort();
+            let _ = server.await;
+        }
+    }
+    // Reconnect cursors restrict transcript replay, not pending control state.
+    #[test]
+    fn connect_fold_covers_all_history_while_frames_stay_scoped_to_since() {
+        let approval = crate::acp::approvals::Approval {
+            nonce: crate::acp::approvals::Nonce("n-1".into()),
+            tool_call: crate::acp::state::ToolCall {
+                prompt: None,
+                id: "t-1".into(),
+                name: "Edit".into(),
+                kind: "edit".into(),
+                args_preview: "{}".into(),
+                started_at: crate::time::Timestamp::now(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                tool_presentation: None,
+                diffs: Vec::new(),
+            },
+            destructive: false,
+            options: Vec::new(),
+            choice: false,
+            plan: None,
+            requested_at: crate::time::Timestamp::now(),
+            resolved: None,
+        };
+        let row = |seq, event| crate::acp::event_store::StoredEvent {
+            seq,
+            event: Arc::new(event),
+            metadata: crate::acp::event_sender::EventMetadata {
+                scope: crate::acp::event_sender::EventScope::SessionCurrent,
+                ..crate::acp::event_sender::EventMetadata::history()
+            },
+        };
+        let history = vec![
+            row(
+                1,
+                Event::AvailableCommandsUpdated {
+                    commands: vec![crate::acp::state::AvailableCommand {
+                        name: "review".into(),
+                        description: "Review".into(),
+                        accepts_input: false,
+                        input_hint: None,
+                    }],
+                },
+            ),
+            row(
+                2,
+                Event::ModesAvailable {
+                    current_mode_id: "plan".into(),
+                    modes: vec![crate::acp::state::ModeInfo {
+                        id: "plan".into(),
+                        name: "Plan".into(),
+                        description: None,
+                    }],
+                },
+            ),
+            row(3, Event::ApprovalRequested { approval }),
+            row(
+                4,
+                Event::AgentMessageChunk {
+                    text: "hello".into(),
+                    message_id: None,
+                },
+            ),
+        ];
+
+        // A reconnect: the client already has everything through seq 4.
+        let mut reduced =
+            AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        let mut transcript = TranscriptModel::new();
+        let mut cold = ColdFieldCache::default();
+        let mut folds = ConnectionFolds {
+            reduced: &mut reduced,
+            transcript: &mut transcript,
+            cold: &mut cold,
+            last_applied_seq: 0,
+        };
+        let forwarded = fold_connect_history(
+            history.clone(),
+            &Default::default(),
+            4,
+            4,
+            &mut folds,
+            |_| true,
+        )
+        .unwrap();
+
+        assert!(forwarded.is_empty(), "nothing new to forward");
+        assert_eq!(folds.last_applied_seq, 4);
+        assert!(
+            folds.transcript.rows().is_empty(),
+            "transcript stays scoped to since; the client holds those rows"
+        );
+        // The control state is whole-session regardless of the cursor.
+        let reduced = &folds.reduced;
+        assert_eq!(reduced.available_commands[0].name, "review");
+        assert_eq!(reduced.available_modes.len(), 1, "mode picker survives");
+        assert_eq!(reduced.current_mode_id.as_deref(), Some("plan"));
+        assert_eq!(reduced.pending_approvals[0].nonce.0, "n-1");
+
+        // A cold connect gets the same control state plus every row.
+        let mut cold_state =
+            AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        let mut cold_transcript = TranscriptModel::new();
+        let mut cold_cache = ColdFieldCache::default();
+        let mut cold_folds = ConnectionFolds {
+            reduced: &mut cold_state,
+            transcript: &mut cold_transcript,
+            cold: &mut cold_cache,
+            last_applied_seq: 0,
+        };
+        let forwarded =
+            fold_connect_history(history, &Default::default(), 0, 0, &mut cold_folds, |_| {
+                true
+            })
+            .unwrap();
+        assert_eq!(forwarded.len(), 4);
+        assert!(!cold_folds.transcript.rows().is_empty());
+        assert_eq!(cold_folds.reduced.available_commands.len(), 1);
+        assert_eq!(cold_folds.reduced.pending_approvals.len(), 1);
+    }
+
+    #[test]
+    fn retained_notice_keeps_its_dismissal_identity_after_reconnect() {
+        let directory = tempfile::tempdir().unwrap();
+        let id = "notice-retention";
+        let store = crate::acp::event_store::EventStore::open(
+            &directory.path().join("events.db"),
+            2,
+            Default::default(),
+        )
+        .unwrap();
+        store
+            .record(
+                id,
+                1,
+                &Event::AvailableCommandsUpdated {
+                    commands: Vec::new(),
+                },
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
+        for seq in 2..=4 {
+            store
+                .record(
+                    id,
+                    seq,
+                    &Event::AgentMessageChunk {
+                        text: "output".into(),
+                        message_id: None,
+                    },
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
+        }
+        store
+            .record(
+                id,
+                5,
+                &Event::SessionNotice {
+                    key: None,
+                    severity: "warning".into(),
+                    title: "Model fallback".into(),
+                    description: None,
+                },
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
+        let retained = store.replay_from(id, 0).unwrap();
+        assert_eq!(
+            retained.iter().map(|stored| stored.seq).collect::<Vec<_>>(),
+            [1, 4, 5]
+        );
+        let mut reduced = AcpState::new(AcpSessionId(id.into()), AgentName("claude".into()), None);
+        let mut transcript = TranscriptModel::new();
+        let mut cold = ColdFieldCache::default();
+        let mut folds = ConnectionFolds {
+            reduced: &mut reduced,
+            transcript: &mut transcript,
+            cold: &mut cold,
+            last_applied_seq: 0,
+        };
+        fold_connect_history(retained, &Default::default(), 5, 5, &mut folds, |_| true).unwrap();
+        assert_eq!(folds.reduced.session_notices[0].id, "notice-5");
+    }
+
+    /// A reconnect between two agent messages still marks the new one, since
+    /// the skipped history says which message the client already holds.
+    #[test]
+    fn reconnect_fold_marks_a_message_that_follows_the_cursor() {
+        let chunk = |text: &str, id: &str| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: Some(id.into()),
+        };
+        let history = vec![
+            crate::acp::event_store::StoredEvent {
+                seq: 1,
+                event: Arc::new(chunk("for #4656.", "m-a")),
+                metadata: crate::acp::event_sender::EventMetadata::history(),
+            },
+            crate::acp::event_store::StoredEvent {
+                seq: 2,
+                event: Arc::new(chunk("", "m-b")),
+                metadata: crate::acp::event_sender::EventMetadata::history(),
+            },
+        ];
+        let mut reduced =
+            AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        let mut transcript = TranscriptModel::new();
+        let mut cold = ColdFieldCache::default();
+        let mut folds = ConnectionFolds {
+            reduced: &mut reduced,
+            transcript: &mut transcript,
+            cold: &mut cold,
+            last_applied_seq: 0,
+        };
+        fold_connect_history(history, &Default::default(), 1, 1, &mut folds, |_| true).unwrap();
+        let rows = folds.transcript.rows();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].message_start);
+    }
+
+    #[test]
+    fn reconnect_prefix_preserves_partial_output_across_a_correlated_stop() {
+        use crate::acp::establishment::NativeOperationCorrelation;
+        use crate::acp::event_sender::EventMetadata;
+        use crate::acp::protocol::{AcpOperationMetadata, AcpOriginalRequestResult};
+        use crate::acp::state::ToolCall;
+        use crate::acp::transcript::TranscriptRowKind;
+        let at = crate::time::Timestamp::now();
+        let history = [
+            (
+                Event::ToolCallStarted {
+                    tool_call: ToolCall {
+                        id: "native-tool".into(),
+                        name: "Deploy".into(),
+                        kind: "other".into(),
+                        args_preview: "{}".into(),
+                        prompt: None,
+                        started_at: at,
+                        parent_tool_call_id: None,
+                        memory_recall: None,
+                        tool_presentation: Some(crate::acp::state::ToolPresentation {
+                            label: Some("Deploy service".into()),
+                            ..Default::default()
+                        }),
+                        diffs: Vec::new(),
+                    },
+                },
+                EventMetadata::history(),
+            ),
+            (
+                Event::ToolCallContent {
+                    tool_call_id: "native-tool".into(),
+                    content: "partial native output".into(),
+                },
+                EventMetadata::history(),
+            ),
+            (
+                Event::Stopped {
+                    initiator: None,
+                    reason: "prompt_failed".into(),
+                },
+                EventMetadata {
+                    operation: Some(AcpOperationMetadata {
+                        correlation: NativeOperationCorrelation::new(None),
+                        outcome: Some(AcpOriginalRequestResult::Failed),
+                    }),
+                    ..EventMetadata::history()
+                },
+            ),
+            (
+                Event::ToolCallCompleted {
+                    tool_call_id: "native-tool".into(),
+                    content: String::new(),
+                    is_error: false,
+                    output: Vec::new(),
+                    completed_at: at,
+                    async_subagent: false,
+                },
+                EventMetadata::history(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(
+            |(index, (event, metadata))| crate::acp::event_store::StoredEvent {
+                seq: index as u64 + 1,
+                event: Arc::new(event),
+                metadata,
+            },
+        )
+        .collect::<Vec<_>>();
+        for since in 0..=3 {
+            let mut reduced =
+                AcpState::new(AcpSessionId("s".into()), AgentName("claude".into()), None);
+            let mut transcript = TranscriptModel::new();
+            let mut cold = ColdFieldCache::default();
+            let mut folds = ConnectionFolds {
+                reduced: &mut reduced,
+                transcript: &mut transcript,
+                cold: &mut cold,
+                last_applied_seq: 0,
+            };
+            let forwarded = fold_connect_history(
+                history.clone(),
+                &Default::default(),
+                since,
+                since,
+                &mut folds,
+                |_| true,
+            )
+            .unwrap();
+            assert!(forwarded.iter().all(|stored| stored.seq > since));
+            let completed: Vec<_> = folds
+                .transcript
+                .rows()
+                .iter()
+                .filter(|row| row.kind == TranscriptRowKind::ToolComplete)
+                .collect();
+            assert_eq!(completed.len(), 1, "cursor {since}");
+            assert_eq!(completed[0].text, "partial native output", "cursor {since}");
+            let presentation = folds
+                .transcript
+                .rows()
+                .iter()
+                .find_map(|row| row.tool.as_ref())
+                .and_then(|tool| tool.tool_presentation.as_ref())
+                .and_then(|hint| hint.label.as_deref());
+            assert_eq!(presentation, (since == 0).then_some("Deploy service"));
+            assert!(folds.reduced.in_flight_tool.is_none());
+            assert!(folds
+                .transcript
+                .rows()
+                .iter()
+                .all(|row| row.kind != TranscriptRowKind::ToolStopped));
+            let original = folds.transcript.rows().to_vec();
+            for stored in &history {
+                assert!(
+                    folds
+                        .transcript
+                        .apply_scoped_event(stored.seq, &stored.event, &stored.metadata,)
+                        .is_empty(),
+                    "overlap must not reapply lifecycle"
+                );
+            }
+            assert_eq!(folds.transcript.rows(), original.as_slice());
+        }
+    }
+
+    #[test]
+    fn cursor_bootstrap_keeps_prefix_tools_for_stored_and_live_terminals() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        use crate::acp::state::ToolCall;
+        use crate::acp::transcript::{TranscriptDelta, TranscriptRowKind};
+        let at = crate::time::Timestamp::now();
+        let started = |id: &str| Event::ToolCallStarted {
+            tool_call: ToolCall {
+                prompt: None,
+                id: id.into(),
+                name: id.into(),
+                kind: "read".into(),
+                args_preview: String::new(),
+                started_at: at,
+                parent_tool_call_id: None,
+                memory_recall: None,
+                tool_presentation: None,
+                diffs: Vec::new(),
+            },
+        };
+        let prefix = vec![
+            (1, prompt("run")),
+            (2, started("finished")),
+            (
+                3,
+                Event::ToolCallCompleted {
+                    tool_call_id: "finished".into(),
+                    is_error: false,
+                    content: "done".into(),
+                    output: Vec::new(),
+                    completed_at: at,
+                    async_subagent: false,
+                },
+            ),
+            (4, started("open")),
+            (
+                5,
+                Event::ToolCallContent {
+                    tool_call_id: "open".into(),
+                    content: "old".into(),
+                },
+            ),
+            (
+                6,
+                Event::ToolCallContent {
+                    tool_call_id: "open".into(),
+                    content: "prefix output".into(),
+                },
+            ),
+        ];
+        let suffix = [
+            (
+                7,
+                Event::ToolCallContent {
+                    tool_call_id: "open".into(),
+                    content: "latest output".into(),
+                },
+            ),
+            (8, stopped("cancelled")),
+        ];
+        for stored_terminal in [false, true] {
+            let mut reduced =
+                AcpState::new(AcpSessionId("s".into()), AgentName("claude".into()), None);
+            let mut transcript = TranscriptModel::new();
+            let mut cold = ColdFieldCache::default();
+            let mut folds = ConnectionFolds {
+                reduced: &mut reduced,
+                transcript: &mut transcript,
+                cold: &mut cold,
+                last_applied_seq: 0,
+            };
+            let mut history = prefix.clone();
+            if stored_terminal {
+                history.extend(suffix.clone());
+            }
+            let history = history
+                .into_iter()
+                .map(|(seq, event)| crate::acp::event_store::StoredEvent {
+                    seq,
+                    event: Arc::new(event),
+                    metadata: crate::acp::event_sender::EventMetadata::history(),
+                })
+                .collect();
+            let forwarded =
+                fold_connect_history(history, &Default::default(), 6, 6, &mut folds, |_| true)
+                    .unwrap();
+            assert_eq!(
+                forwarded
+                    .iter()
+                    .map(|stored| stored.seq)
+                    .collect::<Vec<_>>(),
+                if stored_terminal { vec![7, 8] } else { vec![] }
+            );
+            if !stored_terminal {
+                assert!(
+                    folds.transcript.rows().is_empty(),
+                    "connect snapshot omits prefix rows"
+                );
+                let deltas: Vec<_> = suffix
+                    .iter()
+                    .flat_map(|(seq, event)| {
+                        folds.transcript.apply_scoped_event(
+                            *seq,
+                            event,
+                            &crate::acp::event_sender::EventMetadata::history(),
+                        )
+                    })
+                    .collect();
+                assert!(matches!(deltas.as_slice(), [TranscriptDelta::Append(row)]
+                    if row.kind == TranscriptRowKind::ToolStopped));
+            }
+            let rows = folds.transcript.rows();
+            assert_eq!(rows.len(), 1, "only the post-cursor terminal is rendered");
+            assert_eq!(rows[0].kind, TranscriptRowKind::ToolStopped);
+            assert_eq!(rows[0].tool_call_id.as_deref(), Some("open"));
+            assert_eq!(rows[0].group_id, "tool-open");
+            assert_eq!(rows[0].text, "latest output");
+            let ended_at = rows[0].at;
+            for (seq, event) in &suffix {
+                assert!(
+                    folds
+                        .transcript
+                        .apply_scoped_event(
+                            *seq,
+                            event,
+                            &crate::acp::event_sender::EventMetadata::history()
+                        )
+                        .is_empty(),
+                    "overlapping replay"
+                );
+            }
+            assert!(folds
+                .transcript
+                .apply_scoped_event(
+                    9,
+                    &stopped("prompt_complete"),
+                    &crate::acp::event_sender::EventMetadata::history()
+                )
+                .is_empty());
+            assert_eq!(
+                folds.transcript.rows()[0].at,
+                ended_at,
+                "terminal timestamp stays fixed"
+            );
+        }
+    }
     #[test]
     fn a_settled_requests_clear_never_closes_the_next_requests_notify() {
         for id in [0, 1, 41] {
@@ -1480,11 +3630,25 @@ mod tests {
         let sink = crate::acp::supervisor::ChannelSink::new(
             state.acp_events_tx.clone(),
             Arc::clone(&state.acp_event_store),
-            Arc::clone(&state.acp_control_cache),
         );
         let record = |seq: u64, event: Event| {
+            use crate::acp::event_sender::AcpEventData;
+            let data = match event {
+                Event::UserPromptSent { .. } | Event::Stopped { .. } => {
+                    AcpEventData::from_host(event)
+                }
+                _ => {
+                    let mut data = AcpEventData::from_history(event);
+                    data.metadata = EventMetadata {
+                        operation: matches!(data.event.as_ref(), Event::ThinkingStarted)
+                            .then(fixture_operation),
+                        ..replay_fixture_metadata()
+                    };
+                    data
+                }
+            };
             assert!(
-                sink.publish_persisted("s-fold", seq, &event),
+                sink.publish_persisted("s-fold", seq, &data),
                 "publish must reach the event store"
             );
         };
@@ -1512,8 +3676,13 @@ mod tests {
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         );
-        let folded = state.session_service.fold_control_state("s-fold").await;
-        assert!(folded.turn_active, "the prompt opened a turn");
+        record(3, Event::ThinkingStarted);
+        let folded = state
+            .session_service
+            .fold_control_state("s-fold")
+            .await
+            .unwrap();
+        assert!(folded.turn_active, "the admitted prompt opened a turn");
         assert!(folded.steering, "capabilities survive the fold");
         assert!(!folded.cancelling);
         assert_eq!(
@@ -1531,12 +3700,16 @@ mod tests {
         // A pending cancel flips the same live turn to "park", which is the
         // gate that keeps Stop-then-type from restarting the runner (#1727).
         record(
-            3,
+            4,
             Event::CancelRequested {
                 escalates_at: crate::time::Timestamp::now(),
             },
         );
-        let folded = state.session_service.fold_control_state("s-fold").await;
+        let folded = state
+            .session_service
+            .fold_control_state("s-fold")
+            .await
+            .unwrap();
         assert!(folded.cancelling);
         assert_eq!(
             crate::acp::dispatch::decide(
@@ -1554,13 +3727,17 @@ mod tests {
 
         // Turn end reopens the send path.
         record(
-            4,
+            5,
             Event::Stopped {
                 reason: "cancelled".into(),
                 initiator: None,
             },
         );
-        let folded = state.session_service.fold_control_state("s-fold").await;
+        let folded = state
+            .session_service
+            .fold_control_state("s-fold")
+            .await
+            .unwrap();
         assert!(!folded.turn_active, "Stopped closed the turn");
         assert!(!folded.cancelling, "and cleared the pending cancel");
         assert_eq!(
@@ -1578,7 +3755,11 @@ mod tests {
         // An unknown session folds to a default (idle) state rather than
         // erroring, so a prompt for a session the daemon has not seen is not
         // parked forever on a phantom turn.
-        let unknown = state.session_service.fold_control_state("s-missing").await;
+        let unknown = state
+            .session_service
+            .fold_control_state("s-missing")
+            .await
+            .unwrap();
         assert!(!unknown.turn_active);
     }
 
@@ -1604,6 +3785,13 @@ mod tests {
         state: Arc<AppState>,
         query: &str,
     ) -> (TestSocket, tokio::task::JoinHandle<()>) {
+        connect_for_session(state, "s-1", query).await
+    }
+    async fn connect_for_session(
+        state: Arc<AppState>,
+        session_id: &str,
+        query: &str,
+    ) -> (TestSocket, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = axum::Router::new()
@@ -1613,7 +3801,7 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         let (socket, _) = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/s-1?{query}&protocol={RUNTIME_PROTOCOL_VERSION}"
+            "ws://{addr}/{session_id}?{query}&protocol={RUNTIME_PROTOCOL_VERSION}"
         ))
         .await
         .unwrap();
@@ -1660,10 +3848,22 @@ mod tests {
         ] {
             let state = state_with_store(EventStore::temporary_for_test(1).unwrap());
             let store = &state.acp_event_store;
+            let mut commands = None;
             let identity = if !matches!(history, History::Ended) {
                 let supervisor = &state.acp_supervisor;
-                supervisor.test_insert_worker_prompt_recording(id).await;
-                let generation = supervisor.running_lease(id).unwrap().epoch();
+                let mut row = crate::session::Instance::new("turn replay", "/tmp");
+                row.id = id.to_owned();
+                row.source_profile = "default".into();
+                row.view = crate::session::View::Structured;
+                crate::server::test_support::seed_applied_acp_selection_for_test(&mut row);
+                state.instances.write().await.push(row.clone());
+                crate::server::test_support::seed_native_rows_for_test(&state).await;
+                commands = Some(
+                    supervisor
+                        .test_insert_native_worker_cmd_recording(&row)
+                        .await,
+                );
+                let generation = supervisor.test_current_lease(id).unwrap().epoch();
                 let turns = supervisor.test_turns(id).await;
                 turns.set_generation(generation);
                 let identity = turns.begin_for_test();
@@ -1684,6 +3884,7 @@ mod tests {
                             generation: identity.generation,
                             ordinal: identity.ordinal.saturating_sub(1),
                         },
+                        &replay_fixture_metadata(),
                     )
                     .unwrap();
                 2
@@ -1698,22 +3899,38 @@ mod tests {
                         generation: identity.generation,
                         ordinal: identity.ordinal,
                     },
+                    &replay_fixture_metadata(),
                 )
                 .unwrap();
             match history {
-                History::Running => store
-                    .record(id, start_seq + 1, &Event::ThinkingStarted)
-                    .unwrap(),
-                History::Ended | History::LateStop => {
+                History::Running => {
                     store
-                        .record(id, start_seq + 1, &stopped("end_turn"))
+                        .record(
+                            id,
+                            start_seq + 1,
+                            &Event::ThinkingStarted,
+                            &replay_fixture_metadata(),
+                        )
                         .unwrap();
+                }
+                History::Ended | History::LateStop => {
+                    let (event, metadata) = if matches!(history, History::Ended) {
+                        let event = stopped("user_stopped");
+                        let metadata = EventMetadata::host(&event);
+                        (event, metadata)
+                    } else {
+                        (stopped("end_turn"), EventMetadata::history())
+                    };
+                    store.record(id, start_seq + 1, &event, &metadata).unwrap();
                 }
                 History::Forced => {
                     state
                         .acp_supervisor
                         .hydrate_seqs([(id.to_string(), start_seq)]);
                     state.acp_supervisor.force_end_turn(id).await;
+                    state.acp_supervisor.test_flush_worker_commands(id).await;
+                    assert_eq!(*commands.unwrap().lock().unwrap(), ["force_stop"]);
+                    assert_eq!(state.acp_supervisor.live_turn_identity(id).await, None);
                 }
             }
             let highest = start_seq + 2;
@@ -1724,12 +3941,14 @@ mod tests {
                     &Event::CurrentModeChanged {
                         current_mode_id: "mode".into(),
                     },
+                    &replay_fixture_metadata(),
                 )
                 .unwrap();
             let retained: Vec<_> = store
                 .replay_from(id, 0)
+                .unwrap()
                 .into_iter()
-                .map(|(seq, _)| seq)
+                .map(|row| row.seq)
                 .collect();
             let _diag = crate::test_diag::on_panic("ACP cold replay after retention", || {
                 format!("{history:?}, retained={retained:?}")
@@ -1747,7 +3966,7 @@ mod tests {
             for from_checkpoint in [false, true] {
                 assert!(!state.acp_control_cache.is_hydrated(id));
                 let before = store.rows_read();
-                let fold = state.session_service.fold_control_state(id).await;
+                let fold = state.session_service.fold_control_state(id).await.unwrap();
                 assert_eq!(fold.last_seq, highest);
                 assert_eq!(
                     (fold.turn_seq, fold.turn_identity),
@@ -1814,14 +4033,20 @@ mod tests {
                 },
             ),
         ] {
-            store.record(id, seq, &event).unwrap();
+            let metadata = if matches!(event, Event::TurnStarted { .. }) {
+                replay_fixture_metadata()
+            } else {
+                EventMetadata::history()
+            };
+            store.record(id, seq, &event, &metadata).unwrap();
         }
 
         // Only the transcript replays rows 1 and 3. Control resumes at 3 without a worker.
-        state
+        let seed = state
             .acp_control_cache
             .seed(store, id, AgentName::default(), None)
             .unwrap();
+        assert_eq!(seed.state.turn_seq, Some(3));
         assert_eq!(store.load_checkpoint(id).unwrap().last_seq, 3);
         let (snapshot, _, raw, _) = connect_snapshots(&state, "since=0").await;
         assert_eq!(raw, [1, 3]);
@@ -1858,91 +4083,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_fold_skips_events_the_drain_already_applied() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let approval = |nonce: &str| crate::acp::approvals::Approval {
-            nonce: crate::acp::approvals::Nonce(nonce.into()),
-            tool_call: crate::acp::state::ToolCall {
-                prompt: None,
-                id: "t-1".into(),
-                name: "Edit".into(),
-                kind: "edit".into(),
-                args_preview: "{}".into(),
-                started_at: crate::time::Timestamp::now(),
-                parent_tool_call_id: None,
-                memory_recall: None,
-                tool_presentation: None,
-                diffs: Vec::new(),
-            },
-            destructive: false,
-            options: Vec::new(),
-            choice: false,
-            plan: None,
-            requested_at: crate::time::Timestamp::now(),
-            resolved: None,
-        };
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let event = Event::ApprovalRequested {
-            approval: approval("n-1"),
-        };
-        state.acp_event_store.record("s-1", 7, &event).unwrap();
-        let (mut socket, server) = connect_test_socket(state.clone()).await;
-        let initial = receive_kind(&mut socket, "reduced_state").await;
-        assert_eq!(
-            initial["state"]["pending_approvals"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        receive_kind(&mut socket, "transcript_snapshot").await;
-        publish(
-            &state,
-            AcpBroadcastFrame {
-                session_id: "s-1".into(),
-                seq: 7,
-                event: Arc::new(event),
-                worker_generation: None,
-                sidebar_status: None,
-                recorded_at: None,
-            },
-        );
-        let repeated = receive_kind(&mut socket, "reduced_state").await;
-        assert_eq!(repeated["seq"], 7);
-        assert_eq!(
-            repeated["state"]["pending_approvals"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        state.shutdown.cancel();
-        drop(socket);
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
     async fn a_cold_socket_restores_the_failed_prompt_fence_without_error_metadata() {
         let _home = crate::session::test_support::isolate_app_dir();
         let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let mut operation = fixture_operation();
+        let mut metadata = EventMetadata {
+            scope: crate::acp::event_sender::EventScope::OperationCurrent,
+            operation: Some(operation),
+            ..replay_fixture_metadata()
+        };
+        store
+            .record("s-1", 1, &Event::ThinkingStarted, &metadata)
+            .unwrap();
+        operation.outcome = Some(crate::acp::protocol::AcpOriginalRequestResult::Failed);
+        metadata.operation = Some(operation);
         store
             .record(
                 "s-1",
-                1,
-                &Event::Stopped {
-                    reason: "prompt_rejected".into(),
-                    initiator: None,
-                },
+                2,
+                &crate::acp::state::test_support::stopped("prompt_rejected"),
+                &metadata,
             )
             .unwrap();
         store
-            .record("s-1", 2, &Event::startup_error("runner lost connection"))
+            .record(
+                "s-1",
+                3,
+                &Event::startup_error("runner lost connection"),
+                &EventMetadata::history(),
+            )
             .unwrap();
         let state = state_with_store(store);
         let (mut socket, server) = connect_test_socket(state.clone()).await;
         let reduced = receive_kind(&mut socket, "reduced_state").await;
-        assert_eq!(reduced["seq"], 2);
+        assert_eq!(reduced["seq"], 3);
         assert_eq!(reduced["state"]["prompt_failed"], true);
         assert_eq!(reduced["state"]["turn_active"], false);
         assert!(reduced["state"]["operation_error"].is_null());
@@ -1961,20 +4135,18 @@ mod tests {
         receive_kind(&mut socket, "reduced_state").await;
         receive_kind(&mut socket, "transcript_snapshot").await;
         let stored = crate::time::Timestamp::from_millis(1_000).unwrap();
-        publish(
-            &state,
-            AcpBroadcastFrame {
-                session_id: "s-1".into(),
-                seq: 1,
-                event: Arc::new(Event::AgentMessageChunk {
+        publish(&state, {
+            let mut frame = fixture_frame(
+                1,
+                Event::AgentMessageChunk {
                     text: "hi".into(),
                     message_id: None,
-                }),
-                worker_generation: None,
-                sidebar_status: None,
-                recorded_at: Some(stored),
-            },
-        );
+                },
+                &EventMetadata::history(),
+            );
+            frame.recorded_at = Some(stored);
+            frame
+        });
         let frame = receive_kind(&mut socket, "transcript_delta").await;
         assert_eq!(frame["delta"]["Append"]["at"], serde_json::json!(stored));
         state.shutdown.cancel();
@@ -1994,8 +4166,13 @@ mod tests {
                 generation: 7,
                 ordinal: 1,
             };
-            store.record("s-1", 1, &start).unwrap();
-            store.record("s-1", 2, &Event::ThinkingStarted).unwrap();
+            let mut admission = replay_fixture_metadata();
+            let operation = fixture_operation();
+            admission.operation = Some(operation);
+            store.record("s-1", 1, &start, &admission).unwrap();
+            store
+                .record("s-1", 2, &Event::ThinkingStarted, &admission)
+                .unwrap();
             let state = state_with_store(store);
             let (mut socket, server) = connect_test_socket(state.clone()).await;
             let initial = receive_kind(&mut socket, "reduced_state").await;
@@ -2013,28 +4190,34 @@ mod tests {
                 } else {
                     Event::ThinkingEnded
                 };
-                state.acp_event_store.record("s-1", seq, &event).unwrap();
-                publish(
-                    &state,
-                    AcpBroadcastFrame {
-                        session_id: "s-1".into(),
-                        seq,
-                        event: Arc::new(event),
-                        worker_generation: None,
-                        sidebar_status: None,
-                        recorded_at: None,
-                    },
-                );
+                let metadata = if seq == 3 {
+                    EventMetadata {
+                        operation: Some(crate::acp::protocol::AcpOperationMetadata {
+                            outcome: Some(
+                                crate::acp::protocol::AcpOriginalRequestResult::Succeeded,
+                            ),
+                            ..operation
+                        }),
+                        ..admission.clone()
+                    }
+                } else {
+                    EventMetadata::history()
+                };
+                state
+                    .acp_event_store
+                    .record("s-1", seq, &event, &metadata)
+                    .unwrap();
+                publish(&state, fixture_frame(seq, event, &metadata));
             }
             let gap = receive_kind(&mut socket, "lagged").await;
             assert_eq!(gap["skipped"], 8);
             let rebuilt = receive_kind(&mut socket, "reduced_state").await;
             assert_eq!(rebuilt["seq"], 18);
             if cap == 1 {
-                assert!(matches!(
-                    state.acp_event_store.replay_from("s-1", 0).as_slice(),
-                    [(1, Event::TurnStarted { .. }), (18, Event::ThinkingEnded)]
-                ));
+                let rows = state.acp_event_store.replay_from("s-1", 0).unwrap();
+                assert!(
+                    matches!(rows.as_slice(), [first,last] if first.seq==1 && matches!(first.event.as_ref(),Event::TurnStarted {..}) && last.seq==18 && matches!(last.event.as_ref(),Event::ThinkingEnded))
+                );
             }
             assert_eq!(rebuilt["state"]["turn_active"], false);
             assert!(
@@ -2076,7 +4259,10 @@ mod tests {
                     diffs: Vec::new(),
                 },
             };
-            state.acp_event_store.record("s-1", seq, &event).unwrap();
+            state
+                .acp_event_store
+                .record("s-1", seq, &event, &EventMetadata::history())
+                .unwrap();
         }
         let (mut socket, server) = connect_test_socket_since(state.clone(), 2).await;
         receive_kind(&mut socket, "reduced_state").await;
@@ -2098,18 +4284,11 @@ mod tests {
             } else {
                 Event::ThinkingEnded
             };
-            state.acp_event_store.record("s-1", seq, &event).unwrap();
-            publish(
-                &state,
-                AcpBroadcastFrame {
-                    session_id: "s-1".into(),
-                    seq,
-                    event: Arc::new(event),
-                    worker_generation: None,
-                    sidebar_status: None,
-                    recorded_at: None,
-                },
-            );
+            state
+                .acp_event_store
+                .record("s-1", seq, &event, &EventMetadata::history())
+                .unwrap();
+            publish(&state, fixture_frame(seq, event, &EventMetadata::history()));
         }
         let gap = receive_kind(&mut socket, "lagged").await;
         assert_eq!(gap["skipped"], 8);
@@ -2137,18 +4316,11 @@ mod tests {
             ),
             (20, Event::ThinkingEnded),
         ] {
-            state.acp_event_store.record("s-1", seq, &event).unwrap();
-            publish(
-                &state,
-                AcpBroadcastFrame {
-                    session_id: "s-1".into(),
-                    seq,
-                    event: Arc::new(event),
-                    worker_generation: None,
-                    sidebar_status: None,
-                    recorded_at: None,
-                },
-            );
+            state
+                .acp_event_store
+                .record("s-1", seq, &event, &EventMetadata::history())
+                .unwrap();
+            publish(&state, fixture_frame(seq, event, &EventMetadata::history()));
         }
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -2193,7 +4365,7 @@ mod tests {
         };
         let mut forwarded = Vec::new();
         while let Some(page) = drain.next_page(&mut folds).await {
-            forwarded.extend(page.into_iter().map(|(seq, _)| seq));
+            forwarded.extend(page.into_iter().map(|row| row.seq));
         }
         (
             forwarded,
@@ -2207,7 +4379,14 @@ mod tests {
     async fn paged_drain_is_incomplete_when_a_page_scan_fails() {
         let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10).unwrap());
         for seq in 1..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+            store
+                .record(
+                    "s-1",
+                    seq,
+                    &Event::ThinkingStarted,
+                    &EventMetadata::history(),
+                )
+                .unwrap();
         }
         // The event table becomes unreadable after the first page: no panic, only a failed scan.
         let breaker = Arc::clone(&store);
@@ -2225,7 +4404,14 @@ mod tests {
     async fn paged_drain_restarts_when_retention_passes_the_cursor() {
         let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
         for seq in 1..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+            store
+                .record(
+                    "s-1",
+                    seq,
+                    &Event::ThinkingStarted,
+                    &EventMetadata::history(),
+                )
+                .unwrap();
         }
         // No pruning: every row folds once from a fixed head.
         let (forwarded, last, restarts, _) = drain_history(Arc::clone(&store), |_| {}).await;
@@ -2236,7 +4422,14 @@ mod tests {
         let (forwarded, last, restarts, incomplete) = drain_history(store, move |after| {
             if after == 0 {
                 for seq in 5..=8 {
-                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                    writer
+                        .record(
+                            "s-1",
+                            seq,
+                            &Event::ThinkingStarted,
+                            &EventMetadata::history(),
+                        )
+                        .unwrap();
                 }
             }
         })
@@ -2263,9 +4456,18 @@ mod tests {
                 input_hint: None,
             }],
         };
-        store.record("s-1", 1, &commands).unwrap();
+        store
+            .record("s-1", 1, &commands, &replay_fixture_metadata())
+            .unwrap();
         for seq in 2..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+            store
+                .record(
+                    "s-1",
+                    seq,
+                    &Event::ThinkingStarted,
+                    &EventMetadata::history(),
+                )
+                .unwrap();
         }
         let seed = (AgentName(String::new()), None);
         let mut drain = ReplayDrain::new(
@@ -2281,7 +4483,14 @@ mod tests {
         drain.between_reads = Some(Arc::new(move |after| {
             if after == 0 {
                 for seq in 5..=8 {
-                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                    writer
+                        .record(
+                            "s-1",
+                            seq,
+                            &Event::ThinkingStarted,
+                            &EventMetadata::history(),
+                        )
+                        .unwrap();
                 }
             }
         }));
@@ -2315,9 +4524,18 @@ mod tests {
                     input_hint: None,
                 }],
             };
-            store.record("s-1", 1, &commands).unwrap();
+            store
+                .record("s-1", 1, &commands, &replay_fixture_metadata())
+                .unwrap();
             for seq in 2..=4 {
-                store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                store
+                    .record(
+                        "s-1",
+                        seq,
+                        &Event::ThinkingStarted,
+                        &EventMetadata::history(),
+                    )
+                    .unwrap();
             }
             let cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
             let seed = (AgentName(String::new()), None);
@@ -2333,10 +4551,17 @@ mod tests {
             let once = std::sync::atomic::AtomicBool::new(true);
             drain.before_baseline = Some(Arc::new(move || {
                 if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    writer.delete_session("s-1");
+                    writer.delete_session_checked("s-1").unwrap();
                     cache.forget("s-1");
                     for seq in 5..5 + refill {
-                        writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                        writer
+                            .record(
+                                "s-1",
+                                seq,
+                                &Event::ThinkingStarted,
+                                &EventMetadata::history(),
+                            )
+                            .unwrap();
                     }
                 }
             }));
@@ -2385,7 +4610,12 @@ mod tests {
         for seq in 5..=8 {
             state
                 .acp_event_store
-                .record("s-1", seq, &Event::ThinkingStarted)
+                .record(
+                    "s-1",
+                    seq,
+                    &Event::ThinkingStarted,
+                    &EventMetadata::history(),
+                )
                 .unwrap();
         }
         // (since, reported): below lowest-1, at the edges, and ahead of the head.
@@ -2435,7 +4665,12 @@ mod tests {
             };
             state
                 .acp_event_store
-                .record("s-1", seq, &Event::ToolCallStarted { tool_call })
+                .record(
+                    "s-1",
+                    seq,
+                    &Event::ToolCallStarted { tool_call },
+                    &EventMetadata::history(),
+                )
                 .unwrap();
         }
         let (mut socket, server) = connect_test_socket_since(state.clone(), 20).await;
@@ -2460,7 +4695,14 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10).unwrap());
         for seq in 1..=4 {
-            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+            store
+                .record(
+                    "s-1",
+                    seq,
+                    &Event::ThinkingStarted,
+                    &EventMetadata::history(),
+                )
+                .unwrap();
         }
         // A frames=0 client forwarded nothing, so its cursor is intact.
         for (forward_frames, expected_reset) in [(true, 1), (false, 0)] {
@@ -2498,13 +4740,8 @@ mod tests {
                             cold: &mut cold,
                             last_applied_seq: 0,
                         };
-                        let done = drain_replay_into_socket(
-                            &mut socket,
-                            drain,
-                            &mut folds,
-                            &state.session_service,
-                        )
-                        .await;
+                        let done =
+                            drain_replay_into_socket(&mut socket, drain, &mut folds, &state).await;
                         assert!(done.is_none());
                         let _ = socket
                             .send(Message::Close(Some(replay_incomplete_close())))
@@ -2557,6 +4794,8 @@ mod tests {
     /// A reconnect near the head of a long log reads about its tail, not the whole log.
     #[tokio::test]
     async fn a_reconnect_near_the_head_reads_only_the_tail_of_a_long_log() {
+        use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+        use crate::acp::event_store::CheckpointWrite;
         use crate::acp::state::test_support::{chunk, prompt, stopped};
         let _home = crate::session::test_support::isolate_app_dir();
         let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(0).unwrap());
@@ -2602,11 +4841,43 @@ mod tests {
             record(stopped("end_turn"));
         }
         record(prompt("last"));
-        state.acp_event_store.test_record_all("s-1", &events);
+        let store = &state.acp_event_store;
+        store.test_record_all("s-1", &events);
         let head = events.len() as u64;
-        assert!(head > 100_000 && !head.is_multiple_of(1_000));
+        assert!(head > 100_000 && !head.is_multiple_of(CHECKPOINT_INTERVAL));
+
+        // Seed an existing prefix so the first connect only refreshes its rung.
+        let checkpoint_seq = head - head % CHECKPOINT_INTERVAL;
+        let rung_seq = checkpoint_seq - CHECKPOINT_INTERVAL;
+        let (agent, model) = seed_identity(&state, "s-1").await;
+        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), agent, model);
+        let mut transcript = TranscriptModel::new();
+        let metadata = EventMetadata {
+            scope: crate::acp::event_sender::EventScope::LegacyUnqualified,
+            ..EventMetadata::history()
+        };
+        for (index, event) in events.into_iter().take(checkpoint_seq as usize).enumerate() {
+            let seq = index as u64 + 1;
+            reduced.apply_scoped_event(seq, &event, &metadata).unwrap();
+            if seq <= rung_seq {
+                transcript.observe_prior(seq, &event, &metadata);
+            }
+        }
+        let prefix = serde_json::to_string(&transcript.prefix_state()).unwrap();
+        assert!(store
+            .write_transcript_checkpoint("s-1", rung_seq, &prefix)
+            .unwrap());
+        assert_eq!(
+            store.write_checkpoint(
+                "s-1",
+                checkpoint_seq,
+                reduced.sidebar_status(),
+                &reduced.to_checkpoint().unwrap(),
+            ),
+            CheckpointWrite::Written
+        );
+
         let mut rows = Vec::new();
-        // The first connect may build what later connects resume from.
         for _ in 0..2 {
             let before = state.acp_event_store.rows_read();
             let (mut socket, server) = connect_test_socket_since(state.clone(), head - 5).await;
@@ -2618,7 +4889,7 @@ mod tests {
             let _ = server.await;
         }
         assert!(
-            rows[1] <= 2 * crate::acp::control_cache::CHECKPOINT_INTERVAL,
+            rows[1] <= 2 * CHECKPOINT_INTERVAL,
             "rows read per connect: {rows:?}"
         );
     }
@@ -2716,7 +4987,9 @@ mod tests {
         seqs: std::ops::RangeInclusive<u64>,
     ) {
         for seq in seqs {
-            store.record("s-1", seq, &varied_event(seq)).unwrap();
+            store
+                .record("s-1", seq, &varied_event(seq), &EventMetadata::history())
+                .unwrap();
         }
     }
 
@@ -2751,18 +5024,33 @@ mod tests {
         if more {
             transcript.hold_no_prior_rows();
         }
-        for (seq, event) in store.replay_from("s-1", 0) {
-            if seq <= since {
-                transcript.observe_prior(seq, &event);
+        for row in store.replay_from("s-1", 0).unwrap() {
+            if row.seq <= since {
+                transcript.observe_prior(row.seq, &row.event, &row.metadata);
             } else {
-                transcript.apply_event(seq, &event);
+                transcript.apply_scoped_event(row.seq, &row.event, &row.metadata);
             }
-            let _ = reduced.apply_event(seq, event);
+            reduced
+                .apply_scoped_event(row.seq, &row.event, &row.metadata)
+                .unwrap();
         }
-        let mut wire = serde_json::to_value(&reduced).unwrap();
-        wire["prompt_failed"] = reduced.prompt_failed().into();
+        let payload = reduced_state_payload(
+            "s-1",
+            reduced.last_seq,
+            &reduced,
+            &mut ColdFieldCache::default(),
+            LiveControlProjection {
+                native: Default::default(),
+                establishment_revision: None,
+                rate_limit_park: Some("none"),
+                original: &Default::default(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let mut wire = serde_json::from_str::<serde_json::Value>(&payload).unwrap();
         (
-            masked(wire),
+            masked(wire["state"].take()),
             masked(serde_json::to_value(transcript.rows()).unwrap()),
         )
     }
@@ -2808,8 +5096,18 @@ mod tests {
         let head = 3_250;
         for event in [varied_event as fn(u64) -> Event, steady_event] {
             let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+            let current = replay_fixture_metadata();
             for seq in 1..=head {
-                store.record("s-1", seq, &event(seq)).unwrap();
+                let event = event(seq);
+                let host;
+                let metadata =
+                    if matches!(event, Event::AgentSwitched { .. } | Event::Stopped { .. }) {
+                        host = EventMetadata::host(&event);
+                        &host
+                    } else {
+                        &current
+                    };
+                store.record("s-1", seq, &event, metadata).unwrap();
             }
             let state = state_with_store(store);
             // (since, base_seq, has_more_history)
@@ -2887,8 +5185,9 @@ mod tests {
         use crate::acp::state::test_support::{handoff_failed, prompt, stopped};
         let _home = crate::session::test_support::isolate_app_dir();
         let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let metadata = crate::acp::event_sender::EventMetadata::history();
         for (seq, event) in [(1, prompt("a")), (2, handoff_failed(1)), (3, prompt("b"))] {
-            store.record("s-1", seq, &event).unwrap();
+            store.record("s-1", seq, &event, &metadata).unwrap();
         }
         let state = state_with_store(store);
         for (query, replayed, live) in [
@@ -2909,17 +5208,7 @@ mod tests {
             let (mut socket, server) = connect_test_socket_query(state.clone(), query).await;
             receive_kind(&mut socket, "transcript_snapshot").await;
             for (seq, event) in [(4, handoff_failed(3)), (5, stopped("end_turn"))] {
-                publish(
-                    &state,
-                    AcpBroadcastFrame {
-                        session_id: "s-1".into(),
-                        seq,
-                        event: Arc::new(event),
-                        worker_generation: None,
-                        sidebar_status: None,
-                        recorded_at: None,
-                    },
-                );
+                publish(&state, fixture_frame(seq, event, &metadata));
             }
             let first = loop {
                 let value = next_text_frame(&mut socket).await;
@@ -2941,8 +5230,8 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
         record_varied(&store, 1..=10);
-        store.test_set_unavailable(true);
         let state = state_with_store(store);
+        state.acp_event_store.test_set_unavailable(true);
         let (mut socket, server) = connect_test_socket(state.clone()).await;
         let mut kinds = Vec::new();
         let close = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -3032,6 +5321,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_acp_stream() {
+        use crate::acp::event_sender::{EventMetadata, EventScope};
         use crate::acp::state::{
             AvailableCommand, ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor,
             DiffPreview, ModeInfo, ToolCall,
@@ -3039,6 +5329,10 @@ mod tests {
         use crate::time::Timestamp;
 
         let mut state = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        let metadata = EventMetadata {
+            scope: EventScope::SessionCurrent,
+            ..EventMetadata::history()
+        };
         let mut seq = 0;
         let mut next = || {
             seq += 1;
@@ -3077,19 +5371,24 @@ mod tests {
             })
             .collect();
         state
-            .apply_event(next(), Event::AvailableCommandsUpdated { commands })
-            .unwrap();
-        state
-            .apply_event(
+            .apply_scoped_event(
                 next(),
-                Event::ModesAvailable {
-                    current_mode_id: "default".into(),
-                    modes,
-                },
+                &Event::AvailableCommandsUpdated { commands },
+                &metadata,
             )
             .unwrap();
         state
-            .apply_event(next(), Event::ConfigOptionsUpdated { options })
+            .apply_scoped_event(
+                next(),
+                &Event::ModesAvailable {
+                    current_mode_id: "default".into(),
+                    modes,
+                },
+                &metadata,
+            )
+            .unwrap();
+        state
+            .apply_scoped_event(next(), &Event::ConfigOptionsUpdated { options }, &metadata)
             .unwrap();
         for i in 0..20 {
             let diff = DiffPreview {
@@ -3099,7 +5398,7 @@ mod tests {
                 created_at: Timestamp::now(),
             };
             state
-                .apply_event(next(), Event::DiffEmitted { diff })
+                .apply_scoped_event(next(), &Event::DiffEmitted { diff }, &metadata)
                 .unwrap();
         }
 
@@ -3147,16 +5446,30 @@ mod tests {
         }
 
         let mut cold = ColdFieldCache::default();
+        let original = crate::acp::control_cache::OriginalDecisions::default();
         let (mut frames, mut bytes) = (0usize, 0usize);
         let started = std::time::Instant::now();
         for event in events {
             let seq = next();
             let projects = projects_control_state(&event);
-            state.apply_event(seq, event).unwrap();
+            state.apply_scoped_event(seq, &event, &metadata).unwrap();
             if !projects {
                 continue;
             }
-            if let Some(payload) = reduced_state_payload("s-1", seq, &state, &mut cold) {
+            if let Some(payload) = reduced_state_payload(
+                "s-1",
+                seq,
+                &state,
+                &mut cold,
+                LiveControlProjection {
+                    native: Default::default(),
+                    establishment_revision: None,
+                    rate_limit_park: None,
+                    original: &original,
+                },
+            )
+            .unwrap()
+            {
                 frames += 1;
                 bytes += payload.len();
             }

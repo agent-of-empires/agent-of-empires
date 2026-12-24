@@ -578,6 +578,9 @@ jobs:
         timeout-minutes: 8
         with:
           node-version: '22'
+      - name: Install ACP shim deps
+        working-directory: acp-worker/test-shim
+        run: npm ci
       - name: Machine (GitHub-hosted)
         if: runner.environment == 'github-hosted'
         run: sysctl machdep.cpu.brand_string hw.ncpu hw.memsize

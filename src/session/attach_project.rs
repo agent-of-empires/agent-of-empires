@@ -303,10 +303,11 @@ impl Conversion {
 
 /// Whether the next launch resumes a known conversation that cannot move.
 fn conversation_cannot_follow(instance: &super::Instance) -> bool {
-    instance
-        .conversation_target()
-        .and_then(|(_, binding, _)| binding)
-        .is_some_and(crate::session::ConversationBinding::is_known)
+    instance.has_unresolved_acp_establishment()
+        || instance
+            .conversation_target()
+            .and_then(|(_, binding, _)| binding)
+            .is_some_and(crate::session::ConversationBinding::is_known)
 }
 
 /// Decide how to make room for the new repo, and where the workspace lands.
@@ -2195,11 +2196,13 @@ pub fn resume_after_conversion(
                     }
                 }
                 if !quiesced.pane_was_live {
-                    crate::process::worker_registry::mark_restart_pending(
+                    let failure = crate::process::worker_registry::mark_restart_pending(
                         session_id,
                         quiesced.worker_generation,
-                    );
-                    return (warnings, None);
+                    )
+                    .err()
+                    .map(|error| error.to_string());
+                    return (warnings, failure);
                 }
                 let before = instance.clone();
                 let mut after = instance;
@@ -2260,10 +2263,17 @@ pub fn resume_after_conversion(
     }
 
     if quiesced.worker_was_running {
-        crate::process::worker_registry::mark_restart_pending(
+        if let Err(error) = crate::process::worker_registry::mark_restart_pending(
             session_id,
             quiesced.worker_generation,
-        );
+        ) {
+            let message = format!("could not schedule worker restart: {error}");
+            if failure.is_some() {
+                warnings.push(message);
+            } else {
+                failure = Some(message);
+            }
+        }
     }
 
     (warnings, failure)

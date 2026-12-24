@@ -52,9 +52,6 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
-    /// True once a reduced state has arrived since the socket last dropped or
-    /// lagged. Gates actions with side effects the Daemon may have outdated.
-    pub snapshot_fresh: bool,
     /// Toast banner that appears briefly above the composer, e.g.
     /// "prompt sent" or an HTTP error.
     pub toast: Option<ToastBanner>,
@@ -493,7 +490,6 @@ impl StructuredViewState {
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
-            snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),
             notice_policy: NoticePolicy::default(),
@@ -581,6 +577,83 @@ impl StructuredViewState {
     /// (#4001).
     pub fn is_busy(&self) -> bool {
         self.transcript.turn_active || self.in_flight || self.ws.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_native_ready_for_test(&mut self) {
+        self.ws = Some(WsHandle::for_test());
+        self.transcript.native_snapshot_seq = Some(1);
+        self.transcript.connection_ready = true;
+    }
+
+    pub fn native_input_available(&self) -> bool {
+        self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && self.transcript.connection_ready
+            && self.transcript.connection_unavailable.is_none()
+    }
+
+    pub fn host_prompt_intent(&self) -> Option<uuid::Uuid> {
+        if self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && self.transcript.connection_unavailable.is_none()
+        {
+            self.transcript.host_prompt_intent
+        } else {
+            None
+        }
+    }
+
+    /// Reply authority is request-specific while Original establishment is pending.
+    /// Transport and a fresh canonical snapshot remain mandatory for both sources.
+    pub fn can_decide(&self, nonce: &str) -> bool {
+        self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && (self.native_input_available()
+                || self
+                    .transcript
+                    .original_decision_nonces
+                    .iter()
+                    .any(|original| original.0 == nonce))
+    }
+
+    pub fn can_submit_prompt_intent(&self) -> bool {
+        self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && self.transcript.connection_unavailable.is_none()
+            && (self.transcript.connection_ready || self.transcript.prompt_wake_eligible)
+    }
+
+    pub fn can_accept_choice(&self) -> bool {
+        self.choice
+            .as_ref()
+            .is_none_or(|choice| match &choice.purpose {
+                ChoicePurpose::OpenLink => true,
+                ChoicePurpose::Mode | ChoicePurpose::Toggle => self.native_input_available(),
+                ChoicePurpose::Approval { nonce } => {
+                    self.can_decide(nonce)
+                        && self
+                            .transcript
+                            .pending_approvals
+                            .iter()
+                            .any(|pending| pending.nonce == *nonce)
+                }
+                ChoicePurpose::Elicitation { nonce, .. }
+                | ChoicePurpose::ElicitationUrl { nonce, .. } => {
+                    self.can_decide(nonce)
+                        && self
+                            .transcript
+                            .pending_elicitations
+                            .iter()
+                            .any(|pending| pending.nonce == *nonce)
+                }
+            })
+    }
+
+    pub fn disconnect_management(&mut self) {
+        self.ws = None;
+        self.in_flight = false;
+        self.transcript.revoke_native_authority();
     }
 
     /// Whether the status line shows the working banner: a turn in progress, or

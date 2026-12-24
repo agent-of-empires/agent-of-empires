@@ -516,6 +516,7 @@ impl HttpClient {
                         frame.seq,
                         &frame.event,
                         recorded.get(&frame.seq).copied(),
+                        &frame.view_metadata(),
                     );
                 }
             })
@@ -878,6 +879,15 @@ impl HttpClient {
         serde_json::from_str(&text).map_err(|_| CodedError::Http(HttpError::Transport))
     }
 
+    pub async fn cancel_host_prompt(
+        &self,
+        session_id: &str,
+        host_prompt_intent: Option<uuid::Uuid>,
+    ) -> Result<String, HttpError> {
+        self.cancel_with_intent(session_id, None, host_prompt_intent)
+            .await
+    }
+
     /// `POST /api/sessions/{id}/acp/cancel`. With `if_turn_seq` the cancel
     /// applies only while that turn is live, else [`HttpError::StaleTarget`].
     /// Returns the daemon's disposition, `requested` when it names none.
@@ -885,6 +895,15 @@ impl HttpClient {
         &self,
         session_id: &str,
         if_turn_seq: Option<u64>,
+    ) -> Result<String, HttpError> {
+        self.cancel_with_intent(session_id, if_turn_seq, None).await
+    }
+
+    async fn cancel_with_intent(
+        &self,
+        session_id: &str,
+        if_turn_seq: Option<u64>,
+        host_prompt_intent: Option<uuid::Uuid>,
     ) -> Result<String, HttpError> {
         // A named cancel has its own route: a Daemon that predates it answers 404
         // instead of cancelling whatever turn is live.
@@ -900,7 +919,11 @@ impl HttpClient {
                 path_segment(session_id)?
             ),
         };
-        let res = self.execute(self.http.post(&url)).await?;
+        let mut request = self.http.post(&url);
+        if let Some(id) = host_prompt_intent {
+            request = request.json(&serde_json::json!({"host_prompt_intent": id}));
+        }
+        let res = self.execute(request).await?;
         if res.status() == StatusCode::CONFLICT
             && crate::daemon::ApiErrorCode::from_headers(res.status(), res.headers(), false)
                 == Some(crate::daemon::ApiErrorCode::StaleTarget)
@@ -2049,7 +2072,7 @@ mod tests {
             move || {
                 let page = calls.fetch_add(1, Ordering::SeqCst);
                 async move { axum::Json(serde_json::json!({
-                    "frames": [{"session_id": "fixture", "seq": page + 1, "event": {"AgentMessageChunk": {"text": "readable", "message_id": null}}}],
+                    "frames": [{"session_id": "fixture", "seq": page + 1, "scope": "history_only", "event": {"AgentMessageChunk": {"text": "readable", "message_id": null}}}],
                     "lost": false, "highest_seq": 2, "lowest_seq": 1,
                     "next_cursor": page + 1, "has_more": page == 0,
                     "history_identity": if page == 0 { "first-snapshot" } else { "different-snapshot" }

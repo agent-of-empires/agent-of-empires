@@ -8,9 +8,9 @@ import {
   chunk,
   openSession,
   openStructuredView,
-  postAcp,
   script,
   seedAcpSession,
+  spawnAcpAgent,
   startAcpSession,
   waitForReplayContains,
 } from "../../helpers/acp";
@@ -34,27 +34,22 @@ startup_error_hints = [{ match = "fake backend unreachable", title = "The fake b
 
 type SeedEnv = Parameters<NonNullable<ServeOptions["seedFn"]>>[0];
 
-/** Installs the plugin declaring `zeta-runner`, runs that Agent on the fake ACP agent, and adds one Session of it. */
-const seedDeclaredAgent =
-  (title: string) =>
-  ({ home, shimBin, xdg, env }: SeedEnv) => {
-    const aoe = (...args: string[]) => {
-      const res = spawnSync(resolveAoeBinary(), args, { env });
-      if (res.status !== 0) throw new Error(`aoe ${args[0]} failed: ${res.stderr?.toString()}`);
-    };
-    const agent = join(shimBin, "zeta-runner");
-    copyFileSync(join(shimBin, "claude-agent-acp"), agent);
-    chmodSync(agent, 0o755);
-    const config = join(appDirFor(home, xdg, resolveAoeBinary()), "config.toml");
-    appendFileSync(config, `\n[session.agent_acp_cmd]\n"zeta-runner" = ${JSON.stringify(agent)}\n`);
-    const plugin = join(home, "zeta-runner-plugin");
-    mkdirSync(plugin);
-    writeFileSync(join(plugin, "aoe-plugin.toml"), MANIFEST);
-    aoe("plugin", "install", plugin, "--yes");
-    const project = join(home, "project");
-    mkdirSync(project);
-    aoe("add", project, "-t", title, "--tool", "zeta-runner");
+/** Installs the plugin and routes its agent command to the fake ACP agent. */
+const seedDeclaredAgent = ({ home, shimBin, xdg, env }: SeedEnv) => {
+  const aoe = (...args: string[]) => {
+    const res = spawnSync(resolveAoeBinary(), args, { env });
+    if (res.status !== 0) throw new Error(`aoe ${args[0]} failed: ${res.stderr?.toString()}`);
   };
+  const agent = join(shimBin, "zeta-runner");
+  copyFileSync(join(shimBin, "claude-agent-acp"), agent);
+  chmodSync(agent, 0o755);
+  const config = join(appDirFor(home, xdg, resolveAoeBinary()), "config.toml");
+  appendFileSync(config, `\n[session.agent_acp_cmd]\n"zeta-runner" = ${JSON.stringify(agent)}\n`);
+  const plugin = join(home, "zeta-runner-plugin");
+  mkdirSync(plugin);
+  writeFileSync(join(plugin, "aoe-plugin.toml"), MANIFEST);
+  aoe("plugin", "install", plugin, "--yes");
+};
 
 /** A turn that sends `turn_error` and then fails, from an Agent whose proxy handles turn errors. */
 const failingTurn = (turnError: object) => ({
@@ -75,7 +70,8 @@ test("a rate_limit turn_error with no reset shows the declared wording, not the 
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title,
     fakeAcpScript: failingTurn({ kind: "rate_limit", message: "Weekly quota spent" }),
-    seedFn: seedDeclaredAgent(title),
+    tool: "zeta-runner",
+    seedFn: seedDeclaredAgent,
   });
   await openStructuredView(page, serve, sessionId, "keep working on the task");
   await expect(page.getByTestId("usage-limit-banner")).toContainText("Zeta Runner usage limit reached", {
@@ -90,7 +86,8 @@ test("an auth_required turn_error shows the sign-in steps the plugin declares", 
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title,
     fakeAcpScript: failingTurn({ kind: "auth_required", message: "Sign in" }),
-    seedFn: seedDeclaredAgent(title),
+    tool: "zeta-runner",
+    seedFn: seedDeclaredAgent,
   });
   await openStructuredView(page, serve, sessionId, "do the task");
   const banner = page.getByTestId("startup-error-banner");
@@ -107,9 +104,10 @@ test("a startup error matching a declared hint shows that hint", async ({ page, 
       ...script(),
       failOn: { method: "session/new", message: "fake backend unreachable", repeat: true },
     },
-    seedFn: seedDeclaredAgent(title),
+    tool: "zeta-runner",
+    seedFn: seedDeclaredAgent,
   });
-  expect((await postAcp(serve.baseUrl, sessionId, "/enable")).ok).toBeTruthy();
+  await spawnAcpAgent(serve.baseUrl, sessionId);
   await waitForReplayContains(serve.baseUrl, sessionId, "fake backend unreachable");
   await openSession(page, serve, sessionId);
   await expect(page.getByTestId("startup-error-banner")).toContainText(

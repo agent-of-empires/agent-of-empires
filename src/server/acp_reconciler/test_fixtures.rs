@@ -35,12 +35,10 @@ pub(super) fn test_state(id: &str) -> (AppDirGuard, Arc<AppState>, tempfile::Tem
 }
 
 pub(super) fn enable_auto_resume(enabled: bool) {
-    let app_dir = crate::session::get_app_dir().expect("isolated app dir");
-    std::fs::write(
-        app_dir.join("config.toml"),
-        format!("[acp]\nrate_limit_auto_resume = {enabled}\n"),
-    )
-    .expect("write config");
+    crate::session::config::update_config(|config| {
+        config.acp.rate_limit_auto_resume = enabled;
+    })
+    .expect("write isolated config");
 }
 
 pub(super) fn queued_prompt() -> crate::daemon::QueuedPromptEntry {
@@ -63,7 +61,7 @@ pub(super) struct Tick {
     pub(super) attempted: HashSet<String>,
     pub(super) respawn_history: HashMap<String, Vec<Instant>>,
     pub(super) parked: HashSet<String>,
-    pub(super) capacity_deferred: HashSet<String>,
+    pub(super) resume_deferred: HashMap<String, super::ResumeDeferral>,
     pub(super) stop_notified: HashSet<String>,
 }
 
@@ -96,7 +94,7 @@ impl Tick {
             &mut cadence,
             &mut self.respawn_history,
             &mut self.parked,
-            &mut self.capacity_deferred,
+            &mut self.resume_deferred,
             &mut self.stop_notified,
         )
         .await;
@@ -106,9 +104,9 @@ impl Tick {
 fn count_startup_errors(state: &AppState, id: &str, filter: impl Fn(&str) -> bool) -> usize {
     state
         .acp_event_store
-        .replay_from(id, 0)
+        .replay_from(id, 0).expect("read retained events")
         .into_iter()
-        .filter(|(_, e)| matches!(e, Event::AgentStartupError { message, .. } if filter(message)))
+        .filter(|stored| matches!(stored.event.as_ref(), Event::AgentStartupError { message, .. } if filter(message)))
         .count()
 }
 
@@ -146,10 +144,11 @@ pub(super) fn newest_startup_cause(state: &AppState, id: &str) -> Option<Startup
     state
         .acp_event_store
         .replay_from(id, 0)
+        .unwrap()
         .into_iter()
         .rev()
-        .find_map(|(_, e)| match e {
-            Event::AgentStartupError { cause, .. } => Some(cause),
+        .find_map(|stored| match stored.event.as_ref() {
+            Event::AgentStartupError { cause, .. } => Some(cause.clone()),
             _ => None,
         })
         .flatten()
@@ -158,37 +157,50 @@ pub(super) fn newest_startup_cause(state: &AppState, id: &str) -> Option<Startup
 /// Logs a rate limit whose reset is long past, after a removed container when `container_gone`,
 /// all stored an hour ago so the auto-resume pass finds the park due.
 pub(super) fn log_rate_limit_park(state: &AppState, id: &str, container_gone: bool) {
+    use crate::acp::event_sender::EventMetadata;
+    use crate::acp::protocol::{AcpOriginalRequestResult, AcpPromptObservation, AcpPromptWindowId};
+
     let long_ago = crate::time::Timestamp::now() - crate::time::Duration::hours(1);
     let container_gone = container_gone.then(|| Event::AgentStartupError {
+        native_subject: None,
         message: "This Session's sandbox container is gone.".into(),
         cause: Some(StartupCause::ContainerMissing),
         scheduled_wake: false,
     });
-    let events: Vec<Event> = container_gone
-        .into_iter()
-        .chain([
-            Event::RateLimit {
-                info: crate::acp::state::RateLimitInfo {
-                    status: "limited".into(),
-                    resets_at: Some(long_ago),
-                    kind: "usage".into(),
-                },
-            },
-            Event::Stopped {
-                reason: "rate_limited".into(),
-                initiator: None,
-            },
-        ])
-        .collect();
-    for (seq, event) in events.iter().enumerate() {
+    let mut seq = 0;
+    let mut record = |event: Event, metadata: &EventMetadata| {
+        seq += 1;
         state
             .acp_event_store
-            .record_at(id, seq as u64 + 1, event, long_ago.as_millis())
+            .record_quota_calendar_at(id, seq, &event, metadata, long_ago.as_millis(), None)
             .unwrap();
+    };
+    if let Some(event) = container_gone {
+        record(event, &EventMetadata::history());
     }
-    state
-        .acp_supervisor
-        .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
+    let prompt = crate::acp::state::test_support::prompt("run the queued task");
+    let host = EventMetadata::host(&prompt);
+    record(prompt, &host);
+    let mut metadata = crate::server::test_support::sql_projection_metadata();
+    record(Event::ThinkingStarted, &metadata);
+    metadata.operation.as_mut().unwrap().outcome = Some(AcpOriginalRequestResult::Failed);
+    metadata.prompt_observation = Some(AcpPromptObservation::Written {
+        window_id: AcpPromptWindowId::new(),
+    });
+    record(
+        Event::RateLimit {
+            info: crate::acp::state::RateLimitInfo {
+                status: "limited".into(),
+                resets_at: Some(long_ago),
+                kind: "usage".into(),
+            },
+        },
+        &metadata,
+    );
+    let stopped = crate::acp::state::test_support::stopped("rate_limited");
+    let host = EventMetadata::host(&stopped);
+    record(stopped, &host);
+    state.acp_supervisor.hydrate_seqs([(id.to_owned(), seq)]);
 }
 
 /// A sandboxed structured session, as the row the test state is built from.
@@ -200,6 +212,7 @@ pub(super) fn sandboxed_instance(
     login_in_place: bool,
 ) -> Instance {
     let mut inst = structured_instance(id, project_path);
+    crate::server::test_support::seed_applied_acp_selection_for_test(&mut inst);
     let shared = crate::session::test_support::sandbox_needing_login(home, &mut inst);
     if login_in_place {
         crate::session::test_support::write_fake_shared_credential(&shared);

@@ -369,7 +369,7 @@ impl FileWatchService {
         Self::build(None, tokio_tx)
     }
 
-    pub(crate) fn notify_local_change(&self, path: &Path) {
+    pub fn notify_local_change(&self, path: &Path) {
         if self.dispatcher_dead.load(Ordering::Acquire) {
             return;
         }

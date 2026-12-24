@@ -21,6 +21,12 @@ pub(crate) const LOAD_FAILED_PREFIX: &str = "session/load failed";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptRow {
     pub id: String,
+    /// Journal sequence that created this row; patches retain this position.
+    #[serde(default)]
+    pub seq: u64,
+    /// Certified history boundary on a session-clear row, absent for legacy clears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_after_seq: Option<u64>,
     pub group_id: String,
     pub kind: TranscriptRowKind,
     pub at: Timestamp,
@@ -89,7 +95,6 @@ pub enum TranscriptRowKind {
     UserPrompt,
     UserDiffComments,
     ElicitationAnswered,
-    EmptyOutput,
     ContextReset,
     SessionCleared,
     Compacted,
@@ -189,7 +194,7 @@ impl ToolLifecycle {
 
 /// Bump when `observe_prior` or [`TranscriptPrefixState`] changes meaning, so
 /// stored prefix states are rebuilt.
-pub const TRANSCRIPT_FOLD_VERSION: u32 = 5;
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 6;
 
 /// Everything `observe_prior` keeps, so a fold can resume after a stored
 /// prefix exactly as if it had observed that prefix itself.
@@ -212,6 +217,7 @@ pub struct TranscriptPrefixState {
     unprompted_turn: Option<u64>,
     #[serde(default)]
     imported: Option<bool>,
+    active_operation: Option<crate::acp::establishment::NativeOperationId>,
 }
 
 /// The fields that decide which group and message start a chunk row gets.
@@ -229,8 +235,22 @@ pub struct TranscriptGrouping {
     unprompted_turn: Option<u64>,
     #[serde(default)]
     imported: Option<bool>,
+    active_operation: Option<crate::acp::establishment::NativeOperationId>,
 }
 
+pub fn closes_tool_lifecycle(
+    event: &Event,
+    metadata: &crate::acp::event_sender::EventMetadata,
+) -> bool {
+    matches!(
+        event,
+        Event::AgentStartupError { .. }
+            | Event::IncompatibleAgent { .. }
+            | Event::AgentSwitched { .. }
+    ) || (matches!(event, Event::Stopped { .. })
+        && metadata.operation.is_none()
+        && metadata.native_autonomous.is_none())
+}
 /// Folds the ACP `Event` stream into an ordered [`TranscriptRow`] list.
 #[derive(Debug, Clone, Default)]
 pub struct TranscriptModel {
@@ -261,7 +281,6 @@ pub struct TranscriptModel {
     /// Frames at or below this seq are dropped, so replay overlap is harmless.
     last_seq: u64,
     turn_active: bool,
-    /// Whether the running turn produced visible output, for the empty-output notice.
     turn_has_output: bool,
     /// Whether a mid-turn prompt steers the running turn rather than opening a new one.
     steering: bool,
@@ -270,6 +289,7 @@ pub struct TranscriptModel {
     /// Whether the events being folded are a replayed conversation, stamped on its rows.
     /// `None` before the log's first prompt or session assignment.
     imported: Option<bool>,
+    active_operation: Option<crate::acp::establishment::NativeOperationId>,
     /// The client holds no rows below this model's, so an open tool's terminal needs a start.
     prior_rows_unseen: bool,
     /// When the event being folded was recorded, for rows rebuilt from the log.
@@ -347,6 +367,7 @@ impl TranscriptModel {
             steering,
             unprompted_turn,
             imported,
+            active_operation,
             prior_rows_unseen: _,
             recorded_at: _,
         } = self;
@@ -369,6 +390,7 @@ impl TranscriptModel {
             steering: *steering,
             unprompted_turn: *unprompted_turn,
             imported: *imported,
+            active_operation: *active_operation,
         }
     }
 
@@ -393,6 +415,7 @@ impl TranscriptModel {
             steering,
             unprompted_turn,
             imported,
+            active_operation,
             prior_rows_unseen: _,
             recorded_at: _,
         } = self;
@@ -408,6 +431,7 @@ impl TranscriptModel {
             steering: *steering,
             unprompted_turn: *unprompted_turn,
             imported: *imported,
+            active_operation: *active_operation,
         }
     }
 
@@ -426,6 +450,7 @@ impl TranscriptModel {
             steering,
             unprompted_turn,
             imported,
+            active_operation,
         } = grouping;
         Self {
             open_message_group,
@@ -439,6 +464,7 @@ impl TranscriptModel {
             steering,
             unprompted_turn,
             imported,
+            active_operation,
             last_seq,
             ..Self::default()
         }
@@ -462,6 +488,7 @@ impl TranscriptModel {
             steering,
             unprompted_turn,
             imported,
+            active_operation,
         } = prefix;
         Self {
             rows: Vec::new(),
@@ -483,6 +510,7 @@ impl TranscriptModel {
             steering,
             unprompted_turn,
             imported,
+            active_operation,
             prior_rows_unseen: false,
             recorded_at: None,
         }
@@ -522,13 +550,19 @@ impl TranscriptModel {
     }
 
     /// Observe prefix lifecycle and context without rows, advancing the replay watermark.
-    pub fn observe_prior(&mut self, seq: u64, event: &Event) {
+    pub fn observe_prior(
+        &mut self,
+        seq: u64,
+        event: &Event,
+        metadata: &crate::acp::event_sender::EventMetadata,
+    ) {
         if seq <= self.last_seq {
             return;
         }
         self.last_seq = seq;
         self.observe_import(event);
-        self.observe_turn(seq, event);
+        self.observe_turn(seq, event, metadata);
+        self.observe_operation(event, metadata);
         self.close_groups(event);
         match event {
             Event::ToolCallStarted { tool_call }
@@ -568,10 +602,7 @@ impl TranscriptModel {
             Event::AgentThoughtChunk { text, message_id } => {
                 self.thought_chunk(text, message_id);
             }
-            Event::Stopped { .. }
-            | Event::AgentStartupError { .. }
-            | Event::IncompatibleAgent { .. }
-            | Event::AgentSwitched { .. } => {
+            _ if closes_tool_lifecycle(event, metadata) => {
                 for (id, tool) in &mut self.tools {
                     if matches!(tool, ToolLifecycle::Buffered(_)) {
                         if let Some(output) = tool.finish().into_unfinished(id) {
@@ -588,16 +619,21 @@ impl TranscriptModel {
 
     /// Observe `run`, chunks right after an event that ends every group, so its
     /// first chunk opens one, as a fold that observed that event would.
-    pub fn observe_run(&mut self, run: &[(u64, Event)]) {
+    pub fn observe_run(&mut self, run: &[crate::acp::event_store::StoredEvent]) {
         self.open_message_group = None;
         self.open_thought_group = None;
-        for (seq, event) in run {
-            self.observe_prior(*seq, event);
+        for stored in run {
+            self.observe_prior(stored.seq, &stored.event, &stored.metadata);
         }
     }
 
     /// The turn flags `apply_event` leaves, judged from tool lifecycles instead of rows.
-    fn observe_turn(&mut self, seq: u64, event: &Event) {
+    fn observe_turn(
+        &mut self,
+        seq: u64,
+        event: &Event,
+        metadata: &crate::acp::event_sender::EventMetadata,
+    ) {
         match event {
             Event::UserPromptSent { synthesized, .. } => {
                 self.begin_turn();
@@ -608,7 +644,7 @@ impl TranscriptModel {
                 self.unprompted_turn = None;
             }
             Event::PromptCapabilities { steering, .. } => self.steering = *steering,
-            Event::Stopped { .. } => {
+            Event::Stopped { .. } if closes_tool_lifecycle(event, metadata) => {
                 self.turn_active = false;
                 self.unprompted_turn = Some(seq);
             }
@@ -617,7 +653,7 @@ impl TranscriptModel {
                 self.turn_active = false;
                 self.turn_has_output = true;
             }
-            Event::ThinkingStarted => {
+            Event::ThinkingStarted if metadata.native_autonomous.is_none() => {
                 self.turn_active = true;
                 self.turn_has_output = true;
             }
@@ -653,21 +689,62 @@ impl TranscriptModel {
         seq: u64,
         event: &Event,
         recorded_at: Option<Timestamp>,
+        metadata: &crate::acp::event_sender::EventMetadata,
     ) -> Vec<TranscriptDelta> {
         self.recorded_at = recorded_at;
-        let deltas = self.apply_event(seq, event);
+        let deltas = self.apply_scoped_event(seq, event, metadata);
         self.recorded_at = None;
         deltas
     }
 
     /// Apply one event at `seq`, returning the row changes it produced.
     pub fn apply_event(&mut self, seq: u64, event: &Event) -> Vec<TranscriptDelta> {
+        self.apply_scoped_event(
+            seq,
+            event,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+    }
+    fn observe_operation(
+        &mut self,
+        event: &Event,
+        metadata: &crate::acp::event_sender::EventMetadata,
+    ) {
+        use crate::acp::event_sender::EventScope;
+        let current = matches!(
+            metadata.scope,
+            EventScope::SessionCurrent | EventScope::OperationCurrent
+        );
+        match event {
+            Event::ThinkingStarted if current && metadata.native_autonomous.is_none() => {
+                self.active_operation = metadata.operation.map(|o| o.correlation.operation_id)
+            }
+            Event::AgentSwitched { .. } | Event::AcpConnectionUnavailable { .. } if current => {
+                self.active_operation = None
+            }
+            Event::Stopped { .. } | Event::PromptRuntimeError { .. }
+                if metadata
+                    .operation
+                    .is_some_and(|o| self.active_operation == Some(o.correlation.operation_id)) =>
+            {
+                self.active_operation = None
+            }
+            _ => {}
+        }
+    }
+    pub fn apply_scoped_event(
+        &mut self,
+        seq: u64,
+        event: &Event,
+        metadata: &crate::acp::event_sender::EventMetadata,
+    ) -> Vec<TranscriptDelta> {
         if seq <= self.last_seq {
             return Vec::new();
         }
         self.last_seq = seq;
         self.observe_import(event);
         self.close_groups(event);
+        self.observe_operation(event, metadata);
 
         match event {
             Event::AgentMessageChunk { text, message_id } => {
@@ -727,6 +804,9 @@ impl TranscriptModel {
                     // A queue drain that failed after publishing retries with the same ids.
                     match self.rows.iter_mut().find(|r| r.id == row.id) {
                         Some(existing) => {
+                            row.seq = existing.seq;
+                            row.imported = existing.imported;
+                            row.unprompted_turn = existing.unprompted_turn;
                             row.group_id = existing.group_id.clone();
                             *existing = row;
                             vec![patch(existing)]
@@ -796,9 +876,20 @@ impl TranscriptModel {
                 tool_call_id,
                 content,
             } => {
-                // Each content frame replaces the previous snapshot.
+                // Each content frame replaces the previous snapshot without inventing an orphan start.
                 self.buffer_tool_output(tool_call_id, content);
-                Vec::new()
+                if !matches!(self.tools.get(tool_call_id), Some(ToolLifecycle::Open(_))) {
+                    return Vec::new();
+                }
+                if let Some(index) = self.find_tool_start(tool_call_id) {
+                    let row = &mut self.rows[index];
+                    row.output = vec![ToolOutputBlock::Text {
+                        text: content.clone(),
+                    }];
+                    vec![patch(row)]
+                } else {
+                    Vec::new()
+                }
             }
             Event::ToolCallUpdated {
                 tool_call_id,
@@ -862,28 +953,38 @@ impl TranscriptModel {
                 vec![self.append(row)]
             }
             Event::Stopped { .. } => {
-                let empty = self.turn_active && !self.turn_has_output;
-                let mut deltas = self.sweep_open_tools(seq);
-                // Some slash commands produce neither a chunk nor a tool call.
-                if empty {
-                    deltas.push(self.push(
-                        format!("empty-{seq}"),
-                        TranscriptRowKind::EmptyOutput,
-                        "Command produced no output.".to_string(),
+                let mut deltas = if closes_tool_lifecycle(event, metadata) {
+                    self.turn_active = false;
+                    self.unprompted_turn = Some(seq);
+                    self.sweep_open_tools(seq)
+                } else {
+                    Vec::new()
+                };
+                let uncertain = matches!(
+                    (metadata.prompt_observation, metadata.output_uncertainty),
+                    (Some(crate::acp::protocol::AcpPromptObservation::Written { window_id }), Some(uncertain))
+                        if window_id == uncertain
+                );
+                if metadata.operation.is_some_and(|o| o.outcome.is_some()) && uncertain {
+                    deltas.push(self.notice(
+                        seq,
+                        "Output attribution is uncertain for this prompt.".into(),
                     ));
                 }
-                self.turn_active = false;
-                // Rows after this belong to whatever Turn comes next, until a prompt opens one.
-                self.unprompted_turn = Some(seq);
                 deltas
             }
-            // The failure itself is the turn's visible product, so no empty-output notice.
             Event::AgentStartupError { message, .. } => {
                 let mut deltas = self.sweep_open_tools(seq);
                 self.turn_active = false;
                 self.turn_has_output = true;
                 deltas.push(self.notice(seq, format!("agent startup failed: {message}")));
                 deltas
+            }
+            Event::AcpConnectionUnavailable { source, cause, .. } => {
+                vec![self.notice(
+                    seq,
+                    format!("ACP connection unavailable ({source:?}, {cause:?})"),
+                )]
             }
             // A dedicated remediation screen renders this, so the timeline stays quiet.
             Event::IncompatibleAgent { .. } => {
@@ -901,11 +1002,16 @@ impl TranscriptModel {
                 ));
                 deltas
             }
-            Event::SessionCleared => vec![self.push(
-                format!("cleared-{seq}"),
-                TranscriptRowKind::SessionCleared,
-                "Conversation cleared, the model no longer remembers earlier turns.".to_string(),
-            )],
+            Event::SessionCleared => {
+                let mut row = self.grouped_row(
+                    format!("cleared-{seq}"),
+                    TranscriptRowKind::SessionCleared,
+                    "Conversation cleared, the model no longer remembers earlier turns."
+                        .to_string(),
+                );
+                row.clear_after_seq = metadata.clear_after_seq;
+                vec![self.append(row)]
+            }
             Event::ConversationCompacted => {
                 self.turn_has_output = true;
                 vec![self.push(
@@ -989,6 +1095,7 @@ impl TranscriptModel {
                 TranscriptRowKind::Summary,
                 text.clone(),
             )],
+            Event::ThinkingStarted if metadata.native_autonomous.is_some() => Vec::new(),
             Event::ThinkingStarted => {
                 self.turn_active = true;
                 self.turn_has_output = true;
@@ -1269,6 +1376,7 @@ impl TranscriptModel {
     }
 
     fn append(&mut self, mut row: TranscriptRow) -> TranscriptDelta {
+        row.seq = self.last_seq;
         self.stamp(&mut row);
         row.unprompted_turn = self.unprompted_turn;
         row.imported = self.imported == Some(true);
@@ -1386,10 +1494,34 @@ impl TranscriptModel {
     }
 }
 
+/// Place each certified clear before its retained prefix without copying rows.
+///
+/// Unknown legacy positions and earlier clear markers remain barriers. Repeated
+/// projection is idempotent, including histories containing multiple clears.
+pub fn project_transcript_clear_boundaries(rows: &mut [TranscriptRow]) {
+    for index in 0..rows.len() {
+        if rows[index].kind != TranscriptRowKind::SessionCleared {
+            continue;
+        }
+        let Some(cut) = rows[index].clear_after_seq else {
+            continue;
+        };
+        let mut start = index;
+        while start > 0
+            && rows[start - 1].kind != TranscriptRowKind::SessionCleared
+            && rows[start - 1].seq > cut
+        {
+            start -= 1;
+        }
+        rows[start..=index].rotate_right(1);
+    }
+}
 impl TranscriptRow {
     fn new(id: String, group_id: String, kind: TranscriptRowKind, text: String) -> Self {
         Self {
             id,
+            seq: 0,
+            clear_after_seq: None,
             group_id,
             kind,
             at: Timestamp::now(),
@@ -1627,6 +1759,7 @@ pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<Transcr
         let mut row = prev.clone();
         row.text = merged.name.clone();
         row.at = merged.started_at;
+        row.seq = older[pos].seq;
         row.tool = Some(merged);
         if stays {
             merged_in_place.push((idx, row));
@@ -1751,10 +1884,30 @@ mod tests {
     #[test]
     fn replayed_rows_carry_the_time_the_event_was_recorded() {
         let mut m = TranscriptModel::new();
-        m.apply_recorded_event(1, &prompt("hi"), Some(at(10)));
-        m.apply_recorded_event(2, &chunk("reply"), Some(at(20)));
-        m.apply_recorded_event(3, &started(tool("t", "Bash")), Some(at(30)));
-        m.apply_recorded_event(4, &chunk("more"), None);
+        m.apply_recorded_event(
+            1,
+            &prompt("hi"),
+            Some(at(10)),
+            &crate::acp::event_sender::EventMetadata::history(),
+        );
+        m.apply_recorded_event(
+            2,
+            &chunk("reply"),
+            Some(at(20)),
+            &crate::acp::event_sender::EventMetadata::history(),
+        );
+        m.apply_recorded_event(
+            3,
+            &started(tool("t", "Bash")),
+            Some(at(30)),
+            &crate::acp::event_sender::EventMetadata::history(),
+        );
+        m.apply_recorded_event(
+            4,
+            &chunk("more"),
+            None,
+            &crate::acp::event_sender::EventMetadata::history(),
+        );
         let times: Vec<_> = m.rows().iter().map(|r| (r.kind, r.at)).collect();
         assert_eq!(times[0], (TranscriptRowKind::UserPrompt, at(10)));
         assert_eq!(times[1], (TranscriptRowKind::Message, at(20)));
@@ -1764,7 +1917,12 @@ mod tests {
             "a live event keeps its arrival time"
         );
         // A start synthesized for an update with no start time takes the recorded time.
-        m.apply_recorded_event(5, &updated("u", Some("Read"), None, None), Some(at(40)));
+        m.apply_recorded_event(
+            5,
+            &updated("u", Some("Read"), None, None),
+            Some(at(40)),
+            &crate::acp::event_sender::EventMetadata::history(),
+        );
         let start = m.rows().iter().find(|r| r.id == "start-u").unwrap();
         assert_eq!(start.at, at(40));
     }
@@ -1780,6 +1938,8 @@ mod tests {
             event
         };
         let assigned = Event::AcpSessionAssigned {
+            connection_ready: false,
+            native_subject: None,
             acp_session_id: "native".into(),
         };
         let log = [
@@ -1802,7 +1962,11 @@ mod tests {
             let mut page = TranscriptModel::from_grouping(prior.grouping(), seq - 1);
             whole.apply_event(seq, event);
             page.apply_event(seq, event);
-            prior.observe_prior(seq, event);
+            prior.observe_prior(
+                seq,
+                event,
+                &crate::acp::event_sender::EventMetadata::history(),
+            );
             assert_eq!(whole.imported, Some(*imported), "{event:?}");
             for row in page.rows() {
                 assert_eq!(row.imported, *imported, "{row:?}");
@@ -1994,7 +2158,11 @@ mod tests {
         let mut deltas = Vec::new();
         for (seq, event) in (1..).zip(log).skip(from) {
             if seq <= since as u64 {
-                model.observe_prior(seq, event);
+                model.observe_prior(
+                    seq,
+                    event,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                );
             } else {
                 deltas.extend(model.apply_event(seq, event));
             }
@@ -2211,7 +2379,11 @@ mod tests {
                 let mut model = TranscriptModel::new();
                 for (index, event) in events.iter().enumerate() {
                     if index < split {
-                        model.observe_prior(index as u64 + 1, event);
+                        model.observe_prior(
+                            index as u64 + 1,
+                            event,
+                            &crate::acp::event_sender::EventMetadata::history(),
+                        );
                     } else {
                         model.apply_event(index as u64 + 1, event);
                     }
@@ -2291,7 +2463,11 @@ mod tests {
                 for (index, event) in events.iter().enumerate() {
                     let seq = index as u64 + 1;
                     if index < split {
-                        model.observe_prior(seq, event);
+                        model.observe_prior(
+                            seq,
+                            event,
+                            &crate::acp::event_sender::EventMetadata::history(),
+                        );
                     } else {
                         model.apply_event(seq, event);
                     }
@@ -2411,6 +2587,7 @@ mod tests {
                 Event::PromptRuntimeError {
                     message: "stream died".into(),
                     evidence: None,
+native_subject:None,
                 },
                 "notice-1",
                 TranscriptRowKind::Notice,
@@ -2725,7 +2902,11 @@ mod tests {
             assert_eq!(m.rows()[1].group_id, m.rows()[2].group_id);
             let mut prefix = TranscriptModel::new();
             for (seq, event) in (1..).zip(&log[..3]) {
-                prefix.observe_prior(seq, event);
+                prefix.observe_prior(
+                    seq,
+                    event,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                );
             }
             prefix.apply_event(4, &log[3]);
             assert_eq!(prefix.rows()[0].group_id, m.rows()[1].group_id);
@@ -2854,8 +3035,7 @@ mod tests {
 
         let mut m = fold([started(tool("task-1", "Task"))]);
         assert!(
-            m.apply_event(2, &content("task-1", "streaming")).is_empty(),
-            "buffering emits nothing"
+            matches!(m.apply_event(2,&content("task-1","streaming")).as_slice(),[TranscriptDelta::Patch { row, .. }] if row.seq==1)
         );
         m.apply_event(
             3,
@@ -3017,8 +3197,16 @@ mod tests {
             let m = fold([started(tool("t1", "T")), closer.clone()]);
             assert_eq!(count(&m, TranscriptRowKind::ToolStopped), 1, "{label}");
             let mut partial = TranscriptModel::new();
-            partial.observe_prior(1, &started(tool("t1", "T")));
-            partial.observe_prior(2, &content("t1", "buffered before cursor"));
+            partial.observe_prior(
+                1,
+                &started(tool("t1", "T")),
+                &crate::acp::event_sender::EventMetadata::history(),
+            );
+            partial.observe_prior(
+                2,
+                &content("t1", "buffered before cursor"),
+                &crate::acp::event_sender::EventMetadata::history(),
+            );
             assert!(partial.rows().is_empty(), "{label}");
             partial.apply_event(10, &closer);
             let stopped_rows = partial
@@ -3038,9 +3226,21 @@ mod tests {
                 "{label}"
             );
             let mut closed_prefix = TranscriptModel::new();
-            closed_prefix.observe_prior(1, &started(tool("t1", "T")));
-            closed_prefix.observe_prior(2, &content("t1", "discarded before cursor"));
-            closed_prefix.observe_prior(3, &closer);
+            closed_prefix.observe_prior(
+                1,
+                &started(tool("t1", "T")),
+                &crate::acp::event_sender::EventMetadata::history(),
+            );
+            closed_prefix.observe_prior(
+                2,
+                &content("t1", "discarded before cursor"),
+                &crate::acp::event_sender::EventMetadata::history(),
+            );
+            closed_prefix.observe_prior(
+                3,
+                &closer,
+                &crate::acp::event_sender::EventMetadata::history(),
+            );
             assert!(closed_prefix.rows().is_empty(), "{label}");
             assert!(
                 closed_prefix
@@ -3056,60 +3256,278 @@ mod tests {
     }
 
     #[test]
-    fn empty_output_notice_needs_an_output_less_unsteered_turn() {
-        let caps = Event::PromptCapabilities {
-            image: false,
-            audio: false,
-            embedded_context: false,
-            load_session: None,
-            steering: true,
+    fn certified_clear_projects_retained_prefix_and_keeps_creation_sequences() {
+        let mut model = fold([prompt("old"), started(tool("call", "work"))]);
+        model.apply_scoped_event(
+            3,
+            &content("call", "patched"),
+            &crate::acp::event_sender::EventMetadata::history(),
+        );
+        assert_eq!(row(&model, "start-call").seq, 2);
+        let metadata = crate::acp::event_sender::EventMetadata {
+            clear_after_seq: Some(1),
+            ..crate::acp::event_sender::EventMetadata::history()
         };
-        let runtime_error = Event::PromptRuntimeError {
-            message: "boom".into(),
-            evidence: None,
+        model.apply_scoped_event(4, &Event::SessionCleared, &metadata);
+        let mut rows = model.rows().to_vec();
+        project_transcript_clear_boundaries(&mut rows);
+        assert_eq!(
+            rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            [1, 4, 2]
+        );
+        assert_eq!(rows[1].clear_after_seq, Some(1));
+        let once = rows.clone();
+        project_transcript_clear_boundaries(&mut rows);
+        assert_eq!(rows, once);
+    }
+
+    #[test]
+    fn certified_clear_handles_empty_prefix_cold_ranges_and_multiple_clears() {
+        let mut model = fold([prompt("old")]);
+        for (seq, cut) in [(2, 1), (3, 2)] {
+            model.apply_scoped_event(
+                seq,
+                &Event::SessionCleared,
+                &crate::acp::event_sender::EventMetadata {
+                    clear_after_seq: Some(cut),
+                    ..crate::acp::event_sender::EventMetadata::history()
+                },
+            );
+        }
+        model.apply_scoped_event(
+            4,
+            &prompt("new"),
+            &crate::acp::event_sender::EventMetadata::history(),
+        );
+        model.apply_scoped_event(
+            5,
+            &Event::SessionCleared,
+            &crate::acp::event_sender::EventMetadata {
+                clear_after_seq: Some(3),
+                ..crate::acp::event_sender::EventMetadata::history()
+            },
+        );
+        let mut rows = model.rows().to_vec();
+        project_transcript_clear_boundaries(&mut rows);
+        assert_eq!(
+            rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            [1, 2, 3, 5, 4]
+        );
+        let mut cold = model.rows()[3..].to_vec();
+        project_transcript_clear_boundaries(&mut cold);
+        assert_eq!(cold.iter().map(|row| row.seq).collect::<Vec<_>>(), [5, 4]);
+        cold[0].clear_after_seq = None;
+        cold.reverse();
+        let legacy = cold.clone();
+        project_transcript_clear_boundaries(&mut cold);
+        assert_eq!(cold, legacy);
+    }
+    #[test]
+    fn matching_local_terminal_settles_only_its_operation_and_keeps_partial_tools() {
+        use crate::acp::establishment::NativeOperationCorrelation;
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+        use crate::acp::protocol::AcpOperationMetadata;
+        let metadata = |correlation| EventMetadata {
+            scope: EventScope::OperationCurrent,
+            operation: Some(AcpOperationMetadata {
+                correlation,
+                outcome: None,
+            }),
+            ..EventMetadata::history()
         };
-        // (events between the prompt and its stop, notice expected)
+        let mut first = metadata(NativeOperationCorrelation::new(None));
+        let mut second = metadata(NativeOperationCorrelation::new(None));
+        let mut m = fold([
+            started(tool("open", "Task")),
+            content("open", "partial output"),
+        ]);
+        m.apply_scoped_event(3, &Event::ThinkingStarted, &first);
+        m.apply_scoped_event(4, &Event::ThinkingStarted, &second);
+        first.make_historical();
+        m.apply_scoped_event(5, &stopped("prompt_failed"), &first);
+        assert_eq!(
+            m.active_operation,
+            second
+                .operation
+                .map(|operation| operation.correlation.operation_id)
+        );
+        second.make_historical();
+        m.apply_scoped_event(6, &stopped("prompt_failed"), &second);
+        assert_eq!(m.active_operation, None);
+        assert_eq!(
+            m.rows().len(),
+            1,
+            "local terminals must not synthesize tool endings or output notices"
+        );
+        let partial = row(&m, "start-open");
+        assert_eq!(partial.kind, TranscriptRowKind::ToolStart);
+        assert!(matches!(partial.output.as_slice(),
+            [ToolOutputBlock::Text { text }] if text == "partial output"));
+    }
+
+    #[test]
+    fn output_diagnostics_require_an_original_result_and_matching_written_window() {
+        use crate::acp::establishment::NativeOperationCorrelation;
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+        use crate::acp::protocol::{
+            AcpOperationMetadata, AcpOriginalRequestResult, AcpPromptObservation, AcpPromptWindowId,
+        };
+
         let cases = [
-            (vec![], true),
-            (vec![chunk("hi")], false),
-            (vec![Event::ThinkingStarted], false),
-            (vec![runtime_error], false),
-            // A typed `/compact` streams no text; its divider is the output.
-            (vec![Event::ConversationCompacted], false),
+            ("silence", vec![]),
+            ("output", vec![chunk("hi")]),
+            ("thinking", vec![Event::ThinkingStarted]),
             (
+                "error",
+                vec![Event::PromptRuntimeError {
+                    message: "boom".into(),
+                    evidence: None,
+                    native_subject: None,
+                }],
+            ),
+            ("compaction", vec![Event::ConversationCompacted]),
+            (
+                "notice",
                 vec![Event::SessionNotice {
                     severity: "error".into(),
                     title: "Compaction failed".into(),
                     description: None,
                     key: None,
                 }],
-                false,
             ),
         ];
-        for (i, (mid, notice)) in cases.into_iter().enumerate() {
-            let mut events = vec![prompt("/usage")];
-            events.extend(mid);
-            events.push(stopped("prompt_complete"));
+        for (label, mid) in cases {
+            let mut model = fold([prompt("/usage")]);
+            let mut seq = 2;
+            for event in mid {
+                model.apply_scoped_event(seq, &event, &EventMetadata::history());
+                seq += 1;
+            }
+            let rows_before = model.rows().len();
+            let notices_before = count(&model, TranscriptRowKind::Notice);
+            let deltas = model.apply_scoped_event(
+                seq,
+                &stopped("prompt_complete"),
+                &EventMetadata::history(),
+            );
+            assert!(
+                deltas.is_empty(),
+                "{label}: history cannot invent an output diagnosis"
+            );
+            assert_eq!(model.rows().len(), rows_before, "{label}");
             assert_eq!(
-                count(&fold(events), TranscriptRowKind::EmptyOutput) == 1,
-                notice,
-                "case {i}"
+                count(&model, TranscriptRowKind::Notice),
+                notices_before,
+                "{label}"
             );
         }
 
-        let m = fold([
-            caps,
+        let steered = fold([
+            Event::PromptCapabilities {
+                image: false,
+                audio: false,
+                embedded_context: false,
+                load_session: None,
+                steering: true,
+            },
             prompt("read src/acp"),
             chunk("on it"),
             prompt("just acp_client.rs"),
             stopped("prompt_complete"),
         ]);
-        assert_eq!(
-            count(&m, TranscriptRowKind::EmptyOutput),
-            0,
-            "a steered prompt keeps the turn's output"
-        );
-        assert_eq!(count(&m, TranscriptRowKind::UserPrompt), 2);
+        assert_eq!(count(&steered, TranscriptRowKind::UserPrompt), 2);
+        assert!(steered
+            .rows()
+            .iter()
+            .any(|row| { row.kind == TranscriptRowKind::Message && row.text == "on it" }));
+        assert_eq!(count(&steered, TranscriptRowKind::Notice), 0);
+
+        let window = AcpPromptWindowId::new();
+        let other_window = AcpPromptWindowId::new();
+        let written = Some(AcpPromptObservation::Written { window_id: window });
+        for (label, outcome, observation, uncertainty, expected) in [
+            (
+                "original succeeded",
+                Some(AcpOriginalRequestResult::Succeeded),
+                written,
+                Some(window),
+                true,
+            ),
+            (
+                "original failed",
+                Some(AcpOriginalRequestResult::Failed),
+                written,
+                Some(window),
+                true,
+            ),
+            (
+                "different window",
+                Some(AcpOriginalRequestResult::Succeeded),
+                written,
+                Some(other_window),
+                false,
+            ),
+            ("no original result", None, written, Some(window), false),
+            (
+                "no written observation",
+                Some(AcpOriginalRequestResult::Succeeded),
+                None,
+                Some(window),
+                false,
+            ),
+            (
+                "ambiguous observation",
+                Some(AcpOriginalRequestResult::Succeeded),
+                Some(AcpPromptObservation::Ambiguous),
+                Some(window),
+                false,
+            ),
+            (
+                "nothing written",
+                Some(AcpOriginalRequestResult::Succeeded),
+                Some(AcpPromptObservation::NoWrittenPrompt),
+                Some(window),
+                false,
+            ),
+            (
+                "no uncertainty",
+                Some(AcpOriginalRequestResult::Succeeded),
+                written,
+                None,
+                false,
+            ),
+        ] {
+            let correlation = NativeOperationCorrelation::new(None);
+            let progress = EventMetadata {
+                scope: EventScope::OperationCurrent,
+                operation: Some(AcpOperationMetadata {
+                    correlation,
+                    outcome: None,
+                }),
+                prompt_observation: written,
+                ..EventMetadata::history()
+            };
+            let mut model = fold([prompt("a written operation")]);
+            model.apply_scoped_event(2, &Event::ThinkingStarted, &progress);
+            let terminal = EventMetadata {
+                operation: Some(AcpOperationMetadata {
+                    correlation,
+                    outcome,
+                }),
+                prompt_observation: observation,
+                output_uncertainty: uncertainty,
+                ..EventMetadata::history()
+            };
+            let reason = if outcome == Some(AcpOriginalRequestResult::Failed) {
+                "prompt_failed"
+            } else {
+                "prompt_complete"
+            };
+            let deltas = model.apply_scoped_event(3, &stopped(reason), &terminal);
+            let notices = if expected { 1 } else { 0 };
+            assert_eq!(deltas.len(), notices, "{label}");
+            assert_eq!(count(&model, TranscriptRowKind::Notice), notices, "{label}");
+        }
     }
 
     /// Folds `events` as the replay endpoint does: a fresh model per page.

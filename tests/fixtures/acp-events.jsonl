@@ -1,5 +1,6 @@
 {"kind":"canonical","variant":"PlanUpdated","event":{"PlanUpdated":{"plan":{"plan_id":"p1","version":1,"steps":[{"id":"s1","title":"t","detail":"d","status":"InProgress"}]}}}}
 {"kind":"canonical","variant":"PlanRemoved","event":{"PlanRemoved":{"plan_id":"p1"}}}
+{"kind":"canonical","variant":"AcpConnectionUnavailable","event":{"AcpConnectionUnavailable":{"source":"runner_record","cause":"control_protocol_unknown","phase":"establishing"}}}
 {"kind":"canonical","variant":"TodoListUpdated","event":{"TodoListUpdated":{"todos":[{"id":"1","text":"t","completed":true}]}}}
 {"kind":"canonical","variant":"SessionTitleSuggested","event":{"SessionTitleSuggested":{"title":"t"}}}
 {"kind":"canonical","variant":"ToolCallStarted","event":{"ToolCallStarted":{"tool_call":{"id":"t1","name":"Bash","kind":"execute","args_preview":"ls","prompt":"p","started_at":"2026-01-02T03:04:05Z","parent_tool_call_id":"t0","memory_recall":{"mode":"read","paths":["a.md"],"synthesized_text":"s"},"diffs":[{"path":"a.rs","old_text":"a","new_text":"b","created_at":"2026-01-02T03:04:05Z"}]}}}}

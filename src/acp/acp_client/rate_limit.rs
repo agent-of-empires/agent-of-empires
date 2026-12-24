@@ -12,6 +12,14 @@ pub(crate) struct CapturedReset {
 }
 
 impl CapturedReset {
+    pub(super) fn to_limit(&self) -> RateLimitInfo {
+        RateLimitInfo {
+            status: "usage limit reached".into(),
+            resets_at: Some(self.resets_at),
+            kind: self.kind(),
+        }
+    }
+
     /// The window names the limit, so reports for different windows of one account stay apart.
     fn kind(&self) -> String {
         if self.window.is_empty() {
@@ -264,29 +272,6 @@ fn parse_month_day(date: &str) -> Option<(i8, i8)> {
     Some((month, day.trim().parse().ok()?))
 }
 
-/// A stored session ID the agent no longer knows, as opposed to an
-/// unsupported session feature.
-pub(crate) fn is_unsupported_session_error(err: &agent_client_protocol::Error) -> bool {
-    const PHRASES: &[&str] = &[
-        "unsupported acp session",
-        "unknown session",
-        "session not found",
-        "no such session",
-        "session does not exist",
-    ];
-    // 0.99.0+ answers an unknown id with `-32002` and `data.sessionId`.
-    if err.code == agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
-        && err
-            .data
-            .as_ref()
-            .is_some_and(|d| d.get("sessionId").is_some())
-    {
-        return true;
-    }
-    let msg = err.message.to_ascii_lowercase();
-    PHRASES.iter().any(|phrase| msg.contains(phrase))
-}
-
 /// A rejected window from a `usage_update`'s `_meta["_claude/rateLimit"]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RateLimitRejection {
@@ -334,28 +319,42 @@ pub(super) fn rate_limit_rejection_from_meta(
     })
 }
 
+pub(super) fn recovered_rate_limit_window(
+    meta: &Option<agent_client_protocol::v1::schema::Meta>,
+) -> Option<&str> {
+    let info = meta.as_ref()?.get("_claude/rateLimit")?;
+    (overage_covers(info)
+        || info
+            .get("status")
+            .and_then(|status| status.as_str())
+            .is_some_and(|status| status != "rejected"))
+    .then(|| {
+        info.get("rateLimitType")
+            .and_then(|window| window.as_str())
+            .unwrap_or_default()
+    })
+}
+
 /// Records a rejected window and drops one a later report shows has recovered,
 /// so a stale rejection cannot park a turn. Returns whether a rejection was kept.
 pub(super) fn record_rate_limit_report(
     captures: &std::sync::Mutex<HashMap<String, i64>>,
     meta: &Option<agent_client_protocol::v1::schema::Meta>,
 ) -> bool {
-    let Some(info) = meta.as_ref().and_then(|m| m.get("_claude/rateLimit")) else {
+    if meta
+        .as_ref()
+        .and_then(|meta| meta.get("_claude/rateLimit"))
+        .is_none()
+    {
         return false;
-    };
+    }
     let mut captures = captures.lock().expect("rate-limit capture mutex poisoned");
     if let Some(r) = rate_limit_rejection_from_meta(meta) {
         captures.insert(r.window, r.resets_at_secs);
         return true;
     }
-    if overage_covers(info)
-        || info
-            .get("status")
-            .and_then(|s| s.as_str())
-            .is_some_and(|s| s != "rejected")
-    {
-        let window = info.get("rateLimitType").and_then(|v| v.as_str());
-        captures.remove(window.unwrap_or_default());
+    if let Some(window) = recovered_rate_limit_window(meta) {
+        captures.remove(window);
     }
     false
 }
@@ -365,23 +364,34 @@ pub(super) fn record_primitive_rate_limit(
     captures: &std::sync::Mutex<HashMap<String, i64>>,
     report: &crate::acp::aoe_meta::RateLimit,
 ) -> bool {
-    use crate::acp::aoe_meta::{OverageStatus, RateLimitStatus};
-    let window = report.window.clone().unwrap_or_default();
     let mut captures = captures.lock().expect("rate-limit capture mutex poisoned");
+    match primitive_rate_limit_update(report) {
+        Some(Ok(rejection)) => {
+            captures.insert(rejection.window, rejection.resets_at_secs);
+            true
+        }
+        Some(Err(window)) => {
+            captures.remove(window);
+            false
+        }
+        None => false,
+    }
+}
+
+pub(super) fn primitive_rate_limit_update(
+    report: &crate::acp::aoe_meta::RateLimit,
+) -> Option<Result<RateLimitRejection, &str>> {
+    use crate::acp::aoe_meta::{OverageStatus, RateLimitStatus};
+    let window = report.window.as_deref().unwrap_or_default();
     let covered = report.overage == Some(OverageStatus::Allowed);
     if report.status == RateLimitStatus::Rejected && !covered {
-        let Some(resets_at) = report
-            .resets_at
-            .as_deref()
-            .and_then(|at| crate::time::Timestamp::parse_rfc3339(at).ok())
-        else {
-            return false;
-        };
-        captures.insert(window, resets_at.as_unix_secs());
-        return true;
+        let resets_at = crate::time::Timestamp::parse_rfc3339(report.resets_at.as_deref()?).ok()?;
+        return Some(Ok(RateLimitRejection {
+            window: window.to_owned(),
+            resets_at_secs: resets_at.as_unix_secs(),
+        }));
     }
-    captures.remove(&window);
-    false
+    Some(Err(window))
 }
 
 /// The limit a `turn_error` names, read with the captured window and no status prose.
@@ -406,7 +416,7 @@ pub(super) fn turn_error_limit(
 }
 
 /// The window with the latest future reset, since every rejected window must clear.
-fn latest_future_reset<'a>(
+pub(super) fn latest_future_reset<'a>(
     captures: impl Iterator<Item = (&'a String, &'a i64)>,
     now: crate::time::Timestamp,
 ) -> Option<CapturedReset> {
@@ -448,11 +458,9 @@ pub(super) fn take_rate_limit_from_captured_rejection(
     now: crate::time::Timestamp,
 ) -> Option<RateLimitInfo> {
     let drained = std::mem::take(&mut *captures.lock().expect("rate-limit capture mutex poisoned"));
-    latest_future_reset(drained.iter(), now).map(|captured| RateLimitInfo {
-        status: "usage limit reached".to_string(),
-        resets_at: Some(captured.resets_at),
-        kind: captured.kind(),
-    })
+    latest_future_reset(drained.iter(), now)
+        .as_ref()
+        .map(CapturedReset::to_limit)
 }
 
 /// The agent text of the current turn while it has no prompt and ran no tool,
@@ -902,45 +910,5 @@ mod tests {
                 assert!(take_rate_limit_from_captured_rejection(&captures, now).is_none());
             }
         }
-    }
-
-    #[test]
-    fn is_unsupported_session_error_matches_only_stale_session_rejections() {
-        let cases = [
-            ("Unsupported ACP session", true),
-            ("Unknown session 01a040bb-...", true),
-            ("session not found", true),
-            ("no such session: abc", true),
-            ("Session does not exist", true),
-            ("You've hit your limit", false),
-            ("transport closed", false),
-            ("unsupported model", false),
-            ("unknown tool", false),
-            ("Unsupported content block in session/prompt", false),
-            ("Method not found: session/prompt", false),
-            ("Unsupported session mode", false),
-            ("Unsupported session capability: fork", false),
-        ];
-        for (msg, expected) in cases {
-            assert_eq!(
-                is_unsupported_session_error(&err(msg, None)),
-                expected,
-                "{msg:?}"
-            );
-        }
-
-        // 0.99.0+ rejects an unknown id with a bare `-32002` and no phrase.
-        let not_found = |data| {
-            let mut e = err("Resource not found", data);
-            e.code = agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND;
-            e
-        };
-        assert!(is_unsupported_session_error(&not_found(Some(
-            json!({ "sessionId": "abc" })
-        ))));
-        assert!(!is_unsupported_session_error(&not_found(None)));
-        assert!(!is_unsupported_session_error(&not_found(Some(
-            json!({ "uri": "file:///x" })
-        ))));
     }
 }

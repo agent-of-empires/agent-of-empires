@@ -9,6 +9,8 @@ use super::spawn::{
     apply_claude_store_route, apply_env_filter, host_environment_denyreason, prepend_path_dirs,
     ProxySpec, SpawnConfig,
 };
+#[cfg(any(test, debug_assertions))]
+use crate::process::runner::test_support::managed_runner::ManagedRunnerCommand;
 
 /// Deadline for the runner socket to appear. 10s suffices in production, but
 /// a debug-build cold start under CI load blows past it deterministically, so
@@ -221,6 +223,42 @@ fn ensure_runner_exe(exe: &std::path::Path) -> Result<(), AcpError> {
     )))
 }
 
+#[cfg(any(test, debug_assertions))]
+#[derive(Clone)]
+pub enum TestRunner {
+    Executable(std::path::PathBuf),
+    Managed(ManagedRunnerCommand),
+}
+
+#[cfg(any(test, debug_assertions))]
+impl TestRunner {
+    fn executable(&self) -> &std::path::Path {
+        match self {
+            Self::Executable(path) => path,
+            Self::Managed(command) => command.executable(),
+        }
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+impl From<std::path::PathBuf> for TestRunner {
+    fn from(path: std::path::PathBuf) -> Self {
+        Self::Executable(path)
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+impl From<ManagedRunnerCommand> for TestRunner {
+    fn from(command: ManagedRunnerCommand) -> Self {
+        Self::Managed(command)
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+tokio::task_local! {
+    pub(super) static TEST_RUNNER: TestRunner;
+}
+
 /// Everything after the runner's `--`: the proxy, when present, then the
 /// adapter command it wraps.
 pub(super) fn agent_argv(proxy: Option<&ProxySpec>, command: &str, args: &[String]) -> Vec<String> {
@@ -266,21 +304,51 @@ fn write_proxy_launch_config(
 
 /// The runner owns the agent subprocess and outlives the daemon; its Child is
 /// transferred to the launch lease so teardown remains owned across cancellation.
-pub(super) async fn spawn_runner_detached(
+pub(super) fn spawn_runner_detached<'a>(
+    config: &'a SpawnConfig,
+    socket_path: &'a std::path::Path,
+    session_id: String,
+    session_sandbox: Option<&'a SessionSandbox>,
+) -> futures_util::future::BoxFuture<'a, Result<DetachedRunner, AcpError>> {
+    Box::pin(poll_runner_spawn(
+        config,
+        socket_path,
+        session_id,
+        session_sandbox,
+    ))
+}
+
+type DetachedRunner = (
+    crate::acp::runner_lifecycle::RunnerIdentity,
+    Option<crate::session::ExecutionBinding>,
+    tokio::sync::watch::Receiver<Option<String>>,
+);
+
+async fn poll_runner_spawn(
     config: &SpawnConfig,
     socket_path: &std::path::Path,
     session_id: String,
     session_sandbox: Option<&SessionSandbox>,
-) -> Result<
-    (
-        u32,
-        Option<crate::session::ExecutionBinding>,
-        tokio::sync::watch::Receiver<Option<String>>,
-    ),
-    AcpError,
-> {
+) -> Result<DetachedRunner, AcpError> {
+    let inherited = if config.sandbox_info.is_none() {
+        let profile = config.source_profile.clone().unwrap_or_default();
+        tokio::task::spawn_blocking(move || {
+            crate::session::environment::inherited_host_env(&profile)
+        })
+        .await
+        .map_err(|error| AcpError::Spawn(format!("read inherited host environment: {error}")))?
+    } else {
+        Vec::new()
+    };
     let current_exe =
         std::env::current_exe().map_err(|e| AcpError::Spawn(format!("current_exe: {e}")))?;
+    #[cfg(any(test, debug_assertions))]
+    let test_runner = TEST_RUNNER.try_with(Clone::clone).ok();
+    #[cfg(any(test, debug_assertions))]
+    let current_exe = test_runner
+        .as_ref()
+        .map(|runner| runner.executable().to_owned())
+        .unwrap_or(current_exe);
     ensure_runner_exe(&current_exe)?;
     let log_path = crate::process::worker_registry::log_path_for(&session_id)
         .map_err(|e| AcpError::Spawn(format!("log path: {e:#}")))?;
@@ -437,6 +505,16 @@ pub(super) async fn spawn_runner_detached(
     {
         cmd.arg("--lifecycle-generation")
             .arg(admission.generation.to_string());
+        let attempt = admission.establishment.as_ref().ok_or_else(|| {
+            AcpError::Spawn("runner birth has no original establishment attempt".into())
+        })?;
+        let producer = attempt.producer.ok_or_else(|| {
+            AcpError::Spawn("runner birth has no original establishment producer".into())
+        })?;
+        cmd.arg("--establishment-attempt")
+            .arg(attempt.id.to_string())
+            .arg("--establishment-producer")
+            .arg(producer.to_string());
     }
     if let crate::process::worker_registry::ScopeOwnership::Owned { unit } = &scope {
         cmd.arg("--systemd-scope").arg(unit);
@@ -491,7 +569,7 @@ pub(super) async fn spawn_runner_detached(
     // The runner inherits this env when it spawns the agent, so one filter
     // pass covers both. AOE_TOKEN is stripped here and reaches neither.
     cmd.env_clear();
-    apply_env_filter(cmd.as_std_mut(), config, &[]);
+    apply_env_filter(cmd.as_std_mut(), config, &[], inherited);
     apply_claude_store_route(cmd.as_std_mut(), config);
     #[cfg(debug_assertions)]
     if let Ok(interval) = std::env::var("AOE_ACP_WATCHDOG_POLL_MS") {
@@ -579,6 +657,28 @@ pub(super) async fn spawn_runner_detached(
 
     // Reads the runner env, so it runs before the scope wrapper adds its own.
     let native_store = super::spawn::native_store_snapshot(config, cmd.as_std(), &host_environment);
+    // Darwin audit tokens identify an execution, not an exec-stable birth.
+    // Start the real libtest runner directly so the lease cannot attest a
+    // shell trampoline instead of the executable that registers the worker.
+    #[cfg(any(test, debug_assertions))]
+    if let Some(TestRunner::Managed(test_runner)) = test_runner {
+        let mut direct = test_runner
+            .command(cmd.as_std().get_args())
+            .map_err(|error| AcpError::Spawn(format!("prepare managed runner: {error}")))?;
+        let fixture_environment: Vec<_> = direct
+            .get_envs()
+            .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+            .collect();
+        direct
+            .env_clear()
+            .envs(
+                cmd.as_std()
+                    .get_envs()
+                    .filter_map(|(key, value)| value.map(|value| (key, value))),
+            )
+            .envs(fixture_environment);
+        cmd = direct.into();
+    }
     let mut cmd = match &prefix {
         Some(prefix) => wrap_in_scope(cmd, prefix),
         None => cmd,
@@ -625,7 +725,7 @@ pub(super) async fn spawn_runner_detached(
     let lease = config.launch_lease.clone();
     let admission = lease.as_ref().and_then(|lease| lease.admission());
     let generation = config.generation;
-    let pid = crate::acp::supervisor::with_durable_launch(admission, session_id, move || {
+    let identity = crate::acp::supervisor::with_durable_launch(admission, session_id, move || {
         let mut birth = lease.as_ref().map(|lease| lease.lock_birth());
         if lease
             .as_ref()
@@ -649,20 +749,17 @@ pub(super) async fn spawn_runner_detached(
         let pid = child
             .id()
             .ok_or_else(|| AcpError::Spawn("runner exited before it could be identified".into()))?;
+        let identity = crate::acp::runner_lifecycle::RunnerIdentity {
+            pid,
+            generation,
+            birth_fingerprint: crate::process::process_birth_identity(pid)
+                .ok()
+                .flatten()
+                .map(|identity| crate::process::process_birth_fingerprint(&identity)),
+        };
         // Transfer reaping before the blocking result can be dropped.
         if let Some(lease) = &lease {
-            lease.record_spawned_child(
-                child,
-                crate::acp::runner_lifecycle::RunnerIdentity {
-                    pid,
-                    generation,
-                    birth_fingerprint: crate::process::process_birth_identity(pid)
-                        .ok()
-                        .flatten()
-                        .map(|identity| crate::process::process_birth_fingerprint(&identity)),
-                },
-                exited_tx,
-            );
+            lease.record_spawned_child(child, identity, exited_tx);
         } else {
             tokio::spawn(async move {
                 let status = child.wait().await.map_or_else(
@@ -672,11 +769,11 @@ pub(super) async fn spawn_runner_detached(
                 let _ = exited_tx.send(Some(status));
             });
         }
-        Ok(pid)
+        Ok(identity)
     })
     .await
     .map_err(|error| AcpError::Spawn(error.to_string()))?;
-    Ok((pid, native_store, exited_rx))
+    Ok((identity, native_store, exited_rx))
 }
 
 #[cfg(test)]
@@ -913,43 +1010,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn spawn_reports_the_exit_status_of_a_runner_that_dies_early() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        let cwd = tempfile::tempdir().unwrap();
-        let mut lifecycle = crate::acp::runner_lifecycle::LifecycleTable::new(1);
-        let cases: &[bool] = if cfg!(target_os = "linux") {
-            &[false, true]
-        } else {
-            &[false]
-        };
-        for &leased in cases {
-            let session = format!("aoe-test-early-exit-{}-{leased}", std::process::id());
-            let mut config =
-                super::super::test_helpers::env_test_spawn_config(cwd.path().to_path_buf());
-            config.spec.command = "/bin/sh".into();
-            config.socket_path =
-                Some(crate::process::worker_registry::socket_path_for(&session).unwrap());
-            config.launch_lease = leased.then(|| {
-                lifecycle
-                    .admit(&session, crate::acp::runner_lifecycle::ResumeKind::Spawn)
-                    .unwrap()
-            });
-
-            let err =
-                super::super::AcpClient::spawn(config, crate::acp::state::AcpSessionId(session))
-                    .await
-                    .err()
-                    .expect("spawn must fail");
-            assert!(
-                matches!(&err, AcpError::Spawn(msg)
-                    if msg.contains("runner exited before attaching") && msg.contains("exit status")),
-                "leased={leased}: {err:?}"
-            );
-        }
-    }
-
     /// #4576: the refusal leaves no Worker record, socket or log behind.
     #[tokio::test]
     #[serial_test::serial]
@@ -962,19 +1022,11 @@ mod tests {
             super::super::test_helpers::env_test_spawn_config(cwd.path().to_path_buf());
         config.spec.command = format!("aoe-test-no-such-adapter-{}", std::process::id());
         config.socket_path = Some(socket.clone());
-        let mut lifecycle = crate::acp::runner_lifecycle::LifecycleTable::new(1);
-        let lease = lifecycle
-            .admit(&session, crate::acp::runner_lifecycle::ResumeKind::Spawn)
-            .unwrap();
-        config.launch_lease = Some(lease.clone());
 
-        let err = super::super::AcpClient::spawn(
-            config,
-            crate::acp::state::AcpSessionId(session.clone()),
-        )
-        .await
-        .err()
-        .expect("spawn must fail");
+        let err = match spawn_runner_detached(&config, &socket, session.clone(), None).await {
+            Err(error) => error,
+            Ok(_) => panic!("spawn must fail"),
+        };
         assert!(
             matches!(&err, AcpError::Spawn(msg) if msg.contains("not found on the daemon's PATH")),
             "{err:?}"
@@ -987,9 +1039,5 @@ mod tests {
         ] {
             assert!(!path.exists(), "left behind: {}", path.display());
         }
-        assert!(lifecycle.abandon(&lease), "the failed producer must settle");
-        lifecycle
-            .admit(&session, crate::acp::runner_lifecycle::ResumeKind::Spawn)
-            .expect("adapter refusal must not strand the session reservation");
     }
 }

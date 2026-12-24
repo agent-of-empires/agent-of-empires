@@ -91,8 +91,10 @@ pub use instance::generate_id;
 #[cfg(any(test, debug_assertions))]
 pub use instance::install_aliases;
 pub use instance::resume_profile_config;
+#[cfg(all(unix, any(test, debug_assertions)))]
+pub use instance::test_helpers::{frozen_test_helper, install_running_codex_sandbox};
 #[cfg(any(test, debug_assertions))]
-pub use instance::test_helpers::publish_host_pi_transcript;
+pub use instance::test_helpers::{publish_host_pi_transcript, seed_claude_transcript};
 #[cfg(any(test, debug_assertions))]
 pub use instance::ActiveExecution;
 pub use instance::DestinationContainerDeferred;
@@ -138,6 +140,7 @@ pub use instance::{
 };
 pub use instance::{Held, SandboxPin, Unserved};
 pub use instance::{ModeEvidence, CAPTURE_FAILED_RULE, PANE_UNREADABLE_RULE};
+pub use instance::{NativeInputError, NativeInputFence};
 pub use instance::{
     TerminalHandoffContext, TerminalHandoffIntent, TerminalHandoffKey, TerminalHandoffOutcome,
     TerminalHandoffStage, TerminalHandoffUnbornFence,
@@ -146,8 +149,8 @@ pub use instance::{
 pub use instance::{TmuxAbsence, TMUX_SESSION_GONE_LEAD};
 #[cfg(any(test, debug_assertions))]
 pub use move_journal::{record as record_move_journal, MoveJournalEntry, MOVE_JOURNAL_VERSION};
-#[cfg(test)]
-pub(crate) use storage::observe_lock_contention_for_test;
+#[cfg(any(test, debug_assertions))]
+pub use storage::observe_lock_contention_for_test;
 #[cfg(unix)]
 pub(crate) use storage::replace_file_no_follow_as;
 pub use storage::SessionsFileCache;
@@ -216,6 +219,7 @@ pub use projects::{Project, ProjectOverrides, ProjectScope};
 pub use recovery::HookTimeoutScope;
 #[cfg(test)]
 pub(crate) use storage::migration_backups;
+pub(crate) use storage::publish_migration_snapshot;
 pub use storage::{
     acquire_migration_lifecycle_lock, acquire_open_storage_flock, acquire_recovery_identity_lock,
     acquire_recovery_storage_flock, acquire_session_title_lock, acquire_storage_flock,
@@ -880,13 +884,13 @@ impl ProfileCatalogueTransaction {
         })
     }
 
-    fn ensure_no_terminal_handoff(&self, profile: &str) -> Result<()> {
+    fn load_without_terminal_handoffs(&self, profile: &str) -> Result<Vec<Instance>> {
         crate::migrations::ensure_schema_supported()?;
         let storage = Storage::open_unwatched(profile)?;
-        anyhow::ensure!(storage.load_complete_with_groups()?.0.iter().all(|row|
-        row.terminal_handoff.is_none()),
+        let (rows, _) = storage.load_complete_with_groups()?;
+        anyhow::ensure!(rows.iter().all(|row| row.terminal_handoff.is_none()),
         "Profile '{}' has a pending terminal handoff; finish or explicitly recover it before renaming or deleting the profile", profile);
-        Ok(())
+        Ok(rows)
     }
     /// The Profile an unset default resolves to now. Create and rename store it, so a new name
     /// that sorts first cannot take the default over (#7238).
@@ -944,7 +948,7 @@ impl ProfileCatalogueTransaction {
         } else {
             remaining[0].clone()
         };
-        self.ensure_no_terminal_handoff(name)?;
+        self.load_without_terminal_handoffs(name)?;
         purge_owners::ensure_profile_has_no_pending_purges(&self.root, name)?;
         let launches = crate::daemon::serve_launch::LaunchProfileUpdates::prepare(
             &self.lifecycle,
@@ -971,7 +975,12 @@ impl ProfileCatalogueTransaction {
                 "Profile '{}' already exists",
                 new_name
             );
-            self.ensure_no_terminal_handoff(old_name)?;
+            let rows = self.load_without_terminal_handoffs(old_name)?;
+            anyhow::ensure!(
+                !rows.iter().any(|row| row.acp_establishment.as_ref().is_some_and(|authority| authority.unresolved())),
+                "Profile '{}' has an unresolved ACP establishment; resolve it before renaming the profile",
+                old_name
+            );
             purge_owners::ensure_profile_has_no_pending_purges(&self.root, old_name)?;
             let keep = self.unset_default_to_keep()?;
             let launches = crate::daemon::serve_launch::LaunchProfileUpdates::prepare(
@@ -2021,6 +2030,37 @@ mod tests {
             !text.contains('\u{1b}') && text.contains("\\u{1b}"),
             "expected escaped ESC in the error: {text:?}"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[serial_test::serial]
+    fn rename_refuses_unresolved_acp_before_moving_the_inventory() {
+        let temp = isolate_app_dir();
+        let dir = app_dir(&temp);
+        purge_owners::initialize(&dir).unwrap();
+        create_profile("source").unwrap();
+        let storage = Storage::new_unwatched("source").unwrap();
+        let mut pending = Instance::new("pending", temp.path().to_str().unwrap());
+        pending.view = View::Structured;
+        pending.status = Status::Idle;
+        storage
+            .update(|rows, _| {
+                rows.push(Instance::new("ordinary", temp.path().to_str().unwrap()));
+                crate::acp::establishment::insert_created_instance(rows, &mut pending, &storage)
+            })
+            .unwrap();
+
+        let error = rename_profile("source", "target").unwrap_err();
+        assert!(error.to_string().contains("unresolved ACP establishment"));
+        assert!(!dir.join("profiles/target").exists());
+        let (rows, _) = Storage::open_unwatched("source")
+            .unwrap()
+            .load_complete_with_groups()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        let retained = rows.iter().find(|row| row.id == pending.id).unwrap();
+        assert_eq!(retained.acp_establishment, pending.acp_establishment);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

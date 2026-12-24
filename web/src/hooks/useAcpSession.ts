@@ -1,10 +1,22 @@
 // Structured view session: reduces the ACP stream into AcpState and exposes the user's actions.
 // Failed actions surface through transient interaction errors without replacing operation diagnostics.
 
-import { useCallback, useEffect, useMemo, useReducer, useRef, useSyncExternalStore, type Dispatch } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useSyncExternalStore,
+  type Dispatch,
+} from "react";
 import { flushSync } from "react-dom";
 import {
   emptyAcpState,
+  nativeInputAvailable,
+  canDecideRequest,
+  canSubmitPromptIntent,
   SANDBOX_LOGIN_REQUIRED_CODE,
   type AcpAttachment,
   type AcpState,
@@ -40,6 +52,9 @@ import {
   persistQueueClearPause,
   sweepExpiredStorage,
   withQueueClearPauses,
+  registerLiveAcpActions,
+  ownsLiveAcpActions,
+  NATIVE_INPUT_UNCONFIRMED,
 } from "./acpSession/stateCache";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
 import { newRandomId } from "../lib/randomId";
@@ -190,23 +205,22 @@ function describeError(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** POST and report a failure as `Could not <verb>` or `Network error <gerund>`, calling `onFail` first. */
-async function postReportingErrors(
-  dispatch: Dispatch<Action>,
+/** Return a POST's user-facing failure, calling `onFail` before the caller reports it. */
+async function postErrorMessage(
   url: string,
   init: RequestInit,
   [verb, gerund]: [string, string],
   onFail?: () => void,
-): Promise<void> {
+): Promise<string | null> {
   try {
     const res = await fetch(url, init);
-    if (res.ok) return;
+    if (res.ok) return null;
     const detail = await safeText(res);
     onFail?.();
-    dispatch({ kind: "error", message: `Could not ${verb} (${res.status}). ${detail}`.trim() });
+    return `Could not ${verb} (${res.status}). ${detail}`.trim();
   } catch (e) {
     onFail?.();
-    dispatch({ kind: "error", message: `Network error ${gerund}: ${describeError(e)}` });
+    return `Network error ${gerund}: ${describeError(e)}`;
   }
 }
 
@@ -481,7 +495,7 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
 }
 
 // Send queue updates to mounted hooks or the stored Session state.
-const queueAckTargets = new Map<string, Set<Dispatch<Action>>>();
+const queueAckTargets = new Map<string, Map<Dispatch<Action>, () => boolean>>();
 
 export function pendingRowIds(state: AcpState): ReadonlySet<string> {
   return new Set(state.queuedPrompts.filter((q) => q.pending).map((q) => q.id));
@@ -493,10 +507,14 @@ export function pendingRowsChanged(before: ReadonlySet<string>, state: AcpState)
   return now.size !== before.size || [...now].some((id) => !before.has(id));
 }
 
-function dispatchQueueAction(sessionId: string, action: Action): void {
+function dispatchQueueAction(sessionId: string, action: Action, commitBeforeList = false): void {
   const targets = queueAckTargets.get(sessionId);
   if (targets?.size) {
-    for (const target of targets) target(action);
+    for (const target of targets.keys()) {
+      // A list started by this receipt must capture the confirmed queue, not its pre-commit identity.
+      if (commitBeforeList || action.kind === "confirm_queued_prompt") flushSync(() => target(action));
+      else target(action);
+    }
     return;
   }
   const stored = cacheGet(sessionId);
@@ -542,6 +560,15 @@ const failedPostIds = new Set<string>();
 /** "unresolved": it was removed while its POST was out, and nothing says yet whether it will still be sent. */
 type QueuePostResult = "confirmed" | "post_failed" | "edit_failed" | "deferred" | "cleared" | "unresolved";
 
+function canReplayQueue(sessionId: string): boolean {
+  const targets = queueAckTargets.get(sessionId);
+  if (!targets) return false;
+  for (const allowed of targets.values()) {
+    if (allowed()) return true;
+  }
+  return false;
+}
+
 async function postQueuedRow(
   sessionId: string,
   entry: QueuePosts,
@@ -557,7 +584,7 @@ async function postQueuedRow(
   }
   if (cacheGet(sessionId)?.queuedPrompts.some((q) => q.id === row.id && q.clearPending)) return "deferred";
   // A fresh fallback reuses the ID just retired from the waiting strip.
-  if (!fresh && isQueuedReplayBlocked(sessionId, row.id)) return "deferred";
+  if (!fresh && (!canReplayQueue(sessionId) || isQueuedReplayBlocked(sessionId, row.id))) return "deferred";
   const sent = entry.edited.get(row.id)?.text ?? row.text;
   const controller = new AbortController();
   const posting: NonNullable<QueuePosts["posting"]> = { id: row.id, controller };
@@ -907,7 +934,7 @@ const QUEUE_LIST_RETRY_MS = [2000, 5000, 15000];
 
 export function useAcpSession(
   sessionId: string | null,
-  /** Queued prompts can be sent immediately only while the worker is running. */
+  /** Explicit worker shutdown also disables queue delivery while it is in progress. */
   workerState: "absent" | "resuming" | "running" | "stopping" = "running",
   archivedAt: string | null = null,
   snoozedUntil: string | null = null,
@@ -959,12 +986,40 @@ export function useAcpSession(
   const queuedPromptsRef = useLatestRef(state.queuedPrompts);
   const connection = useAcpConnection(sessionId, sessionIdRef, state, dispatch);
   const { status, lastActivityRef } = connection;
+  const inputStateRef = useRef(state);
+  const connectionStatusRef = useRef(status);
+  useLayoutEffect(() => {
+    inputStateRef.current = state;
+    connectionStatusRef.current = status;
+  }, [state, status]);
+  const actionOwner = useMemo(() => Symbol(sessionId ?? undefined), [sessionId]);
+  const requireNativeInput = useCallback(
+    (
+      target?: NonNullable<AcpState["interactionError"]>["target"],
+      mode: "native" | "decision" | "prompt_intent" | "authorized_snooze_wake" = "native",
+    ): boolean => {
+      const current = inputStateRef.current;
+      const allowed =
+        mode === "decision"
+          ? !!target && !archivedAtRef.current && canDecideRequest(current, target.nonce)
+          : mode === "native"
+            ? nativeInputAvailable(current)
+            : mode === "prompt_intent"
+              ? canSubmitPromptIntent(current)
+              : current.nativeSnapshotSeq != null && current.connectionUnavailable === null;
+      if (connectionStatusRef.current === "open" && allowed) return true;
+      dispatch({ kind: "error", message: NATIVE_INPUT_UNCONFIRMED, target });
+      return false;
+    },
+    [inputStateRef, connectionStatusRef, archivedAtRef],
+  );
 
   // Reject failures so the card rolls back and the same nonce remains retryable.
 
   const resolveApproval = useCallback(
     async (nonce: string, decision: ApprovalDecision, optionId?: string) => {
       if (!sessionId) return;
+      if (!requireNativeInput({ kind: "approval", nonce }, "decision")) throw new Error(NATIVE_INPUT_UNCONFIRMED);
       let res: Response;
       try {
         res = await fetch(
@@ -988,12 +1043,13 @@ export function useAcpSession(
       dispatch({ kind: "error", message: outcome.message, target: { kind: "approval", nonce } });
       throw new Error(outcome.message);
     },
-    [sessionId],
+    [sessionId, requireNativeInput],
   );
 
   const resolveElicitation = useCallback(
     async (nonce: string, resolution: ElicitationResolution) => {
       if (!sessionId) return;
+      if (!requireNativeInput({ kind: "elicitation", nonce }, "decision")) throw new Error(NATIVE_INPUT_UNCONFIRMED);
       let res: Response;
       try {
         res = await fetch(acpUrl(sessionId, `elicitations/${encodeURIComponent(nonce)}`), jsonPost(resolution));
@@ -1014,7 +1070,7 @@ export function useAcpSession(
       dispatch({ kind: "error", message: outcome.message, target: { kind: "elicitation", nonce } });
       throw new Error(outcome.message);
     },
-    [sessionId],
+    [sessionId, requireNativeInput],
   );
 
   // POST a prompt behind an optimistic overlay row keyed by its prompt_id and report the outcome.
@@ -1025,6 +1081,7 @@ export function useAcpSession(
       attachments?: PromptAttachmentInput[],
       queuedPromptId?: string,
       afterEarlier = false,
+      authorizedSnoozeWake = false,
     ): Promise<PromptSendResult> => {
       if (!sessionId) return { kind: "retryable_failure", message: null, reason: "" };
       const previews = attachmentPreviews(attachments);
@@ -1035,6 +1092,11 @@ export function useAcpSession(
         attachments: previews.length > 0 ? previews : undefined,
         keepErrors: afterEarlier,
       });
+      if (!requireNativeInput(undefined, authorizedSnoozeWake ? "authorized_snooze_wake" : "prompt_intent")) {
+        dispatchQueueAction(sessionId, { kind: "prompt_send_rejected", id: promptId });
+        dispatchQueueAction(sessionId, { kind: "prompt_answered", promptId });
+        return { kind: "non_retryable_failure", message: NATIVE_INPUT_UNCONFIRMED, reason: NATIVE_INPUT_UNCONFIRMED };
+      }
       lastActivityRef.current = Date.now();
       try {
         const request = jsonPost(
@@ -1135,7 +1197,7 @@ export function useAcpSession(
         dispatchQueueAction(sessionId, { kind: "prompt_answered", promptId });
       }
     },
-    [sessionId, lastActivityRef],
+    [sessionId, lastActivityRef, requireNativeInput],
   );
 
   // Reports what the submission did, including the prompt id the daemon files the row under,
@@ -1149,9 +1211,31 @@ export function useAcpSession(
         const message = "session is archived; unarchive it first";
         return { kind: "unsent", text, attachments, rowId: null, message, reason: "This session is archived" };
       }
+      if (!requireNativeInput(undefined, "prompt_intent")) {
+        return {
+          kind: "unsent",
+          text,
+          attachments,
+          rowId: null,
+          message: NATIVE_INPUT_UNCONFIRMED,
+          reason: NATIVE_INPUT_UNCONFIRMED,
+        };
+      }
       // Set by the callback below, so a send that never reaches it stays refused.
       let outcome: PromptSendOutcome = { kind: "refused", message: null };
       const admitted = await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
+        const authorizedSnoozeWake = !!snoozedUntilRef.current && inputStateRef.current.promptWakeEligible;
+        if (snoozedUntilRef.current && !requireNativeInput(undefined, "prompt_intent")) {
+          outcome = {
+            kind: "unsent",
+            text: sent,
+            attachments,
+            rowId: null,
+            message: NATIVE_INPUT_UNCONFIRMED,
+            reason: NATIVE_INPUT_UNCONFIRMED,
+          };
+          return;
+        }
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
           const message = "Could not wake this session. Please retry, or unsnooze from the sidebar.";
@@ -1165,7 +1249,14 @@ export function useAcpSession(
           };
           return;
         }
-        const result = await dispatchPromptNow(promptId, sent, attachments, undefined, afterEarlier);
+        const result = await dispatchPromptNow(
+          promptId,
+          sent,
+          attachments,
+          undefined,
+          afterEarlier,
+          authorizedSnoozeWake,
+        );
         if (result.kind === "non_retryable_failure") {
           outcome = {
             kind: "unsent",
@@ -1239,9 +1330,10 @@ export function useAcpSession(
       }
       return outcome;
     },
-    [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow],
+    [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow, requireNativeInput],
   );
 
+  const queueMigrationEligible = status === "open" && canSubmitPromptIntent(state);
   /** Resends a refused prompt as it was sent, attachments included. */
   const retryRejectedPrompt = useCallback(
     async (prompt: RejectedPrompt) => {
@@ -1270,15 +1362,16 @@ export function useAcpSession(
   const queueMigrationRef = useRef(new Map<string, { ready: Promise<void>; skipped: Set<string> }>());
   useEffect(() => {
     if (!sessionId) return;
-    const targets = queueAckTargets.get(sessionId) ?? new Set<Dispatch<Action>>();
-    queueAckTargets.set(sessionId, targets.add(dispatch));
+    const targets = queueAckTargets.get(sessionId) ?? new Map<Dispatch<Action>, () => boolean>();
+    targets.set(dispatch, () => connectionStatusRef.current === "open" && canSubmitPromptIntent(inputStateRef.current));
+    queueAckTargets.set(sessionId, targets);
     return () => {
       targets.delete(dispatch);
       if (!targets.size && queueAckTargets.get(sessionId) === targets) queueAckTargets.delete(sessionId);
     };
   }, [sessionId]);
   useEffect(() => {
-    if (!sessionId || status !== "open") return;
+    if (!sessionId || !queueMigrationEligible) return;
     const resume = (ids: Iterable<string>) => {
       const skipped = queueMigrationRef.current.get(sessionId)?.skipped;
       if (!skipped?.size) return;
@@ -1289,7 +1382,7 @@ export function useAcpSession(
     // A release can land while the connection is closed.
     resume(queueMigrationRef.current.get(sessionId)?.skipped ?? []);
     return onQueueClearRelease(sessionId, resume);
-  }, [sessionId, status]);
+  }, [sessionId, queueMigrationEligible]);
   // The sidebar badge takes this browser's count only between the first queue list after an open and the close.
   const queueListedRef = useRef(false);
   useEffect(() => {
@@ -1308,30 +1401,33 @@ export function useAcpSession(
     if (!sessionId || status !== "open" || (queueClearState && queueClearState !== "resumable")) return;
     let cancelled = false;
     let migration = queueMigrationRef.current.get(sessionId);
-    if (!migration) {
+    if (!migration && queueMigrationEligible) {
       const pending = queuedPromptsRef.current.filter((q) => q.pending);
       const skipped = new Set<string>();
       const ready = waitForReplays(migrateQueue(sessionId, pending, skipped), refreshQueue);
       migration = { ready, skipped };
       queueMigrationRef.current.set(sessionId, migration);
     }
-    const { ready } = migration;
+    const ready = migration?.ready;
     let retry: ReturnType<typeof setTimeout> | undefined;
     void (async () => {
       await ready;
       if (cancelled) return;
       for (const delay of [...QUEUE_LIST_RETRY_MS, null]) {
         let rows: ServerQueuedPrompt[] | null;
+        let queueAtRead: QueuedPrompt[];
         let mutations: number;
         do {
+          if (cancelled) return;
           mutations = queueMutations;
+          queueAtRead = queuedPromptsRef.current;
           rows = await listServerQueue(sessionId);
           if (cancelled) return;
           const pending = queueWrites.get(sessionId);
           if (pending?.size) await Promise.allSettled(pending.keys());
           if (cancelled) return;
           // An overlapping list can miss a mutation.
-        } while (rows !== null && queueMutations !== mutations);
+        } while (rows !== null && (queueMutations !== mutations || queueAtRead !== queuedPromptsRef.current));
         if (rows !== null) {
           const order = queueAdmissionOrder.get(sessionId);
           if (order?.clear && order.clear.state !== "resumable") return;
@@ -1340,7 +1436,7 @@ export function useAcpSession(
             forgetSettledOrder(sessionId, order);
           }
           queueListedRef.current = true;
-          dispatch({ kind: "hydrate_server_queue", rows });
+          dispatch({ kind: "hydrate_server_queue", rows, queueAtRead });
           return;
         }
         // A failed list must not replace the rows on screen. The sidebar falls back to the polled
@@ -1355,16 +1451,25 @@ export function useAcpSession(
       cancelled = true;
       clearTimeout(retry);
     };
-  }, [sessionId, status, state.turnActive, queuedPromptsRef, polledQueuedCount, queueClearState, queueRefresh]);
+  }, [
+    sessionId,
+    status,
+    state.turnActive,
+    queuedPromptsRef,
+    polledQueuedCount,
+    queueClearState,
+    queueRefresh,
+    queueMigrationEligible,
+  ]);
   const shownSentKey = useMemo(() => JSON.stringify(pendingIdsShownSent(state)), [state]);
   // Runs after the effect above, so the first replay of stored rows comes first. A turn change or a reconnect asks again.
   useEffect(() => {
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- reconciles rows with the Daemon; no user event starts it
-    if (!sessionId || status !== "open") return;
+    if (!sessionId || !queueMigrationEligible) return;
     const ids = new Set(JSON.parse(shownSentKey) as string[]);
     const migration = queueMigrationRef.current.get(sessionId);
     if (migration && ids.size) recheckPendingRows(sessionId, ids, migration.skipped, refreshQueue);
-  }, [sessionId, status, state.turnActive, shownSentKey]);
+  }, [sessionId, queueMigrationEligible, state.turnActive, shownSentKey]);
 
   // Queue mutations are optimistic; a failed server call puts the row back or lists the queue again.
   const removeQueuedPrompt = useCallback(
@@ -1384,7 +1489,7 @@ export function useAcpSession(
           queuePosts.get(sessionId)?.taken.add(id);
           notifyQueueDrop(sessionId, [id]);
         }
-        dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
+        dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id }, true);
       };
       const remove = async () => {
         const removals: string[] = [];
@@ -1501,19 +1606,53 @@ export function useAcpSession(
   }, [sessionId]);
 
   // Never bind this to Escape: an accidental press would abort work the user meant to keep.
-  const cancelPrompt = useCallback(async () => {
-    if (!sessionId) return;
-    await postReportingErrors(dispatch, acpUrl(sessionId, "cancel"), { method: "POST" }, ["cancel", "cancelling"]);
-  }, [sessionId]);
+  const hostPromptIntent = state.hostPromptIntent;
+  const performCancelPrompt = useCallback(async (): Promise<string | null> => {
+    if (!sessionId || !ownsLiveAcpActions(sessionId, actionOwner)) return NATIVE_INPUT_UNCONFIRMED;
+    const current = inputStateRef.current;
+    if (current.hostPromptIntent !== hostPromptIntent) return NATIVE_INPUT_UNCONFIRMED;
+    const hostIntent =
+      current.nativeSnapshotSeq != null &&
+      Number.isFinite(current.nativeSnapshotSeq) &&
+      current.connectionUnavailable === null
+        ? current.hostPromptIntent
+        : null;
+    if (!hostIntent && !requireNativeInput()) return NATIVE_INPUT_UNCONFIRMED;
+    const request: RequestInit = { method: "POST" };
+    if (hostIntent) {
+      request.headers = { "Content-Type": "application/json" };
+      request.body = JSON.stringify({ host_prompt_intent: hostIntent });
+    }
+    const message = await postErrorMessage(acpUrl(sessionId, "cancel"), request, ["cancel", "cancelling"]);
+    if (message && ownsLiveAcpActions(sessionId, actionOwner)) dispatch({ kind: "error", message });
+    return message;
+  }, [sessionId, actionOwner, hostPromptIntent, requireNativeInput]);
+  const cancelPrompt = useCallback(async () => (await performCancelPrompt()) === null, [performCancelPrompt]);
 
+  const performCancelSubagent = useCallback(
+    async (childId: string): Promise<string | null> => {
+      if (!sessionId || !ownsLiveAcpActions(sessionId, actionOwner)) return NATIVE_INPUT_UNCONFIRMED;
+      if (!requireNativeInput()) return NATIVE_INPUT_UNCONFIRMED;
+      const message = await cancelSubagent(sessionId, childId);
+      if (message && ownsLiveAcpActions(sessionId, actionOwner)) dispatch({ kind: "error", message });
+      return message;
+    },
+    [sessionId, actionOwner, requireNativeInput],
+  );
   const cancelSubagentById = useCallback(
     async (childId: string) => {
-      if (!sessionId) return;
-      const message = await cancelSubagent(sessionId, childId);
-      if (message) dispatch({ kind: "error", message });
+      await performCancelSubagent(childId);
     },
-    [sessionId],
+    [performCancelSubagent],
   );
+
+  useLayoutEffect(() => {
+    if (!sessionId) return;
+    return registerLiveAcpActions(sessionId, actionOwner, {
+      cancelPrompt: performCancelPrompt,
+      cancelSubagent: performCancelSubagent,
+    });
+  }, [sessionId, actionOwner, performCancelPrompt, performCancelSubagent]);
 
   const steerable = !!state.promptCapabilities?.steering && !state.cancelling && !state.compacting;
 
@@ -1522,6 +1661,7 @@ export function useAcpSession(
     async (prompt: QueuedPrompt) => {
       const sid = sessionIdRef.current;
       if (!sid) return;
+      if (!requireNativeInput(undefined, "prompt_intent")) return;
       if (state.turnActive && !steerable) {
         await cancelPrompt();
         return;
@@ -1553,34 +1693,38 @@ export function useAcpSession(
       });
       if (!admitted) reportError(CLEAR_UNCONFIRMED_MESSAGE);
     },
-    [sessionIdRef, state.turnActive, steerable, cancelPrompt, dispatchPromptNow],
+    [sessionIdRef, state.turnActive, steerable, cancelPrompt, dispatchPromptNow, requireNativeInput],
   );
 
   // Pessimistic: the value changes when the adapter confirms; pending only dims the clicked option.
   const setConfigOption = useCallback(
     async (configId: string, value: string) => {
       if (!sessionId) return;
+      if (!requireNativeInput()) return;
       dispatch({ kind: "set_pending_config_option", configId, value });
-      await postReportingErrors(
-        dispatch,
+      const message = await postErrorMessage(
         acpUrl(sessionId, "config-option"),
         jsonPost({ config_id: configId, value }),
         [`set ${configId}`, `setting ${configId}`],
         () => dispatch({ kind: "clear_pending_config_option_if_match", configId, value }),
       );
+      if (message) dispatch({ kind: "error", message });
     },
-    [sessionId],
+    [sessionId, requireNativeInput],
   );
 
   // The server publishes the resulting Stopped event; no client-side Stopped is fabricated.
+  const hostOnlyForceRefused = hostPromptIntent != null && !(state.turnActive && nativeInputAvailable(state));
   const forceEndTurn = useCallback(async () => {
-    if (!sessionId) return;
+    if (!sessionId || !ownsLiveAcpActions(sessionId, actionOwner) || hostOnlyForceRefused) return;
+    if (inputStateRef.current.hostPromptIntent !== hostPromptIntent) return;
     lastActivityRef.current = Date.now();
-    await postReportingErrors(dispatch, acpUrl(sessionId, "force_end_turn"), { method: "POST" }, [
+    const message = await postErrorMessage(acpUrl(sessionId, "force_end_turn"), { method: "POST" }, [
       "force end turn",
       "forcing end turn",
     ]);
-  }, [sessionId, lastActivityRef]);
+    if (message && ownsLiveAcpActions(sessionId, actionOwner)) dispatch({ kind: "error", message });
+  }, [sessionId, actionOwner, hostOnlyForceRefused, hostPromptIntent, inputStateRef, lastActivityRef]);
 
   const dismissers = useMemo(
     () => ({
@@ -1661,16 +1805,7 @@ export function useAcpSession(
     clearQueue,
     resumeAfterClear,
     sendQueuedNow,
-    canSendQueuedNow:
-      status === "open" &&
-      !state.workerStopped &&
-      !state.workerRestarting &&
-      // Same mirror: "Send now" is offered wherever a prompt can start a worker, which is what
-      // lets a row queued before the park drain without waiting out the reset window.
-      (workerState === "running" ||
-        state.workerIdleStopped ||
-        state.rateLimitRetriesExhausted ||
-        state.rateLimitParked),
+    canSendQueuedNow: status === "open" && canSubmitPromptIntent(state) && workerState !== "stopping",
     /** Send now would cancel a running, non-steerable turn rather than send immediately. */
     sendNowInterruptsTurn: state.turnActive && !steerable,
     setConfigOption,

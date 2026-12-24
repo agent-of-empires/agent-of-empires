@@ -37,6 +37,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                     text: text.clone(),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
     }
@@ -49,6 +50,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                 reason: "prompt_complete".into(),
                 initiator: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let content = format!("{}tool-tail-🦀", "y".repeat(17 * 1024 * 1024));
@@ -69,6 +71,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                 completed_at,
                 async_subagent: false,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
 
@@ -255,7 +258,12 @@ async fn retained_replay_preserves_reducer_state_across_pages() {
     for (index, event) in events.iter().enumerate() {
         state
             .acp_event_store
-            .record(&id, index as u64 + 1, event)
+            .record(
+                &id,
+                index as u64 + 1,
+                event,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
     }
     let app = Router::new()
@@ -319,7 +327,12 @@ async fn retained_endpoint_returns_raw_conflict_for_stale_identity() {
     let state = test_support::build_test_app_state(vec![instance]);
     state
         .acp_event_store
-        .record(&id, 1, &Event::ThinkingStarted)
+        .record(
+            &id,
+            1,
+            &Event::ThinkingStarted,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
     let app = Router::new()
         .route("/api/sessions/{id}/acp/replay", get(acp_replay))
@@ -344,7 +357,12 @@ async fn retained_endpoint_returns_raw_conflict_for_stale_identity() {
         .unwrap();
     state
         .acp_event_store
-        .record(&id, 2, &Event::ThinkingEnded)
+        .record(
+            &id,
+            2,
+            &Event::ThinkingEnded,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
     let response = http
         .get(&url)
@@ -388,6 +406,7 @@ async fn retained_replay_rejects_content_changes_during_pagination() {
                     text: format!("retained-{seq}\n\n"),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
     }
@@ -412,6 +431,7 @@ async fn retained_replay_rejects_content_changes_during_pagination() {
                                         text: "retained-4".into(),
                                         message_id: None,
                                     },
+                                    &crate::acp::event_sender::EventMetadata::history(),
                                 )
                                 .unwrap();
                         }
@@ -464,7 +484,12 @@ async fn retained_snapshot_tolerates_appends_and_stays_inside_the_first_high_wat
     for seq in 1..=3 {
         state
             .acp_event_store
-            .record(&id, seq, &chunk(format!("retained-{seq}\n\n")))
+            .record(
+                &id,
+                seq,
+                &chunk(format!("retained-{seq}\n\n")),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
     }
     let appended = Arc::new(AtomicBool::new(false));
@@ -481,7 +506,12 @@ async fn retained_snapshot_tolerates_appends_and_stays_inside_the_first_high_wat
                         if q.since == 2 && !appended.swap(true, Ordering::SeqCst) {
                             state
                                 .acp_event_store
-                                .record(&id, 4, &chunk("retained-4".into()))
+                                .record(
+                                    &id,
+                                    4,
+                                    &chunk("retained-4".into()),
+                                    &crate::acp::event_sender::EventMetadata::history(),
+                                )
                                 .unwrap();
                         }
                         acp_replay(State(state), Path(id), Query(q)).await
@@ -521,7 +551,9 @@ async fn retained_replay_marks_pinned_sequence_gaps() {
     use crate::acp::{event_store::EventStore, state::Event};
     use axum::{routing::get, Router};
     let dir = tempfile::tempdir().unwrap();
-    let store = std::sync::Arc::new(EventStore::open(&dir.path().join("events.db"), 3).unwrap());
+    let store = std::sync::Arc::new(
+        EventStore::open(&dir.path().join("events.db"), 3, Default::default()).unwrap(),
+    );
     let inst = crate::session::Instance::new("pinned metadata", "/tmp");
     let id = inst.id.clone();
     store
@@ -531,6 +563,7 @@ async fn retained_replay_marks_pinned_sequence_gaps() {
             &Event::AvailableCommandsUpdated {
                 commands: Vec::new(),
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     for seq in 2..=20 {
@@ -542,14 +575,16 @@ async fn retained_replay_marks_pinned_sequence_gaps() {
                     text: format!("message-{seq}"),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
     }
     assert_eq!(
         store
             .replay_from(&id, 0)
+            .unwrap()
             .iter()
-            .map(|(seq, _)| *seq)
+            .map(|frame| frame.seq)
             .collect::<Vec<_>>(),
         [1, 18, 19, 20]
     );

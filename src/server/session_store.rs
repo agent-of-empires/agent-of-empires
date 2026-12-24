@@ -24,6 +24,13 @@ fn before_adoption_for_test() {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitScope {
+    Launch,
+    Attachment,
+    Checkpoint,
+}
+
 async fn settle_deferred_release<F>(
     retry: bool,
     shutdown: &tokio_util::sync::CancellationToken,
@@ -126,7 +133,7 @@ impl NativeSessionStore {
     }
 
     fn check_source(&self) -> Result<()> {
-        ensure_healthy(&self.state)?;
+        self.check_physical_source()?;
         if let Some((id, _, _, _)) = &self.launch_identity {
             let rows = self.state.instances.blocking_read();
             self.validate_launch_identity(&rows)?;
@@ -136,6 +143,11 @@ impl NativeSessionStore {
                 crate::session::LifecycleReservationError::Superseded
             );
         }
+        Ok(())
+    }
+
+    fn check_physical_source(&self) -> Result<()> {
+        ensure_healthy(&self.state)?;
         self.storage.verify_bound_profile().map_err(|error| {
             let publication = self.state.publication.blocking_write();
             mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
@@ -427,9 +439,14 @@ impl NativeSessionStore {
         mutation: &mut SessionMutation<'_>,
         status: Option<super::reload::StatusCommit>,
         highest_seq: Option<(&str, u64)>,
-        attachment_checks_write: bool,
+        scope: CommitScope,
     ) -> Result<()> {
-        self.check_source()?;
+        let validate_launch = scope != CommitScope::Checkpoint;
+        if validate_launch {
+            self.check_source()?;
+        } else {
+            self.check_physical_source()?;
+        }
         let reload = self
             .runtime
             .block_on(self.state.session_service.disk_reload_guard());
@@ -447,9 +464,12 @@ impl NativeSessionStore {
         let mut staged = false;
         let mut commit = || {
             transition.update_with_snapshot(&self.storage, |rows, groups| {
-                let result = self
-                    .validate_launch_identity(rows)
-                    .and_then(|()| mutation(rows, groups));
+                let result = if validate_launch {
+                    self.validate_launch_identity(rows)
+                } else {
+                    Ok(())
+                }
+                .and_then(|()| mutation(rows, groups));
                 staged = result.is_ok();
                 rejected = result.is_err();
                 result
@@ -477,7 +497,7 @@ impl NativeSessionStore {
             Ok(committed) => committed,
             Err(error) => {
                 // A proven attachment rollback must still be able to restore the agent.
-                if !(rejected || attachment_checks_write && staged)
+                if !(rejected || scope == CommitScope::Attachment && staged)
                     && !error.is::<StopHistoryAdvanced>()
                     && !error.is::<NativeStoreUnavailable>()
                 {
@@ -515,7 +535,7 @@ impl NativeSessionStore {
             mutation,
             Some(super::reload::StatusCommit::Lifecycle),
             Some((id, boundary)),
-            false,
+            CommitScope::Launch,
         )
     }
 
@@ -744,7 +764,7 @@ impl SessionStore for NativeSessionStore {
             mutation,
             Some(super::reload::StatusCommit::Lifecycle),
             None,
-            false,
+            CommitScope::Launch,
         )
     }
 
@@ -753,7 +773,7 @@ impl SessionStore for NativeSessionStore {
             mutation,
             Some(super::reload::StatusCommit::Lifecycle),
             None,
-            true,
+            CommitScope::Attachment,
         )
     }
 
@@ -762,12 +782,32 @@ impl SessionStore for NativeSessionStore {
             mutation,
             Some(super::reload::StatusCommit::LaunchReady),
             None,
-            false,
+            CommitScope::Launch,
         )
     }
 
     fn commit_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, None, None, false)
+        self.commit_with_status(mutation, None, None, CommitScope::Launch)
+    }
+
+    fn commit_launch_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_metadata(mutation)
+    }
+
+    fn commit_metadata_checkpoint(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        // Metadata uses the original bound handles, never a profile-name reopen.
+        // Do not wait on namespace exclusion while the caller holds its native fence.
+        let _namespace = self
+            .state
+            .profile_namespace
+            .try_read()
+            .map_err(|_| anyhow::anyhow!("native metadata namespace is busy"))?;
+        self.commit_with_status(
+            mutation,
+            Some(super::reload::StatusCommit::Lifecycle),
+            None,
+            CommitScope::Checkpoint,
+        )
     }
 
     fn migrate_sandbox_store(
@@ -1166,174 +1206,231 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn created_launch_readiness_preserves_an_admitted_turn_and_newer_generation() {
-        use crate::acp::{protocol::AcpBroadcastFrame, Event};
-        use crate::session::{LifecycleReservationError, Status, View};
-        let _home = crate::session::test_support::isolate_app_dir();
-        for active in [false, true] {
-            let mut row = Instance::new("handshake race", "/tmp");
-            row.source_profile = "default".into();
-            row.view = View::Structured;
-            row.status = Status::Starting;
-            row.lifecycle_generation = 7;
-            let id = row.id.clone();
-            let storage = Storage::new_unwatched("default").unwrap();
-            storage
-                .update(|rows, _| {
-                    *rows = vec![row.clone()];
-                    Ok(())
-                })
-                .unwrap();
-            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            let listener =
-                tokio::spawn(super::super::acp_events::acp_event_listener(state.clone()));
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while state.acp_events_tx.receiver_count() == 0 {
-                    tokio::task::yield_now().await;
+    async fn creation_boundary_preserves_negotiated_acp_capability() {
+        use crate::server::managed::with_managed;
+        use crate::session::Status;
+        use std::time::Duration;
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                for (initial, capable) in [(None, true), (Some(true), false)] {
+                    let project = scope.tempdir();
+                    let (new_session, requested) = tokio::sync::oneshot::channel();
+                    let mut new_session = Some(new_session);
+                    let (config, peer) = scope.native_peer(project.path().into(), "claude", "claude", move |request| {
+                        let id = request.get("id")?;
+                        match request["method"].as_str()? {
+                            "initialize" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":capable}}})),
+                            "session/new" => {
+                                new_session.take().unwrap().send(id.clone()).unwrap();
+                                None
+                            }
+                            other => panic!("unexpected native request: {other}"),
+                        }
+                    });
+                    let managed = scope.spawn(config, "capability-race").await.unwrap();
+                    let request = tokio::time::timeout(Duration::from_secs(10), requested).await.unwrap().unwrap();
+                    let id = managed.id.clone();
+                    let state = scope.state.clone();
+                    let mut launching = {
+                        let mut rows = state.instances.write().await;
+                        let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                        row.acp_load_session_capable = initial;
+                        row.clone()
+                    };
+                    let generation = launching.lifecycle_generation;
+                    let listener = tokio::spawn(super::super::acp_events::acp_event_listener(state.clone()));
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while state.acp_events_tx.receiver_count() < 2 {
+                            tokio::task::yield_now().await;
+                        }
+                    }).await.unwrap();
+                    peer.send(serde_json::json!({"jsonrpc":"2.0","id":request,"result":{"sessionId":format!("capability-{capable}")}})).await;
+                    managed.ready().await;
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while state.instances.read().await.iter().find(|row| row.id == id).unwrap().acp_load_session_capable != Some(capable) {
+                            tokio::task::yield_now().await;
+                        }
+                    }).await.unwrap();
+                    let producer_state = state.clone();
+                    let producer_id = id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let native = NativeSessionStore::open(producer_state, "test", Some(producer_id)).unwrap();
+                        launching.commit_created_launch(&native, generation, Status::Idle)
+                    }).await.unwrap().unwrap();
+                    assert_eq!(state.instances.read().await.iter().find(|row| row.id == id).unwrap().acp_load_session_capable, Some(capable));
+                    listener.abort();
+                    let _ = listener.await;
+                    managed.stop_and_forget().await;
                 }
             })
-            .await
-            .unwrap();
-            let (committed, observed) = tokio::sync::oneshot::channel();
-            let (release, blocked) = std::sync::mpsc::channel();
-            let producer_state = state.clone();
-            let mut launching = row.clone();
-            let producer = tokio::task::spawn_blocking(move || {
-                let native =
-                    NativeSessionStore::open(producer_state, "default", Some(launching.id.clone()))
-                        .unwrap();
-                before_next_adoption_for_test(move || {
-                    committed.send(()).unwrap();
-                    blocked
-                        .recv_timeout(std::time::Duration::from_secs(10))
-                        .unwrap();
-                });
-                launching.commit_created_launch(&native, 7, Status::Idle)
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(10), observed)
-                .await
-                .unwrap()
-                .unwrap();
-            if active {
-                let event = Event::UserPromptSent {
-                    merged_prompt_ids: Vec::new(),
-                    text: "hold this turn".into(),
-                    attachments: vec![],
-                    prompt_id: None,
-                    synthesized: false,
-                    origin_plugin: None,
-                    origin_session: None,
-                    origin: crate::daemon::PromptOrigin::Unknown,
-                };
-                state.acp_event_store.record(&id, 1, &event).unwrap();
-                state
-                    .acp_events_tx
-                    .send(AcpBroadcastFrame {
-                        session_id: id.clone(),
-                        seq: 1,
-                        event: Arc::new(event),
-                        worker_generation: None,
-                        sidebar_status: None,
-                        recorded_at: None,
-                    })
-                    .unwrap();
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while state.instances.read().await[0].status != Status::Running {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-                assert!(
-                    state
-                        .session_service
-                        .fold_control_state(&id)
-                        .await
-                        .turn_active
-                );
-            }
-            release.send(()).unwrap();
-            producer.await.unwrap().unwrap();
-            assert_eq!(
-                state.instances.read().await[0].status,
-                if active {
-                    Status::Running
-                } else {
-                    Status::Idle
-                },
-            );
-            if active {
-                assert!(
-                    state
-                        .session_service
-                        .fold_control_state(&id)
-                        .await
-                        .turn_active
-                );
-                let event = Event::Stopped {
-                    reason: "prompt_complete".into(),
-                    initiator: None,
-                };
-                state.acp_event_store.record(&id, 2, &event).unwrap();
-                let sidebar_status = state.acp_control_cache.apply_if_cached(&id, 2, &event);
-                state
-                    .acp_events_tx
-                    .send(AcpBroadcastFrame {
-                        session_id: id.clone(),
-                        seq: 2,
-                        event: Arc::new(event),
-                        worker_generation: None,
-                        sidebar_status,
-                        recorded_at: None,
-                    })
-                    .unwrap();
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while state.instances.read().await[0].status != Status::Idle {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-                assert!(
-                    !state
-                        .session_service
-                        .fold_control_state(&id)
-                        .await
-                        .turn_active
-                );
-            }
-            listener.abort();
-            let _ = listener.await;
-            storage
-                .update(|rows, _| {
-                    rows[0].lifecycle_generation = 8;
-                    rows[0].status = Status::Stopped;
-                    Ok(())
-                })
-                .unwrap();
-            {
-                let mut rows = state.instances.write().await;
-                rows[0].lifecycle_generation = 8;
-                rows[0].status = Status::Stopped;
-            }
-            let error = tokio::task::spawn_blocking(move || {
-                let native = NativeSessionStore::open(state, "default", Some(id)).unwrap();
-                row.commit_created_launch(&native, 7, Status::Idle)
-            })
-            .await
-            .unwrap()
-            .unwrap_err();
-            assert_eq!(
-                error.downcast_ref::<LifecycleReservationError>(),
-                Some(&LifecycleReservationError::Superseded)
-            );
-            let persisted = storage.load().unwrap();
-            assert_eq!(persisted[0].lifecycle_generation, 8);
-            assert_eq!(persisted[0].status, Status::Stopped);
-        }
+        }).await;
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn created_launch_readiness_preserves_an_admitted_turn_and_newer_generation() {
+        use crate::server::managed::with_managed;
+        use crate::session::{LifecycleReservationError, Status};
+        use std::time::Duration;
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                for active in [false, true] {
+                    let project = scope.tempdir();
+                    let (prompt, requested) = tokio::sync::oneshot::channel();
+                    let mut prompt = Some(prompt);
+                    let (config, peer) = scope.native_peer(project.path().into(), "claude", "claude", move |request| {
+                        let id = request.get("id")?;
+                        match request["method"].as_str()? {
+                            "initialize" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}})),
+                            "session/new" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":format!("adoption-{active}")}})),
+                            "session/prompt" => { prompt.take().unwrap().send(id.clone()).unwrap(); None }
+                            other => panic!("unexpected native request: {other}"),
+                        }
+                    });
+                    let managed = scope.spawn(config, "handshake-race").await.unwrap();
+                    managed.ready().await;
+                    let state = scope.state.clone();
+                    let id = managed.id.clone();
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while state.instances.read().await.iter().find(|row| row.id == id).unwrap().status != Status::Idle { tokio::task::yield_now().await; }
+                    }).await.unwrap();
+                    drop(state.session_service.prompt_submission(&id).await);
+                    let storage = Storage::open_unwatched("test").unwrap();
+                    storage.update(|rows, _| { rows.iter_mut().find(|row| row.id == id).unwrap().status = Status::Starting; Ok(()) }).unwrap();
+                    let mut row = {
+                        let mut rows = state.instances.write().await;
+                        let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                        row.status = Status::Starting;
+                        row.clone()
+                    };
+                    let generation = row.lifecycle_generation;
+                    let listener = tokio::spawn(super::super::acp_events::acp_event_listener(state.clone()));
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while state.acp_events_tx.receiver_count() < 2 {
+                            tokio::task::yield_now().await;
+                        }
+                    }).await.unwrap();
+                    let producer_state = state.clone();
+                    let mut launching = row.clone();
+                    let request = if active {
+                        managed.send_prompt("hold this turn", &[]).await.unwrap();
+                        let request = tokio::time::timeout(Duration::from_secs(10), requested).await.unwrap().unwrap();
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            while !state.session_service.fold_control_state(&id).await.unwrap().turn_active { tokio::task::yield_now().await; }
+                        }).await.unwrap();
+                        Some(request)
+                    } else { None };
+                    tokio::task::spawn_blocking(move || {
+                        let native = NativeSessionStore::open(producer_state, "test", Some(launching.id.clone())).unwrap();
+                        launching.commit_created_launch(&native, generation, Status::Idle)
+                    }).await.unwrap().unwrap();
+                    let expected = if active { Status::Running } else { Status::Idle };
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while state.instances.read().await.iter().find(|row| row.id == id).unwrap().status != expected { tokio::task::yield_now().await; }
+                    }).await.unwrap();
+                    assert_eq!(state.session_service.fold_control_state(&id).await.unwrap().turn_active, active);
+                    if let Some(request) = request {
+                        peer.send(serde_json::json!({"jsonrpc":"2.0","id":request,"result":{"stopReason":"end_turn"}})).await;
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            while state.session_service.fold_control_state(&id).await.unwrap().turn_active || state.instances.read().await.iter().find(|row| row.id == id).unwrap().status != Status::Idle { tokio::task::yield_now().await; }
+                        }).await.unwrap();
+                    }
+                    managed.stop_session().await;
+                    let stopped = storage.load().unwrap().into_iter().find(|row| row.id == id).unwrap();
+                    assert!(stopped.lifecycle_generation > generation);
+                    assert_eq!(stopped.status, Status::Stopped);
+                    let stopped_generation = stopped.lifecycle_generation;
+                    listener.abort();
+                    let _ = listener.await;
+                    let error = tokio::task::spawn_blocking(move || {
+                        let native = NativeSessionStore::open(state, "test", Some(id)).unwrap();
+                        row.commit_created_launch(&native, generation, Status::Idle)
+                    }).await.unwrap().unwrap_err();
+                    assert_eq!(error.downcast_ref::<LifecycleReservationError>(), Some(&LifecycleReservationError::Superseded));
+                    let persisted = storage.load().unwrap().into_iter().find(|stored| stored.id == managed.id).unwrap();
+                    assert_eq!(persisted.lifecycle_generation, stopped_generation);
+                    assert_eq!(persisted.status, Status::Stopped);
+                    scope.finish_conversation_case().await;
+                }
+            })
+        }).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retained_metadata_checkpoint_ignores_only_launch_title_admission() -> Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut original = Instance::new("original title", "/tmp");
+        original.source_profile = "default".into();
+        original.view = crate::session::View::Structured;
+        original.fork_pending = Some("original-parent".into());
+        original.import_pending = Some(true);
+        let id = original.id.clone();
+        let storage = Storage::new_unwatched("default")?;
+        storage.update(|rows, _| {
+            *rows = vec![original.clone()];
+            Ok(())
+        })?;
+        let state = crate::server::test_support::build_test_app_state(vec![original.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let (launch, ()) =
+            NativeSessionStore::open_for_launch(state.clone(), &original, ()).await?;
+        let state_for_commit = state.clone();
+        let checkpoint_id = id.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let context =
+                crate::acp::state::NativeEventContext::capture(&original, launch.storage())?;
+            let selection = original.conversation_state();
+            let canonical = NativeSessionStore::open(state_for_commit, "default", None)?;
+            canonical.commit(&mut |rows, _| {
+                rows.iter_mut()
+                    .find(|row| row.id == checkpoint_id)
+                    .unwrap()
+                    .title = "renamed while fork pending".into();
+                Ok(())
+            })?;
+            assert!(
+                launch.commit(&mut |_, _| Ok(())).is_err(),
+                "launch admission must remain title-fenced"
+            );
+            launch.commit_metadata_checkpoint(&mut |rows, _| {
+                let row = rows.iter_mut().find(|row| row.id == checkpoint_id).unwrap();
+                anyhow::ensure!(
+                    crate::acp::state::NativeEventContext::capture(row, launch.storage())?
+                        == context
+                        && selection.matches_checkpoint(row)
+                        && row.acp_session_id == original.acp_session_id
+                        && row.fork_pending == original.fork_pending
+                        && row.import_pending == original.import_pending
+                );
+                row.fork_pending = None;
+                row.import_pending = None;
+                Ok(())
+            })?;
+            assert!(
+                launch.load().is_err(),
+                "metadata checkpoint must not relax later launch reads"
+            );
+            let rows = launch.storage().load()?;
+            let row = rows.iter().find(|row| row.id == checkpoint_id).unwrap();
+            assert_eq!(row.title, "renamed while fork pending");
+            assert_eq!(row.acp_session_id, original.acp_session_id);
+            assert!(row.fork_pending.is_none() && row.import_pending.is_none());
+            Ok(())
+        })
+        .await??;
+        let rows = state.instances.read().await;
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.title, "renamed while fork pending");
+        assert!(
+            row.acp_session_id.is_none()
+                && row.fork_pending.is_none()
+                && row.import_pending.is_none()
+        );
+        Ok(())
+    }
     #[test]
     #[serial_test::serial]
     fn native_profile_adoption_keeps_acknowledged_queue_updates() {
@@ -1517,6 +1614,59 @@ mod tests {
         Ok((source, target, state, moving))
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn prompt_touch_preserves_live_structured_status_and_idle_clock() -> Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        for status in [
+            crate::session::Status::Running,
+            crate::session::Status::Waiting,
+        ] {
+            let mut row = Instance::new("live structured", "/tmp");
+            row.source_profile = "default".into();
+            row.view = crate::session::View::Structured;
+            crate::server::test_support::select_retained_for_test(&mut row);
+            let prior_access = crate::time::Timestamp::now() - crate::time::Duration::days(2);
+            row.last_accessed_at = Some(prior_access);
+            row.idle_entered_at =
+                Some(crate::time::Timestamp::now() - crate::time::Duration::hours(3));
+            let storage = Storage::new_unwatched("default")?;
+            storage.update(|rows, _| {
+                *rows = vec![row.clone()];
+                Ok(())
+            })?;
+            row.status = status;
+            row.idle_entered_at =
+                Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(7));
+            row.plugin_revival_pending = true;
+            row.last_error.set("live diagnostic");
+            let idle = row.idle_entered_at;
+            let id = row.id.clone();
+            let state = crate::server::test_support::build_test_app_state(vec![row]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let mut transitions = state.status_tx.subscribe();
+            assert!(matches!(
+                state
+                    .session_service
+                    .touch_and_wake_on_prompt(&id, false)
+                    .await,
+                crate::server::session_service::PromptTouch::Touched { .. }
+            ));
+            let rows = state.instances.read().await;
+            assert_eq!(rows[0].status, status);
+            assert_eq!(rows[0].idle_entered_at, idle);
+            assert_eq!(rows[0].last_error.as_deref(), Some("live diagnostic"));
+            assert!(rows[0].plugin_revival_pending);
+            assert!(matches!(
+                transitions.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            let persisted = storage.load()?;
+            assert_eq!(persisted[0].status, crate::session::Status::Idle);
+            assert!(persisted[0].last_accessed_at > Some(prior_access));
+        }
+        Ok(())
+    }
     #[tokio::test]
     #[serial_test::serial]
     async fn native_group_route_reflects_subtrees_and_empty_groups() -> Result<()> {

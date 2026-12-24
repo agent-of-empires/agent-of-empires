@@ -31,6 +31,7 @@ async function expectAtTranscriptEnd(page: Page, card: Locator) {
 test("a stopped Session's card starts it", async ({ page }) => {
   const mock = await mockAcpSession(page, {
     title: "phone-stopped",
+    nativeAvailable: false,
     workerState: "absent",
     acpSessionId: "acp-1",
     sessionFields: { acp_agent: "fake-agent" },
@@ -53,6 +54,7 @@ test("a Start refused after the card left still says so when the card comes back
   const fields: Record<string, unknown> = { acp_agent: "fake-agent", acp_worker_state: "absent" };
   const mock = await mockAcpSession(page, {
     title: "phone-start-refused",
+    nativeAvailable: false,
     acpSessionId: "acp-1",
     sessionFields: fields,
     initialEvents: [stopped("user_stopped")],
@@ -110,6 +112,7 @@ for (const c of ADAPTER_CASES) {
   }) => {
     const mock = await mockAcpSession(page, {
       title: "phone-adapter",
+      nativeAvailable: false,
       // The Daemon follows every compatibility refusal with a startup error (publish_rejection).
       initialEvents: [
         { IncompatibleAgent: { detail: c.detail } },

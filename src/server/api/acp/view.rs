@@ -89,6 +89,38 @@ fn resolve_structured_seed(
     }
 }
 
+fn structured_seed_for(
+    instance: &Instance,
+    agent_name: &str,
+    selected_session_id: Option<&str>,
+) -> (
+    StructuredSeed,
+    Option<crate::session::capture::ClaudeStorePin>,
+) {
+    let claude_store_pin = instance.selected_claude_store_pin();
+    let selected_acp_session_id = match &instance.resume_intent {
+        ResumeIntent::Use(id) => Some(id.as_str()),
+        ResumeIntent::Cleared => None,
+        _ => instance.acp_session_id.as_deref(),
+    };
+    let resume_sid = if matches!(instance.resume_intent, ResumeIntent::Cleared) {
+        None
+    } else {
+        selected_session_id.or(instance.agent_session_id.as_deref())
+    };
+    let transcript_present = instance.is_sandboxed()
+        || resume_sid.is_some_and(|sid| instance.claude_transcript_on_disk(sid) != Some(false));
+    let seed = resolve_structured_seed(
+        &instance.execution_identity_name(agent_name),
+        agent_name,
+        selected_acp_session_id,
+        resume_sid,
+        instance.import_pending == Some(true),
+        transcript_present,
+    );
+    (seed, claude_store_pin)
+}
+
 fn adopt_persisted_structured_instance(
     cached: Instance,
     mut persisted: Instance,
@@ -168,17 +200,18 @@ pub async fn acp_enable(
     }
 
     let agent_name = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
-    if let Err(resp) = commit_structured_view(
+    let (import_terminal, reservation) = match commit_structured_view(
         &state,
         &mut instance,
-        &agent_name,
         selected_binding.as_ref(),
+        &agent_name,
         namespace,
     )
     .await
     {
-        return resp;
-    }
+        Ok(import_terminal) => import_terminal,
+        Err(response) => return response,
+    };
     tracing::info!(
         target: "acp.switch",
         session = %id,
@@ -186,46 +219,61 @@ pub async fn acp_enable(
         agent = %agent_name,
         "view switched"
     );
-    spawn_enabled_worker(state.clone(), instance, agent_name, selected_conversation);
+    spawn_enabled_worker(
+        state.clone(),
+        instance,
+        agent_name,
+        selected_conversation,
+        import_terminal,
+        reservation,
+    );
     view_response(&state, id, View::Structured).await
 }
 
-/// The terminal conversation the first structured start must load, and whether its transcript was
-/// seen. `None` when it is known to be missing.
-fn carried_conversation(
-    row: &Instance,
-    acp_agent: &str,
-    sid: Option<&str>,
-) -> Option<(String, bool)> {
-    let on_disk = row.claude_transcript_on_disk(sid?);
-    let seed = resolve_structured_seed(
-        &row.execution_identity_name(acp_agent),
-        acp_agent,
-        row.acp_session_id.as_deref(),
-        sid,
-        row.import_pending == Some(true),
-        on_disk != Some(false),
-    );
-    seed.stored_acp_session_id
-        .filter(|_| seed.import_terminal)
-        .map(|sid| (sid, on_disk == Some(true)))
-}
-
-/// Commit the structured view and publish its authoritative status once. The row becomes
-/// visible to the reconciler here, so it already names the conversation to load.
+/// Reserve the worker before committing and publishing the structured view.
 async fn commit_structured_view(
     state: &Arc<AppState>,
     instance: &mut Instance,
-    agent_name: &str,
     selected_binding: Option<&crate::session::ConversationBinding>,
+    agent_name: &str,
     namespace: tokio::sync::OwnedRwLockReadGuard<()>,
-) -> Result<(), Response> {
+) -> Result<(bool, crate::acp::supervisor::ResumeReservation), Response> {
     let inst_for_transition = instance.clone();
     let profile = instance.source_profile.clone();
     let commit_state = state.clone();
     let binding_for_transition = selected_binding.cloned();
-    let acp_agent = agent_name.to_owned();
-    let transition = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+    let agent_for_transition = agent_name.to_owned();
+    let (inst_for_transition, agent_for_transition, kind) = tokio::task::spawn_blocking(move || {
+        let (seed, _) = structured_seed_for(
+            &inst_for_transition,
+            &agent_for_transition,
+            inst_for_transition.selected_claude_conversation().map(|(sid, _)| sid),
+        );
+        let kind = if seed.stored_acp_session_id.is_some() {
+            crate::acp::supervisor::ResumeKind::Spawn
+        } else {
+            crate::acp::supervisor::ResumeKind::SpawnFirst
+        };
+        (inst_for_transition, agent_for_transition, kind)
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(target: "acp.switch", session = %instance.id, %error, "structured launch preflight failed");
+        internal_error("failed to switch session to structured view")
+    })?;
+    // The reconciler admits before acquiring the instance lock. Reserve while
+    // the row is still terminal, and keep that lease through deferred launch.
+    let mut reservation = state
+        .acp_supervisor
+        .reserve_spawn(
+            &instance.id,
+            kind,
+            crate::process::worker_registry::ResumeAuthority::Explicit,
+        )
+        .await
+        .map_err(|error| supervisor_error_response("enable admission failed", &error))?;
+    let cancellation = reservation.cancellation().clone();
+    let transition = tokio::task::spawn_blocking(move || -> anyhow::Result<(Instance, bool)> {
         let _namespace = namespace;
         use crate::session::SessionStore;
         let storage = crate::server::session_store::NativeSessionStore::open(
@@ -236,18 +284,52 @@ async fn commit_structured_view(
             .map_err(|error| {
                 anyhow::anyhow!("failed to acquire terminal-to-ACP lifecycle lock: {error}")
             })?;
+        let source_conversation = inst_for_transition.conversation_state();
+        let matches_source = |row: &Instance| {
+            row.created_at == inst_for_transition.created_at
+                && row.title == inst_for_transition.title
+                && row.tool == inst_for_transition.tool
+                && row.effective_profile() == profile
+                && row.lifecycle_generation == inst_for_transition.lifecycle_generation
+                && row.view == inst_for_transition.view
+                && row.terminal_handoff.is_none()
+                && row.project_path == inst_for_transition.project_path
+                && row.agent_name == inst_for_transition.agent_name
+                && row.agent_provider == inst_for_transition.agent_provider
+                && row.acp_session_id == inst_for_transition.acp_session_id
+                && row.fork_pending == inst_for_transition.fork_pending
+                && row.import_pending == inst_for_transition.import_pending
+                && row.acp_establishment == inst_for_transition.acp_establishment
+                && source_conversation.matches_checkpoint(row)
+        };
         let current = storage.load()?.into_iter()
             .find(|row| row.id == inst_for_transition.id)
             .ok_or(crate::session::SessionGone)?;
         current.ensure_startable()?;
         anyhow::ensure!(
-            current.lifecycle_generation == inst_for_transition.lifecycle_generation
-                && current.view == inst_for_transition.view
-                && current.terminal_handoff.is_none(),
+            matches_source(&current),
             crate::session::LifecycleReservationError::Superseded
         );
+        let (seed, _) = structured_seed_for(
+            &current,
+            &agent_for_transition,
+            current.selected_claude_conversation().map(|(sid, _)| sid),
+        );
+        if current.acp_establishment.as_ref().is_some_and(|authority| authority.unresolved()) {
+            anyhow::bail!(crate::acp::establishment::EstablishmentRefusal::Unresolved);
+        }
+        if matches!(current.resume_intent, ResumeIntent::Cleared)
+            || (!seed.stored_acp_session_id.as_ref().is_some_and(|id| !id.is_empty())
+                && current.selected_acp_target().is_err())
+        {
+            anyhow::bail!(crate::acp::establishment::EstablishmentRefusal::NoSelection);
+        }
         let generation = current.lifecycle_generation.checked_add(1)
             .ok_or(crate::session::LifecycleReservationError::GenerationOverflow)?;
+        anyhow::ensure!(
+            !cancellation.is_cancelled(),
+            SupervisorError::SpawnCancelled(inst_for_transition.id.clone())
+        );
         if let Err(e) = inst_for_transition.kill_locked() {
             tracing::warn!(target: "acp.switch", session = %inst_for_transition.id, "kill tmux failed: {e}");
         }
@@ -257,41 +339,27 @@ async fn commit_structured_view(
         // Still the terminal row here, so this stops the pane's scope; the
         // worker spawns after the transition, under a fresh unit name.
         inst_for_transition.release_scope()?;
-        let carried = carried_conversation(
-            &inst_for_transition,
-            &acp_agent,
-            binding_for_transition
-                .as_ref()
-                .map(|binding| binding.session_id.as_str())
-                .or(current.agent_session_id.as_deref()),
-        );
         (&storage as &dyn crate::session::SessionStore).update(|all, _groups| {
             let Some(slot) = all
                 .iter_mut()
                 .find(|candidate| candidate.id == inst_for_transition.id)
             else {
-                anyhow::bail!("session disappeared during terminal-to-ACP transition");
+                anyhow::bail!(crate::session::SessionGone);
             };
             anyhow::ensure!(
-                slot.lifecycle_generation == inst_for_transition.lifecycle_generation
-                    && slot.view == inst_for_transition.view
-                    && slot.terminal_handoff.is_none(),
+                matches_source(slot),
                 crate::session::LifecycleReservationError::Superseded
             );
             slot.ensure_startable()?;
             slot.view = View::Structured;
-            slot.resume_intent = ResumeIntent::Default;
+            slot.resume_intent.clone_from(&current.resume_intent);
             if let Some(binding) = &binding_for_transition {
                 slot.agent_session_id = Some(binding.session_id.clone());
                 slot.agent_session_binding = Some(binding.clone());
             }
-            if let Some((sid, seen)) = carried.filter(|(sid, _)| {
-                slot.acp_session_id.is_none() && slot.agent_session_id.as_ref() == Some(sid)
-            }) {
-                slot.acp_session_id = Some(sid);
-                // A failed import fails every start. One that may have no transcript is a plain
-                // resume, which falls back to a new conversation.
-                slot.import_pending = seen.then_some(true);
+            slot.acp_session_id.clone_from(&seed.stored_acp_session_id);
+            if seed.seed_history_replay {
+                slot.import_pending = Some(true);
             }
             // Structured status is event-driven and the tmux poller skips
             // structured rows, so a Running/Waiting status would never settle.
@@ -302,14 +370,33 @@ async fn commit_structured_view(
             slot.last_error_evidence = None;
             slot.lifecycle_generation = generation;
             slot.acp_load_session_capable = None;
-            Ok(slot.lifecycle_generation)
+            let mut committed = slot.clone();
+            committed.source_profile.clone_from(&profile);
+            Ok((committed, seed.import_terminal))
         })
     })
     .await;
     let id = instance.id.clone();
-    let lifecycle_generation = match transition {
-        Ok(Ok(generation)) => generation,
+    let (committed, import_terminal) = match transition {
+        Ok(Ok(committed)) => committed,
         Ok(Err(error)) => {
+            if let Some(error) = error.downcast_ref::<SupervisorError>() {
+                return Err(supervisor_error_response("enable admission failed", error));
+            }
+            if error.downcast_ref::<crate::session::LifecycleReservationError>()
+                == Some(&crate::session::LifecycleReservationError::Superseded)
+                || error.is::<crate::session::SessionGone>()
+            {
+                return Err(launch_error_response("enable transition", &error));
+            }
+            if let Some(refusal) =
+                error.downcast_ref::<crate::acp::establishment::EstablishmentRefusal>()
+            {
+                return Err(supervisor_error_response(
+                    "enable refused",
+                    &(*refusal).into(),
+                ));
+            }
             tracing::error!(target: "acp.switch", session = %id, "terminal-to-ACP transition failed: {error:#}");
             return Err(internal_error(
                 "failed to switch session to structured view",
@@ -322,49 +409,53 @@ async fn commit_structured_view(
             ));
         }
     };
-    if let Some(committed) = find_instance(state, &id).await {
-        if lifecycle_generation >= instance.lifecycle_generation {
-            *instance = committed;
-        }
-    }
+    reservation.expected_lifecycle_generation = Some(committed.lifecycle_generation);
+    *instance = committed;
     state.runtime.publish(state).await.map_err(|error| {
         tracing::error!(target: "acp.switch", session = %id, %error, "view publication failed");
         internal_error("failed to publish structured view")
     })?;
-    Ok(())
+    Ok((import_terminal, reservation))
 }
 
 /// Spawn the worker in the background so the response does not wait on a
 /// container pull. Failures surface as a startup-error banner.
 fn spawn_enabled_worker(
     state: Arc<AppState>,
-
     expected: Instance,
     agent_name: String,
     selected_conversation: Option<(String, crate::session::ExecutionBinding)>,
+    import_terminal: bool,
+    mut reservation: crate::acp::supervisor::ResumeReservation,
 ) {
     let session_id = expected.id.clone();
     let work = state.runtime.work.clone();
     work.spawn("server.acp_enable", async move {
-        let exclusion =
-            match crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &session_id, false)
-                .await
-            {
-                Ok(exclusion) => exclusion,
-                Err(_) => return,
-            };
+        let exclusion = tokio::select! {
+            biased;
+            _ = reservation.cancellation().cancelled() => return,
+            exclusion = crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &session_id, false) => {
+                match exclusion {
+                    Ok(exclusion) => exclusion,
+                    Err(_) => return,
+                }
+            }
+        };
         let supervisor = &state.acp_supervisor;
-        let (request, reservation) = match deferred_enable_request(
+        let request = match deferred_enable_request(
             &state,
             &expected,
             agent_name.clone(),
             selected_conversation,
+            import_terminal,
             exclusion,
+            &mut reservation,
         )
         .await
         {
             None => return,
             Some(Ok(request)) => request,
+            Some(Err(_)) if reservation.cancellation().is_cancelled() => return,
             Some(Err(EnableFailure::LoginRequired(blocked))) => {
                 publish_login_required_if_current(
                     &state,
@@ -385,11 +476,7 @@ fn spawn_enabled_worker(
                 return;
             }
         };
-        if let Err(e) = supervisor
-            .spawn_inner(
-                request, reservation)
-            .await
-        {
+        if let Err(e) = supervisor.spawn_inner(request, reservation).await {
             let message = structured_spawn_error_message(&e, &agent_name);
             tracing::warn!(target: "acp.switch", session = %session_id, "spawn after enable: {message}");
             publish_startup_error_if_current(&state, &session_id, &expected.source_profile,
@@ -409,21 +496,8 @@ enum EnableFailure {
     },
 }
 
-fn enable_seed(instance: &Instance, acp_agent: &str, resume_sid: Option<&str>) -> StructuredSeed {
-    // The switch records an unseen conversation without the import marker. This one attempt still
-    // imports it, for its history.
-    let stored = instance
-        .acp_session_id
-        .as_deref()
-        .filter(|id| instance.import_pending == Some(true) || Some(*id) != resume_sid);
-    resolve_structured_seed(
-        &instance.execution_identity_name(acp_agent),
-        acp_agent,
-        stored,
-        resume_sid,
-        instance.import_pending == Some(true),
-        resume_sid.is_some_and(|sid| instance.claude_transcript_on_disk(sid) != Some(false)),
-    )
+fn enable_import_transcript_present(instance: &Instance, sid: &str) -> bool {
+    instance.claude_transcript_on_disk(sid) != Some(false)
 }
 
 /// Built from the live row under the transition lock, since a provider switch
@@ -434,18 +508,23 @@ async fn deferred_enable_request(
     expected: &Instance,
     agent_name: String,
     selected_conversation: Option<(String, crate::session::ExecutionBinding)>,
+    import_terminal: bool,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
-) -> Option<Result<(SpawnRequest, crate::acp::supervisor::ResumeReservation), EnableFailure>> {
+    reservation: &mut crate::acp::supervisor::ResumeReservation,
+) -> Option<Result<SpawnRequest, EnableFailure>> {
     let session_id = expected.id.as_str();
-    let mut instance = find_instance(state, session_id).await.filter(|row| {
+    if reservation.cancellation().is_cancelled() {
+        return None;
+    }
+    let instance = find_instance(state, session_id).await.filter(|row| {
         row.is_structured()
             && row.terminal_handoff.is_none()
             && row.launch_is_finalized()
             && row.lifecycle_generation == expected.lifecycle_generation
+            && row.created_at == expected.created_at
             && row.source_profile == expected.source_profile
             && row.ensure_startable().is_ok()
     })?;
-    let claude_store_pin = instance.selected_claude_store_pin();
     let (native, exclusion) = match launch_store_for(state, &instance, exclusion).await {
         Ok(store) => store,
         Err(_) => {
@@ -455,18 +534,21 @@ async fn deferred_enable_request(
             }))
         }
     };
-    let (sandbox_info, exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
+    let exclusion = match crate::server::acp_sandbox::admit_sandbox_launch(
         native.clone(),
         instance.clone(),
         exclusion,
+        Some(agent_name.clone()),
+        Vec::new(),
     )
     .await
     {
-        Ok(info) => info,
-        Err(e) => {
-            tracing::warn!(target: "acp.switch", session = %session_id, "container ensure failed: {e}");
-            if let Some(login) = e.downcast_ref::<crate::session::SandboxLoginRequired>() {
-                // The user switched the view, so no push.
+        Ok(exclusion) => exclusion,
+        Err(error) => {
+            if reservation.cancellation().is_cancelled() {
+                return None;
+            }
+            if let Some(login) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
                 state.session_service.sandbox_login.hold(
                     session_id,
                     crate::server::sandbox_login::LaunchOrigin::Interactive,
@@ -475,63 +557,95 @@ async fn deferred_enable_request(
                 return Some(Err(EnableFailure::LoginRequired(login.clone())));
             }
             return Some(Err(EnableFailure::Other {
-                message: format!("container start failed: {e}"),
-                cause: crate::session::SandboxLoginUnsupported::cause_of(&e),
+                message: format!("container start failed: {error}"),
+                cause: crate::session::SandboxLoginUnsupported::cause_of(&error),
             }));
         }
     };
-    // The container may have corrected the workdir that locates the transcript.
-    if sandbox_info.is_some() {
-        instance.sandbox_info.clone_from(&sandbox_info);
-    }
-    let resume_sid = selected_conversation
-        .as_ref()
-        .map(|(sid, _)| sid.as_str())
-        .or(instance.agent_session_id.as_deref());
-    let seed = enable_seed(&instance, &agent_name, resume_sid);
-    let reservation = match state
-        .acp_supervisor
-        .reserve_spawn(
-            session_id,
-            crate::acp::supervisor::ResumeKind::spawn(seed.stored_acp_session_id.is_some()),
-            crate::process::worker_registry::ResumeAuthority::Explicit,
-        )
+    let mut admission = crate::acp::supervisor::LaunchAdmission {
+        establishment: reservation.establishment.clone(),
+        store: native.clone(),
+        generation: instance.lifecycle_generation,
+        namespace: Some(state.profile_namespace.clone()),
+        native_scope: None,
+    };
+    let mut instance = match exclusion
+        .prepare_native_establishment(&state.acp_supervisor, &mut admission, reservation)
         .await
     {
-        Ok(reservation) => reservation,
-        // The reconciler started it first, from the same row.
-        Err(SupervisorError::AlreadyRunning(_)) => return None,
+        Ok(row) => row,
         Err(error) => {
             return Some(Err(EnableFailure::Other {
                 message: error.to_string(),
                 cause: None,
-            }))
+            }));
         }
     };
+    let (sandbox_info, exclusion) =
+        match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
+            native,
+            instance.clone(),
+            exclusion,
+            Some(agent_name.clone()),
+            Vec::new(),
+        )
+        .await
+        {
+            Ok(info) => info,
+            Err(e) => {
+                tracing::warn!(target: "acp.switch", session = %session_id, "container ensure failed: {e}");
+                return Some(Err(EnableFailure::Other {
+                    message: format!("container start failed: {e}"),
+                    cause: crate::session::SandboxLoginUnsupported::cause_of(&e),
+                }));
+            }
+        };
     drop(exclusion);
-    Some(Ok((
-        SpawnRequest {
-            launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
-                store: native,
-                generation: expected.lifecycle_generation,
-                namespace: Some(state.profile_namespace.clone()),
-            }),
-            stored_acp_session_id: seed.stored_acp_session_id,
-            seed_history_replay: seed.seed_history_replay,
-            prior_conversation: instance.acp_session_id.is_some()
-                || instance.agent_session_id.is_some()
-                || instance.pi_session_path.is_some()
-                || selected_conversation.is_some(),
-            sandbox_continuation: if seed.import_terminal {
-                crate::acp::supervisor::SandboxContinuation::ImportTerminal
-            } else {
-                crate::acp::supervisor::SandboxContinuation::Persisted
-            },
-            claude_store_pin,
-            ..spawn_request_for(&instance, agent_name, sandbox_info)
+    // Container setup may have corrected the workdir that locates the transcript.
+    if sandbox_info.is_some() {
+        instance.sandbox_info.clone_from(&sandbox_info);
+    }
+    let (seed, claude_store_pin) = structured_seed_for(
+        &instance,
+        &agent_name,
+        selected_conversation.as_ref().map(|(sid, _)| sid.as_str()),
+    );
+    let import_terminal = import_terminal
+        && matches!(
+            admission.establishment.as_ref().map(|attempt| &attempt.target),
+            Some(crate::acp::establishment::EstablishmentTarget::Load {
+                session_id,
+                import: true,
+            }) if instance.agent_session_id.as_ref() == Some(session_id)
+        );
+    if import_terminal
+        && instance
+            .agent_session_id
+            .as_deref()
+            .is_some_and(|sid| !enable_import_transcript_present(&instance, sid))
+    {
+        // A missing import cannot authorize substituting a new conversation for the armed load.
+        return Some(Err(EnableFailure::Other {
+            message: "terminal transcript is missing".into(),
+            cause: None,
+        }));
+    }
+    Some(Ok(SpawnRequest {
+        launch_admission: Some(admission),
+        stored_acp_session_id: seed.stored_acp_session_id,
+        seed_history_replay: seed.seed_history_replay,
+        prior_conversation: instance.acp_session_id.is_some()
+            || instance.agent_session_id.is_some()
+            || instance.pi_session_path.is_some()
+            || selected_conversation.is_some(),
+        sandbox_continuation: if import_terminal {
+            crate::acp::supervisor::SandboxContinuation::ImportTerminal
+        } else {
+            crate::acp::supervisor::SandboxContinuation::Persisted
         },
-        reservation,
-    )))
+        claude_store_pin,
+        ..spawn_request_for(&instance, agent_name, sandbox_info)
+    }))
 }
 
 type HandoffKey = crate::session::TerminalHandoffKey;
@@ -539,6 +653,13 @@ type HandoffIntent = crate::session::TerminalHandoffIntent;
 type HandoffStage = crate::session::TerminalHandoffStage;
 type HandoffContext = crate::session::TerminalHandoffContext;
 type NativeHandoffStore = crate::server::session_store::NativeSessionStore;
+
+struct HandoffReservationCapture {
+    target: crate::acp::supervisor::RetirementTarget,
+    runner: crate::session::purge_owners::RunnerCapture,
+    may_fence_unborn: bool,
+    profile_identity: (u64, u64),
+}
 
 pub(crate) enum HandoffRecovery {
     Maintenance,
@@ -814,8 +935,8 @@ fn recorded_outcome(
 }
 
 /// What a persisted handoff does with the conversation, as it recorded.
-fn handoff_outcome(intent: &HandoffIntent) -> TerminalConversation {
-    match intent.outcome {
+fn handoff_outcome(outcome: crate::session::TerminalHandoffOutcome) -> TerminalConversation {
+    match outcome {
         crate::session::TerminalHandoffOutcome::Continue => TerminalConversation::Continue,
         crate::session::TerminalHandoffOutcome::Fresh => TerminalConversation::Fresh,
     }
@@ -975,7 +1096,7 @@ async fn agent_terminal_plan(
         && matches!(instance.conversation_target(), Some((target, _, false)) if target == sid)
         && (instance.import_pending == Some(true) || (instance.is_sandboxed() && latest.is_none()));
     match latest {
-        Some((_, crate::acp::Event::AcpSessionAssigned { acp_session_id }))
+        Some((_, crate::acp::Event::AcpSessionAssigned { acp_session_id, .. }))
             if acp_session_id == sid => {}
         Some(_) if !unloaded => return Ok(TerminalPlan::Blocked(ContextUnconfirmed)),
         _ => {}
@@ -1039,7 +1160,7 @@ pub async fn acp_terminal_check(
     let plan = if instance.terminal_handoff.is_some() {
         TerminalPlan::Blocked(TerminalSwitchReason::HandoffPending)
     } else {
-        let source_event_seq = match state.acp_event_store.highest_seq_checked(&id) {
+        let source_event_seq = match state.acp_event_store.highest_seq(&id) {
             Ok(seq) => seq,
             Err(error) => return switch_unavailable(&error, CHECK_UNAVAILABLE),
         };
@@ -1149,6 +1270,7 @@ fn handoff_key(row: &Instance) -> anyhow::Result<HandoffKey> {
 fn claim_handoff_in(
     mut owner: TerminalHandoff,
     expected: HandoffKey,
+    mut target: crate::acp::supervisor::RetirementTarget,
 ) -> anyhow::Result<TerminalHandoff> {
     use crate::session::{LifecycleOperation, LifecycleReservation, LifecycleReservationError};
     let profile = owner.store().storage().profile().to_owned();
@@ -1163,12 +1285,19 @@ fn claim_handoff_in(
         .store()
         .storage()
         .acquire_instance_lifecycle_lock(&id)?;
-    owner.update_owned(|rows| {
+    let observation_storage = crate::session::Storage::open_reference(&profile)?;
+    anyhow::ensure!(
+        observation_storage.bound_profile_identity()? == identity,
+        LifecycleReservationError::Superseded
+    );
+    let mut prepared_scope = None;
+    let claimed = owner.update_owned(|rows| {
         let row = rows
             .iter_mut()
             .find(|row| row.id == id)
             .ok_or(crate::session::SessionGone)?;
-        matching_handoff(row, &profile, identity, expected)?;
+        matching_handoff(row, &profile, identity, expected)?
+            .ensure_retirement_target(&id, &mut target)?;
         let generation = row
             .lifecycle_generation
             .checked_add(1)
@@ -1180,15 +1309,49 @@ fn claim_handoff_in(
             at: crate::time::Timestamp::now(),
             owner: None,
         });
+        row.rebase_acp_generation(&observation_storage)?;
         row.terminal_handoff
             .as_mut()
             .expect("validated handoff")
             .generation = generation;
+        if target.lease.as_ref().is_some_and(|lease| {
+            lease
+                .retirement()
+                .has_handoff_identity_scope(expected, target.identity, row)
+        }) && row.terminal_handoff.as_ref().is_some_and(|intent| {
+            intent.stage == HandoffStage::RetirementPending
+                && intent.source_conversation.matches(row)
+                && matches!((&intent.runner, target.identity),
+                    (crate::session::purge_owners::RunnerCapture::Captured {
+                        pid, generation, birth_fingerprint, ..
+                    }, Some(actor)) if *pid == actor.pid && *generation == actor.generation
+                        && *birth_fingerprint == actor.birth_fingerprint)
+        }) {
+            if let (Some(lease), Some(actor)) = (&target.lease, target.identity) {
+                prepared_scope = Some(
+                    lease.retirement().prepare_handoff_identity_scope(
+                        row,
+                        &observation_storage,
+                        actor,
+                        lease
+                            .native_scope()
+                            .map_err(|_| anyhow::anyhow!("native source unavailable"))?
+                            .map(|scope| scope.context),
+                    )?,
+                );
+            }
+        }
         Ok(HandoffKey {
             id: expected.id,
             generation,
         })
-    })?;
+    });
+    if owner.key.is_some() {
+        if let (Some(lease), Some(scope)) = (&target.lease, prepared_scope) {
+            lease.retirement().record_handoff_identity_scope(scope);
+        }
+    }
+    claimed?;
     Ok(owner)
 }
 
@@ -1198,7 +1361,7 @@ fn reserve_handoff_in(
     context: HandoffContext,
     recorded: Option<TerminalConversation>,
     source_event_seq: u64,
-    state: Arc<AppState>,
+    capture: HandoffReservationCapture,
     driver: Arc<crate::session::TerminalHandoffDriver>,
 ) -> anyhow::Result<TerminalHandoff> {
     use crate::session::{LifecycleOperation, LifecycleReservationError};
@@ -1209,18 +1372,16 @@ fn reserve_handoff_in(
     let mut owner = TerminalHandoff::new(native, expected.id.clone(), driver);
     let profile = owner.store().storage().profile().to_owned();
     let identity = owner.store().storage().bound_profile_identity()?;
-    let _title = crate::session::acquire_session_title_lock(&expected.id)?;
-    let _lifecycle = owner
-        .store()
-        .storage()
-        .acquire_instance_lifecycle_lock(&expected.id)?;
-    let (target, may_fence_unborn) = state.acp_supervisor.capture_handoff_retirement(
-        &expected.id,
-        &profile,
-        identity,
-        expected.lifecycle_generation,
-    )?;
-    let mut runner = crate::session::purge_owners::capture_runner(&expected.id);
+    let HandoffReservationCapture {
+        target,
+        mut runner,
+        may_fence_unborn,
+        profile_identity,
+    } = capture;
+    anyhow::ensure!(
+        identity == profile_identity,
+        LifecycleReservationError::Superseded
+    );
     runner.bind_retirement(&target)?;
     if let crate::session::purge_owners::RunnerCapture::Captured {
         generation,
@@ -1262,6 +1423,17 @@ fn reserve_handoff_in(
         Ok(None)
     };
     let intent_id = uuid::Uuid::new_v4();
+    let observation_storage = crate::session::Storage::open_reference(&profile)?;
+    anyhow::ensure!(
+        observation_storage.bound_profile_identity()? == identity,
+        LifecycleReservationError::Superseded
+    );
+    let _title = crate::session::acquire_session_title_lock(&expected.id)?;
+    let _lifecycle = owner
+        .store()
+        .storage()
+        .acquire_instance_lifecycle_lock(&expected.id)?;
+    let mut prepared_scope = None;
     let reserved = owner.update_owned(|rows| {
         let row = rows
             .iter_mut()
@@ -1293,6 +1465,7 @@ fn reserve_handoff_in(
             Instance::LIFECYCLE_RESERVATION_TTL,
             crate::time::Timestamp::now(),
         )?;
+        row.rebase_acp_generation(&observation_storage)?;
         let unborn_fence = unborn_producer.map(|(producer_epoch, producer_id)| {
             crate::session::TerminalHandoffUnbornFence {
                 producer_epoch,
@@ -1327,11 +1500,29 @@ fn reserve_handoff_in(
             selector_ended: false,
             launch: None,
         }));
+        if let (Some(lease), Some(identity)) = (&target.lease, target.identity) {
+            prepared_scope = Some(
+                lease.retirement().prepare_handoff_identity_scope(
+                    row,
+                    &observation_storage,
+                    identity,
+                    lease
+                        .native_scope()
+                        .map_err(|_| anyhow::anyhow!("native source unavailable"))?
+                        .map(|scope| scope.context),
+                )?,
+            );
+        }
         Ok(HandoffKey {
             id: intent_id,
             generation,
         })
     });
+    if owner.key.is_some() {
+        if let (Some(lease), Some(scope)) = (&target.lease, prepared_scope) {
+            lease.retirement().record_handoff_identity_scope(scope);
+        }
+    }
     match reserved {
         Ok(_) => Ok(owner),
         Err(error) if owner.key.is_some() => Err(error.context(HandoffReserved)),
@@ -1358,13 +1549,58 @@ fn fresh_terminal_target(
     state
 }
 
+fn checkpoint_handoff_binding_in(
+    native: &NativeHandoffStore,
+    state: &Arc<AppState>,
+    session_id: &str,
+    key: HandoffKey,
+    target: &crate::acp::supervisor::RetirementTarget,
+) -> anyhow::Result<()> {
+    use crate::session::{LifecycleOperation, LifecycleReservationError};
+    let mut row = native
+        .load()?
+        .into_iter()
+        .find(|row| row.id == session_id)
+        .ok_or(crate::session::SessionGone)?;
+    let intent = matching_handoff(
+        &mut row,
+        native.storage().profile(),
+        native.storage().bound_profile_identity()?,
+        key,
+    )?
+    .clone();
+    anyhow::ensure!(
+        matches!(
+            intent.stage,
+            HandoffStage::RetirementPending | HandoffStage::TerminalCommitOwed
+        ) && row.is_structured()
+            && row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, key.generation)
+            && intent.source_conversation.matches_checkpoint(&row),
+        LifecycleReservationError::Superseded
+    );
+    if let Some(lease) = &target.lease {
+        // A handoff reuses its captured original checkpoint, never an ambient replacement.
+        anyhow::ensure!(
+            lease.retirement().establishment_projection().is_none()
+                || lease.retirement().binding_checkpoint().is_some(),
+            crate::acp::establishment::EstablishmentRefusal::Unconfirmed
+        );
+    }
+    let retirement = crate::server::acp_events::BindingRetirement::prepare_captured(
+        state,
+        target.clone(),
+        &row,
+        native.storage(),
+    )?;
+    retirement.commit_under_native_lock(native)
+}
+
 fn record_retired_handoff_in(
     native: &crate::server::session_store::NativeSessionStore,
     session_id: &str,
     key: HandoffKey,
     completed_runner: crate::session::purge_owners::RunnerCapture,
     final_event_seq: u64,
-    final_context_event: Option<crate::acp::Event>,
 ) -> anyhow::Result<()> {
     use crate::session::{
         LifecycleOperation, LifecycleReservationError, TerminalHandoffContext, TerminalHandoffStage,
@@ -1382,20 +1618,10 @@ fn record_retired_handoff_in(
             intent.stage == TerminalHandoffStage::RetirementPending
                 && row.view == View::Structured
                 && row.tool == intent.source_conversation.tool
-                && row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, key.generation),
+                && row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, key.generation)
+                && intent.source_conversation.matches_checkpoint(row),
             LifecycleReservationError::Superseded
         );
-        if let Some(event) = final_context_event.as_ref() {
-            let change = crate::server::acp_events::derive_acp_session_change(event);
-            // The matched handoff owns this final context from the original retired worker.
-            crate::server::acp_events::apply_acp_session_change(
-                row,
-                session_id,
-                change.as_ref(),
-                true,
-                true,
-            );
-        }
         let terminal = match &intent.context {
             TerminalHandoffContext::Keep { native_store } => {
                 match row.terminal_keep_context_state(Some(native_store)) {
@@ -1474,6 +1700,7 @@ fn commit_terminal_in(
         row.adopt_conversation_state(terminal);
         row.view = View::Terminal;
         row.acp_session_id = None;
+        row.acp_establishment = None;
         row.import_pending = None;
         row.fork_pending = None;
         row.acp_load_session_capable = None;
@@ -1650,7 +1877,7 @@ async fn terminal_handoff_request(
         return session_not_found();
     };
     let profile = cached.source_profile.clone();
-    let source_event_seq = state.acp_event_store.highest_seq_checked(&id);
+    let source_event_seq = state.acp_event_store.highest_seq(&id);
     let (native, durable) = match load_handoff_row(&state, &profile, &id).await {
         Ok(loaded) => loaded,
         Err(error) if error.is::<crate::session::SessionGone>() => return session_not_found(),
@@ -1677,7 +1904,7 @@ async fn terminal_handoff_request(
         if conversation.is_some() && durable.command_session_selector().is_some() {
             return terminal_refusal(TerminalSwitchReason::CommandSelectsConversation, "");
         }
-        let outcome = handoff_outcome(pending);
+        let outcome = handoff_outcome(pending.outcome);
         if !pending_handoff_honours(outcome, conversation) {
             let in_flight = match outcome {
                 TerminalConversation::Continue => "keeps the conversation",
@@ -1803,7 +2030,10 @@ async fn terminal_handoff_request(
                 Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
             };
         }
-        let reserve_state = state.clone();
+        let capture = match capture_handoff_reservation(&state, &native, &instance).await {
+            Ok(capture) => capture,
+            Err(error) => return handoff_unavailable(&error),
+        };
         let reserve_driver = driver.clone();
         let reserved = tokio::task::spawn_blocking(move || {
             reserve_handoff_in(
@@ -1812,7 +2042,7 @@ async fn terminal_handoff_request(
                 context,
                 recorded,
                 source_event_seq,
-                reserve_state,
+                capture,
                 reserve_driver,
             )
         })
@@ -1868,6 +2098,77 @@ struct HandoffTarget {
     intent_id: uuid::Uuid,
 }
 
+#[cfg(test)]
+static HANDOFF_REGISTRY_WAIT_OBSERVED: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+async fn observe_handoff_registry<T>(
+    id: &str,
+    mut capture: impl FnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    // Only observation may repeat; callers enter title/lifecycle locks after this wait.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match capture() {
+            Err(error)
+                if error.is::<crate::process::worker_registry::RegistryBusy>()
+                    || error
+                        .downcast_ref::<crate::acp::supervisor::SupervisorError>()
+                        .is_some_and(|error| error.is_registry_busy()) =>
+            {
+                #[cfg(test)]
+                if let Some(entered) = HANDOFF_REGISTRY_WAIT_OBSERVED.lock().unwrap().take() {
+                    let _ = entered.send(());
+                }
+                drop(crate::process::worker_registry::registry_lock_until(id, deadline).await?);
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn capture_handoff_retirement(
+    state: &AppState,
+    id: &str,
+) -> anyhow::Result<crate::acp::supervisor::RetirementTarget> {
+    observe_handoff_registry(id, || {
+        state
+            .acp_supervisor
+            .capture_retirement(id)
+            .map_err(Into::into)
+    })
+    .await
+}
+
+async fn capture_handoff_reservation(
+    state: &AppState,
+    native: &NativeHandoffStore,
+    expected: &Instance,
+) -> anyhow::Result<HandoffReservationCapture> {
+    let profile_identity = native.storage().bound_profile_identity()?;
+    let mut captured = None;
+    observe_handoff_registry(&expected.id, || {
+        if captured.is_none() {
+            captured = Some(state.acp_supervisor.capture_handoff_retirement(
+                &expected.id,
+                native.storage().profile(),
+                profile_identity,
+                expected.lifecycle_generation,
+            )?);
+        }
+        // A contended registry may delay the runner observation, not replace its producer.
+        let runner = crate::session::purge_owners::capture_runner_checked(&expected.id)?;
+        let (target, may_fence_unborn) = captured.take().expect("qualified producer");
+        Ok(HandoffReservationCapture {
+            target,
+            runner,
+            may_fence_unborn,
+            profile_identity,
+        })
+    })
+    .await
+}
+
 fn drive_terminal_handoff(
     state: Arc<AppState>,
     target: HandoffTarget,
@@ -1916,9 +2217,12 @@ fn drive_terminal_handoff(
                         row.ensure_startable()?;
                     }
                     let unclaimed = TerminalHandoff::new(native, id.clone(), driver.clone());
+                    let claim_target = capture_handoff_retirement(&state, &id).await?;
                     owner = Some(
-                        tokio::task::spawn_blocking(move || claim_handoff_in(unclaimed, key))
-                            .await??,
+                        tokio::task::spawn_blocking(move || {
+                            claim_handoff_in(unclaimed, key, claim_target)
+                        })
+                        .await??,
                     );
                     claimed = true;
                 }
@@ -1928,11 +2232,11 @@ fn drive_terminal_handoff(
                         held.key == Some(key),
                         crate::session::LifecycleReservationError::Superseded
                     );
-                    let mut target = state.acp_supervisor.capture_retirement(&id)?;
+                    let mut target = capture_handoff_retirement(&state, &id).await?;
                     intent.ensure_retirement_target(&id, &mut target)?;
                     let deadline = std::time::Duration::from_secs(5);
                     // A continuing worker may hold the conversation's id, so only a fresh one deletes it.
-                    match handoff_outcome(&intent) {
+                    match handoff_outcome(intent.outcome) {
                         TerminalConversation::Continue => {
                             state
                                 .acp_supervisor
@@ -1957,16 +2261,14 @@ fn drive_terminal_handoff(
                             .complete_unowned_fenced_handoff(&id, already)
                             .await?;
                     }
-                    let final_seq = state.acp_event_store.highest_seq_checked(&id)?;
-                    let final_event = state
-                        .acp_event_store
-                        .handoff_context_event(&id, intent.source_event_seq, final_seq)?
-                        .map(|(_, event)| event);
+                    let final_seq = state.acp_event_store.highest_seq(&id)?;
                     held.native
                         .as_mut()
                         .expect("owned store")
                         .set_status_id(id.clone());
                     let save_id = id.clone();
+                    let save_state = state.clone();
+                    let retired_target = target.clone();
                     owner = Some(
                         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                             let _title = crate::session::acquire_session_title_lock(&save_id)?;
@@ -1974,13 +2276,19 @@ fn drive_terminal_handoff(
                                 .store()
                                 .storage()
                                 .acquire_instance_lifecycle_lock(&save_id)?;
+                            checkpoint_handoff_binding_in(
+                                held.store(),
+                                &save_state,
+                                &save_id,
+                                key,
+                                &retired_target,
+                            )?;
                             record_retired_handoff_in(
                                 held.store(),
                                 &save_id,
                                 key,
                                 completed,
                                 final_seq,
-                                final_event,
                             )?;
                             Ok(held)
                         })
@@ -1994,17 +2302,25 @@ fn drive_terminal_handoff(
                         held.key == Some(key),
                         crate::session::LifecycleReservationError::Superseded
                     );
-                    intent.ensure_original_stopped(&id)?;
-                    let mut target = state.acp_supervisor.capture_retirement(&id)?;
+                    let mut target = capture_handoff_retirement(&state, &id).await?;
                     intent.ensure_retirement_target(&id, &mut target)?;
-                    state.acp_supervisor.acknowledge_retirement(&target)?;
+                    intent.ensure_original_stopped(&id)?;
                     let save_id = id.clone();
+                    let save_state = state.clone();
                     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                         let _title = crate::session::acquire_session_title_lock(&save_id)?;
                         let _lifecycle = held
                             .store()
                             .storage()
                             .acquire_instance_lifecycle_lock(&save_id)?;
+                        checkpoint_handoff_binding_in(
+                            held.store(),
+                            &save_state,
+                            &save_id,
+                            key,
+                            &target,
+                        )?;
+                        save_state.acp_supervisor.acknowledge_retirement(&target)?;
                         commit_terminal_in(held.store(), &save_id, key)
                     })
                     .await??;
@@ -2020,17 +2336,23 @@ fn drive_terminal_handoff(
                             TerminalHandoff::new(native, launch_id.clone(), launch_driver);
                         // End an owed switch for a conflicting selector only when no live pane
                         // remains and tmux can confirm that observation.
-                        let ended = command_selector_conflicts(&row, false)
-                            && match row.tmux_session() {
-                                Ok(pane) => match crate::tmux::utils::probe_pane(pane.name()) {
-                                    crate::tmux::utils::PaneProbe::Alive => false,
-                                    crate::tmux::utils::PaneProbe::Dead
-                                    | crate::tmux::utils::PaneProbe::Missing => true,
-                                    crate::tmux::utils::PaneProbe::Unknown => anyhow::bail!(
-                                        "tmux couldn't tell whether the kept pane is live"
+                        use crate::tmux::utils::PaneProbe;
+                        let ended =
+                            if command_selector_conflicts(&row, false) {
+                                let _lifecycle = held
+                                    .store()
+                                    .storage()
+                                    .acquire_instance_lifecycle_lock(&launch_id)?;
+                                match row.capture_revival_target()?.map(|target| target.state) {
+                                    None | Some(PaneProbe::Dead | PaneProbe::Missing) => true,
+                                    Some(PaneProbe::Alive) => false,
+                                    Some(PaneProbe::Unknown) => return Err(
+                                        crate::session::LaunchIndeterminateCause::ObservationFailed
+                                            .into(),
                                     ),
-                                },
-                                Err(_) => true,
+                                }
+                            } else {
+                                false
                             };
                         let result = if ended {
                             Ok(())
@@ -2057,6 +2379,15 @@ fn drive_terminal_handoff(
                             .store()
                             .storage()
                             .acquire_instance_lifecycle_lock(&launch_id)?;
+                        if ended {
+                            anyhow::ensure!(
+                                matches!(
+                                    row.capture_revival_target()?.map(|target| target.state),
+                                    None | Some(PaneProbe::Dead | PaneProbe::Missing)
+                                ),
+                                crate::session::LaunchIndeterminateCause::OwnershipUnproven
+                            );
+                        }
                         if !ended {
                             ensure_handoff_launch_receipt(&row, attempt)?;
                             let launch = row
@@ -2095,6 +2426,10 @@ fn drive_terminal_handoff(
                                 !ended || intent.launch.is_none(),
                                 crate::session::LaunchIndeterminateCause::OwnershipUnproven
                             );
+                            anyhow::ensure!(
+                                !ended || intent.launch.is_none(),
+                                crate::session::LaunchIndeterminateCause::OwnershipUnproven
+                            );
                             intent.stage = HandoffStage::ProjectionCleanupOwed;
                             if ended {
                                 intent.selector_ended = true;
@@ -2109,6 +2444,7 @@ fn drive_terminal_handoff(
                 HandoffStage::ProjectionCleanupOwed => {
                     drop(owner.take());
                     let cleanup_state = state.clone();
+                    let mut target = capture_handoff_retirement(&state, &id).await?;
                     let cleanup_id = id.clone();
                     let cleanup_driver = driver.clone();
                     let ended = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
@@ -2150,9 +2486,6 @@ fn drive_terminal_handoff(
                         // reports the ending.
                         let ended = recorded.selector_ended;
                         recorded.ensure_original_stopped(&cleanup_id)?;
-                        let mut target = cleanup_state
-                            .acp_supervisor
-                            .capture_retirement(&cleanup_id)?;
                         recorded.ensure_retirement_target(&cleanup_id, &mut target)?;
                         cleanup_state
                             .acp_supervisor
@@ -2522,11 +2855,29 @@ pub(crate) async fn publish_login_required_if_current(
 mod tests {
     use super::*;
 
+    async fn reserve_test_enable(
+        state: &AppState,
+        id: &str,
+    ) -> crate::acp::supervisor::ResumeReservation {
+        state
+            .acp_supervisor
+            .reserve_spawn(
+                id,
+                crate::acp::supervisor::ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap()
+    }
+
     fn handoff_test_event_store(session_id: &str) -> Arc<crate::acp::event_store::EventStore> {
         let db_path = crate::session::get_app_dir()
             .expect("isolated app directory")
             .join(format!("acp-events-{session_id}.db"));
-        Arc::new(crate::acp::event_store::EventStore::open(&db_path, 100).expect("event store"))
+        Arc::new(
+            crate::acp::event_store::EventStore::open(&db_path, 100, Default::default())
+                .expect("event store"),
+        )
     }
 
     fn handoff_test_app_state(prior: Vec<Instance>) -> Arc<AppState> {
@@ -2592,7 +2943,19 @@ mod tests {
         tokio::task::JoinHandle<Result<(), SupervisorError>>,
         crate::acp::runner_lifecycle::Lease,
     ) {
-        use crate::acp::supervisor::test_support::spawn_request;
+        let mut row = row.clone();
+        if row.selected_acp_target().is_err() {
+            use crate::acp::establishment::{
+                EstablishmentExpected, EstablishmentRecovery, EstablishmentRecoveryAction,
+            };
+            let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+            let recovery = EstablishmentRecovery {
+                expected: EstablishmentExpected::capture(&row, &storage).unwrap(),
+                action: EstablishmentRecoveryAction::Fresh,
+            };
+            row.arm_acp_establishment(&storage, Some(&recovery))
+                .unwrap();
+        }
         crate::server::test_support::seed_instances_on_disk_for_test(
             &row.source_profile,
             vec![row.clone()],
@@ -2612,7 +2975,7 @@ mod tests {
             },
         );
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let reservation = state
+        let mut reservation = state
             .acp_supervisor
             .reserve_spawn(
                 &row.id,
@@ -2622,19 +2985,68 @@ mod tests {
             .await
             .unwrap();
         let lease = reservation.lease().clone();
-        let mut request = spawn_request(&row.id);
-        request.source_profile = Some(row.source_profile.clone());
-        request.expected_lifecycle_generation = row.lifecycle_generation;
-        request.launch_admission = Some(crate::acp::supervisor::LaunchAdmission {
-            store: Arc::new(crate::session::Storage::open_unwatched(&row.source_profile).unwrap()),
+        let exclusion =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                .await
+                .unwrap();
+        let (storage, exclusion) = launch_store_for(&state, &row, exclusion).await.unwrap();
+        let mut admission = crate::acp::supervisor::LaunchAdmission {
+            establishment: row
+                .acp_establishment
+                .as_ref()
+                .and_then(crate::acp::establishment::AcpEstablishment::attempt)
+                .cloned()
+                .map(Arc::new),
+            store: storage,
             generation: row.lifecycle_generation,
             namespace: Some(state.profile_namespace.clone()),
-        });
-        lease.set_admission(request.launch_admission.clone());
+            native_scope: None,
+        };
+        let row = exclusion
+            .prepare_native_establishment(&state.acp_supervisor, &mut admission, &mut reservation)
+            .await
+            .unwrap();
+        let request = SpawnRequest {
+            launch_admission: Some(admission),
+            ..spawn_request_for(&row, "claude".into(), None)
+        };
+        drop(exclusion);
         let supervisor = state.acp_supervisor.clone();
         let spawner =
             tokio::spawn(async move { supervisor.spawn_inner(request, reservation).await });
         (state, spawner, lease)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disable_refuses_an_agent_switch_to_an_agent_without_a_terminal_tool(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let mut row = Instance::new("acp only", project.path().to_str().unwrap());
+        row.view = View::Structured;
+        row.source_profile = "default".into();
+        row.agent_name = Some("aoe-agent".into());
+        row.terminal_rebind_pending = true;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            Default::default(),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        let stored = stored.iter().find(|r| r.id == row.id).unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert_eq!(stored.tool, row.tool);
+        assert!(stored.terminal_rebind_pending);
+        Ok(())
     }
 
     #[tokio::test]
@@ -2751,12 +3163,18 @@ mod tests {
             )
             .await?;
         let lease = producer.lease().clone();
+        let storage = Arc::new(crate::session::Storage::open_unwatched(
+            &row.source_profile,
+        )?);
+        let native_scope = Some(crate::acp::state::NativeObservationScope::capture(
+            &row, &storage,
+        )?);
         lease.set_admission(Some(crate::acp::supervisor::LaunchAdmission {
-            store: Arc::new(crate::session::Storage::open_unwatched(
-                &row.source_profile,
-            )?),
+            establishment: None,
+            store: storage,
             generation: row.lifecycle_generation,
             namespace: Some(state.profile_namespace.clone()),
+            native_scope,
         }));
         let cancellation = lease.cancellation().clone();
         let disabling = acp_disable(
@@ -2817,11 +3235,16 @@ mod tests {
             crate::session::PanePresence::Alive
         );
         state.acp_supervisor.forget_session(&row.id)?;
-        assert!(state
-            .acp_supervisor
-            .capture_retirement(&row.id)?
-            .lease
-            .is_none());
+        {
+            let registry = crate::process::worker_registry::registry_lock_until(
+                &row.id,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await?;
+            assert!(registry.record()?.is_none());
+            assert!(state.acp_supervisor.current_lease(&row.id).is_none());
+            assert!(lease.original_constructor_completed());
+        }
         let next = state
             .acp_supervisor
             .reserve_spawn(
@@ -2830,12 +3253,16 @@ mod tests {
                 crate::process::worker_registry::ResumeAuthority::Explicit,
             )
             .await?;
+        let next_lease = next.lease().clone();
         drop(next);
-        assert!(state
-            .acp_supervisor
-            .capture_retirement(&row.id)?
-            .lease
-            .is_none());
+        let registry = crate::process::worker_registry::registry_lock_until(
+            &row.id,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+        )
+        .await?;
+        assert!(registry.record()?.is_none());
+        assert!(state.acp_supervisor.current_lease(&row.id).is_none());
+        assert!(next_lease.original_constructor_completed());
         Ok(())
     }
 
@@ -3436,373 +3863,170 @@ mod tests {
     #[cfg(unix)]
     async fn keep_handoff_resumes_late_original_native_sid_from_its_verified_store(
     ) -> anyhow::Result<()> {
-        use crate::acp::acp_client::AcpClient;
-        use crate::acp::runner_lifecycle::{test_support::FakeProcessControl, ProcessControl};
-        use crate::acp::state::{AcpSessionId, Event};
-        use crate::process::worker_registry::{self, ScopeOwnership, WorkerRecord};
-        use crate::session::{ConversationBinding, ConversationProvenance, ResumeIntent};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::{Duration, SystemTime};
-
-        let home = tempfile::tempdir()?;
-        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
-        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true)?;
-        let project = home.path().join("project");
-        std::fs::create_dir_all(&project)?;
-        let project = project.canonicalize()?;
-        let selected = home.path().join("selected-claude");
-        let encoded =
-            crate::session::capture::encode_claude_project_path(project.to_str().unwrap());
-        let transcripts = selected.join("projects").join(&encoded);
-        std::fs::create_dir_all(&transcripts)?;
-        let selected = selected.canonicalize()?;
-        let initial_sid = "11111111-1111-4111-8111-111111111111";
-        let final_sid = "22222222-2222-4222-8222-222222222222";
-        let initial_transcript = transcripts.join(format!("{initial_sid}.jsonl"));
-        let final_transcript = transcripts.join(format!("{final_sid}.jsonl"));
-        let initial_bytes = format!(
-            "{{\"sessionId\":\"{initial_sid}\",\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"original retained context\"}}}}\n"
-        );
-        let final_bytes = format!(
-            "{{\"sessionId\":\"{final_sid}\",\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"late original producer context\"}}}}\n"
-        );
-        std::fs::write(&initial_transcript, &initial_bytes)?;
-        // A same-SID decoy makes a wrong/default-store resume observably different.
-        let default_transcripts = home.path().join(".claude/projects").join(&encoded);
-        std::fs::create_dir_all(&default_transcripts)?;
-        std::fs::write(
-            default_transcripts.join(format!("{final_sid}.jsonl")),
-            b"wrong store\n",
-        )?;
-        let births = home.path().join("terminal-births");
-        let resumed = home.path().join("resumed-native-transcript");
-        let resumed_sid = home.path().join("resumed-native-sid");
-        let quote = |path: &std::path::Path| {
-            crate::session::environment::shell_escape(path.to_str().unwrap())
-        };
-        // This native fixture consumes the launch's actual selector and store.
-        // It cannot succeed on a fresh launch or by echoing the expected test ID.
-        let script = format!(
-            "#!/bin/sh\nset -eu\ncase \"${{1-}}\" in\n  --help) printf '  -r, --resume <id>\\n'; exit 0 ;;\n  --version) printf '2.1.0 (Claude Code)\\n'; exit 0 ;;\nesac\nprintf x >> {}\nsid=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --resume) [ -z \"$sid\" ] || exit 90; shift; sid=$1 ;;\n  esac\n  shift\ndone\n[ -n \"$sid\" ] || exit 91\ntranscript=\"$CLAUDE_CONFIG_DIR/projects/{encoded}/$sid.jsonl\"\n[ -f \"$transcript\" ] || exit 92\ncp \"$transcript\" {}\nprintf '%s\\n' \"$sid\" > {}\nexec sleep 60\n",
-            quote(&births),
-            quote(&resumed),
-            quote(&resumed_sid),
-        );
-        let _claude = crate::session::test_support::install_login_shell_path_command(
-            home.path(),
-            "claude",
-            &script,
-        );
-        let mut row = Instance::new("late native keep handoff", project.to_str().unwrap());
-        row.source_profile = "default".into();
-        row.view = View::Structured;
-        row.command = "claude".into();
-        row.acp_session_id = Some(initial_sid.into());
-        let capture_floor = SystemTime::UNIX_EPOCH + Duration::from_secs(42);
-        row.capture_started_at = Some(capture_floor);
-        let native_store = {
-            let _selected_environment = crate::session::test_support::EnvGuard::set(&[(
-                "CLAUDE_CONFIG_DIR",
-                selected.as_os_str(),
-            )]);
-            row.attested_carry_destination()?
-        };
-        assert_eq!(native_store.stores, vec![selected.clone()]);
-        // The fixture starts with an observed conversation in the very store
-        // its live client owns; no asserted or unknown binding grants authority.
-        let observed = ConversationBinding {
-            session_id: initial_sid.into(),
-            execution: Some(native_store.clone()),
-            provenance: ConversationProvenance::Observed,
-            transcript_path: None,
-        };
-        row.agent_session_id = Some(initial_sid.into());
-        row.agent_session_binding = Some(observed.clone());
-        row.resume_intent = ResumeIntent::Use(initial_sid.into());
-        row.resume_binding = Some(observed.clone());
-        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
-            crate::tmux::Session::generate_name(&row.id, &row.title),
-        );
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("60")
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
-        let pid = child.id().expect("owned original producer");
-        let birth = crate::process::process_birth_identity(pid)?
-            .expect("the original producer is physically alive");
-        let fingerprint = crate::process::process_birth_fingerprint(&birth);
-        let control = Arc::new(FakeProcessControl::default());
-        control.immortal(pid);
-        let (mut client, producer_events, commands) =
-            AcpClient::fake_for_test_cmd_recording(AcpSessionId(row.id.clone()));
-        client.native_store = Some(native_store.clone());
-        let client = Arc::new(std::sync::Mutex::new(Some(client)));
-        let launches = Arc::new(AtomicUsize::new(0));
-        let launched = launches.clone();
-        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, session_id| {
-            launched.fetch_add(1, Ordering::SeqCst);
-            let client = client
-                .lock()
-                .unwrap()
-                .take()
-                .expect("only the original ACP producer");
-            let birth = birth.clone();
-            Box::pin(async move {
-                let socket = worker_registry::socket_path_for(&session_id.0).unwrap();
-                let mut record = WorkerRecord::new(
-                    session_id.0.clone(),
-                    pid,
-                    socket.clone(),
-                    "claude-agent-acp".into(),
-                    "claude-code".into(),
-                    config.cwd,
-                    None,
-                    vec![],
-                    vec![],
-                    Some(initial_sid.into()),
-                    config.source_profile,
-                )
-                .with_generation(config.generation);
-                record.runner_identity = Some(birth);
-                record.scope = ScopeOwnership::Unscoped;
-                let lease = config
-                    .launch_lease
-                    .as_ref()
-                    .expect("original producer lease");
-                lease.record_scope(record.scope.clone());
-                assert!(lease.record_runner(
-                    crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record),
-                ));
-                worker_registry::save(&record).unwrap();
-                worker_registry::touch_live_socket(&socket);
-                Ok(client.with_runner_pid(pid))
-            })
-        });
-        let (state, spawner, lease) =
-            handoff_producer_with_launcher(&row, control.clone(), None, launcher).await;
-        tokio::time::timeout(Duration::from_secs(5), spawner).await???;
-        let original = lease.spawned_runner().expect("captured original producer");
-        assert_eq!(original.pid, pid);
-        assert_eq!(original.generation, lease.epoch());
-        assert_eq!(original.birth_fingerprint, Some(fingerprint));
-        let mut frames = state.acp_events_tx.subscribe();
-        producer_events
-            .send(Event::AcpSessionAssigned {
-                acp_session_id: initial_sid.into(),
-            })
-            .await?;
-        let initial_frame = tokio::time::timeout(Duration::from_secs(5), frames.recv()).await??;
-        assert_eq!(initial_frame.worker_generation, Some(lease.epoch()));
-        assert!(
-            matches!(initial_frame.event.as_ref(), Event::AcpSessionAssigned { acp_session_id } if acp_session_id == initial_sid)
-        );
-        assert_eq!(
-            state
-                .acp_supervisor
-                .native_handoff_store(&row.id, initial_sid)
-                .await,
-            Some(native_store.clone()),
-        );
-        let storage = crate::session::Storage::open_unwatched("default")?;
-        let disabling = acp_disable(
-            State(state.clone()),
-            Path(row.id.clone()),
-            Default::default(),
-        );
-        tokio::pin!(disabling);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::select! {
-                response = &mut disabling => anyhow::bail!(
-                    "Keep handoff answered before physical retirement: {}",
-                    response.into_response().status(),
-                ),
-                _ = control.terminated() => Ok::<_, anyhow::Error>(()),
+        use crate::acp::runner_lifecycle::ProcessControl as _;
+        use crate::server::managed::with_managed;
+        use crate::session::ConversationProvenance;
+        use std::time::Duration;
+        with_managed(|scope| Box::pin(async move {
+            crate::session::config::update_app_state(|state| state.has_acknowledged_agent_hooks = true).unwrap();
+            let project = scope.tempdir();
+            let selected_root = scope.tempdir();
+            let selected = selected_root.path().canonicalize().unwrap();
+            crate::session::config::update_config(|config| {
+                config.session.agent_config_dir.insert(
+                    "claude".into(),
+                    selected.to_string_lossy().into_owned(),
+                );
+            }).unwrap();
+            scope.save_environment(&["CLAUDE_CONFIG_DIR"]);
+            std::env::set_var("CLAUDE_CONFIG_DIR", &selected);
+            let initial_sid = "11111111-1111-4111-8111-111111111111";
+            let final_sid = "22222222-2222-4222-8222-222222222222";
+            let encoded = crate::session::capture::encode_claude_project_path(project.path().to_str().unwrap());
+            let transcripts = selected.join("projects").join(&encoded);
+            std::fs::create_dir_all(&transcripts).unwrap();
+            let initial_bytes = format!(
+                "{{\"sessionId\":\"{initial_sid}\",\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"original retained context\"}}}}\n");
+            let final_bytes = format!(
+                "{{\"sessionId\":\"{final_sid}\",\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"explicit original reset context\"}}}}\n");
+            let initial_transcript = transcripts.join(format!("{initial_sid}.jsonl"));
+            let final_transcript = transcripts.join(format!("{final_sid}.jsonl"));
+            std::fs::write(&initial_transcript, &initial_bytes).unwrap();
+            std::fs::write(&final_transcript, &final_bytes).unwrap();
+            let default_transcripts = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+                .join(".claude/projects").join(&encoded);
+            std::fs::create_dir_all(&default_transcripts).unwrap();
+            std::fs::write(default_transcripts.join(format!("{final_sid}.jsonl")), b"wrong store\n").unwrap();
+            let mut news = 0;
+            let (config, native) = scope.native_peer(project.path().into(), "claude", "claude", move |request| {
+                let id = request.get("id")?;
+                match request["method"].as_str().unwrap() {
+                    "initialize" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,
+                        "result":{"protocolVersion":1,"agentCapabilities":{}}})),
+                    "session/new" => {
+                        news += 1;
+                        assert!(news <= 2, "handoff cannot create a replacement Native conversation");
+                        Some(serde_json::json!({"jsonrpc":"2.0","id":id,
+                            "result":{"sessionId":if news == 1 { initial_sid } else { final_sid }}}))
+                    },
+                    "session/cancel" => None,
+                    other => panic!("Keep handoff cannot load, prompt, or reset another ACP actor: {other}"),
+                }
+            });
+            let mut frames = scope.state.acp_events_tx.subscribe();
+            let client = scope.spawn(config, "keep-real-original-store").await.unwrap();
+            client.ready().await;
+            let state = scope.state.clone();
+            let id = client.id.clone();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if find_instance(&state, &id).await.is_some_and(|row| row.launch_is_finalized()) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("the actual creation finalizes before explicit Fresh");
+            let creation = tokio::time::timeout(
+                Duration::from_secs(10), state.session_service.prompt_submission(&id),
+            ).await.expect("the original factory releases creation submission custody");
+            drop(creation);
+            let original = client.lease.spawned_runner().expect("real original runner birth");
+            client.reset_session("clear").await.expect("explicit Fresh on the actual original");
+            client.ready().await;
+            let final_frame = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let frame = frames.recv().await.unwrap();
+                    if frame.session_id == id && matches!(frame.event.as_ref(),
+                        crate::acp::Event::AcpSessionAssigned { acp_session_id, connection_ready: true, native_subject: Some(_) }
+                        if acp_session_id == final_sid)
+                    {
+                        break frame;
+                    }
+                }
+            }).await.expect("the final assignment comes from its actual Native reset receipt");
+            let before = find_instance(&state, &id).await.unwrap();
+            let native_store = before.agent_session_binding.as_ref().unwrap().execution.clone().unwrap();
+            assert_eq!(native_store.stores, vec![selected.clone()]);
+            assert_eq!(before.acp_session_id.as_deref(), Some(final_sid));
+            let pane_name = crate::tmux::Session::generate_name(&id, &before.title);
+            let _terminal = crate::tmux::test_helpers::TmuxTestSession::from_name(pane_name.clone());
+            let births = project.path().join("terminal-births");
+            let resumed = project.path().join("resumed-native-transcript");
+            let resumed_sid = project.path().join("resumed-native-sid");
+            let quote = |path: &std::path::Path| crate::session::environment::shell_escape(path.to_str().unwrap());
+            // This native fixture consumes the launch's actual selector and store.
+            // It cannot succeed on a fresh launch or by echoing the expected test ID.
+            let script = format!(
+                "#!/bin/sh\nset -eu\ncase \"${{1-}}\" in\n  --help) printf '  -r, --resume <id>\\n'; exit 0 ;;\n  --version) printf '2.1.0 (Claude Code)\\n'; exit 0 ;;\nesac\nprintf x >> {}\nsid=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --resume) [ -z \"$sid\" ] || exit 90; shift; sid=$1 ;;\n  esac\n  shift\ndone\n[ -n \"$sid\" ] || exit 91\ntranscript=\"$CLAUDE_CONFIG_DIR/projects/{encoded}/$sid.jsonl\"\n[ -f \"$transcript\" ] || exit 92\ncp \"$transcript\" {}\nprintf '%s\\n' \"$sid\" > {}\nexec sleep 60\n",
+                quote(&births), quote(&resumed), quote(&resumed_sid),
+            );
+            let command_root = scope.tempdir();
+            let _claude = crate::session::test_support::install_login_shell_path_command(command_root.path(), "claude", &script);
+            // Delay the exact genuine publication, not a synthetic second assignment.
+            // Establishment has already committed its semantic identity independently.
+            let gate = crate::server::acp_events::pause_assignment_listener_for_test(&id, final_frame.seq);
+            let baseline = state.acp_events_tx.receiver_count();
+            let listener_state = state.clone();
+            let listener = scope.spawn_helper(async move {
+                crate::server::acp_events::acp_event_listener(listener_state).await;
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while state.acp_events_tx.receiver_count() <= baseline {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            state.acp_events_tx.send(final_frame).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), gate.arrived).await.unwrap().unwrap();
+            let response = acp_disable(State(state.clone()), Path(id.clone()), Default::default()).await.into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            if status != StatusCode::OK {
+                let durable = crate::session::Storage::open_unwatched("test").unwrap().load().unwrap()
+                    .into_iter().find(|row| row.id == id).unwrap();
+                panic!("{}; stage={:?}; last_error={:?}; worker={:?}; original_constructor_completed={}",
+                    String::from_utf8_lossy(&body),
+                    durable.terminal_handoff.as_ref().map(|intent| intent.stage),
+                    durable.last_error,
+                    state.acp_supervisor.worker_state(&id).await,
+                    client.lease.original_constructor_completed(),
+                );
             }
-        })
-        .await??;
-        let pending = storage
-            .load()?
-            .into_iter()
-            .find(|r| r.id == row.id)
-            .unwrap();
-        let intent = pending
-            .terminal_handoff
-            .as_ref()
-            .expect("durable Keep handoff");
-        assert_eq!(intent.stage, HandoffStage::RetirementPending);
-        assert!(
-            matches!(&intent.context, HandoffContext::Keep { native_store: selected } if selected == &native_store)
-        );
-        assert_eq!(intent.source_event_seq, initial_frame.seq);
-        assert_eq!(pending.capture_started_at, Some(capture_floor));
-        assert_eq!(pending.agent_session_binding, Some(observed.clone()));
-        assert_eq!(pending.resume_binding, Some(observed));
-        let custody = intent.runner.clone();
-        assert_eq!(
-            custody,
-            crate::session::purge_owners::RunnerCapture::Captured {
-                pid,
-                generation: original.generation,
-                birth_fingerprint: original.birth_fingerprint,
-                prime: lease.prime(),
-                scopes: lease.scopes(),
-            }
-        );
-        assert!(child.try_wait()?.is_none());
-        assert!(control.is_alive(original));
-        assert!(
-            !births.exists(),
-            "no terminal may start before the original dies"
-        );
-
-        // The original client, not a session operator, assigns the late ID.
-        // The registry owner update is the path RunnerShared uses, and the
-        // original drain tags and persists the event while retirement is pending.
-        std::fs::write(&final_transcript, &final_bytes)?;
-        worker_registry::update_stored_acp_session_id(&row.id, pid, final_sid)?;
-        producer_events
-            .send(Event::AcpSessionAssigned {
-                acp_session_id: final_sid.into(),
-            })
-            .await?;
-        let final_frame = tokio::time::timeout(Duration::from_secs(5), frames.recv()).await??;
-        assert_eq!(final_frame.worker_generation, Some(lease.epoch()));
-        assert!(
-            matches!(final_frame.event.as_ref(), Event::AcpSessionAssigned { acp_session_id } if acp_session_id == final_sid)
-        );
-        assert!(final_frame.seq > intent.source_event_seq);
-        producer_events
-            .send(Event::AgentMessageChunk {
-                text: "original producer finished materializing its native context".into(),
-                message_id: None,
-            })
-            .await?;
-        let tail_frame = tokio::time::timeout(Duration::from_secs(5), frames.recv()).await??;
-        assert_eq!(tail_frame.worker_generation, Some(lease.epoch()));
-        assert!(tail_frame.seq > final_frame.seq);
-        assert!(matches!(
-            tail_frame.event.as_ref(),
-            Event::AgentMessageChunk { .. }
-        ));
-        assert!(matches!(
-            state.acp_event_store.handoff_context_event(
-                &row.id, intent.source_event_seq, tail_frame.seq,
-            )?,
-            Some((seq, Event::AcpSessionAssigned { acp_session_id }))
-                if seq == final_frame.seq && acp_session_id == final_sid
-        ));
-        let record =
-            worker_registry::load_strict(&row.id)?.expect("original still owns its record");
-        assert!(original.owns_record(&record));
-        assert_eq!(record.stored_acp_session_id.as_deref(), Some(final_sid));
-        let still_pending = storage
-            .load()?
-            .into_iter()
-            .find(|r| r.id == row.id)
-            .unwrap();
-        let held = still_pending.terminal_handoff.as_ref().unwrap();
-        assert_eq!(held.stage, HandoffStage::RetirementPending);
-        assert_eq!(held.runner, custody);
-        assert_eq!(held.source_event_seq, intent.source_event_seq);
-        assert!(
-            matches!(&held.context, HandoffContext::Keep { native_store: selected } if selected == &native_store)
-        );
-        assert_eq!(still_pending.capture_started_at, Some(capture_floor));
-        assert_eq!(
-            still_pending.agent_session_binding,
-            pending.agent_session_binding
-        );
-        assert_eq!(still_pending.resume_binding, pending.resume_binding);
-        assert!(child.try_wait()?.is_none());
-        assert!(futures_util::poll!(&mut disabling).is_pending());
-        assert!(!births.exists());
-
-        child.start_kill()?;
-        child.wait().await?;
-        control.exit(pid);
-        let response = tokio::time::timeout(Duration::from_secs(10), disabling)
-            .await?
-            .into_response();
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-        tokio::time::timeout(Duration::from_secs(5), state.runtime.work.drain()).await?;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !std::fs::read_to_string(&resumed_sid).is_ok_and(|sid| sid.trim() == final_sid) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        assert_eq!(std::fs::read_to_string(&resumed_sid)?.trim(), final_sid);
-        assert_eq!(std::fs::read_to_string(&resumed)?, final_bytes);
-        assert_eq!(std::fs::read_to_string(&initial_transcript)?, initial_bytes);
-        assert_eq!(std::fs::read_to_string(&final_transcript)?, final_bytes);
-        assert_eq!(
-            std::fs::read(&births)?,
-            b"x",
-            "exactly one native terminal birth"
-        );
-        let terminal = storage
-            .load()?
-            .into_iter()
-            .find(|r| r.id == row.id)
-            .unwrap();
-        assert_eq!(terminal.view, View::Terminal);
-        assert_eq!(terminal.agent_session_id.as_deref(), Some(final_sid));
-        assert_eq!(
-            terminal.agent_session_binding.as_ref().unwrap().provenance,
-            ConversationProvenance::Observed
-        );
-        let (selected_sid, selected_execution) = terminal
-            .selected_claude_conversation()
-            .expect("a verified native resume target, not null DTO fields");
-        assert_eq!(selected_sid, final_sid);
-        assert_eq!(selected_execution, &native_store);
-        assert!(terminal
-            .capture_started_at
-            .is_some_and(|floor| floor > capture_floor));
-        let pane = crate::tmux::test_helpers::only_pane_id(&crate::tmux::Session::generate_name(
-            &row.id, &row.title,
-        ));
-        let terminal_pid =
-            crate::tmux::test_helpers::pane_field(&pane, "#{pane_pid}").parse::<u32>()?;
-        let terminal_birth = crate::process::process_birth_identity(terminal_pid)?
-            .expect("the resumed native terminal has a real live process birth");
-        assert_ne!(
-            crate::process::process_birth_fingerprint(&terminal_birth),
-            fingerprint
-        );
-        assert!(
-            !crate::session::capture::claude_host_transcript_confirmed_absent(
-                &selected_execution.cwd.to_string_lossy(),
-                selected_sid,
-                &[],
-                Some(&selected_execution.stores[0]),
-            )
-        );
-        assert!(terminal.terminal_handoff.is_none());
-        assert!(terminal.lifecycle_reservation.is_none());
-        assert!(worker_registry::load_strict(&row.id)?.is_none());
-        assert!(!state.acp_supervisor.is_owned(&row.id).await);
-        assert!(!control.is_alive(original));
-        assert_eq!(
-            launches.load(Ordering::SeqCst),
-            1,
-            "no replacement Structured actor"
-        );
-        let commands = commands.lock().unwrap();
-        assert!(commands.contains(&"close_session"));
-        assert!(commands.contains(&"shutdown"));
-        assert!(
-            !commands.contains(&"delete_session"),
-            "Keep retains native history"
-        );
-        assert!(
-            !commands.contains(&"reset_session"),
-            "no fresh ACP fallback"
-        );
+            assert!(!crate::acp::runner_lifecycle::SystemProcessControl::default().is_alive(original));
+            gate.release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), gate.applied).await.unwrap().unwrap();
+            listener.abort();
+            state.runtime.work.drain().await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !std::fs::read_to_string(&resumed_sid).is_ok_and(|sid| sid.trim() == final_sid) {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("the real terminal consumes the exact retained SID and store");
+            assert_eq!(std::fs::read_to_string(&resumed).unwrap(), final_bytes);
+            assert_eq!(std::fs::read_to_string(&initial_transcript).unwrap(), initial_bytes);
+            assert_eq!(std::fs::read_to_string(&final_transcript).unwrap(), final_bytes);
+            assert_eq!(std::fs::read(&births).unwrap(), b"x");
+            let terminal = crate::session::Storage::open_unwatched("test").unwrap().load().unwrap()
+                .into_iter().find(|row| row.id == id).unwrap();
+            assert_eq!(terminal.view, View::Terminal);
+            assert_eq!(terminal.agent_session_id.as_deref(), Some(final_sid));
+            assert_eq!(terminal.agent_session_binding.as_ref().unwrap().provenance, ConversationProvenance::Observed);
+            let (selected_sid, selected_execution) = terminal.selected_claude_conversation().unwrap();
+            assert_eq!(selected_sid, final_sid);
+            assert_eq!(selected_execution, &native_store);
+            assert_eq!(selected_execution.exported_default_store, native_store.exported_default_store);
+            assert!(terminal.terminal_handoff.is_none());
+            assert!(terminal.lifecycle_reservation.is_none());
+            assert!(crate::process::worker_registry::load_strict(&id).unwrap().is_none());
+            assert!(!state.acp_supervisor.is_owned(&id).await);
+            let pane = crate::tmux::test_helpers::only_pane_id(&pane_name);
+            let terminal_pid = crate::tmux::test_helpers::pane_field(&pane, "#{pane_pid}").parse::<u32>().unwrap();
+            let terminal_birth = crate::process::process_birth_identity(terminal_pid).unwrap().unwrap();
+            assert_ne!(Some(crate::process::process_birth_fingerprint(&terminal_birth)), original.birth_fingerprint);
+            assert_eq!(native.requests().iter().filter(|method| *method == "session/new").count(), 2,
+                "only initial creation and the explicit reset may issue Native New");
+            assert!(!native.requests().iter().any(|method| method == "session/load"));
+            assert!(!native.requests().iter().any(|method| method == "session/prompt"));
+        })).await;
         Ok(())
     }
 
@@ -3853,8 +4077,8 @@ mod tests {
         let (native, expected) = load_handoff_row(&state, &row.source_profile, &row.id).await?;
         let driver =
             Arc::new(crate::session::try_acquire_terminal_handoff_driver(&row.id)?.unwrap());
-        let reserve_state = state.clone();
-        let floor = state.acp_event_store.highest_seq_checked(&row.id)?;
+        let capture = capture_handoff_reservation(&state, &native, &expected).await?;
+        let floor = state.acp_event_store.highest_seq(&row.id)?;
         let owner = tokio::task::spawn_blocking(move || {
             reserve_handoff_in(
                 native,
@@ -3862,7 +4086,7 @@ mod tests {
                 HandoffContext::Discard,
                 None,
                 floor,
-                reserve_state,
+                capture,
                 driver,
             )
         })
@@ -3875,7 +4099,7 @@ mod tests {
             .unwrap()
             .terminal_handoff
             .unwrap();
-        let reserved = handoff_outcome(&intent);
+        let reserved = handoff_outcome(intent.outcome);
         let mut target = state.acp_supervisor.capture_retirement(&row.id)?;
         intent.ensure_retirement_target(&row.id, &mut target)?;
         let stop_state = state.clone();
@@ -3906,11 +4130,7 @@ mod tests {
             .iter()
             .all(|(signalled, _)| *signalled == pid));
         let completed = intent.completed_runner(&row.id, &target)?;
-        let final_seq = state.acp_event_store.highest_seq_checked(&row.id)?;
-        let final_event = state
-            .acp_event_store
-            .handoff_context_event(&row.id, floor, final_seq)?
-            .map(|(_, event)| event);
+        let final_seq = state.acp_event_store.highest_seq(&row.id)?;
         let save_id = row.id.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let _title = crate::session::acquire_session_title_lock(&save_id)?;
@@ -3918,14 +4138,7 @@ mod tests {
                 .store()
                 .storage()
                 .acquire_instance_lifecycle_lock(&save_id)?;
-            record_retired_handoff_in(
-                owner.store(),
-                &save_id,
-                key,
-                completed,
-                final_seq,
-                final_event,
-            )?;
+            record_retired_handoff_in(owner.store(), &save_id, key, completed, final_seq)?;
             commit_terminal_in(owner.store(), &save_id, key)?;
             // Release exclusion before the owner's tracked exact-generation cleanup.
             drop(_lifecycle);
@@ -3949,7 +4162,7 @@ mod tests {
             .and_then(|r| r.terminal_handoff)
             .expect("the committed handoff is still owed");
         assert_eq!(retired.stage, HandoffStage::TerminalLaunchOwed);
-        Ok((state, [reserved, handoff_outcome(&retired)]))
+        Ok((state, [reserved, handoff_outcome(retired.outcome)]))
     }
 
     #[tokio::test]
@@ -3957,6 +4170,21 @@ mod tests {
     #[cfg(unix)]
     async fn unproven_terminal_birth_keeps_handoff_and_projection() -> anyhow::Result<()> {
         unproven_terminal_birth_at_recovery(None).await
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    async fn unproven_terminal_birth_stays_pending_during_maintenance() -> anyhow::Result<()> {
+        unproven_terminal_birth_at_recovery(Some(HandoffRecovery::Maintenance)).await
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    async fn unproven_terminal_birth_stays_pending_after_app_state_reconstruction(
+    ) -> anyhow::Result<()> {
+        unproven_terminal_birth_at_recovery(Some(HandoffRecovery::Startup)).await
     }
 
     #[cfg(unix)]
@@ -3992,7 +4220,6 @@ mod tests {
         })?;
         crate::session::config::update_config(|config| {
             config.systemd.enabled = false;
-            config.session.agent_hooks = false;
             config.session.smart_rename = false;
         })?;
         let bin = root.path().join("tmux-bin");
@@ -4029,9 +4256,10 @@ mod tests {
         let events = Arc::new(crate::acp::event_store::EventStore::open(
             &root.path().join("events.db"),
             100,
+            Default::default(),
         )?);
         let (state, _) = retired_native_handoff_with_event_store(&source, events.clone()).await?;
-        let sentinel = events.highest_seq_checked(&source.id)? + 1;
+        let sentinel = events.highest_seq(&source.id)? + 1;
         events.record(
             &source.id,
             sentinel,
@@ -4039,6 +4267,7 @@ mod tests {
                 reason: "projection sentinel".into(),
                 initiator: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )?;
         let response = terminal_handoff_request(
             state.clone(),
@@ -4063,8 +4292,9 @@ mod tests {
         assert!(
             events
                 .replay_from(&source.id, 0)
+                .unwrap()
                 .iter()
-                .any(|(seq, _)| *seq == sentinel),
+                .any(|stored| stored.seq == sentinel),
             "unproven terminal ownership must not erase the retained projection"
         );
         assert!(
@@ -4112,9 +4342,9 @@ mod tests {
             );
             assert!(
                 events
-                    .replay_from(&source.id, 0)
+                    .replay_from(&source.id, 0)?
                     .iter()
-                    .any(|(seq, _)| *seq == sentinel),
+                    .any(|stored| stored.seq == sentinel),
                 "recovery without a physical receipt must retain the projection"
             );
             assert_eq!(
@@ -4281,9 +4511,9 @@ mod tests {
             assert!(matches!(renewed.context, HandoffContext::Discard));
             assert!(renewed.launch.as_ref().unwrap().receipt.is_none());
             assert!(events
-                .replay_from(&source.id, 0)
+                .replay_from(&source.id, 0)?
                 .iter()
-                .any(|(seq, _)| *seq == sentinel));
+                .any(|stored| stored.seq == sentinel));
             let response = terminal_handoff_request(
                 state.clone(),
                 source.id.clone(),
@@ -4327,7 +4557,7 @@ mod tests {
                 "a repeated request must retain the actual new physical owner"
             );
             assert!(crate::process::process_birth_is_live(new_pid, &new_birth)?);
-            assert!(events.replay_from(&source.id, 0).is_empty());
+            assert!(events.replay_from(&source.id, 0)?.is_empty());
             assert_eq!(
                 crate::tmux::test_helpers::only_pane_id(peer.name()),
                 peer_pane
@@ -4341,8 +4571,40 @@ mod tests {
         Ok(())
     }
 
-    // Multi-threaded: the parked Retry rollback blocks the thread it runs on.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    /// A no-choice fresh switch reserves Fresh, so retirement deletes the ACP conversation; the
+    /// retired target is the row's own, which resumes its stored id, so the outcome then follows it.
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    async fn a_fresh_switch_over_a_stored_id_follows_the_retired_target() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let events = Arc::new(crate::acp::event_store::EventStore::open(
+            &project.path().join("original-events.db"),
+            100,
+            Default::default(),
+        )?);
+        let mut source = Instance::new("stored id", project.path().to_str().unwrap());
+        source.tool = "shell".into();
+        source.command = "sleep 60".into();
+        source.source_profile = "default".into();
+        source.view = View::Structured;
+        source.acp_session_id = Some("gated-native-session".into());
+        source.agent_session_id = Some("native-preserved".into());
+        let (_state, [reserved, retired]) =
+            retired_native_handoff_with_event_store(&source, events).await?;
+        assert_eq!(reserved, TerminalConversation::Fresh, "retirement deletes");
+        assert_eq!(retired, TerminalConversation::Continue);
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == source.id)
+            .unwrap();
+        assert_eq!(stored.agent_session_id.as_deref(), Some("native-preserved"));
+        Ok(())
+    }
+
+    #[tokio::test]
     #[serial_test::serial]
     #[cfg(unix)]
     async fn durable_handoff_reconstruction_preserves_launch_and_checked_cleanup(
@@ -4383,7 +4645,11 @@ mod tests {
         ] {
             let project = tempfile::tempdir()?;
             let db_path = project.path().join("original-events.db");
-            let events = Arc::new(crate::acp::event_store::EventStore::open(&db_path, 100)?);
+            let events = Arc::new(crate::acp::event_store::EventStore::open(
+                &db_path,
+                100,
+                Default::default(),
+            )?);
             let entered = project.path().join("hook-entered");
             let release = project.path().join("hook-release");
             let hooks = project.path().join("hook-count");
@@ -4430,11 +4696,12 @@ mod tests {
             for id in [&source.id, &stopped.id] {
                 events.record(
                     id,
-                    events.highest_seq_checked(id)? + 1,
+                    events.highest_seq(id)? + 1,
                     &crate::acp::Event::Stopped {
                         reason: "projection sentinel".into(),
                         initiator: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )?;
                 db.execute("INSERT INTO acp_attachments (session_id, seq, attachment_id, kind, mime_type, name, data, created_at) VALUES (?1,1,'kept','image','image/png',NULL,X'01',0)", [id])?;
                 db.execute("INSERT INTO acp_pending_attachments (session_id, ref_id, attachment_id, kind, mime_type, name, data, created_at) VALUES (?1,'ref','pending','image','image/png',NULL,X'02',0)", [id])?;
@@ -4579,7 +4846,11 @@ mod tests {
             for row in &mut rows {
                 row.source_profile = "default".into();
             }
-            let new_events = Arc::new(crate::acp::event_store::EventStore::open(&db_path, 100)?);
+            let new_events = Arc::new(crate::acp::event_store::EventStore::open(
+                &db_path,
+                100,
+                Default::default(),
+            )?);
             let structured_launches = Arc::new(AtomicUsize::new(0));
             let launches = structured_launches.clone();
             let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_, _| {
@@ -4686,68 +4957,77 @@ mod tests {
                 .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
             assert_eq!(projection_counts(&db, &source.id)?, counts);
             db.execute_batch("DROP TRIGGER refuse_handoff_delete")?;
-            // A failed Retry's rollback parked across the cleanup: past allocating its seq, or
-            // before it looks up the counter.
-            let at = if owed == HandoffStage::TerminalLaunchOwed {
-                "queue"
-            } else {
-                "fetch"
-            };
-            let (gate, entered) = crate::server::acp_events::retry_test_gate::BlockingGate::arm(
-                &format!("{}#{at}", source.id),
-            );
-            // A Retry of a stop starts from the Idle `resume_structured_stop` leaves.
-            recovered
-                .instances
-                .write()
-                .await
-                .iter_mut()
+            let before_wait = storage
+                .load()?
+                .into_iter()
                 .find(|row| row.id == source.id)
-                .expect("the handed-off row")
-                .status = Status::Idle;
-            crate::server::acp_events::RetryStartingGuard::begin(
-                &recovered,
-                &source.id,
-                crate::server::acp_events::RetryOrigin::ResumedStop,
-                0,
-            )
+                .unwrap();
+            let registry = crate::process::worker_registry::try_registry_lock(&source.id)?
+                .expect("hold final handoff registry");
+            let (waiting, observed) = tokio::sync::oneshot::channel();
+            *HANDOFF_REGISTRY_WAIT_OBSERVED.lock().unwrap() = Some(waiting);
+            let driver =
+                Arc::new(crate::session::try_acquire_terminal_handoff_driver(&source.id)?.unwrap());
+            let finishing = drive_terminal_handoff(
+                recovered.clone(),
+                HandoffTarget {
+                    id: source.id.clone(),
+                    profile: source.source_profile.clone(),
+                    intent_id: key.id,
+                },
+                None,
+                None,
+                driver,
+                false,
+            );
+            tokio::pin!(finishing);
+            tokio::select! {
+                result = &mut finishing => panic!("handoff did not await its registry: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(3), observed) => result??,
+            }
+            let awaiting = storage
+                .load()?
+                .into_iter()
+                .find(|row| row.id == source.id)
+                .unwrap();
+            assert_eq!(handoff_key(&awaiting)?, handoff_key(&before_wait)?);
+            let awaiting_intent = awaiting.terminal_handoff.as_ref().unwrap();
+            assert_eq!(awaiting_intent.id, key.id);
+            assert_eq!(awaiting_intent.stage, HandoffStage::ProjectionCleanupOwed);
+            assert_eq!(awaiting_intent.target_generation, target_generation);
+            assert_eq!(
+                awaiting_intent.launch.as_ref().unwrap().generation,
+                attempt_generation
+            );
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Some(guard) = storage.try_acquire_instance_lifecycle_lock(&source.id)? {
+                        drop(guard);
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
             .await
-            .expect("a resumed stop starts")
-            .fail(
-                "codex",
-                &crate::acp::supervisor::SupervisorError::Acp(
-                    crate::acp::acp_client::AcpError::Spawn("boom".into()),
-                ),
-            );
-            tokio::time::timeout(Duration::from_secs(10), entered).await??;
-            let startup_errors = || {
-                new_events
-                    .replay_from(&source.id, 0)
-                    .into_iter()
-                    .filter(|(_, event)| {
-                        matches!(event, crate::acp::Event::AgentStartupError { .. })
-                    })
-                    .count()
-            };
-            assert_eq!(
-                startup_errors(),
-                0,
-                "{owed:?}: the rollback parks before the cleanup"
-            );
+            .expect("registry observation must leave the lifecycle lock acquirable")?;
+            let title_id = source.id.clone();
             tokio::time::timeout(
-                Duration::from_secs(10),
-                recover_pending_terminal_handoffs(&recovered, HandoffRecovery::Maintenance),
+                Duration::from_secs(1),
+                tokio::task::spawn_blocking(move || {
+                    crate::session::acquire_session_title_lock(&title_id).map(drop)
+                }),
             )
-            .await?;
-            gate.release();
-            tokio::time::timeout(Duration::from_secs(10), recovered.runtime.work.drain()).await?;
-            let flushing = recovered.clone();
-            tokio::task::spawn_blocking(move || flushing.acp_supervisor.flush_events()).await?;
+            .await???;
+            assert_eq!(crate::tmux::test_helpers::only_pane_id(&pane_name), pane_id);
             assert_eq!(
-                startup_errors(),
-                0,
-                "{owed:?}: the handed-off Structured topic stays empty"
+                crate::process::process_birth_identity(terminal_pid)?,
+                Some(terminal_birth.clone())
             );
+            assert_eq!(structured_launches.load(Ordering::SeqCst), 0);
+            assert_eq!(projection_counts(&db, &source.id)?, counts);
+            assert_eq!(std::fs::read(&births)?, b"x");
+            drop(registry);
+            tokio::time::timeout(Duration::from_secs(10), finishing).await??;
             let complete = storage
                 .load()?
                 .into_iter()
@@ -4757,7 +5037,7 @@ mod tests {
             assert!(complete.lifecycle_reservation.is_none());
             assert_eq!(projection_counts(&db, &source.id)?, [0; 4]);
             assert_eq!(projection_counts(&db, &stopped.id)?, control_counts);
-            assert_eq!(new_events.highest_seq_checked(&source.id)?, 0);
+            assert_eq!(new_events.highest_seq(&source.id)?, 0);
             assert_eq!(structured_launches.load(Ordering::SeqCst), 0);
             assert_eq!(crate::tmux::test_helpers::only_pane_id(&pane_name), pane_id);
             assert_eq!(
@@ -4868,7 +5148,13 @@ mod tests {
             }
         }).await?;
         gate.open.notify_one();
-        let response = disabling.await.into_response();
+        let response = tokio::time::timeout(Duration::from_secs(12), disabling)
+            .await
+            .unwrap_or_else(|_| panic!(
+                "unproven original retirement exceeded its deadline; constructor_completed={}; spawned_runner={:?}",
+                lease.original_constructor_completed(), lease.spawned_runner(),
+            ))
+            .into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!response
             .headers()
@@ -4939,6 +5225,428 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn enabling_a_stopped_terminal_clears_only_its_observed_native_park() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::tmux::test_helpers::require_tmux!();
+        for case in [
+            "retained",
+            "blank",
+            "superseded",
+            "overflow",
+            "recreated",
+            "source_sid",
+            "choice",
+            "provenance",
+            "route",
+            "import",
+            "fork",
+            "provider",
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let project = tempfile::tempdir().unwrap();
+            let mut row = Instance::new(case, project.path().to_str().unwrap());
+            row.source_profile = "default".into();
+            row.view = View::Terminal;
+            row.status = Status::Stopped;
+            row.tool = "claude".into();
+            row.agent_name = Some("claude".into());
+            row.acp_session_id = Some("retained-terminal-enable".into());
+            if case == "blank" {
+                row.acp_session_id = None;
+            }
+            row.mark_idle_dormant();
+            row.lifecycle_generation = if case == "overflow" { u64::MAX } else { 14 };
+            if matches!(case, "choice" | "provenance" | "route") {
+                row.resume_intent = ResumeIntent::Use("selected".into());
+                row.resume_binding = Some(crate::session::ConversationBinding {
+                    session_id: "selected".into(),
+                    execution: Some(crate::session::ExecutionBinding {
+                        agent: "claude".into(),
+                        stores: vec![project.path().join("selected-store")],
+                        configuration: Vec::new(),
+                        cwd: project.path().to_owned(),
+                        cwd_filesystem: "host".into(),
+                        filesystem: "host".into(),
+                        exported_default_store: Some(false),
+                    }),
+                    provenance: crate::session::ConversationProvenance::Asserted,
+                    transcript_path: None,
+                });
+            }
+            let terminal = row.tmux_session().unwrap();
+            let _terminal_guard =
+                crate::tmux::test_helpers::TmuxTestSession::from_name(terminal.name());
+            terminal
+                .create(&row.project_path, Some("exec sleep 60"), "default")
+                .unwrap();
+            let pane = crate::tmux::test_helpers::only_pane_id(terminal.name());
+            crate::tmux::test_helpers::wait_for_pane_command(&pane, "sleep");
+            assert_eq!(
+                crate::tmux::test_helpers::pane_field(&pane, "#{pane_dead}"),
+                "0"
+            );
+            let terminal_pid = crate::tmux::test_helpers::pane_field(&pane, "#{pane_pid}")
+                .parse::<u32>()
+                .unwrap();
+            let terminal_birth = crate::process::process_birth_identity(terminal_pid)
+                .unwrap()
+                .expect("the managed terminal is physically alive before the transition");
+            let mut persisted = row.clone();
+            match case {
+                "superseded" => persisted.lifecycle_generation += 1,
+                "recreated" => persisted.created_at += crate::time::Duration::seconds(1),
+                "source_sid" => persisted.acp_session_id = Some("replacement".into()),
+                "choice" => {
+                    persisted.resume_intent = ResumeIntent::Use("replacement".into());
+                    persisted.resume_binding.as_mut().unwrap().session_id = "replacement".into();
+                }
+                "provenance" => {
+                    persisted.resume_binding.as_mut().unwrap().provenance =
+                        crate::session::ConversationProvenance::Observed
+                }
+                "route" => {
+                    persisted
+                        .resume_binding
+                        .as_mut()
+                        .unwrap()
+                        .execution
+                        .as_mut()
+                        .unwrap()
+                        .exported_default_store = Some(true);
+                    assert_eq!(row.resume_binding, persisted.resume_binding);
+                }
+                "import" => persisted.import_pending = Some(true),
+                "fork" => persisted.fork_pending = Some("replacement-parent".into()),
+                "provider" => persisted.agent_provider = Some("vertex".into()),
+                _ => {}
+            }
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![persisted.clone()],
+            );
+            let births = Arc::new(AtomicUsize::new(0));
+            let calls = births.clone();
+            let state = crate::server::test_support::build_test_app_state_with_launcher(
+                vec![row.clone()],
+                Arc::new(move |_, _| {
+                    let calls = calls.clone();
+                    Box::pin(async move {
+                        assert!(tokio::process::Command::new("true")
+                            .status()
+                            .await
+                            .unwrap()
+                            .success());
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err(crate::acp::acp_client::AcpError::Spawn(
+                            "controlled post-admission launch failure".into(),
+                        ))
+                    })
+                }),
+            );
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let mut working = row.clone();
+            let namespace = state.profile_namespace.clone().read_owned().await;
+            let result =
+                commit_structured_view(&state, &mut working, None, "claude", namespace).await;
+            let storage = crate::session::Storage::open_unwatched("default").unwrap();
+            if case != "retained" {
+                assert!(result.is_err(), "{case}");
+                if matches!(
+                    case,
+                    "superseded"
+                        | "recreated"
+                        | "source_sid"
+                        | "choice"
+                        | "provenance"
+                        | "route"
+                        | "import"
+                        | "fork"
+                        | "provider"
+                ) {
+                    assert_eq!(result.unwrap_err().status(), StatusCode::CONFLICT, "{case}");
+                }
+                let stored = storage.load().unwrap().remove(0);
+                assert_eq!(
+                    serde_json::to_value(&stored).unwrap(),
+                    serde_json::to_value(&persisted).unwrap(),
+                    "a changed source choice must remain untouched: {case}",
+                );
+                assert_eq!(stored.view, View::Terminal);
+                assert_eq!(stored.lifecycle_generation, persisted.lifecycle_generation);
+                assert_eq!(stored.status, Status::Stopped);
+                assert!(stored.is_idle_dormant());
+                assert_eq!(
+                    crate::tmux::test_helpers::only_pane_id(terminal.name()),
+                    pane
+                );
+                assert_eq!(
+                    crate::tmux::test_helpers::pane_field(&pane, "#{pane_dead}"),
+                    "0"
+                );
+                assert_eq!(
+                    crate::process::process_birth_identity(terminal_pid).unwrap(),
+                    Some(terminal_birth),
+                    "refusal must not kill or replace the original terminal: {case}",
+                );
+                continue;
+            }
+            let (import_terminal, mut reservation) = result.unwrap();
+            assert!(
+                !terminal.exists_live(),
+                "the accepted transition terminates its real pane"
+            );
+            assert_eq!(working.view, View::Structured);
+            assert_eq!(working.status, Status::Idle);
+            assert!(!working.is_idle_dormant());
+            assert_eq!(working.lifecycle_generation, row.lifecycle_generation + 1);
+            assert!(
+                state
+                    .acp_supervisor
+                    .begin_resume(
+                        &row.id,
+                        crate::acp::supervisor::ResumeKind::Spawn,
+                        crate::process::worker_registry::ResumeAuthority::Automatic,
+                    )
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "the published structured row cannot admit a competing reconciler launch"
+            );
+            let exclusion =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                    .await
+                    .unwrap();
+            let request = deferred_enable_request(
+                &state,
+                &working,
+                "claude".into(),
+                None,
+                import_terminal,
+                exclusion,
+                &mut reservation,
+            )
+            .await
+            .expect("fresh enable target")
+            .unwrap();
+            assert!(state
+                .acp_supervisor
+                .spawn_inner(request, reservation)
+                .await
+                .is_err());
+            assert_eq!(births.load(Ordering::SeqCst), 1);
+
+            let response = crate::server::api::acp::shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            let stopped = storage.load().unwrap().remove(0);
+            assert!(stopped.lifecycle_generation > working.lifecycle_generation);
+            let mut reservation = reserve_test_enable(&state, &row.id).await;
+            let exclusion =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                    .await
+                    .unwrap();
+            assert!(deferred_enable_request(
+                &state,
+                &working,
+                "claude".into(),
+                None,
+                false,
+                exclusion,
+                &mut reservation,
+            )
+            .await
+            .is_none());
+            let retained = storage.load().unwrap().remove(0);
+            assert_eq!(retained.lifecycle_generation, stopped.lifecycle_generation);
+            assert_eq!(retained.status, Status::Stopped);
+            assert!(retained.is_idle_dormant());
+            assert_eq!(births.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// The login-required error of a launch that a newer launch or a stop has superseded is
+    /// dropped, as every other startup error of the launch is.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_login_required_error_of_a_superseded_launch_is_not_published() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("claude", "/tmp/aoe-login-required-stale");
+        inst.view = crate::session::View::Structured;
+        inst.source_profile = "default".into();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let blocked = crate::session::test_support::login_required("claude");
+        let events = || {
+            state
+                .acp_event_store
+                .replay_from(&inst.id, 0)
+                .unwrap()
+                .len()
+        };
+
+        assert!(
+            !publish_login_required_if_current(
+                &state,
+                &inst.id,
+                &inst.source_profile,
+                inst.lifecycle_generation + 1,
+                &blocked,
+            )
+            .await
+        );
+        assert_eq!(events(), 0);
+
+        assert!(
+            publish_login_required_if_current(
+                &state,
+                &inst.id,
+                &inst.source_profile,
+                inst.lifecycle_generation,
+                &blocked,
+            )
+            .await
+        );
+        assert_eq!(events(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_login_gate_enable_publishes_the_plain_message() {
+        let app_dir = crate::session::test_support::isolate_app_dir();
+        let _auth = crate::session::test_support::unset_claude_auth_routes();
+        let (_runtime, _calls) =
+            crate::session::test_support::failing_container_runtime(app_dir.path());
+        crate::session::config::update_config(|c| {
+            c.sandbox.shared_credential =
+                crate::session::config::SharedCredentialMode::SeparateLogin;
+        })
+        .unwrap();
+        let mut inst = Instance::new("claude", "/tmp/aoe-login-gate-enable");
+        inst.view = crate::session::View::Structured;
+        inst.source_profile = "default".into();
+        inst.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "aoe-login-gate-enable".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let id = inst.id.clone();
+        let login = &state.session_service.sandbox_login;
+        let mut notices = login.subscribe();
+        let mut reservation = reserve_test_enable(&state, &id).await;
+        let exclusion =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &inst.id, true)
+                .await
+                .unwrap();
+
+        let blocked = match deferred_enable_request(
+            &state,
+            &inst,
+            "claude".to_string(),
+            None,
+            false,
+            exclusion,
+            &mut reservation,
+        )
+        .await
+        {
+            Some(Err(EnableFailure::LoginRequired(blocked))) => blocked,
+            other => panic!(
+                "expected the login to be required, got {:?}",
+                other.map(|r| r.is_ok())
+            ),
+        };
+        assert_eq!(
+            blocked.to_string(),
+            crate::session::test_support::login_required("claude").to_string()
+        );
+        assert_eq!(
+            (blocked.command, blocked.profile),
+            (None, Some(crate::session::config::effective_profile("")))
+        );
+        assert_eq!(
+            login.held_origin(&id),
+            Some(crate::server::sandbox_login::LaunchOrigin::Interactive),
+            "a view switch is the user's own launch"
+        );
+        assert!(
+            notices.try_recv().is_err(),
+            "no push for an interactive hold"
+        );
+    }
+
+    /// Apple Container cannot run the login: a view switch is refused with the setting's
+    /// message and its own code, and nothing is held for a login that cannot happen.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_login_unsupported_enable_publishes_the_refusal_with_its_code() {
+        let app_dir = crate::session::test_support::isolate_app_dir();
+        let (_runtime, _calls) =
+            crate::session::test_support::failing_container_runtime(app_dir.path());
+        let mut inst = Instance::new("claude", "/tmp/aoe-login-unsupported-enable");
+        inst.view = crate::session::View::Structured;
+        crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut inst);
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime =
+                crate::session::config::ContainerRuntimeName::AppleContainer;
+        })
+        .unwrap();
+        inst.source_profile = "default".into();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+        let id = inst.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let mut reservation = reserve_test_enable(&state, &id).await;
+        let exclusion =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &inst.id, true)
+                .await
+                .unwrap();
+
+        let (message, cause) = match deferred_enable_request(
+            &state,
+            &inst,
+            "claude".to_string(),
+            None,
+            false,
+            exclusion,
+            &mut reservation,
+        )
+        .await
+        {
+            Some(Err(EnableFailure::Other { message, cause })) => (message, cause),
+            other => panic!(
+                "expected a startup error, got {:?}",
+                other.map(|r| r.is_ok())
+            ),
+        };
+        assert!(
+            message.contains(&crate::session::SandboxLoginUnsupported.to_string()),
+            "{message}"
+        );
+        assert_eq!(cause, Some(StartupCause::SandboxLoginUnsupported));
+        assert!(!state.session_service.sandbox_login.is_held(&id));
+    }
+
     /// An enable queued behind the transition lock must spawn on a provider
     /// switch that committed while it waited, not on the row it was queued with.
     #[tokio::test]
@@ -4949,6 +5657,7 @@ mod tests {
         inst.source_profile = "default".into();
         inst.view = View::Structured;
         inst.agent_name = Some("claude".to_string());
+        inst.resume_intent = ResumeIntent::Use("retained-queued-enable".into());
         let id = inst.id.clone();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
         let (tx, mut routed) = tokio::sync::mpsc::unbounded_channel();
@@ -4967,7 +5676,15 @@ mod tests {
 
         let inst_lock = state.instance_lock(&id).await;
         let guard = inst_lock.lock().await;
-        spawn_enabled_worker(state.clone(), inst.clone(), "claude".to_string(), None);
+        let reservation = reserve_test_enable(&state, &id).await;
+        spawn_enabled_worker(
+            state.clone(),
+            inst.clone(),
+            "claude".to_string(),
+            None,
+            false,
+            reservation,
+        );
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         let (store, ()) = crate::server::session_store::NativeSessionStore::open_for_launch(
             state.clone(),
@@ -4998,159 +5715,54 @@ mod tests {
         );
     }
 
-    const SWITCHED_SID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-
-    /// A Claude Session in Terminal view holding `SWITCHED_SID`, its transcript on disk when
-    /// `transcript`.
-    fn terminal_claude_conversation(home: &std::path::Path, transcript: bool) -> Instance {
-        let project = home.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let project = project.canonicalize().unwrap();
-        let project = project.to_str().unwrap();
-        if transcript {
-            let dir = home
-                .join(".claude/projects")
-                .join(crate::session::capture::encode_claude_project_path(project));
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(format!("{SWITCHED_SID}.jsonl")), b"{}\n").unwrap();
-        }
-        let mut row = structured_claude_row("switch", project, None);
-        row.view = View::Terminal;
-        row.agent_session_id = Some(SWITCHED_SID.into());
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        row
-    }
-
-    /// Claude's `projects` becomes a file, so a lookup fails without saying "missing". Unlike a
-    /// permission, this also stops root.
-    fn make_transcripts_unreadable(home: &std::path::Path) {
-        std::fs::create_dir_all(home.join(".claude")).unwrap();
-        std::fs::write(home.join(".claude/projects"), b"").unwrap();
-    }
-
-    /// The conversation each launch loads, and whether it replays the history.
-    type Launches = Arc<std::sync::Mutex<Vec<(Option<String>, bool)>>>;
-
-    async fn state_recording_launches(row: Instance) -> (Arc<AppState>, Launches) {
-        let launches = Launches::default();
-        let seen = launches.clone();
-        let succeed = crate::server::test_support::succeeding_launcher();
-        let state = crate::server::test_support::build_test_app_state_with_launcher(
-            vec![row],
-            Arc::new(move |config, id| {
-                seen.lock().unwrap().push((
-                    config.stored_acp_session_id.clone(),
-                    config.seed_history_replay,
-                ));
-                succeed(config, id)
-            }),
-        );
+    /// The terminal-to-ACP switch settles the live slot to Idle itself. A plugin that last heard
+    /// Running would never learn the session went Idle unless the switch publishes the move.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switching_to_structured_view_publishes_the_idle_it_settles_to() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("switch-notify", "/tmp/aoe-switch-notify");
+        inst.source_profile = "default".to_string();
+        inst.status = Status::Running;
+        crate::server::test_support::select_retained_for_test(&mut inst);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        (state, launches)
-    }
+        let mut rx = state.status_tx.subscribe();
+        let mut working = inst.clone();
 
-    /// One reconciler tick, which returns once the launches it started have ended.
-    async fn reconciler_tick(state: &Arc<AppState>) {
-        let now = Some(std::time::Instant::now());
-        crate::server::acp_reconciler::reconcile_acp_workers(
-            state,
-            &mut Default::default(),
-            &mut crate::server::acp_reconciler::ReapCadence {
-                idle: now,
-                rate_limit: now,
-                terminal_repair: now,
-            },
-            &mut Default::default(),
-            &mut Default::default(),
-            &mut Default::default(),
-            &mut Default::default(),
-        )
-        .await;
-    }
-
-    async fn commit_switch(state: &Arc<AppState>, row: &Instance) -> Instance {
-        let mut working = row.clone();
         let namespace = state.profile_namespace.clone().read_owned().await;
         assert!(
-            commit_structured_view(state, &mut working, "claude", None, namespace)
+            commit_structured_view(&state, &mut working, None, "claude", namespace)
                 .await
                 .is_ok()
         );
-        working
-    }
 
-    /// The reconciler can start a switched Session before its enable does, or after a Daemon
-    /// restart that the enable did not survive.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_reconciler_start_after_a_switch_loads_the_terminal_conversation() {
-        for (case, transcript, restarted, expected) in [
-            ("before the enable", true, false, (Some(SWITCHED_SID), true)),
-            ("daemon restart", true, true, (Some(SWITCHED_SID), true)),
-            ("never prompted", false, false, (None, false)),
-            // Not an import, so a load that fails starts a new conversation.
-            ("unreadable", false, false, (Some(SWITCHED_SID), false)),
-        ] {
-            let home = crate::session::test_support::isolate_app_dir();
-            let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-            let row = terminal_claude_conversation(home.path(), transcript);
-            if case == "unreadable" {
-                make_transcripts_unreadable(home.path());
-            }
-            let (mut state, mut launches) = state_recording_launches(row.clone()).await;
-            commit_switch(&state, &row).await;
-            if restarted {
-                let mut stored = crate::session::Storage::open_unwatched("default")
-                    .unwrap()
-                    .load()
-                    .unwrap()
-                    .remove(0);
-                stored.source_profile = "default".into();
-                (state, launches) = state_recording_launches(stored).await;
-            }
-
-            reconciler_tick(&state).await;
-
-            let launches = launches.lock().unwrap();
-            let launches: Vec<_> = launches
-                .iter()
-                .map(|(sid, replay)| (sid.as_deref(), *replay))
-                .collect();
-            assert_eq!(launches, [expected], "{case}");
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_enable_imports_a_conversation_whose_transcript_it_cannot_read() {
-        let home = crate::session::test_support::isolate_app_dir();
-        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let row = terminal_claude_conversation(home.path(), false);
-        make_transcripts_unreadable(home.path());
-        let (state, launches) = state_recording_launches(row.clone()).await;
-        let switched = commit_switch(&state, &row).await;
-
-        spawn_enabled_worker(state.clone(), switched, "claude".into(), None);
-        state.runtime.work.drain().await;
-
-        assert_eq!(
-            *launches.lock().unwrap(),
-            [(Some(SWITCHED_SID.to_string()), true)]
+        let change = rx.try_recv().expect("the live slot's move is published");
+        assert_eq!(change.instance_id, inst.id);
+        assert_eq!((change.old, change.new), (Status::Running, Status::Idle));
+        assert_eq!(change.effective_profile, "default");
+        assert!(
+            rx.try_recv().is_err(),
+            "the transition is published only once"
         );
-    }
-
-    /// A sandbox whose store the host can't resolve yet says nothing about the transcript.
-    #[test]
-    #[serial_test::serial]
-    fn a_sandboxed_conversation_the_host_cannot_look_up_is_carried_unseen() {
-        let home = crate::session::test_support::isolate_app_dir();
-        let mut row = terminal_claude_conversation(home.path(), false);
-        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
-        row.sandbox_store_generation = 0;
-
+        let snapshot = state.runtime.snapshot(&state).await.unwrap();
+        let row = snapshot
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|row| row.id == inst.id)
+            .unwrap();
+        assert_eq!(Status::from_api_str(&row.status), Some(Status::Idle));
+        assert_eq!(row.view, View::Structured);
+        let persisted = crate::session::Storage::open_unwatched("default")
+            .unwrap()
+            .load()
+            .unwrap();
         assert_eq!(
-            carried_conversation(&row, "claude", Some(SWITCHED_SID)),
-            Some((SWITCHED_SID.to_string(), false))
+            (persisted[0].status, persisted[0].view),
+            (Status::Idle, View::Structured)
         );
     }
 
@@ -5178,47 +5790,102 @@ mod tests {
                 std::fs::create_dir_all(&dir).unwrap();
                 std::fs::write(dir.join(format!("{SWITCHED_SID}.jsonl")), b"{}\n").unwrap();
             }
-            let seed = enable_seed(&row, "claude", Some(SWITCHED_SID));
-            assert_eq!(seed.stored_acp_session_id.is_some(), imported, "{case}");
-            assert_eq!(seed.import_terminal, imported, "{case}");
+            assert_eq!(
+                enable_import_transcript_present(&row, SWITCHED_SID),
+                imported,
+                "{case}",
+            );
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_second_click_on_the_switch_starts_nothing() {
-        let home = crate::session::test_support::isolate_app_dir();
-        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let row = terminal_claude_conversation(home.path(), true);
-        let (state, launches) = state_recording_launches(row.clone()).await;
-        let click = || acp_enable(State(state.clone()), Path(row.id.clone()));
-
-        let (first, second) = tokio::join!(click(), click());
-        assert_eq!(first.into_response().status(), StatusCode::OK);
-        assert_eq!(second.into_response().status(), StatusCode::OK);
-        state.runtime.work.drain().await;
-        let one_start = [(Some(SWITCHED_SID.to_string()), true)];
-        assert_eq!(*launches.lock().unwrap(), one_start, "two clicks");
-
-        // The tick reaps a worker that has no registry record, and the fake launch writes none.
-        let _runner =
-            crate::acp::supervisor::test_support::save_agent_record(&row.id, "claude", true);
-        reconciler_tick(&state).await;
-        assert_eq!(*launches.lock().unwrap(), one_start, "next tick");
-        assert_eq!(startup_errors(&state, &row.id), Vec::<String>::new());
-    }
-
-    fn startup_errors(state: &AppState, id: &str) -> Vec<String> {
-        state.acp_supervisor.flush_events();
-        state
-            .acp_event_store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter_map(|(_, event)| match event {
-                crate::acp::Event::AgentStartupError { message, .. } => Some(message),
-                _ => None,
-            })
-            .collect()
+    #[test]
+    fn resolve_structured_seed_covers_import_direction_b_and_fresh() {
+        // (tool, agent, acp id, agent id, import_pending, transcript, expected id, replay)
+        let cases = [
+            (
+                "claude",
+                "claude",
+                Some("acp-1"),
+                Some("agent-1"),
+                true,
+                true,
+                Some("acp-1"),
+                true,
+            ),
+            (
+                "claude",
+                "claude",
+                Some("acp-1"),
+                None,
+                false,
+                true,
+                Some("acp-1"),
+                false,
+            ),
+            (
+                "claude",
+                "claude",
+                None,
+                Some("agent-1"),
+                false,
+                true,
+                Some("agent-1"),
+                true,
+            ),
+            // Transcript confirmed absent.
+            (
+                "claude",
+                "claude",
+                None,
+                Some("agent-1"),
+                false,
+                false,
+                None,
+                false,
+            ),
+            // Non-resumable pairings.
+            (
+                "claude",
+                "codex",
+                None,
+                Some("agent-1"),
+                false,
+                true,
+                None,
+                false,
+            ),
+            (
+                "codex",
+                "codex",
+                None,
+                Some("agent-1"),
+                false,
+                true,
+                None,
+                false,
+            ),
+            ("claude", "claude", None, None, false, true, None, false),
+            // `claude-code` pairs with the claude identity like `claude` does.
+            (
+                "claude",
+                "claude-code",
+                None,
+                Some("agent-1"),
+                false,
+                true,
+                Some("agent-1"),
+                true,
+            ),
+        ];
+        for (tool, agent, acp, agent_sid, import, present, expected, replay) in cases {
+            let s = resolve_structured_seed(tool, agent, acp, agent_sid, import, present);
+            assert_eq!(s.stored_acp_session_id.as_deref(), expected);
+            assert_eq!(s.seed_history_replay, replay);
+            assert_eq!(
+                s.import_terminal,
+                acp.is_none() && expected == agent_sid && replay,
+            );
+        }
     }
 
     #[test]
@@ -5260,35 +5927,17 @@ mod tests {
         row
     }
 
-    /// A switch that keeps its target commits AoE's conversation, so any selector conflicts. An
-    /// owed switch asks without one: only a conversation AoE holds makes it end.
-    #[test]
-    #[serial_test::serial]
-    fn the_command_selector_conflicts_only_beside_a_conversation_aoe_holds() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let selects = "claude --resume old-id";
-        let held = || Some("sid-aoe".to_string());
-        let pinned = ResumeIntent::Use("sid-aoe".into());
-        // (command, AoE id, intent, conflicts when the switch keeps its target, when it doesn't)
-        let cases = [
-            (selects, None, ResumeIntent::Default, true, false),
-            (selects, held(), ResumeIntent::Default, true, true),
-            (selects, None, pinned, true, true),
-            (selects, held(), ResumeIntent::Cleared, true, false),
-            ("claude", held(), ResumeIntent::Default, false, false),
-        ];
-        let mut mismatches = Vec::new();
-        for (command, sid, intent, keeping, owed) in cases {
-            let mut row = structured_claude_row(command, "/tmp/selector", None);
-            row.command = command.into();
-            row.agent_session_id = sid.clone();
-            row.resume_intent = intent.clone();
-            let seen = [true, false].map(|keeps| command_selector_conflicts(&row, keeps));
-            if seen != [keeping, owed] {
-                mismatches.push(format!("{command}, {sid:?}, {intent:?}: {seen:?}"));
+    /// The fake agent's argv record once it reads `expected`, or as it stands at the deadline: the
+    /// file exists before its line is written.
+    async fn argv_record(path: &std::path::Path, expected: &str) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let record = std::fs::read_to_string(path).unwrap_or_default();
+            if record == expected || std::time::Instant::now() >= deadline {
+                return record;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
     /// A success body as JSON, or a refusal as `{error: <code header>, message: <text body>}`.
@@ -5319,6 +5968,130 @@ mod tests {
             status,
             serde_json::json!({ "error": code, "message": message }),
         ))
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_check_reports_what_the_switch_would_do() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+
+        let mut no_tool = structured_claude_row("acp only", path, None);
+        no_tool.agent_name = Some("aoe-agent".into());
+        no_tool.terminal_rebind_pending = true;
+        let mut codex = structured_claude_row("codex", path, Some("sid-codex"));
+        codex.tool = "codex".into();
+        codex.agent_name = Some("codex".into());
+        let mut codex_stored = codex.clone();
+        codex_stored.id = uuid::Uuid::new_v4().to_string();
+        codex_stored.title = "codex stored".into();
+        codex_stored.agent_session_id = Some("codex-thread".into());
+        let unborn = structured_claude_row("unborn", path, None);
+        let unbound = structured_claude_row("unbound", path, Some("sid-unbound"));
+        let mut sandboxed = structured_claude_row("sandboxed", path, Some("sid-sandboxed"));
+        sandboxed.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "alpine".into(),
+            container_name: "terminal-check-sandbox".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        let mut copilot_sandboxed = sandboxed.clone();
+        copilot_sandboxed.id = uuid::Uuid::new_v4().to_string();
+        copilot_sandboxed.title = "copilot sandboxed".into();
+        copilot_sandboxed.tool = "copilot".into();
+        copilot_sandboxed.agent_name = Some("copilot".into());
+        copilot_sandboxed.agent_session_id = Some("copilot-thread".into());
+        let mut bound = structured_claude_row("bound", path, Some("sid-bound"));
+        let binding = asserted_claude_binding("sid-bound", path);
+        bound.resume_intent = ResumeIntent::Use("sid-bound".into());
+        bound.resume_binding = Some(binding);
+        let mut pending = structured_claude_row("pending", path, Some("sid-pending"));
+        pending.terminal_handoff = Some(Box::new(
+            crate::session::test_support::launch_owed_handoff(&pending),
+        ));
+        let mut terminal = Instance::new("terminal", path);
+        terminal.source_profile = "default".into();
+
+        let cases: [(&Instance, StatusCode, serde_json::Value); 10] = [
+            (
+                &no_tool,
+                StatusCode::OK,
+                serde_json::json!({"context": "blocked", "reason": "no_terminal_tool"}),
+            ),
+            (
+                &codex,
+                StatusCode::OK,
+                serde_json::json!({"context": "starts_fresh", "reason": "agent_not_resumable"}),
+            ),
+            (
+                &codex_stored,
+                StatusCode::OK,
+                serde_json::json!({"context": "starts_fresh", "reason": "resume_unverifiable"}),
+            ),
+            (
+                &copilot_sandboxed,
+                StatusCode::OK,
+                serde_json::json!({"context": "blocked", "reason": "sandboxed", "container": "stopped"}),
+            ),
+            (
+                &unborn,
+                StatusCode::OK,
+                serde_json::json!({"context": "starts_fresh", "reason": "no_conversation_yet"}),
+            ),
+            (
+                &unbound,
+                StatusCode::OK,
+                serde_json::json!({"context": "starts_fresh", "reason": "conversation_not_bound"}),
+            ),
+            (
+                &sandboxed,
+                StatusCode::OK,
+                serde_json::json!({"context": "blocked", "reason": "sandboxed", "container": "stopped"}),
+            ),
+            (
+                &bound,
+                StatusCode::OK,
+                serde_json::json!({"context": "continues", "agent": "claude"}),
+            ),
+            (
+                &pending,
+                StatusCode::OK,
+                serde_json::json!({"context": "blocked", "reason": "handoff_pending"}),
+            ),
+            (
+                &terminal,
+                StatusCode::CONFLICT,
+                serde_json::json!({"error": "not_structured"}),
+            ),
+        ];
+        let rows: Vec<Instance> = cases.iter().map(|(row, _, _)| (*row).clone()).collect();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state(rows);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        for (row, status, expected) in cases {
+            let response = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let (got_status, body) = response_json(response).await?;
+            assert_eq!(got_status, status, "{}: {body}", row.title);
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(&body[key], value, "{}: {key} in {body}", row.title);
+            }
+            if expected.get("context").is_some() && expected.get("reason").is_none() {
+                assert!(body["reason"].is_null(), "{}: {body}", row.title);
+            }
+            if expected.get("context").is_some() && expected.get("container").is_none() {
+                assert!(body["container"].is_null(), "{}: {body}", row.title);
+            }
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -5489,55 +6262,39 @@ mod tests {
         Ok(())
     }
 
-    /// A view switch records the Terminal conversation before a worker loads it. If none does,
-    /// the switch back must still find it, although the sandbox's store proves nothing here.
-    #[cfg(unix)]
+    /// An archived or trashed row owes no launch, so the switch keeps a stored conversation
+    /// the launch could not attest.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_sandboxed_conversation_no_worker_loaded_switches_back() -> anyhow::Result<()> {
-        let home = crate::session::test_support::isolate_app_dir();
-        let (_runtime, _calls) =
-            crate::session::test_support::failing_container_runtime(home.path());
+    async fn a_row_that_owes_no_launch_keeps_an_unattested_conversation() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir()?;
-        // (case, import marker, last assigned id, switches back)
-        let cases = [
-            ("seen", Some(true), None, true),
-            ("unseen", None, None, true),
-            ("earlier visit", Some(true), Some(SWITCHED_SID), true),
-            ("earlier conversation", Some(true), Some("sid-other"), true),
-            ("loaded", None, Some(SWITCHED_SID), false),
-        ];
-        let rows: Vec<Instance> = cases
-            .iter()
-            .map(|(case, import, _, _)| {
-                let mut row = structured_claude_row(
-                    case,
-                    project.path().to_str().unwrap(),
-                    Some(SWITCHED_SID),
-                );
-                crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
-                row.agent_session_id = Some(SWITCHED_SID.into());
-                row.import_pending = *import;
-                // Owes no launch, so the switch needs no container.
-                row.archived_at = Some(crate::time::Timestamp::now());
-                row
-            })
-            .collect();
+        let row = |title: &str| {
+            let mut row = structured_claude_row(title, project.path().to_str().unwrap(), None);
+            row.tool = "codex".into();
+            row.agent_name = Some("codex".into());
+            row.agent_session_id = Some("codex-thread".into());
+            row
+        };
+        let mut archived = row("archived");
+        archived.archived_at = Some(crate::time::Timestamp::now());
+        let mut trashed = row("trashed");
+        trashed.trashed_at = Some(crate::time::Timestamp::now());
+        let rows = vec![archived, trashed];
         crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
         let state = crate::server::test_support::build_native_test_app_state(rows.clone()).await;
 
-        for (row, (case, _, assigned, switches)) in rows.iter().zip(cases) {
-            if let Some(sid) = assigned {
-                state.acp_event_store.record(
-                    &row.id,
-                    1,
-                    &crate::acp::Event::AcpSessionAssigned {
-                        acp_session_id: sid.into(),
-                    },
-                )?;
-            }
+        for row in &rows {
             let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
-            let (_, checked) = response_json(checked).await?;
+            let (status, checked) = response_json(checked).await?;
+            assert_eq!(status, StatusCode::OK, "{}: {checked}", row.title);
+            assert_eq!(checked["context"], "continues", "{}: {checked}", row.title);
+            assert_eq!(
+                checked["reason"], "earlier_conversation",
+                "{}: {checked}",
+                row.title
+            );
+
             let response = acp_disable(
                 State(state.clone()),
                 Path(row.id.clone()),
@@ -5545,24 +6302,210 @@ mod tests {
             )
             .await
             .into_response();
-            let (status, body) = response_json(response).await?;
+            let (status, json) = response_json(response).await?;
+            assert_eq!(status, StatusCode::OK, "{}: {json}", row.title);
             let stored = crate::session::Storage::open_unwatched("default")?
                 .load()?
                 .into_iter()
                 .find(|r| r.id == row.id)
                 .unwrap();
-            assert_eq!(stored.agent_session_id.as_deref(), Some(SWITCHED_SID));
-            if switches {
-                assert_eq!(checked["reason"], "earlier_conversation", "{case}");
-                assert_eq!(status, StatusCode::OK, "{case}: {body}");
-                assert_eq!(stored.view, View::Terminal, "{case}");
-                assert_eq!(stored.acp_session_id, None, "{case}");
-            } else {
-                assert_eq!(checked["reason"], "sandboxed", "{case}");
-                assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
-                assert_eq!(stored.view, View::Structured, "{case}");
-            }
+            assert_eq!(stored.view, View::Terminal, "{}", row.title);
+            assert_eq!(
+                stored.agent_session_id.as_deref(),
+                Some("codex-thread"),
+                "{}",
+                row.title
+            );
         }
+        Ok(())
+    }
+
+    /// A sandboxed Codex row resuming `sid`, whose workdir pin predates the field.
+    fn legacy_codex_sandbox_row(project: &std::path::Path, sid: &str) -> Instance {
+        let mut row = structured_claude_row("legacy sandbox", project.to_str().unwrap(), None);
+        row.tool = "codex".into();
+        row.agent_name = Some("codex".into());
+        row.agent_session_id = Some(sid.into());
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test-image".into(),
+            container_name: crate::containers::DockerContainer::generate_name(&row.id),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        row
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_legacy_sandbox_attests_against_its_containers_own_workdir() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project)?;
+        let sid = "01a1bbfe-4006-73e2-849e-139baf24402c";
+        let row = legacy_codex_sandbox_row(&project, sid);
+        // The container was built where the recomputed workdir no longer points.
+        let workdir = "/workspace/main/project";
+        assert_ne!(row.container_workdir(), workdir);
+        let _runtime = crate::session::install_running_codex_sandbox(
+            home.path(),
+            &row,
+            workdir,
+            Some((sid, workdir)),
+        );
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
+        assert_eq!(stored.view, View::Terminal);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_running_sandbox_whose_conversation_cannot_be_attested_is_reported_and_refused(
+    ) -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project)?;
+        let row = legacy_codex_sandbox_row(&project, "01a1bbfe-4006-73e2-849e-139baf24402c");
+        let _runtime = crate::session::install_running_codex_sandbox(
+            home.path(),
+            &row,
+            "/workspace/project",
+            None,
+        );
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let response = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["context"], "starts_fresh", "{body}");
+        assert_eq!(body["reason"], "resume_unverifiable", "{body}");
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "resume_unverifiable", "{body}");
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_switch_that_owes_no_launch_does_not_start_the_sandbox() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let project = tempfile::tempdir()?;
+        let mut row = structured_claude_row("archived", project.path().to_str().unwrap(), None);
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        row.resume_intent = ResumeIntent::Use("sid-earlier".into());
+        row.resume_binding = Some(asserted_claude_binding(
+            "sid-earlier",
+            project.path().to_str().unwrap(),
+        ));
+        crate::session::test_support::write_fake_shared_credential(
+            &home.path().join(".claude/sandbox-v2/.credentials.json"),
+        );
+        row.archived_at = Some(crate::time::Timestamp::now());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pending_agent_rebind_is_admitted_as_the_destination_tool() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let project = tempfile::tempdir()?;
+        let mut row = structured_claude_row("rebound", project.path().to_str().unwrap(), None);
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        // The source tool, claude, needs a login that the destination, codex, does not.
+        row.agent_name = Some("codex".into());
+        row.terminal_rebind_pending = true;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let mut launching = row.clone();
+        launching.view = View::Terminal;
+        launching.terminal_destination_preflight = true;
+        launching.rebind_for_terminal_launch()?;
+        let launch =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                .await?;
+        let (store, launch) = launch_store_for(&state, &launching, launch)
+            .await
+            .map_err(|_| anyhow::anyhow!("launch store"))?;
+        let Err(error) =
+            crate::server::acp_sandbox::ensure_container_for_session(store, launching, launch)
+                .await
+        else {
+            panic!("the container cannot start");
+        };
+        assert!(
+            !error.is::<crate::session::SandboxLoginRequired>(),
+            "the source tool's login gate ran: {error:#}"
+        );
+        assert!(
+            !std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .is_empty(),
+            "the destination tool reached the container runtime"
+        );
         Ok(())
     }
 
@@ -5619,6 +6562,192 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn handoff_context_follows_the_plan_and_the_conversation_choice() {
+        use TerminalConversation::{Continue, Fresh};
+        use TerminalSwitchReason::*;
+        let binding = asserted_claude_binding("sid", "/tmp")
+            .execution
+            .expect("asserted binding has an execution");
+        let continues = || TerminalPlan::Continues {
+            native_store: binding.clone(),
+        };
+        let keep = Ok(HandoffContext::Keep {
+            native_store: binding.clone(),
+        });
+        let cases = [
+            (continues(), None, keep.clone()),
+            (continues(), Some(Continue), keep),
+            (continues(), Some(Fresh), Ok(HandoffContext::Discard)),
+            (
+                TerminalPlan::StartsFresh(NoConversationYet),
+                None,
+                Ok(HandoffContext::Discard),
+            ),
+            (
+                TerminalPlan::StartsFresh(AgentNotResumable),
+                None,
+                Ok(HandoffContext::Discard),
+            ),
+            (
+                TerminalPlan::ResumesEarlier,
+                None,
+                Ok(HandoffContext::Discard),
+            ),
+            (
+                TerminalPlan::ResumesEarlier,
+                Some(Continue),
+                Ok(HandoffContext::Discard),
+            ),
+            (
+                TerminalPlan::StartsFresh(ConversationNotBound),
+                None,
+                Err(ConversationNotBound),
+            ),
+            (TerminalPlan::StartsFresh(Sandboxed), None, Err(Sandboxed)),
+            (
+                TerminalPlan::StartsFresh(Sandboxed),
+                Some(Fresh),
+                Ok(HandoffContext::Discard),
+            ),
+            (
+                TerminalPlan::StartsFresh(ConversationNotBound),
+                Some(Continue),
+                Err(ConversationNotBound),
+            ),
+            (
+                TerminalPlan::Blocked(NoTerminalTool),
+                Some(Fresh),
+                Err(NoTerminalTool),
+            ),
+            (
+                TerminalPlan::Blocked(ContextUnconfirmed),
+                None,
+                Err(ContextUnconfirmed),
+            ),
+        ];
+        for (plan, conversation, expected) in cases {
+            let label = format!("{plan:?} {conversation:?}");
+            assert_eq!(handoff_context(plan, conversation), expected, "{label}");
+        }
+
+        // A command's own selector refuses a choice and otherwise keeps what the plan does.
+        let decides = |plan| TerminalPlan::CommandDecides(Box::new(plan));
+        for conversation in [Some(Continue), Some(Fresh)] {
+            assert_eq!(
+                handoff_context(decides(continues()), conversation),
+                Err(CommandSelectsConversation)
+            );
+        }
+        assert_eq!(
+            handoff_context(
+                decides(TerminalPlan::StartsFresh(ConversationNotBound)),
+                None
+            ),
+            Err(ConversationNotBound)
+        );
+        assert_eq!(
+            handoff_context(decides(TerminalPlan::ResumesEarlier), None),
+            Ok(HandoffContext::Discard)
+        );
+        // Beside AoE's own conversation the launch refuses the selector. One rule decides both
+        // the pre-retirement block and an owed launch: a kept target always holds one.
+        let row = |command: &str, session_id: Option<&str>, intent: ResumeIntent| {
+            let mut row = Instance::new("conflict", "/tmp");
+            row.tool = "claude".into();
+            row.command = command.into();
+            row.agent_session_id = session_id.map(str::to_owned);
+            row.resume_intent = intent;
+            row
+        };
+        let selecting = "claude --resume old-id";
+        let fork = ResumeIntent::Fork { from: "sid".into() };
+        for (row, keeps_target, conflicts) in [
+            (row(selecting, None, ResumeIntent::Default), true, true),
+            (row(selecting, None, ResumeIntent::Default), false, false),
+            (
+                row(selecting, Some("sid"), ResumeIntent::Default),
+                false,
+                true,
+            ),
+            (
+                row(selecting, None, ResumeIntent::Use("sid".into())),
+                false,
+                true,
+            ),
+            (row(selecting, None, fork), false, true),
+            // A cleared id is no target, but a kept one still is.
+            (
+                row(selecting, Some("sid"), ResumeIntent::Cleared),
+                false,
+                false,
+            ),
+            (
+                row(selecting, Some("sid"), ResumeIntent::Cleared),
+                true,
+                true,
+            ),
+            (
+                row("claude", Some("sid"), ResumeIntent::Default),
+                true,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                command_selector_conflicts(&row, keeps_target),
+                conflicts,
+                "{} {:?} {:?} {keeps_target}",
+                row.command,
+                row.agent_session_id,
+                row.resume_intent
+            );
+        }
+        for conversation in [None, Some(Continue), Some(Fresh)] {
+            assert_eq!(
+                handoff_context(TerminalPlan::Blocked(CommandSelectorConflict), conversation),
+                Err(CommandSelectorConflict)
+            );
+        }
+        for (plan, conversation, expected) in [
+            (TerminalPlan::ResumesEarlier, None, Some(Continue)),
+            (decides(TerminalPlan::ResumesEarlier), None, Some(Continue)),
+            (TerminalPlan::ResumesEarlier, Some(Fresh), Some(Fresh)),
+            (continues(), None, None),
+            (TerminalPlan::StartsFresh(NoConversationYet), None, None),
+        ] {
+            let label = format!("{plan:?} {conversation:?}");
+            assert_eq!(recorded_outcome(&plan, conversation), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn terminal_switch_body_is_optional_and_strict() {
+        let request = |body: &[u8]| terminal_switch_request(body).unwrap();
+        assert_eq!(request(b""), TerminalSwitchRequest::default());
+        assert_eq!(request(b"{}"), TerminalSwitchRequest::default());
+        assert_eq!(
+            request(br#"{"conversation":"fresh"}"#).conversation,
+            Some(TerminalConversation::Fresh)
+        );
+        assert_eq!(
+            request(br#"{"expected":{"context":"starts_fresh","reason":"no_conversation_yet"}}"#)
+                .expected,
+            Some(TerminalExpected {
+                context: TerminalContext::StartsFresh,
+                reason: Some(TerminalSwitchReason::NoConversationYet),
+            })
+        );
+        for invalid in [
+            &b"{"[..],
+            br#"{"conversation":"resume"}"#,
+            br#"{"convesation":"fresh"}"#,
+            br#"{"expected":{"context":"nope","reason":null}}"#,
+        ] {
+            let refused = terminal_switch_request(invalid).unwrap_err();
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
     /// A conversation that becomes preservable after the check must not be discarded by a
     /// `fresh` choice made against the old plan.
     #[tokio::test]
@@ -5664,6 +6793,173 @@ mod tests {
         assert!(stored.terminal_handoff.is_none());
         assert_eq!(stored.acp_session_id.as_deref(), Some("sid-late"));
         assert_eq!(stored.resume_intent, ResumeIntent::Use("sid-late".into()));
+        Ok(())
+    }
+
+    /// A stopped sandbox with no conversation to carry is refused by the switch too, whatever the
+    /// client chose, so a client that skips the check can't start fresh.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switch_refuses_a_stopped_sandbox_with_no_carryable_conversation() -> anyhow::Result<()>
+    {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        // Bound-store failure, a non-resumable agent, and no conversation yet.
+        let mut rows = vec![
+            structured_claude_row("unbound", path, Some("sid-box")),
+            structured_claude_row("non-resumable agent", path, Some("sid-codex")),
+            structured_claude_row("unborn", path, None),
+        ];
+        rows[1].tool = "codex".into();
+        rows[1].agent_name = Some("codex".into());
+        for (n, row) in rows.iter_mut().enumerate() {
+            row.sandbox_info = Some(crate::session::SandboxInfo {
+                provider: None,
+                enabled: true,
+                container_id: None,
+                image: "alpine".into(),
+                container_name: format!("stopped-sandbox-switch-{n}"),
+                extra_env: None,
+                custom_instruction: None,
+                before_start_env: Vec::new(),
+                before_start_hook_env: Vec::new(),
+                container_workdir: None,
+                workspace_root_identity: None,
+            });
+        }
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state(rows.clone());
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        for row in &rows {
+            let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let checked = response_json(checked).await?.1;
+            assert_eq!(checked["context"], "blocked", "{}: {checked}", row.title);
+            assert_eq!(checked["reason"], "sandboxed", "{}", row.title);
+
+            for body in [
+                &b""[..],
+                br#"{"conversation":"fresh"}"#,
+                br#"{"conversation":"continue"}"#,
+            ] {
+                let response = acp_disable(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    axum::body::Bytes::copy_from_slice(body),
+                )
+                .await
+                .into_response();
+                let (status, json) = response_json(response).await?;
+                assert_eq!(status, StatusCode::CONFLICT, "{}: {json}", row.title);
+                assert_eq!(json["error"], "sandboxed", "{}", row.title);
+                let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+                let stored = stored.iter().find(|r| r.id == row.id).unwrap();
+                assert_eq!(stored.view, View::Structured);
+                assert!(stored.terminal_handoff.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    /// `fresh` from a stopped sandbox is refused even when the plan keeps an earlier conversation;
+    /// the other choices behave as before.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switch_refuses_fresh_from_a_stopped_sandbox_that_resumes_earlier() -> anyhow::Result<()>
+    {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        let mut row = structured_claude_row("earlier", path, None);
+        row.resume_intent = ResumeIntent::Use("sid-earlier".into());
+        row.resume_binding = Some(asserted_claude_binding("sid-earlier", path));
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "alpine".into(),
+            container_name: "stopped-sandbox-resumes-earlier".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+        assert_eq!(response_json(checked).await?.1["context"], "continues");
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::from_static(br#"{"conversation":"fresh"}"#),
+        )
+        .await
+        .into_response();
+        let (status, json) = response_json(response).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["error"], "sandboxed");
+        let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        let stored = stored.iter().find(|r| r.id == row.id).unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none());
+        Ok(())
+    }
+
+    /// The check is advisory: a binding lost between the check and the switch
+    /// refuses `continue` with a code instead of starting fresh.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn continue_refuses_a_conversation_unbound_after_the_check() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        let mut row = structured_claude_row("raced", path, Some("sid-raced"));
+        row.resume_intent = ResumeIntent::Use("sid-raced".into());
+        row.resume_binding = Some(asserted_claude_binding("sid-raced", path));
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+        assert_eq!(response_json(checked).await?.1["context"], "continues");
+
+        let mut unbound = row.clone();
+        unbound.resume_intent = ResumeIntent::default();
+        unbound.resume_binding = None;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![unbound]);
+        // The daemon's reload adopts the unbind into the cache; a cache left behind disk is session_changed.
+        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+        let cached = find_instance(&state, &row.id).await.unwrap();
+        assert_eq!(cached.resume_intent, ResumeIntent::default());
+        assert!(cached.resume_binding.is_none());
+
+        for body in [&br#"{"conversation":"continue"}"#[..], b""] {
+            let response = acp_disable(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::from_static(body),
+            )
+            .await
+            .into_response();
+            let (status, json) = response_json(response).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{json}");
+            assert_eq!(json["error"], "conversation_not_bound");
+            assert!(
+                json["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(crate::session::UNBOUND_STORE_HINT)),
+                "{json}"
+            );
+            let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+            let stored = stored.iter().find(|r| r.id == row.id).unwrap();
+            assert_eq!(stored.view, View::Structured);
+            assert!(stored.terminal_handoff.is_none());
+        }
         Ok(())
     }
 
@@ -5742,72 +7038,449 @@ mod tests {
         Ok(())
     }
 
+    /// The handler's thread-local adoption hook can't reach its blocking task, so this drives
+    /// the reservation directly: a write that commits and then fails adoption is in flight.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_superseded_handoff_ends_and_preserves_newer_lifecycle_ownership(
-    ) -> anyhow::Result<()> {
+    async fn a_reservation_that_lands_before_failing_is_marked_reserved() -> anyhow::Result<()> {
         let _home = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir()?;
         let path = project.path().to_str().unwrap();
-        let stale = |title| {
-            let mut row = structured_claude_row(title, path, Some("sid-stale"));
-            row.lifecycle_generation = 3;
-            row.terminal_handoff = Some(Box::new(
-                crate::session::test_support::launch_owed_handoff(&row),
-            ));
-            row.lifecycle_generation = 5;
-            row.status = Status::Starting;
-            row
-        };
-        let open = stale("open");
-        let mut archived = stale("archived");
-        archived.archive();
-        let mut purging = stale("purging");
-        purging.status = Status::Idle;
-        let old_intent = purging.terminal_handoff.take();
-        purging.try_acquire_lifecycle_reservation(
-            crate::session::LifecycleOperation::Purge,
-            Instance::LIFECYCLE_RESERVATION_TTL,
-            crate::time::Timestamp::now(),
-        )?;
-        purging.terminal_handoff = old_intent;
-        let rows = vec![open, archived, purging];
-        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
-        let mut cached = rows.clone();
-        cached[2].status = Status::Deleting;
-        let state = crate::server::test_support::build_test_app_state(cached);
+        let row = structured_claude_row("lands", path, None);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let (native, durable) = load_handoff_row(&state, "default", &row.id).await?;
+        let cached = find_instance(&state, &row.id).await.unwrap();
+        let instance = adopt_persisted_structured_instance(cached, durable, "default");
+        let driver =
+            Arc::new(crate::session::try_acquire_terminal_handoff_driver(&row.id)?.unwrap());
+        let seq = state.acp_event_store.highest_seq(&row.id)?;
+        let capture = capture_handoff_reservation(&state, &native, &instance).await?;
+        let failing = state.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            crate::server::session_store::before_next_adoption_for_test(move || {
+                failing
+                    .canonical_metadata
+                    .blocking_write()
+                    .profiles
+                    .retain(|profile| profile.name != "default");
+            });
+            reserve_handoff_in(
+                native,
+                &instance,
+                HandoffContext::Discard,
+                None,
+                seq,
+                capture,
+                driver,
+            )
+            .map(|_| ())
+        })
+        .await?
+        .unwrap_err();
+        assert!(error.is::<HandoffReserved>(), "{error:#}");
+        let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        let stored = stored.iter().find(|r| r.id == row.id).unwrap();
+        assert!(stored.terminal_handoff.is_some());
+        Ok(())
+    }
 
-        for mode in [HandoffRecovery::Maintenance, HandoffRecovery::Startup] {
-            recover_pending_terminal_handoffs(&state, mode).await;
-            let stored = crate::session::Storage::open_unwatched("default")?.load()?;
-            for (before, disk_status, runtime_status) in [
-                (&rows[0], Status::Error, Status::Error),
-                (&rows[1], Status::Error, Status::Error),
-                (&rows[2], Status::Idle, Status::Deleting),
-            ] {
-                let disk = stored.iter().find(|row| row.id == before.id).unwrap();
-                let runtime = find_instance(&state, &before.id).await.unwrap();
-                assert_eq!(disk.status, disk_status, "{}", before.title);
-                assert_eq!(runtime.status, runtime_status, "{}", before.title);
-                // Only a row the handoff owned the status of says why it ended.
-                let reason =
-                    Instance::handoff_dropped("a newer change to the Session replaced the switch");
+    #[test]
+    fn a_pending_handoff_is_driven_only_for_a_matching_or_absent_choice() {
+        use TerminalConversation::{Continue, Fresh};
+        let keep = HandoffContext::Keep {
+            native_store: asserted_claude_binding("sid", "/tmp")
+                .execution
+                .expect("asserted binding has an execution"),
+        };
+        let mut earlier = structured_claude_row("earlier", "/tmp", None);
+        earlier.agent_session_id = Some("sid-earlier".into());
+        let kept = earlier.conversation_state();
+        let mut bound = kept.clone();
+        bound.intent = ResumeIntent::Use("sid-earlier".into());
+        let fresh = fresh_terminal_target(kept.clone());
+        let nothing = structured_claude_row("nothing", "/tmp", None).conversation_state();
+        // (handoff, its recorded target, honoured for no choice / continue / fresh)
+        for (name, context, terminal, honoured) in [
+            ("keep", &keep, None, [true, true, false]),
+            (
+                "kept earlier",
+                &HandoffContext::Discard,
+                Some(&kept),
+                [true, true, false],
+            ),
+            (
+                "kept bound",
+                &HandoffContext::Discard,
+                Some(&bound),
+                [true, true, false],
+            ),
+            (
+                "fresh",
+                &HandoffContext::Discard,
+                Some(&fresh),
+                [true, false, true],
+            ),
+            ("plain", &HandoffContext::Discard, None, [true, false, true]),
+            // After retirement a plain `Discard` holds the row's target, which resumes nothing here.
+            (
+                "retired, nothing to resume",
+                &HandoffContext::Discard,
+                Some(&nothing),
+                [true, false, true],
+            ),
+        ] {
+            let outcome = handoff_outcome(crate::session::TerminalHandoffOutcome::of(
+                context, terminal,
+            ));
+            for (conversation, honoured) in [None, Some(Continue), Some(Fresh)]
+                .into_iter()
+                .zip(honoured)
+            {
                 assert_eq!(
-                    runtime.last_error.as_deref(),
-                    (runtime_status == Status::Error).then_some(reason.as_str()),
-                    "{}",
-                    before.title
+                    pending_handoff_honours(outcome, conversation),
+                    honoured,
+                    "{name} {conversation:?}"
                 );
-                for after in [disk, &runtime] {
-                    assert!(after.terminal_handoff.is_none(), "{}", before.title);
-                    assert_eq!(after.view, View::Structured);
-                    assert_eq!(after.archived_at, before.archived_at);
-                    assert_eq!(after.lifecycle_generation, before.lifecycle_generation);
-                    assert_eq!(after.lifecycle_reservation, before.lifecycle_reservation);
-                }
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_choice_that_contradicts_a_pending_handoff_is_refused() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        let mut discarding = structured_claude_row("pending discard", path, Some("sid-discard"));
+        discarding.terminal_handoff = Some(Box::new(
+            crate::session::test_support::launch_owed_handoff(&discarding),
+        ));
+        let mut keeping = structured_claude_row("pending keep", path, Some("sid-keep"));
+        let mut kept = crate::session::test_support::launch_owed_handoff(&keeping);
+        kept.context = HandoffContext::Keep {
+            native_store: asserted_claude_binding("sid-keep", path)
+                .execution
+                .expect("asserted binding has an execution"),
+        };
+        kept.outcome = crate::session::TerminalHandoffOutcome::Continue;
+        keeping.terminal_handoff = Some(Box::new(kept));
+        let rows = vec![discarding, keeping];
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state(rows.clone());
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        for (row, body) in rows.iter().zip([
+            &br#"{"conversation":"continue"}"#[..],
+            br#"{"conversation":"fresh"}"#,
+        ]) {
+            let response = acp_disable(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::from_static(body),
+            )
+            .await
+            .into_response();
+            let (status, json) = response_json(response).await?;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{}: {json}",
+                row.title
+            );
+            assert_eq!(json["error"], "handoff_pending", "{}", row.title);
+            // A drive that fails also answers handoff_pending; only the refusal names the pending switch.
+            assert!(
+                json["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("already finishing")),
+                "{}: {json}",
+                row.title
+            );
+            let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+            let stored = stored.iter().find(|r| r.id == row.id).unwrap();
+            let held = |r: &Instance| r.terminal_handoff.as_ref().map(|h| (h.id, h.stage));
+            assert_eq!(held(stored), held(row), "{}", row.title);
+            assert_eq!(stored.view, View::Structured, "{}", row.title);
+            // The refusal releases its driver, so the reconciler's maintenance recovery can finish it.
+            assert!(
+                crate::session::try_acquire_terminal_handoff_driver(&row.id)?.is_some(),
+                "{}",
+                row.title
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_command_that_selects_its_conversation_decides_the_switch() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let _store = crate::session::test_support::EnvGuard::set(&[(
+            "CLAUDE_CONFIG_DIR",
+            home.join(".claude"),
+        )]);
+        let argv = home.join("claude-argv");
+        let _claude = crate::session::test_support::install_login_shell_path_command(
+            &home,
+            "claude",
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> {}\nexec sleep 60\n",
+                argv.display()
+            ),
+        );
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true
+        })?;
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        let selecting = |title: &str, acp_sid: Option<&str>| {
+            let mut row = structured_claude_row(title, path, acp_sid);
+            row.command = "claude --resume old-id".into();
+            row
+        };
+        let unbound = selecting("own selector", Some("sid-acp"));
+        let unborn = selecting("own selector, unborn", None);
+        let mut held = selecting("own selector, AoE id", None);
+        held.agent_session_id = Some("sid-held".into());
+        let reserved = selecting("own selector, reserved", None);
+        let mut bound = selecting("own selector, bound", Some("sid-bound"));
+        bound.agent_session_id = Some("sid-bound".into());
+        bound.resume_intent = ResumeIntent::Use("sid-bound".into());
+        bound.resume_binding = Some(asserted_claude_binding("sid-bound", path));
+        let mut intended = selecting("own selector, intended target", None);
+        intended.resume_intent = ResumeIntent::Use("sid-intended".into());
+        // A cleared id is no conversation AoE holds, so the command decides.
+        let mut cleared = selecting("own selector, AoE id cleared", None);
+        cleared.agent_session_id = Some("sid-cleared".into());
+        cleared.resume_intent = ResumeIntent::Cleared;
+        // An archived row starts no pane, so its selector never reaches a launch.
+        let mut archived = selecting("own selector, archived", None);
+        archived.agent_session_id = Some("sid-archived".into());
+        archived.archived_at = Some(crate::time::Timestamp::now());
+        let rows = vec![
+            archived.clone(),
+            unbound.clone(),
+            unborn.clone(),
+            held.clone(),
+            reserved.clone(),
+            bound.clone(),
+            intended.clone(),
+            cleared.clone(),
+        ];
+        let _panes: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                crate::tmux::test_helpers::TmuxTestSession::from_name(
+                    crate::tmux::Session::generate_name(&row.id, &row.title),
+                )
+            })
+            .collect();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state(rows.clone());
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let stored = |row: &Instance| -> anyhow::Result<Instance> {
+            let rows = crate::session::Storage::open_unwatched("default")?.load()?;
+            Ok(rows.into_iter().find(|r| r.id == row.id).unwrap())
+        };
+        let switch = |row: &Instance, body: &'static [u8]| {
+            acp_disable(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::from_static(body),
+            )
+        };
+
+        for row in [&unbound, &unborn, &cleared] {
+            let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let checked = response_json(checked).await?.1;
+            assert_eq!(
+                checked["context"], "command_decides",
+                "{}: {checked}",
+                row.title
+            );
+            assert_eq!(checked["reason"], "command_selects_conversation");
+        }
+        // Beside AoE's own conversation the launch would refuse the selector: the check and
+        // the switch both refuse before retirement, so nothing is left owed.
+        let conflicting = [&held, &bound, &intended];
+        for row in conflicting {
+            let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let checked = response_json(checked).await?.1;
+            assert_eq!(checked["context"], "blocked", "{}: {checked}", row.title);
+            assert_eq!(checked["reason"], "command_selector_conflict");
+        }
+        let checked = acp_terminal_check(State(state.clone()), Path(archived.id.clone())).await;
+        assert_eq!(
+            response_json(checked).await?.1["context"],
+            "command_decides"
+        );
+        let (status, json) = response_json(switch(&archived, b"").await.into_response()).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let switched = stored(&archived)?;
+        assert_eq!(switched.view, View::Terminal);
+        assert!(switched.terminal_handoff.is_none());
+        assert!(
+            !switched.tmux_session()?.exists_live(),
+            "an archived switch started a pane"
+        );
+        // A choice is refused; without one the switch does what it did before.
+        for (row, body, code) in [
+            (
+                &unbound,
+                &br#"{"conversation":"fresh"}"#[..],
+                "command_selects_conversation",
+            ),
+            (
+                &unbound,
+                br#"{"conversation":"continue"}"#,
+                "command_selects_conversation",
+            ),
+            (&unbound, b"", "conversation_not_bound"),
+            (
+                &unborn,
+                br#"{"conversation":"fresh"}"#,
+                "command_selects_conversation",
+            ),
+            (
+                &unborn,
+                br#"{"conversation":"continue"}"#,
+                "command_selects_conversation",
+            ),
+            (
+                &cleared,
+                br#"{"conversation":"fresh"}"#,
+                "command_selects_conversation",
+            ),
+        ] {
+            let (status, json) = response_json(switch(row, body).await.into_response()).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{}: {json}", row.title);
+            assert_eq!(json["error"], code, "{}", row.title);
+            let stored = stored(row)?;
+            assert_eq!(stored.view, View::Structured);
+            assert!(stored.terminal_handoff.is_none());
+        }
+        assert!(!argv.exists(), "a refused switch launched the agent");
+
+        // A no-choice switch whose reservation lands but whose adoption fails stays pending. A
+        // retry with a choice is refused as before reservation, not driven into the command.
+        {
+            let (native, durable) = load_handoff_row(&state, "default", &reserved.id).await?;
+            let cached = find_instance(&state, &reserved.id).await.unwrap();
+            let instance = adopt_persisted_structured_instance(cached, durable, "default");
+            let driver = Arc::new(
+                crate::session::try_acquire_terminal_handoff_driver(&reserved.id)?.unwrap(),
+            );
+            let seq = state.acp_event_store.highest_seq(&reserved.id)?;
+            let capture = capture_handoff_reservation(&state, &native, &instance).await?;
+            let failing = state.clone();
+            let release_gate = state.profile_namespace.clone().write_owned().await;
+            let error = tokio::task::spawn_blocking(move || {
+                crate::server::session_store::before_next_adoption_for_test(move || {
+                    failing
+                        .canonical_metadata
+                        .blocking_write()
+                        .profiles
+                        .retain(|profile| profile.name != "default");
+                });
+                reserve_handoff_in(
+                    native,
+                    &instance,
+                    HandoffContext::Discard,
+                    None,
+                    seq,
+                    capture,
+                    driver,
+                )
+                .map(|_| ())
+            })
+            .await?
+            .unwrap_err();
+            assert!(error.is::<HandoffReserved>(), "{error:#}");
+            assert!(stored(&reserved)?.lifecycle_reservation.is_some());
+            let drain = state.runtime.work.drain();
+            tokio::pin!(drain);
+            assert!(
+                futures_util::poll!(&mut drain).is_pending(),
+                "native release must remain blocked by the namespace writer"
+            );
+            drop(release_gate);
+            drain.await;
+            assert!(stored(&reserved)?.lifecycle_reservation.is_none());
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+            assert_eq!(
+                *state.canonical_health.read().await,
+                crate::daemon::RuntimeHealth::Healthy
+            );
+        }
+        let checked = acp_terminal_check(State(state.clone()), Path(reserved.id.clone())).await;
+        assert_eq!(response_json(checked).await?.1["reason"], "handoff_pending");
+        for body in [
+            &br#"{"conversation":"fresh"}"#[..],
+            br#"{"conversation":"continue"}"#,
+        ] {
+            let (status, json) =
+                response_json(switch(&reserved, body).await.into_response()).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{json}");
+            assert_eq!(json["error"], "command_selects_conversation");
+            assert!(stored(&reserved)?.terminal_handoff.is_some());
+        }
+        assert!(!argv.exists(), "a refused retry launched the agent");
+
+        // With nothing to carry, no choice runs the command as written: its own selector, no AoE id.
+        assert_eq!(
+            switch(&unborn, b"").await.into_response().status(),
+            StatusCode::OK
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !argv.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&argv)?, "--resume old-id\n");
+        let switched = stored(&unborn)?;
+        assert_eq!(switched.view, View::Terminal);
+        assert!(switched.agent_session_id.is_none());
+
+        // The pending switch is still driven without a choice.
+        assert_eq!(
+            switch(&reserved, b"").await.into_response().status(),
+            StatusCode::OK
+        );
+        let launched = "--resume old-id\n--resume old-id\n";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_to_string(&argv)? != launched && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&argv)?, launched);
+        let driven = stored(&reserved)?;
+        assert_eq!(driven.view, View::Terminal);
+        assert!(driven.terminal_handoff.is_none());
+
+        for row in conflicting {
+            for body in [
+                &b""[..],
+                br#"{"conversation":"fresh"}"#,
+                br#"{"conversation":"continue"}"#,
+            ] {
+                let (status, json) = response_json(switch(row, body).await.into_response()).await?;
+                assert_eq!(status, StatusCode::CONFLICT, "{}: {json}", row.title);
+                assert_eq!(json["error"], "command_selector_conflict", "{}", row.title);
+                let after = stored(row)?;
+                assert_eq!(after.view, View::Structured, "{}", row.title);
+                assert!(after.terminal_handoff.is_none(), "{}", row.title);
+                assert_eq!(after.acp_session_id, row.acp_session_id, "{}", row.title);
+                assert_eq!(
+                    after.agent_session_id, row.agent_session_id,
+                    "{}",
+                    row.title
+                );
+                assert_eq!(after.resume_intent, row.resume_intent, "{}", row.title);
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&argv)?, launched);
         Ok(())
     }
 
@@ -5860,6 +7533,7 @@ mod tests {
             Some(Arc::new(crate::acp::event_store::EventStore::open(
                 &project.path().join("events.db"),
                 100,
+                Default::default(),
             )?)),
             |_| {},
             |supervisor| supervisor,
@@ -5892,6 +7566,605 @@ mod tests {
         assert_ne!(cached.status, Status::Error);
         assert!(cached.last_error.is_none());
         assert!(!argv.exists(), "nothing was launched");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandboxed_switch_with_an_unattested_live_pane_skips_container_preflight(
+    ) -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true
+        })?;
+        let project = tempfile::tempdir()?;
+        let mut row = structured_claude_row(
+            "sandboxed live pane",
+            project.path().to_str().unwrap(),
+            None,
+        );
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        row.command = "claude".into();
+        row.agent_session_id = Some("sid-held".into());
+        let name = crate::tmux::Session::generate_name(&row.id, &row.title);
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+        let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "sleep 600"]
+            .map(String::from)
+            .into();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+        assert!(crate::tmux::tmux_command().args(&args).status()?.success());
+        let live = crate::tmux::first_pane_id(&name);
+        assert!(live.is_some());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+            vec![row.clone()],
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Arc::new(crate::acp::event_store::EventStore::open(
+                &project.path().join("events.db"),
+                100,
+                Default::default(),
+            )?)),
+            |_| {},
+            |supervisor| supervisor,
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::from_static(b""),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none());
+        assert_eq!(crate::tmux::first_pane_id(&name), live);
+        assert!(
+            std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .is_empty(),
+            "the container runtime was never asked"
+        );
+        Ok(())
+    }
+
+    /// A switch owed with the command's own selector beside AoE's id ends, whether or not a launch
+    /// was already refused, and a restart without the selector launches. A pane an earlier attempt
+    /// kept is adopted instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_owed_switch_the_command_selector_refuses_ends_and_a_restart_launches(
+    ) -> anyhow::Result<()> {
+        if std::env::var_os("AOE_FROZEN_NATIVE_TEST_CHILD").is_some() {
+            return crate::process::exec_frozen_environment();
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let _native_helper = crate::session::frozen_test_helper(
+            &home,
+            concat!(
+                module_path!(),
+                "::an_owed_switch_the_command_selector_refuses_ends_and_a_restart_launches"
+            ),
+        );
+        let _store = crate::session::test_support::EnvGuard::set(&[(
+            "CLAUDE_CONFIG_DIR",
+            home.join(".claude"),
+        )]);
+        let argv = home.join("claude-argv");
+        let _claude = crate::session::test_support::install_login_shell_path_command(
+            &home,
+            "claude",
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> {}\nexec sleep 60\n",
+                argv.display()
+            ),
+        );
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true
+        })?;
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        // Each way out the ended text names: remove the flag, or clear AoE's id.
+        let owed = |title: &str| {
+            let mut row = structured_claude_row(title, path, None);
+            row.command = "claude --resume old-id".into();
+            row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
+            row
+        };
+        let flag_removed = owed("owed own selector, flag removed");
+        let id_cleared = owed("owed own selector, id cleared");
+        // An earlier attempt leaves `launch_started` set: refused before a pane, or with its pane
+        // kept when the daemon stopped before moving the stage on.
+        #[derive(PartialEq)]
+        enum Tried {
+            Never,
+            Refused,
+            KeptPane,
+        }
+        let attempted = |title: &str| {
+            let mut row = owed(title);
+            row.command = "claude".into();
+            row
+        };
+        #[derive(PartialEq)]
+        enum Resume {
+            Switch,
+            Recovery,
+            // A retried switch whose handoff removal commits but fails canonical adoption.
+            SwitchAdoptionFails,
+        }
+        // (row, earlier attempt, what resumes the cleanup)
+        let cases = [
+            (flag_removed.clone(), Tried::Never, Resume::Switch),
+            (id_cleared.clone(), Tried::Never, Resume::Recovery),
+            (
+                attempted("owed own selector, refused, by switch"),
+                Tried::Refused,
+                Resume::Switch,
+            ),
+            (
+                attempted("owed own selector, refused, by recovery"),
+                Tried::Refused,
+                Resume::Recovery,
+            ),
+            (
+                attempted("owed own selector, pane kept"),
+                Tried::KeptPane,
+                Resume::Switch,
+            ),
+            (
+                owed("owed own selector, adoption fails"),
+                Tried::Never,
+                Resume::SwitchAdoptionFails,
+            ),
+        ];
+        let rows: Vec<_> = cases.iter().map(|case| case.0.clone()).collect();
+        let _panes: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                crate::tmux::test_helpers::TmuxTestSession::from_name(
+                    crate::tmux::Session::generate_name(&row.id, &row.title),
+                )
+            })
+            .collect();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let db_path = project.path().join("events.db");
+        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+            rows.clone(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Arc::new(crate::acp::event_store::EventStore::open(
+                &db_path,
+                100,
+                Default::default(),
+            )?)),
+            |_| {},
+            |supervisor| supervisor,
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let db = rusqlite::Connection::open(&db_path)?;
+        let stored = |id: &str| -> anyhow::Result<Instance> {
+            let rows = crate::session::Storage::open_unwatched("default")?.load()?;
+            Ok(rows.into_iter().find(|r| r.id == id).unwrap())
+        };
+
+        // A poll of an ended row without its remedy, past the wait for a missing tmux server
+        // (none is left once the last pane ends), gives the remedy back after the pane's fate
+        // (#5829).
+        let poll = |row: &mut Instance| {
+            crate::tmux::refresh_session_cache();
+            row.unknown_since =
+                Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+            row.update_status_with_metadata(None, None);
+            let remedy = format!(
+                " Terminal view can't start this Session again: {}",
+                Instance::command_selector_remedy(&row.id)
+            );
+            assert_eq!(row.status, Status::Error, "{}", row.title);
+            assert!(
+                row.last_error
+                    .as_deref()
+                    .is_some_and(|error| error.ends_with(&remedy)),
+                "{}: {:?}",
+                row.title,
+                row.last_error
+            );
+        };
+
+        let mut kept_pane = None;
+        for (held, tried, resume) in &cases {
+            // Reserve as a daemon without the refusal did; the switch then drives it.
+            {
+                let (native, durable) = load_handoff_row(&state, "default", &held.id).await?;
+                let cached = find_instance(&state, &held.id).await.unwrap();
+                let instance = adopt_persisted_structured_instance(cached, durable, "default");
+                let driver = Arc::new(
+                    crate::session::try_acquire_terminal_handoff_driver(&held.id)?.unwrap(),
+                );
+                let seq = state.acp_event_store.highest_seq(&held.id)?;
+                let capture = capture_handoff_reservation(&state, &native, &instance).await?;
+                tokio::task::spawn_blocking(move || {
+                    reserve_handoff_in(
+                        native,
+                        &instance,
+                        HandoffContext::Discard,
+                        None,
+                        seq,
+                        capture,
+                        driver,
+                    )
+                    .map(|_| ())
+                })
+                .await??;
+            }
+            assert!(stored(&held.id)?.terminal_handoff.is_some());
+            let switch = || {
+                Box::pin(acp_disable(
+                    State(state.clone()),
+                    Path(held.id.clone()),
+                    axum::body::Bytes::from_static(b""),
+                ))
+            };
+            if *tried != Tried::Never {
+                let set_command = |command: &'static str| -> anyhow::Result<()> {
+                    crate::session::Storage::open_unwatched("default")?.update(|rows, _| {
+                        rows.iter_mut().find(|r| r.id == held.id).unwrap().command = command.into();
+                        Ok(())
+                    })
+                };
+                // The launch rereads its row after the hooks, so a selector added while they run
+                // reaches preflight past the switch's own check: refused after the reservation
+                // set `launch_started`, before any receipt or pane.
+                let entered = project.path().join("hook-entered");
+                let release = project.path().join("hook-release");
+                crate::session::config::update_config(|config| {
+                    config.hooks.on_launch = vec![format!(
+                        ": > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done",
+                        entered.display(),
+                        release.display()
+                    )]
+                })?;
+                let launching = tokio::spawn(acp_disable(
+                    State(state.clone()),
+                    Path(held.id.clone()),
+                    axum::body::Bytes::from_static(b""),
+                ));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !entered.exists() {
+                    assert!(std::time::Instant::now() < deadline, "the launch hook ran");
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                set_command("claude --resume old-id")?;
+                std::fs::write(&release, "")?;
+                let refused = launching.await?.into_response();
+                assert!(!refused.status().is_success(), "the launch refused it");
+                crate::session::config::update_config(|config| config.hooks.on_launch.clear())?;
+                std::fs::remove_file(&entered)?;
+                std::fs::remove_file(&release)?;
+                let tried_row = stored(&held.id)?;
+                let intent = tried_row
+                    .terminal_handoff
+                    .as_ref()
+                    .expect("launch still owed");
+                assert_eq!(intent.stage, HandoffStage::TerminalLaunchOwed);
+                assert!(intent.launch_started, "{}", held.title);
+                assert!(intent.launch.is_none(), "refused before the receipt");
+                if *tried == Tried::KeptPane {
+                    // A retry without the selector launches its pane, and the daemon stops before
+                    // the switch moves the stage on; the selector then comes back.
+                    set_command("claude")?;
+                    crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+                    let (native, mut launch) =
+                        load_handoff_row(&state, "default", &held.id).await?;
+                    let key = handoff_key(&launch)?;
+                    let driver = Arc::new(
+                        crate::session::try_acquire_terminal_handoff_driver(&held.id)?.unwrap(),
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        launch.start_terminal_handoff_in(&native, key, &driver, true)
+                    })
+                    .await??;
+                    set_command("claude --resume old-id")?;
+                    let expected = format!(
+                        "--session-id {}\n",
+                        held.agent_session_id.as_deref().unwrap()
+                    );
+                    assert_eq!(
+                        argv_record(&argv, &expected).await,
+                        expected,
+                        "the kept pane ran"
+                    );
+                    // Pane ids are never reused within a tmux server; the PID lookup is not
+                    // available in every environment.
+                    kept_pane =
+                        crate::tmux::first_pane_id(stored(&held.id)?.tmux_session()?.name());
+                    assert!(kept_pane.is_some());
+                    std::fs::remove_file(&argv)?;
+                }
+                crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+            }
+            // The first cleanup fails after the skipped launch is saved, so the outcome must
+            // survive into a resumed cleanup.
+            db.execute(
+                "INSERT OR REPLACE INTO acp_rate_limit_budgets (session_id, spent, armed) VALUES (?1,2,1)",
+                [&held.id],
+            )?;
+            db.execute_batch(&format!("CREATE TRIGGER refuse_handoff_delete BEFORE DELETE ON acp_rate_limit_budgets WHEN OLD.session_id = '{}' BEGIN SELECT RAISE(ABORT, 'durable handoff cleanup blocked'); END;", held.id))?;
+            // Each fixture has the shape its row claims right before the switch under test.
+            let before = stored(&held.id)?;
+            let intent = before.terminal_handoff.as_ref().unwrap();
+            let shape = (intent.stage, intent.launch_started, intent.launch.is_some());
+            match tried {
+                Tried::Never => assert_eq!(
+                    shape,
+                    (HandoffStage::RetirementPending, false, false),
+                    "{}",
+                    held.title
+                ),
+                Tried::Refused => assert_eq!(
+                    shape,
+                    (HandoffStage::TerminalLaunchOwed, true, false),
+                    "{}",
+                    held.title
+                ),
+                Tried::KeptPane => {
+                    assert_eq!(shape, (HandoffStage::TerminalLaunchOwed, true, true));
+                    let pane = before.tmux_session()?;
+                    assert!(pane.exists_live() && !pane.is_pane_dead());
+                    assert_eq!(crate::tmux::first_pane_id(pane.name()), kept_pane);
+                }
+            }
+            assert_eq!(before.command, "claude --resume old-id", "{}", held.title);
+            if *tried == Tried::KeptPane {
+                // A tmux too slow to answer can't say whether the kept pane lives: the switch
+                // stays owed rather than ending on the selector.
+                let timeout = crate::tmux::TmuxTimeoutGuard::arm(before.tmux_session()?.name());
+                let unknown = switch().await.into_response();
+                drop(timeout);
+                assert_eq!(unknown.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    unknown
+                        .headers()
+                        .get(crate::daemon::ERROR_CODE_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("handoff_pending")
+                );
+                let still = stored(&held.id)?;
+                let intent = still.terminal_handoff.as_ref().expect("the switch is owed");
+                assert_eq!(
+                    (intent.stage, intent.launch_started, intent.launch.is_some()),
+                    (HandoffStage::TerminalLaunchOwed, true, true)
+                );
+                assert_eq!(
+                    crate::tmux::first_pane_id(still.tmux_session()?.name()),
+                    kept_pane
+                );
+            }
+            let interrupted = switch().await.into_response();
+            assert_eq!(interrupted.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let pending = stored(&held.id)?;
+            let intent = pending
+                .terminal_handoff
+                .as_ref()
+                .expect("cleanup still owed");
+            assert_eq!(intent.stage, HandoffStage::ProjectionCleanupOwed);
+            assert_eq!(
+                intent.selector_ended,
+                *tried != Tried::KeptPane,
+                "{}",
+                held.title
+            );
+            assert_eq!(pending.view, View::Terminal);
+            db.execute_batch("DROP TRIGGER refuse_handoff_delete")?;
+            if *resume == Resume::SwitchAdoptionFails {
+                let failing = state.clone();
+                *BEFORE_FINISH_ADOPTION.lock().unwrap() = Some((
+                    held.id.clone(),
+                    Box::new(move || {
+                        failing
+                            .canonical_metadata
+                            .blocking_write()
+                            .profiles
+                            .retain(|profile| profile.name != "default");
+                    }),
+                ));
+            }
+            if *tried == Tried::KeptPane {
+                // The kept pane was adopted, so the retried cleanup completes the switch.
+                assert_eq!(switch().await.into_response().status(), StatusCode::OK);
+                let adopted = stored(&held.id)?;
+                assert!(adopted.terminal_handoff.is_none());
+                assert_eq!(adopted.view, View::Terminal);
+                let pane = adopted.tmux_session()?;
+                assert!(pane.exists_live() && !pane.is_pane_dead());
+                assert_eq!(crate::tmux::first_pane_id(pane.name()), kept_pane);
+                let cached = find_instance(&state, &held.id).await.unwrap();
+                assert_ne!(cached.status, Status::Error);
+                assert!(cached.last_error.is_none());
+                assert!(!argv.exists(), "the adopted pane was not replaced");
+                continue;
+            }
+            if *resume != Resume::Recovery {
+                // A retried switch drives the cleanup and still answers with the coded refusal.
+                let response = switch().await.into_response();
+                let status = response.status();
+                let code = response
+                    .headers()
+                    .get(crate::daemon::ERROR_CODE_HEADER)
+                    .cloned();
+                let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+                assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+                assert_eq!(
+                    code.as_ref().and_then(|v| v.to_str().ok()),
+                    Some("command_selector_conflict")
+                );
+                assert_eq!(
+                    std::str::from_utf8(&body)?,
+                    Instance::handoff_refused(&held.id)
+                );
+            } else {
+                // So does the daemon's own recovery, which has no request to answer.
+                Box::pin(recover_pending_terminal_handoffs(
+                    &state,
+                    HandoffRecovery::Maintenance,
+                ))
+                .await;
+            }
+            let ended = stored(&held.id)?;
+            assert!(ended.terminal_handoff.is_none(), "the handoff ended");
+            assert!(ended.lifecycle_reservation.is_none());
+            assert_eq!(ended.view, View::Terminal);
+            let cached = find_instance(&state, &held.id).await.unwrap();
+            assert_eq!(cached.status, Status::Error);
+            if *resume == Resume::SwitchAdoptionFails {
+                // The degraded store keeps the stale published row, so only the 409 above carried
+                // the remedy, and reconciliation rebuilds the row from disk, where it isn't kept.
+                assert!(cached.last_error.is_none());
+                assert_ne!(
+                    *state.canonical_health.read().await,
+                    crate::daemon::RuntimeHealth::Healthy
+                );
+                crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+                crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+                assert_eq!(
+                    *state.canonical_health.read().await,
+                    crate::daemon::RuntimeHealth::Healthy
+                );
+                let reconciled = find_instance(&state, &held.id).await.unwrap();
+                assert!(reconciled.terminal_handoff.is_none());
+                assert_eq!(reconciled.view, View::Terminal);
+                assert_eq!(reconciled.status, Status::Error);
+                assert!(reconciled.last_error.is_none());
+                // The next poll explains the Error with the remedy again.
+                poll(&mut reconciled.clone());
+                // The ended switch is in Terminal view, so a retry just reports that.
+                assert_eq!(switch().await.into_response().status(), StatusCode::OK);
+            } else {
+                let ended = Instance::handoff_refused(&held.id);
+                assert_eq!(cached.last_error.as_deref(), Some(ended.as_str()));
+                // Either way out drops the ended text's remedy on the next poll; until then the
+                // poll keeps it as written, without naming the remedy twice.
+                let remedies: [(&str, fn(&mut Instance)); 3] = [
+                    ("still refused", |_| {}),
+                    ("flag removed", |row| row.command = "claude".into()),
+                    ("AoE's id cleared", |row| {
+                        row.resume_intent = ResumeIntent::Cleared
+                    }),
+                ];
+                for (fix, apply) in remedies {
+                    let mut row = cached.clone();
+                    apply(&mut row);
+                    crate::tmux::refresh_session_cache();
+                    row.unknown_since =
+                        Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+                    row.update_status_with_metadata(None, None);
+                    let want = if fix == "still refused" {
+                        ended.clone()
+                    } else {
+                        "Terminal view couldn't start this Session.".to_owned()
+                    };
+                    assert_eq!(
+                        (row.status, row.last_error.as_deref()),
+                        (Status::Error, Some(want.as_str())),
+                        "{fix}"
+                    );
+                }
+            }
+            // A daemon restart loads the row without the remedy too, and its first poll puts it
+            // back.
+            let mut restarted = stored(&held.id)?;
+            assert_eq!(
+                (restarted.status, restarted.last_error.as_deref()),
+                (Status::Error, None)
+            );
+            poll(&mut restarted);
+            assert!(!argv.exists(), "the refused launch ran nothing");
+        }
+
+        // Restart with the session flag removed (AoE's own id, which has no transcript here yet,
+        // replaces it), or clear AoE's id with the CLI the text names and the command runs as
+        // written.
+        use clap::Parser;
+        #[derive(Parser)]
+        struct SessionCli {
+            #[command(subcommand)]
+            command: crate::cli::session::SessionCommands,
+        }
+        let parsed =
+            SessionCli::try_parse_from(["aoe-session", "set-session-id", &id_cleared.id, ""])?;
+        Box::pin(crate::cli::session::run("default", parsed.command)).await?;
+        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+        for (row, command_override, command, launched) in [
+            (
+                &flag_removed,
+                Some("claude".to_string()),
+                "claude",
+                format!(
+                    "--session-id {}\n",
+                    flag_removed.agent_session_id.as_deref().unwrap()
+                ),
+            ),
+            (
+                &id_cleared,
+                None,
+                "claude --resume old-id",
+                "--resume old-id\n".to_owned(),
+            ),
+        ] {
+            let _ = std::fs::remove_file(&argv);
+            let response = Box::pin(crate::server::api::restart_session(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::http::HeaderMap::new(),
+                Ok(Some(axum::Json(crate::daemon::RestartSessionBody {
+                    command_override,
+                    ..Default::default()
+                }))),
+            ))
+            .await;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+            assert!(
+                status.is_success(),
+                "{}: {status}: {body:?}; argv: {:?}; pane: {:?}",
+                row.title,
+                std::fs::read_to_string(&argv),
+                crate::tmux::first_pane_id(stored(&row.id)?.tmux_session()?.name())
+            );
+            assert_eq!(
+                argv_record(&argv, &launched).await,
+                launched,
+                "{}",
+                row.title
+            );
+            let restarted = stored(&row.id)?;
+            assert_eq!(restarted.command, command, "{}", row.title);
+            assert!(restarted.terminal_handoff.is_none());
+            // Either remedy leaves nothing for a later poll to explain with it.
+            assert!(
+                !restarted.command_selector_refuses_launch(),
+                "{}",
+                row.title
+            );
+        }
+        let cleared = stored(&id_cleared.id)?;
+        assert_eq!(cleared.agent_session_id, None, "the clear dropped AoE's id");
         Ok(())
     }
 
@@ -5934,11 +8207,7 @@ mod tests {
         let unbound = realistic("fresh unbound", "sid-unbound");
         let bind = |mut row: Instance, sid: &str| {
             row.resume_intent = ResumeIntent::Use(sid.into());
-            let mut binding = asserted_claude_binding(sid, path);
-            // The launch installs its hooks in the bound store. It must be writable: without
-            // them the launch keeps the `Use` intent.
-            binding.execution.as_mut().unwrap().stores = vec![home.join("bound-store")];
-            row.resume_binding = Some(binding);
+            row.resume_binding = Some(asserted_claude_binding(sid, path));
             row
         };
         let bound = bind(realistic("fresh bound", "sid-bound"), "sid-bound");
@@ -6052,8 +8321,8 @@ mod tests {
         let (native, expected) = load_handoff_row(&state, "default", &recovered.id).await?;
         let driver =
             Arc::new(crate::session::try_acquire_terminal_handoff_driver(&recovered.id)?.unwrap());
-        let floor = state.acp_event_store.highest_seq_checked(&recovered.id)?;
-        let reserve_state = state.clone();
+        let floor = state.acp_event_store.highest_seq(&recovered.id)?;
+        let capture = capture_handoff_reservation(&state, &native, &expected).await?;
         drop(
             tokio::task::spawn_blocking(move || {
                 reserve_handoff_in(
@@ -6062,7 +8331,7 @@ mod tests {
                     HandoffContext::Discard,
                     Some(TerminalConversation::Fresh),
                     floor,
-                    reserve_state,
+                    capture,
                     driver,
                 )
             })
@@ -6097,8 +8366,8 @@ mod tests {
             let (native, expected) = load_handoff_row(&state, "default", &row.id).await?;
             let driver =
                 Arc::new(crate::session::try_acquire_terminal_handoff_driver(&row.id)?.unwrap());
-            let floor = state.acp_event_store.highest_seq_checked(&row.id)?;
-            let reserve_state = state.clone();
+            let floor = state.acp_event_store.highest_seq(&row.id)?;
+            let capture = capture_handoff_reservation(&state, &native, &expected).await?;
             drop(
                 tokio::task::spawn_blocking(move || {
                     reserve_handoff_in(
@@ -6107,18 +8376,14 @@ mod tests {
                         HandoffContext::Discard,
                         Some(recorded),
                         floor,
-                        reserve_state,
+                        capture,
                         driver,
                     )
                 })
                 .await??,
             );
-            let pending = stored(row)?.terminal_handoff.unwrap().id;
-            let now = std::time::Instant::now();
-            for _ in 0..handoff_backoff::FREE_RETRIES {
-                handoff_backoff::record_failure(pending, now);
-            }
-            assert!(!handoff_backoff::due(pending, now));
+            let pending = stored(row)?.terminal_handoff.map(|h| h.id);
+            assert!(pending.is_some(), "{}", row.title);
             let response = acp_disable(
                 State(state.clone()),
                 Path(row.id.clone()),
@@ -6143,7 +8408,7 @@ mod tests {
             );
             assert_eq!(
                 stored(row)?.terminal_handoff.map(|h| h.id),
-                Some(pending),
+                pending,
                 "{}",
                 row.title
             );
@@ -6157,10 +8422,12 @@ mod tests {
             let (status, json) = response_json(response).await?;
             assert_eq!(status, StatusCode::OK, "{}: {json}", row.title);
             assert_launched(row, sid, resumed)?;
-            assert!(handoff_backoff::due(pending, now), "{}", row.title);
         }
         Ok(())
     }
+
+    #[cfg(unix)]
+    const EARLIER_SID: &str = "11111111-2222-4333-8444-555555555555";
 
     /// Switches a row whose captured worker was seeded from its earlier conversation, as enable
     /// seeds it, and returns whether the adapter was sent `session/delete`, plus the stored row.
@@ -6181,20 +8448,10 @@ mod tests {
         let _claude = crate::session::test_support::install_login_shell_path_command(
             &home,
             "claude",
-            "#!/bin/sh\nexec sleep 60\n",
+            "#!/bin/sh\ncase \"${1-}\" in --help) printf '  -r, --resume <id>\\n'; exit 0;; esac\nexec sleep 60\n",
         );
         crate::session::config::update_app_state(|state| {
             state.has_acknowledged_agent_hooks = true
-        })?;
-        crate::session::config::update_config(|config| {
-            config
-                .session
-                .agent_command_override
-                .insert("claude".into(), "sleep".into());
-            config
-                .session
-                .agent_extra_args
-                .insert("claude".into(), "60".into());
         })?;
         let mut child = tokio::process::Command::new("sleep")
             .arg("60")
@@ -6209,18 +8466,20 @@ mod tests {
         let project = tempfile::tempdir()?;
         let mut row =
             structured_claude_row("earlier captured", project.path().to_str().unwrap(), None);
-        row.agent_session_id = Some("sid-earlier".into());
+        crate::session::seed_claude_transcript(&mut row, EARLIER_SID);
+        row.resume_intent = crate::session::ResumeIntent::Use(EARLIER_SID.into());
+        row.resume_binding = row.agent_session_binding.clone();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
             crate::tmux::Session::generate_name(&row.id, &row.title),
         );
         let gate = Gate::default();
         let (launcher, deleted) =
-            recording_gated_launcher(&gate, pid, &row.id, "sid-earlier", Some(birth));
+            recording_gated_launcher(&gate, pid, &row.id, EARLIER_SID, Some(birth));
         let (state, spawner, lease) =
             handoff_producer_with_launcher(&row, control.clone(), None, launcher).await;
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
         let record = crate::process::worker_registry::load_strict(&row.id)?.unwrap();
-        assert_eq!(record.stored_acp_session_id.as_deref(), Some("sid-earlier"));
+        assert_eq!(record.stored_acp_session_id.as_deref(), Some(EARLIER_SID));
 
         let disabling = acp_disable(
             State(state.clone()),
@@ -6283,11 +8542,407 @@ mod tests {
             assert_eq!(deleted, deletes, "{name}");
             assert_eq!(stored.view, View::Terminal, "{name}");
             assert_eq!(
-                stored.agent_session_id.as_deref() == Some("sid-earlier"),
+                stored.agent_session_id.as_deref() == Some(EARLIER_SID),
                 resumed,
                 "{name}: {:?}",
                 stored.agent_session_id
             );
+        }
+        Ok(())
+    }
+
+    const SWITCHED_SID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    type Launches = Arc<std::sync::Mutex<Vec<(Option<String>, bool)>>>;
+    /// A Claude Session in Terminal view holding `SWITCHED_SID`, its transcript on disk when
+    /// `transcript`.
+    fn terminal_claude_conversation(home: &std::path::Path, transcript: bool) -> Instance {
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let project = project.to_str().unwrap();
+        if transcript {
+            let dir = home
+                .join(".claude/projects")
+                .join(crate::session::capture::encode_claude_project_path(project));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{SWITCHED_SID}.jsonl")), b"{}\n").unwrap();
+        }
+        let mut row = structured_claude_row("switch", project, None);
+        row.view = View::Terminal;
+        row.agent_session_id = Some(SWITCHED_SID.into());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        row
+    }
+
+    /// Claude's `projects` becomes a file, so a lookup fails without saying "missing". Unlike a
+    /// permission, this also stops root.
+    fn make_transcripts_unreadable(home: &std::path::Path) {
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/projects"), b"").unwrap();
+    }
+
+    async fn state_recording_launches(row: Instance) -> (Arc<AppState>, Launches) {
+        let launches = Launches::default();
+        let seen = launches.clone();
+        let succeed = crate::server::test_support::succeeding_launcher();
+        let state = crate::server::test_support::build_test_app_state_with_launcher(
+            vec![row],
+            Arc::new(move |config, id| {
+                seen.lock().unwrap().push((
+                    config.stored_acp_session_id.clone(),
+                    config.seed_history_replay,
+                ));
+                succeed(config, id)
+            }),
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        (state, launches)
+    }
+
+    /// One reconciler tick, which returns once the launches it started have ended.
+    async fn reconciler_tick(state: &Arc<AppState>) {
+        let now = Some(std::time::Instant::now());
+        crate::server::acp_reconciler::reconcile_acp_workers(
+            state,
+            &mut Default::default(),
+            &mut crate::server::acp_reconciler::ReapCadence {
+                idle: now,
+                rate_limit: now,
+                terminal_repair: now,
+            },
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        )
+        .await;
+    }
+
+    async fn commit_switch(
+        state: &Arc<AppState>,
+        row: &Instance,
+    ) -> (Instance, bool, crate::acp::supervisor::ResumeReservation) {
+        let mut working = row.clone();
+        let namespace = state.profile_namespace.clone().read_owned().await;
+        let (import_terminal, reservation) =
+            commit_structured_view(state, &mut working, None, "claude", namespace)
+                .await
+                .unwrap();
+        (working, import_terminal, reservation)
+    }
+
+    /// The reconciler can start a switched Session before its enable does, or after a Daemon
+    /// restart that the enable did not survive.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reconciler_start_after_a_switch_loads_the_terminal_conversation() {
+        for (case, transcript, restarted, expected) in [
+            ("before the enable", true, false, (Some(SWITCHED_SID), true)),
+            ("daemon restart", true, true, (Some(SWITCHED_SID), true)),
+            ("unreadable", false, false, (Some(SWITCHED_SID), true)),
+        ] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+            let row = terminal_claude_conversation(home.path(), transcript);
+            if case == "unreadable" {
+                make_transcripts_unreadable(home.path());
+            }
+            let (mut state, mut launches) = state_recording_launches(row.clone()).await;
+            drop(commit_switch(&state, &row).await);
+            if restarted {
+                let mut stored = crate::session::Storage::open_unwatched("default")
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .remove(0);
+                stored.source_profile = "default".into();
+                (state, launches) = state_recording_launches(stored).await;
+            }
+
+            reconciler_tick(&state).await;
+
+            let launches = launches.lock().unwrap();
+            let launches: Vec<_> = launches
+                .iter()
+                .map(|(sid, replay)| (sid.as_deref(), *replay))
+                .collect();
+            assert_eq!(launches, [expected], "{case}");
+        }
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let mut row = terminal_claude_conversation(home.path(), false);
+        let (state, launches) = state_recording_launches(row.clone()).await;
+        let namespace = state.profile_namespace.clone().read_owned().await;
+        let refusal = commit_structured_view(&state, &mut row, None, "claude", namespace)
+            .await
+            .expect_err("an absent transcript is not authority for session/new");
+        assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        reconciler_tick(&state).await;
+        assert!(launches.lock().unwrap().is_empty());
+        let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(stored[0].view, View::Terminal);
+        assert_eq!(stored[0].agent_session_id.as_deref(), Some(SWITCHED_SID));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_enable_imports_a_conversation_whose_transcript_it_cannot_read() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let row = terminal_claude_conversation(home.path(), false);
+        make_transcripts_unreadable(home.path());
+        let (state, launches) = state_recording_launches(row.clone()).await;
+        let (switched, import_terminal, reservation) = commit_switch(&state, &row).await;
+
+        spawn_enabled_worker(
+            state.clone(),
+            switched,
+            "claude".into(),
+            None,
+            import_terminal,
+            reservation,
+        );
+        state.runtime.work.drain().await;
+
+        assert_eq!(
+            *launches.lock().unwrap(),
+            [(Some(SWITCHED_SID.to_string()), true)]
+        );
+    }
+
+    /// A sandbox whose store the host can't resolve yet says nothing about the transcript.
+    #[test]
+    #[serial_test::serial]
+    fn a_sandboxed_conversation_the_host_cannot_look_up_is_carried_unseen() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut row = terminal_claude_conversation(home.path(), false);
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        row.sandbox_store_generation = 0;
+
+        assert_eq!(
+            structured_seed_for(&row, "claude", Some(SWITCHED_SID))
+                .0
+                .stored_acp_session_id
+                .as_deref(),
+            Some(SWITCHED_SID)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_second_click_on_the_switch_starts_nothing() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let row = terminal_claude_conversation(home.path(), true);
+        let (state, launches) = state_recording_launches(row.clone()).await;
+        let click = || acp_enable(State(state.clone()), Path(row.id.clone()));
+
+        let (first, second) = tokio::join!(click(), click());
+        assert_eq!(first.into_response().status(), StatusCode::OK);
+        assert_eq!(second.into_response().status(), StatusCode::OK);
+        state.runtime.work.drain().await;
+        let one_start = [(Some(SWITCHED_SID.to_string()), true)];
+        assert_eq!(*launches.lock().unwrap(), one_start, "two clicks");
+
+        // The tick reaps a worker that has no registry record, and the fake launch writes none.
+        let _runner =
+            crate::acp::supervisor::test_support::save_agent_record(&row.id, "claude", true);
+        reconciler_tick(&state).await;
+        assert_eq!(*launches.lock().unwrap(), one_start, "next tick");
+        assert_eq!(startup_errors(&state, &row.id), Vec::<String>::new());
+    }
+
+    fn startup_errors(state: &AppState, id: &str) -> Vec<String> {
+        state.acp_supervisor.flush_events();
+        state
+            .acp_event_store
+            .replay_from(id, 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|stored| match stored.event.as_ref() {
+                crate::acp::Event::AgentStartupError { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A switch that keeps its target commits AoE's conversation, so any selector conflicts. An
+    /// owed switch asks without one: only a conversation AoE holds makes it end.
+    #[test]
+    #[serial_test::serial]
+    fn the_command_selector_conflicts_only_beside_a_conversation_aoe_holds() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let selects = "claude --resume old-id";
+        let held = || Some("sid-aoe".to_string());
+        let pinned = ResumeIntent::Use("sid-aoe".into());
+        // (command, AoE id, intent, conflicts when the switch keeps its target, when it doesn't)
+        let cases = [
+            (selects, None, ResumeIntent::Default, true, false),
+            (selects, held(), ResumeIntent::Default, true, true),
+            (selects, None, pinned, true, true),
+            (selects, held(), ResumeIntent::Cleared, true, false),
+            ("claude", held(), ResumeIntent::Default, false, false),
+        ];
+        let mut mismatches = Vec::new();
+        for (command, sid, intent, keeping, owed) in cases {
+            let mut row = structured_claude_row(command, "/tmp/selector", None);
+            row.command = command.into();
+            row.agent_session_id = sid.clone();
+            row.resume_intent = intent.clone();
+            let seen = [true, false].map(|keeps| command_selector_conflicts(&row, keeps));
+            if seen != [keeping, owed] {
+                mismatches.push(format!("{command}, {sid:?}, {intent:?}: {seen:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// A view switch records the Terminal conversation before a worker loads it. If none does,
+    /// the switch back must still find it, although the sandbox's store proves nothing here.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandboxed_conversation_no_worker_loaded_switches_back() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, _calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let project = tempfile::tempdir()?;
+        // (case, import marker, last assigned id, switches back)
+        let cases = [
+            ("seen", Some(true), None, true),
+            ("unseen", None, None, true),
+            ("earlier visit", Some(true), Some(SWITCHED_SID), true),
+            ("earlier conversation", Some(true), Some("sid-other"), true),
+            ("loaded", None, Some(SWITCHED_SID), false),
+        ];
+        let rows: Vec<Instance> = cases
+            .iter()
+            .map(|(case, import, _, _)| {
+                let mut row = structured_claude_row(
+                    case,
+                    project.path().to_str().unwrap(),
+                    Some(SWITCHED_SID),
+                );
+                crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+                row.agent_session_id = Some(SWITCHED_SID.into());
+                row.import_pending = *import;
+                // Owes no launch, so the switch needs no container.
+                row.archived_at = Some(crate::time::Timestamp::now());
+                row
+            })
+            .collect();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_native_test_app_state(rows.clone()).await;
+
+        for (row, (case, _, assigned, switches)) in rows.iter().zip(cases) {
+            if let Some(sid) = assigned {
+                state.acp_event_store.record(
+                    &row.id,
+                    1,
+                    &crate::acp::Event::AcpSessionAssigned {
+                        acp_session_id: sid.into(),
+                        connection_ready: false,
+                        native_subject: None,
+                    },
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )?;
+            }
+            let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let (_, checked) = response_json(checked).await?;
+            let response = acp_disable(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::new(),
+            )
+            .await
+            .into_response();
+            let (status, body) = response_json(response).await?;
+            let stored = crate::session::Storage::open_unwatched("default")?
+                .load()?
+                .into_iter()
+                .find(|r| r.id == row.id)
+                .unwrap();
+            assert_eq!(stored.agent_session_id.as_deref(), Some(SWITCHED_SID));
+            if switches {
+                assert_eq!(checked["reason"], "earlier_conversation", "{case}");
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                assert_eq!(stored.view, View::Terminal, "{case}");
+                assert_eq!(stored.acp_session_id, None, "{case}");
+            } else {
+                assert_eq!(checked["reason"], "sandboxed", "{case}");
+                assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+                assert_eq!(stored.view, View::Structured, "{case}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_superseded_handoff_ends_and_preserves_newer_lifecycle_ownership(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        let stale = |title| {
+            let mut row = structured_claude_row(title, path, Some("sid-stale"));
+            row.lifecycle_generation = 3;
+            row.terminal_handoff = Some(Box::new(
+                crate::session::test_support::launch_owed_handoff(&row),
+            ));
+            row.lifecycle_generation = 5;
+            row.status = Status::Starting;
+            row
+        };
+        let open = stale("open");
+        let mut archived = stale("archived");
+        archived.archive();
+        let mut purging = stale("purging");
+        purging.status = Status::Idle;
+        let old_intent = purging.terminal_handoff.take();
+        purging.try_acquire_lifecycle_reservation(
+            crate::session::LifecycleOperation::Purge,
+            Instance::LIFECYCLE_RESERVATION_TTL,
+            crate::time::Timestamp::now(),
+        )?;
+        purging.terminal_handoff = old_intent;
+        let rows = vec![open, archived, purging];
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let mut cached = rows.clone();
+        cached[2].status = Status::Deleting;
+        let state = crate::server::test_support::build_test_app_state(cached);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        for mode in [HandoffRecovery::Maintenance, HandoffRecovery::Startup] {
+            recover_pending_terminal_handoffs(&state, mode).await;
+            let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+            for (before, disk_status, runtime_status) in [
+                (&rows[0], Status::Error, Status::Error),
+                (&rows[1], Status::Error, Status::Error),
+                (&rows[2], Status::Idle, Status::Deleting),
+            ] {
+                let disk = stored.iter().find(|row| row.id == before.id).unwrap();
+                let runtime = find_instance(&state, &before.id).await.unwrap();
+                assert_eq!(disk.status, disk_status, "{}", before.title);
+                assert_eq!(runtime.status, runtime_status, "{}", before.title);
+                // Only a row the handoff owned the status of says why it ended.
+                let reason =
+                    Instance::handoff_dropped("a newer change to the Session replaced the switch");
+                assert_eq!(
+                    runtime.last_error.as_deref(),
+                    (runtime_status == Status::Error).then_some(reason.as_str()),
+                    "{}",
+                    before.title
+                );
+                for after in [disk, &runtime] {
+                    assert!(after.terminal_handoff.is_none(), "{}", before.title);
+                    assert_eq!(after.view, View::Structured);
+                    assert_eq!(after.archived_at, before.archived_at);
+                    assert_eq!(after.lifecycle_generation, before.lifecycle_generation);
+                    assert_eq!(after.lifecycle_reservation, before.lifecycle_reservation);
+                }
+            }
         }
         Ok(())
     }

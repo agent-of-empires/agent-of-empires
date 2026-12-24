@@ -54,13 +54,17 @@ describe("StoppedCard", () => {
   it("starts the Worker as the stopped banner's Reconnect did, and promises delivery only while the Daemon answers", async () => {
     const fetchSpy = vi.fn(() => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("") }));
     vi.stubGlobal("fetch", fetchSpy);
-    render(<Stopped sessionId="s 1" agent="Codex" restartFailure={null} canRestart canSend />);
+    const { rerender } = render(<Stopped sessionId="s 1" agent="Codex" restartFailure={null} canRestart canSend />);
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => screen.getByText("Start requested. Messages send once Codex is ready."));
     expect(fetchSpy.mock.calls.map(([url, init]) => [url, (init as RequestInit | undefined)?.method])).toEqual([
       ["/api/sessions/s%201/acp/spawn", "POST"],
     ]);
     act(() => setServerDown(true));
+    expect(screen.queryByText(/Messages send once/)).toBeNull();
+    screen.getByText("Start requested.");
+    rerender(<Stopped sessionId="s 1" agent="Codex" restartFailure={null} canRestart canSend={false} />);
+    act(() => setServerDown(false));
     expect(screen.queryByText(/Messages send once/)).toBeNull();
     screen.getByText("Start requested.");
   });

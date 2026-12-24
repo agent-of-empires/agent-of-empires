@@ -28,6 +28,7 @@ interface Props {
 
 /** Says that no other failover account can take over, and which one is known to be free again first. */
 export function NoFreeAccount({ exhausted }: { exhausted: PoolExhausted }) {
+  if (exhausted.no_other_account) return <>No other account is configured for failover.</>;
   const next = exhausted.next_free;
   if (!next) return <>No other failover account is free right now.</>;
   const at = new Date(next.free_at).toLocaleString([], {
@@ -182,7 +183,8 @@ function SwitchAccountDialog({
 
       {poolExhausted && !failoverTo && (
         <div className="mt-3 text-xs md:text-meta text-text-secondary" data-testid="switch-account-none-free">
-          <NoFreeAccount exhausted={poolExhausted} /> Switching to one of them will most likely hit a limit again.
+          <NoFreeAccount exhausted={poolExhausted} />
+          {!poolExhausted.no_other_account && " Switching to one of them will most likely hit a limit again."}
         </div>
       )}
       {failoverTo && (

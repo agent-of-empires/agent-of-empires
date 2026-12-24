@@ -178,7 +178,7 @@ response alone does not prove closure; real transport closure remains fatal.
 | Ordinary local prompt rejection | Emits `PromptRuntimeError`, returns the rejected input in `PromptRejected`, then emits one `Stopped("prompt_rejected")`. SDK provenance and error code do not establish provider origin. The next explicit request can use the same connection and conversation. |
 | Ordinary adopted runner failure | Emits `PromptRuntimeError` and one `Stopped("prompt_failed")` before a new local turn. Aborted completion is not success. |
 | ACP transport or control closure | Remains a connection failure, including idle EOF and closure after a request error. It is not relabelled as a provider response or automatically retryable evidence. |
-| Rate limit / rejected stored session | Retains its existing distinct parking or `SessionContextReset` path. Error ingestion does not authorize a fresh conversation. |
+| Rate limit / rejected stored session | A quota failure parks the session. A rejected load retains the selected conversation. Neither grants permission to start a fresh conversation. |
 | State, Status and clients | Failed completion closes the turn and projects Error independently of the running worker. Transcript, usage and pending approvals/elicitations survive. No implicit prompt replay occurs. |
 
 An already-queued explicit follow-up may run after `prompt_failed`; it is not a
@@ -457,7 +457,9 @@ reader scrolls to the top, keeping the row at the top of the pane in place. A
 rows in front of them. One with `has_more_history` merges when the rows held
 reach its `base_seq`; otherwise the TUI drops them and loads the tail again.
 
-If context restoration fails (the agent's stored session is gone) the view falls back to a fresh session, renders a "Conversation context reset" callout, and offers `GET /api/sessions/{id}/acp/context-primer?before_seq=<reset-seq>`: a compact markdown recap of the last ~20 turns (capped ~24k chars, bulky tool I/O elided), pre-filled into the composer and never auto-sent.
+The runner and daemon use private control protocol version 9. A native operation is scoped to its original producer, selected target and attempt. A persisted receipt and the ordered replay boundary establish the result. A connection alone does not. Replaying a historical event cannot authorize a live callback.
+
+If context restoration fails, AoE preserves the selection and transcript. A context primer can summarize history, but does not restore native state or authorize a replacement conversation.
 
 ## Permission modes and model channels
 

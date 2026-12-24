@@ -18,6 +18,7 @@ interface Props {
   /** Counts the user's moves, so a late Keep planning can tell whether one came since its click. */
   moves: () => number;
   snapshotSeen: boolean;
+  canDecide: boolean;
   onIndex: (index: number) => void;
   onFold: () => void;
   onShowInChat: (nonce: string) => void;
@@ -125,23 +126,28 @@ export function NeedsYouSheet(props: Props) {
           {"approval" in current ? (
             <ApprovalCard
               approval={current.approval}
+              canDecide={props.canDecide}
               onResolve={(decision, optionId) => props.resolveApproval(current.nonce, decision, optionId)}
             />
           ) : current.elicitation.mode === "url" ? (
-            <UrlElicitationCard
-              elicitation={current.elicitation}
-              stale={!props.snapshotSeen}
-              onResolve={(resolution) => props.resolveElicitation(current.nonce, resolution)}
-            />
+            <fieldset className="contents" disabled={!props.canDecide}>
+              <UrlElicitationCard
+                elicitation={current.elicitation}
+                stale={!props.snapshotSeen || !props.canDecide}
+                onResolve={(resolution) => props.resolveElicitation(current.nonce, resolution)}
+              />
+            </fieldset>
           ) : (
             <AskUserQuestionCard
               elicitation={current.elicitation}
+              canDecide={props.canDecide}
               onResolve={(resolution) => props.resolveElicitation(current.nonce, resolution)}
             />
           )}
           {current.kind === "plan" && (
             <KeepPlanning
               nonce={current.nonce}
+              canDecide={props.canDecide}
               decline={() => props.resolveApproval(current.nonce, "Deny")}
               moves={props.moves}
               onDeclined={props.onKeepPlanning}
@@ -156,6 +162,7 @@ export function NeedsYouSheet(props: Props) {
 /** Declines the plan through the same in-flight state as its card's buttons, so only one decision is ever sent. */
 function KeepPlanning(props: {
   nonce: string;
+  canDecide: boolean;
   decline: () => Promise<void>;
   moves: () => number;
   onDeclined: (at: number) => void;
@@ -175,7 +182,7 @@ function KeepPlanning(props: {
   return (
     <button
       type="button"
-      disabled={phase === "submitting" || offline}
+      disabled={!props.canDecide || phase === "submitting" || offline}
       title={offline ? OFFLINE_TITLE : undefined}
       onClick={() => void keepPlanning()}
       className={BUTTON_SECONDARY}

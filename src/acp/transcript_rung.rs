@@ -49,8 +49,8 @@ pub(crate) fn build(
     }
     while after < target {
         let through = (after + CHECKPOINT_INTERVAL).min(target);
-        for (seq, event) in store.try_replay_through(session_id, after, through)? {
-            model.observe_prior(seq, &event);
+        for frame in store.replay_through(session_id, after, through)? {
+            model.observe_prior(frame.seq, &frame.event, &frame.metadata);
         }
         after = through;
         if target - through >= TRANSCRIPT_RUNGS_KEPT * CHECKPOINT_INTERVAL {
@@ -90,14 +90,25 @@ mod tests {
 
     fn record(store: &EventStore, seqs: std::ops::RangeInclusive<u64>) {
         for seq in seqs {
-            store.record("s-1", seq, &event(seq)).unwrap();
+            store
+                .record(
+                    "s-1",
+                    seq,
+                    &event(seq),
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
         }
     }
 
     fn observed_through(seq: u64) -> TranscriptPrefixState {
         let mut model = TranscriptModel::new();
         for at in 1..=seq {
-            model.observe_prior(at, &event(at));
+            model.observe_prior(
+                at,
+                &event(at),
+                &crate::acp::event_sender::EventMetadata::history(),
+            );
         }
         model.prefix_state()
     }
@@ -115,7 +126,7 @@ mod tests {
             (3_100, 3_000, 1_000),
             (3_100, 3_000, 0),
         ] {
-            record(&store, store.highest_seq("s-1") + 1..=head);
+            record(&store, store.highest_seq("s-1").unwrap() + 1..=head);
             let before = store.rows_read();
             assert_eq!(build(&store, "s-1", &gate).unwrap(), Some(rung));
             assert_eq!(store.rows_read() - before, rows, "head {head}");

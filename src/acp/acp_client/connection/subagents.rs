@@ -11,13 +11,15 @@ use agent_client_protocol::v1::schema::{
 use super::notifications::{now_ms, Shared};
 use crate::acp::acp_client::config_options::map_acp_config_option;
 use crate::acp::acp_client::lifecycle::ASYNC_AGENT_LAUNCHED;
-use crate::acp::acp_client::session_identity::Delegation;
+use crate::acp::acp_client::session_identity::ChildRoute;
 use crate::acp::acp_client::tool_context::{
-    apply_restored_presentation, restore_presentation, update_tool_context_cache,
+    apply_restored_presentation, capture_tool_context_input, restore_presentation,
+    update_tool_context_cache,
 };
 use crate::acp::acp_client::tool_output::preview_args;
 use crate::acp::acp_client::update_events::map_update_to_events;
 use crate::acp::acp_client::watchdog::OFF_PROTOCOL_WORK_GRACE_FLOOR;
+use crate::acp::event_sender::EventSender;
 use crate::acp::state::{
     ConfigOptionCategory, Event, SubagentRecord, SubagentState, ToolCall, ToolOutputBlock,
 };
@@ -27,6 +29,7 @@ use crate::acp::state::{
 #[derive(Debug)]
 pub(super) struct BackgroundReport {
     tool_call_id: String,
+    provenance: Option<std::sync::Arc<crate::acp::event_sender::NativeChildProvenance>>,
     message_id: Option<String>,
     text: String,
 }
@@ -140,70 +143,65 @@ impl Shared {
             .any(|record| record.state.is_active())
     }
 
-    /// Merge `edit` into the child's snapshot, creating it if new.
+    /// Merge `edit` into the child's snapshot and publish the result.
     fn merge_subagent(
         &self,
+        route: &(SessionId, ChildRoute),
         parent: &SessionId,
         child: &SessionId,
         edit: impl FnOnce(&mut SubagentRecord),
     ) -> SubagentRecord {
-        let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
-        let record = subagents
-            .entry(child.0.to_string())
-            .or_insert_with(|| SubagentRecord {
-                session_id: child.0.to_string(),
-                parent_session_id: parent.0.to_string(),
-                parent_tool_call_id: None,
-                title: None,
-                description: None,
-                state: SubagentState::default(),
-                stop_reason: None,
-                error: None,
-                cancel_capable: false,
-                model: None,
-                background: false,
-                runs: 0,
-            });
-        record.cancel_capable = self
+        let fresh = || SubagentRecord {
+            session_id: child.0.to_string(),
+            parent_session_id: parent.0.to_string(),
+            provenance: route.1.provenance.clone(),
+            parent_tool_call_id: None,
+            title: None,
+            description: None,
+            state: SubagentState::default(),
+            stop_reason: None,
+            error: None,
+            cancel_capable: route.1.cancel_capable,
+            model: None,
+            background: false,
+            runs: 0,
+        };
+        // A late frame retains its display history, never the replacement's live cache.
+        let current_route = self
             .ingress
             .child_route(child)
-            .is_some_and(|route| route.cancel_capable);
-        edit(record);
-        record.clone()
+            .is_some_and(|current| current.same_delivery_route(&route.1));
+        if current_route {
+            let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
+            let record = subagents.entry(child.0.to_string()).or_insert_with(fresh);
+            if record.provenance != route.1.provenance {
+                *record = fresh();
+            }
+            record.cancel_capable = route.1.cancel_capable;
+            edit(record);
+            record.clone()
+        } else {
+            let mut record = fresh();
+            edit(&mut record);
+            record
+        }
     }
 
-    /// Merge `edit` into the child's snapshot and publish the result.
     async fn publish_subagent(
         &self,
+        sender: &EventSender,
+        route: &(SessionId, ChildRoute),
         parent: &SessionId,
         child: &SessionId,
         edit: impl FnOnce(&mut SubagentRecord),
     ) {
-        let record = self.merge_subagent(parent, child, edit);
-        self.emit(Event::SubagentUpdated {
-            subagent: record,
-            at: crate::time::Timestamp::now(),
-        })
-        .await;
-    }
-
-    /// `parent` is the session the announcement arrived on, which admission
-    /// found to be the child's parent.
-    pub(super) async fn handle_subagent_update(
-        &self,
-        parent: SessionId,
-        update: SubagentUpdate,
-        local_prompt_signals: bool,
-        epoch: u64,
-    ) {
-        let child = update.session_id.clone();
-        self.note_child_activity(&child, local_prompt_signals, epoch)
+        let record = self.merge_subagent(route, parent, child, edit);
+        let _ = sender
+            .send(Event::SubagentUpdated {
+                subagent: record,
+                at: crate::time::Timestamp::now(),
+            })
             .await;
-        self.publish_subagent(&parent, &child, |record| {
-            merge_update(record, &parent, update);
-        })
-        .await;
-        self.finish_background_report(&child).await;
     }
 
     /// Until the first prompt a subagent update only adds a child the log
@@ -214,10 +212,15 @@ impl Shared {
     /// missing state for a logged child, which would overwrite the restored one.
     pub(super) async fn handle_suppressed_subagent_update(
         &self,
+        sender: &EventSender,
+        route: &(SessionId, ChildRoute),
         parent: SessionId,
         mut update: SubagentUpdate,
     ) {
         let child = update.session_id.clone();
+        if route.0 != child || route.1.parent != parent {
+            return;
+        }
         let working = matches!(
             update.state,
             MaybeUndefined::Value(StateUpdate::Running(_) | StateUpdate::RequiresAction(_))
@@ -236,7 +239,7 @@ impl Shared {
                 .lock()
                 .expect("subagent seen mutex poisoned")
                 .insert(child.0.to_string(), now_ms());
-            self.publish_subagent(&parent, &child, |record| {
+            self.publish_subagent(sender, route, &parent, &child, |record| {
                 merge_update(record, &parent, update);
             })
             .await;
@@ -258,7 +261,7 @@ impl Shared {
             }
             update.state = MaybeUndefined::Undefined;
         }
-        self.merge_subagent(&parent, &child, |record| {
+        self.merge_subagent(route, &parent, &child, |record| {
             merge_update(record, &parent, update);
         });
         let mut replayed = self
@@ -311,20 +314,63 @@ impl Shared {
                 }
                 record.clone()
             };
-            self.emit(Event::SubagentUpdated {
-                subagent,
-                at: crate::time::Timestamp::now(),
-            })
-            .await;
+            let sender = if let Some(proof) = &subagent.provenance {
+                let mut metadata = crate::acp::event_sender::EventMetadata::history();
+                metadata.native_origin = Some(proof.origin);
+                metadata.child_provenance = Some(proof.clone());
+                metadata.reported_session_id =
+                    Some(SessionId::from(subagent.parent_session_id.clone()));
+                self.event_tx.with_metadata(metadata)
+            } else {
+                self.event_tx.clone()
+            };
+            let _ = sender
+                .send(Event::SubagentUpdated {
+                    subagent,
+                    at: crate::time::Timestamp::now(),
+                })
+                .await;
         }
+    }
+
+    /// `parent` is the session the announcement arrived on.
+    pub(super) async fn handle_subagent_update(
+        &self,
+        sender: &EventSender,
+        route: &(SessionId, ChildRoute),
+        parent: SessionId,
+        update: SubagentUpdate,
+    ) {
+        let child = update.session_id.clone();
+        // Ingress registers only announcements that name a valid child of the
+        // session they arrived on; anything else is dropped here.
+        if route.0 != child || route.1.parent != parent {
+            return;
+        }
+        self.publish_subagent(sender, route, &parent, &child, |record| {
+            record.parent_session_id = parent.0.to_string();
+            patch(&mut record.title, update.title);
+            patch(&mut record.description, update.description);
+            apply_state(record, update.state);
+        })
+        .await;
+        self.finish_background_report(sender, route, &child).await;
     }
 
     /// An idle background child's answer, or its error, completes its card.
     /// A cancelled or orphaned one leaves it open for the turn's end to mark stopped.
-    async fn finish_background_report(&self, child: &SessionId) {
+    async fn finish_background_report(
+        &self,
+        sender: &EventSender,
+        route: &(SessionId, ChildRoute),
+        child: &SessionId,
+    ) {
         let (stop_reason, error) = {
             let subagents = self.subagents.lock().expect("subagents mutex poisoned");
-            match subagents.get(child.0.as_ref()) {
+            match subagents
+                .get(child.0.as_ref())
+                .filter(|record| record.provenance == route.1.provenance)
+            {
                 Some(record) if record.state == SubagentState::Idle => {
                     (record.stop_reason.clone(), record.error.clone())
                 }
@@ -337,19 +383,27 @@ impl Shared {
             Some("error") => true,
             _ => return,
         };
-        let Some(report) = self
-            .background_reports
-            .lock()
-            .expect("background reports mutex poisoned")
-            .remove(child.0.as_ref())
-        else {
+        let report = {
+            let mut reports = self
+                .background_reports
+                .lock()
+                .expect("background reports mutex poisoned");
+            if !reports
+                .get(child.0.as_ref())
+                .is_some_and(|report| report.provenance == route.1.provenance)
+            {
+                return;
+            }
+            reports.remove(child.0.as_ref())
+        };
+        let Some(report) = report else {
             return;
         };
         let text = match error {
             Some(error) if is_error => error,
             _ => report.text,
         };
-        self.emit_card_completion(report.tool_call_id, text, is_error)
+        self.emit_card_completion(sender, report.tool_call_id, text, is_error)
             .await;
     }
 
@@ -359,15 +413,17 @@ impl Shared {
     /// report (child to parent) completes it. Other messages are dropped.
     pub(super) async fn handle_session_message(
         &self,
+        events: &EventSender,
+        route: &(SessionId, ChildRoute),
         session: SessionId,
         message: SessionMessage,
-        delegation: Option<Delegation>,
-        local_prompt_signals: bool,
-        epoch: u64,
     ) {
-        let Some(delegation) = delegation else {
+        let (MaybeUndefined::Value(sender), MaybeUndefined::Value(recipient)) =
+            (&message.sender_session_id, &message.recipient_session_id)
+        else {
             return;
         };
+        let child_of_session = |id: &SessionId| route.0 == *id && route.1.parent == session;
         let text: String = match &message.content {
             MaybeUndefined::Value(blocks) => blocks
                 .iter()
@@ -378,24 +434,19 @@ impl Shared {
                 .collect(),
             _ => String::new(),
         };
-        match delegation {
-            Delegation::ToChild(child) => {
-                self.note_child_activity(&child, local_prompt_signals, epoch)
-                    .await;
-                self.start_delegation_card(
-                    &session,
-                    &child,
-                    message.message_id.0.to_string(),
-                    text,
-                )
+        if *sender == session && child_of_session(recipient) {
+            self.start_delegation_card(
+                events,
+                route,
+                &session,
+                recipient,
+                message.message_id.0.to_string(),
+                text,
+            )
+            .await;
+        } else if *recipient == session && child_of_session(sender) {
+            self.complete_delegation_card(events, route, sender, &message.message_id.0, text)
                 .await;
-            }
-            Delegation::FromChild(child) => {
-                self.note_child_activity(&child, local_prompt_signals, epoch)
-                    .await;
-                self.complete_delegation_card(&child, &message.message_id.0, text)
-                    .await;
-            }
         }
     }
 
@@ -403,6 +454,8 @@ impl Shared {
     /// ones are follow-ups, not new launches.
     async fn start_delegation_card(
         &self,
+        sender: &EventSender,
+        route: &(SessionId, ChildRoute),
         parent: &SessionId,
         child: &SessionId,
         message_id: String,
@@ -410,7 +463,10 @@ impl Shared {
     ) {
         let (title, description, outer) = {
             let subagents = self.subagents.lock().expect("subagents mutex poisoned");
-            let Some(record) = subagents.get(child.0.as_ref()) else {
+            let Some(record) = subagents
+                .get(child.0.as_ref())
+                .filter(|record| record.provenance == route.1.provenance)
+            else {
                 return;
             };
             if record.parent_tool_call_id.is_some() {
@@ -421,38 +477,56 @@ impl Shared {
                 record.description.clone(),
                 subagents
                     .get(parent.0.as_ref())
+                    .filter(|record| match (&record.provenance, &route.1.provenance) {
+                        (Some(parent), Some(child)) => {
+                            parent.origin == child.origin
+                                && parent.ancestry.as_ref()
+                                    == &child.ancestry[..child.ancestry.len() - 1]
+                        }
+                        (None, None) => route.1.source.is_none(),
+                        _ => false,
+                    })
                     .and_then(|record| record.parent_tool_call_id.clone()),
             )
         };
         let name = title.clone().or(description.clone()).unwrap_or_default();
         let args = serde_json::json!({ "description": description.or(title), "prompt": prompt });
-        self.emit(Event::ToolCallStarted {
-            tool_call: ToolCall {
-                id: message_id.clone(),
-                name,
-                kind: "think".into(),
-                args_preview: preview_args(&args),
-                prompt: None,
-                started_at: crate::time::Timestamp::now(),
-                parent_tool_call_id: outer,
-                memory_recall: None,
-                tool_presentation: None,
-                diffs: Vec::new(),
-            },
-        })
-        .await;
-        self.publish_subagent(parent, child, |record| {
+        let _ = sender
+            .send(Event::ToolCallStarted {
+                tool_call: ToolCall {
+                    id: message_id.clone(),
+                    name,
+                    kind: "think".into(),
+                    args_preview: preview_args(&args),
+                    prompt: None,
+                    started_at: crate::time::Timestamp::now(),
+                    parent_tool_call_id: outer,
+                    memory_recall: None,
+                    tool_presentation: None,
+                    diffs: Vec::new(),
+                },
+            })
+            .await;
+        self.publish_subagent(sender, route, parent, child, |record| {
             record.parent_tool_call_id = Some(message_id);
         })
         .await;
     }
 
-    async fn complete_delegation_card(&self, child: &SessionId, message_id: &str, reply: String) {
+    async fn complete_delegation_card(
+        &self,
+        sender: &EventSender,
+        route: &(SessionId, ChildRoute),
+        child: &SessionId,
+        message_id: &str,
+        reply: String,
+    ) {
         let Some(tool_call_id) = self
             .subagents
             .lock()
             .expect("subagents mutex poisoned")
             .get(child.0.as_ref())
+            .filter(|record| record.provenance == route.1.provenance)
             .and_then(|record| record.parent_tool_call_id.clone())
         else {
             return;
@@ -464,7 +538,9 @@ impl Shared {
                 .lines()
                 .any(|line| line.trim_start().starts_with(ASYNC_AGENT_LAUNCHED));
         if !launch_notice {
-            return self.emit_card_completion(tool_call_id, reply, false).await;
+            return self
+                .emit_card_completion(sender, tool_call_id, reply, false)
+                .await;
         }
         self.background_reports
             .lock()
@@ -473,29 +549,36 @@ impl Shared {
                 child.0.to_string(),
                 BackgroundReport {
                     tool_call_id,
+                    provenance: route.1.provenance.clone(),
                     message_id: None,
                     text: String::new(),
                 },
             );
-        let parent = self.ingress.child_route(child).map(|route| route.parent);
-        if let Some(parent) = parent {
-            self.publish_subagent(&parent, child, |record| record.background = true)
-                .await;
-        }
-    }
-
-    async fn emit_card_completion(&self, tool_call_id: String, reply: String, is_error: bool) {
-        self.emit(Event::ToolCallCompleted {
-            tool_call_id,
-            is_error,
-            output: vec![ToolOutputBlock::Text {
-                text: reply.clone(),
-            }],
-            content: reply,
-            completed_at: crate::time::Timestamp::now(),
-            async_subagent: false,
+        self.publish_subagent(sender, route, &route.1.parent, child, |record| {
+            record.background = true
         })
         .await;
+    }
+
+    async fn emit_card_completion(
+        &self,
+        sender: &EventSender,
+        tool_call_id: String,
+        reply: String,
+        is_error: bool,
+    ) {
+        let _ = sender
+            .send(Event::ToolCallCompleted {
+                tool_call_id,
+                is_error,
+                output: vec![ToolOutputBlock::Text {
+                    text: reply.clone(),
+                }],
+                content: reply,
+                completed_at: crate::time::Timestamp::now(),
+                async_subagent: false,
+            })
+            .await;
     }
 
     /// Only a child's tool calls and model reach the transcript; its own
@@ -503,14 +586,16 @@ impl Shared {
     /// latest message is kept as its answer.
     pub(super) async fn handle_child_notification(
         &self,
+        sender: &EventSender,
+        route: &(SessionId, ChildRoute),
         child: SessionId,
         update: SessionUpdate,
-        local_prompt_signals: bool,
-        epoch: u64,
     ) {
-        self.note_child_activity(&child, local_prompt_signals, epoch)
-            .await;
         match update {
+            SessionUpdate::SubagentUpdate(nested) => {
+                self.handle_subagent_update(sender, route, child, nested)
+                    .await
+            }
             SessionUpdate::AgentMessageChunk(chunk) => {
                 let ContentBlock::Text(text) = chunk.content else {
                     return;
@@ -520,7 +605,10 @@ impl Shared {
                     .background_reports
                     .lock()
                     .expect("background reports mutex poisoned");
-                if let Some(report) = reports.get_mut(child.0.as_ref()) {
+                if let Some(report) = reports
+                    .get_mut(child.0.as_ref())
+                    .filter(|report| report.provenance == route.1.provenance)
+                {
                     if id.is_some() && id != report.message_id {
                         report.message_id = id;
                         report.text.clear();
@@ -536,6 +624,7 @@ impl Shared {
                         .lock()
                         .expect("background reports mutex poisoned")
                         .get_mut(child.0.as_ref())
+                        .filter(|report| report.provenance == route.1.provenance)
                     {
                         report.text.clear();
                     }
@@ -545,13 +634,11 @@ impl Shared {
                     .lock()
                     .expect("subagents mutex poisoned")
                     .get(child.0.as_ref())
+                    .filter(|record| record.provenance == route.1.provenance)
                     .and_then(|record| record.parent_tool_call_id.clone());
-                let source = tool.clone();
-                let restored = restore_presentation(
-                    &self.tool_context_cache,
-                    &self.tool_presentations,
-                    &source,
-                );
+                let mut source = capture_tool_context_input(&tool);
+                let restored =
+                    restore_presentation(&self.tool_context_cache, &self.tool_presentations, &tool);
                 let mut events = map_update_to_events(
                     tool,
                     self.profile,
@@ -572,8 +659,8 @@ impl Shared {
                         | Event::DiffEmitted { .. } => {}
                         _ => continue,
                     }
-                    update_tool_context_cache(&self.tool_context_cache, &mut event, &source);
-                    if self.event_tx.send(event).await.is_err() {
+                    update_tool_context_cache(&self.tool_context_cache, &mut event, &mut source);
+                    if sender.send(event).await.is_err() {
                         break;
                     }
                 }
@@ -591,12 +678,8 @@ impl Shared {
                             .find(|choice| choice.value == option.current_value)
                             .map_or(option.current_value.clone(), |choice| choice.name.clone())
                     });
-                let parent = self
-                    .ingress
-                    .child_route(&child)
-                    .map(|route| route.parent)
-                    .unwrap_or_else(|| child.clone());
-                self.publish_subagent(&parent, &child, |record| record.model = model)
+                let parent = &route.1.parent;
+                self.publish_subagent(sender, route, parent, &child, |record| record.model = model)
                     .await;
             }
             _ => {}
@@ -609,13 +692,14 @@ mod tests {
     use super::super::notifications::now_ms;
     use super::*;
     use crate::acp::acp_client::lifecycle::LifecycleSignal;
-    use crate::acp::acp_client::pre_assignment::PreAssignment;
+
     use crate::acp::acp_client::session_identity::{SessionIngress, MAX_CHILDREN};
     use crate::acp::acp_client::SessionState;
     use crate::acp::agent_profiles::CLAUDE;
     use agent_client_protocol::v1::schema::SessionNotification;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::sync::mpsc;
 
     fn notification(value: serde_json::Value) -> SessionNotification {
@@ -665,12 +749,16 @@ mod tests {
         })
     }
 
-    fn harness() -> (Arc<SessionIngress>, Shared, mpsc::Receiver<Event>) {
+    fn harness() -> (
+        Arc<SessionIngress>,
+        Shared,
+        mpsc::Receiver<crate::acp::event_sender::SdkEvent>,
+    ) {
         let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
         let (event_tx, events) = mpsc::channel(16);
         let (lifecycle_tx, _lifecycle) = mpsc::channel(16);
         let shared = Shared::new(
-            event_tx,
+            event_tx.into(),
             "test".into(),
             &CLAUDE,
             lifecycle_tx,
@@ -679,44 +767,122 @@ mod tests {
             None,
             ingress.clone(),
             None,
-            Arc::new(PreAssignment::new(false)),
+            Arc::default(),
+            None,
+            Arc::default(),
         );
         (ingress, shared, events)
     }
 
     /// Every event published.
-    async fn drain_all(shared: Shared, mut events: mpsc::Receiver<Event>) -> Vec<Event> {
+    async fn drain_all(
+        shared: Shared,
+        mut events: mpsc::Receiver<crate::acp::event_sender::SdkEvent>,
+    ) -> Vec<Event> {
         drop(shared);
         let mut all = Vec::new();
         while let Some(event) = events.recv().await {
-            all.push(event);
+            let crate::acp::event_sender::SdkEvent::Data(data) = event else {
+                panic!("unmanaged child fixture produced a private SDK barrier");
+            };
+            all.push(Arc::try_unwrap(data.event).unwrap());
         }
         all
     }
 
     /// Every event published, without the `TurnStarted` that idle child
     /// traffic opens a turn with.
-    async fn drain(shared: Shared, events: mpsc::Receiver<Event>) -> Vec<Event> {
+    async fn drain(
+        shared: Shared,
+        events: mpsc::Receiver<crate::acp::event_sender::SdkEvent>,
+    ) -> Vec<Event> {
         let mut all = drain_all(shared, events).await;
         all.retain(|event| !matches!(event, Event::TurnStarted { .. }));
         all
     }
 
-    /// A `session/load` replays every past child, then re-sends its state. A
-    /// child the log holds stays as logged: nothing is published, but it still
-    /// routes.
+    /// The announcement precedes the prompt pair: the delegation message
+    /// becomes the card and patches the link into a full snapshot. The
+    /// child's own view of the prompt and a later follow-up add nothing.
+    #[tokio::test]
+    async fn delegation_message_links_the_child_and_starts_its_card() {
+        let (ingress, shared, events) = harness();
+        feed(
+            &ingress,
+            &shared,
+            serde_json::to_value(announce("root", "running")).unwrap(),
+        )
+        .await;
+        feed(
+            &ingress,
+            &shared,
+            delegation("tool-1", "child", "find the bug"),
+        )
+        .await;
+        let mut child_view = delegation("tool-1", "child", "find the bug");
+        child_view["sessionId"] = "child".into();
+        child_view["update"]["senderMessageId"] = "tool-1".into();
+        feed(&ingress, &shared, child_view).await;
+        feed(
+            &ingress,
+            &shared,
+            delegation("send-2", "child", "and another"),
+        )
+        .await;
+
+        let events = drain(shared, events).await;
+        let [Event::SubagentUpdated {
+            subagent: first, ..
+        }, Event::ToolCallStarted { tool_call }, Event::SubagentUpdated {
+            subagent: linked, ..
+        }] = events.as_slice()
+        else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(first.parent_tool_call_id, None);
+        assert_eq!(tool_call.id, "tool-1");
+        assert_eq!(tool_call.name, "Explore");
+        assert_eq!(tool_call.kind, "think");
+        assert_eq!(tool_call.parent_tool_call_id, None);
+        assert!(tool_call.args_preview.contains("find the bug"));
+        assert_eq!(linked.parent_tool_call_id.as_deref(), Some("tool-1"));
+        assert_eq!(linked.title.as_deref(), Some("Explore"));
+        assert!(linked.cancel_capable);
+        assert_eq!(linked.state, SubagentState::Running);
+    }
+
+    /// A `session/load` replays every past child. Its children died with the
+    /// old adapter, so the replay publishes nothing and arms nothing, but
+    /// still routes.
     #[tokio::test]
     async fn load_replay_leaves_a_logged_child_as_logged() {
-        let (ingress, shared, events) = harness();
-        shared
-            .suppress_history_replay
-            .store(true, Ordering::Relaxed);
+        let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
+        let (event_tx, events) = mpsc::channel(16);
+        let (lifecycle_tx, _lifecycle) = mpsc::channel(16);
+        let shared = Shared::new(
+            event_tx.into(),
+            "test".into(),
+            &CLAUDE,
+            lifecycle_tx,
+            Arc::new(SessionState::default()),
+            Arc::new(AtomicBool::new(true)),
+            None,
+            ingress.clone(),
+            None,
+            Arc::default(),
+            None,
+            Arc::default(),
+        );
+        shared.prompt_epoch.store(1, Ordering::Relaxed);
         shared
             .logged_subagents
             .lock()
             .unwrap()
             .insert("child".into());
         shared.aoe.set_loading_history(true);
+        shared
+            .suppress_history_replay
+            .store(true, Ordering::Relaxed);
         for frame in [
             serde_json::to_value(announce("root", "running")).unwrap(),
             delegation("tool-1", "child", "find the bug"),
@@ -1017,7 +1183,32 @@ mod tests {
         );
     }
 
-    /// A `subagent_update` from the root for `child`.
+    /// A message naming a child nobody announced creates no card, link or
+    /// route, so a later announcement still starts unlinked.
+    #[tokio::test]
+    async fn delegation_for_an_unannounced_child_is_ignored() {
+        let (ingress, shared, events) = harness();
+        feed(&ingress, &shared, delegation("tool-1", "child", "early")).await;
+        feed(
+            &ingress,
+            &shared,
+            delegation("tool-2", "stranger", "nobody"),
+        )
+        .await;
+        feed(
+            &ingress,
+            &shared,
+            serde_json::to_value(announce("root", "running")).unwrap(),
+        )
+        .await;
+
+        let events = drain(shared, events).await;
+        let [Event::SubagentUpdated { subagent, .. }] = events.as_slice() else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(subagent.parent_tool_call_id, None);
+    }
+
     fn subagent_state(child: &str, state: &str) -> serde_json::Value {
         serde_json::json!({
             "sessionId": "root",
@@ -1032,8 +1223,13 @@ mod tests {
     /// Admits `value` and applies it to the routes as delivered, publishing
     /// nothing: fills the cap without overflowing the event channel.
     async fn route_only(ingress: &SessionIngress, value: serde_json::Value) {
+        let (update, wire_bytes) =
+            crate::acp::acp_client::session_identity::SessionIngressNotification::decode_update(
+                value, false,
+            )
+            .unwrap();
         let admitted = ingress
-            .notification(notification(value), None)
+            .notification(ingress.capture_notification(update, false), wire_bytes)
             .await
             .unwrap();
         if let Some((admitted, _guard)) = admitted {
@@ -1044,13 +1240,126 @@ mod tests {
     }
 
     async fn feed(ingress: &SessionIngress, shared: &Shared, value: serde_json::Value) {
-        let admitted = ingress
-            .notification(notification(value), None)
-            .await
+        let (update, wire_bytes) =
+            crate::acp::acp_client::session_identity::SessionIngressNotification::decode_update(
+                value, false,
+            )
             .unwrap();
-        if let Some((admitted, _guard)) = admitted {
-            shared.handle_notification(admitted, true).await;
+        let update = ingress.capture_notification(update, false);
+        let admitted = ingress.notification(update, wire_bytes).await.unwrap();
+        if let Some((notification, _guard)) = admitted {
+            shared.handle_notification(notification, true).await;
         }
+    }
+
+    /// An announcement without the cancel capability publishes a child that
+    /// cannot be stopped; a later one that carries it flips the snapshot and
+    /// the route together.
+    #[tokio::test]
+    async fn cancel_capability_flips_when_a_later_update_carries_it() {
+        let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
+        let (event_tx, events) = mpsc::channel(16);
+        let (lifecycle_tx, _lifecycle) = mpsc::channel(16);
+        let shared = Shared::new(
+            event_tx.into(),
+            "test".into(),
+            &CLAUDE,
+            lifecycle_tx,
+            Arc::new(SessionState::default()),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            ingress.clone(),
+            None,
+            Arc::default(),
+            None,
+            Arc::default(),
+        );
+        let update = |capabilities: serde_json::Value| {
+            serde_json::json!({
+                "sessionId": "root",
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "child",
+                    "state": { "state": "running" },
+                    "capabilities": capabilities,
+                },
+            })
+        };
+        feed(&ingress, &shared, update(serde_json::json!({}))).await;
+        assert!(
+            !ingress
+                .child_route(&"child".to_string().into())
+                .unwrap()
+                .cancel_capable
+        );
+        feed(
+            &ingress,
+            &shared,
+            update(serde_json::json!({ "cancel": {} })),
+        )
+        .await;
+        assert!(
+            ingress
+                .child_route(&"child".to_string().into())
+                .unwrap()
+                .cancel_capable
+        );
+
+        let mut flags = Vec::new();
+        for event in drain(shared, events).await {
+            if let Event::SubagentUpdated { subagent, .. } = event {
+                flags.push(subagent.cancel_capable);
+            }
+        }
+        assert_eq!(flags, [false, true]);
+    }
+
+    /// A state-only re-announcement of an evicted route must not drop the
+    /// Stop button.
+    #[tokio::test]
+    async fn cancel_capability_survives_route_eviction() {
+        let (ingress, shared, events) = harness();
+        feed(
+            &ingress,
+            &shared,
+            serde_json::to_value(announce("root", "idle")).unwrap(),
+        )
+        .await;
+        for i in 0..MAX_CHILDREN - 1 {
+            route_only(&ingress, subagent_state(&format!("r{i}"), "running")).await;
+        }
+        // The cap is full: this idle announcement evicts "child", then
+        // "child" itself evicts "other".
+        route_only(&ingress, subagent_state("other", "idle")).await;
+        assert!(ingress.child_route(&"child".to_string().into()).is_none());
+        feed(
+            &ingress,
+            &shared,
+            serde_json::json!({
+                "sessionId": "root",
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "child",
+                    "state": { "state": "running" },
+                },
+            }),
+        )
+        .await;
+        assert!(
+            ingress
+                .child_route(&"child".to_string().into())
+                .unwrap()
+                .cancel_capable
+        );
+        let published: Vec<_> = drain(shared, events)
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::SubagentUpdated { subagent, .. } => Some(subagent.cancel_capable),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(published, [true, true]);
     }
 
     /// A child silent past the floor stops holding the turn even while a
@@ -1063,6 +1372,7 @@ mod tests {
         let child = |id: &str, state| SubagentRecord {
             session_id: id.into(),
             parent_session_id: "root".into(),
+            provenance: None,
             parent_tool_call_id: None,
             title: None,
             description: None,
@@ -1126,10 +1436,10 @@ mod tests {
     async fn child_traffic_nests_tool_calls_and_keeps_the_parent_turn_live() {
         for in_flight in [false, true] {
             let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
-            let (event_tx, mut events) = mpsc::channel(16);
+            let (event_tx, events) = mpsc::channel(16);
             let (lifecycle_tx, mut lifecycle) = mpsc::channel(16);
             let shared = Shared::new(
-                event_tx,
+                event_tx.into(),
                 "test".into(),
                 &CLAUDE,
                 lifecycle_tx,
@@ -1138,7 +1448,9 @@ mod tests {
                 None,
                 ingress.clone(),
                 None,
-                Arc::new(PreAssignment::new(false)),
+                Arc::default(),
+                None,
+                Arc::default(),
             );
             shared.prompt_epoch.store(1, Ordering::Relaxed);
             feed(
@@ -1201,12 +1513,11 @@ mod tests {
             .await;
             let fed = now_ms();
             if in_flight {
-                // Announcement, delegation, tool call, prose and message chunk;
-                // the stranger and the self-announcement are rejected.
+                // The stranger and self-announcement produce no activity.
                 for _ in 0..5 {
-                    let env = lifecycle.try_recv().expect("child activity signal");
-                    assert_eq!(env.epoch, 1);
-                    assert!(matches!(env.signal, LifecycleSignal::SubagentActivity));
+                    let envelope = lifecycle.try_recv().expect("child activity signal");
+                    assert_eq!(envelope.epoch, 1);
+                    assert!(matches!(envelope.signal, LifecycleSignal::SubagentActivity));
                 }
             } else {
                 let active = shared.subagent_working(fed);
@@ -1219,17 +1530,12 @@ mod tests {
                     Some(false)
                 );
             }
-            assert!(lifecycle.try_recv().is_err());
-            drop(shared);
+            let mut events = drain_all(shared, events).await.into_iter();
 
             if !in_flight {
-                // Child traffic with no prompt opens a turn before its first event.
-                assert!(matches!(
-                    events.recv().await,
-                    Some(Event::TurnStarted { .. })
-                ));
+                assert!(matches!(events.next(), Some(Event::TurnStarted { .. })));
             }
-            let Some(Event::SubagentUpdated { subagent, .. }) = events.recv().await else {
+            let Some(Event::SubagentUpdated { subagent, .. }) = events.next() else {
                 panic!("expected the announcement first");
             };
             assert_eq!(subagent.session_id, "child");
@@ -1239,16 +1545,16 @@ mod tests {
             assert_eq!(subagent.state, SubagentState::Running);
             assert!(subagent.cancel_capable);
 
-            let Some(Event::ToolCallStarted { tool_call: card }) = events.recv().await else {
+            let Some(Event::ToolCallStarted { tool_call: card }) = events.next() else {
                 panic!("expected the delegation card");
             };
             assert_eq!(card.id, "tool-1");
-            let Some(Event::SubagentUpdated { subagent, .. }) = events.recv().await else {
+            let Some(Event::SubagentUpdated { subagent, .. }) = events.next() else {
                 panic!("expected the linked snapshot");
             };
             assert_eq!(subagent.parent_tool_call_id.as_deref(), Some("tool-1"));
 
-            let Some(Event::ToolCallStarted { tool_call }) = events.recv().await else {
+            let Some(Event::ToolCallStarted { tool_call }) = events.next() else {
                 panic!("expected the child's tool call");
             };
             assert_eq!(tool_call.id, "child-tool");
@@ -1256,7 +1562,77 @@ mod tests {
 
             // The child's own announcement of itself is rejected (self-parenting),
             // so nothing else was published: no message, no stranger, no signal.
-            assert!(events.recv().await.is_none());
+            assert!(events.next().is_none());
+            assert!(lifecycle.try_recv().is_err());
+        }
+    }
+
+    /// The liveness signal precedes the event publish, so a full event
+    /// channel cannot starve the watchdog (#5611).
+    #[tokio::test]
+    async fn child_activity_is_signalled_before_events_publish() {
+        let tool_call = serde_json::json!({
+            "sessionId": "child",
+            "update": { "sessionUpdate": "tool_call", "toolCallId": "child-tool",
+                        "title": "Read", "kind": "read", "status": "pending" },
+        });
+        let announcement = serde_json::to_value(announce("root", "running")).unwrap();
+        let delegated = delegation("tool-1", "child", "go");
+        for (name, setup, frame) in [
+            ("subagent_update", vec![], announcement.clone()),
+            (
+                "session_message",
+                vec![announcement.clone()],
+                delegated.clone(),
+            ),
+            ("child update", vec![announcement, delegated], tool_call),
+        ] {
+            let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
+            let (event_tx, mut events) = mpsc::channel(16);
+            let (lifecycle_tx, mut lifecycle) = mpsc::channel(16);
+            let shared = Arc::new(Shared::new(
+                event_tx.clone().into(),
+                "test".into(),
+                &CLAUDE,
+                lifecycle_tx,
+                Arc::new(SessionState::default()),
+                Arc::new(AtomicBool::new(true)),
+                None,
+                ingress.clone(),
+                None,
+                Arc::default(),
+                None,
+                Arc::default(),
+            ));
+            shared.prompt_epoch.store(1, Ordering::Relaxed);
+            for frame in setup {
+                feed(&ingress, &shared, frame).await;
+            }
+            while events.try_recv().is_ok() {}
+            while lifecycle.try_recv().is_ok() {}
+            let filler = || Event::Stopped {
+                reason: "filler".into(),
+                initiator: None,
+            };
+            while event_tx
+                .try_send(crate::acp::event_sender::SdkEvent::Data(
+                    crate::acp::event_sender::AcpEventData::from_history(filler()),
+                ))
+                .is_ok()
+            {}
+
+            let task = tokio::spawn({
+                let (ingress, shared) = (ingress.clone(), shared.clone());
+                async move { feed(&ingress, &shared, frame).await }
+            });
+            let env = tokio::time::timeout(Duration::from_secs(5), lifecycle.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{name}: no signal while events are blocked"))
+                .expect("lifecycle channel open");
+            assert!(matches!(env.signal, LifecycleSignal::SubagentActivity));
+            assert!(!task.is_finished(), "{name}: event send did not block");
+            drop(events);
+            task.await.unwrap();
         }
     }
 }

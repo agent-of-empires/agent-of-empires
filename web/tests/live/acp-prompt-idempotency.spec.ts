@@ -6,7 +6,7 @@ import { test, expect, type ServeHandle } from "../helpers/liveTest";
 import {
   HOLD,
   chunk,
-  enableStructuredViewAndWait,
+  spawnAcpAgentAndWait,
   endTurn,
   postAcp,
   releaseTurn,
@@ -133,10 +133,6 @@ test("a lost direct reply and a Daemon restart still produce one Agent turn per 
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title: "idempotent-direct",
     fakeAcpScript: script(endTurn(chunk("first completed"))),
-    seedFn: async (env) => {
-      await seedSessionViaAoeAdd({ title: "idempotent-direct" })(env);
-      await seedSessionViaAoeAdd({ title: "idempotent-other-session" })(env);
-    },
   });
   const api = driver(serve, sessionId);
   const body = { prompt_id: "direct", text: "send once directly" };
@@ -162,8 +158,9 @@ test("a lost direct reply and a Daemon restart still produce one Agent turn per 
   expect(await (await api.prompt(fresh)).json()).toMatchObject({ disposition: "sent" });
   await waitForIdle(serve, sessionId, fresh.prompt_id);
   expect(agentPrompts(serve)).toEqual([body.text, witness.text, body.text]);
+  seedSessionViaAoeAdd({ title: "idempotent-other-session", structuredView: true, subdir: "other" })(serve);
   const otherId = await sessionIdByTitle(serve.baseUrl, "idempotent-other-session");
-  await enableStructuredViewAndWait(serve.baseUrl, otherId, 20_000, serve.home);
+  await spawnAcpAgentAndWait(serve.baseUrl, otherId, 20_000, serve.home);
   const other = { ...body, text: "same ID in another session" };
   expect((await driver(serve, otherId).prompt(other)).status).toBe(202);
   await waitForIdle(serve, otherId, other.prompt_id);
@@ -262,13 +259,11 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
       { id: "after", text: "after the reset" },
     ]);
 
-    const expectedPrompts = ["start"];
     if (fault === "malformed") {
-      // A new, explicit prompt can still use the live worker while the queue is held.
-      const fresh = { prompt_id: "fresh", text: "explicit prompt in the current context" };
-      expect(await (await api.prompt(fresh)).json()).toMatchObject({ disposition: "sent" });
-      await waitForIdle(serve, sessionId, fresh.prompt_id);
-      expectedPrompts.push(fresh.text);
+      // A surviving worker does not prove which conversation the adapter selected.
+      const fresh = await api.prompt({ prompt_id: "fresh", text: "explicit prompt in the current context" });
+      expect(fresh.status).toBe(409);
+      expect(await fresh.text()).toMatch(/Conversation establishment is unresolved/i);
     }
 
     await serve.restart();
@@ -279,14 +274,48 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
     const reopened = await api.queue();
     expect(reopened).toMatchObject([{ id: "reset", text: "/clear", held: true }, { id: "after" }]);
     expect(reopened[1]).not.toHaveProperty("held");
-    expect(agentPrompts(serve)).toEqual(expectedPrompts);
+    expect(agentPrompts(serve)).toEqual(["start"]);
 
     expect((await api.remove("reset")).status).toBe(204);
-    await waitForIdle(serve, sessionId, sendNow.prompt_id);
-    expect(agentPrompts(serve)).toEqual([...expectedPrompts, sendNow.text]);
-    const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
-    // If the runner exited, resuming it may mint a session. The held reset itself is never retried.
-    if (fault !== "exit") expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
+    const sentPrompts = async () =>
+      (await replayFrames(serve.baseUrl, sessionId)).flatMap((frame) => {
+        if (!frame || typeof frame !== "object" || !("event" in frame)) return [];
+        const event = frame.event;
+        if (!event || typeof event !== "object" || !("UserPromptSent" in event)) return [];
+        const prompt = event.UserPromptSent;
+        if (!prompt || typeof prompt !== "object" || !("prompt_id" in prompt)) return [undefined];
+        return [prompt.prompt_id];
+      });
+    const sentBefore = await sentPrompts();
+    expect(sentBefore).toContain("start");
+    expect(sentBefore).not.toContain("after");
+
+    // Removing the held prompt retires its ID, not the uncertain native request.
+    const stillBlocked = await api.prompt(sendNow);
+    expect(stillBlocked.status).toBe(409);
+    const remaining = await api.queue();
+    expect(remaining).toMatchObject([{ id: "after", text: "after the reset" }]);
+    expect(remaining[0]).not.toHaveProperty("held");
+    expect(await sentPrompts()).toEqual(sentBefore);
     expect(await (await api.enqueue("reset", "/clear")).json()).toEqual({ id: "reset", delivery_unknown: true });
+    expect(agentPrompts(serve)).toEqual(["start"]);
+    const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
+    expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
+    expect(log).not.toMatch(/handleRequest method=session\/load id=/);
+
+    if (fault === "exit") {
+      expect(await stillBlocked.json()).toMatchObject({
+        disposition: "unavailable",
+        unavailability: { source: "native", cause: "stdout_eof" },
+      });
+    } else if (fault === "conflicting" && stillBlocked.headers.get("content-type")?.includes("application/json")) {
+      // The restarted Daemon checks retained runner authority before durable conversation selection.
+      expect(await stillBlocked.json()).toEqual({
+        disposition: "unavailable",
+        unavailability: { source: "runner_record", cause: "ownership_unconfirmed", phase: "establishing" },
+      });
+    } else {
+      expect(await stillBlocked.text()).toMatch(/Conversation establishment is unresolved/i);
+    }
   });
 }

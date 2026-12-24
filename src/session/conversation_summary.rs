@@ -64,9 +64,10 @@ pub fn resolve_summary_agent(
 
 /// The last `ConversationSummary` in an event list: its text and the seq it
 /// covered. `(None, 0)` when the session has never been summarized.
-pub fn last_summary(events: &[(u64, Event)]) -> (Option<String>, u64) {
+pub fn last_summary<'a>(
+    events: impl DoubleEndedIterator<Item = (u64, &'a Event)>,
+) -> (Option<String>, u64) {
     events
-        .iter()
         .rev()
         .find_map(|(_, e)| match e {
             Event::ConversationSummary {
@@ -80,7 +81,10 @@ pub fn last_summary(events: &[(u64, Event)]) -> (Option<String>, u64) {
 
 /// Reconstruct the transcript for events with seq greater than `since_seq` into a compact,
 /// agent-readable form, keeping the last `MAX_INPUT_BYTES`.
-pub fn extract_transcript_delta(events: &[(u64, Event)], since_seq: u64) -> (String, u64, usize) {
+pub fn extract_transcript_delta<'a>(
+    events: impl IntoIterator<Item = (u64, &'a Event)>,
+    since_seq: u64,
+) -> (String, u64, usize) {
     let (mut out, snapshot_seq, new_turns) = render_transcript_delta(events, since_seq);
     if out.len() > MAX_INPUT_BYTES {
         // Keep the tail on a char boundary and flag the drop honestly.
@@ -98,17 +102,20 @@ pub fn extract_transcript_delta(events: &[(u64, Event)], since_seq: u64) -> (Str
 }
 
 /// [`extract_transcript_delta`] without the size cap.
-pub fn render_transcript_delta(events: &[(u64, Event)], since_seq: u64) -> (String, u64, usize) {
+pub fn render_transcript_delta<'a>(
+    events: impl IntoIterator<Item = (u64, &'a Event)>,
+    since_seq: u64,
+) -> (String, u64, usize) {
     let mut out = String::new();
     let mut snapshot_seq = since_seq;
     let mut new_turns = 0usize;
     let mut agent_open = false;
 
     for (seq, event) in events {
-        if *seq <= since_seq {
+        if seq <= since_seq {
             continue;
         }
-        snapshot_seq = *seq;
+        snapshot_seq = seq;
         match event {
             // A rate-limit resume continuation replays a prompt already
             // captured earlier in this same event log (#4041); counting or
@@ -232,19 +239,21 @@ mod tests {
 
     #[test]
     fn extract_coalesces_agent_text_and_honours_since_seq() {
-        let events = vec![
+        let events = [
             (1, user("fix the login bug")),
             (2, agent("Looking ")),
             (3, agent("at auth.rs")),
             (4, user("second")),
         ];
-        let (text, snap, turns) = extract_transcript_delta(&events[..3], 0);
+        let (text, snap, turns) =
+            extract_transcript_delta(events[..3].iter().map(|(seq, event)| (*seq, event)), 0);
         assert!(text.contains("[User]\nfix the login bug"));
         assert_eq!(text.matches("[Assistant]").count(), 1);
         assert!(text.contains("Looking at auth.rs"));
         assert_eq!((snap, turns), (3, 1));
 
-        let (text, snap, turns) = extract_transcript_delta(&events, 3);
+        let (text, snap, turns) =
+            extract_transcript_delta(events.iter().map(|(seq, event)| (*seq, event)), 3);
         assert!(!text.contains("login") && text.contains("second"));
         assert_eq!((snap, turns), (4, 1));
     }

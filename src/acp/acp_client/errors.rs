@@ -55,12 +55,20 @@ pub enum AcpError {
     Transport(String),
     #[error("runner attach handshake timed out")]
     AttachTimedOut,
+    #[error("worker registry admission busy")]
+    RegistryBusy,
     #[error("protocol violation: {0}")]
     Protocol(String),
     #[error("agent process exited unexpectedly")]
     AgentExited,
     #[error("client task is not running")]
     NotRunning,
+    #[error("ACP connection is unavailable ({:?}, {:?}, {:?})", .0.source, .0.cause, .0.phase)]
+    ConnectionUnavailable(crate::acp::state::AcpConnectionUnavailability),
+    #[error(transparent)]
+    Establishment(#[from] crate::acp::establishment::EstablishmentRefusal),
+    #[error("{0}; the existing owner has been preserved")]
+    RetainedRuntimeUnavailable(Box<crate::process::worker_registry::ControlAdmissionRefusal>),
     #[error("no pending approval with that nonce")]
     UnknownNonce,
     #[error("agent did not offer a {0:?} option")]
@@ -69,8 +77,7 @@ pub enum AcpError {
     /// resubmit rather than the question aborting (#2100).
     #[error("submitted answer is invalid: {0}")]
     InvalidAnswer(String),
-    /// A driven `session/new` reset failed (#2979); the conversation keeps
-    /// its prior context.
+    /// The reset did not establish a durably confirmed replacement.
     #[error("conversation reset failed: {0}")]
     ResetFailed(String),
     #[error("conversation reset outcome is unknown: {0}")]
@@ -264,7 +271,7 @@ fn configured_path_source(config: &super::SpawnConfig) -> Option<&'static str> {
     )
 }
 
-/// Build a crate error for a control v3 handshake failure.
+/// Build a crate error for a control handshake failure.
 pub(super) fn acp_internal_error(message: String) -> agent_client_protocol::Error {
     let mut err = agent_client_protocol::Error::internal_error();
     err.message = message;
@@ -330,20 +337,10 @@ pub(super) fn prompt_runtime_error(
     crate::acp::state::Event::PromptRuntimeError {
         message: public_error_message(error),
         evidence: Some(evidence),
+        native_subject: None,
     }
 }
 
-pub(super) fn control_transport_closed_error() -> agent_client_protocol::Error {
-    acp_internal_error("runner control channel closed during prompt".into()).data(
-        serde_json::json!({
-            "reason": agent_client_protocol::INCOMING_TRANSPORT_CLOSED_REASON,
-            "method": "session/prompt",
-        }),
-    )
-}
-
-/// Preserve private code/data for the existing structured classifiers.
-/// Public diagnostics use the bounded message and allowlisted human supplement.
 pub(super) fn acp_error_from_value(error: serde_json::Value) -> agent_client_protocol::Error {
     serde_json::from_value(error).unwrap_or_else(|cause| {
         tracing::warn!(target: "acp.protocol", ?cause, "invalid runner error envelope");
@@ -399,6 +396,41 @@ mod tests {
         };
         let hint = cause.hint().unwrap();
         assert_eq!(hint, format!("Run `{qualified}`, then Retry"));
+    }
+    #[test]
+    fn public_prompt_error_keeps_primary_and_direct_human_cause_without_data_authority() {
+        use crate::session::{ErrorBlockingScope, ErrorEvidenceSource, RuntimeEvidence};
+        let primary = "Internal error";
+        let details = "The native binary exited before session creation";
+        let error = agent_client_protocol::Error::new(-32603, primary).data(serde_json::json!({
+            "details": details,
+            "kind": "provider_error",
+            "retryable": true,
+            "privateTokenMarker": "must-not-leak",
+            "nested": {"details": "private-nested-cause"},
+        }));
+        let event = prompt_runtime_error(&error, ErrorEvidenceSource::LocalPromptResult);
+        let public = serde_json::to_string(&event).unwrap();
+        assert!(!public.contains("privateTokenMarker"));
+        assert!(!public.contains("must-not-leak"));
+        assert!(!public.contains("private-nested-cause"));
+        assert!(!public.contains("provider_error"));
+        let crate::acp::state::Event::PromptRuntimeError {
+            message,
+            evidence: Some(evidence),
+            native_subject: None,
+            ..
+        } = event
+        else {
+            panic!("a prompt failure retains its diagnostic and bounded evidence");
+        };
+        assert!(message.starts_with(primary));
+        assert!(message.find(details).unwrap() > primary.len());
+        assert_eq!(evidence.runtime, RuntimeEvidence::Unknown);
+        assert_eq!(evidence.origin, None);
+        assert_eq!(evidence.retryable, None);
+        assert_eq!(evidence.reported_code, Some(-32603));
+        assert_eq!(evidence.blocking_scope, Some(ErrorBlockingScope::Operation));
     }
 
     #[test]

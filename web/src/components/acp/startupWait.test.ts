@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { currentControlSnapshot } from "../../../tests/helpers/acpControlSnapshot";
 
 import { applyEvent, emptyAcpState, type AcpEvent } from "../../lib/acpTypes";
 import { reducer } from "../../hooks/acpSession/reducer";
-import { isNewSessionStarting } from "./startupWait";
+import { isNewSessionStarting, notRunningCopy } from "./startupWait";
 
 type Connection = Parameters<typeof isNewSessionStarting>[1];
 const connection = (over: Partial<Connection> = {}): Connection => ({
@@ -23,7 +24,8 @@ describe("isNewSessionStarting", () => {
     { PromptCapabilities: { image: false, audio: false, embedded_context: false } },
     { AvailableCommandsUpdated: { commands: [] } },
   ];
-  const assigned = replay(...beforeSessionNew, { AcpSessionAssigned: { acp_session_id: "acp-1" } });
+  const prior = replay(...beforeSessionNew, { AcpSessionAssigned: { acp_session_id: "acp-1" } });
+  const ready = reducer(prior, currentControlSnapshot(prior, { ready: true }));
   const restarted = reducer(replay(...beforeSessionNew, { Stopped: { reason: "user_stopped" } }), {
     kind: "restart_started",
     epoch: 0,
@@ -71,9 +73,9 @@ describe("isNewSessionStarting", () => {
       ],
       true,
     ],
-    ["a resumed Session (its session was assigned)", [assigned, connection(), "resuming", false], false],
-    ["a reconnect after the first open", [assigned, connection({ status: "connecting" }), "running", false], false],
-    ["the Worker is running with its session assigned", [assigned, connection(), "running", false], false],
+    ["a resumed Session with a current receipt", [ready, connection(), "resuming", false], false],
+    ["a reconnect after a current receipt", [ready, connection({ status: "connecting" }), "running", false], false],
+    ["a running Worker with a current receipt", [ready, connection(), "running", false], false],
     [
       "a running Worker whose session/new hasn't answered, past initialize's events",
       [replay(...beforeSessionNew), connection(), "running", false],
@@ -128,5 +130,47 @@ describe("isNewSessionStarting", () => {
     ],
   ])("%s", (_label, args, expected) => {
     expect(isNewSessionStarting(...args)).toBe(expected);
+  });
+  it("keeps a prompt accepted during a stalled session/new pending, so Restart warns about it", () => {
+    const stalled = replay(...beforeSessionNew, { UserPromptSent: { text: "hi", prompt_id: "p1" } });
+    expect(stalled.turnActive).toBe(true);
+    expect(isNewSessionStarting(stalled, connection(), "running", false)).toBe(true);
+  });
+});
+
+describe("notRunningCopy", () => {
+  const state = (over: Partial<ReturnType<typeof emptyAcpState>> = {}) => ({ ...emptyAcpState(), ...over });
+  it.each([
+    [
+      "a Retry in flight",
+      state({ restartInFlight: true, retriedError: "boom" }),
+      "Claude",
+      "Claude isn't running yet.",
+    ],
+    ["a startup error", state({ startupError: "boom" }), "Claude", "Claude isn't running."],
+    [
+      "a current native receipt with retained startup diagnostics",
+      reducer(state({ startupError: "old failure" }), currentControlSnapshot(state(), { ready: true })),
+      "Claude",
+      null,
+    ],
+    [
+      "a current channel refusal owns the explanation",
+      state({
+        startupError: "old failure",
+        connectionUnavailable: { source: "native", cause: "stdout_eof", phase: "established" },
+      }),
+      "Claude",
+      null,
+    ],
+    [
+      "an unknown Agent starts the sentence capitalized",
+      state({ startupError: "boom" }),
+      "the Agent",
+      "The Agent isn't running.",
+    ],
+    ["a running Agent", state(), "Claude", null],
+  ] as const)("%s", (_, s, name, want) => {
+    expect(notRunningCopy(s, name)).toBe(want);
   });
 });

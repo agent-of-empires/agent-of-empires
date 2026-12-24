@@ -1,5 +1,5 @@
 {
-  "current_version": 87,
+  "current_version": 88,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -408,6 +408,10 @@
     "Instance": {
       "account_pinned": "boolean",
       "acp_effort": "string",
+      "acp_establishment": {
+        "attempt_id": "string",
+        "state": "string"
+      },
       "acp_mode_id": "string",
       "acp_model_config": {
         "k": "string"

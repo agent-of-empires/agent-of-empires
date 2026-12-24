@@ -3411,6 +3411,95 @@ pub struct ConversationState {
 }
 
 impl ConversationState {
+    fn checkpoint_routes(
+        binding: &Option<ConversationBinding>,
+        resume: &Option<ConversationBinding>,
+        active: &Option<ActiveExecution>,
+    ) -> [Option<Option<bool>>; 3] {
+        let marker = |binding: &Option<ConversationBinding>| {
+            binding
+                .as_ref()
+                .and_then(|binding| binding.execution.as_ref())
+                .map(|execution| execution.exported_default_store)
+        };
+        [
+            marker(binding),
+            marker(resume),
+            active
+                .as_ref()
+                .map(|active| active.binding.exported_default_store),
+        ]
+    }
+    pub(crate) fn same_checkpoint(&self, other: &Self) -> bool {
+        self == other
+            && Self::checkpoint_routes(&self.binding, &self.resume_binding, &self.active)
+                == Self::checkpoint_routes(&other.binding, &other.resume_binding, &other.active)
+    }
+    pub fn matches_checkpoint(&self, row: &Instance) -> bool {
+        self.matches(row)
+            && Self::checkpoint_routes(&self.binding, &self.resume_binding, &self.active)
+                == Self::checkpoint_routes(
+                    &row.agent_session_binding,
+                    &row.resume_binding,
+                    &row.active_execution,
+                )
+    }
+    pub(crate) fn establish_acp_identity(
+        &mut self,
+        sid: &str,
+        observed: Option<&ExecutionBinding>,
+        sandboxed: bool,
+        retained_load: bool,
+    ) {
+        if !retained_load {
+            self.intent = ResumeIntent::Default;
+            if self.session_id.as_deref() != Some(sid) {
+                self.session_id = None;
+            }
+            if self
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.session_id != sid)
+            {
+                self.binding = None;
+            }
+        }
+        if self.resume_binding.as_ref().is_some_and(|binding| {
+            binding.provenance == ConversationProvenance::Asserted && binding.session_id != sid
+        }) {
+            self.resume_binding = None;
+        }
+        if sandboxed {
+            return;
+        }
+        for binding in [self.binding.as_mut(), self.resume_binding.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            attest_observed_default_store(binding, observed);
+        }
+        let Some(observed) =
+            observed.filter(|store| store.agent == "claude" && store.filesystem == "host")
+        else {
+            return;
+        };
+        self.session_id = Some(sid.to_owned());
+        if !self.binding.as_ref().is_some_and(|binding| {
+            binding.session_id == sid
+                && (binding.provenance != ConversationProvenance::Observed
+                    || binding.execution.as_ref().is_some_and(|known| {
+                        known.stores == observed.stores && known.cwd == observed.cwd
+                    }))
+        }) {
+            self.binding = Some(ConversationBinding {
+                session_id: sid.to_owned(),
+                execution: Some(observed.clone()),
+                provenance: ConversationProvenance::Observed,
+                transcript_path: None,
+            });
+        }
+    }
+
     /// A fork that has not recorded a child yet, so the intent must survive
     /// until the child is captured. Only minting forks reach this state: the
     /// launch asserts that any other fork is seeded.
@@ -5050,6 +5139,16 @@ sandbox = "unsupported"
             hasher.finish()
         };
         assert_eq!(digest(&legacy), digest(&exported));
+
+        let mut row = Instance::new("route", "/tmp");
+        let mut choice = row.conversation_state();
+        choice.establish_acp_identity("sid", Some(&legacy), false, false);
+        row.adopt_conversation_state(choice.clone());
+        assert!(choice.matches_checkpoint(&row));
+        row.agent_session_binding.as_mut().unwrap().execution = Some(exported);
+        assert!(choice.matches(&row));
+        assert!(!choice.matches_checkpoint(&row));
+        assert!(!choice.same_checkpoint(&row.conversation_state()));
     }
 
     /// #4127: a binding written before routing provenance existed adopts the

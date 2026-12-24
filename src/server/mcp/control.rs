@@ -549,12 +549,13 @@ impl McpServer {
             let page = self
                 .state
                 .acp_event_store
-                .replay_page(&id, since, Some(READ_PAGE));
+                .replay_page(&id, since, Some(READ_PAGE))
+                .map_err(|_| tool_error("internal", "Could not read stored output"))?;
             if params.raw {
                 let events = page
                     .events
                     .iter()
-                    .map(|(seq, event)| json!({"seq": seq, "event": event}))
+                    .map(|stored| json!({"seq": stored.seq, "event": stored.event.as_ref()}))
                     .collect();
                 return Ok(Json(Output {
                     view: View::Structured,
@@ -703,10 +704,12 @@ impl McpServer {
                 refuse_if_ignored: true,
                 origin: crate::daemon::PromptOrigin::Mcp,
             };
-            let submitted = submit_prompt(&self.state, caller, &id, submission)
-                .await
-                .map_err(|e| Box::new(prompt_refusal(&id, e)))?;
-            return Ok(send_outcome(submitted));
+            let submitted = match submit_prompt(&self.state, caller, &id, submission).await {
+                Ok(submitted) => submitted,
+                Err(error) => return Err(Box::new(prompt_refusal(&id, error).await)),
+            };
+            return send_outcome(submitted)
+                .map_err(|unavailability| Box::new(native_unavailable(unavailability)));
         }
         let Some(message) = terminal_text(message) else {
             return Err(Box::new(tool_error(
@@ -835,11 +838,17 @@ impl McpServer {
                 PromptDispatch::Sent | PromptDispatch::Steered => {
                     (true, PromptDelivery::Sent, None, None)
                 }
+                PromptDispatch::Unavailable { .. } => (
+                    false,
+                    PromptDelivery::Failed,
+                    Some(NATIVE_UNAVAILABLE_MESSAGE.to_owned()),
+                    Some("native_unavailable"),
+                ),
             },
             Ok(PromptSubmitted::Replayed(_)) => unreachable!("MCP sends have no submission id"),
             // The create stands; the caller can `send` the prompt to the session it made.
             Err(error) => {
-                let refused = prompt_refusal(id, error);
+                let refused = prompt_refusal(id, error).await;
                 let message = refused
                     .structured_content
                     .as_ref()
@@ -1216,13 +1225,11 @@ pub(super) fn transcript_page(
     state: &crate::server::AppState,
     id: &str,
     since: u64,
-) -> (String, u64, bool) {
-    rendered_page(
-        state
-            .acp_event_store
-            .replay_page(id, since, Some(READ_PAGE)),
-        since,
-    )
+) -> anyhow::Result<(String, u64, bool)> {
+    let page = state
+        .acp_event_store
+        .replay_page(id, since, Some(READ_PAGE))?;
+    Ok(rendered_page(page, since))
 }
 
 fn rendered_page(page: crate::acp::event_store::ReplayPage, since: u64) -> (String, u64, bool) {
@@ -1245,9 +1252,17 @@ struct TextPage {
     cut: bool,
 }
 
-fn text_page(events: &[(u64, crate::acp::state::Event)], since: u64) -> TextPage {
+fn text_page(events: &[crate::acp::event_store::StoredEvent], since: u64) -> TextPage {
     use crate::session::conversation_summary::render_transcript_delta;
-    let render = |n: usize| render_transcript_delta(&events[..n], since).0;
+    let render = |n: usize| {
+        render_transcript_delta(
+            events[..n]
+                .iter()
+                .map(|stored| (stored.seq, stored.event.as_ref())),
+            since,
+        )
+        .0
+    };
     let whole = render(events.len());
     if whole.len() <= TEXT_PAGE_BYTES {
         return TextPage {
@@ -1270,7 +1285,7 @@ fn text_page(events: &[(u64, crate::acp::state::Event)], since: u64) -> TextPage
     let n = fits.max(1);
     TextPage {
         text: render(n),
-        last_seq: Some(events[n - 1].0),
+        last_seq: Some(events[n - 1].seq),
         cut: n < events.len(),
     }
 }
@@ -1326,7 +1341,9 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
     }
 }
 
-fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
+fn send_outcome(
+    submitted: PromptSubmitted,
+) -> Result<SendOutcome, crate::acp::state::AcpConnectionUnavailability> {
     let PromptSubmitted::Accepted {
         dispatch,
         queued_id,
@@ -1338,6 +1355,9 @@ fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
     let (disposition, reason) = match dispatch {
         PromptDispatch::Sent => (Disposition::Sent, None),
         PromptDispatch::Steered => (Disposition::Steered, None),
+        PromptDispatch::Unavailable { unavailability } => {
+            return Err(unavailability);
+        }
         PromptDispatch::Queued { reason } => (
             Disposition::Queued,
             serde_json::to_value(reason)
@@ -1345,17 +1365,37 @@ fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
                 .and_then(|v| v.as_str().map(str::to_string)),
         ),
     };
-    SendOutcome {
+    Ok(SendOutcome {
         disposition,
         reason,
         queued_id,
         seq,
         parent_session_id: None,
-    }
+    })
 }
 
-fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
+const NATIVE_UNAVAILABLE_MESSAGE: &str =
+    "Native input is unavailable; read_output before resending";
+
+fn native_unavailable(
+    unavailability: crate::acp::state::AcpConnectionUnavailability,
+) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": "native_unavailable",
+        "message": NATIVE_UNAVAILABLE_MESSAGE,
+        "unavailability": unavailability,
+    }))
+}
+
+async fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
     match error {
+        PromptSubmitError::AdmissionRefused(response) => {
+            let status = response.status();
+            match axum::body::to_bytes(response.into_body(), usize::MAX).await {
+                Ok(bytes) => refusal(status, &bytes),
+                Err(error) => tool_error("internal", error.to_string()),
+            }
+        }
         PromptSubmitError::SessionNotFound
         | PromptSubmitError::Turn(SendTurnError::SessionNotFound) => not_found(id),
         PromptSubmitError::WorkerNotReady
@@ -1368,6 +1408,14 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
             "send_failed",
             "The agent stopped after the prompt was recorded; read_output before resending it",
         ),
+        PromptSubmitError::Turn(SendTurnError::ControlStateUnavailable) => tool_error(
+            "control_state_unavailable",
+            "Session control state could not be read",
+        ),
+        PromptSubmitError::Turn(SendTurnError::Unavailable(unavailability))
+        | PromptSubmitError::Turn(SendTurnError::UnavailableAfterPublish(unavailability)) => {
+            native_unavailable(unavailability)
+        }
         PromptSubmitError::Turn(SendTurnError::ResumeFailed(e)) => tool_error(
             "busy",
             format!("The session's agent could not be resumed: {e}"),
@@ -2091,21 +2139,65 @@ blocked_markers = ["reached the concurrent session limit"]
             let result = terminal_refusal("s", error).await;
             assert_eq!(result.structured_content.unwrap()["code"], code);
         }
+        let unavailable = crate::acp::state::AcpConnectionUnavailability {
+            source: crate::acp::state::AcpConnectionSource::Sdk,
+            cause: crate::acp::state::AcpConnectionCause::IncomingEnded,
+            phase: crate::acp::state::AcpConnectionPhase::Established,
+        };
         let prompt_cases = [
             (
                 PromptSubmitError::Enqueue(StatusCode::TOO_MANY_REQUESTS, "queue is full".into()),
                 "busy",
             ),
             (PromptSubmitError::WorkerNotReady, "busy"),
+            (
+                PromptSubmitError::Turn(SendTurnError::ControlStateUnavailable),
+                "control_state_unavailable",
+            ),
             // Already in the transcript, so a retry would record it twice.
             (
                 PromptSubmitError::Turn(SendTurnError::WorkerLostAfterPublish),
                 "send_failed",
             ),
+            (
+                PromptSubmitError::Turn(SendTurnError::Unavailable(unavailable)),
+                "native_unavailable",
+            ),
+            (
+                PromptSubmitError::Turn(SendTurnError::UnavailableAfterPublish(unavailable)),
+                "native_unavailable",
+            ),
         ];
         for (error, code) in prompt_cases {
-            let result = prompt_refusal("s", error);
-            assert_eq!(result.structured_content.unwrap()["code"], code);
+            let result = prompt_refusal("s", error).await;
+            let content = result.structured_content.unwrap();
+            assert_eq!(content["code"], code);
+            if code == "native_unavailable" {
+                assert_eq!(content["unavailability"], json!(unavailable));
+                assert!(content["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("read_output before resending"));
+            }
         }
+        let result = prompt_refusal(
+            "s",
+            PromptSubmitError::AdmissionRefused(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({
+                        "error": "worker_capacity",
+                        "message": "No worker capacity",
+                    })),
+                )
+                    .into_response(),
+            ),
+        )
+        .await;
+        let content = result.structured_content.unwrap();
+        assert_eq!(content["code"], "busy");
+        assert_eq!(content["http_error"], "worker_capacity");
+        assert_eq!(content["http_status"], 503);
+        assert_eq!(content["message"], "No worker capacity");
     }
 }

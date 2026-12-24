@@ -69,7 +69,6 @@ vi.mock("../../../hooks/useAcpSession", () => ({
     state: { ...emptyAcpState(), activity: session.activity, optimisticRows: session.optimistic },
     sendPrompt,
     ...unsentRows,
-    cancelPrompt: async () => {},
     forceEndTurn: async () => {},
   }),
 }));

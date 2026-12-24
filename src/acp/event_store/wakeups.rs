@@ -71,11 +71,15 @@ impl EventStore {
         );
         let turn_ended = first_work_seq.and_then(|work_seq| {
             exists_after(
-                "SELECT 1 FROM acp_events
+                concat!(
+                    "SELECT 1 FROM acp_events
                  WHERE session_id = ?1
                    AND seq > ?2
-                   AND discriminant = 'Stopped'
-                 LIMIT 1",
+                   AND (discriminant = 'Stopped' OR ",
+                    native_channel_loss_sql!("event_json"),
+                    ")
+                 LIMIT 1"
+                ),
                 work_seq,
             )
         });
@@ -241,7 +245,7 @@ pub(super) fn ensure_waits(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Rebuild the waits from the log, for a log older than their table. Returns the events read.
-pub(crate) fn rebuild_waits(conn: &mut Connection) -> rusqlite::Result<usize> {
+pub fn rebuild_waits(conn: &mut Connection) -> rusqlite::Result<usize> {
     let tx = conn.transaction()?;
     tx.execute_batch(&format!("DROP TABLE IF EXISTS {WAITS_TABLE}"))?;
     ensure_waits(&tx)?;
@@ -314,8 +318,8 @@ const LOGGED_WAITS_SQL: &str = "
     )
     SELECT armed.session_id, armed.seq, armed.created_at, armed.event_json
     FROM sessions JOIN acp_events AS armed ON armed.session_id = sessions.id
-    WHERE armed.discriminant IN ('MonitorArmed', 'WakeupScheduled', 'BackgroundTaskStarted',
-                                 'BackgroundTaskFinished')
+    WHERE armed.discriminant IN ('MonitorArmed', 'WakeupScheduled', 'MonitorTaskStarted',
+                                 'BackgroundTaskStarted', 'BackgroundTaskFinished')
       AND armed.seq > COALESCE((
           SELECT MAX(seq) FROM acp_events
           WHERE session_id = sessions.id
@@ -477,7 +481,14 @@ mod tests {
         assert!((at - Timestamp::now()).whole_seconds() > 60);
         assert_eq!(reason.as_deref(), Some("rescheduled"));
 
-        store.record("s-2", 1, &wakeup(-30, None)).unwrap();
+        store
+            .record(
+                "s-2",
+                1,
+                &wakeup(-30, None),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
         assert!(store.latest_pending_wakeup("s-2").is_none());
 
         // A fired wakeup is claimed once, by the first prompt past its time.
@@ -538,7 +549,14 @@ mod tests {
         ];
         for (i, (events, active)) in cases.into_iter().enumerate() {
             let id = format!("s-{i}");
-            store.record(&id, 1, &armed).unwrap();
+            store
+                .record(
+                    &id,
+                    1,
+                    &armed,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
             record_from(&store, &id, 2, events);
             let got = store.latest_active_monitor(&id);
             assert_eq!(got.is_some(), active, "case {i}");
@@ -546,7 +564,14 @@ mod tests {
                 assert_eq!(got.unwrap().as_deref(), Some("watch"));
             }
         }
-        store.record("none", 1, &user_prompt("hi")).unwrap();
+        store
+            .record(
+                "none",
+                1,
+                &user_prompt("hi"),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
         assert!(store.latest_active_monitor("none").is_none());
     }
 
@@ -883,10 +908,24 @@ mod tests {
             tool_call_id: None,
         };
         for (seq, event) in (1..).zip([armed, stopped("end_turn")]) {
-            store.record("s", seq, &event).unwrap();
+            store
+                .record(
+                    "s",
+                    seq,
+                    &event,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
         }
         for seq in 3..20 {
-            store.record("s", seq, &user_prompt("hi")).unwrap();
+            store
+                .record(
+                    "s",
+                    seq,
+                    &user_prompt("hi"),
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
         }
         assert!(
             store.lowest_seq("s") > Some(2),

@@ -398,6 +398,12 @@ pub(super) async fn agent_target_response(
     else {
         return crate::server::api::session_not_found();
     };
+    if launch_generation.is_some_and(|generation| generation != instance.lifecycle_generation) {
+        return agent_target_error(
+            state,
+            crate::session::LifecycleReservationError::Superseded.into(),
+        );
+    }
     if instance.is_structured() {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -544,13 +550,6 @@ pub(super) async fn agent_target_response(
             && row.profile == target.profile
             && row.title == title
     }) {
-        return agent_target_error(
-            state,
-            crate::session::LifecycleReservationError::Superseded.into(),
-        );
-    }
-    // The outcome and its recovery hint describe the launch that produced them.
-    if launch_generation.is_some_and(|launch| launch != target.lifecycle_generation) {
         return agent_target_error(
             state,
             crate::session::LifecycleReservationError::Superseded.into(),

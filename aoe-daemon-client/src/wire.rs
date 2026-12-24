@@ -2076,6 +2076,9 @@ pub struct AcpWorkerStart {
 /// No other failover pool account is free.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PoolExhausted {
+    /// No eligible alternative account is configured for this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_other_account: bool,
     /// The one that is free again first. Absent when that is not known: an
     /// account whose deadline is only an estimate, or whose login failed, has no known reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2437,6 +2440,10 @@ pub struct SessionResponse {
     /// sidebar badge clears when a resume lands with no tab open (#3514).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<crate::RateLimitInfo>,
+    /// Whether the daemon knows this session's durable quota park state.
+    /// `false` means unknown, not unparked. Omitted when not evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_known: Option<bool>,
     /// Whether `[acp] rate_limit_auto_resume` is on for this session's
     /// profile, so the rate-limit banner can say whether the park ends by
     /// itself. Set by the list handler; omitted by single-session responses,

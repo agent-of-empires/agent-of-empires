@@ -70,6 +70,8 @@ mod lifecycle;
 #[cfg(test)]
 mod managed_argv_parity;
 mod merge;
+mod native_input;
+pub use native_input::{NativeInputError, NativeInputFence};
 mod omp;
 mod pane_status;
 mod polling;
@@ -626,7 +628,7 @@ impl TerminalHandoffIntent {
         } else {
             target.prime = crate::acp::runner_lifecycle::PrimeOwnership::NotPrime;
         }
-        target.journalled = true;
+        target.claim_journal_ack();
         Ok(())
     }
 
@@ -1232,14 +1234,11 @@ pub struct Instance {
     /// absent in older rows, no migration.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub acp_model_config: std::collections::BTreeMap<String, String>,
-    /// Agent-assigned ACP session id captured from `session/new`. When
-    /// the agent advertises `agent_capabilities.load_session = true`
-    /// (claude-agent-acp does), the next spawn calls `session/load`
-    /// with this id so the agent reloads its on-disk transcript and
-    /// the model retains context across `aoe serve` restarts. Cleared
-    /// on acp_disable, session delete, or `session/load` failure.
+    /// Native ACP identity selected only by a correlated establishment commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_establishment: Option<crate::acp::establishment::AcpEstablishment>,
 
     /// Set when this session was imported from an existing Claude Code
     /// session on disk, or switched to Structured view with its terminal

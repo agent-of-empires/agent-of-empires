@@ -10,7 +10,13 @@ import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
-import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
+import {
+  canDecideRequest,
+  canSubmitPromptIntent,
+  nativeInputAvailable,
+  visibleSessionNotices,
+  type ElicitationResolution,
+} from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
 import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
@@ -275,11 +281,14 @@ function AcpChrome({
   const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.trashedAt || !!view.archivedAt;
+  const nativeReady = status === "open" && nativeInputAvailable(state);
+  const canDecide = (nonce: string) =>
+    !readOnly && !view.serverReadOnly && status === "open" && canDecideRequest(state, nonce);
   // Rows before the latest `/clear` divider are the hidden history.
   const hiddenCount = lastClearIndex(state.activity);
   const [primerPrefill, setPrimerPrefill] = useState<Prefill>(null);
   // The usage-limit banner covers a cap park while the limit is still known.
-  const exhaustedWithoutLimit = state.rateLimitRetriesExhausted && !state.rateLimit;
+  const exhaustedWithoutLimit = state.rateLimitRetriesExhausted === true && !state.rateLimit;
   // Phone-width only: fold the composer away for reading.
   const composerCollapsible = !useIsWideViewport();
   const serverDown = useServerDown();
@@ -297,10 +306,10 @@ function AcpChrome({
   const [offlineCardInView, setOfflineCardInView] = useState(true);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
-    incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
+    incompatible: !nativeReady && state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
     // A send would start the Session, which rebuilds the container without Recreate's warning.
     containerGone:
-      state.startupError && state.startupCause?.kind === "container_missing"
+      !nativeReady && !state.sessionAssigned && state.startupError && state.startupCause?.kind === "container_missing"
         ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
         : null,
     readOnly: !!view.serverReadOnly,
@@ -507,26 +516,39 @@ function AcpChrome({
                 <ApprovalCard
                   key={approval.nonce}
                   approval={approval}
-                  onResolve={(decision, optionId) => ctx.resolveApproval(approval.nonce, decision, optionId)}
+                  canDecide={canDecide(approval.nonce)}
+                  onResolve={(decision, optionId) => {
+                    if (!canDecide(approval.nonce)) return Promise.reject(new Error("Decision authority unavailable"));
+                    return ctx.resolveApproval(approval.nonce, decision, optionId);
+                  }}
                 />
               ))}
 
               {state.pendingElicitations.map((elicitation) => {
-                const onResolve = (resolution: ElicitationResolution) =>
-                  ctx.resolveElicitation(elicitation.nonce, resolution);
+                const allowed = canDecide(elicitation.nonce);
+                const onResolve = (resolution: ElicitationResolution) => {
+                  if (!allowed) return Promise.reject(new Error("Decision authority unavailable"));
+                  return ctx.resolveElicitation(elicitation.nonce, resolution);
+                };
                 switch (elicitation.mode) {
                   case "form":
                     return (
-                      <AskUserQuestionCard key={elicitation.nonce} elicitation={elicitation} onResolve={onResolve} />
+                      <AskUserQuestionCard
+                        key={elicitation.nonce}
+                        elicitation={elicitation}
+                        canDecide={allowed}
+                        onResolve={onResolve}
+                      />
                     );
                   case "url":
                     return (
-                      <UrlElicitationCard
-                        key={elicitation.nonce}
-                        elicitation={elicitation}
-                        stale={!ctx.snapshotSeen}
-                        onResolve={onResolve}
-                      />
+                      <fieldset key={elicitation.nonce} className="contents" disabled={!allowed}>
+                        <UrlElicitationCard
+                          elicitation={elicitation}
+                          stale={!ctx.snapshotSeen || !allowed}
+                          onResolve={onResolve}
+                        />
+                      </fieldset>
                     );
                 }
               })}
@@ -568,7 +590,7 @@ function AcpChrome({
                   agent={agentName(state.agent ?? acpAgent)}
                   restartFailure={state.restartFailure}
                   canRestart={!!view.canRestartAgent}
-                  canSend={!view.serverReadOnly && !serverDown}
+                  canSend={!view.serverReadOnly && !serverDown && status === "open" && canSubmitPromptIntent(state)}
                 />
               )}
             </div>
@@ -594,6 +616,7 @@ function AcpChrome({
             <ComposerDock
               view={view}
               ctx={ctx}
+              canDecide={canDecide}
               primerPrefill={primerPrefill}
               setPrimerPrefill={setPrimerPrefill}
               collapsible={composerCollapsible}
@@ -619,6 +642,7 @@ function AcpChrome({
 function ComposerDock({
   view,
   ctx,
+  canDecide,
   primerPrefill,
   setPrimerPrefill,
   collapsible,
@@ -634,6 +658,7 @@ function ComposerDock({
 }: {
   view: Props;
   ctx: AcpContext;
+  canDecide: (nonce: string) => boolean;
   primerPrefill: Prefill;
   setPrimerPrefill: (prefill: Prefill) => void;
   collapsible: boolean;
@@ -673,6 +698,7 @@ function ComposerDock({
   const serverDown = useServerDown();
   const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
+  const canSubmit = !blockedReason && status === "open" && canSubmitPromptIntent(state);
   // The composer's Send is off for an unconfirmed Clear, so the other ways to send are off too.
   const clearPaused = ctx.queueClearState !== null && ctx.queueClearState !== "pending";
   // Keep planning hands the reply to the composer, opening it first when a phone has it folded away. It expands
@@ -694,7 +720,7 @@ function ComposerDock({
         autoResume={view.rateLimitAutoResume}
         failoverTo={view.rateLimitFailoverTo}
         poolExhausted={view.rateLimitPoolExhausted}
-        retriesExhausted={state.rateLimitRetriesExhausted}
+        retriesExhausted={state.rateLimitRetriesExhausted === true}
         settingsHref={view.settingsHref ?? null}
         onPrefill={(text) => setPrimerPrefill({ id: `rate-limit-recovery-${Date.now()}`, text })}
       />
@@ -713,7 +739,7 @@ function ComposerDock({
           online: status === "open",
           anyPending: state.queuedPrompts.some((q) => q.pending && !q.waiting),
           waitingFor: startingAgent,
-          rateLimitParked: state.rateLimitParked,
+          rateLimitParked: state.rateLimitParked === true,
           rateLimit: state.rateLimit,
           rateLimitAutoResume: view.rateLimitAutoResume,
           workerDown,
@@ -737,7 +763,7 @@ function ComposerDock({
         {...scheduled}
         turnActive={state.turnActive}
         readOnly={!!blockedReason}
-        rateLimitParked={state.rateLimitParked}
+        rateLimitParked={state.rateLimitParked === true}
         sendingPaused={clearPaused}
       />
 
@@ -745,9 +771,7 @@ function ComposerDock({
         rejected={state.rejectedPrompts}
         onRetry={ctx.retryRejectedPrompt}
         onDismiss={ctx.dismissRejectedPrompt}
-        disabled={
-          state.workerRestarting || state.workerStopped || Boolean(state.startupError) || Boolean(state.integrationLost)
-        }
+        disabled={!canSubmit || clearPaused || Boolean(state.integrationLost)}
       />
 
       <SessionNoticesStrip notices={visibleSessionNotices(state)} onDismiss={ctx.dismissSessionNotice} />
@@ -769,7 +793,7 @@ function ComposerDock({
         onDismiss={ctx.dismissPrimer}
       />
 
-      {!blockedReason && !clearPaused && (
+      {canSubmit && !clearPaused && (
         <CompactionReminderBanner
           state={state}
           onCompact={() => ctx.sendPrompt("/compact")}
@@ -791,7 +815,7 @@ function ComposerDock({
                 ? "This dashboard is read-only, so it cannot send a command."
                 : clearPaused
                   ? "Clear is unconfirmed. Sending is paused."
-                  : blockedReason
+                  : (blockedReason ?? (canSubmit ? null : "Wait for the agent to accept input before using voice."))
           }
           onSend={(text) => {
             // The banner on screen belongs to an earlier send, so a refusal of this one
@@ -806,6 +830,7 @@ function ComposerDock({
       {collapsible && (
         <NeedsYouBar
           ctx={ctx}
+          canDecide={canDecide}
           onKeepPlanning={focusComposer}
           onEmptied={() =>
             document.querySelector<HTMLElement>(`[aria-controls="conversation-composer-${sessionId}"]`)?.focus()
@@ -852,7 +877,16 @@ function ComposerDock({
             unansweredPromptId: unansweredPromptId(state),
           }}
           availableCommands={state.availableCommands}
-          connected={status === "open" && !state.workerStopped && !state.workerRestarting}
+          connected={status === "open" && nativeInputAvailable(state)}
+          canCancelHostIntent={
+            status === "open" &&
+            state.nativeSnapshotSeq != null &&
+            state.connectionUnavailable === null &&
+            state.hostPromptIntent != null
+          }
+          canForceEndTurn={ctx.canForceEndTurn}
+          stopTurn={ctx.stopTurn}
+          canSubmit={canSubmit}
           turnActive={state.turnActive}
           enqueuePrompt={ctx.sendPrompt}
           queueClearState={ctx.queueClearState}

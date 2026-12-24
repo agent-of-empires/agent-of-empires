@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::EventStore;
+use crate::acp::event_sender::EventMetadata;
 use crate::acp::state::Event;
 use crate::acp::transcript::{TranscriptGrouping, TranscriptModel, TRANSCRIPT_FOLD_VERSION};
 
@@ -58,7 +59,7 @@ struct Stored {
     g: Option<serde_json::Value>,
 }
 
-pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
+pub fn ensure_schema(conn: &Connection) -> Result<()> {
     let has_column: bool = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('acp_events') WHERE name = 'transcript_grouping'",
@@ -206,8 +207,14 @@ fn restart_model(conn: &Connection, session_id: &str, seq: u64) -> Result<Option
 
 /// Stores the state `event` leaves at `seq` where it changes, or on a prompt.
 /// A failed write marks the row unknown; the event fails only when that fails too.
-pub(super) fn record(conn: &Connection, session_id: &str, seq: u64, event: &Event) -> Result<()> {
-    let Err(e) = write(conn, session_id, seq, event) else {
+pub(super) fn record(
+    conn: &Connection,
+    session_id: &str,
+    seq: u64,
+    event: &Event,
+    metadata: &EventMetadata,
+) -> Result<()> {
+    let Err(e) = write(conn, session_id, seq, event, metadata) else {
         return Ok(());
     };
     conn.execute(
@@ -221,7 +228,13 @@ pub(super) fn record(conn: &Connection, session_id: &str, seq: u64, event: &Even
     Ok(())
 }
 
-fn write(conn: &Connection, session_id: &str, seq: u64, event: &Event) -> Result<()> {
+fn write(
+    conn: &Connection,
+    session_id: &str,
+    seq: u64,
+    event: &Event,
+    metadata: &EventMetadata,
+) -> Result<()> {
     let previous = newest_before(conn, session_id, seq)?;
     let mut model = match &previous {
         Some(previous) => TranscriptModel::from_grouping(previous.clone(), seq - 1),
@@ -232,7 +245,7 @@ fn write(conn: &Connection, session_id: &str, seq: u64, event: &Event) -> Result
         },
         None => return Ok(()),
     };
-    model.observe_prior(seq, event);
+    model.observe_prior(seq, event, metadata);
     let grouping = model.grouping();
     if previous.as_ref() == Some(&grouping) && !is_prompt(event) {
         return Ok(());
@@ -561,34 +574,56 @@ mod tests {
     fn record_more(store: &EventStore, log: &mut Vec<Event>, more: &[Event]) {
         for event in more {
             log.push(event.clone());
-            store.record(SESSION, log.len() as u64, event).unwrap();
+            store
+                .record(
+                    SESSION,
+                    log.len() as u64,
+                    event,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
         }
     }
 
     fn recorded_seqs(store: &EventStore) -> Vec<u64> {
         store
             .replay_from(SESSION, 0)
+            .unwrap()
             .into_iter()
-            .map(|(seq, _)| seq)
+            .map(|stored| stored.seq)
             .collect()
     }
 
     fn record_log(store: &EventStore, log: &[Event]) {
         for (seq, event) in (1..).zip(log) {
-            store.record(SESSION, seq, event).unwrap();
+            store
+                .record(
+                    SESSION,
+                    seq,
+                    event,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
         }
     }
 
-    fn grouping_after(log: &[(u64, Event)], lowest: u64) -> TranscriptGrouping {
+    fn grouping_after(log: &[super::super::StoredEvent], lowest: u64) -> TranscriptGrouping {
         let mut model = TranscriptModel::new();
-        for (seq, event) in log.iter().filter(|(seq, _)| *seq < lowest) {
-            model.observe_prior(*seq, event);
+        for stored in log.iter().filter(|row| row.seq < lowest) {
+            model.observe_prior(stored.seq, &stored.event, &stored.metadata);
         }
         model.grouping()
     }
 
-    fn numbered(log: &[Event]) -> Vec<(u64, Event)> {
-        (1..).zip(log.iter().cloned()).collect()
+    fn numbered(log: &[Event]) -> Vec<super::super::StoredEvent> {
+        (1..)
+            .zip(log.iter().cloned())
+            .map(|(seq, event)| super::super::StoredEvent {
+                seq,
+                event: std::sync::Arc::new(event),
+                metadata: EventMetadata::history(),
+            })
+            .collect()
     }
 
     fn stored_values(store: &EventStore) -> Vec<(u64, String)> {
@@ -671,10 +706,10 @@ mod tests {
 
         let mut expected = Vec::new();
         let mut previous = TranscriptModel::new().grouping();
-        for (seq, event) in &numbered {
-            let state = grouping_after(&numbered, seq + 1);
-            if *seq == 1 || is_prompt(event) || state != previous {
-                expected.push((*seq, stored_json(&state)));
+        for stored in &numbered {
+            let state = grouping_after(&numbered, stored.seq + 1);
+            if stored.seq == 1 || is_prompt(&stored.event) || state != previous {
+                expected.push((stored.seq, stored_json(&state)));
             }
             previous = state;
         }
@@ -740,6 +775,8 @@ mod tests {
         }
         let assigned = Event::AcpSessionAssigned {
             acp_session_id: "native".into(),
+            connection_ready: false,
+            native_subject: None,
         };
         let store = EventStore::temporary_for_test(0).unwrap();
         record_log(
@@ -815,17 +852,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = [prompt("go"), message("a", Some("m-1"))];
 
-        let full = EventStore::open(&dir.path().join("full.db"), 0).unwrap();
+        let full = EventStore::open(&dir.path().join("full.db"), 0, Default::default()).unwrap();
         record_log(&full, &log);
         assert_eq!(stored_seqs(&full), [1, 2]);
 
-        let capped = EventStore::open(&dir.path().join("capped.db"), 100).unwrap();
+        let capped =
+            EventStore::open(&dir.path().join("capped.db"), 100, Default::default()).unwrap();
         record_log(&capped, &log);
         assert_eq!(stored_seqs(&capped), Vec::<u64>::new());
         assert_eq!(capped.transcript_grouping_before(SESSION, 3), None);
 
         drop(full);
-        let reopened = EventStore::open(&dir.path().join("full.db"), 100).unwrap();
+        let reopened =
+            EventStore::open(&dir.path().join("full.db"), 100, Default::default()).unwrap();
         assert_eq!(stored_seqs(&reopened), Vec::<u64>::new());
         assert_eq!(reopened.transcript_grouping_before(SESSION, 3), None);
     }
@@ -960,13 +999,25 @@ mod tests {
     #[test]
     fn a_failed_state_write_marks_the_row_unknown_and_a_later_prompt_restarts_the_index() {
         let store = EventStore::temporary_for_test(0).unwrap();
-        store.record(SESSION, 1, &prompt("go")).unwrap();
+        store
+            .record(
+                SESSION,
+                1,
+                &prompt("go"),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
         fail_updates(
             &store,
             r#"WHEN NEW.transcript_grouping NOT LIKE '%"g":null%'"#,
         );
         store
-            .record(SESSION, 2, &message("a", Some("m-1")))
+            .record(
+                SESSION,
+                2,
+                &message("a", Some("m-1")),
+                &EventMetadata::history(),
+            )
             .unwrap();
 
         assert_eq!(recorded_seqs(&store), [1, 2]);
@@ -981,7 +1032,14 @@ mod tests {
             .hold_writer()
             .execute_batch("DROP TRIGGER fail_grouping_write")
             .unwrap();
-        store.record(SESSION, 3, &prompt("two")).unwrap();
+        store
+            .record(
+                SESSION,
+                3,
+                &prompt("two"),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
         let log = [prompt("go"), message("a", Some("m-1")), prompt("two")];
         assert_eq!(
             store.transcript_grouping_before(SESSION, 4),
@@ -992,11 +1050,23 @@ mod tests {
     #[test]
     fn an_event_is_not_stored_when_its_state_cannot_be_marked_unknown() {
         let store = EventStore::temporary_for_test(0).unwrap();
-        store.record(SESSION, 1, &prompt("go")).unwrap();
+        store
+            .record(
+                SESSION,
+                1,
+                &prompt("go"),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
         let after_prompt = grouping_after(&numbered(&[prompt("go")]), 2);
         fail_updates(&store, "");
 
-        let result = store.record(SESSION, 2, &message("a", Some("m-1")));
+        let result = store.record(
+            SESSION,
+            2,
+            &message("a", Some("m-1")),
+            &EventMetadata::history(),
+        );
 
         assert!(result.is_err(), "the event was recorded without its state");
         assert_eq!(recorded_seqs(&store), [1]);
@@ -1026,7 +1096,14 @@ mod tests {
         let store = store_with_a_stateful_progress_row();
         fail_updates(&store, "WHEN NEW.transcript_grouping IS NOT NULL");
 
-        store.record(SESSION, 4, &progress("run", 2)).unwrap();
+        store
+            .record(
+                SESSION,
+                4,
+                &progress("run", 2),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
 
         assert_eq!(recorded_seqs(&store), [1, 2, 4]);
         assert_eq!(stored_seqs(&store), Vec::<u64>::new());
@@ -1227,7 +1304,7 @@ mod tests {
         for case in cases {
             let store = EventStore::temporary_for_test(0).unwrap();
             record_log(&store, &case.log);
-            let retained = store.replay_from(SESSION, 0);
+            let retained = store.replay_from(SESSION, 0).unwrap();
             let runs: std::collections::HashSet<_> = case
                 .log
                 .iter()
@@ -1238,7 +1315,7 @@ mod tests {
                 .collect();
             let progress_rows = retained
                 .iter()
-                .filter(|(_, event)| matches!(event, Event::WorkflowRunProgress { .. }))
+                .filter(|row| matches!(row.event.as_ref(), Event::WorkflowRunProgress { .. }))
                 .count();
             assert_eq!(progress_rows, runs.len(), "{}: replaced rows", case.name);
             for lowest in 2..=case.log.len() as u64 + 1 {

@@ -16,6 +16,7 @@ async function openGoneSession(page: Page, { readOnly = false, line = RECREATE_L
     title: TITLE,
     about: readOnly ? { read_only: true } : {},
     workerState: "absent",
+    nativeAvailable: false,
     acpSessionId: "acp-1",
     sessionFields: {
       is_sandboxed: true,

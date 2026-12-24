@@ -1323,6 +1323,7 @@ mod tests {
                 &session,
                 1,
                 &crate::acp::Event::ApprovalRequested { approval },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         state.acp_supervisor.hydrate_seqs([(session.clone(), 1)]);
@@ -1361,6 +1362,7 @@ mod tests {
                     nonce,
                     decision: crate::acp::ApprovalDecision::Allow,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         state.acp_supervisor.hydrate_seqs([(session.clone(), 2)]);

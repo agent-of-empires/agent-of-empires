@@ -3,9 +3,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use super::event_store::control::ControlCursor;
 use super::event_store::{last_replay_gap_end, CheckpointWrite, EventStore, StoredCheckpoint};
 use super::state::{AcpSessionId, AcpState, AgentName, Event, FOLD_VERSION};
+use super::state::{NativeControlFailure, NativeEventSubject, NativeSubjectEvent};
+use crate::acp::event_sender::EventMetadata;
 use crate::session::Status;
+use anyhow::Result;
 
 /// Folded events between periodic checkpoints, and the longest tail a hydrate
 /// replays after a checkpoint without writing a new one.
@@ -74,10 +78,22 @@ impl CheckpointGate {
     }
 }
 
+/// One slot for the historical fold and bounded, non-durable native facts.
+#[derive(Debug, Default)]
+struct SessionSlot {
+    cached: Option<ControlFold>,
+    control: Option<ControlCursor>,
+
+    native_scope: Option<crate::acp::state::NativeObservationScope>,
+    failed_availability: Option<(u64, NativeEventSubject)>,
+    failed_control: Option<(u64, NativeEventSubject)>,
+    original_responders: Option<crate::acp::acp_client::pending::WeakPendingResponders>,
+}
 /// Per-session slot.
 #[derive(Debug, Default)]
 struct Entry {
-    fold: Mutex<Option<ControlFold>>,
+    fold: Mutex<SessionSlot>,
+    retired: std::sync::atomic::AtomicBool,
     gate: CheckpointGate,
     /// Held while a transcript rung builds, so one builds at a time.
     rung_flight: Mutex<()>,
@@ -116,6 +132,50 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+#[derive(Default)]
+pub struct OriginalDecisions {
+    pub nonces: Vec<crate::acp::approvals::Nonce>,
+    pub approvals: Vec<crate::acp::approvals::Approval>,
+    pub elicitations: Vec<crate::acp::elicitations::Elicitation>,
+}
+
+impl OriginalDecisions {
+    pub fn apply(self, state: &mut AcpState) {
+        state.original_decision_nonces = self.nonces;
+        for approval in self.approvals {
+            if !state
+                .pending_approvals
+                .iter()
+                .any(|pending| pending.nonce == approval.nonce)
+            {
+                state.pending_approvals.push(approval);
+            }
+        }
+        for elicitation in self.elicitations {
+            if !state
+                .pending_elicitations
+                .iter()
+                .any(|pending| pending.nonce == elicitation.nonce)
+            {
+                state.pending_elicitations.push(elicitation);
+            }
+        }
+    }
+}
+
+fn lock_slot(slot: &Entry) -> std::sync::MutexGuard<'_, SessionSlot> {
+    match slot.fold.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            guard.control = None;
+            guard.cached = None;
+            slot.fold.clear_poison();
+            guard
+        }
+    }
+}
+
 impl ControlStateCache {
     pub fn new() -> Self {
         Self::default()
@@ -127,19 +187,221 @@ impl ControlStateCache {
         Arc::clone(map.entry(session_id.to_string()).or_default())
     }
 
+    /// Bind only from a checked, committed publication, never historical replay.
+    pub fn bind_original_responders(
+        &self,
+        session_id: &str,
+        responders: crate::acp::acp_client::pending::WeakPendingResponders,
+    ) {
+        let slot = self.slot(session_id);
+        let mut guard = lock_slot(&slot);
+        if !slot.retired.load(std::sync::atomic::Ordering::Acquire) {
+            guard.original_responders = Some(responders);
+        }
+    }
+
+    pub fn original_responders(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::acp::acp_client::pending::PendingResponders> {
+        let slot = self.slot(session_id);
+        let guard = lock_slot(&slot);
+        if slot.retired.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        guard.original_responders.as_ref()?.upgrade()
+    }
+
+    pub async fn original_decisions(
+        &self,
+        session_id: &str,
+        frontier: u64,
+    ) -> Result<OriginalDecisions> {
+        let mut decisions = self
+            .project_original_requests(
+                session_id,
+                frontier,
+                None,
+                |event, decisions: &mut OriginalDecisions| match event {
+                    Event::ApprovalRequested { approval } => {
+                        decisions.nonces.push(approval.nonce.clone());
+                        decisions.approvals.push(approval.clone());
+                    }
+                    Event::ElicitationRequested { elicitation } => {
+                        decisions.nonces.push(elicitation.nonce.clone());
+                        decisions.elicitations.push(elicitation.clone());
+                    }
+                    _ => unreachable!("checked the published request kind"),
+                },
+            )
+            .await?;
+        decisions.nonces.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(decisions)
+    }
+
+    pub async fn is_live_original_request(
+        &self,
+        session_id: &str,
+        frontier: u64,
+        event: &Arc<Event>,
+    ) -> Result<bool> {
+        self.project_original_requests(session_id, frontier, Some(event), |_, live| *live = true)
+            .await
+    }
+
+    async fn project_original_requests<T: Default + Send + 'static>(
+        &self,
+        session_id: &str,
+        frontier: u64,
+        event: Option<&Arc<Event>>,
+        project: impl Fn(&Event, &mut T) + Send + 'static,
+    ) -> Result<T> {
+        let Some(responders) = self.original_responders(session_id) else {
+            return Ok(T::default());
+        };
+        let slot = self.slot(session_id);
+        let publications: Vec<_> = {
+            let responders = responders.lock().await;
+            responders
+                .values()
+                .filter(|responder| responder.is_live())
+                .filter_map(|responder| responder.publication.as_ref())
+                .filter(|publication| {
+                    publication.is_original() && publication.published_at(frontier)
+                })
+                .filter(|publication| {
+                    event.is_none_or(|event| Arc::ptr_eq(publication.event(), event))
+                })
+                .map(Arc::clone)
+                .collect()
+        };
+        if publications.is_empty() {
+            return Ok(T::default());
+        }
+        let session_id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut output = T::default();
+            for publication in publications {
+                let _guard = loop {
+                    match publication.publication_guard() {
+                        Ok(guard) => break Some(guard),
+                        Err(error)
+                            if error.is::<crate::process::worker_registry::RegistryBusy>() =>
+                        {
+                            drop(crate::process::worker_registry::acquire_registry_lock(
+                                &session_id,
+                            )?);
+                        }
+                        Err(_) => break None,
+                    }
+                };
+                if _guard.is_none() {
+                    continue;
+                }
+                let nonce = match publication.event().as_ref() {
+                    Event::ApprovalRequested { approval } => &approval.nonce,
+                    Event::ElicitationRequested { elicitation } => &elicitation.nonce,
+                    _ => continue,
+                };
+                let map = responders.blocking_lock();
+                let still_bound = {
+                    let bound = lock_slot(&slot);
+                    !slot.retired.load(std::sync::atomic::Ordering::Acquire)
+                        && bound
+                            .original_responders
+                            .as_ref()
+                            .and_then(|current| current.upgrade())
+                            .is_some_and(|current| Arc::ptr_eq(&current, &responders))
+                };
+                if !still_bound
+                    || !map.get(nonce).is_some_and(|responder| {
+                        responder.is_live()
+                            && responder.publication.as_ref().is_some_and(|current| {
+                                Arc::ptr_eq(current, &publication) && current.published_at(frontier)
+                            })
+                    })
+                {
+                    continue;
+                }
+                project(publication.event().as_ref(), &mut output);
+            }
+            Ok(output)
+        })
+        .await?
+    }
+
+    pub fn with_control<T>(
+        &self,
+        session_id: &str,
+        operation: impl FnOnce(&mut Option<ControlCursor>) -> T,
+    ) -> T {
+        loop {
+            let slot = self.slot(session_id);
+            let mut guard = lock_slot(&slot);
+            if slot.retired.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            return operation(&mut guard.control);
+        }
+    }
+
+    /// Hold one observed frontier through mutation; contention stays unknown.
+    pub fn with_frontier<T>(
+        &self,
+        session_id: &str,
+        frontier: u64,
+        operation: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let slot = self.sessions.try_lock().ok()?.get(session_id).cloned()?;
+        let guard = slot.fold.try_lock().ok()?;
+        if slot.retired.load(std::sync::atomic::Ordering::Acquire)
+            || guard.cached.as_ref()?.last_seq != frontier
+            || guard
+                .failed_availability
+                .as_ref()
+                .is_some_and(|(seq, _)| *seq > frontier)
+            || guard
+                .failed_control
+                .as_ref()
+                .is_some_and(|(seq, _)| *seq > frontier)
+        {
+            return None;
+        }
+        Some(operation())
+    }
+
     /// Fold `event` into the session's cached state, if it has one. Returns the
     /// sidebar status right after this event, so the caller can carry it with
     /// the frame instead of a later reader finding the fold already ahead.
-    pub fn apply_if_cached(&self, session_id: &str, seq: u64, event: &Event) -> Option<Status> {
+    pub fn apply_if_cached(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        metadata: &EventMetadata,
+    ) -> Option<Status> {
         let slot = self.slot(session_id);
-        let mut guard = lock(&slot.fold);
-        let cached = guard.as_mut()?;
+        let mut guard = lock_slot(&slot);
+        // A profile/incarnation scope alone is not a connection verdict. Keep
+        // each historical sidebar edge unless actual native facts need projection.
+        let conditional_native = guard.failed_availability.is_some()
+            || guard.failed_control.is_some()
+            || guard.cached.as_ref().is_some_and(|cached| {
+                cached.state.native_availability.is_some()
+                    || cached.state.connection_unavailable.is_some()
+            });
+        let cached = guard.cached.as_mut()?;
         if seq == cached.last_seq {
             // Exact repeat of the seq we already folded: a benign publish
             // retry (the store reports these as primary-key collisions).
             return None;
         }
-        if seq != cached.last_seq + 1 || cached.state.apply_event(seq, event.clone()).is_err() {
+        if seq != cached.last_seq + 1
+            || cached
+                .state
+                .apply_scoped_event(seq, event, metadata)
+                .is_err()
+        {
             tracing::debug!(
                 target: "acp.control_fold",
                 session = %session_id,
@@ -147,20 +409,40 @@ impl ControlStateCache {
                 seq,
                 "dropped a control fold that no longer follows the log"
             );
-            *guard = None;
+            guard.cached = None;
             return None;
         }
         cached.last_seq = seq;
         cached.checkpoint_due |= matches!(event, Event::Stopped { .. })
             || seq - cached.checkpointed_seq >= CHECKPOINT_INTERVAL;
-        Some(cached.state.sidebar_status())
+
+        (!conditional_native).then(|| cached.state.sidebar_status())
+    }
+
+    /// The cached fold's sidebar status, or `None` if nothing is cached. Never
+    /// hydrates; callers that need a verdict hydrate through
+    /// `SessionService::fold_control_state` first.
+    pub fn sidebar_status(&self, session_id: &str) -> Option<crate::session::Status> {
+        let slot = self.slot(session_id);
+        let guard = lock_slot(&slot);
+        if guard.failed_availability.is_some()
+            || guard.failed_control.is_some()
+            || guard.cached.as_ref().is_some_and(|cached| {
+                cached.state.native_availability.is_some()
+                    || cached.state.connection_unavailable.is_some()
+            })
+        {
+            return None;
+        }
+        guard.cached.as_ref().map(|c| c.state.sidebar_status())
     }
 
     /// The session's fold as a checkpoint, if a turn ended or enough events
     /// folded since the last one.
     pub fn take_due_checkpoint(&self, session_id: &str) -> Option<DueCheckpoint> {
         let slot = self.slot(session_id);
-        let mut guard = lock(&slot.fold);
+        let mut session = lock_slot(&slot);
+        let guard = &mut session.cached;
         let cached = guard.as_mut().filter(|c| c.checkpoint_due)?;
         let state_json = cached
             .state
@@ -185,7 +467,8 @@ impl ControlStateCache {
     /// been replaced since it was taken.
     pub fn rearm_checkpoint(&self, session_id: &str, due: &DueCheckpoint) {
         let slot = self.slot(session_id);
-        let mut guard = lock(&slot.fold);
+        let mut session = lock_slot(&slot);
+        let guard = &mut session.cached;
         if let Some(cached) = guard
             .as_mut()
             .filter(|c| c.checkpointed_seq == due.last_seq)
@@ -193,15 +476,6 @@ impl ControlStateCache {
             cached.checkpoint_due = true;
             cached.checkpointed_seq = due.previous;
         }
-    }
-
-    /// The cached fold's sidebar status, or `None` if nothing is cached. Never
-    /// hydrates; callers that need a verdict hydrate through
-    /// `SessionService::fold_control_state` first.
-    pub fn sidebar_status(&self, session_id: &str) -> Option<crate::session::Status> {
-        let slot = self.slot(session_id);
-        let guard = lock(&slot.fold);
-        guard.as_ref().map(|c| c.state.sidebar_status())
     }
 
     /// Record the launch failure `event` reports, or retire it once the launch starts. A bare
@@ -281,7 +555,13 @@ impl ControlStateCache {
     /// must not erase.
     pub fn invalidate_fold(&self, session_id: &str) {
         let slot = lock(&self.sessions).remove(session_id);
-        let had = slot.inspect(|slot| slot.gate.close()).is_some();
+        let had = slot
+            .inspect(|slot| {
+                slot.retired
+                    .store(true, std::sync::atomic::Ordering::Release);
+                slot.gate.close();
+            })
+            .is_some();
         tracing::debug!(
             target: "acp.control_fold",
             session = %session_id,
@@ -326,7 +606,7 @@ impl ControlStateCache {
 
     /// Test-only shorthand for the common case: the fold, without the read verdict.
     #[cfg(test)]
-    pub(crate) fn get_or_hydrate(
+    pub fn test_hydrate(
         &self,
         session_id: &str,
         hydrate: impl FnOnce(&CheckpointGate) -> ControlFold,
@@ -344,7 +624,8 @@ impl ControlStateCache {
         hydrate: impl FnOnce(&CheckpointGate) -> ControlFold,
     ) -> (ControlFold, Option<u64>, bool) {
         let slot = self.slot(session_id);
-        let mut guard = lock(&slot.fold);
+        let mut session = lock_slot(&slot);
+        let guard = &mut session.cached;
         let cached = match guard.as_ref() {
             Some(cached) => cached.clone(),
             None => {
@@ -370,7 +651,7 @@ impl ControlStateCache {
         session_id: &str,
         agent: AgentName,
         model: Option<String>,
-    ) -> rusqlite::Result<ControlFold> {
+    ) -> Result<ControlFold> {
         let slot = self.slot(session_id);
         let _flight = lock(&slot.seed_flight);
         // Taken before the read, so a log cleared meanwhile is not checkpointed.
@@ -381,8 +662,8 @@ impl ControlStateCache {
 
     /// Hold the session's checkpoint gate until the returned sender is sent to
     /// or dropped, so a fold stops at its checkpoint write after reading the log.
-    #[cfg(test)]
-    pub(crate) fn test_hold_gate(&self, session_id: &str) -> std::sync::mpsc::Sender<()> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_hold_gate(&self, session_id: &str) -> std::sync::mpsc::Sender<()> {
         let gate = self.slot(session_id).gate.clone();
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -410,14 +691,235 @@ impl ControlStateCache {
         super::transcript_rung::build(store, session_id, &slot.gate)
     }
 
+    /// An append failure is not durable history. Retain only its original,
+    /// bounded semantics, scoped just like a live native observation.
+    pub fn record_failed_observation(
+        &self,
+        session_id: &str,
+        seq: u64,
+        subject: Option<NativeEventSubject>,
+    ) {
+        let slot = self.slot(session_id);
+        let mut guard = lock_slot(&slot);
+        if guard
+            .cached
+            .as_ref()
+            .is_some_and(|cached| cached.last_seq >= seq)
+        {
+            return;
+        }
+        guard.cached = None;
+        let Some(subject) = subject else { return };
+        let target = match subject.kind {
+            NativeSubjectEvent::ChannelReady
+            | NativeSubjectEvent::ChannelUnavailable(_)
+            | NativeSubjectEvent::AdmissionRefusal(_) => &mut guard.failed_availability,
+            NativeSubjectEvent::PromptDiagnostic
+            | NativeSubjectEvent::StartupDiagnostic
+            | NativeSubjectEvent::TurnEnded => &mut guard.failed_control,
+            NativeSubjectEvent::BindingObserved | NativeSubjectEvent::RuntimeObservation => return,
+        };
+        if target.is_none_or(|(previous, _)| previous < seq) {
+            *target = Some((seq, subject));
+        }
+    }
+
+    /// The session's control state, running `hydrate` on a miss.
+    pub fn get_or_hydrate(
+        &self,
+        session_id: &str,
+        hydrate: impl FnOnce() -> Result<(AcpState, u64)>,
+    ) -> Result<AcpState> {
+        let slot = self.slot(session_id);
+        let mut guard = lock_slot(&slot);
+        if let Some(cached) = guard.cached.as_ref() {
+            return Ok(cached.state.clone());
+        }
+        let (state, last_seq) = hydrate()?;
+        guard.cached = Some(ControlFold {
+            state: state.clone(),
+            last_seq,
+            ..ControlFold::default()
+        });
+        Ok(state)
+    }
+
+    /// Bounded qualifiers only: preflight does not clone warm control payloads.
+    pub fn native_metadata(
+        &self,
+        session_id: &str,
+    ) -> Option<(Option<(u64, NativeEventSubject)>, u64)> {
+        let slot = self.slot(session_id);
+        let guard = lock_slot(&slot);
+        guard.cached.as_ref().map(|cached| {
+            (
+                cached.state.native_availability,
+                cached.state.native_control_seq,
+            )
+        })
+    }
+
+    pub fn native_projection(
+        &self,
+        session_id: &str,
+        mut historical: Option<(u64, NativeEventSubject)>,
+        mut control_seq: u64,
+        identity: Option<(String, crate::time::Timestamp, u64)>,
+        current: Option<crate::acp::state::CurrentNativeAvailability>,
+    ) -> Result<
+        (
+            crate::acp::state::NativeAvailabilityProjection,
+            Option<crate::acp::establishment::EstablishmentRevision>,
+        ),
+        crate::acp::state::NativeObservationWait,
+    > {
+        let slot = self.slot(session_id);
+        let scope = identity.and_then(|(profile, created_at, generation)| {
+            let storage = crate::session::Storage::open_reference(&profile).ok()?;
+            let context = crate::acp::state::NativeEventContext::capture_identity(
+                session_id, created_at, generation, &storage,
+            )
+            .ok()?;
+            let mut guard = lock_slot(&slot);
+            if let Some(scope) = guard
+                .native_scope
+                .as_ref()
+                .filter(|scope| scope.context == context)
+            {
+                return Some(scope.clone());
+            }
+            let scope = crate::acp::state::NativeObservationScope {
+                context,
+                choice: None,
+                fence: crate::session::NativeInputFence::capture_route(
+                    storage.profile(),
+                    session_id,
+                    created_at,
+                    generation,
+                    false,
+                    Some(storage.bound_profile_identity().ok()?),
+                )
+                .ok()?,
+            };
+            guard.native_scope = Some(scope.clone());
+            Some(scope)
+        });
+        let Some(scope) = scope else {
+            return Ok(Default::default());
+        };
+        let scope = current
+            .as_ref()
+            .filter(|current| current.scope.context == scope.context)
+            .map_or(scope, |current| current.scope.clone());
+        let (_native_guard, (selected, establishment_revision)) =
+            match scope.fence.lock_observation_project(
+                |row, storage| {
+                    let selected = scope
+                        .choice
+                        .as_ref()
+                        .is_some_and(|choice| choice.matches(row));
+                    let expected = if row.require_resolved_acp_selection().is_err() {
+                        Some(
+                            crate::acp::establishment::EstablishmentExpected::capture(
+                                row, storage,
+                            )?
+                            .revision()?,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok((selected, expected))
+                },
+                true,
+            ) {
+                Ok(Some(observation)) => observation,
+                Ok(None) => return Err(crate::acp::state::NativeObservationWait::native(&scope)),
+                Err(_) => return Ok(Default::default()),
+            };
+        let context = Some(scope.context);
+        let current = match current {
+            Some(mut current) if Some(current.scope.context) == context => {
+                let valid =
+                    current.refresh(session_id, selected)? && current.qualify_owner(session_id)?;
+                valid.then_some(current)
+            }
+            _ => None,
+        };
+        let (cached_availability, cached_control_seq, failed_availability, failed_control) = {
+            let guard = lock_slot(&slot);
+            (
+                guard
+                    .cached
+                    .as_ref()
+                    .and_then(|cached| cached.state.native_availability),
+                guard
+                    .cached
+                    .as_ref()
+                    .map_or(0, |cached| cached.state.native_control_seq),
+                guard.failed_availability,
+                guard.failed_control,
+            )
+        };
+        control_seq = control_seq.max(cached_control_seq);
+        for observed in [cached_availability, failed_availability]
+            .into_iter()
+            .flatten()
+        {
+            if historical.is_none_or(|(previous, _)| observed.0 > previous) {
+                historical = Some(observed);
+            }
+        }
+        let historical_owner_current = historical.is_some_and(|(_, subject)| {
+            if Some(subject.context) != context {
+                return false;
+            }
+            match subject.kind {
+                NativeSubjectEvent::ChannelUnavailable(_)
+                | NativeSubjectEvent::AdmissionRefusal(_) => {
+                    subject.unavailability_still_applies(session_id)
+                }
+                _ => subject.owner_is_current(session_id),
+            }
+        });
+        let refusal = if context.is_some() && current.is_none() {
+            crate::process::worker_registry::control_admission(session_id).err()
+        } else {
+            None
+        };
+        let mut projection = crate::acp::state::NativeAvailabilityProjection::resolve(
+            historical,
+            context,
+            current.as_ref(),
+            historical_owner_current,
+            refusal,
+        );
+        projection.control_failure = failed_control
+            .filter(|(seq, subject)| {
+                *seq > control_seq
+                    && Some(subject.context) == context
+                    && (current
+                        .as_ref()
+                        .is_some_and(|current| current.owner == subject.owner)
+                        || subject.owner_is_current(session_id))
+            })
+            .and_then(|(seq, subject)| match subject.kind {
+                NativeSubjectEvent::PromptDiagnostic | NativeSubjectEvent::TurnEnded => {
+                    Some((seq, NativeControlFailure::Prompt))
+                }
+                NativeSubjectEvent::StartupDiagnostic => Some((seq, NativeControlFailure::Startup)),
+                _ => None,
+            });
+        Ok((projection, establishment_revision))
+    }
+
     /// Whether the session has a hydrated fold, with no locking beyond the
     /// check itself. Lets a caller that can hydrate on demand (the live
     /// listener, via `SessionService::fold_control_state`) skip that work on
     /// every event and only pay for it on a cold session.
     pub fn is_hydrated(&self, session_id: &str) -> bool {
         let slot = self.slot(session_id);
-        let guard = lock(&slot.fold);
-        guard.is_some()
+        let guard = lock_slot(&slot);
+        guard.cached.is_some()
     }
 }
 
@@ -434,13 +936,13 @@ pub fn checkpoint_through(
     store: &EventStore,
     session_id: &str,
     through: u64,
-) -> Option<(AcpState, u64, Vec<(u64, Event)>)> {
+) -> Option<(AcpState, u64, Vec<super::event_store::StoredEvent>)> {
     let stored = store
         .load_checkpoint(session_id)
         .filter(|stored| stored.last_seq <= through)?;
     let state = parse_checkpoint(&stored)?;
     let tail = store
-        .try_replay_through(session_id, stored.last_seq, through)
+        .replay_through(session_id, stored.last_seq, through)
         .inspect_err(|e| {
             tracing::warn!(target: "acp.control_fold", session = %session_id, "read a checkpoint's tail: {e}");
         })
@@ -508,7 +1010,7 @@ fn try_fold_cold(
     agent: AgentName,
     model: Option<String>,
     mark: Option<u64>,
-) -> rusqlite::Result<ColdFold> {
+) -> Result<ColdFold> {
     let restored = store.load_checkpoint(session_id).and_then(|stored| {
         let state = parse_checkpoint(&stored);
         if state.is_none() {
@@ -526,9 +1028,20 @@ fn try_fold_cold(
         )
     };
     let since = restored.as_ref().map_or(0, |(_, seq)| *seq);
-    let (head, switched_to) = store.try_head_and_last_switch(session_id, since)?;
+    let (head, switched_to, autonomous) = store.try_head_and_last_switch(session_id, since)?;
+    let fold = |state, since| -> Result<ColdFold> {
+        let mut cold = fold_pages(store, session_id, state, since, head, mark)?;
+        if let Some(fact) = &autonomous {
+            fact.restore_state(&mut cold.state);
+            cold.last_seq = cold.last_seq.max(cold.state.last_seq);
+            if mark == Some(head) {
+                cold.at_mark = Some(cold.state.sidebar_status());
+            }
+        }
+        Ok(cold)
+    };
     let Some((state, since)) = restored else {
-        return fold_pages(store, session_id, fresh(), 0, head, mark);
+        return fold(fresh(), 0);
     };
     // Agent switches are logged, so a fold whose tail does not end on the
     // Instance's agent disagrees with it: replay in full.
@@ -536,7 +1049,7 @@ fn try_fold_cold(
     // After a prune only pinned rows survive at or below the checkpoint.
     let pruned = || since > 0 && store.pruned_past(session_id, since);
     if !(since > head || agent_disagrees || since < head && pruned()) {
-        let cold = fold_pages(store, session_id, state, since, head, mark)?;
+        let cold = fold(state, since)?;
         // Checked after the tail read, so a prune racing it is caught.
         if !(cold.last_seq > since && pruned()) {
             return Ok(cold);
@@ -544,7 +1057,7 @@ fn try_fold_cold(
     }
     tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = since, head, agent_disagrees, "dropped a control checkpoint the log does not continue");
     // A partial read neither replaces nor trusts the checkpoint.
-    let cold = fold_pages(store, session_id, fresh(), 0, head, mark)?;
+    let cold = fold(fresh(), 0)?;
     store.delete_checkpoint(session_id);
     Ok(cold)
 }
@@ -558,7 +1071,7 @@ fn fold_pages(
     since: u64,
     head: u64,
     mark: Option<u64>,
-) -> rusqlite::Result<ColdFold> {
+) -> Result<ColdFold> {
     let from_checkpoint = since > 0;
     // A checkpoint may itself summarize a replay with a gap.
     let mut replay_boundary = from_checkpoint.then(|| since.saturating_add(1));
@@ -573,9 +1086,10 @@ fn fold_pages(
         let through = head.min(after + CHECKPOINT_INTERVAL);
         // Like a live fold, an event that does not apply is skipped, and gaps
         // left by retention or undecodable rows are expected.
-        let events = store.try_replay_through(session_id, after, through)?;
+        let events = store.replay_through(session_id, after, through)?;
         replay_boundary = last_replay_gap_end(last_seq, &events).or(replay_boundary);
-        for (seq, event) in events {
+        for stored in events {
+            let seq = stored.seq;
             match mark {
                 Some(at) if seq <= at => reached_mark = true,
                 Some(_) if reached_mark && at_mark.is_none() => {
@@ -583,7 +1097,7 @@ fn fold_pages(
                 }
                 _ => {}
             }
-            let _ = state.apply_event(seq, event);
+            let _ = state.apply_scoped_event(seq, &stored.event, &stored.metadata);
             last_seq = seq;
             replayed += 1;
         }
@@ -663,6 +1177,20 @@ fn checkpoint_cold(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn current() -> EventMetadata {
+        EventMetadata {
+            scope: crate::acp::event_sender::EventScope::SessionCurrent,
+            native_origin: Some(crate::acp::state::NativeEventOrigin {
+                context: serde_json::from_value(serde_json::to_value([0_u8; 32]).unwrap()).unwrap(),
+                generation: 1,
+                attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::from_u128(1)))
+                    .unwrap(),
+                producer: uuid::Uuid::from_u128(2),
+                owner: None,
+            }),
+            ..EventMetadata::history()
+        }
+    }
     use crate::acp::state::test_support::{chunk, comparable, prompt, stopped};
     use crate::acp::state::{AcpSessionId, AgentName};
 
@@ -704,8 +1232,8 @@ mod tests {
         for cap in [0, CAP] {
             let store = EventStore::temporary_for_test(cap).unwrap();
             let claude = || AgentName("claude".into());
-            store.record("s-1", 1, &prompt("go")).unwrap();
-            store.record("s-1", 2, &approval()).unwrap();
+            store.record("s-1", 1, &prompt("go"), &current()).unwrap();
+            store.record("s-1", 2, &approval(), &current()).unwrap();
             hydrate(
                 &store,
                 "s-1",
@@ -719,28 +1247,28 @@ mod tests {
                 nonce: crate::acp::approvals::Nonce("n-1".into()),
                 decision: crate::acp::approvals::ApprovalDecision::Allow,
             };
-            store.record("s-1", 3, &resolved).unwrap();
+            store.record("s-1", 3, &resolved, &current()).unwrap();
             let head = 3 + CAP as u64 + 5;
             for seq in 4..=head {
-                store.record("s-1", seq, &chunk("x")).unwrap();
+                store.record("s-1", seq, &chunk("x"), &current()).unwrap();
             }
             let mut retained = seed();
-            let log = store.replay_from("s-1", 0);
+            let log = store.replay_from("s-1", 0).unwrap();
             let log_rows = log.len() as u64;
-            for (seq, event) in log {
-                let _ = retained.apply_event(seq, event);
+            for stored in log {
+                let _ = retained.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
             }
             assert_ne!(retained.sidebar_status(), Status::Waiting, "cap {cap}");
 
             let (mut projected, since, tail) = checkpoint_through(&store, "s-1", head)
-                .unwrap_or_else(|| (seed(), 0, store.replay_through("s-1", 0, head)));
+                .unwrap_or_else(|| (seed(), 0, store.replay_through("s-1", 0, head).unwrap()));
             assert_eq!(
                 since,
                 if cap == 0 { 2 } else { 0 },
                 "cap {cap}: resumed from"
             );
-            for (seq, event) in tail {
-                let _ = projected.apply_event(seq, event);
+            for stored in tail {
+                let _ = projected.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
             }
             assert_eq!(
                 comparable(&projected),
@@ -783,7 +1311,7 @@ mod tests {
     fn a_failed_tail_read_neither_projects_nor_drops_the_checkpoint() {
         let store = EventStore::temporary_for_test(0).unwrap();
         let claude = || AgentName("claude".into());
-        store.record("s-1", 1, &prompt("go")).unwrap();
+        store.record("s-1", 1, &prompt("go"), &current()).unwrap();
         hydrate(
             &store,
             "s-1",
@@ -792,7 +1320,9 @@ mod tests {
             None,
             &CheckpointGate::default(),
         );
-        store.record("s-1", 2, &stopped("end_turn")).unwrap();
+        store
+            .record("s-1", 2, &stopped("end_turn"), &current())
+            .unwrap();
         store.test_fail_through_reads();
         assert!(checkpoint_through(&store, "s-1", 2).is_none());
 
@@ -820,7 +1350,7 @@ mod tests {
     fn a_failed_hydrate_is_not_cached() {
         let store = EventStore::temporary_for_test(0).unwrap();
         let claude = || AgentName("claude".into());
-        store.record("s-1", 1, &approval()).unwrap();
+        store.record("s-1", 1, &approval(), &current()).unwrap();
         let cache = ControlStateCache::new();
         let hydrate_once = || {
             cache.get_or_hydrate_checked("s-1", |gate| {
@@ -853,8 +1383,8 @@ mod tests {
         const CAP: usize = 20;
         let store = EventStore::temporary_for_test(CAP).unwrap();
         let claude = || AgentName("claude".into());
-        store.record("s-1", 1, &prompt("go")).unwrap();
-        store.record("s-1", 2, &approval()).unwrap();
+        store.record("s-1", 1, &prompt("go"), &current()).unwrap();
+        store.record("s-1", 2, &approval(), &current()).unwrap();
         hydrate(
             &store,
             "s-1",
@@ -865,7 +1395,7 @@ mod tests {
         );
         let head = 3 + CAP as u64 + 5;
         for seq in 3..=head {
-            store.record("s-1", seq, &chunk("x")).unwrap();
+            store.record("s-1", seq, &chunk("x"), &current()).unwrap();
         }
         assert!(store.pruned_past("s-1", 2));
         store.test_fail_through_reads();
@@ -890,16 +1420,16 @@ mod tests {
         let old_log = [prompt("go"), chunk("x"), prompt("again")];
         let new_log = [prompt("go"), chunk("x"), stopped("end_turn")];
         for (seq, event) in (1..).zip(old_log) {
-            store.record("s-1", seq, &event).unwrap();
+            store.record("s-1", seq, &event, &current()).unwrap();
         }
         let cache = ControlStateCache::new();
-        cache.get_or_hydrate("s-1", |gate| {
+        cache.test_hydrate("s-1", |gate| {
             let cold = fold_cold(&store, "s-1", claude(), None, None);
             // As `clear_session_events`, then session/load re-emitting history.
             store.delete_session("s-1");
             cache.forget("s-1");
             for (seq, event) in (1..).zip(new_log.clone()) {
-                store.record("s-1", seq, &event).unwrap();
+                store.record("s-1", seq, &event, &current()).unwrap();
             }
             checkpoint_cold(&store, "s-1", gate, cold).0
         });
@@ -908,12 +1438,12 @@ mod tests {
         let (ControlFold { state, .. }, _) = hydrate(&store, "s-1", claude(), None, None, &gate);
         let mut full = seed();
         for (seq, event) in (1..).zip(new_log) {
-            let _ = full.apply_event(seq, event);
+            let _ = full.apply_scoped_event(seq, &event, &current());
         }
         assert_eq!(comparable(&state), comparable(&full));
 
-        cache.get_or_hydrate("s-2", |_| ControlFold::default());
-        cache.apply_if_cached("s-2", 1, &stopped("end_turn"));
+        cache.test_hydrate("s-2", |_| ControlFold::default());
+        cache.apply_if_cached("s-2", 1, &stopped("end_turn"), &current());
         let due = cache.take_due_checkpoint("s-2").expect("turn ended");
         cache.forget("s-2");
         assert_eq!(
@@ -930,7 +1460,7 @@ mod tests {
         let store = EventStore::temporary_for_test(0).unwrap();
         let record = |event: fn(&str) -> Event| {
             for seq in 1..=CHECKPOINT_INTERVAL {
-                store.record("s-1", seq, &event("x")).unwrap();
+                store.record("s-1", seq, &event("x"), &current()).unwrap();
             }
         };
         let cache = ControlStateCache::new();
@@ -973,9 +1503,9 @@ mod tests {
             load_session: None,
             steering: true,
         };
-        store.record("s-1", 1, &caps).unwrap();
+        store.record("s-1", 1, &caps, &current()).unwrap();
         for seq in 2..=CHECKPOINT_INTERVAL + 1 {
-            store.record("s-1", seq, &prompt("go")).unwrap();
+            store.record("s-1", seq, &prompt("go"), &current()).unwrap();
         }
         let counted = |model: Option<String>| {
             let before = store.rows_read();
@@ -994,14 +1524,18 @@ mod tests {
         assert_eq!((last_seq, rows), (1001, 1001), "no checkpoint yet");
         assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 1001);
 
-        store.record("s-1", 1002, &stopped("end_turn")).unwrap();
-        store.record("s-1", 1003, &prompt("again")).unwrap();
+        store
+            .record("s-1", 1002, &stopped("end_turn"), &current())
+            .unwrap();
+        store
+            .record("s-1", 1003, &prompt("again"), &current())
+            .unwrap();
         let (state, last_seq, rows) = counted(None);
         assert_eq!((last_seq, rows), (1003, 2), "only the tail is read");
         assert!(state.steering && state.turn_active);
         let mut full = seed();
-        for (seq, event) in store.replay_from("s-1", 0) {
-            let _ = full.apply_event(seq, event);
+        for stored in store.replay_from("s-1", 0).unwrap() {
+            let _ = full.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
         }
         assert_eq!(comparable(&state), comparable(&full));
 
@@ -1044,7 +1578,7 @@ mod tests {
         // Deleting the log deletes its checkpoint, on either path.
         store.delete_session("s-1");
         assert!(store.load_checkpoint("s-1").is_none());
-        store.record("s-2", 1, &prompt("go")).unwrap();
+        store.record("s-2", 1, &prompt("go"), &current()).unwrap();
         hydrate(
             &store,
             "s-2",
@@ -1065,7 +1599,7 @@ mod tests {
     #[test]
     fn a_seed_whose_log_read_fails_is_an_error() {
         let store = EventStore::temporary_for_test(0).unwrap();
-        store.record("s-1", 1, &prompt("go")).unwrap();
+        store.record("s-1", 1, &prompt("go"), &current()).unwrap();
         let cache = ControlStateCache::new();
         store.test_set_unavailable(true);
         let seeded = cache.seed(&store, "s-1", AgentName("claude".into()), None);
@@ -1094,7 +1628,7 @@ mod tests {
                 0 => stopped("end_turn"),
                 _ => chunk("x"),
             };
-            store.record("s-1", seq, &event).unwrap();
+            store.record("s-1", seq, &event, &current()).unwrap();
         }
         let claude = || AgentName("claude".into());
         let seeded = ControlStateCache::new()
@@ -1115,8 +1649,8 @@ mod tests {
         let largest = store.largest_read();
 
         let mut full = seed();
-        for (seq, event) in store.replay_from("s-1", 0) {
-            let _ = full.apply_event(seq, event);
+        for stored in store.replay_from("s-1", 0).unwrap() {
+            let _ = full.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
         }
         for (name, fold) in [("seed", seeded), ("hydrate", hydrated)] {
             assert_eq!(fold.last_seq, head, "{name}");
@@ -1133,11 +1667,11 @@ mod tests {
     #[test]
     fn a_session_nothing_hydrated_stays_uncached() {
         let cache = ControlStateCache::new();
-        cache.apply_if_cached("s-1", 42, &prompt("go"));
+        cache.apply_if_cached("s-1", 42, &prompt("go"), &current());
         assert!(!cache.is_hydrated("s-1"));
 
         let mut hydrated = 0;
-        let (state, _) = cache.get_or_hydrate("s-1", |_| {
+        let (state, _) = cache.test_hydrate("s-1", |_| {
             hydrated += 1;
             ControlFold::default()
         });
@@ -1152,22 +1686,23 @@ mod tests {
         let mut hydrate_count = || {
             hydrates += 1;
         };
-        cache.get_or_hydrate("s-1", |_| {
+        cache.test_hydrate("s-1", |_| {
             hydrate_count();
             ControlFold::default()
         });
-        cache.apply_if_cached("s-1", 1, &prompt("go"));
-        let (state, _) = cache.get_or_hydrate("s-1", |_| {
+        cache.apply_if_cached("s-1", 1, &prompt("go"), &current());
+        let (state, _) = cache.test_hydrate("s-1", |_| {
             hydrate_count();
             ControlFold::default()
         });
         assert!(state.turn_active, "the live fold reached the reader");
 
         // A repeated seq is a publish retry and must not double-apply.
-        cache.apply_if_cached("s-1", 2, &approval());
-        cache.apply_if_cached("s-1", 2, &approval());
-        cache.apply_if_cached("s-1", 3, &stopped("end_turn"));
-        let (state, _) = cache.get_or_hydrate("s-1", |_| {
+        cache.apply_if_cached("s-1", 2, &approval(), &current());
+        cache.apply_if_cached("s-1", 2, &approval(), &current());
+        let stop = stopped("user_stopped");
+        cache.apply_if_cached("s-1", 3, &stop, &EventMetadata::host(&stop));
+        let (state, _) = cache.test_hydrate("s-1", |_| {
             hydrate_count();
             ControlFold::default()
         });
@@ -1179,31 +1714,144 @@ mod tests {
         cache.forget("s-1");
         assert!(!cache.is_hydrated("s-1"));
     }
+}
+#[cfg(test)]
+mod scoped_tests {
+    use super::*;
+    use crate::acp::establishment::NativeOperationCorrelation;
+    use crate::acp::event_sender::EventScope;
+    use crate::acp::protocol::AcpOperationMetadata;
+    use crate::acp::state::{AcpSessionId, AgentName};
 
-    /// Anything that does not continue the sequence evicts rather than folds.
+    fn seed() -> AcpState {
+        AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None)
+    }
+
+    fn operation(correlation: NativeOperationCorrelation) -> EventMetadata {
+        EventMetadata {
+            scope: EventScope::OperationCurrent,
+            operation: Some(AcpOperationMetadata {
+                correlation,
+                outcome: None,
+            }),
+            ..EventMetadata::history()
+        }
+    }
+
+    #[test]
+    fn cold_or_failed_hydration_never_creates_a_partial_fold() {
+        let current = NativeOperationCorrelation::new(None);
+        let cache = ControlStateCache::new();
+        assert_eq!(
+            cache.apply_if_cached("s-1", 42, &Event::ThinkingStarted, &operation(current)),
+            None
+        );
+        assert!(!cache.is_hydrated("s-1"));
+        assert!(cache
+            .get_or_hydrate("s-1", || anyhow::bail!("unreadable retained event"))
+            .is_err());
+        assert!(!cache.is_hydrated("s-1"));
+        let state = cache.get_or_hydrate("s-1", || Ok((seed(), 0))).unwrap();
+        assert!(!state.turn_active);
+        assert_eq!(state.last_seq, 0);
+    }
+
+    #[test]
+    fn live_fold_preserves_callbacks_and_rejects_another_operations_terminal() {
+        let current = NativeOperationCorrelation::new(None);
+        let foreign = NativeOperationCorrelation::new(None);
+        let cache = ControlStateCache::new();
+        cache.get_or_hydrate("s-1", || Ok((seed(), 0))).unwrap();
+        assert_eq!(
+            cache.apply_if_cached("s-1", 1, &Event::ThinkingStarted, &operation(current)),
+            Some(Status::Running)
+        );
+        let approval = Event::ApprovalRequested {
+            approval: crate::acp::approvals::Approval {
+                nonce: crate::acp::approvals::Nonce("n-1".into()),
+                tool_call: crate::acp::state::ToolCall {
+                    prompt: None,
+                    tool_presentation: None,
+                    id: "tc-1".into(),
+                    name: "Edit".into(),
+                    kind: "edit".into(),
+                    args_preview: String::new(),
+                    started_at: crate::time::Timestamp::now(),
+                    diffs: Vec::new(),
+                    memory_recall: None,
+                    parent_tool_call_id: None,
+                },
+                destructive: false,
+                options: Vec::new(),
+                choice: false,
+                plan: None,
+                requested_at: crate::time::Timestamp::now(),
+                resolved: None,
+            },
+        };
+        cache.apply_if_cached("s-1", 2, &approval, &operation(current));
+        assert_eq!(
+            cache.apply_if_cached("s-1", 2, &approval, &operation(current)),
+            None
+        );
+        let stopped = Event::Stopped {
+            reason: "end_turn".into(),
+            initiator: None,
+        };
+        assert_eq!(
+            cache.apply_if_cached("s-1", 3, &stopped, &operation(foreign)),
+            Some(Status::Waiting)
+        );
+        let active = cache
+            .get_or_hydrate("s-1", || anyhow::bail!("live fold was evicted"))
+            .unwrap();
+        assert!(active.turn_active);
+        assert_eq!(active.pending_approvals.len(), 1);
+        assert_eq!(
+            cache.apply_if_cached("s-1", 4, &stopped, &operation(current)),
+            Some(Status::Idle)
+        );
+        let ended = cache
+            .get_or_hydrate("s-1", || anyhow::bail!("live fold was evicted"))
+            .unwrap();
+        assert!(!ended.turn_active);
+        assert_eq!(ended.pending_approvals.len(), 1);
+        cache.forget("s-1");
+        assert!(!cache.is_hydrated("s-1"));
+    }
+
     #[test]
     fn a_break_in_the_sequence_evicts_instead_of_folding_wrong() {
-        let cases: [(&str, u64, u64, bool); 4] = [
-            // (name, first seq, second seq, still cached after)
-            ("consecutive seqs fold", 1, 2, true),
-            ("an exact repeat is a benign publish retry", 1, 1, true),
-            ("a forward gap means events were missed", 1, 3, false),
-            (
-                "a backward jump means the seq counter was reset",
-                5,
-                1,
-                false,
-            ),
-        ];
-        for (name, first, second, still_cached) in cases {
+        let current = NativeOperationCorrelation::new(None);
+        for (first, second, still_cached) in
+            [(1, 2, true), (1, 1, true), (1, 3, false), (5, 1, false)]
+        {
             let cache = ControlStateCache::new();
-            cache.get_or_hydrate("s-1", |_| ControlFold {
-                last_seq: first - 1,
-                ..Default::default()
-            });
-            cache.apply_if_cached("s-1", first, &prompt("go"));
-            cache.apply_if_cached("s-1", second, &stopped("end_turn"));
-            assert_eq!(cache.is_hydrated("s-1"), still_cached, "{name}");
+            cache
+                .get_or_hydrate("s-1", || Ok((seed(), first - 1)))
+                .unwrap();
+            cache.apply_if_cached("s-1", first, &Event::ThinkingStarted, &operation(current));
+            cache.apply_if_cached(
+                "s-1",
+                second,
+                &Event::Stopped {
+                    reason: "end_turn".into(),
+                    initiator: None,
+                },
+                &operation(current),
+            );
+            assert_eq!(
+                cache.is_hydrated("s-1"),
+                still_cached,
+                "{first} -> {second}"
+            );
+            if still_cached {
+                let state = cache
+                    .get_or_hydrate("s-1", || anyhow::bail!("continuous fold was evicted"))
+                    .unwrap();
+                assert_eq!(state.turn_active, first == second);
+                assert_eq!(state.last_seq, second);
+            }
         }
     }
 }

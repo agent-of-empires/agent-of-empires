@@ -249,6 +249,7 @@ impl NativeRuntime {
         state: &Arc<AppState>,
     ) -> anyhow::Result<Arc<PublishedSnapshot>> {
         let _lane = self.publish_lane.lock().await;
+        let queue_controls = super::api::sessions::queue_control_states(state).await?;
         let _publication = state.publication.read().await;
         let boot_seeded = std::mem::take(
             &mut *self
@@ -260,7 +261,8 @@ impl NativeRuntime {
         let mutation_epoch = inputs.mutation_epoch;
         let health = state.canonical_health.read().await.clone();
         let project_started = std::time::Instant::now();
-        let mut sessions = super::api::sessions::project_sessions(state, &inputs.workers).await;
+        let mut sessions =
+            super::api::sessions::project_sessions(state, &inputs.workers, &queue_controls).await?;
         let project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
         self.projection_runs.fetch_add(1, Ordering::Relaxed);
         let metadata = state.canonical_metadata.read().await;
@@ -456,6 +458,10 @@ impl NativeRuntime {
         self.snapshots.receiver_count() != 0
     }
 
+    pub(super) fn subscribe_snapshots(&self) -> watch::Receiver<Option<Arc<PublishedSnapshot>>> {
+        self.snapshots.subscribe()
+    }
+
     /// Replace the advisory creation progress. Never fails and never blocks:
     /// the owning creation is mid-flight and the value is display-only.
     pub(crate) fn publish_creation_progress(&self, progress: Vec<CreationProgress>) {
@@ -478,6 +484,14 @@ impl NativeRuntime {
 
     pub(crate) fn request_publish(&self) {
         self.wake.notify_one();
+    }
+
+    /// Consume a pending wake when the test owns the publisher.
+    #[cfg(test)]
+    pub(super) async fn take_publish_request(&self) -> bool {
+        tokio::time::timeout(Duration::ZERO, self.wake.notified())
+            .await
+            .is_ok()
     }
 
     pub(super) async fn wait_for_terminal_subscriber(&self) {
@@ -1497,7 +1511,12 @@ mod tests {
             };
             state
                 .acp_event_store
-                .record(&row.id, 1, &crate::acp::state::Event::PlanUpdated { plan })
+                .record(
+                    &row.id,
+                    1,
+                    &crate::acp::state::Event::PlanUpdated { plan },
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
                 .unwrap();
         }
         state.runtime.publish(&state).await.unwrap();

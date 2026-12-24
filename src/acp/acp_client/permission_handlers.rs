@@ -7,6 +7,7 @@ use crate::acp::approvals::{
     is_choice_list, ApprovalDecision, ApprovalOption, ApprovalOptionKind, Nonce,
 };
 use crate::acp::elicitations::{parse_elicitation, ElicitationOutcome};
+use crate::acp::event_sender::EventSender;
 use crate::acp::permissions::build_approval_for_input;
 use crate::acp::state::{Event, ToolCall};
 use agent_client_protocol::v1::schema::{
@@ -14,8 +15,11 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome,
 };
+use std::sync::Arc;
 
-use tokio::sync::{mpsc, oneshot, RwLockReadGuard};
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tracing::{trace, warn};
 
 use super::fs_handlers::enter_timestamp_ns;
@@ -119,17 +123,20 @@ fn decision_for_option(
 /// Pairs the start frame `handle_permission_request` emits; without it a
 /// denied tool hangs on "running" until the turn ends (#1713). This bypasses
 /// the context cache, so the call is forgotten here.
-pub(super) async fn emit_permission_denied(
-    event_tx: &mpsc::Sender<Event>,
-    tool_context_cache: &ToolContextCache,
+async fn emit_permission_denied(
+    event_tx: &EventSender,
+    tool_context_cache: Option<&ToolContextCache>,
     tool_call_id: &str,
     content: &str,
 ) {
-    tool_context_cache
-        .lock()
-        .expect("tool context cache mutex poisoned")
-        .remove(tool_call_id);
+    if let Some(cache) = tool_context_cache {
+        cache
+            .lock()
+            .expect("tool context cache mutex poisoned")
+            .remove(tool_call_id);
+    }
     let _ = event_tx
+        .historical()
         .send(Event::ToolCallCompleted {
             tool_call_id: tool_call_id.to_string(),
             is_error: true,
@@ -145,8 +152,8 @@ pub(super) async fn emit_permission_denied(
 /// emitted. Neither a cancel nor an unmatched option produces an agent
 /// completion, so nothing else would terminate the tool card (#1713).
 async fn cancel_approval(
-    event_tx: &mpsc::Sender<Event>,
-    tool_context_cache: &ToolContextCache,
+    event_tx: &EventSender,
+    tool_context_cache: Option<&ToolContextCache>,
     nonce: &Nonce,
     tool_call_id: &str,
 ) {
@@ -168,14 +175,14 @@ async fn cancel_approval(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_permission_request(
     request: RequestPermissionRequest,
-    event_tx: mpsc::Sender<Event>,
+    event_tx: EventSender,
     pending: PendingResponders,
     profile: &'static agent_profiles::AgentProfile,
     handled: Handled,
     proxied: bool,
     presentations: &agent_profiles::ToolPresentations,
-    tool_context_cache: ToolContextCache,
-    admission: Option<RwLockReadGuard<'_, ()>>,
+    tool_context_cache: Option<ToolContextCache>,
+    native_callback: Option<Arc<super::session_identity::CapturedCallback>>,
 ) -> Result<RequestPermissionResponse, agent_client_protocol::Error> {
     let enter_ns = enter_timestamp_ns();
     let tool_call_id = request.tool_call.tool_call_id.0.to_string();
@@ -192,17 +199,22 @@ pub(super) async fn handle_permission_request(
         .title
         .clone()
         .unwrap_or_else(|| "tool call".into());
-    let cached_raw_input = tool_context_cache
-        .lock()
-        .expect("tool context cache mutex poisoned")
-        .get(&tool_call_id);
-    // Gemini's confirm-required tools routinely carry no raw_input (#1713), and
-    // opencode reuses a tool_call_id whose earlier update had the command, so
-    // merge the cached context before emitting events.
-    let enriched_raw_input = permission_raw_input_with_context(
-        request.tool_call.fields.raw_input.as_ref(),
-        cached_raw_input.as_ref(),
-    );
+    // Gemini can omit raw input, and opencode can reuse a call id.
+    let (enriched_raw_input, already_started) = {
+        let cache = tool_context_cache
+            .as_ref()
+            .map(|cache| cache.lock().expect("tool context cache mutex poisoned"));
+        (
+            permission_raw_input_with_context(
+                request.tool_call.fields.raw_input.as_ref(),
+                cache.as_ref().and_then(|cache| cache.get(&tool_call_id)),
+            ),
+            proxied
+                && cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.is_started(&tool_call_id)),
+        )
+    };
     let args_preview = preview_optional_args(enriched_raw_input.as_ref());
     let tool_presentation =
         agent_profiles::tool_presentation(presentations, &title, enriched_raw_input.as_ref());
@@ -227,15 +239,8 @@ pub(super) async fn handle_permission_request(
         tool_presentation,
         diffs: Vec::new(),
     };
-    // Gemini sends no standalone `tool_call` start frame, so without this the
-    // approved tool would have no transcript card (#1713). On a proxied stream a
-    // call the adapter already started keeps its own start and takes only what
-    // this request adds; elsewhere the reducer merges a repeated start.
-    let already_started = proxied
-        && tool_context_cache
-            .lock()
-            .expect("tool context cache mutex poisoned")
-            .is_started(&tool_call_id);
+    // Gemini may omit the start frame. A proxy start already on record only
+    // needs the metadata this request adds.
     let start_event = if already_started {
         let title = request.tool_call.fields.title.clone();
         let args_preview = Some(tool_call.args_preview.clone()).filter(|a| !a.trim().is_empty());
@@ -261,7 +266,7 @@ pub(super) async fn handle_permission_request(
         })
     };
     if let Some(event) = start_event {
-        let _ = event_tx.send(event).await;
+        let _ = event_tx.historical().send(event).await;
     }
     let offered = approval_options(&request.options, &request.meta);
     // A choice list (N same-kind options) must never be answered by kind: a
@@ -276,19 +281,53 @@ pub(super) async fn handle_permission_request(
     }
     let nonce = approval.nonce.clone();
 
+    let event = Event::ApprovalRequested { approval };
+    let (publication, event) = match &native_callback {
+        Some(callback) => (
+            Some(Arc::new(super::pending::PendingRequestPublication::new(
+                Arc::new(event),
+                Arc::clone(callback),
+                callback.connection.clone(),
+                &pending,
+            ))),
+            None,
+        ),
+        None => (None, Some(event)),
+    };
     let (resolve_tx, resolve_rx) = oneshot::channel::<ApprovalResolutionMessage>();
-    pending.lock().await.insert(
-        nonce.clone(),
-        PendingResponder {
-            resolver: PendingResolver::Approval(resolve_tx),
-        },
-    );
-
-    if event_tx
-        .send(Event::ApprovalRequested { approval })
-        .await
-        .is_err()
-    {
+    let published = match event_tx.reserve().await {
+        Ok(permit) => {
+            let (mut responders, _decision) = match &publication {
+                Some(publication) => {
+                    let (responders, native, registry) = publication
+                        .lock_responders_for_publication(&pending)
+                        .await
+                        .map_err(|_| super::session_identity::SessionIngress::request_refused())?;
+                    (responders, Some((native, registry)))
+                }
+                None => (pending.lock().await, None),
+            };
+            responders.insert(
+                nonce.clone(),
+                PendingResponder {
+                    resolver: PendingResolver::Approval(resolve_tx),
+                    publication: publication.clone(),
+                },
+            );
+            if let Some(publication) = &publication {
+                permit.send_pending_request(Arc::clone(publication));
+            } else {
+                permit.send(event.expect("non-Native request retains its owned payload"));
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    if !published {
+        if publication.is_some() {
+            return Err(agent_client_protocol::Error::internal_error()
+                .data("native approval request could not be published"));
+        }
         // Receiver gone: cancel.
         pending.lock().await.remove(&nonce);
         trace!(
@@ -306,7 +345,6 @@ pub(super) async fn handle_permission_request(
     }
 
     // The wait is on the human, so it must not stall the dispatch loop.
-    drop(admission);
     // #1147: comparing this against the exit trace shows how long approval
     // blocked the agent's turn.
     let await_enter_ns = enter_timestamp_ns();
@@ -322,6 +360,14 @@ pub(super) async fn handle_permission_request(
     // a foreign `#[non_exhaustive]` enum it doesn't fully own.
     let (outcome, outcome_label): (RequestPermissionOutcome, &'static str) = match resolve_rx.await
     {
+        Err(_)
+            if publication
+                .as_ref()
+                .is_some_and(|publication| !publication.published_at(u64::MAX)) =>
+        {
+            return Err(agent_client_protocol::Error::internal_error()
+                .data("native approval request could not be published"));
+        }
         Ok(ApprovalResolutionMessage::Decision {
             decision,
             option_id: requested,
@@ -352,7 +398,7 @@ pub(super) async fn handle_permission_request(
                 if matches!(decision, ApprovalDecision::Deny) {
                     emit_permission_denied(
                         &event_tx,
-                        &tool_context_cache,
+                        tool_context_cache.as_ref(),
                         &tool_call_id,
                         "permission denied",
                     )
@@ -368,13 +414,25 @@ pub(super) async fn handle_permission_request(
                     choice_list = choice_list_unanswered,
                     "no option matched (decision {decision:?}, requested {requested:?}); cancelling"
                 );
-                cancel_approval(&event_tx, &tool_context_cache, &nonce, &tool_call_id).await;
+                cancel_approval(
+                    &event_tx,
+                    tool_context_cache.as_ref(),
+                    &nonce,
+                    &tool_call_id,
+                )
+                .await;
                 (RequestPermissionOutcome::Cancelled, "cancelled")
             }
         }
         // An explicit cancel_permission, or the resolver dropped on teardown.
         Ok(ApprovalResolutionMessage::Cancelled) | Err(_) => {
-            cancel_approval(&event_tx, &tool_context_cache, &nonce, &tool_call_id).await;
+            cancel_approval(
+                &event_tx,
+                tool_context_cache.as_ref(),
+                &nonce,
+                &tool_call_id,
+            )
+            .await;
             (RequestPermissionOutcome::Cancelled, "cancelled")
         }
     };
@@ -389,6 +447,12 @@ pub(super) async fn handle_permission_request(
         outcome = outcome_label,
         "responding to permission request"
     );
+    if let Some(publication) = &publication {
+        publication
+            .wait_for_publication_guard()
+            .await
+            .map_err(|_| super::session_identity::SessionIngress::request_refused())?;
+    }
     Ok(RequestPermissionResponse::new(outcome))
 }
 
@@ -397,9 +461,9 @@ pub(super) async fn handle_permission_request(
 /// unparseable form schema or unsafe URL both fall back to a graceful response so the agent's turn never hangs.
 pub(super) async fn handle_elicitation_request(
     request: CreateElicitationRequest,
-    event_tx: mpsc::Sender<Event>,
+    event_tx: EventSender,
     pending: PendingResponders,
-    admission: Option<RwLockReadGuard<'_, ()>>,
+    native_callback: Option<Arc<super::session_identity::CapturedCallback>>,
 ) -> Result<CreateElicitationResponse, agent_client_protocol::Error> {
     let nonce = Nonce::new();
     let elicitation =
@@ -420,43 +484,84 @@ pub(super) async fn handle_elicitation_request(
                 return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
             }
         };
+    let event = Event::ElicitationRequested {
+        elicitation: elicitation.clone(),
+    };
+    let (publication, event) = match &native_callback {
+        Some(callback) => (
+            Some(Arc::new(super::pending::PendingRequestPublication::new(
+                Arc::new(event),
+                Arc::clone(callback),
+                callback.connection.clone(),
+                &pending,
+            ))),
+            None,
+        ),
+        None => (None, Some(event)),
+    };
 
     let (resolve_tx, resolve_rx) = oneshot::channel::<ElicitationResolutionMessage>();
-    pending.lock().await.insert(
-        nonce.clone(),
-        PendingResponder {
-            resolver: PendingResolver::Elicitation {
-                elicitation: Box::new(elicitation.clone()),
-                resolver: resolve_tx,
-            },
-        },
-    );
-
-    if event_tx
-        .send(Event::ElicitationRequested {
-            elicitation: elicitation.clone(),
-        })
-        .await
-        .is_err()
-    {
-        pending.lock().await.remove(&nonce);
+    // Request purpose was frozen at native framing, before any queue or wait.
+    let published = match event_tx.reserve().await {
+        Ok(permit) => {
+            let (mut responders, _decision) = match &publication {
+                Some(publication) => {
+                    let (responders, native, registry) = publication
+                        .lock_responders_for_publication(&pending)
+                        .await
+                        .map_err(|_| super::session_identity::SessionIngress::request_refused())?;
+                    (responders, Some((native, registry)))
+                }
+                None => (pending.lock().await, None),
+            };
+            responders.insert(
+                nonce.clone(),
+                PendingResponder {
+                    resolver: PendingResolver::Elicitation {
+                        elicitation: Box::new(elicitation.clone()),
+                        resolver: resolve_tx,
+                    },
+                    publication: publication.clone(),
+                },
+            );
+            if let Some(publication) = &publication {
+                permit.send_pending_request(Arc::clone(publication));
+            } else {
+                permit.send(event.expect("non-Native request retains its owned payload"));
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    if !published {
+        if publication.is_some() {
+            return Err(agent_client_protocol::Error::internal_error()
+                .data("native elicitation request could not be published"));
+        }
         return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
     }
 
-    drop(admission);
-    // `resolve_elicitation` validates before sending, so what arrives is
-    // already a valid response. A dropped resolver cancels the tool call.
+    // A journal failure is a host refusal, not a user cancellation.
     let ElicitationResolutionMessage {
         response,
         outcome,
         answers,
-    } = resolve_rx
-        .await
-        .unwrap_or_else(|_| ElicitationResolutionMessage {
+    } = match resolve_rx.await {
+        Ok(resolution) => resolution,
+        Err(_)
+            if publication
+                .as_ref()
+                .is_some_and(|publication| !publication.published_at(u64::MAX)) =>
+        {
+            return Err(agent_client_protocol::Error::internal_error()
+                .data("native elicitation request could not be published"));
+        }
+        Err(_) => ElicitationResolutionMessage {
             response: CreateElicitationResponse::new(ElicitationAction::Cancel),
             outcome: ElicitationOutcome::Cancelled,
             answers: Vec::new(),
-        });
+        },
+    };
 
     let _ = event_tx
         .send(Event::ElicitationResolved {
@@ -466,6 +571,13 @@ pub(super) async fn handle_elicitation_request(
         })
         .await;
 
+    // A user answer must not become a decision for an owner retired while waiting.
+    if let Some(publication) = &publication {
+        publication
+            .wait_for_publication_guard()
+            .await
+            .map_err(|_| super::session_identity::SessionIngress::request_refused())?;
+    }
     Ok(response)
 }
 
@@ -613,7 +725,7 @@ mod tests {
             ));
         let handle = tokio::spawn(handle_permission_request(
             request,
-            event_tx,
+            event_tx.into(),
             pending.clone(),
             &crate::acp::agent_profiles::GEMINI,
             Handled::default(),
@@ -621,16 +733,22 @@ mod tests {
             &crate::acp::agent_profiles::GEMINI
                 .execution
                 .tool_presentations,
-            cache,
+            Some(cache),
             None,
         ));
         let nonce = loop {
-            if let Event::ApprovalRequested { approval } = event_rx.recv().await.expect("events") {
-                break approval.nonce;
+            let crate::acp::event_sender::SdkEvent::Data(data) =
+                event_rx.recv().await.expect("events")
+            else {
+                panic!("unexpected control event");
+            };
+            if let Event::ApprovalRequested { approval } = data.event.as_ref() {
+                break approval.nonce.clone();
             }
         };
         // Generic answer: Allow with no option id, as the home dialog sends.
-        let PendingResponder { resolver } = pending.lock().await.remove(&nonce).expect("parked");
+        let PendingResponder { resolver, .. } =
+            pending.lock().await.remove(&nonce).expect("parked");
         let PendingResolver::Approval(tx) = resolver else {
             panic!("approval resolver expected");
         };
@@ -647,10 +765,13 @@ mod tests {
         );
         // The card closes on Cancelled, never on an Allow.
         loop {
-            if let Event::ApprovalResolved { decision, .. } =
+            let crate::acp::event_sender::SdkEvent::Data(data) =
                 event_rx.recv().await.expect("resolution event")
-            {
-                assert_eq!(decision, ApprovalDecision::Cancelled);
+            else {
+                panic!("unexpected control event");
+            };
+            if let Event::ApprovalResolved { decision, .. } = data.event.as_ref() {
+                assert_eq!(*decision, ApprovalDecision::Cancelled);
                 break;
             }
         }
@@ -707,7 +828,7 @@ mod tests {
                 ));
             let handle = tokio::spawn(handle_permission_request(
                 request,
-                event_tx,
+                event_tx.into(),
                 pending,
                 &crate::acp::agent_profiles::CLAUDE,
                 Handled::default(),
@@ -715,18 +836,21 @@ mod tests {
                 &crate::acp::agent_profiles::CLAUDE
                     .execution
                     .tool_presentations,
-                cache,
+                Some(cache),
                 None,
             ));
-            let approval = loop {
-                if let Event::ApprovalRequested { approval } =
+            let has_plan = loop {
+                let crate::acp::event_sender::SdkEvent::Data(data) =
                     event_rx.recv().await.expect("events")
-                {
-                    break approval;
+                else {
+                    panic!("unexpected control event");
+                };
+                if let Event::ApprovalRequested { approval } = data.event.as_ref() {
+                    break approval.plan.is_some();
                 }
             };
             handle.abort();
-            assert_eq!(approval.plan.is_some(), want_plan, "{title}");
+            assert_eq!(has_plan, want_plan, "{title}");
         }
     }
 
@@ -744,16 +868,20 @@ mod tests {
         );
         let (event_tx, mut event_rx) = mpsc::channel(4);
         let pending: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
-        let response = handle_elicitation_request(request, event_tx, pending, None)
+        let response = handle_elicitation_request(request, event_tx.into(), pending, None)
             .await
             .expect("handler ok");
         assert!(matches!(response.action, ElicitationAction::Cancel));
+        let crate::acp::event_sender::SdkEvent::Data(data) = event_rx.recv().await.expect("notice")
+        else {
+            panic!("unexpected barrier");
+        };
         let Event::SessionNotice {
             severity,
             title,
             description,
             ..
-        } = event_rx.recv().await.expect("notice")
+        } = Arc::unwrap_or_clone(data.event)
         else {
             panic!("session notice expected");
         };

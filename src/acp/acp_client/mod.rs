@@ -8,48 +8,54 @@ mod aoe_ingress;
 mod batch;
 mod between_prompt;
 mod close;
-mod commands;
+pub mod commands;
 mod config_options;
-mod connection;
-mod control;
+pub mod connection;
+pub mod control;
 mod delete;
 mod errors;
 mod fs_handlers;
 mod handshake;
-mod lifecycle;
+pub mod lifecycle;
 mod list;
 mod opencode;
-mod pending;
+pub mod pending;
 mod permission_handlers;
 mod plan;
 mod pre_assignment;
 mod rate_limit;
 mod raw_input;
-#[cfg(test)]
-mod recovery_tests;
-mod reset;
+pub(crate) use raw_input::background_resource_from_value as native_resource_start_cue;
+pub mod reset;
 mod resolve_command;
 mod runner;
-mod session_identity;
+pub mod session_identity;
 mod session_sandbox;
 mod spawn;
 mod steer;
+#[cfg(any(test, debug_assertions))]
+pub use steer::COMPACTION_FOLD_OBSERVED;
 mod terminal_handlers;
-#[cfg(test)]
-mod test_helpers;
+#[cfg(any(test, debug_assertions))]
+pub mod test_helpers;
+#[cfg(any(test, debug_assertions))]
+pub use test_helpers::{SdkTaskObservation, SdkTestGate, SdkTestOptions, TrackingObservation};
 mod tool_context;
 mod tool_output;
 mod transcript_filter;
 mod turns;
 mod update_events;
+pub(crate) use update_events::native_compaction_cue;
 mod watchdog;
 
 pub use close::CloseSessionOutcome;
-pub(crate) use commands::PromptInput;
+pub use commands::PromptInput;
+pub use commands::{InitialPromptCancellation, PreparedInitialPrompt};
 pub use connection::CANCEL_ESCALATION_GRACE;
-pub(crate) use control::ControlLoss;
+pub use control::ControlLoss;
 pub use delete::DeleteSessionOutcome;
 pub use errors::{is_authentication_failure, AcpError, IncompatibleAgentError};
+pub use list::probe_option_catalog;
 pub use list::{list_native_sessions, ListSessionsError};
 pub use pre_assignment::CarriedPrompts;
 pub use rate_limit::{refine_from_status, Observation, FIVE_HOUR_WINDOW_SECS};
@@ -62,6 +68,8 @@ pub use resolve_command::{
     resolve_agent_command, ResolvedAgentCommand, Unresolved,
 };
 pub(crate) use runner::wrap_in_scope;
+#[cfg(any(test, debug_assertions))]
+pub use runner::TestRunner;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
 pub(crate) use spawn::{host_environment_denyreason, provider_env_denyreason};
@@ -71,10 +79,10 @@ pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles;
 use crate::acp::approvals::{ApprovalDecision, Nonce};
-use crate::acp::elicitations::{build_response, summarize_answers, ElicitationResolution};
+use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::fs_handler::{FsPolicy, SandboxPathMap};
-use crate::acp::state::{AcpSessionId, Event, TurnIdentity};
+use crate::acp::state::{AcpSessionId, TurnIdentity};
 use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
 use agent_client_protocol::v1::schema::{
@@ -90,21 +98,21 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::Instrument;
 
-use self::commands::{ClientCmd, ConnectMode, ModeFailure};
+use self::commands::{ClientCmd, ConnectMode, ModeFailure, QueuedClientCmd};
+pub use self::connection::ConnectionState;
 use self::connection::{run_connection_task, ConnectionParams, RunnerLink};
-use self::control::{connect_runner_control_v3, ShutdownControlOnDrop};
+use self::control::{connect_runner_control, wait_runner_registration, ShutdownControlOnDrop};
 use self::delete::ACP_SESSION_DELETE_TIMEOUT;
 use self::handshake::wait_for_handshake;
 use self::lifecycle::TerminalClaim;
-use self::pending::{
-    ApprovalResolutionMessage, ElicitationResolutionMessage, PendingResolver, PendingResponders,
-};
+use self::pending::{ApprovalResolutionMessage, PendingResponders};
 use self::pre_assignment::PreAssignment;
-use self::reset::{SESSION_RESET_IN_TASK_TIMEOUT, SESSION_RESET_TIMEOUT};
+pub use self::reset::{SESSION_RESET_IN_TASK_TIMEOUT, SESSION_RESET_TIMEOUT};
 use self::runner::spawn_runner_detached;
 #[cfg(debug_assertions)]
 use self::runner::take_injected_fresh_handshake_failure;
 use self::spawn::spawn_subprocess;
+use crate::acp::event_sender::{EventSender, SdkEvent};
 const CONNECTION_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a confirmed mode switch waits for the adapter's answer.
 const MODE_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -132,17 +140,21 @@ pub struct AcpClient {
     pub session_id: AcpSessionId,
     /// Taken by the supervisor's drain task so polling events never holds the
     /// client mutex that `send_prompt` needs.
-    inbound: Option<mpsc::Receiver<Event>>,
-    cmd_tx: Option<mpsc::Sender<ClientCmd>>,
+    inbound: Option<mpsc::Receiver<SdkEvent>>,
+    cmd_tx: Option<mpsc::Sender<QueuedClientCmd>>,
     pending_responders: PendingResponders,
+    connection_state: Arc<ConnectionState>,
+    establishment_projection: Option<Arc<crate::acp::event_sender::ProjectionState>>,
     /// Kills an in-proc agent when the client drops.
     _child: Option<Arc<Mutex<tokio::process::Child>>>,
     /// The pinned adapter version's lease, released once the in-proc agent has exited.
     _adapter_lease: Option<spawn::AdapterLease>,
     /// The detached runner this client launched, which its lease owns.
     runner_pid: Option<u32>,
+    connected_runner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
     pub native_store: Option<crate::session::ExecutionBinding>,
     connection_shutdown: tokio_util::sync::CancellationToken,
+    shutdown_gate: Mutex<()>,
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
     control_loss: Option<control::ControlLossHandle>,
@@ -158,6 +170,7 @@ pub struct AcpClient {
 #[derive(Clone)]
 struct ReattachSpec {
     socket_path: PathBuf,
+    expected_owner: crate::acp::runner_lifecycle::RunnerIdentity,
     cwd: PathBuf,
     additional_dirs: Vec<PathBuf>,
     sandbox: Option<(SessionSandbox, SandboxPathMap)>,
@@ -171,6 +184,12 @@ struct ReattachSpec {
     state: Arc<SessionState>,
 }
 
+#[derive(Clone)]
+pub struct CancelGrace {
+    pub deadline: tokio::time::Instant,
+    pub turn: u64,
+    pub scope: Option<crate::acp::establishment::NativeRequestContext>,
+}
 /// The neutral profile when a failed proxy left the adapter unmediated.
 fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::AgentProfile {
     if degraded {
@@ -181,25 +200,27 @@ fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::A
 }
 
 /// Resources and turn ownership survive replacement of the control connection.
-struct SessionState {
+pub struct SessionState {
     /// Roots pinned once per session. `AcpClient::spawn` and `resume` pin them
     /// before the agent runs; `verify_fs_root` rechecks the recorded root identity
     /// on every launch and reattach.
     fs_roots: std::sync::OnceLock<FsPolicy>,
     terminals: TerminalManager,
-    terminal_claim: Arc<TerminalClaim>,
-    cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    pub terminal_claim: Arc<TerminalClaim>,
+    pub cancel_deadline: Arc<std::sync::Mutex<Option<CancelGrace>>>,
     rate_limit_rejections: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    original_quota: Arc<std::sync::Mutex<session_identity::OriginalQuotaCaptures>>,
+    publication: Arc<tokio::sync::Mutex<()>>,
     turns: Arc<TurnTracker>,
     /// The pinned execution's card headers; unset falls back to the profile's.
     tool_presentations: std::sync::OnceLock<Arc<agent_profiles::ToolPresentations>>,
     /// Holding its write lock stalls every cancel send.
-    #[cfg(test)]
-    cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
-    #[cfg(test)]
-    terminal_publication_waiting: Arc<tokio::sync::Notify>,
-    #[cfg(test)]
-    transport_settlement_waiting: Arc<tokio::sync::Notify>,
+    #[cfg(any(test, debug_assertions))]
+    pub cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(any(test, debug_assertions))]
+    pub terminal_settle_gate: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(any(test, debug_assertions))]
+    pub terminal_before_clear: std::sync::Mutex<Option<test_helpers::SdkTestGate>>,
 }
 
 impl SessionState {
@@ -255,14 +276,16 @@ impl Default for SessionState {
             terminal_claim: Arc::new(TerminalClaim::new()),
             cancel_deadline: Arc::default(),
             rate_limit_rejections: Arc::default(),
+            original_quota: Arc::default(),
+            publication: Arc::default(),
             turns: Arc::default(),
             tool_presentations: std::sync::OnceLock::new(),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             cancel_send_gate: Arc::default(),
-            #[cfg(test)]
-            terminal_publication_waiting: Arc::default(),
-            #[cfg(test)]
-            transport_settlement_waiting: Arc::default(),
+            #[cfg(any(test, debug_assertions))]
+            terminal_settle_gate: Arc::default(),
+            #[cfg(any(test, debug_assertions))]
+            terminal_before_clear: Default::default(),
         }
     }
 }
@@ -323,10 +346,20 @@ impl SessionResources {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
+pub static OWNED_REGISTRATION_GATE: std::sync::Mutex<
+    Option<(
+        oneshot::Sender<crate::acp::runner_lifecycle::RunnerIdentity>,
+        oneshot::Receiver<()>,
+    )>,
+> = std::sync::Mutex::new(None);
+
 /// Everything a launch or attach hands the connection task.
 struct Launch {
     session_id: AcpSessionId,
     mode: ConnectMode,
+    projection: Arc<crate::acp::event_sender::ProjectionState>,
+    native_scope: Option<crate::acp::state::NativeObservationScope>,
     cwd: PathBuf,
     additional_dirs: Vec<PathBuf>,
     sandbox: Option<(SessionSandbox, SandboxPathMap)>,
@@ -345,12 +378,15 @@ struct Launch {
     claude_home: Option<PathBuf>,
     cancellation: tokio_util::sync::CancellationToken,
     state: Arc<SessionState>,
+    logged_subagents: std::collections::HashSet<String>,
     /// Delivered once the session is established.
     carried_prompts: CarriedPrompts,
 }
 
-async fn runner_exited(exit: Option<tokio::sync::watch::Receiver<Option<String>>>) -> String {
-    let Some(mut exit) = exit else {
+type RunnerExit = tokio::sync::watch::Receiver<Option<String>>;
+
+async fn runner_exited(exit: Option<&mut RunnerExit>) -> String {
+    let Some(exit) = exit else {
         return std::future::pending().await;
     };
     let status = exit
@@ -368,7 +404,7 @@ impl Launch {
     /// per-session log tee routes by (#1864), and returns the client half.
     fn start<W, R>(
         self,
-        (event_tx, event_rx): (mpsc::Sender<Event>, mpsc::Receiver<Event>),
+        (event_tx, event_rx): (mpsc::Sender<SdkEvent>, mpsc::Receiver<SdkEvent>),
         transport: ByteStreams<W, R>,
         child: Option<Arc<Mutex<tokio::process::Child>>>,
         runner: Option<RunnerLink>,
@@ -377,15 +413,65 @@ impl Launch {
         W: futures_util::AsyncWrite + Send + 'static,
         R: futures_util::AsyncRead + Send + 'static,
     {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(16);
+        #[cfg(any(test, debug_assertions))]
+        let mut test_options = test_helpers::SDK_TEST_OPTIONS
+            .try_with(|options| options.lock().unwrap().take())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        #[cfg(any(test, debug_assertions))]
+        let command_capacity = test_options.command_capacity.unwrap_or(16);
+        #[cfg(not(any(test, debug_assertions)))]
+        let command_capacity = 16;
+        let (cmd_tx, cmd_rx) = mpsc::channel::<QueuedClientCmd>(command_capacity);
         let (ready_tx, ready_rx) = oneshot::channel();
         let shutdown = tokio_util::sync::CancellationToken::new();
         let pending_responders: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
+        let connection_state = runner
+            .as_ref()
+            .map(|runner| runner.control.connection_state.clone())
+            .unwrap_or_else(|| Arc::new(ConnectionState::default()));
         let label = self.session_id.0.clone();
         let pre_assignment = Arc::new(PreAssignment::new(matches!(
             self.mode,
             ConnectMode::Resume { .. }
         )));
+        let connected_runner = runner.as_ref().map(|runner| runner.control.peer_identity());
+        let projection = self.projection;
+        let _ = connection_state.projection.set(Arc::clone(&projection));
+        let event_tx = EventSender::tracked(event_tx, Arc::clone(&projection), connected_runner);
+        #[cfg(any(test, debug_assertions))]
+        {
+            let _ = connection_state.test_queue.set(event_tx.downgrade());
+            if let Some(observer) = test_options.queue.take() {
+                let _ = observer.send(event_tx.downgrade());
+            }
+            *connection_state.test_callback.lock().unwrap() = test_options.callback.take();
+            *connection_state.test_reverse_send.lock().unwrap() = test_options.reverse_send.take();
+            *connection_state.test_default_publish.lock().unwrap() =
+                test_options.default_publish.take();
+            *connection_state
+                .test_initialize_response_application
+                .lock()
+                .unwrap() = test_options.initialize_response_application.take();
+            *connection_state
+                .test_fresh_response_application
+                .lock()
+                .unwrap() = test_options.fresh_response_application.take();
+            *connection_state.test_establishment_usable.lock().unwrap() =
+                test_options.establishment_usable.take();
+            *connection_state.test_prompt_admission.lock().unwrap() =
+                test_options.prompt_admission.take();
+            *connection_state.test_fresh_write_pending.lock().unwrap() =
+                test_options.fresh_write_pending.take();
+            *connection_state.test_prompt_completed.lock().unwrap() =
+                test_options.prompt_completed.take();
+            *connection_state.test_control_output.lock().unwrap() =
+                test_options.control_output.take();
+            *connection_state.test_native_session_seen.lock().unwrap() =
+                test_options.native_session_seen.take();
+            *connection_state.test_update.lock().unwrap() = test_options.update.take();
+        }
         let mut resources = SessionResources::new(
             self.cwd,
             self.additional_dirs,
@@ -396,11 +482,13 @@ impl Launch {
         resources.terminals = self.state.terminals.clone();
         let params = ConnectionParams {
             event_tx,
+            connection_state: connection_state.clone(),
             cmd_rx,
             child: child.clone(),
             pending_responders: pending_responders.clone(),
             resources,
             mode: self.mode,
+            logged_subagents: self.logged_subagents,
             ready_tx,
             profile: self.profile,
             expected_agent: ExpectedAgent::from_command(&self.install_binary),
@@ -419,19 +507,58 @@ impl Launch {
             shutdown: shutdown.clone(),
             pre_assignment: pre_assignment.clone(),
             carried_prompts: self.carried_prompts.clone(),
+            #[cfg(any(test, debug_assertions))]
+            tracking_observer: test_options.tracking.take(),
         };
+        #[cfg(any(test, debug_assertions))]
+        let bootstrap_fence = test_options.bootstrap_fence.take();
+        #[cfg(any(test, debug_assertions))]
+        let test_ingress = params
+            .runner
+            .as_ref()
+            .map(|runner| Arc::clone(&runner.control.ingress));
         let span = tracing::info_span!("acp_session", session = %label);
-        let task = tokio::spawn(run_connection_task(transport, params).instrument(span));
+        let task = tokio::spawn(
+            async move {
+                let run = async move {
+                    #[cfg(any(test, debug_assertions))]
+                    if let Some(probe) = test_options.select_probe {
+                        return connection::TEST_SELECT_PROBE
+                            .scope(probe, run_connection_task(transport, params))
+                            .await;
+                    }
+                    run_connection_task(transport, params).await;
+                };
+                #[cfg(any(test, debug_assertions))]
+                if let Some((entered, release)) = bootstrap_fence {
+                    let ingress =
+                        test_ingress.expect("bootstrap fence requires an actual runner connection");
+                    let guard = ingress.fence.write().await;
+                    let _ = entered.send(());
+                    tokio::join!(run, async move {
+                        let _ = release.await;
+                        drop(guard);
+                    });
+                    return;
+                }
+                run.await;
+            }
+            .instrument(span),
+        );
         let client = AcpClient {
             session_id: self.session_id,
             inbound: Some(event_rx),
             cmd_tx: Some(cmd_tx),
             pending_responders,
+            connection_state,
+            establishment_projection: Some(projection),
             _child: child,
             _adapter_lease: None,
             runner_pid: None,
+            connected_runner,
             native_store: None,
             connection_shutdown: shutdown,
+            shutdown_gate: Mutex::new(()),
             connection_task: std::sync::Mutex::new(Some(task)),
             _prime_runtime: None,
             control_loss: None,
@@ -444,22 +571,226 @@ impl Launch {
     }
 }
 
+/// The original connection phase, with no strong lifecycle lease.
+pub struct PendingRunnerConnection {
+    socket_path: PathBuf,
+    launch: Option<Launch>,
+    owner: crate::acp::runner_lifecycle::RunnerIdentity,
+    native_store: Option<crate::session::ExecutionBinding>,
+    newborn: bool,
+    runner_exit: Option<RunnerExit>,
+    client: Option<AcpClient>,
+    handshake:
+        Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AcpError>> + Send>>>,
+    control: Option<ShutdownControlOnDrop>,
+    reattach: Option<Box<ReattachSpec>>,
+}
+
+impl PendingRunnerConnection {
+    fn new(
+        socket_path: PathBuf,
+        launch: Launch,
+        owner: crate::acp::runner_lifecycle::RunnerIdentity,
+        native_store: Option<crate::session::ExecutionBinding>,
+        runner_exit: Option<RunnerExit>,
+    ) -> Result<Self, AcpError> {
+        let newborn = matches!(launch.mode, ConnectMode::Fresh);
+        #[cfg(debug_assertions)]
+        if newborn && take_injected_fresh_handshake_failure() {
+            return Err(AcpError::Spawn(
+                "injected fresh-handshake failure (AOE_ACP_TEST_FAIL_FIRST_HANDSHAKES)".into(),
+            ));
+        }
+        Ok(Self {
+            socket_path,
+            launch: Some(launch),
+            owner,
+            native_store,
+            newborn,
+            runner_exit,
+            client: None,
+            handshake: None,
+            control: None,
+            reattach: None,
+        })
+    }
+
+    pub async fn advance(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), AcpError> {
+        let owned = self.newborn;
+        if let Some(launch) = self.launch.as_ref() {
+            let label = launch.session_id.0.clone();
+            let terminal_claim = launch.state.terminal_claim.clone();
+            if matches!(
+                &launch.mode,
+                ConnectMode::Resume {
+                    unsuccessful_main: true,
+                    in_flight_turn: false,
+                    ..
+                }
+            ) {
+                terminal_claim.claim_failed();
+            }
+            let prompt_in_flight = Arc::new(AtomicBool::new(matches!(
+                &launch.mode,
+                ConnectMode::Resume {
+                    in_flight_turn: true,
+                    ..
+                }
+            )));
+            let control_path = crate::process::worker::control_socket_sibling(&self.socket_path);
+            let connected = tokio::select! {
+                biased;
+                _ = launch.cancellation.cancelled() =>
+                    return Err(AcpError::Spawn("runner construction cancelled".into())),
+                status = runner_exited(self.runner_exit.as_mut()) => {
+                    return Err(AcpError::Spawn(format!(
+                        "runner exited before attaching control socket {} ({status}); see the session log for its stderr",
+                        control_path.display()
+                    )));
+                }
+                result = async {
+                    wait_runner_registration(&label, self.owner, self.newborn, deadline).await?;
+                    let connect = connect_runner_control(&control_path, label.clone(),
+                        launch.state.clone(), prompt_in_flight.clone(), self.owner,
+                        Arc::clone(&launch.projection));
+                    match deadline {
+                        Some(end) => tokio::time::timeout_at(end, connect).await
+                            .map_err(|_| if owned { AcpError::RegistryBusy } else { AcpError::AttachTimedOut })?,
+                        None => connect.await,
+                    }
+                } => result,
+            }?;
+            self.runner_exit = None;
+            let (control, transport) = connected;
+            control
+                .set_establishment_context(self.native_store.clone(), launch.native_scope.clone());
+            let (read_half, write_half) = tokio::io::split(transport);
+            let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
+            let launch = self.launch.take().expect("one original connection");
+            let install_binary = launch.install_binary.clone();
+            let control_loss = control.loss_handle();
+            let (mut client, ready) = launch.start(
+                mpsc::channel(64),
+                transport,
+                None,
+                Some(RunnerLink {
+                    control: control.clone(),
+                    prompt_in_flight,
+                }),
+            );
+            client.control_loss = Some(control_loss);
+            client.reattach = self.reattach.take();
+            client.native_store = self.native_store.take();
+            if self.newborn {
+                client.runner_pid = Some(self.owner.pid);
+            }
+            self.client = Some(client);
+            self.control = Some(ShutdownControlOnDrop(Some(control)));
+            self.handshake = Some(Box::pin(async move {
+                wait_for_handshake(&label, ready, None, &install_binary, None).await
+            }));
+        }
+        let handshake = self
+            .handshake
+            .as_mut()
+            .expect("retained original handshake");
+        let result = match deadline {
+            Some(end) => tokio::time::timeout_at(end, handshake).await.map_err(|_| {
+                if owned {
+                    AcpError::RegistryBusy
+                } else {
+                    AcpError::AttachTimedOut
+                }
+            })?,
+            None => handshake.await,
+        };
+        self.handshake.take();
+        if let Err(error) = result {
+            let client = self.client.as_ref().expect("original SDK actor");
+            if matches!(
+                &error,
+                AcpError::IncompatibleAgent(error)
+                    if matches!(error.detail, crate::acp::state::StartupErrorDetail::InvalidProxyHello { .. })
+            ) {
+                return Err(error);
+            }
+            if !matches!(&error, AcpError::ConnectionUnavailable(_))
+                && (client.connection_unavailable().is_none()
+                    || client.connection_state.driver_finished())
+            {
+                return Err(error);
+            }
+        }
+        self.control
+            .as_mut()
+            .expect("original socket guard")
+            .0
+            .take();
+        Ok(())
+    }
+
+    pub fn attest_owner(
+        &mut self,
+        owner: crate::acp::runner_lifecycle::RunnerIdentity,
+    ) -> Result<(), AcpError> {
+        if owner.pid != self.owner.pid
+            || owner.generation != self.owner.generation
+            || owner.birth_fingerprint.is_none()
+            || self
+                .owner
+                .birth_fingerprint
+                .is_some_and(|birth| Some(birth) != owner.birth_fingerprint)
+        {
+            return Err(AcpError::RetainedRuntimeUnavailable(Box::new(
+                crate::process::worker_registry::ControlAdmissionRefusal::unconfirmed(Some(
+                    self.owner,
+                )),
+            )));
+        }
+        self.owner = owner;
+        if let Some(spec) = self.reattach.as_mut() {
+            spec.expected_owner = owner;
+        }
+        Ok(())
+    }
+
+    pub fn take_client(&mut self) -> AcpClient {
+        self.client.take().expect("completed original connection")
+    }
+
+    pub fn take_retiring_client(&mut self) -> Option<AcpClient> {
+        if self.client.is_some() {
+            if let Some(control) = self.control.as_mut() {
+                control.0.take();
+            }
+        }
+        self.client.take()
+    }
+}
+
 impl AcpClient {
     fn fake(
         session_id: AcpSessionId,
-        cmd_tx: Option<mpsc::Sender<ClientCmd>>,
-    ) -> (Self, mpsc::Sender<Event>) {
+        cmd_tx: Option<mpsc::Sender<QueuedClientCmd>>,
+    ) -> (Self, EventSender) {
         let (event_tx, event_rx) = mpsc::channel(64);
         let client = Self {
             session_id,
             inbound: Some(event_rx),
             cmd_tx,
             pending_responders: Arc::new(Mutex::new(HashMap::new())),
+            connection_state: Arc::new(ConnectionState::default()),
+            establishment_projection: None,
             _child: None,
             _adapter_lease: None,
             runner_pid: None,
+            connected_runner: None,
             native_store: None,
             connection_shutdown: tokio_util::sync::CancellationToken::new(),
+            shutdown_gate: Mutex::new(()),
             connection_task: std::sync::Mutex::new(None),
             _prime_runtime: None,
             control_loss: None,
@@ -468,7 +799,7 @@ impl AcpClient {
             pre_assignment: Arc::new(PreAssignment::new(true)),
             carried_prompts: CarriedPrompts::default(),
         };
-        (client, event_tx)
+        (client, EventSender::from(event_tx))
     }
 
     /// A client whose command consumer runs `handle` on every command.
@@ -476,18 +807,18 @@ impl AcpClient {
     fn fake_with_consumer(
         session_id: AcpSessionId,
         mut handle: impl FnMut(ClientCmd) + Send + 'static,
-    ) -> (Self, mpsc::Sender<Event>) {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ClientCmd>(16);
+    ) -> (Self, EventSender) {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<QueuedClientCmd>(16);
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                handle(cmd);
+                handle(cmd.command);
             }
         });
         Self::fake(session_id, Some(cmd_tx))
     }
 
-    #[cfg(test)]
-    pub(crate) fn fake_for_test_held_close(
+    #[cfg(any(test, debug_assertions))]
+    pub fn fake_for_test_held_close(
         session_id: AcpSessionId,
     ) -> (
         Self,
@@ -519,12 +850,16 @@ impl AcpClient {
     }
 
     #[cfg(any(test, debug_assertions))]
-    pub(crate) async fn test_flush_commands(&self) {
+    pub async fn test_flush_commands(&self) {
         let (done, flushed) = oneshot::channel();
         self.cmd_tx
             .as_ref()
             .expect("command recorder")
-            .send(ClientCmd::FlushForTest(done))
+            .send(QueuedClientCmd {
+                command: ClientCmd::FlushForTest(done),
+                scope: None,
+                correlation: None,
+            })
             .await
             .expect("recorder running");
         tokio::time::timeout(std::time::Duration::from_secs(5), flushed)
@@ -545,15 +880,50 @@ impl AcpClient {
     }
 
     /// A client that spawns nothing, for structured view state tests.
-    pub fn fake_for_test(session_id: AcpSessionId) -> (Self, mpsc::Sender<Event>) {
+    pub fn fake_for_test(session_id: AcpSessionId) -> (Self, EventSender) {
         Self::fake(session_id, None)
+    }
+
+    /// Model the SDK task's ownership of a fixture's sole event producer.
+    /// Shutdown joins this task; queued events remain available to the drainer.
+    #[cfg(any(test, debug_assertions))]
+    pub fn with_test_owned_event_producer(mut self, producer: EventSender) -> Self {
+        let shutdown = self.connection_shutdown.clone();
+        let task = self
+            .connection_task
+            .get_mut()
+            .expect("connection task mutex poisoned");
+        assert!(
+            task.is_none(),
+            "fake client must not already own a producer"
+        );
+        *task = Some(tokio::spawn(async move {
+            shutdown.cancelled().await;
+            drop(producer);
+        }));
+        self
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_observe_native_ready(&self) {
+        self.connection_state.established();
+        self.connection_state.record_usable();
+        self.connection_state.finish_bootstrap();
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_observe_native_loss(&self) {
+        self.connection_state.observe(
+            crate::acp::state::AcpConnectionSource::Native,
+            crate::acp::state::AcpConnectionCause::StdoutEof,
+        );
     }
 
     /// Every command fails with `AgentExited`, as between a connection task
     /// ending and its respawn (#3401).
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_dead_connection(session_id: AcpSessionId) -> Self {
-        let (cmd_tx, _) = mpsc::channel::<ClientCmd>(16);
+        let (cmd_tx, _) = mpsc::channel::<QueuedClientCmd>(16);
         Self::fake(session_id, Some(cmd_tx)).0
     }
 
@@ -561,7 +931,7 @@ impl AcpClient {
     #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_cancel_write_fails(
         session_id: AcpSessionId,
-    ) -> (Self, mpsc::Sender<Event>) {
+    ) -> (Self, crate::acp::event_sender::EventSender) {
         Self::fake_with_consumer(session_id, |cmd| {
             if let ClientCmd::Cancel { respond_to, .. } = cmd {
                 let _ = respond_to.send(Err(AcpError::NotRunning));
@@ -574,7 +944,7 @@ impl AcpClient {
     #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_recording(
         session_id: AcpSessionId,
-    ) -> (Self, mpsc::Sender<Event>, Arc<AtomicBool>) {
+    ) -> (Self, EventSender, Arc<AtomicBool>) {
         let saw_delete = Arc::new(AtomicBool::new(false));
         let flag = saw_delete.clone();
         let (client, event_tx) = Self::fake_with_consumer(session_id, move |cmd| {
@@ -591,11 +961,7 @@ impl AcpClient {
     #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_cmd_recording(
         session_id: AcpSessionId,
-    ) -> (
-        Self,
-        mpsc::Sender<Event>,
-        Arc<std::sync::Mutex<Vec<&'static str>>>,
-    ) {
+    ) -> (Self, EventSender, Arc<std::sync::Mutex<Vec<&'static str>>>) {
         Self::fake_for_test_cmd_recording_with_prompts(session_id, Arc::default())
     }
 
@@ -604,11 +970,7 @@ impl AcpClient {
     pub fn fake_for_test_cmd_recording_with_prompts(
         session_id: AcpSessionId,
         prompts: Arc<std::sync::Mutex<Vec<String>>>,
-    ) -> (
-        Self,
-        mpsc::Sender<Event>,
-        Arc<std::sync::Mutex<Vec<&'static str>>>,
-    ) {
+    ) -> (Self, EventSender, Arc<std::sync::Mutex<Vec<&'static str>>>) {
         let cmds = Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = cmds.clone();
         let (client, event_tx) = Self::fake_with_consumer(session_id, move |cmd| {
@@ -620,6 +982,8 @@ impl AcpClient {
                         .push(steer::first_text_block(&input.blocks));
                     "prompt"
                 }
+                ClientCmd::InitialPromptIntent(_) => "initial_prompt_intent",
+                ClientCmd::CancelInitialPrompt { .. } => "cancel_initial_prompt",
                 ClientCmd::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(CancelOutcome::Requested));
                     "cancel"
@@ -669,7 +1033,7 @@ impl AcpClient {
     pub fn fake_for_test_reset_error(
         session_id: AcpSessionId,
         outcome: ResetSessionOutcome,
-    ) -> (Self, mpsc::Sender<Event>) {
+    ) -> (Self, EventSender) {
         Self::fake_with_consumer(session_id, move |cmd| match cmd {
             ClientCmd::ResetSession { respond_to, .. } => {
                 let _ = respond_to.send(outcome.clone());
@@ -681,12 +1045,34 @@ impl AcpClient {
         })
     }
 
+    #[cfg(any(test, debug_assertions))]
+    pub async fn spawn_with_test_runner(
+        config: SpawnConfig,
+        session_id: AcpSessionId,
+        runner: impl Into<TestRunner>,
+    ) -> Result<Self, AcpError> {
+        runner::TEST_RUNNER
+            .scope(runner.into(), Self::spawn(config, session_id))
+            .await
+    }
+
     /// Launch an agent: a detached runner when `socket_path` is set, else an
     /// in-proc stdio subprocess (tests).
-    pub async fn spawn(
+    pub fn spawn(
+        config: SpawnConfig,
+        session_id: AcpSessionId,
+    ) -> futures_util::future::BoxFuture<'static, Result<Self, AcpError>> {
+        Box::pin(Self::poll_spawn(config, session_id))
+    }
+
+    async fn poll_spawn(
         mut config: SpawnConfig,
         session_id: AcpSessionId,
     ) -> Result<Self, AcpError> {
+        let constructor = config
+            .launch_lease
+            .as_ref()
+            .and_then(|lease| lease.retain_original_constructor());
         if config
             .launch_lease
             .as_ref()
@@ -709,6 +1095,25 @@ impl AcpClient {
         }
         check_admitted_plugin_adapter(&mut config)?;
         inject_agent_cli_env(&mut config)?;
+        let establishment = config
+            .launch_lease
+            .as_ref()
+            .and_then(|lease| lease.admission())
+            .and_then(|admission| admission.establishment)
+            .ok_or_else(|| {
+                AcpError::Spawn(
+                    "native establishment requires an exact durable Pending attempt".into(),
+                )
+            })?;
+        let projection = Arc::new(crate::acp::event_sender::ProjectionState::new(Some(
+            Arc::clone(&establishment),
+        )));
+        config
+            .launch_lease
+            .as_ref()
+            .expect("validated original lease")
+            .retirement()
+            .retain_establishment_projection(Arc::clone(&projection));
         let state = Arc::<SessionState>::default();
         state.pin_presentations(config.execution.as_ref());
         state.pin_fs_roots(&config.cwd, &config.additional_dirs);
@@ -745,13 +1150,12 @@ impl AcpClient {
             return Err(AcpError::Spawn("launch cancelled before spawning".into()));
         }
         let launch = |sandbox, native_store: &Option<crate::session::ExecutionBinding>| Launch {
-            mode: ConnectMode::Fresh {
-                stored_acp_session_id: config.stored_acp_session_id.clone(),
-                seed_history_replay: config.seed_history_replay,
-                fork_from: config.fork_from.clone(),
-                prior_conversation: config.prior_conversation,
-                logged_subagents: config.logged_subagents.clone(),
-            },
+            projection: Arc::clone(&projection),
+            native_scope: config
+                .launch_lease
+                .as_ref()
+                .and_then(|lease| lease.native_scope().ok().flatten()),
+            mode: ConnectMode::Fresh,
             session_id: session_id.clone(),
             cwd: config.cwd.clone(),
             additional_dirs: config.additional_dirs.clone(),
@@ -773,6 +1177,7 @@ impl AcpClient {
                 .cloned(),
             cancellation: cancellation.clone(),
             state: state.clone(),
+            logged_subagents: config.logged_subagents.clone(),
             carried_prompts: config
                 .launch_lease
                 .as_ref()
@@ -781,6 +1186,16 @@ impl AcpClient {
         };
 
         if let Some(socket_path) = config.socket_path.clone() {
+            let retained = Self::check_fresh_runner_admission(&session_id.0, &cancellation).await?;
+            if let Some(record) =
+                retained.filter(crate::process::worker_registry::retained_process_may_be_alive)
+            {
+                return Err(AcpError::RetainedRuntimeUnavailable(Box::new(
+                    crate::process::worker_registry::ControlAdmissionRefusal::unconfirmed(Some(
+                        crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record),
+                    )),
+                )));
+            }
             // A fresh spawn overwrites the registry entry, so reap any prior
             // runner's process group first or its children leak (#1689).
             crate::process::worker_registry::terminate_and_wait(&session_id.0)
@@ -790,12 +1205,20 @@ impl AcpClient {
                 return Err(AcpError::Spawn("launch cancelled before spawning".into()));
             }
             let runner_sandbox = sandbox.as_ref().map(|(handle, _)| handle);
-            let (runner_pid, native_store, runner_exit) =
+            let (runner_identity, native_store, runner_exit) =
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
+            #[cfg(any(test, debug_assertions))]
+            let gate = { OWNED_REGISTRATION_GATE.lock().unwrap().take() };
+            #[cfg(any(test, debug_assertions))]
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(runner_identity);
+                let _ = release.await;
+            }
             let launch = launch(sandbox, &native_store);
             let reattach = ReattachSpec {
                 socket_path: socket_path.clone(),
+                expected_owner: runner_identity,
                 cwd: launch.cwd.clone(),
                 additional_dirs: launch.additional_dirs.clone(),
                 sandbox: launch.sandbox.clone(),
@@ -807,12 +1230,42 @@ impl AcpClient {
                 adapter_compat: launch.adapter_compat.clone(),
                 state: launch.state.clone(),
             };
-            let mut client =
-                Self::connect_via_socket(socket_path, launch, None, Some(runner_exit)).await?;
-            client.runner_pid = Some(runner_pid);
-            client.native_store = native_store;
-            client.reattach = Some(Box::new(reattach));
-            return Ok(client);
+            let mut pending = PendingRunnerConnection::new(
+                socket_path,
+                launch,
+                runner_identity,
+                native_store,
+                Some(runner_exit),
+            )?;
+            pending.reattach = Some(Box::new(reattach));
+            let advanced = pending.advance(None).await;
+            if let (Some(lease), Some(projection)) = (
+                config.launch_lease.as_ref(),
+                pending
+                    .client
+                    .as_ref()
+                    .and_then(AcpClient::establishment_projection),
+            ) {
+                lease
+                    .retirement()
+                    .retain_establishment_projection(projection);
+            }
+            if let Err(error) = advanced {
+                if matches!(
+                    &error,
+                    AcpError::RegistryBusy | AcpError::RetainedRuntimeUnavailable(_)
+                ) {
+                    if let Some(lease) = config.launch_lease.as_ref() {
+                        lease.retirement().defer_registration(pending, constructor);
+                        return Err(error);
+                    }
+                }
+                if let Some(client) = pending.client.as_ref() {
+                    let _ = client.shutdown().await;
+                }
+                return Err(error);
+            }
+            return Ok(pending.take_client());
         }
 
         let (mut child, native_store, prime_runtime, adapter_lease) = spawn_subprocess(&config)?;
@@ -839,11 +1292,39 @@ impl AcpClient {
         if let Err(error) =
             wait_for_handshake(&label, ready_rx, Some(&child), &install_binary, None).await
         {
-            let _ = client.shutdown().await;
-            return Err(error);
+            if !matches!(&error, AcpError::ConnectionUnavailable(_))
+                && (client.connection_unavailable().is_none()
+                    || client.connection_state.driver_finished())
+            {
+                let _ = client.shutdown().await;
+                return Err(error);
+            }
         }
         client.native_store = native_store;
         Ok(client)
+    }
+
+    async fn check_fresh_runner_admission(
+        session_id: &str,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<crate::process::worker_registry::WorkerRecord>, AcpError> {
+        use crate::process::worker_registry::{self, ControlAdmissionRefusal, RegistryBusy};
+
+        let deadline = tokio::time::Instant::now() + runner::runner_socket_deadline();
+        let registry = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(AcpError::Spawn("launch cancelled before spawning".into())),
+            result = worker_registry::registry_lock_until(session_id, deadline) => result.map_err(|error| {
+                if error.is::<RegistryBusy>() {
+                    AcpError::RegistryBusy
+                } else {
+                    AcpError::RetainedRuntimeUnavailable(Box::new(ControlAdmissionRefusal::unconfirmed(None)))
+                }
+            })?,
+        };
+        registry
+            .control_admission()
+            .map_err(|refusal| AcpError::RetainedRuntimeUnavailable(Box::new(refusal)))
     }
 
     /// Dial a runner's control socket, which carries the whole transport
@@ -853,72 +1334,24 @@ impl AcpClient {
         socket_path: PathBuf,
         launch: Launch,
         deadline: Option<tokio::time::Instant>,
-        runner_exit: Option<tokio::sync::watch::Receiver<Option<String>>>,
+        expected_owner: crate::acp::runner_lifecycle::RunnerIdentity,
+        native_store: Option<crate::session::ExecutionBinding>,
+        runner_exit: Option<RunnerExit>,
     ) -> Result<Self, AcpError> {
-        let control_path = crate::process::worker::control_socket_sibling(&socket_path);
-        // Debug-only #1890 hook: fail a fresh handshake after the runner is up.
-        #[cfg(debug_assertions)]
-        if matches!(launch.mode, ConnectMode::Fresh { .. })
-            && take_injected_fresh_handshake_failure()
-        {
-            return Err(AcpError::Spawn(
-                "injected fresh-handshake failure (AOE_ACP_TEST_FAIL_FIRST_HANDSHAKES)".into(),
-            ));
-        }
-        let label = launch.session_id.0.clone();
-        let terminal_claim = launch.state.terminal_claim.clone();
-        // The reader may see a cached completion right after Attach, before
-        // the handshake marks the adopted turn.
-        let prompt_in_flight = Arc::new(AtomicBool::new(matches!(
-            &launch.mode,
-            ConnectMode::Resume {
-                in_flight_turn: true,
-                ..
+        let mut pending = PendingRunnerConnection::new(
+            socket_path,
+            launch,
+            expected_owner,
+            native_store,
+            runner_exit,
+        )?;
+        if let Err(error) = pending.advance(deadline).await {
+            if let Some(client) = pending.client.as_ref() {
+                let _ = client.shutdown().await;
             }
-        )));
-        let events = mpsc::channel(64);
-        let connected = tokio::select! {
-            biased;
-            _ = launch.cancellation.cancelled() => {
-                return Err(AcpError::Spawn("runner construction cancelled".into()));
-            }
-            connected = connect_runner_control_v3(
-                &control_path, label.clone(),
-                terminal_claim.clone(), prompt_in_flight.clone(),
-            ) => connected,
-            status = runner_exited(runner_exit) => {
-                return Err(AcpError::Spawn(format!(
-                    "runner exited before attaching control socket {} ({status}); see the session log for its stderr",
-                    control_path.display()
-                )));
-            }
-        };
-        let (control, crate_transport) = connected.map_err(|error| {
-            AcpError::Spawn(format!(
-                "runner control attach failed at {}: {error:#}",
-                control_path.display()
-            ))
-        })?;
-        let (read_half, write_half) = tokio::io::split(crate_transport);
-        let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
-        // Shuts the runner channel down if the handshake fails or is dropped.
-        let mut handshake_control = ShutdownControlOnDrop(Some(control.clone()));
-        let install_binary = launch.install_binary.clone();
-        let control_loss = control.loss_handle();
-        let runner = RunnerLink {
-            control,
-            prompt_in_flight,
-        };
-        let (mut client, ready_rx) = launch.start(events, transport, None, Some(runner));
-        client.control_loss = Some(control_loss);
-        if let Err(error) =
-            wait_for_handshake(&label, ready_rx, None, &install_binary, deadline).await
-        {
-            let _ = client.shutdown().await;
             return Err(error);
         }
-        handshake_control.0.take();
-        Ok(client)
+        Ok(pending.take_client())
     }
 
     /// Reattach to a live runner on `aoe serve` startup. The agent still holds
@@ -933,6 +1366,7 @@ impl AcpClient {
         additional_dirs: Vec<PathBuf>,
         stored_acp_session_id: String,
         in_flight_turn: bool,
+        unsuccessful_main: bool,
         session_id: AcpSessionId,
         sandbox: Option<(SessionSandbox, SandboxPathMap)>,
         agent_key: String,
@@ -940,6 +1374,7 @@ impl AcpClient {
         deadline: Option<tokio::time::Instant>,
         launch_lease: Option<crate::acp::runner_lifecycle::Lease>,
         claude_home: Option<PathBuf>,
+        native_store: Option<crate::session::ExecutionBinding>,
         proxy: Option<ProxySpec>,
         degraded: bool,
         adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
@@ -947,8 +1382,27 @@ impl AcpClient {
     ) -> Result<Self, AcpError> {
         let state = Arc::<SessionState>::default();
         state.pin_presentations(execution);
+        let expected_owner = match launch_lease
+            .as_ref()
+            .and_then(|lease| lease.spawned_runner())
+        {
+            Some(identity) => identity,
+            None => {
+                let record = crate::process::worker_registry::control_admission(&session_id.0)
+                    .map_err(|refusal| AcpError::RetainedRuntimeUnavailable(Box::new(refusal)))?
+                    .ok_or_else(|| {
+                        AcpError::RetainedRuntimeUnavailable(Box::new(
+                            crate::process::worker_registry::ControlAdmissionRefusal::unconfirmed(
+                                None,
+                            ),
+                        ))
+                    })?;
+                crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record)
+            }
+        };
         let spec = ReattachSpec {
             socket_path,
+            expected_owner,
             cwd,
             additional_dirs,
             sandbox,
@@ -963,9 +1417,10 @@ impl AcpClient {
         let mode = ConnectMode::Resume {
             acp_session_id: stored_acp_session_id,
             in_flight_turn,
+            unsuccessful_main,
             live_recovery: None,
         };
-        Self::resume(spec, session_id, mode, deadline, launch_lease).await
+        Self::resume(spec, session_id, mode, deadline, launch_lease, native_store).await
     }
 
     async fn resume(
@@ -974,7 +1429,20 @@ impl AcpClient {
         mode: ConnectMode,
         deadline: Option<tokio::time::Instant>,
         launch_lease: Option<crate::acp::runner_lifecycle::Lease>,
+        native_store: Option<crate::session::ExecutionBinding>,
     ) -> Result<Self, AcpError> {
+        let original = launch_lease
+            .as_ref()
+            .and_then(|lease| lease.admission())
+            .and_then(|admission| admission.establishment);
+        let projection = Arc::new(crate::acp::event_sender::ProjectionState::read_only(
+            original,
+        ));
+        if let Some(lease) = &launch_lease {
+            lease
+                .retirement()
+                .retain_establishment_projection(Arc::clone(&projection));
+        }
         // The binary name keeps the compatibility gate active on reattach; an
         // unknown agent maps to `Other` anyway.
         if let Some(lease) = &launch_lease {
@@ -994,6 +1462,10 @@ impl AcpClient {
         )?;
         let launch = Launch {
             session_id,
+            projection,
+            native_scope: launch_lease
+                .as_ref()
+                .and_then(|lease| lease.native_scope().ok().flatten()),
             mode,
             cwd: spec.cwd.clone(),
             additional_dirs: spec.additional_dirs.clone(),
@@ -1017,32 +1489,128 @@ impl AcpClient {
                     lease.cancellation().child_token()
                 }),
             state: spec.state.clone(),
+            logged_subagents: Default::default(),
             carried_prompts: launch_lease
                 .as_ref()
                 .and_then(|lease| lease.carried_prompts())
                 .unwrap_or_default(),
         };
-        let mut client =
-            Self::connect_via_socket(spec.socket_path.clone(), launch, deadline, None).await?;
+        let mut client = Self::connect_via_socket(
+            spec.socket_path.clone(),
+            launch,
+            deadline,
+            spec.expected_owner,
+            native_store,
+            None,
+        )
+        .await?;
         client.reattach = Some(Box::new(spec));
         Ok(client)
     }
 
+    pub fn establishment_projection(
+        &self,
+    ) -> Option<Arc<crate::acp::event_sender::ProjectionState>> {
+        self.establishment_projection
+            .clone()
+            .or_else(|| self.connection_state.projection.get().cloned())
+    }
+
+    pub fn connection_unavailable(&self) -> Option<crate::acp::state::AcpConnectionUnavailability> {
+        self.connection_state.loss()
+    }
+
+    pub fn owns_connection_loss(
+        &self,
+        state: &Arc<ConnectionState>,
+        observation: crate::acp::state::AcpConnectionUnavailability,
+    ) -> bool {
+        Arc::ptr_eq(&self.connection_state, state)
+            && self.connection_state.loss() == Some(observation)
+    }
+
+    pub fn original_request_context(
+        &self,
+    ) -> Option<crate::acp::establishment::NativeRequestContext> {
+        use crate::acp::establishment::{NativeRequestContext, NativeRequestScope};
+        let projection = self.establishment_projection()?;
+        let receipt = projection.receipt_snapshot()?;
+        let attempt = projection.attempt()?;
+        let owner = self.connected_runner?;
+        if !attempt.same_source(&receipt.attempt) || receipt.owner != owner {
+            return None;
+        }
+        NativeRequestContext::new(
+            NativeRequestScope::Original {
+                attempt,
+                owner,
+                store: self.native_store.clone().map(Arc::new),
+                operation: None,
+            },
+            None,
+        )
+        .with_original_evidence(receipt)
+        .ok()
+    }
+
+    pub fn connection_ready(&self) -> bool {
+        self.connection_state.ready()
+            && self
+                .establishment_projection
+                .as_ref()
+                .is_none_or(|projection| projection.applied().is_some())
+    }
+
+    pub async fn wait_until_usable(&self) -> Result<(), AcpError> {
+        self.connection_state.wait_until_usable().await
+    }
+
+    pub fn original_establishment_rejection(
+        &self,
+        expected: crate::acp::establishment::AttemptId,
+    ) -> Option<AcpError> {
+        let raw = {
+            let rejection = self
+                .connection_state
+                .original_establishment_rejection
+                .lock()
+                .expect("original establishment rejection");
+            let (_, raw) = rejection
+                .as_ref()
+                .filter(|(attempt, _)| *attempt == expected)?;
+            Arc::clone(raw)
+        };
+        let error = errors::acp_error_from_value(Arc::unwrap_or_clone(raw));
+        let message = errors::public_error_message(&error);
+        if errors::is_authentication_failure(&message) {
+            return Some(AcpError::Spawn(format!("ACP connection failed: {message}")));
+        }
+        rate_limit::classify_rate_limit_error(&error, None, crate::time::Timestamp::now())
+            .map(|info| AcpError::RateLimited(Box::new(info)))
+    }
+
+    pub fn connected_runner(&self) -> Option<crate::acp::runner_lifecycle::RunnerIdentity> {
+        self.connected_runner
+    }
+
+    pub fn ensure_available(&self) -> Result<(), AcpError> {
+        self.connection_state.admit(|| ())
+    }
+
     /// Set once the runner side ended this client's control channel.
-    pub(crate) fn control_loss(&self) -> Option<control::ControlLoss> {
+    pub fn control_loss(&self) -> Option<control::ControlLoss> {
         self.control_loss.as_ref()?.get()
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_terminal_claimed(&self) -> bool {
-        self.reattach
+    pub fn verified_proxy(&self) -> bool {
+        self.control_loss
             .as_ref()
-            .is_some_and(|spec| spec.state.terminal_claim.claimed())
+            .is_some_and(control::ControlLossHandle::proxied)
     }
 
     /// Claims the terminal of the turn `loss` left in flight. `false` when no
     /// turn was in flight or a path that survived the loss already published it.
-    pub(crate) fn claim_lost_turn(&self, loss: control::ControlLoss) -> bool {
+    pub fn claim_lost_turn(&self, loss: control::ControlLoss) -> bool {
         loss.turn_in_flight
             && self
                 .reattach
@@ -1053,7 +1621,7 @@ impl AcpClient {
     /// Dial the same runner again after [`Self::control_loss`]. Ready before
     /// the resume, whose replay the caller must drain; `AcpSessionAssigned`
     /// confirms it.
-    pub(crate) async fn reattach(
+    pub async fn reattach(
         &self,
         stored_acp_session_id: String,
         in_flight_turn: bool,
@@ -1061,9 +1629,11 @@ impl AcpClient {
         launch_lease: crate::acp::runner_lifecycle::Lease,
     ) -> Result<Self, AcpError> {
         let spec = *self.reattach.clone().ok_or(AcpError::NotRunning)?;
+        let unsuccessful_main = spec.state.terminal_claim.failed();
         let mode = ConnectMode::Resume {
             acp_session_id: stored_acp_session_id,
-            in_flight_turn,
+            in_flight_turn: in_flight_turn && !spec.state.terminal_claim.claimed(),
+            unsuccessful_main,
             live_recovery: Some(deadline),
         };
         let mut client = Self::resume(
@@ -1072,16 +1642,171 @@ impl AcpClient {
             mode,
             Some(deadline),
             Some(launch_lease),
+            self.native_store.clone(),
         )
         .await?;
         client.runner_pid = self.runner_pid;
-        client.native_store = self.native_store.clone();
         Ok(client)
     }
 
-    async fn send_cmd(&self, cmd: ClientCmd) -> Result<(), AcpError> {
+    pub fn ensure_established(&self) -> Result<(), AcpError> {
+        self.ensure_available()?;
+        // Native work cannot overtake a queued Fresh writer. Direct human
+        // resolutions use ensure_available and release their existing callback.
+        let _duration = self
+            .connection_state
+            .callback_duration
+            .try_read()
+            .map_err(|_| {
+                AcpError::ResetFailed(
+                    "conversation reset is in progress; request was not issued".into(),
+                )
+            })?;
+        if self.establishment_projection.is_some() && !self.connection_ready() {
+            return Err(crate::acp::establishment::EstablishmentRefusal::Unresolved.into());
+        }
+        Ok(())
+    }
+
+    /// Capture a new operation from this client's certified original projection.
+    /// The value is frozen before the command encounters its first queue await.
+    pub async fn capture_operation_context(
+        &self,
+        correlation: crate::acp::establishment::NativeOperationCorrelation,
+        deadline: tokio::time::Instant,
+        expected: Option<&crate::acp::establishment::EstablishmentAttempt>,
+    ) -> Result<Option<crate::acp::establishment::NativeRequestContext>, AcpError> {
+        use crate::acp::establishment::{EstablishmentRefusal, NativeOperationPermission};
+        self.ensure_established()?;
+        let Some(projection) = self.establishment_projection() else {
+            // Unprojected local clients have no native authority to transport.
+            return if self.connected_runner.is_none() && expected.is_none() {
+                Ok(None)
+            } else {
+                Err(EstablishmentRefusal::Unconfirmed.into())
+            };
+        };
+        let applied = projection
+            .applied()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let receipt = projection
+            .receipt_snapshot()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let owner = self
+            .connected_runner
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        if applied.attempt_id != receipt.attempt.id
+            || expected.is_some_and(|expected| !receipt.attempt.same_source(expected))
+        {
+            return Err(EstablishmentRefusal::Superseded.into());
+        }
+        let permission = tokio::select! {
+            biased;
+            _ = self.connection_state.wait_callback_end() => {
+                self.ensure_established()?;
+                return Err(AcpError::NotRunning);
+            }
+            _ = self.connection_shutdown.cancelled() => {
+                self.ensure_established()?;
+                return Err(AcpError::NotRunning);
+            }
+            captured = tokio::time::timeout_at(deadline,
+                NativeOperationPermission::capture_owned(&receipt, owner, correlation, deadline),
+            ) => captured.map_err(|_| AcpError::RegistryBusy)?
+                .map_err(|error| {
+                    if error.is::<crate::process::worker_registry::RegistryBusy>() {
+                        AcpError::RegistryBusy
+                    } else {
+                        EstablishmentRefusal::Superseded.into()
+                    }
+                })?,
+        };
+        self.ensure_established()?;
+        if !projection
+            .applied()
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &applied))
+            || !projection
+                .receipt_snapshot()
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &receipt))
+        {
+            return Err(EstablishmentRefusal::Superseded.into());
+        }
+        Ok(Some(crate::acp::establishment::NativeRequestContext::new(
+            crate::acp::establishment::NativeRequestScope::Operation {
+                permission: Arc::new(permission),
+            },
+            Some(receipt),
+        )))
+    }
+
+    async fn queue_command(
+        &self,
+        command: ClientCmd,
+        correlation: Option<crate::acp::establishment::NativeOperationCorrelation>,
+    ) -> Result<QueuedClientCmd, AcpError> {
+        use crate::acp::establishment::EstablishmentRefusal;
+        if command.requires_operation() != correlation.is_some() {
+            return Err(EstablishmentRefusal::Unconfirmed.into());
+        }
+        let scope = match &command {
+            ClientCmd::Shutdown => None,
+            #[cfg(any(test, debug_assertions))]
+            ClientCmd::FlushForTest(_) => None,
+            ClientCmd::ResumeBackgroundTailing(_) | ClientCmd::ResumeTaskTailing(_) => None,
+            _ => {
+                let deadline = match &command {
+                    ClientCmd::ResetSession { deadline, .. } => *deadline,
+                    _ => tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT,
+                };
+                self.capture_operation_context(
+                    correlation.ok_or(EstablishmentRefusal::Unconfirmed)?,
+                    deadline,
+                    None,
+                )
+                .await?
+            }
+        };
+        Ok(QueuedClientCmd {
+            command,
+            scope,
+            correlation,
+        })
+    }
+
+    async fn send_cmd(
+        &self,
+        cmd: ClientCmd,
+        request_nonce: Option<uuid::Uuid>,
+    ) -> Result<crate::acp::establishment::NativeOperationCorrelation, AcpError> {
+        let correlation = crate::acp::establishment::NativeOperationCorrelation::new(request_nonce);
+        let queued = self.queue_command(cmd, Some(correlation)).await?;
+        self.send_queued(queued).await?;
+        Ok(correlation)
+    }
+
+    pub fn initial_prompt_intent_available(&self) -> bool {
+        self.connection_state.initial_prompt_intent_available()
+    }
+
+    async fn send_queued(&self, queued: QueuedClientCmd) -> Result<(), AcpError> {
+        self.ensure_established()?;
         let cmd_tx = self.cmd_tx.as_ref().ok_or(AcpError::NotRunning)?;
-        cmd_tx.send(cmd).await.map_err(|_| AcpError::AgentExited)
+        let permit = tokio::select! {
+            biased;
+            observation = self.connection_state.wait_unavailable() =>
+                return Err(AcpError::ConnectionUnavailable(observation)),
+            permit = cmd_tx.reserve() => permit.map_err(|_| {
+                self.connection_unavailable().map(AcpError::ConnectionUnavailable)
+                    .unwrap_or(AcpError::NotRunning)
+            })?,
+        };
+        self.ensure_established()?;
+        self.connection_state.admit(|| {
+            permit.send(queued);
+        })?;
+        Ok(())
     }
 
     /// Attachments follow the text block, which an attachment-only prompt
@@ -1094,38 +1819,18 @@ impl AcpClient {
         self.send_prompt_as(text, text, attachments).await
     }
 
-    /// Sends `text` to the agent while a refusal hands back `original`, so
-    /// text added to the prompt never reaches the transcript or Retry.
+    /// Sends the augmented text while keeping the original for retry.
     pub async fn send_prompt_as(
         &self,
         text: &str,
         original: &str,
         attachments: &[AttachmentBlob],
     ) -> Result<(), AcpError> {
-        use base64::Engine as _;
+        self.ensure_established()?;
         if self.cmd_tx.is_none() {
             return Err(AcpError::NotRunning);
         }
-        let mut blocks = Vec::with_capacity(1 + attachments.len());
-        if !text.is_empty() || attachments.is_empty() {
-            blocks.push(ContentBlock::Text(TextContent::new(text)));
-        }
-        for att in attachments {
-            let data = base64::engine::general_purpose::STANDARD.encode(&att.data);
-            let mime = att.mime_type.clone();
-            blocks.push(match att.kind {
-                PromptAttachmentKind::Image => ContentBlock::Image(ImageContent::new(data, mime)),
-                PromptAttachmentKind::Audio => ContentBlock::Audio(AudioContent::new(data, mime)),
-                PromptAttachmentKind::Resource => {
-                    // The bytes never leave the daemon; the uri only names them.
-                    let uri = format!("attachment:///{}", att.id);
-                    let blob = BlobResourceContents::new(data, uri).mime_type(mime);
-                    ContentBlock::Resource(EmbeddedResource::new(
-                        EmbeddedResourceResource::BlobResourceContents(blob),
-                    ))
-                }
-            });
-        }
+        let blocks = Self::prompt_blocks(text, attachments);
         // Behind carried prompts it must keep their order and survive a second
         // restart that takes the carrier. A carried prompt has no token, and is
         // never registered, so a restart cannot take it from both lists.
@@ -1140,7 +1845,10 @@ impl AcpClient {
         };
         let prompt = self.pre_assignment.register(prompt);
         let token = prompt.token;
-        let sent = self.send_cmd(ClientCmd::Prompt(prompt)).await;
+        let sent = self
+            .send_cmd(ClientCmd::Prompt(prompt), None)
+            .await
+            .map(|_| ());
         if sent.is_err() {
             self.pre_assignment.unregister(token);
         }
@@ -1150,25 +1858,221 @@ impl AcpClient {
     /// Prompts accepted before this client's session was assigned, in order,
     /// and whether it was already assigned. Each prompt is delivered by the
     /// replacement or skipped by this client's own command loop, never both.
-    pub(crate) fn take_unassigned_prompts(&self) -> (Vec<PromptInput>, bool) {
+    pub fn take_unassigned_prompts(&self) -> (Vec<PromptInput>, bool) {
         self.pre_assignment.take_for_handoff()
     }
 
     /// Drops the prompts accepted before assignment, so a restart carries none.
-    pub(crate) fn discard_unassigned_prompts(&self) {
+    pub fn discard_unassigned_prompts(&self) {
         self.pre_assignment.discard_unassigned();
     }
 
     /// A client whose session is not assigned yet, as a fresh start is.
     #[cfg(any(test, debug_assertions))]
-    pub(crate) fn unassigned_for_test(mut self) -> Self {
+    pub fn unassigned_for_test(mut self) -> Self {
         self.pre_assignment = Arc::new(PreAssignment::new(false));
         self
     }
 
     #[cfg(any(test, debug_assertions))]
-    pub(crate) fn mark_assigned_for_test(&self) {
+    pub fn mark_assigned_for_test(&self) {
         self.pre_assignment.mark_assigned();
+    }
+
+    fn prompt_blocks(text: &str, attachments: &[AttachmentBlob]) -> Vec<ContentBlock> {
+        use base64::Engine as _;
+        let mut blocks = Vec::with_capacity(1 + attachments.len());
+        if !text.is_empty() || attachments.is_empty() {
+            blocks.push(ContentBlock::Text(TextContent::new(text)));
+        }
+        for att in attachments {
+            let data = base64::engine::general_purpose::STANDARD.encode(&att.data);
+            let mime = att.mime_type.clone();
+            blocks.push(match att.kind {
+                PromptAttachmentKind::Image => ContentBlock::Image(ImageContent::new(data, mime)),
+                PromptAttachmentKind::Audio => ContentBlock::Audio(AudioContent::new(data, mime)),
+                PromptAttachmentKind::Resource => {
+                    let uri = format!("attachment:///{}", att.id);
+                    let blob = BlobResourceContents::new(data, uri).mime_type(mime);
+                    ContentBlock::Resource(EmbeddedResource::new(
+                        EmbeddedResourceResource::BlobResourceContents(blob),
+                    ))
+                }
+            });
+        }
+        blocks
+    }
+
+    pub async fn prepare_initial_prompt(
+        self: &Arc<Self>,
+        expected: Arc<crate::acp::establishment::EstablishmentAttempt>,
+        cancellation: tokio_util::sync::CancellationToken,
+        text: &str,
+        attachments: &[AttachmentBlob],
+    ) -> Result<commands::PreparedInitialPrompt, AcpError> {
+        use crate::acp::establishment::{CreationStage, EstablishmentOrigin, EstablishmentRefusal};
+        self.ensure_available()?;
+        if !(self.initial_prompt_intent_available() || self.connection_ready())
+            || expected.session_id != self.session_id.0
+            || !matches!(
+                expected.origin,
+                EstablishmentOrigin::Creation {
+                    stage: CreationStage::Admitted
+                }
+            )
+        {
+            return Err(EstablishmentRefusal::Unresolved.into());
+        }
+        let owner = self
+            .connected_runner
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let sender = self.cmd_tx.as_ref().ok_or(AcpError::NotRunning)?.clone();
+        let permit = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(AcpError::NotRunning),
+            _ = self.connection_state.wait_callback_end() => return Err(AcpError::NotRunning),
+            reserved = sender.reserve_owned() => reserved.map_err(|_| AcpError::NotRunning)?,
+        };
+        self.ensure_available()?;
+        let id = uuid::Uuid::new_v4();
+        let input = PromptInput {
+            blocks: Self::prompt_blocks(text, attachments),
+            attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
+            original: None,
+            token: 0,
+        };
+        {
+            let mut slot = self.connection_state.initial_prompt.lock().unwrap();
+            if slot.is_some() || cancellation.is_cancelled() {
+                return Err(EstablishmentRefusal::Unresolved.into());
+            }
+            *slot = Some(commands::InitialPromptState {
+                id,
+                cancellation: cancellation.clone(),
+                seq: None,
+                correlation: None,
+                issued: false,
+                input: Some(input),
+            });
+        }
+        let queued = QueuedClientCmd {
+            command: ClientCmd::InitialPromptIntent(commands::InitialPromptIntent {
+                id,
+                client: Arc::downgrade(self),
+                expected,
+                owner,
+                cancellation,
+            }),
+            scope: None,
+            correlation: None,
+        };
+        Ok(commands::PreparedInitialPrompt {
+            client: Arc::clone(self),
+            id,
+            permit: Some(permit),
+            queued: Some(queued),
+        })
+    }
+
+    pub fn initial_prompt_identity(&self) -> Option<uuid::Uuid> {
+        if self.ensure_available().is_err() {
+            return None;
+        }
+        self.connection_state
+            .initial_prompt
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|pending| !pending.cancellation.is_cancelled())
+            .map(|pending| pending.id)
+    }
+
+    pub fn take_cancelled_initial_prompt(&self, id: uuid::Uuid, seq: u64) -> bool {
+        let mut slot = self.connection_state.initial_prompt.lock().unwrap();
+        if slot.as_ref().is_some_and(|pending| {
+            pending.id == id
+                && pending.seq == Some(seq)
+                && pending.correlation.is_none()
+                && !pending.issued
+                && pending.cancellation.is_cancelled()
+        }) {
+            slot.take();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn take_initial_prompt_for_restart(&self) -> Option<PromptInput> {
+        self.connection_state
+            .admit(|| {
+                let mut slot = self.connection_state.initial_prompt.lock().unwrap();
+                let pending = slot.as_ref()?;
+                if pending.seq.is_none()
+                    || pending.correlation.is_some()
+                    || pending.issued
+                    || pending.cancellation.is_cancelled()
+                {
+                    return None;
+                }
+                let pending = slot.take()?;
+                pending.cancellation.cancel();
+                pending.input
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn clear_initial_prompt(&self, id: uuid::Uuid) {
+        let mut slot = self.connection_state.initial_prompt.lock().unwrap();
+        if slot.as_ref().is_some_and(|pending| pending.id == id) {
+            slot.take();
+        }
+    }
+
+    fn cancel_pending_initial_prompt(&self) {
+        if let Some(pending) = self
+            .connection_state
+            .initial_prompt
+            .lock()
+            .unwrap()
+            .as_ref()
+        {
+            pending.cancellation.cancel();
+        }
+    }
+
+    pub async fn cancel_initial_prompt(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<commands::InitialPromptCancellation, AcpError> {
+        use commands::InitialPromptCancellation;
+        self.ensure_available()?;
+        let expected = {
+            let mut slot = self.connection_state.initial_prompt.lock().unwrap();
+            let Some(pending) = slot.as_mut().filter(|pending| pending.id == id) else {
+                return Ok(InitialPromptCancellation::Missing);
+            };
+            if pending.cancellation.is_cancelled() {
+                return Ok(InitialPromptCancellation::Missing);
+            }
+            if !pending.issued {
+                pending.cancellation.cancel();
+                if pending.correlation.is_some() {
+                    return Ok(InitialPromptCancellation::ConsumerWillSettle);
+                }
+                return Ok(match pending.seq {
+                    Some(seq) => InitialPromptCancellation::Pending { seq },
+                    None => InitialPromptCancellation::BeforePublication,
+                });
+            }
+            pending
+                .correlation
+                .ok_or(crate::acp::establishment::EstablishmentRefusal::Unconfirmed)?
+        };
+        self.send_cmd(ClientCmd::CancelInitialPrompt { id, expected }, None)
+            .await?;
+        Ok(InitialPromptCancellation::Issued)
     }
 
     /// Best-effort `session/cancel`; Ok even with no turn in flight. With
@@ -1180,7 +2084,7 @@ impl AcpClient {
         expect: Option<TurnIdentity>,
     ) -> Result<CancelOutcome, AcpError> {
         let (respond_to, outcome) = oneshot::channel();
-        self.send_cmd(ClientCmd::Cancel { expect, respond_to })
+        self.send_cmd(ClientCmd::Cancel { expect, respond_to }, None)
             .await?;
         if expect.is_none() {
             return Ok(CancelOutcome::Requested);
@@ -1204,10 +2108,13 @@ impl AcpClient {
     /// child is unknown or cannot be cancelled.
     pub async fn cancel_child(&self, session_id: &str) -> Result<bool, AcpError> {
         let (respond_to, sent) = oneshot::channel();
-        self.send_cmd(ClientCmd::CancelChild {
-            session_id: session_id.to_string(),
-            respond_to,
-        })
+        self.send_cmd(
+            ClientCmd::CancelChild {
+                session_id: session_id.to_string(),
+                respond_to,
+            },
+            None,
+        )
         .await?;
         sent.await.map_err(|_| AcpError::AgentExited)
     }
@@ -1216,27 +2123,36 @@ impl AcpClient {
     /// `user_forced`, which kills and respawns the worker (#1727).
     pub async fn force_cancel(&self) -> Result<(), AcpError> {
         let owner = self.turns.current();
-        self.send_cmd(ClientCmd::ForceStop).await?;
+        self.send_cmd(ClientCmd::ForceStop, None).await?;
         self.turns.end(owner);
         Ok(())
     }
 
     /// Config-option mode wins over legacy `session/set_mode` when both exist.
-    pub async fn set_mode(&self, mode_id: &str) -> Result<(), AcpError> {
-        self.send_cmd(ClientCmd::SetMode {
-            mode_id: mode_id.to_string(),
-            confirmed: None,
-        })
+    pub async fn set_mode(
+        &self,
+        mode_id: &str,
+        request_nonce: Option<uuid::Uuid>,
+    ) -> Result<crate::acp::establishment::NativeOperationCorrelation, AcpError> {
+        self.send_cmd(
+            ClientCmd::SetMode {
+                mode_id: mode_id.to_string(),
+                confirmed: None,
+            },
+            request_nonce,
+        )
         .await
     }
 
-    /// [`Self::set_mode`], `Ok` only once the adapter accepts the mode.
     pub async fn set_mode_confirmed(&self, mode_id: &str) -> Result<(), AcpError> {
         let (confirmed, reply) = oneshot::channel();
-        self.send_cmd(ClientCmd::SetMode {
-            mode_id: mode_id.to_string(),
-            confirmed: Some(confirmed),
-        })
+        self.send_cmd(
+            ClientCmd::SetMode {
+                mode_id: mode_id.to_string(),
+                confirmed: Some(confirmed),
+            },
+            None,
+        )
         .await?;
         match tokio::time::timeout(MODE_CONFIRM_TIMEOUT, reply).await {
             Ok(Ok(result)) => result.map_err(|failure| match failure {
@@ -1248,42 +2164,49 @@ impl AcpClient {
         }
     }
 
+    pub async fn set_mode_for_establishment(
+        &self,
+        mode_id: &str,
+        expected: Option<&Arc<crate::acp::establishment::EstablishmentAttempt>>,
+        deadline: tokio::time::Instant,
+    ) -> Result<crate::acp::establishment::NativeOperationCorrelation, AcpError> {
+        if expected.is_none() && self.establishment_projection.is_some() {
+            return Err(crate::acp::establishment::EstablishmentRefusal::Unconfirmed.into());
+        }
+        let correlation = crate::acp::establishment::NativeOperationCorrelation::new(None);
+        let scope = self
+            .capture_operation_context(correlation, deadline, expected.map(Arc::as_ref))
+            .await?;
+        let queued = QueuedClientCmd {
+            command: ClientCmd::SetMode {
+                mode_id: mode_id.to_string(),
+                confirmed: None,
+            },
+            scope,
+            correlation: Some(correlation),
+        };
+        tokio::time::timeout_at(deadline, self.send_queued(queued))
+            .await
+            .map_err(|_| AcpError::RegistryBusy)??;
+        Ok(correlation)
+    }
+
     pub async fn set_config_option(
         &self,
         config_id: &str,
         value: &str,
         remember: bool,
-    ) -> Result<(), AcpError> {
-        self.send_cmd(ClientCmd::SetConfigOption {
-            config_id: config_id.to_string(),
-            value: value.to_string(),
-            remember,
-        })
+        request_nonce: Option<uuid::Uuid>,
+    ) -> Result<crate::acp::establishment::NativeOperationCorrelation, AcpError> {
+        self.send_cmd(
+            ClientCmd::SetConfigOption {
+                config_id: config_id.to_string(),
+                value: value.to_string(),
+                remember,
+            },
+            request_nonce,
+        )
         .await
-    }
-
-    /// Removes a parked permission responder. A nonce belonging to an
-    /// elicitation is unknown here.
-    async fn take_approval(
-        &self,
-        nonce: &Nonce,
-    ) -> Result<oneshot::Sender<ApprovalResolutionMessage>, AcpError> {
-        let mut map = self.pending_responders.lock().await;
-        let PendingResolver::Approval(_) = &map.get(nonce).ok_or(AcpError::UnknownNonce)?.resolver
-        else {
-            return Err(AcpError::UnknownNonce);
-        };
-        let PendingResolver::Approval(resolver) = map.remove(nonce).unwrap().resolver else {
-            unreachable!("checked above");
-        };
-        Ok(resolver)
-    }
-
-    /// Whether the agent reports its subagents as child sessions.
-    pub fn supports_subagents(&self) -> bool {
-        self.reattach
-            .as_ref()
-            .is_some_and(|spec| launch_profile(&spec.agent_key, spec.degraded).supports_subagents)
     }
 
     /// Spawn tailers for sub-agents that survived a daemon restart, from
@@ -1296,12 +2219,10 @@ impl AcpClient {
     ) -> Result<(), AcpError> {
         let cmd_tx = self.cmd_tx.as_ref().ok_or(AcpError::NotRunning)?;
         cmd_tx
-            .send(ClientCmd::ResumeBackgroundTailing(
-                launches
-                    .into_iter()
-                    .map(|l| (l.agent_id, l.output_file))
-                    .collect(),
-            ))
+            .send(
+                self.queue_command(ClientCmd::ResumeBackgroundTailing(launches), None)
+                    .await?,
+            )
             .await
             .map_err(|_| AcpError::AgentExited)
     }
@@ -1314,31 +2235,22 @@ impl AcpClient {
     ) -> Result<(), AcpError> {
         let cmd_tx = self.cmd_tx.as_ref().ok_or(AcpError::NotRunning)?;
         cmd_tx
-            .send(ClientCmd::ResumeTaskTailing(tasks))
+            .send(
+                self.queue_command(ClientCmd::ResumeTaskTailing(tasks), None)
+                    .await?,
+            )
             .await
             .map_err(|_| AcpError::AgentExited)
     }
 
-    /// `option_id` picks one of the agent's own options; `None` picks by kind.
-    pub async fn resolve_permission(
-        &self,
-        nonce: Nonce,
-        decision: ApprovalDecision,
-        option_id: Option<String>,
-    ) -> Result<(), AcpError> {
-        self.take_approval(&nonce)
-            .await?
-            .send(ApprovalResolutionMessage::Decision {
-                decision,
-                option_id,
-            })
-            .map_err(|_| AcpError::AgentExited)
+    pub fn supports_subagents(&self) -> bool {
+        self.reattach
+            .as_ref()
+            .is_some_and(|spec| launch_profile(&spec.agent_key, spec.degraded).supports_subagents)
     }
 
-    /// Parks an approval as a permission request does, and yields what it was answered with:
-    /// the decision and named option, or `None` for a cancel.
     #[cfg(any(test, debug_assertions))]
-    pub(crate) async fn test_park_approval(
+    pub async fn test_park_approval(
         &self,
         nonce: Nonce,
     ) -> oneshot::Receiver<Option<(ApprovalDecision, Option<String>)>> {
@@ -1346,7 +2258,8 @@ impl AcpClient {
         self.pending_responders.lock().await.insert(
             nonce,
             pending::PendingResponder {
-                resolver: PendingResolver::Approval(resolve_tx),
+                resolver: pending::PendingResolver::Approval(resolve_tx),
+                publication: None,
             },
         );
         let (answer_tx, answer_rx) = oneshot::channel();
@@ -1363,11 +2276,40 @@ impl AcpClient {
         answer_rx
     }
 
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_terminal_claimed(&self) -> bool {
+        self.reattach
+            .as_ref()
+            .is_some_and(|spec| spec.state.terminal_claim.claimed())
+    }
+
+    /// `option_id` picks one of the agent's own options; `None` picks by kind.
+    pub async fn resolve_permission(
+        &self,
+        nonce: Nonce,
+        decision: ApprovalDecision,
+        option_id: Option<String>,
+    ) -> Result<(), AcpError> {
+        self.ensure_available()?;
+        pending::resolve_approval(
+            &self.pending_responders,
+            &nonce,
+            ApprovalResolutionMessage::Decision {
+                decision,
+                option_id,
+            },
+        )
+        .await
+    }
+
     pub async fn cancel_permission(&self, nonce: Nonce) -> Result<(), AcpError> {
-        self.take_approval(&nonce)
-            .await?
-            .send(ApprovalResolutionMessage::Cancelled)
-            .map_err(|_| AcpError::AgentExited)
+        self.ensure_available()?;
+        pending::resolve_approval(
+            &self.pending_responders,
+            &nonce,
+            ApprovalResolutionMessage::Cancelled,
+        )
+        .await
     }
 
     /// The answer is validated before the responder is consumed, so an invalid
@@ -1377,41 +2319,16 @@ impl AcpClient {
         nonce: Nonce,
         resolution: ElicitationResolution,
     ) -> Result<(), AcpError> {
-        let mut map = self.pending_responders.lock().await;
-        let PendingResolver::Elicitation { elicitation, .. } =
-            &map.get(&nonce).ok_or(AcpError::UnknownNonce)?.resolver
-        else {
-            return Err(AcpError::UnknownNonce);
-        };
-        let outcome = resolution.outcome();
-        // Rendered for the transcript before `build_response` consumes it (#2209).
-        let answers = match &resolution {
-            ElicitationResolution::Accept { answers } => summarize_answers(elicitation, answers),
-            ElicitationResolution::Open
-            | ElicitationResolution::Decline
-            | ElicitationResolution::Cancel => Vec::new(),
-        };
-        let response = build_response(elicitation, resolution)
-            .map_err(|e| AcpError::InvalidAnswer(e.to_string()))?;
-        let PendingResolver::Elicitation { resolver, .. } = map.remove(&nonce).unwrap().resolver
-        else {
-            unreachable!("checked above");
-        };
-        resolver
-            .send(ElicitationResolutionMessage {
-                response,
-                outcome,
-                answers,
-            })
-            .map_err(|_| AcpError::AgentExited)
+        self.ensure_available()?;
+        pending::resolve_elicitation(&self.pending_responders, &nonce, resolution).await
     }
 
     /// Best-effort experimental `session/delete` before shutdown, so adapters
     /// can clean up persisted session state (#1404). Never fatal.
     pub async fn delete_session(&self, acp_session_id: String) -> DeleteSessionOutcome {
-        let Some(cmd_tx) = self.cmd_tx.as_ref() else {
-            return DeleteSessionOutcome::Failed("client not running".into());
-        };
+        if let Err(error) = self.ensure_available() {
+            return DeleteSessionOutcome::Failed(error.to_string());
+        }
         let (tx, rx) = oneshot::channel();
         // The guard covers the send too, so a wedged task cannot stall delete,
         // and outlasts the in-task timeout so the task's classification wins.
@@ -1420,8 +2337,8 @@ impl AcpClient {
                 acp_session_id,
                 respond_to: tx,
             };
-            if cmd_tx.send(cmd).await.is_err() {
-                return DeleteSessionOutcome::Failed("connect task gone".into());
+            if let Err(error) = self.send_cmd(cmd, None).await {
+                return DeleteSessionOutcome::Failed(error.to_string());
             }
             rx.await
                 .unwrap_or_else(|_| DeleteSessionOutcome::Failed("respond channel closed".into()))
@@ -1435,59 +2352,57 @@ impl AcpClient {
     /// Drive a conversation reset on the live worker for clear commands whose
     /// adapter cannot return a durable post-reset id (#2979). `text` is the
     /// user's clear invocation, echoed in a mid-turn refusal.
-    pub async fn reset_session(&self, text: &str) -> Result<ResetSessionOutcome, AcpError> {
-        let cmd_tx = self.cmd_tx.as_ref().ok_or(AcpError::NotRunning)?;
+    pub async fn reset_session(
+        &self,
+        text: &str,
+        proposal: Arc<crate::acp::supervisor::LiveFreshProposal>,
+        deadline: tokio::time::Instant,
+        outer_deadline: tokio::time::Instant,
+    ) -> Result<ResetSessionOutcome, AcpError> {
+        self.ensure_established()?;
         let (tx, rx) = oneshot::channel();
-        // Created before queueing so queue time counts against the reset.
-        let deadline = tokio::time::Instant::now() + SESSION_RESET_IN_TASK_TIMEOUT;
-        let failed = |message: &str| ResetSessionOutcome::Failed {
+        let unknown = |message: &str| ResetSessionOutcome::Unknown {
             message: message.into(),
         };
         let mut handed_off = false;
         let request = async {
             let cmd = ClientCmd::ResetSession {
                 text: text.to_string(),
+                proposal,
                 deadline,
                 respond_to: tx,
             };
-            if cmd_tx.send(cmd).await.is_err() {
-                return failed("connect task gone");
-            }
+            self.send_cmd(cmd, None).await?;
             handed_off = true;
-            rx.await.unwrap_or_else(|_| ResetSessionOutcome::Unknown {
-                message: "respond channel closed".into(),
-            })
+            Ok(rx
+                .await
+                .unwrap_or_else(|_| unknown("respond channel closed")))
         };
-        Ok(
-            match tokio::time::timeout(SESSION_RESET_TIMEOUT, request).await {
-                Ok(result) => result,
-                Err(_) => {
-                    let message = format!(
-                        "agent did not answer session/new within {}s",
-                        SESSION_RESET_TIMEOUT.as_secs()
-                    );
-                    if handed_off {
-                        ResetSessionOutcome::Unknown { message }
-                    } else {
-                        ResetSessionOutcome::Failed { message }
-                    }
-                }
-            },
-        )
+        match tokio::time::timeout_at(outer_deadline, request).await {
+            Ok(result) => result,
+            Err(_) if handed_off => Ok(unknown(
+                "agent did not answer session/new before the deadline",
+            )),
+            Err(_) => Ok(ResetSessionOutcome::Failed {
+                message: format!(
+                    "agent did not answer session/new within {}s",
+                    SESSION_RESET_TIMEOUT.as_secs()
+                ),
+            }),
+        }
     }
 
     pub async fn close_session(&self) -> CloseSessionOutcome {
-        let Some(commands) = &self.cmd_tx else {
-            return CloseSessionOutcome::Failed("client not running".into());
-        };
+        if let Err(error) = self.ensure_available() {
+            return CloseSessionOutcome::Failed(error.to_string());
+        }
         let (respond_to, response) = oneshot::channel();
         let request = async {
-            if commands
-                .send(ClientCmd::CloseSession(respond_to))
+            if let Err(error) = self
+                .send_cmd(ClientCmd::CloseSession(respond_to), None)
                 .await
-                .is_err()
             {
-                return CloseSessionOutcome::Failed("connect task gone".into());
+                return CloseSessionOutcome::Failed(error.to_string());
             }
             response
                 .await
@@ -1502,6 +2417,8 @@ impl AcpClient {
     }
 
     pub async fn shutdown(&self) -> Result<(), AcpError> {
+        let _shutdown = self.shutdown_gate.lock().await;
+        self.cancel_pending_initial_prompt();
         let native = self
             ._prime_runtime
             .as_ref()
@@ -1509,6 +2426,7 @@ impl AcpClient {
         if native.is_some() {
             let _ = self.close_session().await;
         }
+        self.connection_state.mark_stopping();
         self.connection_shutdown.cancel();
         let task = self
             .connection_task
@@ -1543,7 +2461,11 @@ impl AcpClient {
             if let Some(cmd_tx) = &self.cmd_tx {
                 let _ = tokio::time::timeout(
                     CONNECTION_SHUTDOWN_GRACE,
-                    cmd_tx.send(ClientCmd::Shutdown),
+                    cmd_tx.send(QueuedClientCmd {
+                        command: ClientCmd::Shutdown,
+                        scope: None,
+                        correlation: None,
+                    }),
                 )
                 .await;
             }
@@ -1568,11 +2490,11 @@ impl AcpClient {
     }
 
     /// `None` once the receiver was taken or the connection task ended.
-    pub async fn next_event(&mut self) -> Option<Event> {
+    pub async fn next_event(&mut self) -> Option<SdkEvent> {
         self.inbound.as_mut()?.recv().await
     }
 
-    pub fn take_inbound(&mut self) -> Option<mpsc::Receiver<Event>> {
+    pub fn take_inbound(&mut self) -> Option<mpsc::Receiver<SdkEvent>> {
         self.inbound.take()
     }
 }
@@ -1580,21 +2502,76 @@ impl AcpClient {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    use crate::acp::state::Event;
 
-    #[tokio::test]
-    async fn a_reset_handoff_without_a_reply_has_unknown_outcome() {
-        let (client, _) = AcpClient::fake_with_consumer(AcpSessionId("reset".into()), |cmd| {
-            assert!(matches!(cmd, ClientCmd::ResetSession { .. }));
-        });
-        assert!(matches!(
-            client.reset_session("/clear").await.unwrap(),
-            ResetSessionOutcome::Unknown { .. }
-        ));
-        let disconnected = AcpClient::fake_for_test_dead_connection(AcpSessionId("gone".into()));
-        assert!(matches!(
-            disconnected.reset_session("/clear").await.unwrap(),
-            ResetSessionOutcome::Failed { .. }
-        ));
+    struct OnDrop(Option<oneshot::Sender<()>>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_bounds_a_full_event_queue_and_abort_on_waiter_drop() {
+        for cancel_waiter in [false, true] {
+            let (client, events) = AcpClient::fake(AcpSessionId("blocked".into()), None);
+            for _ in 0..64 {
+                events
+                    .send(Event::Stopped {
+                        initiator: None,
+                        reason: "filled".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            let (entered, blocked) = oneshot::channel();
+            let (dropped, observed_drop) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let _drop = OnDrop(Some(dropped));
+                entered.send(()).unwrap();
+                events
+                    .send(Event::Stopped {
+                        initiator: None,
+                        reason: "blocked".into(),
+                    })
+                    .await
+                    .unwrap();
+            });
+            *client.connection_task.lock().unwrap() = Some(task);
+            blocked.await.unwrap();
+            let mut shutdown = Box::pin(client.shutdown());
+            assert!(futures_util::poll!(&mut shutdown).is_pending());
+            let mut concurrent = Box::pin(client.shutdown());
+            assert!(
+                futures_util::poll!(&mut concurrent).is_pending(),
+                "another shutdown cannot infer completion while the first owns the task"
+            );
+            if cancel_waiter {
+                drop(shutdown);
+            } else {
+                tokio::time::advance(CONNECTION_SHUTDOWN_GRACE).await;
+                assert!(shutdown.await.is_err());
+            }
+            observed_drop.await.unwrap();
+            let result = concurrent.await;
+            if cancel_waiter {
+                assert!(
+                    result.is_err(),
+                    "the next owner observes the original aborted task"
+                );
+                assert!(
+                    client.shutdown().await.is_ok(),
+                    "a joined error leaves no task debt"
+                );
+            } else {
+                assert!(
+                    result.is_ok(),
+                    "the next owner follows the actual completed join"
+                );
+            }
+        }
     }
 }
 
@@ -1646,5 +2623,103 @@ mod fs_roots_tests {
         let text =
             crate::acp::fs_handler::handle_read(&resources.fs_policy, "s", &root.join("f.txt"));
         assert_eq!(text.unwrap(), "in");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod runner_exit_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn runner_exited_reports_status_only_once_a_watch_sends_one() {
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        let mut exited = Box::pin(runner_exited(Some(&mut rx)));
+        assert!(futures_util::poll!(&mut exited).is_pending());
+        tx.send(Some("exit status: 3".into())).unwrap();
+        assert_eq!(exited.await, "exit status: 3");
+
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        drop(tx);
+        assert!(futures_util::poll!(Box::pin(runner_exited(Some(&mut rx)))).is_pending());
+        assert!(futures_util::poll!(Box::pin(runner_exited(None))).is_pending());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fresh_runner_rechecks_after_registry_contention_instead_of_refusing_ownership() {
+        use crate::process::worker_registry::try_registry_lock;
+        use tokio_util::sync::CancellationToken;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "fresh-runner-admission";
+        let registry = try_registry_lock(id).unwrap().unwrap();
+        let cancellation = CancellationToken::new();
+        let check = AcpClient::check_fresh_runner_admission(id, &cancellation);
+        tokio::pin!(check);
+        assert!(futures_util::poll!(check.as_mut()).is_pending());
+        drop(registry);
+        assert!(check.await.unwrap().is_none());
+
+        let _registry = try_registry_lock(id).unwrap().unwrap();
+        let check = AcpClient::check_fresh_runner_admission(id, &cancellation);
+        tokio::pin!(check);
+        assert!(futures_util::poll!(check.as_mut()).is_pending());
+        cancellation.cancel();
+        assert!(matches!(check.await, Err(AcpError::Spawn(_))));
+    }
+
+    #[tokio::test]
+    async fn connect_fails_fast_with_exit_status_when_runner_dies_before_its_socket() {
+        let temp = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            session_id: AcpSessionId("early-exit".into()),
+            logged_subagents: Default::default(),
+            carried_prompts: Default::default(),
+            adapter_compat: None,
+            mode: ConnectMode::Fresh,
+            projection: Arc::new(crate::acp::event_sender::ProjectionState::read_only(None)),
+            native_scope: None,
+            cwd: temp.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            sandbox: None,
+            profile: launch_profile("claude-code", false),
+            install_binary: String::new(),
+            proxy: None,
+            source_profile: None,
+            default_effort: None,
+            default_model_config: Default::default(),
+            default_mode: None,
+            default_model: None,
+            mcp_servers: Vec::new(),
+            claude_home: None,
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            state: Arc::new(SessionState::default()),
+        };
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tx.send(Some("exit status: 101".into())).unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            AcpClient::connect_via_socket(
+                temp.path().join("runner.sock"),
+                launch,
+                None,
+                crate::acp::runner_lifecycle::RunnerIdentity::unattested(std::process::id(), 1),
+                None,
+                Some(rx),
+            ),
+        )
+        .await
+        .expect("must not wait for the control socket deadline");
+
+        let Err(AcpError::Spawn(message)) = result else {
+            panic!("expected a spawn error");
+        };
+        assert!(
+            message.contains("runner exited before attaching"),
+            "{message}"
+        );
+        assert!(message.contains("exit status: 101"), "{message}");
     }
 }

@@ -49,7 +49,7 @@ const question = (nonce: string, at: string): Elicitation => ({
   resolved: null,
 });
 
-function setup() {
+function setup(canDecide = (_nonce: string) => true) {
   const resolveApproval = vi
     .fn<(nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>>()
     .mockResolvedValue(undefined);
@@ -66,7 +66,12 @@ function setup() {
       resolveElicitation,
     }) as unknown as AcpContext;
   const bar = (approvals: Approval[], elicitations: Elicitation[] = []) => (
-    <NeedsYouBar ctx={ctx(approvals, elicitations)} onKeepPlanning={onKeepPlanning} onEmptied={onEmptied} />
+    <NeedsYouBar
+      ctx={ctx(approvals, elicitations)}
+      canDecide={canDecide}
+      onKeepPlanning={onKeepPlanning}
+      onEmptied={onEmptied}
+    />
   );
   const view = render(bar([]));
   const show = (approvals: Approval[], elicitations: Elicitation[] = []) => view.rerender(bar(approvals, elicitations));
@@ -94,6 +99,17 @@ const allowIn = (el: HTMLElement) =>
     .find((b) => /^\W*Allow/.test(b.textContent ?? ""))!;
 
 describe("NeedsYouBar", () => {
+  it("limits a handshake decision to its own request when stepping through the sheet", () => {
+    const { show, resolveApproval } = setup((nonce) => nonce === "original");
+    show([approval("original", "Bash", "2026-12-11T10:00:01Z"), plan("other", "2026-12-11T10:00:02Z")]);
+    answer();
+    expect(allowIn(sheet()).hasAttribute("disabled")).toBe(false);
+    fireEvent.click(within(sheet()).getByRole("button", { name: "Next request" }));
+    expect(allowIn(sheet()).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(within(sheet()).getByRole("button", { name: "Keep planning" }));
+    expect(resolveApproval).not.toHaveBeenCalled();
+  });
+
   it("opens on the oldest request, counts them all, and answers through the same buttons as the card", () => {
     const { show, resolveApproval } = setup();
     show([approval("a2", "Write", "2026-12-11T10:00:02Z"), approval("a1", "Bash", "2026-12-11T10:00:01Z")]);

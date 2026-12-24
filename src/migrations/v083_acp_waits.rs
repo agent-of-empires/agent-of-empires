@@ -142,7 +142,8 @@ mod tests {
         drop(conn);
         for pass in ["first run", "second run"] {
             migrate_database(&path).unwrap();
-            let store = EventStore::open(&path, 0).unwrap();
+            super::super::v088_reconcile_acp::migrate_database(&path).unwrap();
+            let store = EventStore::open(&path, 0, Default::default()).unwrap();
             for (name, _, process_age, waits) in &cases {
                 assert_eq!(
                     store.awaits_background_wake(name, now.as_millis() - process_age * MIN),

@@ -72,7 +72,7 @@ mod tests {
         let path = dir.path().join("acp_events.db");
         migrate_database(&path).unwrap();
         assert!(!path.exists());
-        drop(EventStore::open(&path, 0).unwrap());
+        drop(EventStore::open(&path, 0, Default::default()).unwrap());
 
         let event = Event::ElicitationRequested {
             elicitation: Elicitation {
@@ -106,10 +106,11 @@ mod tests {
         assert_eq!((stored(&path, 1), stored(&path, 2)), after, "idempotent");
         assert_eq!(after.1, other);
 
-        let store = EventStore::open(&path, 0).unwrap();
-        let replayed = store.replay_from("s", 0);
-        let Some((1, Event::ElicitationRequested { elicitation })) = replayed.first() else {
-            panic!("expected the elicitation to replay: {replayed:?}");
+        let store = EventStore::open(&path, 0, Default::default()).unwrap();
+        let replayed = store.replay_from("s", 0).unwrap();
+        assert_eq!(replayed[0].seq, 1);
+        let Event::ElicitationRequested { elicitation } = replayed[0].event.as_ref() else {
+            panic!("expected the elicitation to replay");
         };
         assert_eq!(
             elicitation.kind,

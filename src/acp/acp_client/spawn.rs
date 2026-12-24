@@ -288,13 +288,14 @@ pub(super) fn apply_env_filter(
     cmd: &mut std::process::Command,
     config: &SpawnConfig,
     extra_path_dirs: &[PathBuf],
+    inherited: Vec<(String, String)>,
 ) -> EnvKeys {
     let mut keys = EnvKeys::default();
     for (key, value) in adapter_default_env_pairs(&config.spec) {
         cmd.env(&key, value);
         keys.forwarded.push(key);
     }
-    for (key, value) in inherited_host_env_pairs(config) {
+    for (key, value) in inherited {
         cmd.env(&key, value);
         keys.inherited.push(key);
     }
@@ -390,7 +391,12 @@ fn apply_stdio_env(
     extra_path_dirs: &[PathBuf],
 ) -> EnvKeys {
     cmd.env_clear();
-    let mut keys = apply_env_filter(cmd.as_std_mut(), config, extra_path_dirs);
+    let mut keys = apply_env_filter(
+        cmd.as_std_mut(),
+        config,
+        extra_path_dirs,
+        inherited_host_env_pairs(config),
+    );
     // Last, so trusted operator config outranks request-sourced env, and the
     // session's provider pick outranks even that. The runner path carries both
     // on `ACP_AGENT_ENV` instead. The minted MCP credentials come after all of them.
@@ -786,14 +792,12 @@ fn drain_stderr(stderr: tokio::process::ChildStderr, command: String, pid: Optio
 mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::{env_test_spawn_config, reset_fake_spawn_config};
-    use crate::acp::acp_client::AcpClient;
-    use crate::acp::state::{AcpSessionId, Event};
     use std::collections::HashMap;
 
     fn applied_env(config: &SpawnConfig) -> HashMap<String, String> {
         let mut cmd = std::process::Command::new("/bin/true");
         cmd.env_clear();
-        apply_env_filter(&mut cmd, config, &[]);
+        apply_env_filter(&mut cmd, config, &[], inherited_host_env_pairs(config));
         apply_claude_store_route(&mut cmd, config);
         cmd.get_envs()
             .filter_map(|(k, v)| {
@@ -810,7 +814,7 @@ mod tests {
     async fn spawn_classifies_missing_binary_and_missing_cwd() {
         let mut config = env_test_spawn_config(std::env::temp_dir());
         config.spec.command = "/nonexistent/agent/binary/aoe-test".into();
-        let result = AcpClient::spawn(config, AcpSessionId("s-1".into())).await;
+        let result = spawn_subprocess(&config);
         assert!(matches!(result, Err(AcpError::Spawn(_))));
 
         // A bare adapter missing from a configured PATH names that PATH.
@@ -819,7 +823,7 @@ mod tests {
         config.spec.command = format!("aoe-test-no-such-adapter-{}", std::process::id());
         config.base_host_environment = vec![("PATH".into(), empty.path().display().to_string())];
         config.host_environment = config.base_host_environment.clone();
-        match AcpClient::spawn(config, AcpSessionId("s-1".into())).await {
+        match spawn_subprocess(&config) {
             Err(AcpError::Spawn(msg)) => {
                 assert!(
                     msg.contains("the PATH `environment` sets for the agent"),
@@ -837,7 +841,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&missing);
         let mut config = env_test_spawn_config(missing.clone());
         config.spec.command = "/bin/true".into();
-        match AcpClient::spawn(config, AcpSessionId("s-1".into())).await {
+        match spawn_subprocess(&config) {
             Err(AcpError::ProjectPathMissing { path }) => assert_eq!(path, missing),
             Err(other) => panic!("expected ProjectPathMissing, got {other:?}"),
             Ok(_) => panic!("expected ProjectPathMissing, got Ok"),
@@ -1108,37 +1112,6 @@ mod tests {
         }
     }
 
-    /// A stdio agent that answers `initialize` with `load_session`, and `reply`
-    /// for its matching method.
-    #[cfg(unix)]
-    async fn scripted_agent(
-        dir: &std::path::Path,
-        load_session: bool,
-        replies: &[(&str, &str)],
-        stored: Option<&str>,
-    ) -> AcpClient {
-        let mut cases = format!(
-            "    *'\"method\":\"initialize\"'*)\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":{load_session}}}}}}}\\n' \"$id\" ;;\n"
-        );
-        for (method, body) in replies {
-            cases.push_str(&format!(
-                "    *'\"method\":\"{method}\"'*)\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,{body}}}\\n' \"$id\" ;;\n"
-            ));
-        }
-        let script = format!(
-            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -En 's/.*\"id\":(\"[^\"]*\"|[0-9]+).*/\\1/p')\n  case $line in\n{cases}  esac\ndone\n"
-        );
-        let path = dir.join("agent.sh");
-        std::fs::write(&path, script).unwrap();
-        let cwd = dir.join("cwd");
-        std::fs::create_dir_all(&cwd).unwrap();
-        let mut config = reset_fake_spawn_config(&path, &cwd);
-        config.stored_acp_session_id = stored.map(Into::into);
-        AcpClient::spawn(config, AcpSessionId("scripted".into()))
-            .await
-            .expect("spawn fake agent")
-    }
-
     /// A plugin adapter that serves ACP only under its declared arguments, as `grok agent
     /// stdio` does, and reports its version in `_meta` with no `agentInfo`.
     #[cfg(unix)]
@@ -1196,90 +1169,18 @@ mod tests {
             .unwrap();
             let mut config = reset_fake_spawn_config(&adapter, &cwd);
             config.spec = resolved.spec;
-            let client = AcpClient::spawn(config, AcpSessionId("declared-args".into())).await;
+            let client = super::super::probe_option_catalog(
+                config,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::ZERO,
+            )
+            .await;
             assert_eq!(
                 client.is_ok(),
                 starts,
                 "adapter_args = {adapter_args}: {:?}",
                 client.as_ref().err()
             );
-            if let Ok(client) = client {
-                let _ = client.shutdown().await;
-            }
-        }
-    }
-
-    /// Events until the channel closes, as `kind[:detail]` strings; a startup
-    /// error fails the test.
-    #[cfg(unix)]
-    async fn terminal_events(client: &mut AcpClient) -> Vec<String> {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut kinds = Vec::new();
-        while let Some(event) = tokio::time::timeout_at(deadline, client.next_event())
-            .await
-            .expect("timed out waiting for the connection to end")
-        {
-            match event {
-                Event::SessionContextReset { reason } => kinds.push(format!("reset:{reason}")),
-                Event::RateLimit { info } => kinds.push(format!("rate_limit:{}", info.kind)),
-                Event::Stopped { reason, .. } => kinds.push(format!("stopped:{reason}")),
-                Event::AgentStartupError { message, .. } => {
-                    panic!("recoverable failure surfaced a startup error: {message}")
-                }
-                _ => {}
-            }
-        }
-        kinds
-    }
-
-    /// #3560: a prompt rejected because the agent dropped the resumed session
-    /// resets context before the connection ends on a soft stop.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn recoverable_startup_failures_do_not_surface_startup_errors() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let mut client = scripted_agent(
-            dir.path(),
-            true,
-            &[
-                ("session/load", r#""result":{}"#),
-                ("session/new", r#""result":{"sessionId":"sid-1"}"#),
-                (
-                    "session/prompt",
-                    r#""error":{"code":-32602,"message":"Unsupported ACP session"}"#,
-                ),
-            ],
-            Some("sid-stored"),
-        )
-        .await;
-        client.send_prompt("continue", &[]).await.unwrap();
-        let kinds = terminal_events(&mut client).await;
-        assert_eq!(kinds.len(), 2, "{kinds:?}");
-        assert!(
-            kinds[0].contains("resumed session no longer available"),
-            "{kinds:?}"
-        );
-        assert_eq!(kinds[1], "stopped:stored_session_rejected");
-        let _ = client.shutdown().await;
-
-        // #3514: a limit hit at `session/new` parks the session instead of
-        // failing startup and burning the restart budget.
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let mut client = scripted_agent(
-                dir.path(),
-                false,
-                &[(
-                    "session/new",
-                    r#""error":{"code":-32603,"message":"Internal error","data":{"details":"You have hit your limit","errorKind":"rate_limit"}}"#,
-                )],
-                None,
-            )
-            .await;
-            let kinds = terminal_events(&mut client).await;
-            assert_eq!(kinds, ["rate_limit:rate_limit", "stopped:rate_limited"]);
-            let _ = client.shutdown().await;
         }
     }
 }

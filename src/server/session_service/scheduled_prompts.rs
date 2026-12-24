@@ -236,7 +236,9 @@ impl SessionService {
         if crate::process::worker_registry::stop_requested(id) {
             return;
         }
-        let control = self.fold_control_state(id).await;
+        let Ok(control) = self.fold_control_state(id).await else {
+            return;
+        };
         if !control.accepts_queue_drain() {
             return;
         }
@@ -263,6 +265,7 @@ impl SessionService {
                 id,
                 SendTurnRequest {
                     resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
+                    resume_reservation: None,
                     text: &prompt.text,
                     attachments: &[],
                     woke_idle_dormant: false,

@@ -6,6 +6,7 @@ import { NeedsYouSheet } from "./NeedsYouSheet";
 
 interface Props {
   ctx: AcpContext;
+  canDecide: (nonce: string) => boolean;
   /** Puts the caret in the composer after Keep planning declines a plan. */
   onKeepPlanning: () => void;
   /** Takes focus when the last request goes while the sheet holds it. */
@@ -16,7 +17,7 @@ interface Props {
  * A phone's bar over the composer while the agent waits on you. A new request never opens the sheet on its own;
  * Answer does, on the oldest request.
  */
-export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
+export function NeedsYouBar({ ctx, canDecide, onKeepPlanning, onEmptied }: Props) {
   const { pendingApprovals, pendingElicitations } = ctx.state;
   const items = useMemo(
     () => needsYouItems(pendingApprovals, pendingElicitations),
@@ -105,6 +106,7 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
           open={open}
           moves={() => moves.current}
           snapshotSeen={ctx.snapshotSeen}
+          canDecide={canDecide(items[current]!.nonce)}
           onIndex={(index) => {
             select(index);
             moved();

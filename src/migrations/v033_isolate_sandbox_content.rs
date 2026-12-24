@@ -350,7 +350,7 @@ pub(crate) fn prepare_terminal_launch_context(
 }
 
 pub(crate) fn acknowledge_context_reset(
-    profile: &str,
+    storage: &crate::session::Storage,
     id: &str,
     view: NativeContextView,
     generation: u64,
@@ -360,7 +360,7 @@ pub(crate) fn acknowledge_context_reset(
     if slots.is_empty() {
         return Ok(());
     }
-    crate::session::Storage::new_unwatched(profile)?.update(|instances, _| {
+    storage.update(|instances, _| {
         let instance = instances
             .iter_mut()
             .find(|instance| instance.id == id)
@@ -727,7 +727,7 @@ pub(crate) fn revoke_content_root(app: &Path, instance: &str, root: &AnchoredDir
 pub(crate) fn certify_owned_test_root(app: &Path, instance: &str, path: &Path) -> Result<()> {
     certify_test_content(app, instance, path, &[])
 }
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn certify_test_content(
     app: &Path,
     instance: &str,

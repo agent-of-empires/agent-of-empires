@@ -1,37 +1,22 @@
-//! The silent-orphan watchdog (#1240) behind a real `__acp-runner` and the Node
-//! test shim, parked in the `agentclientprotocol/claude-agent-acp#688` shape:
-//! the adapter stops without returning the `PromptResponse`.
-//!
-//! A turn that never wrapped up is cancelled and reported as `prompt_orphaned`;
-//! pending off-protocol work (an async agent) suppresses that. The other shapes
-//! are cases of `watchdog_scenarios` in `acp_client/watchdog.rs`.
-//!
-//! A scenario that depends on a `usage_update` asserts the daemon received
-//! it, so a fixture the schema rejects cannot quietly pass (#3811).
-//!
-//! Skipped automatically if `node` is missing. The grace is tunable only in
-//! debug builds, hence the `cfg(debug_assertions)` in `main.rs`.
+//! A managed Native prompt cannot be settled by the local silent-orphan heuristic.
 
+use crate::acp::protocol::{AcpOriginalRequestResult, AcpPromptObservation};
+use crate::acp::state::{Event, TurnIdentity};
+use crate::acp::supervisor::test_support::runner_config;
+use crate::server::managed::{shim_node, shim_path, with_managed, ManagedClient, ManagedScope};
 use std::time::{Duration, Instant};
-
-use agent_of_empires::acp::acp_client::AcpClient;
-use agent_of_empires::acp::state::{AcpSessionId, Event};
-use serial_test::serial;
-
-use crate::common::{shim_ready, spawn_runner_with_shim};
-
-use crate::common::EnvGuard;
 
 /// Evidence retained across every observation phase of one turn.
 #[derive(Default)]
 struct TurnOutcome {
     /// None means no usage arrived; Some records whether any update carried cost.
     usage_cost: Option<bool>,
+    identity: Option<TurnIdentity>,
     stopped: Option<String>,
 }
 
 impl TurnOutcome {
-    async fn await_activity(&mut self, client: &mut AcpClient, marker: Option<&str>) {
+    async fn await_activity(&mut self, client: &mut ManagedClient, marker: Option<&str>) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match client
@@ -42,19 +27,28 @@ impl TurnOutcome {
                     Event::UsageUpdated { usage } => {
                         self.usage_cost =
                             Some(self.usage_cost.unwrap_or(false) || usage.cost.is_some());
-                        if marker.is_none() && usage.cost.is_some() {
+                        if marker.is_none() {
                             return;
                         }
                     }
+                    Event::TurnStarted {
+                        generation,
+                        ordinal,
+                    } => {
+                        self.identity = Some(TurnIdentity {
+                            generation,
+                            ordinal,
+                        });
+                    }
                     Event::ToolCallCompleted { content, .. }
-                        if marker.is_some_and(|needle| content.contains(needle)) =>
+                        if marker.is_some_and(|marker| content.contains(marker)) =>
                     {
                         return;
                     }
                     Event::Stopped { reason, .. } => {
                         panic!("turn stopped before qualifying activity: {reason}")
                     }
-                    _ => {}
+                    event => super::acp_midturn_resume::assert_healthy(&event),
                 }
             }
         })
@@ -62,18 +56,27 @@ impl TurnOutcome {
         .expect("qualifying native activity received");
     }
 
-    async fn drain_turn(&mut self, client: &mut AcpClient, deadline: Instant) {
+    async fn drain_turn(&mut self, client: &mut ManagedClient, deadline: Instant) {
         while Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(200), client.next_event()).await {
                 Ok(Some(Event::UsageUpdated { usage })) => {
                     self.usage_cost =
                         Some(self.usage_cost.unwrap_or(false) || usage.cost.is_some());
                 }
+                Ok(Some(Event::TurnStarted {
+                    generation,
+                    ordinal,
+                })) => {
+                    self.identity = Some(TurnIdentity {
+                        generation,
+                        ordinal,
+                    });
+                }
                 Ok(Some(Event::Stopped { reason, .. })) => {
                     self.stopped = Some(reason);
                     return;
                 }
-                Ok(Some(_)) => continue,
+                Ok(Some(event)) => super::acp_midturn_resume::assert_healthy(&event),
                 Ok(None) => panic!("ACP stream closed during watchdog observation"),
                 Err(_) => continue,
             }
@@ -81,144 +84,100 @@ impl TurnOutcome {
     }
 }
 
-/// The genuine wedge: the adapter streams a chunk and a cost-less
-/// mid-turn `usage_update`, then goes silent without ever wrapping up.
-/// Nothing arms the fast grace, so the base grace expires and the
-/// watchdog cancels the turn and reports `prompt_orphaned`.
-#[tokio::test]
-#[serial]
-async fn silent_orphan_fires_when_the_turn_never_wraps_up() {
-    if let Err(reason) = shim_ready() {
-        eprintln!("skipping: {reason}");
-        return;
-    }
-
-    // Base grace tight, fast grace far longer: only the no-cost path can
-    // fire inside the drain, so a usage frame that wrongly armed the fast
-    // grace would not be mistaken for this one.
-    let _env = EnvGuard::from_pairs(&[
-        ("AOE_SILENT_ORPHAN_GRACE_MS", "300"),
-        ("AOE_SILENT_ORPHAN_FAST_GRACE_MS", "5000"),
-        ("AOE_SILENT_ORPHAN_CHECK_INTERVAL_MS", "50"),
-    ]);
-
-    let preseed = "silent-orphan-no-cost";
-    let (socket_path, _tmp) =
-        spawn_runner_with_shim(preseed, &[("SHIM_PRESEED_SESSION_ID", preseed.to_string())]).await;
-
-    let client = AcpClient::attach(
-        socket_path,
-        std::env::temp_dir(),
-        vec![],
-        preseed.to_string(),
-        false,
-        AcpSessionId("silent-orphan-no-cost".into()),
-        None,
-        "claude".into(),
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-        None,
-        None,
-    )
-    .await
-    .expect("attach for no-cost silent-orphan test");
-
-    let mut client = client;
-    client
-        .send_prompt("SILENCE_NO_COST trigger", &[])
-        .await
-        .expect("send prompt");
-
-    let mut outcome = TurnOutcome::default();
-    outcome
-        .drain_turn(&mut client, Instant::now() + Duration::from_secs(15))
-        .await;
-    let _ = client.shutdown().await;
-
-    assert_eq!(
-        outcome.usage_cost,
-        Some(false),
-        "the fixture's cost-less UsageUpdate must reach the daemon and carry no cost"
-    );
-    assert_eq!(
-        outcome.stopped.as_deref(),
-        Some("prompt_orphaned"),
-        "a turn that never wrapped up must be cancelled and reported as an orphan"
-    );
-}
-
-/// #1360: a `ToolCallUpdate` whose completion content carries the Claude
-/// SDK marker `"Async agent launched successfully"` must flip the prompt
-/// loop's sticky off-protocol state so the watchdog promotes its effective
-/// grace to at least `OFF_PROTOCOL_WORK_GRACE_FLOOR` (30 minutes). Without
-/// the fix, the watchdog would fire ~300ms after the completion; with it,
-/// the test window stays silent.
-#[tokio::test]
-#[serial]
-async fn silent_orphan_suppressed_during_async_agent_wait() {
-    if let Err(reason) = shim_ready() {
-        eprintln!("skipping: {reason}");
-        return;
-    }
-
-    // Base grace 300ms; if the async detection works, effective grace
-    // jumps to OFF_PROTOCOL_WORK_GRACE_FLOOR (30 minutes), so a 2s drain
-    // must see no `prompt_orphaned`. The fast grace is set tight so a
-    // wrongly ordered effective_grace branch (cost-seen > off-protocol)
-    // would still false-fire and fail the assertion.
-    let _env = EnvGuard::from_pairs(&[
+async fn parked_turn(scope: &mut ManagedScope, prompt: &str) -> (ManagedClient, u64) {
+    let settings = [
         ("AOE_SILENT_ORPHAN_GRACE_MS", "300"),
         ("AOE_SILENT_ORPHAN_FAST_GRACE_MS", "100"),
         ("AOE_SILENT_ORPHAN_CHECK_INTERVAL_MS", "50"),
-    ]);
+    ];
+    scope.save_environment(&settings.map(|(key, _)| key));
+    for (key, value) in settings {
+        std::env::set_var(key, value);
+    }
+    let mut config = runner_config(Default::default());
+    config.spec.command = shim_node().unwrap().to_string_lossy().into_owned();
+    config.spec.args = vec![shim_path().to_string_lossy().into_owned()];
+    let original = scope.spawn(config, "silent-orphan").await.unwrap();
+    original.ready().await;
+    let client = scope.adopt(original, false).await;
+    client.ready().await;
+    let before = client
+        .app_state()
+        .acp_event_store
+        .highest_seq(&client.id)
+        .unwrap();
+    client.send_prompt(prompt, &[]).await.unwrap();
+    (client, before)
+}
 
-    let preseed = "silent-orphan-async-agent";
-    let (socket_path, _tmp) =
-        spawn_runner_with_shim(preseed, &[("SHIM_PRESEED_SESSION_ID", preseed.to_string())]).await;
+#[tokio::test]
+#[serial_test::serial]
+async fn managed_silent_prompt_needs_its_original_result() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            let (mut client, before) = parked_turn(scope, "SILENCE_NO_COST trigger").await;
+            let mut outcome = TurnOutcome::default();
+            outcome.await_activity(&mut client, None).await;
+            assert_eq!(outcome.usage_cost, Some(false));
+            outcome
+                .drain_turn(&mut client, Instant::now() + Duration::from_secs(1))
+                .await;
+            assert_eq!(outcome.stopped, None, "silence cannot settle Native input");
+            let identity = outcome.identity.expect("the original turn was published");
+            client
+                .app_state()
+                .acp_supervisor
+                .cancel_prompt(&client.id, Some(identity))
+                .await
+                .unwrap();
+            outcome
+                .drain_turn(&mut client, Instant::now() + Duration::from_secs(5))
+                .await;
+            assert_eq!(outcome.stopped.as_deref(), Some("cancelled"));
+            let retained = client
+                .app_state()
+                .acp_event_store
+                .replay_from(&client.id, before)
+                .unwrap();
+            let stops: Vec<_> = retained
+                .iter()
+                .filter(|stored| matches!(stored.event.as_ref(), Event::Stopped { .. }))
+                .collect();
+            let [terminal] = stops.as_slice() else {
+                panic!("expected exactly one native terminal, got {}", stops.len());
+            };
+            assert!(terminal.metadata.native_prompt_id.is_some());
+            assert!(terminal.metadata.native_origin.is_some());
+            assert!(matches!(
+                terminal.metadata.prompt_observation,
+                Some(AcpPromptObservation::Written { .. })
+            ));
+            assert_eq!(
+                terminal.metadata.operation.unwrap().outcome,
+                Some(AcpOriginalRequestResult::Succeeded)
+            );
+            client.shutdown().await.unwrap();
+        })
+    })
+    .await;
+}
 
-    let client = AcpClient::attach(
-        socket_path,
-        std::env::temp_dir(),
-        vec![],
-        preseed.to_string(),
-        false,
-        AcpSessionId("silent-orphan-async-agent".into()),
-        None,
-        "claude".into(),
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-        None,
-        None,
-    )
-    .await
-    .expect("attach for async-agent silent-orphan test");
-
-    let mut client = client;
-    client
-        .send_prompt("ASYNC_AGENT_ORPHAN trigger", &[])
-        .await
-        .expect("send prompt");
-
-    let mut outcome = TurnOutcome::default();
-    outcome
-        .await_activity(&mut client, Some("Async agent launched successfully"))
-        .await;
-    outcome
-        .drain_turn(&mut client, Instant::now() + Duration::from_secs(2))
-        .await;
-    let _ = client.shutdown().await;
-
-    assert!(
-        outcome.stopped.is_none(),
-        "silent-orphan watchdog must stay suppressed while async-agent is running; saw Stopped reason={:?}",
-        outcome.stopped
-    );
+#[tokio::test]
+#[serial_test::serial]
+async fn silent_orphan_suppressed_during_async_agent_wait() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            let (mut client, _) = parked_turn(scope, "ASYNC_AGENT_ORPHAN trigger").await;
+            let mut outcome = TurnOutcome::default();
+            outcome
+                .await_activity(&mut client, Some("Async agent launched successfully"))
+                .await;
+            outcome
+                .drain_turn(&mut client, Instant::now() + Duration::from_secs(2))
+                .await;
+            assert_eq!(outcome.stopped, None);
+            client.shutdown().await.unwrap();
+        })
+    })
+    .await;
 }

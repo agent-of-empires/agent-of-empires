@@ -27,6 +27,9 @@ has_acknowledged_agent_hooks = true
 [session]
 default_tool = "fake-agent"
 
+[tmux]
+clipboard = "disabled"
+
 {systemd_off}"#,
         version = env!("CARGO_PKG_VERSION"),
         systemd_off = crate::harness::SYSTEMD_OFF,
@@ -57,13 +60,13 @@ fn list_sessions_on(socket: &std::path::Path) -> Vec<String> {
     }
 }
 
-fn show_option(socket: &std::path::Path, session: &str, opt: &str) -> String {
-    let out = Command::new("tmux")
-        .arg("-S")
-        .arg(socket)
-        .args(["show-options", "-qv", "-t", session, opt])
+fn pane_field(h: &TuiTestHarness, session: &str, field: &str) -> String {
+    let target = format!("={session}:^");
+    let out = h
+        .tmux()
+        .args(["display-message", "-p", "-t", &target, "-F", field])
         .output()
-        .expect("tmux show-options");
+        .expect("tmux display-message");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -106,6 +109,9 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
     // A deadline only bounds failure, so the startup waits allow a cold start after a
     // build. The claim-to-grid wait below is bound by the daemon's re-arm window instead.
     const STARTUP: Duration = Duration::from_secs(30);
+    let vt_arm_gate = h.home_path().join("vt-arm-gate");
+    std::fs::create_dir(&vt_arm_gate).unwrap();
+    std::fs::write(vt_arm_gate.join("attempt-1-release"), "").unwrap();
     h.spawn_tui();
     let runtime_state = h.home_path().join("runtime-state");
     crate::harness::wait_until(
@@ -125,24 +131,28 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         .into_iter()
         .find(|name| name.starts_with("aoe_dev_") && !name.starts_with("aoe_e2e_"))
         .expect("agent tmux session exists");
+    // A pending arm can set tmux's markers before the preview adopts the channel.
     let tui_pipe = crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
-        let owner = show_option(&socket, &agent_session, "@aoe_vt_owner");
-        if owner.is_empty() {
-            Err("the TUI preview never armed its VT pipe".to_string())
-        } else {
-            Ok(owner)
-        }
-    });
-    // The live worker takes the size lock on its own thread, so wait for it too: a Web
-    // resize on a vacant lock would claim it.
-    crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
-        let owner = show_option(&socket, &agent_session, "@aoe_size_owner");
-        if owner.starts_with("tui-") {
-            Ok(())
-        } else {
-            Err(format!(
-                "the TUI never took the size lock; holder is {owner:?}"
-            ))
+        let adopted = std::fs::read_to_string(vt_arm_gate.join("adopted-owner"))
+            .map_err(|error| format!("TUI has not adopted a channel: {error}"))?;
+        let state = pane_field(
+            &h,
+            &agent_session,
+            "#{@aoe_size_owner}|#{@aoe_vt_owner}|#{@aoe_vt_pipe_owner}|#{pane_pipe}",
+        );
+        let mut fields = state.split('|');
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(size), Some(lease), Some(pipe), Some("1"))
+                if size.starts_with("tui-")
+                    && !lease.is_empty()
+                    && lease == pipe
+                    && lease == adopted =>
+            {
+                Ok(lease.to_owned())
+            }
+            _ => Err(format!(
+                "TUI does not yet own the size lock and VT pipe: {state:?}"
+            )),
         }
     });
 
@@ -238,7 +248,7 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         let grid = grid.unwrap();
         assert_eq!(grid["grid"], true, "{grid}");
         // Read while the socket is open: closing it releases the daemon's pipe.
-        let owner = show_option(&socket, &agent_session, "@aoe_vt_owner");
+        let owner = pane_field(&h, &agent_session, "#{@aoe_vt_owner}");
         assert!(
             !owner.is_empty() && owner != tui_pipe,
             "the Web socket's grid must hold the pipe, not the TUI ({tui_pipe}); got {owner:?}"

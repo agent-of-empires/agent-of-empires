@@ -150,7 +150,7 @@ pub(crate) enum OffProtocolWorkKind {
 
 /// Ensures exactly one path publishes each turn's terminal event. Epochs allow
 /// a later turn to be claimed without letting an older path clear its state.
-pub(crate) struct TerminalClaim {
+pub struct TerminalClaim {
     state: std::sync::Mutex<TerminalState>,
 }
 
@@ -171,15 +171,16 @@ impl TerminalClaim {
         }
     }
 
-    pub(super) fn begin_turn(&self) {
+    pub fn begin_turn(&self) -> u64 {
         let mut state = self.state.lock().expect("terminal claim mutex poisoned");
         state.epoch += 1;
         state.claimed = false;
         state.failed = false;
+        state.epoch
     }
 
     /// Ambiguous output cannot mint another main terminal for a failed operation.
-    pub(super) fn begin_unowned_turn(&self) -> bool {
+    pub fn begin_unowned_turn(&self) -> bool {
         let mut state = self.state.lock().expect("terminal claim mutex poisoned");
         if state.failed {
             return false;
@@ -189,7 +190,7 @@ impl TerminalClaim {
         true
     }
 
-    pub(super) fn begin_remote_after_failure(&self) -> bool {
+    pub fn begin_remote_after_failure(&self) -> bool {
         let mut state = self.state.lock().expect("terminal claim mutex poisoned");
         if !state.failed {
             return false;
@@ -200,14 +201,14 @@ impl TerminalClaim {
         true
     }
 
-    pub(super) fn clear_failed_outcome(&self) {
+    pub fn clear_failed_outcome(&self) {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
             .failed = false;
     }
 
-    pub(super) fn failed(&self) -> bool {
+    pub fn failed(&self) -> bool {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
@@ -215,11 +216,11 @@ impl TerminalClaim {
     }
 
     /// `false` when another path already published this turn's terminal.
-    pub(super) fn claim(&self) -> bool {
+    pub fn claim(&self) -> bool {
         self.claim_outcome(false)
     }
 
-    pub(super) fn claim_failed(&self) -> bool {
+    pub fn claim_failed(&self) -> bool {
         self.claim_outcome(true)
     }
 
@@ -233,14 +234,36 @@ impl TerminalClaim {
         true
     }
 
-    pub(super) fn claimed(&self) -> bool {
+    /// Settle only the original local SDK slot, regardless of later row generation changes.
+    pub fn claim_epoch(&self, epoch: u64, failed: bool) -> bool {
+        let mut state = self.state.lock().expect("terminal claim mutex poisoned");
+        if state.epoch != epoch || state.claimed {
+            return false;
+        }
+        state.claimed = true;
+        state.failed = failed;
+        true
+    }
+
+    /// The closure must neither await nor reenter this claim.
+    pub fn with_current_epoch<T>(&self, epoch: u64, effect: impl FnOnce() -> T) -> Option<T> {
+        let state = self.state.lock().expect("terminal claim mutex poisoned");
+        (state.epoch == epoch).then(effect)
+    }
+
+    pub fn claimed(&self) -> bool {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
             .claimed
     }
 
-    pub(super) fn current_turn(&self) -> u64 {
+    pub fn claimed_turn(&self) -> Option<u64> {
+        let state = self.state.lock().expect("terminal claim mutex poisoned");
+        state.claimed.then_some(state.epoch)
+    }
+
+    pub fn current_turn(&self) -> u64 {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
@@ -248,7 +271,7 @@ impl TerminalClaim {
     }
 
     /// Closures only enqueue reserved events; neither closure may await or reenter this claim.
-    pub(super) fn claim_and_publish(
+    pub fn claim_and_publish(
         &self,
         epoch: u64,
         eligible: impl FnOnce() -> bool,
@@ -259,6 +282,16 @@ impl TerminalClaim {
             return false;
         }
         state.claimed = true;
+        publish();
+        true
+    }
+
+    pub fn publish_claimed(&self, epoch: u64, failed: bool, publish: impl FnOnce()) -> bool {
+        let mut state = self.state.lock().expect("terminal claim mutex poisoned");
+        if state.epoch != epoch || !state.claimed {
+            return false;
+        }
+        state.failed = failed;
         publish();
         true
     }
@@ -438,8 +471,8 @@ mod tests {
             || true,
             || {
                 old_permit.send(Event::Stopped {
-                    reason: "reattach_idle".into(),
                     initiator: None,
+                    reason: "reattach_idle".into(),
                 });
             }
         ));
@@ -451,8 +484,8 @@ mod tests {
             || true,
             || {
                 permit.send(Event::Stopped {
-                    reason: "prompt_failed".into(),
                     initiator: None,
+                    reason: "prompt_failed".into(),
                 });
             }
         ));

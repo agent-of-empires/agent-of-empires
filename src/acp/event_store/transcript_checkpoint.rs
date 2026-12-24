@@ -143,7 +143,14 @@ mod tests {
     fn rungs_stay_within_the_log_and_only_the_newest_are_kept() {
         let store = EventStore::temporary_for_test(0).unwrap();
         for seq in 1..=60 {
-            store.record("s-1", seq, &chunk("x")).unwrap();
+            store
+                .record(
+                    "s-1",
+                    seq,
+                    &chunk("x"),
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
         }
         assert!(!store.write_transcript_checkpoint("s-1", 61, "{}").unwrap());
         for seq in [10, 20, 30, 40, 50, 60] {
@@ -175,10 +182,17 @@ mod tests {
         let path = tmp.path().join("acp.db");
         let delete_checked = |store: &EventStore| store.delete_session_checked("s-1").unwrap();
         let prune = |_: &EventStore| {
-            let capped = EventStore::open(&path, 2).unwrap();
+            let capped = EventStore::open(&path, 2, Default::default()).unwrap();
             assert!(!capped.write_transcript_checkpoint("s-1", 3, "{}").unwrap());
             assert_eq!(rungs(&capped), [3], "kept until a prune");
-            capped.record("s-1", 4, &chunk("x")).unwrap();
+            capped
+                .record(
+                    "s-1",
+                    4,
+                    &chunk("x"),
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
         };
         let cases: [(&str, &dyn Fn(&EventStore)); 3] = [
             ("delete", &|store| store.delete_session("s-1")),
@@ -186,10 +200,17 @@ mod tests {
             ("prune", &prune),
         ];
         for (case, remove) in cases {
-            let store = EventStore::open(&path, 0).unwrap();
+            let store = EventStore::open(&path, 0, Default::default()).unwrap();
             store.delete_session("s-1");
             for seq in 1..=3 {
-                store.record("s-1", seq, &chunk("x")).unwrap();
+                store
+                    .record(
+                        "s-1",
+                        seq,
+                        &chunk("x"),
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    )
+                    .unwrap();
             }
             assert!(store.write_transcript_checkpoint("s-1", 3, "{}").unwrap());
             remove(&store);

@@ -74,6 +74,55 @@ mod test_helpers;
 pub mod test_support;
 pub mod tunnel;
 
+#[cfg(test)]
+#[path = "../acp/background_agent_server_tests.rs"]
+pub(crate) mod background_agent_server_tests;
+#[cfg(test)]
+#[path = "../acp/acp_client/client_server_tests.rs"]
+pub(crate) mod client_server_tests;
+#[cfg(test)]
+#[path = "../acp/acp_client/connection/connection_server_tests.rs"]
+pub(crate) mod connection_server_tests;
+#[cfg(test)]
+#[path = "../acp/acp_client/control_server_tests.rs"]
+pub(crate) mod control_server_tests;
+#[cfg(test)]
+#[path = "../acp/supervisor/drain_server_tests.rs"]
+pub(crate) mod drain_server_tests;
+#[cfg(test)]
+#[path = "../acp/supervisor/launch_server_tests.rs"]
+pub(crate) mod launch_server_tests;
+#[cfg(test)]
+#[path = "../../tests/integration/common/managed.rs"]
+pub(crate) mod managed;
+#[cfg(test)]
+#[path = "../acp/acp_client/recovery_tests.rs"]
+pub(crate) mod recovery_tests;
+#[cfg(test)]
+#[path = "../acp/supervisor/requests_server_tests.rs"]
+pub(crate) mod requests_server_tests;
+#[cfg(test)]
+#[path = "../acp/acp_client/connection/reset_server_tests.rs"]
+pub(crate) mod reset_server_tests;
+#[cfg(test)]
+#[path = "../process/runner/runner_server_tests.rs"]
+pub(crate) mod runner_server_tests;
+#[cfg(test)]
+#[path = "../acp/state_server_tests.rs"]
+pub(crate) mod state_server_tests;
+#[cfg(test)]
+#[path = "../acp/event_store/store_server_tests.rs"]
+pub(crate) mod store_server_tests;
+#[cfg(test)]
+#[path = "../acp/task_transcript_server_tests.rs"]
+pub(crate) mod task_transcript_server_tests;
+#[cfg(test)]
+#[path = "../acp/supervisor/teardown_server_tests.rs"]
+pub(crate) mod teardown_server_tests;
+#[cfg(test)]
+#[path = "../acp/workflow_journal_server_tests.rs"]
+pub(crate) mod workflow_journal_server_tests;
+
 /// Re-export of the broadcast frame defined in `crate::acp::protocol`, kept under
 /// `crate::server::` so existing supervisor/WS call sites keep resolving without churn.
 pub use crate::acp::protocol::AcpBroadcastFrame;

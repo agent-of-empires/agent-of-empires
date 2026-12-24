@@ -343,9 +343,14 @@ pub async fn acp_context_primer(
     if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
         return resp;
     }
-    let events = state.acp_event_store.replay_before(&id, q.before_seq);
+    let events = match state.acp_event_store.replay_before(&id, q.before_seq) {
+        Ok(events) => events,
+        Err(error) => return blocking_failed("retained transcript read failed", error),
+    };
     let primer = crate::acp::context_primer::build_context_primer(
-        &events,
+        events
+            .iter()
+            .map(|stored| (stored.seq, stored.event.as_ref())),
         crate::acp::context_primer::PrimerOptions {
             before_seq: Some(q.before_seq),
             ..Default::default()
@@ -367,23 +372,25 @@ const ROWS_PRIOR_BATCH: usize = 256;
 
 /// Only an identified chunk before the page's first user turn can use an older marker.
 fn prior_message_marker_for_page<'a>(
-    events: impl IntoIterator<Item = &'a (u64, crate::acp::state::Event)>,
-    lookup: impl FnOnce(u64) -> Option<(u64, crate::acp::state::Event)>,
-) -> Option<(u64, crate::acp::state::Event)> {
+    events: impl IntoIterator<Item = &'a crate::acp::event_store::StoredEvent>,
+    lookup: impl FnOnce(u64) -> anyhow::Result<Option<crate::acp::event_store::StoredEvent>>,
+) -> anyhow::Result<Option<crate::acp::event_store::StoredEvent>> {
     use crate::acp::state::Event;
     let mut events = events.into_iter().peekable();
-    let first = events.peek()?.0;
-    for (_, event) in events {
-        match event {
+    let Some(first) = events.peek().map(|event| event.seq) else {
+        return Ok(None);
+    };
+    for stored in events {
+        match stored.event.as_ref() {
             Event::AgentMessageChunk {
                 message_id: Some(_),
                 ..
             } => return lookup(first),
-            Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => return None,
+            Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => return Ok(None),
             _ => {}
         }
     }
-    None
+    Ok(None)
 }
 
 /// The latest event below `before` that says which agent message a page
@@ -394,13 +401,13 @@ fn prior_message_marker(
     session_id: &str,
     before: u64,
     batch: usize,
-) -> Option<(u64, crate::acp::state::Event)> {
+) -> anyhow::Result<Option<crate::acp::event_store::StoredEvent>> {
     let mut cursor = before;
     loop {
-        let page = store.replay_page_before(session_id, cursor, Some(batch));
-        let marker = page.events.iter().rev().find(|(_, event)| {
+        let page = store.replay_page_before(session_id, cursor, Some(batch))?;
+        let marker = page.events.iter().rev().find(|stored| {
             matches!(
-                event,
+                stored.event.as_ref(),
                 crate::acp::state::Event::AgentMessageChunk {
                     message_id: Some(_),
                     ..
@@ -408,12 +415,12 @@ fn prior_message_marker(
                     | crate::acp::state::Event::UserDiffCommentsPrompt { .. }
             )
         });
-        if let Some((seq, event)) = marker {
-            return Some((*seq, event.clone()));
+        if let Some(stored) = marker {
+            return Ok(Some(stored.clone()));
         }
         match page.last_scanned_seq {
             Some(next) if page.has_more && next < cursor => cursor = next,
-            _ => return None,
+            _ => return Ok(None),
         }
     }
 }
@@ -424,9 +431,9 @@ fn chunk_run_before(
     store: &crate::acp::event_store::EventStore,
     session_id: &str,
     before: u64,
-    events: &[(u64, crate::acp::state::Event)],
+    events: &[crate::acp::event_store::StoredEvent],
     batch: usize,
-) -> Vec<(u64, crate::acp::state::Event)> {
+) -> anyhow::Result<Vec<crate::acp::event_store::StoredEvent>> {
     use crate::acp::state::Event;
     let kind = |event: &Event| match event {
         Event::AgentMessageChunk { .. } => Some(true),
@@ -435,28 +442,28 @@ fn chunk_run_before(
     };
     let labels_only = |event: &Event| matches!(event, Event::PromptHandoffFailed { .. });
     let mut run = Vec::new();
-    let first = events.iter().find(|(_, event)| !labels_only(event));
-    let Some(open) = first.and_then(|(_, event)| kind(event)) else {
-        return run;
+    let first = events.iter().find(|stored| !labels_only(&stored.event));
+    let Some(open) = first.and_then(|stored| kind(&stored.event)) else {
+        return Ok(run);
     };
     let mut cursor = before;
     loop {
-        let page = store.replay_page_before(session_id, cursor, Some(batch));
-        for (seq, event) in page.events.into_iter().rev() {
-            if labels_only(&event) {
+        let page = store.replay_page_before(session_id, cursor, Some(batch))?;
+        for stored in page.events.into_iter().rev() {
+            if labels_only(&stored.event) {
                 continue;
             }
-            if kind(&event) != Some(open) {
+            if kind(&stored.event) != Some(open) {
                 run.reverse();
-                return run;
+                return Ok(run);
             }
-            run.push((seq, event));
+            run.push(stored);
         }
         match page.last_scanned_seq {
             Some(next) if page.has_more && next < cursor => cursor = next,
             _ => {
                 run.reverse();
-                return run;
+                return Ok(run);
             }
         }
     }
@@ -465,27 +472,28 @@ fn chunk_run_before(
 fn page_model(
     store: &crate::acp::event_store::EventStore,
     session_id: &str,
-    events: &[(u64, crate::acp::state::Event)],
-) -> crate::acp::transcript::TranscriptModel {
+    events: &[crate::acp::event_store::StoredEvent],
+) -> anyhow::Result<crate::acp::transcript::TranscriptModel> {
     use crate::acp::transcript::TranscriptModel;
-    let Some((lowest, _)) = events.first() else {
-        return TranscriptModel::new();
+    let Some(first) = events.first() else {
+        return Ok(TranscriptModel::new());
     };
-    if let Some(grouping) = store.transcript_grouping_before(session_id, *lowest) {
-        return TranscriptModel::from_grouping(grouping, lowest - 1);
+    let lowest = first.seq;
+    if let Some(grouping) = store.transcript_grouping_before(session_id, lowest) {
+        return Ok(TranscriptModel::from_grouping(grouping, lowest - 1));
     }
     let mut model = TranscriptModel::new();
-    let run = chunk_run_before(store, session_id, *lowest, events, ROWS_PRIOR_BATCH);
-    if let Some((seq, prior)) = prior_message_marker_for_page(run.iter().chain(events), |lowest| {
+    let run = chunk_run_before(store, session_id, lowest, events, ROWS_PRIOR_BATCH)?;
+    if let Some(prior) = prior_message_marker_for_page(run.iter().chain(events), |lowest| {
         prior_message_marker(store, session_id, lowest, ROWS_PRIOR_BATCH)
-    }) {
-        model.observe_prior(seq, &prior);
+    })? {
+        model.observe_prior(prior.seq, &prior.event, &prior.metadata);
     }
     model.observe_run(&run);
     // Last, since the marker observed above may be older than the Turn's boundary.
-    model.set_unprompted_turn(store.unprompted_turn_before(session_id, *lowest));
-    model.set_imported(store.imported_before(session_id, *lowest));
-    model
+    model.set_unprompted_turn(store.unprompted_turn_before(session_id, lowest));
+    model.set_imported(store.imported_before(session_id, lowest));
+    Ok(model)
 }
 
 /// Paged transcript replay from the durable event store. `before` pages
@@ -513,7 +521,7 @@ pub async fn acp_replay(
             limit,
             q.history_identity.as_deref(),
         ) {
-            Ok(Some((snapshot, identity))) => (snapshot, Some(identity)),
+            Ok(Some((page, identity))) => (ReplaySnapshot { page, floor: None }, Some(identity)),
             Ok(None) => {
                 return (StatusCode::CONFLICT, "retained history changed during read")
                     .into_response()
@@ -525,7 +533,7 @@ pub async fn acp_replay(
             Some(before) => {
                 match state
                     .acp_event_store
-                    .try_replay_page_before(&id, before, Some(limit))
+                    .replay_page_before(&id, before, Some(limit))
                 {
                     Ok(page) => ReplaySnapshot { page, floor: None },
                     Err(error) => return blocking_failed("replay read failed", error),
@@ -550,48 +558,59 @@ pub async fn acp_replay(
         page.has_more,
     );
     let (frames, rows, recorded_at) = if q.view.as_deref() == Some("rows") {
-        let mut model = page_model(&state.acp_event_store, &id, &page.events);
-        for (seq, event) in &page.events {
-            model.apply_recorded_event(*seq, event, recorded.get(seq).copied());
+        let mut model = match page_model(&state.acp_event_store, &id, &page.events) {
+            Ok(model) => model,
+            Err(error) => return blocking_failed("prior history read failed", error),
+        };
+        for stored in &page.events {
+            model.apply_recorded_event(
+                stored.seq,
+                &stored.event,
+                recorded.get(&stored.seq).copied(),
+                &stored.metadata,
+            );
         }
         let sent = model.rows().iter().filter(|r| r.prompt_seq.is_some());
         let prompts: Vec<_> = sent.map(|r| r.id.as_str()).collect();
-        let last = page.events.last().map_or(0, |(seq, _)| *seq);
+        let last = page.events.last().map_or(0, |stored| stored.seq);
         if last < highest_seq && !prompts.is_empty() {
             let store = &state.acp_event_store;
             let Some(later) = store.handoffs_after(&id, last, &prompts) else {
                 return blocking_failed("replay read failed", "later handoffs");
             };
             // Each is about a row the page has: a failure labels it, a retry replaces it.
-            for (seq, event, at) in later {
-                model.apply_recorded_event(seq, &event, at);
+            for (stored, at) in later {
+                model.apply_recorded_event(stored.seq, &stored.event, at, &stored.metadata);
             }
         }
         (Vec::new(), Some(model.rows().to_vec()), Default::default())
     } else {
         let handoffs = q.handoffs == Some(1);
         page.events
-            .retain(|(_, event)| event.in_raw_stream(true, handoffs));
+            .retain(|stored| stored.event.in_raw_stream(true, handoffs));
         // Only the retained reader folds frames, so only it gets their times, and
         // only the frames sent: a scan also reads rows past the page and rows it can't decode.
         let times = match history_identity {
             Some(_) => page
                 .events
                 .iter()
-                .filter_map(|(seq, _)| Some((*seq, *recorded.get(seq)?)))
+                .filter_map(|stored| Some((stored.seq, *recorded.get(&stored.seq)?)))
                 .collect(),
             None => Default::default(),
         };
         let frames = page
             .events
             .into_iter()
-            .map(|(seq, event)| crate::server::AcpBroadcastFrame {
-                session_id: id.clone(),
-                seq,
-                event: Arc::new(event),
-                worker_generation: None,
-                sidebar_status: None,
-                recorded_at: None,
+            .map(|stored| {
+                crate::server::AcpBroadcastFrame::from_qualified(
+                    id.clone(),
+                    stored.seq,
+                    stored.event,
+                    &stored.metadata,
+                    None,
+                    None,
+                    None,
+                )
             })
             .collect();
         (frames, None, times)
@@ -1033,7 +1052,12 @@ done
             for (i, ev) in before.iter().chain(&page).enumerate() {
                 state
                     .acp_event_store
-                    .record(&id, i as u64 + 1, ev)
+                    .record(
+                        &id,
+                        i as u64 + 1,
+                        ev,
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    )
                     .expect("record");
             }
             let q = ReplayQuery {
@@ -1101,7 +1125,12 @@ done
         for (seq, event) in log {
             state
                 .acp_event_store
-                .record(&id, *seq, event)
+                .record(
+                    &id,
+                    *seq,
+                    event,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
                 .expect("record");
         }
         (state, id)
@@ -1339,7 +1368,12 @@ done
         for (i, ev) in events.iter().enumerate() {
             state
                 .acp_event_store
-                .record(&id, i as u64 + 1, ev)
+                .record(
+                    &id,
+                    i as u64 + 1,
+                    ev,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
                 .expect("record");
         }
 
@@ -1396,7 +1430,12 @@ done
         for seq in 5..=8 {
             state
                 .acp_event_store
-                .record("s-1", seq, &Event::ThinkingStarted)
+                .record(
+                    "s-1",
+                    seq,
+                    &Event::ThinkingStarted,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
                 .unwrap();
         }
         // (since, lost): below lowest-1, at the edges; a cursor past the head is not lost.
@@ -1436,7 +1475,12 @@ done
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         state
             .acp_event_store
-            .record("s-1", 1, &Event::ThinkingStarted)
+            .record(
+                "s-1",
+                1,
+                &Event::ThinkingStarted,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
         state.acp_event_store.test_set_unavailable(true);
         let q = ReplayQuery {
@@ -1521,7 +1565,12 @@ done
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         state
             .acp_event_store
-            .record("s-1", 1, &Event::ThinkingStarted)
+            .record(
+                "s-1",
+                1,
+                &Event::ThinkingStarted,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
         state.acp_event_store.test_fail_floor_reads();
         let q = ReplayQuery {
@@ -1540,5 +1589,143 @@ done
         .await
         .into_response();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn rows_page_reads_prior_history_only_before_an_identified_chunk() {
+        let identified = Event::AgentMessageChunk {
+            text: "identified".into(),
+            message_id: Some("m-b".into()),
+        };
+        let idless = Event::AgentMessageChunk {
+            text: "id-less".into(),
+            message_id: None,
+        };
+        let prompt = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            text: "go".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+            origin_session: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
+        };
+        let diff_prompt = Event::UserDiffCommentsPrompt {
+            intro: String::new(),
+            outro: String::new(),
+            is_multi_repo: false,
+            comments: Vec::new(),
+            assembled_markdown: "review".into(),
+        };
+        for (label, events, reads) in [
+            ("empty", vec![], 0),
+            ("id-less", vec![idless.clone()], 0),
+            ("invisible", vec![Event::ThinkingStarted], 0),
+            ("new turn", vec![prompt.clone(), identified.clone()], 0),
+            ("diff turn", vec![diff_prompt, identified.clone()], 0),
+            (
+                "id-less then identified",
+                vec![idless.clone(), identified.clone()],
+                1,
+            ),
+            (
+                "invisible then identified",
+                vec![Event::ThinkingStarted, identified.clone()],
+                1,
+            ),
+            ("identified before reset", vec![identified, prompt], 1),
+        ] {
+            let page: Vec<_> = events
+                .into_iter()
+                .enumerate()
+                .map(|(i, event)| crate::acp::event_store::StoredEvent {
+                    seq: i as u64 + 20,
+                    event: std::sync::Arc::new(event),
+                    metadata: crate::acp::event_sender::EventMetadata::history(),
+                })
+                .collect();
+            let mut calls = 0;
+            let prior = prior_message_marker_for_page(&page, |before| {
+                calls += 1;
+                assert_eq!(before, 20, "{label}");
+                Ok(Some(crate::acp::event_store::StoredEvent {
+                    seq: 19,
+                    event: Arc::new(Event::AgentMessageChunk {
+                        text: "earlier".into(),
+                        message_id: Some("m-a".into()),
+                    }),
+                    metadata: crate::acp::event_sender::EventMetadata::history(),
+                }))
+            })
+            .expect("read prior marker");
+            assert_eq!(calls, reads, "{label}");
+            assert_eq!(prior.is_some(), reads == 1, "{label}");
+        }
+    }
+
+    /// The marker search walks back batch by batch past invisible events, and
+    /// stops at a user turn.
+    #[test]
+    fn prior_message_marker_walks_back_through_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::acp::event_store::EventStore::open(
+            &dir.path().join("e.db"),
+            1000,
+            Default::default(),
+        )
+        .expect("event store");
+        let chunk = Event::AgentMessageChunk {
+            text: "A".into(),
+            message_id: Some("m-a".into()),
+        };
+        let prompt = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            text: "go".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+            origin_session: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
+        };
+        for (session, head) in [("s-chunk", &chunk), ("s-prompt", &prompt)] {
+            let events =
+                std::iter::once(head).chain(std::iter::repeat_n(&Event::ThinkingStarted, 70));
+            for (i, event) in events.enumerate() {
+                store
+                    .record(
+                        session,
+                        i as u64 + 1,
+                        event,
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    )
+                    .expect("record");
+            }
+        }
+        assert!(matches!(
+            prior_message_marker(&store, "s-chunk", 72, 8)
+                .expect("read prior chunk")
+                .map(|stored| (stored.seq, stored.event.as_ref().clone())),
+            Some((1, Event::AgentMessageChunk { message_id: Some(id), .. })) if id == "m-a"
+        ));
+        assert!(matches!(
+            prior_message_marker(&store, "s-prompt", 72, 8)
+                .expect("read prior turn")
+                .map(|stored| (stored.seq, stored.event.as_ref().clone())),
+            Some((1, Event::UserPromptSent { .. }))
+        ));
+        assert!(prior_message_marker(&store, "s-none", 72, 8)
+            .expect("read absent marker")
+            .is_none());
+        store
+            .test_conn()
+            .execute_batch("ALTER TABLE acp_events RENAME TO hidden_history_events")
+            .unwrap();
+        assert!(prior_message_marker(&store, "s-chunk", 72, 8).is_err());
+        store
+            .test_conn()
+            .execute_batch("ALTER TABLE hidden_history_events RENAME TO acp_events")
+            .unwrap();
     }
 }

@@ -69,9 +69,9 @@ export function StoppedCard({
   canSend: boolean;
 }) {
   const { state: startState, respawn } = start;
-  // A message sent while the Daemon is unreachable may never arrive, so the start line promises no delivery then.
   const daemonDown = useServerDown();
-  const sentence = canSend
+  const sendAvailable = canSend && !daemonDown;
+  const sentence = sendAvailable
     ? canRestart
       ? STOPPED_COPY.sendOrStart
       : STOPPED_COPY.send
@@ -105,7 +105,7 @@ export function StoppedCard({
           )}
           {startState === "ok" && (
             <div className="text-xs md:text-meta text-status-running">
-              {daemonDown ? "Start requested." : `Start requested. Messages send once ${agent} is ready.`}
+              {sendAvailable ? `Start requested. Messages send once ${agent} is ready.` : "Start requested."}
             </div>
           )}
         </>

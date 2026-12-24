@@ -147,6 +147,17 @@ pub struct AcpTranscript {
     /// for reconnect. Unlike `last_seq`, a `reduced_state` does not advance it
     /// ahead of the rows.
     pub rows_seq: u64,
+    /// Authority belongs only to an accepted live snapshot, never transcript
+    /// replay or management transport presence. Revoked across reconnect.
+    pub native_snapshot_seq: Option<u64>,
+    /// Live host-only cancellation identity, revoked with the snapshot.
+    pub host_prompt_intent: Option<uuid::Uuid>,
+    /// Exact Original requests certified by the latest canonical live snapshot.
+    /// These allow only a reply to that nonce, never general native input.
+    pub original_decision_nonces: Vec<crate::acp::approvals::Nonce>,
+    pub connection_ready: bool,
+    pub connection_unavailable: Option<crate::acp::state::AcpConnectionUnavailability>,
+    pub prompt_wake_eligible: bool,
 }
 
 /// A tool card the renderer builds from a server `tool_start` row (plus its
@@ -279,7 +290,22 @@ impl AcpTranscript {
             has_more_older: false,
             last_seq: 0,
             rows_seq: 0,
+            native_snapshot_seq: None,
+            host_prompt_intent: None,
+            original_decision_nonces: Vec::new(),
+            connection_ready: false,
+            connection_unavailable: None,
+            prompt_wake_eligible: false,
         }
+    }
+
+    pub fn revoke_native_authority(&mut self) {
+        self.native_snapshot_seq = None;
+        self.host_prompt_intent = None;
+        self.original_decision_nonces.clear();
+        self.connection_ready = false;
+        self.connection_unavailable = None;
+        self.prompt_wake_eligible = false;
     }
 
     /// Reconcile a batch of server-folded transcript rows (a WS
@@ -288,12 +314,14 @@ impl AcpTranscript {
     /// replay is a no-op. See [`upsert_transcript_row`].
     pub fn merge_server_rows(&mut self, rows: Vec<TranscriptRow>) {
         merge_transcript_rows(&mut self.server_rows, rows);
+        crate::acp::transcript::project_transcript_clear_boundaries(&mut self.server_rows);
         self.projection_revision += 1;
     }
 
     /// Insert older rows in front of the ones held; see [`prepend_transcript_rows`].
     pub fn prepend_older_rows(&mut self, rows: Vec<TranscriptRow>) {
         prepend_transcript_rows(&mut self.server_rows, rows);
+        crate::acp::transcript::project_transcript_clear_boundaries(&mut self.server_rows);
         self.projection_revision += 1;
     }
 
@@ -316,6 +344,7 @@ impl AcpTranscript {
     /// built itself in the retained reader).
     pub fn set_rows(&mut self, rows: Vec<TranscriptRow>) {
         self.server_rows = rows;
+        crate::acp::transcript::project_transcript_clear_boundaries(&mut self.server_rows);
         self.projection_revision += 1;
     }
 
@@ -354,6 +383,7 @@ impl AcpTranscript {
             TranscriptDelta::Patch { row, .. } => patch_transcript_row(&mut self.server_rows, row),
             TranscriptDelta::Remove(id) => self.server_rows.retain(|r| r.id != id),
         }
+        crate::acp::transcript::project_transcript_clear_boundaries(&mut self.server_rows);
         self.projection_revision += 1;
     }
 
@@ -374,6 +404,7 @@ impl AcpTranscript {
     /// outside its retained history. The snapshots that follow carry the
     /// retained head, which may be below the old cursor, and must be applied.
     pub fn reset_for_resync(&mut self) {
+        self.revoke_native_authority();
         self.last_seq = 0;
         self.drop_rows();
     }
@@ -429,6 +460,15 @@ impl AcpTranscript {
             return;
         }
         self.last_seq = seq;
+        self.native_snapshot_seq = Some(seq);
+        self.original_decision_nonces = state.original_decision_nonces;
+        self.connection_unavailable = state.connection_unavailable;
+        self.connection_ready = state.connection_ready && self.connection_unavailable.is_none();
+        self.prompt_wake_eligible =
+            state.prompt_wake_eligible == Some(true) && self.connection_unavailable.is_none();
+        self.host_prompt_intent = state
+            .host_prompt_intent
+            .filter(|_| self.connection_unavailable.is_none());
 
         let holds = |field: &str| unchanged.iter().any(|f| f == field);
         if !holds("background_agents") {
@@ -576,6 +616,7 @@ mod tests {
     use super::*;
     use crate::acp::approvals::{Approval, Nonce};
     use crate::acp::elicitations::{Elicitation, ElicitationKind};
+    use crate::acp::event_sender::{EventMetadata, EventScope};
     use crate::acp::state::{AcpSessionId, AgentName, Event, Plan, PlanStep, ToolCall};
     use crate::acp::transcript::TranscriptModel;
     use crate::time::Timestamp;
@@ -595,31 +636,31 @@ mod tests {
         }
     }
 
-    /// Build the server's transcript rows for a sequence of events, the way
-    /// the daemon does before shipping them over the WS transcript channel /
-    /// `?view=rows`. Lets a test feed realistic rows without hand-writing
-    /// `TranscriptRow` literals.
     fn server_rows(events: &[Event]) -> Vec<TranscriptRow> {
-        let mut m = TranscriptModel::new();
-        for (i, e) in events.iter().enumerate() {
-            m.apply_event(i as u64 + 1, e);
+        let mut model = TranscriptModel::new();
+        let metadata = EventMetadata::history();
+        for (index, event) in events.iter().enumerate() {
+            model.apply_scoped_event(index as u64 + 1, event, &metadata);
         }
-        m.rows().to_vec()
+        model.rows().to_vec()
     }
 
-    /// The daemon's control state, folded from `events` exactly as the WS
-    /// handler does before emitting a `reduced_state` frame.
     fn reduced(events: &[Event]) -> AcpState {
-        let mut s = AcpState::new(
+        let mut state = AcpState::new(
             AcpSessionId("s-1".into()),
             AgentName("claude".into()),
             Some("claude-opus-5".into()),
         );
-        for e in events {
-            s.apply_event(s.last_seq.saturating_add(1), e.clone())
+        let metadata = EventMetadata {
+            scope: EventScope::SessionCurrent,
+            ..EventMetadata::history()
+        };
+        for event in events {
+            state
+                .apply_scoped_event(state.last_seq.saturating_add(1), event, &metadata)
                 .expect("apply ok");
         }
-        s
+        state
     }
 
     fn approval(nonce: &str) -> Approval {
@@ -802,6 +843,7 @@ mod tests {
         let record = |id: &str, state, cancel_capable| SubagentRecord {
             session_id: id.into(),
             parent_session_id: "s-1".into(),
+            provenance: None,
             parent_tool_call_id: None,
             title: None,
             description: None,

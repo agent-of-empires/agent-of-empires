@@ -84,10 +84,11 @@ mod tests {
             .unwrap();
         assert_eq!(stored, None);
         migrate_database(&path).unwrap();
-        let store = EventStore::open(&path, 0).unwrap();
-        assert!(matches!(
-            &store.replay_from("retained", 0)[..],
-            [(7, Event::ThinkingStarted)]
-        ));
+        super::super::v088_reconcile_acp::migrate_database(&path).unwrap();
+        let store = EventStore::open(&path, 0, Default::default()).unwrap();
+        let events = store.replay_from("retained", 0).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 7);
+        assert!(matches!(events[0].event.as_ref(), Event::ThinkingStarted));
     }
 }

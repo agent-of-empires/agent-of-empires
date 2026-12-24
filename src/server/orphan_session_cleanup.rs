@@ -705,7 +705,12 @@ mod tests {
         }
         state
             .acp_event_store
-            .record(&row.id, 1, &crate::acp::Event::SessionCleared)
+            .record(
+                &row.id,
+                1,
+                &crate::acp::Event::SessionCleared,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
         assert!(matches!(
             retained_resources(&state, &empty, &row),

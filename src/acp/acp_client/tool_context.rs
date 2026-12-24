@@ -83,12 +83,13 @@ impl ToolCallContextCache {
         self.started.contains(tool_call_id)
     }
 
-    pub(super) fn get(&self, tool_call_id: &str) -> Option<serde_json::Value> {
-        self.raw_inputs.get(tool_call_id).cloned()
+    pub(super) fn get(&self, tool_call_id: &str) -> Option<&serde_json::Value> {
+        self.raw_inputs.get(tool_call_id)
     }
 
     pub(super) fn remove(&mut self, tool_call_id: &str) {
         self.started.remove(tool_call_id);
+        self.wake_titles.remove(tool_call_id);
         self.raw_inputs.remove(tool_call_id);
         self.insertion_order.retain(|id| id != tool_call_id);
     }
@@ -147,14 +148,15 @@ pub(super) fn raw_input_has_no_user_context(raw_input: &serde_json::Value) -> bo
     }
 }
 
+pub(super) struct ToolContextInput {
+    id: String,
+    raw_input: serde_json::Value,
+}
 /// The `command` a Bash call was launched with, capped to a readable length.
 pub(super) fn shell_command(cache: &ToolContextCache, tool_call_id: &str) -> Option<String> {
     const MAX_COMMAND_BYTES: usize = 16 * 1024;
-    let raw = cache
-        .lock()
-        .expect("tool context cache mutex poisoned")
-        .get(tool_call_id)?;
-    let command = raw.get("command")?.as_str()?;
+    let cache = cache.lock().expect("tool context cache mutex poisoned");
+    let command = cache.get(tool_call_id)?.get("command")?.as_str()?;
     let end = (0..=MAX_COMMAND_BYTES.min(command.len()))
         .rev()
         .find(|&i| command.is_char_boundary(i))?;
@@ -168,44 +170,40 @@ pub(super) fn shell_command(cache: &ToolContextCache, tool_call_id: &str) -> Opt
 pub(super) fn update_tool_context_cache(
     cache: &ToolContextCache,
     event: &mut Event,
-    source_update: &SessionUpdate,
+    source_input: &mut Option<ToolContextInput>,
 ) {
-    match event {
-        Event::ToolCallStarted { tool_call } => {
-            cache
-                .lock()
-                .expect("tool context cache mutex poisoned")
-                .record_started(tool_call.id.clone());
-            if let Some(raw_input) = raw_input_for_tool_event(source_update, &tool_call.id) {
-                cache
-                    .lock()
-                    .expect("tool context cache mutex poisoned")
-                    .record(tool_call.id.clone(), raw_input);
-            }
-        }
+    let (id, prompt, started) = match event {
+        Event::ToolCallStarted { tool_call } => (tool_call.id.as_str(), None, true),
         Event::ToolCallUpdated {
             tool_call_id,
             prompt,
             ..
-        } => {
-            if let Some(raw_input) = raw_input_for_tool_event(source_update, tool_call_id) {
-                let mut cache = cache.lock().expect("tool context cache mutex poisoned");
-                // The log already holds this prompt from an earlier frame.
-                if prompt.is_some()
-                    && cache.get(tool_call_id).as_ref().and_then(full_prompt) == *prompt
-                {
-                    *prompt = None;
-                }
-                cache.record(tool_call_id.clone(), raw_input);
-            }
-        }
+        } => (tool_call_id.as_str(), Some(prompt), false),
         Event::ToolCallCompleted { tool_call_id, .. } => {
             cache
                 .lock()
                 .expect("tool context cache mutex poisoned")
                 .remove(tool_call_id);
+            return;
         }
-        _ => {}
+        _ => return,
+    };
+    let matches_input = source_input.as_ref().is_some_and(|input| input.id == id);
+    if !started && !matches_input {
+        return;
+    }
+    let mut cache = cache.lock().expect("tool context cache mutex poisoned");
+    if started {
+        cache.record_started(id.to_owned());
+    }
+    if matches_input {
+        let input = source_input.take().expect("matching tool input");
+        if let Some(prompt) = prompt {
+            if prompt.is_some() && cache.raw_inputs.get(id).and_then(full_prompt) == *prompt {
+                *prompt = None;
+            }
+        }
+        cache.record(input.id, input.raw_input);
     }
 }
 
@@ -318,28 +316,24 @@ pub(super) fn restore_wake_tool_title(
     }
 }
 
-pub(super) fn raw_input_for_tool_event(
-    source_update: &SessionUpdate,
-    tool_call_id: &str,
-) -> Option<serde_json::Value> {
-    match source_update {
-        SessionUpdate::ToolCall(tool_call)
-            if tool_call.tool_call_id.0.to_string() == tool_call_id =>
-        {
-            tool_call.raw_input.clone()
+pub(super) fn capture_tool_context_input(update: &SessionUpdate) -> Option<ToolContextInput> {
+    let (id, raw_input) = match update {
+        SessionUpdate::ToolCall(tool) => (&tool.tool_call_id.0, tool.raw_input.as_ref()?),
+        SessionUpdate::ToolCallUpdate(tool) => {
+            (&tool.tool_call_id.0, tool.fields.raw_input.as_ref()?)
         }
-        SessionUpdate::ToolCallUpdate(update)
-            if update.tool_call_id.0.to_string() == tool_call_id =>
-        {
-            update.fields.raw_input.clone()
-        }
-        _ => None,
-    }
+        _ => return None,
+    };
+    (!raw_input_has_no_user_context(raw_input)).then(|| ToolContextInput {
+        id: id.to_string(),
+        raw_input: raw_input.clone(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::v1::schema::{ToolCallUpdate, ToolCallUpdateFields};
     use serde_json::json;
 
     #[test]
@@ -416,5 +410,39 @@ mod tests {
                 .get(&format!("tc-{TOOL_CONTEXT_CACHE_LIMIT}"))
                 .is_some());
         }
+    }
+
+    #[test]
+    fn an_update_repeating_the_cached_prompt_does_not_carry_it_again() {
+        let cache: ToolContextCache = Default::default();
+        let big = |prompt: &str| json!({ "prompt": prompt.repeat(20_000) });
+        let update = |raw: serde_json::Value| {
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "tc-1",
+                ToolCallUpdateFields::new().raw_input(raw),
+            ))
+        };
+        let updated = |raw: &serde_json::Value| Event::ToolCallUpdated {
+            tool_call_id: "tc-1".into(),
+            title: None,
+            args_preview: None,
+            prompt: full_prompt(raw),
+            tool_presentation: None,
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id: None,
+        };
+        let prompt_after = |raw: serde_json::Value| {
+            let mut event = updated(&raw);
+            let mut input = capture_tool_context_input(&update(raw));
+            update_tool_context_cache(&cache, &mut event, &mut input);
+            let Event::ToolCallUpdated { prompt, .. } = event else {
+                unreachable!()
+            };
+            prompt
+        };
+        assert!(prompt_after(big("a")).is_some());
+        assert_eq!(prompt_after(big("a")), None);
+        assert!(prompt_after(big("b")).is_some());
     }
 }

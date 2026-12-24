@@ -1,24 +1,18 @@
-//! Test hooks and fixtures for driving supervisor lifecycles without real runners.
+//! Supervisor lifecycle hooks and managed runner fixtures.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 
 use super::{
-    lock_recover, BroadcastSink, Launcher, ResumeKind, SpawnRequest, Supervisor, WorkerHandle,
-    WorkerKind,
+    lock_recover, BroadcastSink, ChannelSink, Launcher, ResumeKind, ResumeReservation,
+    SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
 };
-#[cfg(test)]
-use super::{ChannelSink, Persisted, ResumeReservation, ResumeReservationOutcome, SupervisorError};
-#[cfg(test)]
-use crate::acp::acp_client::SpawnConfig;
-use crate::acp::acp_client::{AcpClient, AcpError, TurnTracker};
-#[cfg(test)]
+use crate::acp::acp_client::{AcpClient, AcpError, SpawnConfig, TestRunner, TurnTracker};
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::approvals::Nonce;
-#[cfg(test)]
 use crate::acp::event_store::EventStore;
 use crate::acp::runner_lifecycle::{Lease, ProcessControl, RunnerIdentity, Settlement};
 use crate::acp::state::{AcpSessionId, Event};
@@ -41,22 +35,67 @@ pub struct AgentKeyGate {
 }
 
 impl<S: BroadcastSink> Supervisor<S> {
-    pub fn test_gate_prompt_publish(&self, gate: Arc<tokio::sync::Barrier>) {
-        *self.prompt_publish_gate.lock().unwrap() = Some(gate);
+    /// Finish a start `test_hold_starting` left open, as installation does.
+    pub fn test_finish_starting(&self, lease: &Lease) {
+        lock_recover(&self.lifecycle)
+            .install(lease, None)
+            .expect("install");
     }
 
-    /// Parks a prompt publish, journaled or not, on the gate's two waits.
-    #[cfg(any(test, debug_assertions))]
-    pub(super) async fn pass_prompt_publish_gate(&self) {
-        let gate = self.prompt_publish_gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            gate.wait().await;
-            gate.wait().await;
-        }
+    /// Land a command-recording worker on a start `test_hold_starting` left open, as a resume
+    /// does once its worker is ready, waking anyone waiting for it.
+    pub async fn test_land_worker_cmd_recording(
+        &self,
+        row: &crate::session::Instance,
+        lease: &Lease,
+    ) -> Arc<std::sync::Mutex<Vec<&'static str>>> {
+        let (client, _tx, cmds) =
+            AcpClient::fake_for_test_cmd_recording(AcpSessionId(format!("acp-{}", row.id)));
+        client.test_observe_native_ready();
+        let mut workers = self.workers.lock().await;
+        lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
+        self.test_finish_starting(lease);
+        self.test_bind_native_scope(lease, row);
+        workers.insert(
+            row.id.clone(),
+            WorkerHandle {
+                client: Arc::new(client),
+                native_session_id: None,
+                drain_task: tokio::spawn(async {}),
+                restart_history: vec![],
+                kind: WorkerKind::Attached,
+                launch_epoch: lease.epoch(),
+                lease: lease.clone(),
+                container: None,
+                pinned: None,
+            },
+        );
+        drop(workers);
+        self.worker_notify.notify_waiters();
+        cmds
     }
-
-    pub fn test_gate_agent_key(&self, gate: AgentKeyGate) {
-        *self.agent_key_gate.lock().unwrap() = Some(gate);
+    /// Pause only the exact installed worker's next dequeue, never publication alone.
+    pub async fn test_pause_drain(
+        &self,
+        expected: &Lease,
+        expected_client: &Arc<AcpClient>,
+    ) -> anyhow::Result<super::teardown::TestDrainPause> {
+        let (pause, acknowledged) = {
+            let workers = self.workers.lock().await;
+            let handle = workers
+                .get(expected.session_id())
+                .ok_or_else(|| anyhow::anyhow!("original worker is no longer installed"))?;
+            anyhow::ensure!(
+                handle.lease == *expected && Arc::ptr_eq(&handle.client, expected_client),
+                "receive pause cannot substitute a replacement worker"
+            );
+            handle.lease.retirement().request_test_receive_pause()?
+        };
+        // The release guard already exists; cancellation while awaiting ACK cannot strand recv.
+        acknowledged
+            .await
+            .map_err(|_| anyhow::anyhow!("original drain ended before receive-boundary ACK"))?;
+        Ok(pause)
     }
 
     pub fn with_process_control(mut self, control: Arc<dyn ProcessControl>) -> Self {
@@ -87,9 +126,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             .is_some()
     }
 
-    /// What the drain task records for a worker that failed before establishing a session.
-    pub fn note_startup_failure(&self, session_id: &str) {
-        lock_recover(&self.startup_failures).insert(session_id.to_string());
+    /// The drain's minimal requeue signal; it does not grant native creation.
+    pub fn note_startup_requeue(&self, session_id: &str) {
+        lock_recover(&self.startup_requeues).insert(session_id.to_string());
     }
 
     /// Leave the session mid-teardown, where an unproven settlement parks it.
@@ -104,42 +143,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             .expect("admit")
     }
 
-    /// Finish a start `test_hold_starting` left open, as installation does.
-    pub fn test_finish_starting(&self, lease: &Lease) {
-        lock_recover(&self.lifecycle)
-            .install(lease, None)
-            .expect("install");
+    pub fn test_set_max_concurrent_workers(&mut self, limit: u32) {
+        self.max_concurrent_workers = limit;
+    }
+    /// What the drain task records for a worker that failed before establishing a session.
+    pub fn note_startup_failure(&self, session_id: &str) {
+        lock_recover(&self.startup_failures).insert(session_id.to_string());
+    }
+    pub fn test_gate_prompt_publish(&self, gate: Arc<tokio::sync::Barrier>) {
+        *self.prompt_publish_gate.lock().unwrap() = Some(gate);
     }
 
-    /// Land a command-recording worker on a start `test_hold_starting` left open, as a resume
-    /// does once its worker is ready, waking anyone waiting for it.
-    pub async fn test_land_worker_cmd_recording(
-        &self,
-        session_id: &str,
-        lease: &Lease,
-    ) -> Arc<std::sync::Mutex<Vec<&'static str>>> {
-        let (client, _tx, cmds) =
-            AcpClient::fake_for_test_cmd_recording(AcpSessionId(format!("acp-{session_id}")));
-        let mut workers = self.workers.lock().await;
-        lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
-        self.test_finish_starting(lease);
-        workers.insert(
-            session_id.to_string(),
-            WorkerHandle {
-                client: Arc::new(client),
-                native_session_id: None,
-                drain_task: tokio::spawn(async {}),
-                restart_history: vec![],
-                kind: WorkerKind::Attached,
-                launch_epoch: lease.epoch(),
-                lease: lease.clone(),
-                container: None,
-                pinned: None,
-            },
-        );
-        drop(workers);
-        self.worker_notify.notify_waiters();
-        cmds
+    pub fn test_gate_agent_key(&self, gate: AgentKeyGate) {
+        *self.agent_key_gate.lock().unwrap() = Some(gate);
     }
 
     /// End a teardown `test_hold_stopping` left open.
@@ -153,11 +169,41 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     pub async fn test_flush_worker_commands(&self, session_id: &str) {
-        self.client_for_session(session_id)
+        let client = self
+            .workers
+            .lock()
             .await
-            .unwrap()
-            .test_flush_commands()
-            .await;
+            .get(session_id)
+            .expect("installed worker under test")
+            .client
+            .clone();
+        client.test_flush_commands().await;
+    }
+
+    pub async fn test_assert_installed_client(&self, id: &str, original: &Arc<AcpClient>) {
+        let installed = self
+            .client_for_session(id)
+            .await
+            .expect("effective installed client");
+        assert!(
+            Arc::ptr_eq(&installed, original),
+            "installation replaced the original SDK client"
+        );
+    }
+
+    pub fn test_bind_native_scope(&self, lease: &Lease, row: &crate::session::Instance) {
+        assert_eq!(self.running_lease(&row.id).as_ref(), Some(lease));
+        assert!(lease.admission().is_none(), "fixture already bound");
+        let storage =
+            Arc::new(crate::session::Storage::open_reference(&row.source_profile).unwrap());
+        let scope = crate::acp::state::NativeObservationScope::capture(row, &storage).unwrap();
+        lease.set_admission(Some(super::LaunchAdmission {
+            establishment: None,
+            store: storage,
+            generation: row.lifecycle_generation,
+            namespace: None,
+            native_scope: Some(scope),
+        }));
     }
 
     /// Occupy a slot with a fake in-memory worker; returns its epoch.
@@ -168,43 +214,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             .epoch()
     }
 
-    /// The turn tracker of an installed fake worker.
-    pub async fn test_turns(&self, session_id: &str) -> Arc<TurnTracker> {
-        let client = self
-            .client_for_session(session_id)
-            .await
-            .expect("worker installed");
-        Arc::clone(client.turns())
-    }
-
     /// Admit a prompt without storing it, as `publish_user_prompt` does first.
     pub fn test_note_admission(
         &self,
         session_id: &str,
     ) -> Option<crate::acp::runner_lifecycle::AdmissionGuard> {
         lock_recover(&self.lifecycle).note_admission(session_id)
-    }
-
-    /// Occupy a slot with a fake worker already carrying what a real drain
-    /// publishes before the assigned frame reaches the listener: the
-    /// agent-assigned id, and the store the launch observed (#4127).
-    pub async fn test_insert_worker_with_native_handoff(
-        &self,
-        session_id: &str,
-        acp_session_id: &str,
-        store: Option<crate::session::ExecutionBinding>,
-    ) -> u64 {
-        let (mut client, _tx) = AcpClient::fake_for_test(AcpSessionId(format!("acp-{session_id}")));
-        client.native_store = store;
-        let lease = self
-            .test_install_handle(session_id, client, WorkerKind::Stdio, None)
-            .await;
-        let mut workers = self.workers.lock().await;
-        workers
-            .get_mut(session_id)
-            .expect("test worker")
-            .native_session_id = Some(acp_session_id.to_string());
-        lease.epoch()
     }
 
     /// Replace a fixture's client under a fresh respawn epoch, as a respawn does.
@@ -224,6 +239,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         respawn.epoch()
     }
 
+    /// The turn tracker of an installed fake worker.
+    pub async fn test_turns(&self, session_id: &str) -> Arc<TurnTracker> {
+        let client = self
+            .client_for_session(session_id)
+            .await
+            .expect("worker installed");
+        Arc::clone(client.turns())
+    }
     /// Leave a running fixture part-way through a respawn, so it reports `Resuming`.
     pub async fn test_begin_respawn(&self, session_id: &str) {
         let mut workers = self.workers.lock().await;
@@ -251,24 +274,30 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// A fake worker whose runner write fails for every named cancel.
-    pub async fn test_insert_worker_cancel_write_fails(&self, session_id: &str) {
+    pub async fn test_insert_worker_cancel_write_fails(&self, row: &crate::session::Instance) {
         let (client, _tx) =
-            AcpClient::fake_for_test_cancel_write_fails(AcpSessionId(format!("acp-{session_id}")));
-        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
-            .await;
+            AcpClient::fake_for_test_cancel_write_fails(AcpSessionId(format!("acp-{}", row.id)));
+        self.test_install_native_fixture(row, client).await;
     }
 
     pub async fn test_insert_worker_reset_error(
         &self,
-        session_id: &str,
+        row: &crate::session::Instance,
         outcome: crate::acp::acp_client::ResetSessionOutcome,
     ) {
-        let (client, _tx) = AcpClient::fake_for_test_reset_error(
-            AcpSessionId(format!("acp-{session_id}")),
-            outcome,
-        );
-        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
-            .await;
+        let (client, _tx) =
+            AcpClient::fake_for_test_reset_error(AcpSessionId(format!("acp-{}", row.id)), outcome);
+        self.test_install_native_fixture(row, client).await;
+    }
+
+    pub async fn test_insert_native_worker_cmd_recording(
+        &self,
+        row: &crate::session::Instance,
+    ) -> Arc<std::sync::Mutex<Vec<&'static str>>> {
+        let (client, _tx, cmds) =
+            AcpClient::fake_for_test_cmd_recording(AcpSessionId(format!("acp-{}", row.id)));
+        self.test_install_native_fixture(row, client).await;
+        cmds
     }
 
     /// Pin `execution` for `agent` on the session's installed fixture worker.
@@ -301,18 +330,26 @@ impl<S: BroadcastSink> Supervisor<S> {
         cmds
     }
 
+    /// Parks a prompt publish, journaled or not, on the gate's two waits.
+    pub(super) async fn pass_prompt_publish_gate(&self) {
+        let gate = self.prompt_publish_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
+    }
+
     /// A fake worker that records the text of every prompt it receives.
     pub async fn test_insert_worker_prompt_recording(
         &self,
-        session_id: &str,
+        row: &crate::session::Instance,
     ) -> Arc<std::sync::Mutex<Vec<String>>> {
         let prompts = Arc::default();
         let (client, _tx, _cmds) = AcpClient::fake_for_test_cmd_recording_with_prompts(
-            AcpSessionId(format!("acp-{session_id}")),
+            AcpSessionId(format!("acp-{}", row.id)),
             Arc::clone(&prompts),
         );
-        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
-            .await;
+        self.test_install_native_fixture(row, client).await;
         prompts
     }
 
@@ -346,14 +383,27 @@ impl<S: BroadcastSink> Supervisor<S> {
             .mark_assigned_for_test();
     }
 
+    pub fn test_publish_legacy_launch(&self, session_id: &str, launch: Event) {
+        self.publish_next(session_id, launch);
+    }
+
     /// The event a fresh worker publishes once attached; it clears a startup error.
     pub fn test_publish_worker_attached(&self, session_id: &str) {
         self.publish_next(
             session_id,
-            &Event::AcpSessionAssigned {
+            Event::AcpSessionAssigned {
+                connection_ready: true,
+                native_subject: None,
                 acp_session_id: format!("acp-{session_id}"),
             },
         );
+    }
+    async fn test_install_native_fixture(&self, row: &crate::session::Instance, client: AcpClient) {
+        client.test_observe_native_ready();
+        let lease = self
+            .test_install_handle(&row.id, client, WorkerKind::Stdio, None)
+            .await;
+        self.test_bind_native_scope(&lease, row);
     }
 
     pub async fn test_install_attached(&self, session_id: &str, identity: RunnerIdentity) {
@@ -483,100 +533,261 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 }
 
-/// In-memory sink that captures published frames.
 #[cfg(test)]
-#[derive(Default)]
-pub(super) struct VecSink {
-    pub(super) frames: std::sync::Mutex<Vec<(String, u64, Event)>>,
-    pub(super) stale_nonces: std::sync::Mutex<Vec<Nonce>>,
-    pub(super) stale_elicitation_nonces: std::sync::Mutex<Vec<Nonce>>,
-}
+mod capture {
+    use super::*;
+    type ReplayPublicationObserver = Arc<dyn Fn(&Event) + Send + Sync>;
 
-#[cfg(test)]
-impl VecSink {
-    pub(super) fn new() -> Arc<Self> {
-        Arc::default()
-    }
-}
-
-#[cfg(test)]
-impl BroadcastSink for VecSink {
-    fn publish(&self, session_id: &str, seq: u64, event: &Event) {
-        self.frames
-            .lock()
-            .unwrap()
-            .push((session_id.to_string(), seq, event.clone()));
-    }
-    fn unresolved_approval_nonces(&self, _session_id: &str) -> Vec<Nonce> {
-        self.stale_nonces.lock().unwrap().clone()
-    }
-    fn unresolved_elicitation_nonces(&self, _session_id: &str) -> Vec<Nonce> {
-        self.stale_elicitation_nonces.lock().unwrap().clone()
-    }
-}
-
-#[cfg(test)]
-pub(super) fn stopped_reasons(sink: &VecSink, session_id: &str) -> Vec<String> {
-    sink.frames
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(id, _, _)| id == session_id)
-        .filter_map(|(_, _, ev)| match ev {
-            Event::Stopped { reason, .. } => Some(reason.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Runs `hook` when a `Stopped` is written.
-#[cfg(test)]
-pub(super) struct StoppedHook {
-    pub(super) inner: Arc<ChannelSink>,
-    pub(super) hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// The write the hook ran for is reported as failed.
-    pub(super) fail_hooked_write: bool,
-}
-
-#[cfg(test)]
-impl BroadcastSink for StoppedHook {
-    fn publish(&self, id: &str, seq: u64, event: &Event) {
-        self.inner.publish(id, seq, event);
+    /// Capture completed publications through the actual production persistence path.
+    pub(in crate::acp::supervisor) struct VecSink {
+        pub(in crate::acp::supervisor) frames: std::sync::Mutex<Vec<(String, u64, Event)>>,
+        pub(in crate::acp::supervisor) stale_nonces: std::sync::Mutex<Vec<Nonce>>,
+        pub(in crate::acp::supervisor) stale_elicitation_nonces: std::sync::Mutex<Vec<Nonce>>,
+        pub(in crate::acp::supervisor) stale_background_agent_ids: std::sync::Mutex<Vec<String>>,
+        pub(in crate::acp::supervisor) durable: ChannelSink,
+        pub(in crate::acp::supervisor) completed:
+            std::sync::Mutex<broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>>,
+        pub(in crate::acp::supervisor) before_orphan_query:
+            std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        pub(in crate::acp::supervisor) wrap_worker: std::sync::Mutex<
+            Option<
+                Box<
+                    dyn FnOnce(
+                            crate::acp::supervisor::WorkerPublication,
+                        ) -> crate::acp::supervisor::WorkerPublication
+                        + Send,
+                >,
+            >,
+        >,
+        pub(in crate::acp::supervisor) worker_queued:
+            std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        pub(in crate::acp::supervisor) before_replay:
+            std::sync::Mutex<Option<ReplayPublicationObserver>>,
     }
 
-    fn publish_persisted(&self, id: &str, seq: u64, event: &Event) -> bool {
-        if matches!(event, Event::Stopped { .. }) {
-            if let Some(hook) = self.hook.lock().unwrap().take() {
-                hook();
+    impl Default for VecSink {
+        fn default() -> Self {
+            let store =
+                Arc::new(EventStore::temporary_for_test(1000).expect("observer event store"));
+            let (tx, completed) = broadcast::channel(16);
+            Self {
+                frames: Default::default(),
+                stale_nonces: Default::default(),
+                stale_elicitation_nonces: Default::default(),
+                stale_background_agent_ids: Default::default(),
+                durable: ChannelSink::new(tx, store),
+                completed: std::sync::Mutex::new(completed),
+                before_orphan_query: Default::default(),
+                wrap_worker: Default::default(),
+                worker_queued: Default::default(),
+                before_replay: Default::default(),
             }
         }
-        self.inner.publish_persisted(id, seq, event)
     }
 
-    /// Runs the write off the caller's thread, so a hook that blocks it
-    /// does not hold the session's seq lock.
-    fn queue_persisted(&self, id: &str, seq: u64, event: &Event) -> Persisted {
-        let (done, wait) = std::sync::mpsc::channel();
-        let hook = if matches!(event, Event::Stopped { .. }) {
-            self.hook.lock().unwrap().take()
-        } else {
-            None
-        };
-        let fail = hook.is_some() && self.fail_hooked_write;
-        let inner = Arc::clone(&self.inner);
-        let (id, event) = (id.to_string(), event.clone());
-        std::thread::spawn(move || {
-            if let Some(hook) = hook {
-                hook();
+    impl VecSink {
+        pub(in crate::acp::supervisor) fn new() -> Arc<Self> {
+            Arc::default()
+        }
+
+        fn capture_completed(&self) {
+            let mut completed = self.completed.lock().unwrap();
+            let mut frames = self.frames.lock().unwrap();
+            loop {
+                match completed.try_recv() {
+                    Ok(frame) => {
+                        frames.push((frame.session_id, frame.seq, frame.event.as_ref().clone()))
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(error) => panic!("actual completed observer publication was lost: {error}"),
+                }
             }
-            let _ = done.send(!fail && inner.publish_persisted(&id, seq, &event));
-        });
-        Persisted::pending(wait)
+        }
+    }
+
+    impl BroadcastSink for VecSink {
+        fn publish(
+            &self,
+            session_id: &str,
+            seq: u64,
+            data: &crate::acp::event_sender::AcpEventData,
+        ) {
+            self.durable.publish(session_id, seq, data);
+            self.capture_completed();
+        }
+        fn publish_persisted(
+            &self,
+            session_id: &str,
+            seq: u64,
+            data: &crate::acp::event_sender::AcpEventData,
+        ) -> bool {
+            let stored = self.durable.publish_persisted(session_id, seq, data);
+            self.capture_completed();
+            stored
+        }
+        fn queue_persisted(
+            &self,
+            session_id: &str,
+            next_seqs: Arc<crate::acp::supervisor::SeqMap>,
+            data: crate::acp::event_sender::AcpEventData,
+            expected_seq: Option<u64>,
+        ) -> crate::acp::supervisor::Persisted {
+            let receipt = self
+                .durable
+                .queue_persisted(session_id, next_seqs, data, expected_seq);
+            self.durable.flush();
+            self.capture_completed();
+            receipt
+        }
+        fn queue_prompt(
+            &self,
+            session_id: &str,
+            next_seqs: Arc<crate::acp::supervisor::SeqMap>,
+            attachments: &[crate::acp::event_store::AttachmentBlob],
+            data: crate::acp::event_sender::AcpEventData,
+        ) -> crate::acp::supervisor::Persisted {
+            let receipt = self
+                .durable
+                .queue_prompt(session_id, next_seqs, attachments, data);
+            self.durable.flush();
+            self.capture_completed();
+            receipt
+        }
+        fn publish_from_worker(
+            &self,
+            publication: crate::acp::supervisor::WorkerPublication,
+        ) -> Option<crate::acp::supervisor::WorkerPublication> {
+            let wrap = self.wrap_worker.lock().unwrap().take();
+            let publication = match wrap {
+                Some(wrap) => wrap(publication),
+                None => publication,
+            };
+            let result = self.durable.publish_from_worker(publication);
+            if result.is_none() {
+                let queued = self.worker_queued.lock().unwrap().take();
+                if let Some(queued) = queued {
+                    queued();
+                }
+            }
+            result
+        }
+        fn publish_replay_from_worker(
+            &self,
+            session_id: &str,
+            seq: u64,
+            data: &crate::acp::event_sender::AcpEventData,
+            generation: u64,
+            subject: Option<crate::acp::state::NativeEventSubject>,
+            replay: Option<(u64, &mut crate::acp::event_store::ReplayCommit)>,
+        ) -> (u64, bool) {
+            let probe = self.before_replay.lock().unwrap().clone();
+            if let Some(probe) = probe {
+                probe(data.event.as_ref());
+            }
+            let stored = self
+                .durable
+                .publish_replay_from_worker(session_id, seq, data, generation, subject, replay);
+            self.capture_completed();
+            stored
+        }
+        fn establishment_store(&self) -> Option<Arc<EventStore>> {
+            self.durable.establishment_store()
+        }
+        fn clear_session_events(
+            &self,
+            session_id: &str,
+            next_seqs: Arc<crate::acp::supervisor::SeqMap>,
+        ) -> anyhow::Result<()> {
+            self.durable.clear_session_events(session_id, next_seqs)
+        }
+        fn unsuccessful_main(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<crate::acp::event_store::ControlKnowledge<bool>> {
+            self.durable.unsuccessful_main(session_id)
+        }
+        fn unresolved_background_task_ids(&self, session_id: &str) -> Vec<String> {
+            self.durable.unresolved_background_task_ids(session_id)
+        }
+        fn unresolved_workflow_run_ids(&self, session_id: &str) -> Vec<String> {
+            self.durable.unresolved_workflow_run_ids(session_id)
+        }
+        fn unresolved_background_task_launches(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<Vec<crate::acp::state::BackgroundTaskLaunch>> {
+            self.durable.unresolved_background_task_launches(session_id)
+        }
+        fn unresolved_background_agent_launches(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<Vec<crate::acp::event_store::UnresolvedBackgroundAgentLaunch>> {
+            self.durable
+                .unresolved_background_agent_launches(session_id)
+        }
+        fn record_attachment(
+            &self,
+            session_id: &str,
+            seq: u64,
+            blob: &crate::acp::event_store::AttachmentBlob,
+        ) -> bool {
+            self.durable.record_attachment(session_id, seq, blob)
+        }
+        fn delete_attachments_for_seq(&self, session_id: &str, seq: u64) {
+            self.durable.delete_attachments_for_seq(session_id, seq);
+        }
+        fn unresolved_approval_nonces(&self, session_id: &str) -> Vec<Nonce> {
+            let probe = self.before_orphan_query.lock().unwrap().take();
+            if let Some(probe) = probe {
+                probe();
+            }
+            let mut unresolved = self.durable.unresolved_approval_nonces(session_id);
+            for nonce in self.stale_nonces.lock().unwrap().iter() {
+                if !unresolved.contains(nonce) {
+                    unresolved.push(nonce.clone());
+                }
+            }
+            unresolved
+        }
+        fn unresolved_elicitation_nonces(&self, session_id: &str) -> Vec<Nonce> {
+            let mut unresolved = self.durable.unresolved_elicitation_nonces(session_id);
+            for nonce in self.stale_elicitation_nonces.lock().unwrap().iter() {
+                if !unresolved.contains(nonce) {
+                    unresolved.push(nonce.clone());
+                }
+            }
+            unresolved
+        }
+        fn unresolved_background_agent_ids(&self, session_id: &str) -> Vec<String> {
+            let mut unresolved = self.durable.unresolved_background_agent_ids(session_id);
+            for id in self.stale_background_agent_ids.lock().unwrap().iter() {
+                if !unresolved.contains(id) {
+                    unresolved.push(id.clone());
+                }
+            }
+            unresolved
+        }
+    }
+
+    pub(in crate::acp::supervisor) fn stopped_reasons(
+        sink: &VecSink,
+        session_id: &str,
+    ) -> Vec<String> {
+        sink.frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _, _)| id == session_id)
+            .filter_map(|(_, _, ev)| match ev {
+                Event::Stopped { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect()
     }
 }
-
 #[cfg(test)]
-pub(super) fn channel_sink() -> (
+pub(super) use capture::{stopped_reasons, VecSink};
+pub fn channel_sink() -> (
     Arc<ChannelSink>,
     Arc<EventStore>,
     broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
@@ -585,8 +796,7 @@ pub(super) fn channel_sink() -> (
     channel_sink_with_cache(Arc::new(crate::acp::control_cache::ControlStateCache::new()))
 }
 
-#[cfg(test)]
-pub(super) fn channel_sink_with_cache(
+pub fn channel_sink_with_cache(
     cache: Arc<crate::acp::control_cache::ControlStateCache>,
 ) -> (
     Arc<ChannelSink>,
@@ -595,15 +805,15 @@ pub(super) fn channel_sink_with_cache(
     tempfile::TempDir,
 ) {
     let tmp = tempfile::TempDir::new().unwrap();
-    let event_store = Arc::new(EventStore::open(&tmp.path().join("acp.db"), 1000).unwrap());
+    let event_store = Arc::new(EventStore::open(&tmp.path().join("acp.db"), 1000, cache).unwrap());
     let (tx, rx) = broadcast::channel(16);
-    let sink = Arc::new(ChannelSink::new(tx, event_store.clone(), cache));
+    let sink = Arc::new(ChannelSink::new(tx, event_store.clone()));
     (sink, event_store, rx, tmp)
 }
 
 /// Isolate HOME under a short `/tmp` path so runner socket paths stay valid.
 pub fn isolate_home() -> (crate::session::test_support::AppDirGuard, tempfile::TempDir) {
-    let tmp = tempfile::TempDir::with_prefix_in("aoe-lease-", "/tmp").unwrap();
+    let tmp = tempfile::TempDir::with_prefix_in("aoe-", "/tmp").unwrap();
     let home = crate::session::test_support::isolate_app_dir_at(tmp.path());
     (home, tmp)
 }
@@ -693,8 +903,7 @@ pub fn spawn_request(session_id: &str) -> SpawnRequest {
     }
 }
 
-#[cfg(test)]
-pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
+pub fn runner_config(socket_path: PathBuf) -> SpawnConfig {
     SpawnConfig {
         launch_lease: None,
         provider_routing: Vec::new(),
@@ -743,7 +952,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
     }
 }
 
-pub(super) fn worker_record(session_id: &str, pid: u32, socket: PathBuf) -> WorkerRecord {
+pub fn worker_record(session_id: &str, pid: u32, socket: PathBuf) -> WorkerRecord {
     WorkerRecord::new(
         session_id.into(),
         pid,
@@ -779,27 +988,21 @@ pub fn save_agent_record(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn save_record(session_id: &str, pid: u32, generation: u64) {
+pub fn save_record(session_id: &str, pid: u32, generation: u64) {
     let socket = worker_registry::socket_path_for(session_id).unwrap();
     let mut record = worker_record(session_id, pid, socket).with_generation(generation);
     record.runner_identity = None;
     worker_registry::save(&record).unwrap();
 }
 
-#[cfg(test)]
-pub(crate) fn attested_test_birth(
-    pid: u32,
-    generation: u64,
-) -> crate::process::ProcessBirthIdentity {
+pub fn attested_test_birth(pid: u32, generation: u64) -> crate::process::ProcessBirthIdentity {
     crate::process::ProcessBirthIdentity {
         boot_id: "supervisor-test-boot".into(),
         start_id: format!("supervisor-test:{pid}:{generation}"),
     }
 }
 
-#[cfg(test)]
-pub(crate) fn attested_test_identity(pid: u32, generation: u64) -> RunnerIdentity {
+pub fn attested_test_identity(pid: u32, generation: u64) -> RunnerIdentity {
     RunnerIdentity {
         pid,
         generation,
@@ -809,13 +1012,21 @@ pub(crate) fn attested_test_identity(pid: u32, generation: u64) -> RunnerIdentit
     }
 }
 
-#[cfg(test)]
-pub(crate) fn save_attested_test_record(session_id: &str, pid: u32, generation: u64) {
+pub fn save_attested_test_record(session_id: &str, pid: u32, generation: u64) {
     let socket = worker_registry::socket_path_for(session_id).unwrap();
     let mut record = worker_record(session_id, pid, socket).with_generation(generation);
     record.runner_identity = Some(attested_test_birth(pid, generation));
     record.scope = worker_registry::ScopeOwnership::Unscoped;
     worker_registry::save(&record).unwrap();
+}
+
+pub fn request_attested_test_stop(
+    session_id: &str,
+    identity: RunnerIdentity,
+) -> worker_registry::StopIntent {
+    save_attested_test_record(session_id, identity.pid, identity.generation);
+    worker_registry::request_stop(&worker_registry::load_strict(session_id).unwrap().unwrap())
+        .unwrap()
 }
 
 /// Holds a gated launch until the test opens it.
@@ -826,16 +1037,13 @@ pub struct Gate {
 }
 
 /// Freeze the fake producer's proof, then park before registry publication.
-/// Event senders are retained so drains never see a close.
-#[cfg(test)]
-pub(super) fn gated_launcher(gate: &Gate, pid: u32) -> Launcher {
+/// Event production remains alive until the fake SDK client is shut down.
+pub fn gated_launcher(gate: &Gate, pid: u32) -> Launcher {
     let entered = Arc::clone(&gate.entered);
     let open = Arc::clone(&gate.open);
-    let senders: Arc<std::sync::Mutex<Vec<mpsc::Sender<Event>>>> = Default::default();
     Arc::new(move |config: SpawnConfig, session_id: AcpSessionId| {
         let entered = Arc::clone(&entered);
         let open = Arc::clone(&open);
-        let senders = Arc::clone(&senders);
         Box::pin(async move {
             let lease = config
                 .launch_lease
@@ -853,9 +1061,10 @@ pub(super) fn gated_launcher(gate: &Gate, pid: u32) -> Launcher {
                 }
                 _ = open.notified() => {
                     save_attested_test_record(&session_id.0, pid, config.generation);
-                    let (client, tx) = AcpClient::fake_for_test(session_id);
-                    senders.lock().unwrap().push(tx);
-                    Ok(client.with_runner_pid(pid))
+                    let (client, producer) = AcpClient::fake_for_test(session_id);
+                    Ok(client
+                        .with_test_owned_event_producer(producer)
+                        .with_runner_pid(pid))
                 }
             }
         })
@@ -870,9 +1079,11 @@ pub fn recording_gated_launcher(
     native_id: &str,
     runner_identity: Option<crate::process::ProcessBirthIdentity>,
 ) -> (Launcher, Arc<std::sync::atomic::AtomicBool>) {
-    let (client, sender, deleted) =
+    let (client, producer, deleted) =
         AcpClient::fake_for_test_recording(AcpSessionId(session_id.into()));
-    let client = Arc::new(std::sync::Mutex::new(Some(client)));
+    let client = Arc::new(std::sync::Mutex::new(Some(
+        client.with_test_owned_event_producer(producer),
+    )));
     let entered = gate.entered.clone();
     let open = gate.open.clone();
     let native_id = native_id.to_owned();
@@ -881,10 +1092,8 @@ pub fn recording_gated_launcher(
         let entered = entered.clone();
         let open = open.clone();
         let native_id = native_id.clone();
-        let sender = sender.clone();
         let runner_identity = runner_identity.clone();
         Box::pin(async move {
-            let _sender = sender;
             let socket = worker_registry::socket_path_for(&session_id.0).unwrap();
             let mut record = worker_record(&session_id.0, pid, socket.clone())
                 .with_generation(config.generation);
@@ -908,17 +1117,14 @@ pub fn recording_gated_launcher(
     (launcher, deleted)
 }
 
-#[cfg(test)]
-pub(super) fn reserve(
-    outcome: Result<ResumeReservationOutcome, SupervisorError>,
-) -> ResumeReservation {
+pub fn reserve(outcome: Result<Option<ResumeReservation>, SupervisorError>) -> ResumeReservation {
     match outcome.expect("begin_resume must not error") {
-        ResumeReservationOutcome::Reserved(r) => r,
-        ResumeReservationOutcome::AlreadyPresent => panic!("expected a fresh reservation"),
+        Some(r) => r,
+        None => panic!("expected a fresh reservation"),
     }
 }
 
-/// Records real process-group signals while treating fixture scope names as exact probes.
+/// Records real process-group signals and exact scope release or emptiness probes.
 #[derive(Default)]
 pub struct ObservedProcessControl {
     inner: crate::acp::runner_lifecycle::SystemProcessControl,
@@ -931,8 +1137,7 @@ impl ObservedProcessControl {
         self.signals.lock().unwrap().clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn scopes(&self) -> Vec<worker_registry::ScopeOwnership> {
+    pub fn scopes(&self) -> Vec<worker_registry::ScopeOwnership> {
         self.scopes.lock().unwrap().clone()
     }
 }
@@ -956,79 +1161,205 @@ impl ProcessControl for ObservedProcessControl {
         self.inner.forget(identity);
     }
 
-    fn release_scope(&self, _session_id: &str, scopes: &[worker_registry::ScopeOwnership]) -> bool {
+    fn release_scope(&self, session_id: &str, scopes: &[worker_registry::ScopeOwnership]) -> bool {
         self.scopes.lock().unwrap().extend_from_slice(scopes);
-        true
+        self.inner.release_scope(session_id, scopes)
     }
 
-    fn scopes_stopped(
-        &self,
-        _session_id: &str,
-        _scopes: &[worker_registry::ScopeOwnership],
-    ) -> bool {
-        true
+    fn scopes_stopped(&self, session_id: &str, scopes: &[worker_registry::ScopeOwnership]) -> bool {
+        self.scopes.lock().unwrap().extend_from_slice(scopes);
+        self.inner.scopes_stopped(session_id, scopes)
     }
 }
 
-/// A real child identity and compatible control socket. The first initialize stays
-/// unanswered until its exact connection closes. The second resumes the same turn.
+enum AttachPeerMode {
+    Normal,
+    IncompatibleHello(Lease),
+}
+
+enum HeldChild {
+    Retained(std::process::Child),
+    Constructor(Option<tokio::process::Child>),
+}
+
+impl Drop for HeldChild {
+    fn drop(&mut self) {
+        match self {
+            Self::Retained(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Self::Constructor(Some(child)) => {
+                let _ = child.start_kill();
+            }
+            Self::Constructor(None) => {}
+        }
+    }
+}
+
+/// Real child-owned control peer for negative physical-owner and Hello-refusal boundaries.
 pub struct HeldAttachRunner {
     pub record: WorkerRecord,
     pub identity: RunnerIdentity,
-    entered: Option<tokio::sync::oneshot::Receiver<()>>,
     disconnected: Option<tokio::sync::oneshot::Receiver<()>>,
-    completion: Option<tokio::sync::oneshot::Sender<()>>,
-    resumed: mpsc::Receiver<String>,
-    trailer: Arc<std::sync::atomic::AtomicBool>,
     peer: tokio::task::JoinHandle<()>,
-    child: std::process::Child,
+    child: HeldChild,
+    _retirement_input: Option<tokio::process::ChildStdin>,
     _socket_dir: tempfile::TempDir,
 }
 
 impl HeldAttachRunner {
-    pub fn new(
+    pub async fn new(
         session_id: &str,
         cwd: &std::path::Path,
         generation: u64,
         profile: Option<&str>,
     ) -> Self {
-        Self::with_initialize_hold(session_id, cwd, generation, profile, true)
+        Self::physical_peer(session_id, cwd, generation, profile, AttachPeerMode::Normal).await
     }
 
-    /// Complete both real attach handshakes without an outstanding native prompt.
-    pub fn ready(
+    pub async fn incompatible_hello(
         session_id: &str,
         cwd: &std::path::Path,
-        generation: u64,
+        lease: &Lease,
         profile: Option<&str>,
     ) -> Self {
-        Self::with_initialize_hold(session_id, cwd, generation, profile, false)
+        Self::physical_peer(
+            session_id,
+            cwd,
+            lease.epoch(),
+            profile,
+            AttachPeerMode::IncompatibleHello(lease.clone()),
+        )
+        .await
     }
 
-    fn with_initialize_hold(
+    async fn physical_peer(
         session_id: &str,
         cwd: &std::path::Path,
         generation: u64,
         profile: Option<&str>,
-        hold_first_initialize: bool,
+        mode: AttachPeerMode,
     ) -> Self {
-        use crate::acp::control_protocol::{self, ControlBody, PromptOutcome};
         use std::os::unix::process::CommandExt as _;
-
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
         let socket_dir = tempfile::TempDir::with_prefix_in("aoe-attach-", "/tmp").unwrap();
         let socket = socket_dir.path().join("runner.sock");
-        let listener =
-            tokio::net::UnixListener::bind(crate::process::worker::control_socket_sibling(&socket))
+        // Child socket credentials must match its retained registry owner.
+        let script = r#"
+import json, socket, struct, sys
+path, sid, version, mode = sys.argv[1:]
+version = int(version)
+if mode == "incompatible":
+    version -= 1
+def read_exact(s, count):
+    data = b""
+    while len(data) < count:
+        part = s.recv(count - len(data))
+        if not part:
+            assert not data, "partial fixture frame"
+            return None
+        data += part
+    return data
+def receive(s):
+    size = read_exact(s, 4)
+    if size is None:
+        return None
+    count = struct.unpack(">I", size)[0]
+    assert count <= 64 * 1024 * 1024
+    return json.loads(read_exact(s, count))
+def send(s, body):
+    data = json.dumps(body).encode()
+    s.sendall(struct.pack(">I", len(data)) + data)
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(path)
+listener.listen(1)
+print("ready", flush=True)
+s, _ = listener.accept()
+with s:
+    send(s, {"kind": "hello", "control_protocol_version": version, "session_id": sid})
+    while True:
+        frame = receive(s)
+        if frame is None:
+            print("disconnected", flush=True)
+            if mode == "incompatible":
+                # Observer EOF does not retire the original owned constructor.
+                assert not sys.stdin.read(1), "retirement gate accepts no commands"
+            break
+        kind = frame["kind"]
+        if kind == "attach":
+            assert frame["control_protocol_version"] == version
+        else:
+            raise AssertionError("negative peer cannot establish Native state: " + kind)
+    "#;
+        let constructor = matches!(&mode, AttachPeerMode::IncompatibleHello(_));
+        let mut command = std::process::Command::new("python3");
+        command
+            .args(["-u", "-c", script])
+            .arg(crate::process::worker::control_socket_sibling(&socket))
+            .arg(session_id)
+            .arg(crate::acp::control_protocol::CONTROL_PROTOCOL_VERSION.to_string())
+            .arg(match &mode {
+                AttachPeerMode::Normal => "normal",
+                AttachPeerMode::IncompatibleHello(_) => "incompatible",
+            })
+            .stdin(if constructor {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .process_group(0);
+        let (mut child, pid, stdout, retirement_input) = if constructor {
+            let mut child = tokio::process::Command::from(command)
+                .kill_on_drop(true)
+                .spawn()
                 .unwrap();
-        let child = std::process::Command::new("sleep")
-            .arg("60")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let native_id = format!("native-{session_id}-{generation}");
+            let pid = child.id().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            // Child::wait closes its own stdin. Keep this real EOF gate outside
+            // the waiter so only physical retirement can end the refused child.
+            let retirement_input = child.stdin.take().unwrap();
+            (
+                HeldChild::Constructor(Some(child)),
+                pid,
+                stdout,
+                Some(retirement_input),
+            )
+        } else {
+            let mut child = command.spawn().unwrap();
+            let pid = child.id();
+            let stdout =
+                tokio::process::ChildStdout::from_std(child.stdout.take().unwrap()).unwrap();
+            (HeldChild::Retained(child), pid, stdout, None)
+        };
+        let mut lines = BufReader::new(stdout).lines();
+        let ready =
+            tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line()).await;
+        if !matches!(&ready, Ok(Ok(Some(line))) if line == "ready") {
+            match &mut child {
+                HeldChild::Retained(child) => {
+                    let _ = child.kill();
+                    child
+                        .wait()
+                        .expect("reap original child before publication");
+                }
+                HeldChild::Constructor(Some(child)) => {
+                    let _ = child.kill().await;
+                    child
+                        .wait()
+                        .await
+                        .expect("reap original constructor before publication");
+                }
+                HeldChild::Constructor(None) => unreachable!("original child has not transferred"),
+            }
+            panic!("fixture did not bind its actual child-owned socket: {ready:?}");
+        }
+        // Keep original Child custody until its final executable is ready.
         let mut record = WorkerRecord::new(
             session_id.into(),
-            child.id(),
+            pid,
             socket,
             "test-agent-acp".into(),
             "test-agent".into(),
@@ -1036,188 +1367,683 @@ impl HeldAttachRunner {
             None,
             vec![],
             vec![],
-            Some(native_id.clone()),
+            None,
             profile.map(str::to_owned),
         )
         .with_generation(generation);
-        record.scope = worker_registry::ScopeOwnership::Owned {
-            unit: format!("aoe-attach-{session_id}-{generation}.scope"),
-        };
+        record.control_protocol_version =
+            Some(crate::acp::control_protocol::CONTROL_PROTOCOL_VERSION);
         let identity = RunnerIdentity::from_record(&record);
-        assert!(identity.birth_fingerprint.is_some());
-        worker_registry::save(&record).unwrap();
-        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+
         let (disconnected_tx, disconnected) = tokio::sync::oneshot::channel();
-        let (completion, completion_rx) = tokio::sync::oneshot::channel();
-        let (resumed_tx, resumed) = mpsc::channel(2);
-        let trailer = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let peer_trailer = trailer.clone();
-        let id = session_id.to_owned();
         let peer = tokio::spawn(async move {
-            let mut entered_tx = Some(entered_tx);
             let mut disconnected_tx = Some(disconnected_tx);
-            let mut completion_rx = Some(completion_rx);
-            for attempt in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                control_protocol::write_frame(
-                    &mut stream,
-                    &ControlBody::Hello {
-                        control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
-                        session_id: id.clone(),
-                    },
-                )
-                .await
-                .unwrap();
-                while let Some(frame) = control_protocol::read_frame(&mut stream).await.unwrap() {
-                    match frame {
-                        ControlBody::Attach {
-                            control_protocol_version,
-                        } => {
-                            assert_eq!(
-                                control_protocol_version,
-                                control_protocol::CONTROL_PROTOCOL_VERSION
-                            );
-                        }
-                        ControlBody::Initialize { .. } if attempt == 0 && hold_first_initialize => {
-                            entered_tx.take().unwrap().send(()).unwrap();
-                            // A failed observation may close only this connection.
-                            assert_eq!(
-                                control_protocol::read_frame(&mut stream).await.unwrap(),
-                                None,
-                                "timeout/drop must not cancel, close, or delete the producer turn"
-                            );
-                            disconnected_tx.take().unwrap().send(()).unwrap();
-                            break;
-                        }
-                        ControlBody::Initialize { .. } => {
-                            control_protocol::write_frame(
-                                &mut stream,
-                                &ControlBody::Initialized {
-                                    result: serde_json::json!({
-                                        "protocolVersion": 1,
-                                        "agentCapabilities": {}
-                                    }),
-                                },
-                            )
-                            .await
-                            .unwrap();
-                        }
-                        ControlBody::ResumeSession => {
-                            control_protocol::write_frame(
-                                &mut stream,
-                                &ControlBody::SessionReady {
-                                    acp_session_id: native_id.clone(),
-                                    result: serde_json::json!({}),
-                                    adapter_frames: 0,
-                                    turn_signals_kept: true,
-                                },
-                            )
-                            .await
-                            .unwrap();
-                            resumed_tx.send(native_id.clone()).await.unwrap();
-                            if !hold_first_initialize {
-                                continue;
-                            }
-                            completion_rx.take().unwrap().await.unwrap();
-                            control_protocol::write_frame(
-                                &mut stream,
-                                &ControlBody::Notify {
-                                    method: "session/update".into(),
-                                    params: serde_json::json!({
-                                        "sessionId": native_id,
-                                        "update": {
-                                            "sessionUpdate": "agent_message_chunk",
-                                            "content": {
-                                                "type": "text",
-                                                "text": "original producer completed"
-                                            }
-                                        }
-                                    }),
-                                },
-                            )
-                            .await
-                            .unwrap();
-                            control_protocol::write_frame(
-                                &mut stream,
-                                &ControlBody::PromptCompleted {
-                                    prompt_req_id: 77,
-                                    outcome: PromptOutcome::Completed {
-                                        stop_reason: Some("end_turn".into()),
-                                    },
-                                },
-                            )
-                            .await
-                            .unwrap();
-                            if peer_trailer.load(std::sync::atomic::Ordering::SeqCst) {
-                                control_protocol::write_frame(
-                                    &mut stream,
-                                    &ControlBody::Notify {
-                                        method: "session/update".into(),
-                                        params: serde_json::json!({
-                                            "sessionId": native_id,
-                                            "update": {
-                                                "sessionUpdate": "agent_message_chunk",
-                                                "content": {
-                                                    "type": "text",
-                                                    "text": "after the retained completion"
-                                                }
-                                            }
-                                        }),
-                                    },
-                                )
-                                .await
-                                .unwrap();
-                            }
-                        }
-                        frame => panic!("unexpected attach request: {frame:?}"),
+            while let Some(line) = lines.next_line().await.unwrap() {
+                match line.as_str() {
+                    "disconnected" => {
+                        disconnected_tx.take().unwrap().send(()).unwrap();
                     }
+                    _ => panic!("unexpected fixture observation: {line}"),
                 }
             }
         });
-        Self {
+        let mut runner = Self {
             record,
             identity,
-            entered: Some(entered),
             disconnected: Some(disconnected),
-            completion: Some(completion),
-            resumed,
-            trailer,
             peer,
             child,
+            _retirement_input: retirement_input,
             _socket_dir: socket_dir,
+        };
+        use futures_util::FutureExt as _;
+        let prepared = std::panic::AssertUnwindSafe(async {
+            assert!(identity.birth_fingerprint.is_some());
+            if let AttachPeerMode::IncompatibleHello(lease) = &mode {
+                let HeldChild::Constructor(child) = &mut runner.child else {
+                    unreachable!()
+                };
+                lease.record_spawned_child(
+                    child.take().unwrap(),
+                    identity,
+                    tokio::sync::watch::channel(None).0,
+                );
+            }
+            worker_registry::save(&runner.record).unwrap();
+        })
+        .catch_unwind()
+        .await;
+        if let Err(panic) = prepared {
+            if let AttachPeerMode::IncompatibleHello(lease) = &mode {
+                runner.cleanup_constructor(lease).await;
+            }
+            std::panic::resume_unwind(panic);
         }
-    }
-
-    /// Sends one more chunk after the completion, so a test can wait on the frames
-    /// being processed in order before asserting that the completion did nothing.
-    pub fn with_trailing_chunk(self) -> Self {
-        self.trailer
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        self
-    }
-
-    pub async fn entered(&mut self) {
-        self.entered.take().unwrap().await.unwrap();
+        runner
     }
 
     pub async fn disconnected(&mut self) {
         self.disconnected.take().unwrap().await.unwrap();
     }
 
-    /// Observe an actual ResumeSession request after its SessionReady was written.
-    pub async fn resumed_session(&mut self) -> String {
-        self.resumed.recv().await.unwrap()
+    pub async fn wait_for_constructor(&self, lease: &Lease) {
+        let mut waited = lease.test_child_wait_completed();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            waited.wait_for(|outcome| outcome.is_some()),
+        )
+        .await
+        .expect("the original production child waiter completes")
+        .unwrap();
+        assert_eq!(*outcome, Some(true), "the original child wait succeeds");
     }
 
-    pub fn complete_turn(&mut self) {
-        self.completion.take().unwrap().send(()).unwrap();
+    pub async fn cleanup_constructor(&mut self, lease: &Lease) {
+        match &mut self.child {
+            HeldChild::Constructor(Some(child)) => {
+                let _ = child.kill().await;
+                child
+                    .wait()
+                    .await
+                    .expect("reap the untransferred original child");
+            }
+            HeldChild::Constructor(None) => {
+                assert_eq!(lease.spawned_runner(), Some(self.identity));
+                crate::acp::runner_lifecycle::SystemProcessControl::default()
+                    .kill_group(self.identity);
+                self.wait_for_constructor(lease).await;
+            }
+            HeldChild::Retained(_) => panic!("cleanup requires original constructor custody"),
+        }
     }
+}
+
+/// Reproduce an owned constructor's genuine control refusal, retaining its
+/// reservation at the exact boundary before Drop records producer completion.
+pub async fn refused_owned_constructor<S: BroadcastSink>(
+    supervisor: &Supervisor<S>,
+    row: &crate::session::Instance,
+) -> (ResumeReservation, HeldAttachRunner) {
+    let mut reservation = supervisor
+        .reserve_spawn(
+            &row.id,
+            ResumeKind::SpawnFirst,
+            worker_registry::ResumeAuthority::Explicit,
+        )
+        .await
+        .unwrap();
+    let lease = reservation.lease().clone();
+    let mut runner = HeldAttachRunner::incompatible_hello(
+        &row.id,
+        std::path::Path::new(&row.project_path),
+        &lease,
+        Some(&row.source_profile),
+    )
+    .await;
+    use futures_util::FutureExt as _;
+    let refused = std::panic::AssertUnwindSafe(async {
+        runner.record.stored_acp_session_id = None;
+        worker_registry::save(&runner.record).unwrap();
+        lease.record_scope(runner.record.scope.clone());
+        lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
+        assert_eq!(lease.spawned_runner(), Some(runner.identity));
+        let storage =
+            Arc::new(crate::session::Storage::open_reference(&row.source_profile).unwrap());
+        let scope = crate::acp::state::NativeObservationScope::capture(row, &storage).unwrap();
+        lease.set_admission(Some(super::LaunchAdmission {
+            establishment: None,
+            store: storage,
+            generation: row.lifecycle_generation,
+            namespace: None,
+            native_scope: Some(scope),
+        }));
+        let result = AcpClient::attach(
+            runner.record.socket_path.clone(),
+            PathBuf::from(&row.project_path),
+            Vec::new(),
+            String::new(),
+            false,
+            false,
+            AcpSessionId(row.id.clone()),
+            None,
+            runner.record.agent_key.clone(),
+            Some(row.source_profile.clone()),
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(3)),
+            Some(lease.clone()),
+            None,
+            None, // Hello is refused before any native establishment/store claim.
+            None,
+            false,
+            None,
+            None,
+        )
+        .await;
+        let crate::acp::acp_client::AcpError::RetainedRuntimeUnavailable(refusal) = result
+            .err()
+            .expect("the actual child greets with the prior private protocol")
+        else {
+            panic!("expected a typed retained control refusal");
+        };
+        assert_eq!(
+            refusal.reason,
+            worker_registry::ControlRefusalReason::ProtocolIncompatible
+        );
+        assert_eq!(refusal.owner, Some(runner.identity));
+        tokio::time::timeout(std::time::Duration::from_secs(10), runner.disconnected())
+            .await
+            .expect("the refused observer closes without native initialization");
+        reservation.preserve_refused_owner();
+    })
+    .catch_unwind()
+    .await;
+    if let Err(panic) = refused {
+        runner.cleanup_constructor(&lease).await;
+        std::panic::resume_unwind(panic);
+    }
+    (reservation, runner)
 }
 
 impl Drop for HeldAttachRunner {
     fn drop(&mut self) {
         self.peer.abort();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let HeldChild::Constructor(None) = &self.child {
+            crate::acp::runner_lifecycle::SystemProcessControl::default().kill_group(self.identity);
+        }
+    }
+}
+
+/// A native JSON-RPC peer, used through the real SDK and optionally a real runner.
+pub struct ScriptedAcpAgent {
+    _directory: tempfile::TempDir,
+    script: PathBuf,
+    capture: PathBuf,
+    pid_file: PathBuf,
+    leases: Arc<std::sync::Mutex<Vec<Lease>>>,
+    native: std::sync::Mutex<
+        Option<(
+            u32,
+            crate::process::ProcessBirthIdentity,
+            crate::process::CapturedProcess,
+        )>,
+    >,
+}
+
+impl Default for ScriptedAcpAgent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScriptedAcpAgent {
+    pub fn new() -> Self {
+        let directory = tempfile::TempDir::with_prefix_in("aoe-native-", "/tmp").unwrap();
+        let script = directory.path().join("agent.py");
+        let capture = directory.path().join("requests.ndjson");
+        let pid_file = directory.path().join("native.pid");
+        std::fs::write(
+            &script,
+            r#"
+import json, os, sys, time
+if "--version" in sys.argv:
+    print("0.99.1")
+    sys.exit(0)
+capture, pid_file = sys.argv[1:3]
+with open(pid_file, "w") as output:
+    output.write(str(os.getpid()))
+native = None
+new_count = 0
+modes = {"currentModeId": "default", "availableModes": [
+    {"id": "default", "name": "Default"}, {"id": "plan", "name": "Plan"}]}
+def send(frame):
+    print(json.dumps(frame), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    with open(capture, "a") as output:
+        output.write(json.dumps(dict(request, native_pid=os.getpid())) + "\n")
+    method, params = request.get("method"), request.get("params", {})
+    if "id" not in request:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+    elif method == "session/new":
+        new_count += 1
+        native = "native-%s-%s" % (os.getpid(), new_count)
+        result = {"sessionId": native, "modes": modes}
+    elif method == "session/load":
+        rejection = os.environ.get("AOE_TEST_LOAD_REJECTION")
+        if rejection:
+            release = os.environ["AOE_TEST_LOAD_RELEASE"]
+            deadline = time.monotonic() + 10
+            while not os.path.exists(release):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("original load rejection was not released")
+                time.sleep(0.005)
+            send({"jsonrpc": "2.0", "id": request["id"], "error": json.loads(rejection)})
+            continue
+        native = params["sessionId"]
+        result = {"modes": modes}
+    elif method == "session/prompt":
+        assert params["sessionId"] == native
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": native, "update": {"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "native acknowledged this prompt"}}}})
+        result = {"stopReason": "end_turn"}
+    elif method == "session/set_mode":
+        assert params["sessionId"] == native
+        result = {}
+    elif method == "session/set_config_option":
+        assert params["sessionId"] == native
+        result = {"configOptions": []}
+    elif method == "session/set_model":
+        assert params["sessionId"] == native
+        result = {}
+    else:
+        send({"jsonrpc": "2.0", "id": request["id"],
+              "error": {"code": -32601, "message": "unsupported fixture method: " + str(method)}})
+        continue
+    send({"jsonrpc": "2.0", "id": request["id"], "result": result})
+"#,
+        )
+        .unwrap();
+        Self {
+            _directory: directory,
+            script,
+            capture,
+            pid_file,
+            leases: Default::default(),
+            native: Default::default(),
+        }
+    }
+
+    pub fn launcher(&self, owned_runner: bool) -> Launcher {
+        self.launcher_with_runner(owned_runner.then(|| cargo_runner_executable().into()))
+    }
+
+    pub fn managed_launcher(&self) -> Launcher {
+        let thread = std::thread::current();
+        let (command, _) =
+            crate::process::runner::test_support::managed_runner::RunnerInspection::prepare(
+                self._directory.path(),
+                thread.name().expect("managed libtest name"),
+            );
+        self.launcher_with_runner(Some(command.into()))
+    }
+
+    fn launcher_with_runner(&self, runner: Option<TestRunner>) -> Launcher {
+        let owned_runner = runner.is_some();
+        let script = self.script.clone();
+        let capture = self.capture.clone();
+        let pid_file = self.pid_file.clone();
+        let leases = self.leases.clone();
+        Arc::new(move |mut config, session_id| {
+            let script = script.clone();
+            let capture = capture.clone();
+            let pid_file = pid_file.clone();
+            let runner = runner.clone();
+            if let Some(lease) = config.launch_lease.as_ref() {
+                leases.lock().unwrap().push(lease.clone());
+            }
+            Box::pin(async move {
+                config.spec = AgentSpec {
+                    command: "python3".into(),
+                    args: vec![
+                        "-u".into(),
+                        script.to_string_lossy().into_owned(),
+                        capture.to_string_lossy().into_owned(),
+                        pid_file.to_string_lossy().into_owned(),
+                    ],
+                    description: "native JSON-RPC fixture".into(),
+                    plugin_env: None,
+                    env_allowlist: None,
+                    plugin_adapter: None,
+                };
+                config.socket_path = if owned_runner {
+                    Some(worker_registry::socket_path_for(&session_id.0).unwrap())
+                } else {
+                    None
+                };
+                match runner {
+                    Some(runner) => {
+                        AcpClient::spawn_with_test_runner(config, session_id, runner).await
+                    }
+                    None => AcpClient::spawn(config, session_id).await,
+                }
+            })
+        })
+    }
+
+    pub fn calls(&self) -> Vec<serde_json::Value> {
+        let text = std::fs::read_to_string(&self.capture).unwrap_or_default();
+        let Some((complete, _)) = text.rsplit_once('\n') else {
+            return Vec::new();
+        };
+        complete
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    pub async fn started(&self) -> (u32, crate::process::ProcessBirthFingerprint) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let pid = std::fs::read_to_string(&self.pid_file)
+                    .ok()
+                    .and_then(|pid| pid.parse::<u32>().ok());
+                if let Some(pid) = pid {
+                    if let Some(birth) = crate::process::process_birth_identity(pid).unwrap() {
+                        if let Some(process) =
+                            crate::process::CapturedProcess::capture(pid, &birth).unwrap()
+                        {
+                            let fingerprint = crate::process::process_birth_fingerprint(&birth);
+                            let mut native = self.native.lock().unwrap();
+                            if let Some((original, original_birth, _)) = native.as_ref() {
+                                assert_eq!(
+                                    (
+                                        *original,
+                                        crate::process::process_birth_fingerprint(original_birth)
+                                    ),
+                                    (pid, fingerprint),
+                                    "the native actor was replaced"
+                                );
+                            } else {
+                                *native = Some((pid, birth, process));
+                            }
+                            return (pid, fingerprint);
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the actual native peer started")
+    }
+
+    pub async fn wait_for_call(&self, method: &str, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while self
+                .calls()
+                .iter()
+                .filter(|call| call["method"] == method)
+                .count()
+                < count
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("native peer did not receive {count} {method} calls"));
+    }
+
+    pub fn owned_runner(&self) -> RunnerIdentity {
+        self.leases
+            .lock()
+            .unwrap()
+            .last()
+            .and_then(Lease::spawned_runner)
+            .expect("the real constructor captured its physical runner")
+    }
+
+    pub async fn registered_runner<'a>(
+        &self,
+        id: &'a str,
+    ) -> (worker_registry::RegistryGuard<'a>, WorkerRecord) {
+        let owner = self.owned_runner();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                {
+                    match worker_registry::try_registry_lock(id) {
+                        Ok(Some(registry)) => match registry.record() {
+                            Ok(Some(record)) => {
+                                assert!(
+                                    owner.owns_record(&record),
+                                    "registration belongs to a different physical runner"
+                                );
+                                return (registry, record);
+                            }
+                            Ok(None) => {}
+                            Err(error) => panic!("reading registered runner: {error:#}"),
+                        },
+                        Ok(None) => {}
+                        Err(error) if error.is::<worker_registry::RegistryBusy>() => {}
+                        Err(error) => panic!("observing runner registry: {error:#}"),
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the exact original runner registered within the fixture budget")
+    }
+
+    pub fn native_reaped(&self) -> bool {
+        let identity = self
+            .native
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(pid, birth, _)| (*pid, crate::process::process_birth_fingerprint(birth)));
+        identity.is_some_and(|(pid, birth)| !original_process_present(pid, birth))
+    }
+
+    pub async fn settle<S: BroadcastSink>(&self, supervisor: &Supervisor<S>, id: &str) {
+        // A captured signal is fallback cleanup; the qualified wait below proves settlement.
+        let _ = supervisor
+            .shutdown_and_wait(id, std::time::Duration::from_secs(5))
+            .await;
+        let native = {
+            let native = self.native.lock().unwrap();
+            native.as_ref().map(|(pid, birth, process)| {
+                if original_process_present(*pid, crate::process::process_birth_fingerprint(birth))
+                {
+                    let _ = process.signal(libc::SIGKILL);
+                }
+                (*pid, crate::process::process_birth_fingerprint(birth))
+            })
+        };
+        if let Some((pid, birth)) = native {
+            wait_original_reaped(pid, birth).await;
+        }
+        let owners: Vec<_> = self
+            .leases
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Lease::spawned_runner)
+            .collect();
+        let control = crate::acp::runner_lifecycle::SystemProcessControl::default();
+        for owner in owners {
+            let birth = owner
+                .birth_fingerprint
+                .expect("fixture runner birth is attested");
+            if original_process_present(owner.pid, birth) {
+                control.terminate_group(owner);
+                let exited = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while original_process_present(owner.pid, birth) {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .is_ok();
+                if !exited {
+                    control.kill_group(owner);
+                }
+            }
+            wait_original_reaped(owner.pid, birth).await;
+        }
+        self.leases.lock().unwrap().clear();
+    }
+}
+
+impl Drop for ScriptedAcpAgent {
+    fn drop(&mut self) {
+        if let Some((_, _, process)) = self.native.lock().unwrap().as_ref() {
+            let _ = process.signal(libc::SIGKILL);
+        }
+        for lease in self.leases.lock().unwrap().iter() {
+            if let Some(owner) = lease.spawned_runner() {
+                crate::acp::runner_lifecycle::SystemProcessControl::default().kill_group(owner);
+            }
+        }
+    }
+}
+
+fn cargo_runner_executable() -> PathBuf {
+    let candidate = std::env::var_os("AOE_TEST_ACP_RUNNER_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let executable = std::env::current_exe().expect("current Cargo test executable");
+            let directory = executable.parent().expect("Cargo test executable parent");
+            let profile = match directory.file_name().and_then(std::ffi::OsStr::to_str) {
+                Some("deps") => directory.parent(),
+                Some("out") => directory
+                    .ancestors()
+                    .skip(1)
+                    .find(|path| path.file_name() == Some(std::ffi::OsStr::new("build")))
+                    .and_then(std::path::Path::parent),
+                _ => None,
+            }
+            .expect("set AOE_TEST_ACP_RUNNER_EXE to this candidate's freshly built aoe binary");
+            let binary = format!("aoe{}", std::env::consts::EXE_SUFFIX);
+            if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
+                let target = PathBuf::from(target);
+                let target = if target.is_absolute() {
+                    target
+                } else {
+                    std::env::current_dir()
+                        .expect("Cargo test working directory")
+                        .join(target)
+                };
+                target.join(profile.file_name().unwrap()).join(binary)
+            } else {
+                profile.join(binary)
+            }
+        });
+    assert!(candidate.is_file(),
+        "real owned-runner fixture requires this candidate's aoe binary at {}; run cargo build --bin aoe before a targeted --lib run, or supply AOE_TEST_ACP_RUNNER_EXE; full cargo test/nextest builds the integration binary",
+        candidate.display());
+    candidate
+}
+
+pub fn pause_owned_installation() -> (
+    tokio::sync::oneshot::Receiver<Arc<AcpClient>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    *super::launch::OWNED_INSTALL_GATE.lock().unwrap() = Some((entered, released));
+    (waiting, release)
+}
+
+fn original_process_present(pid: u32, birth: crate::process::ProcessBirthFingerprint) -> bool {
+    crate::process::process_birth_identity(pid)
+        .expect("qualified fixture process observation")
+        .is_some_and(|current| crate::process::process_birth_fingerprint(&current) == birth)
+}
+
+pub async fn wait_original_reaped(pid: u32, birth: crate::process::ProcessBirthFingerprint) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while original_process_present(pid, birth) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("captured fixture process {pid} was not reaped"));
+}
+
+pub async fn runner_record(id: &str) -> Option<WorkerRecord> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match worker_registry::load_strict(id) {
+                Ok(record) => return record,
+                Err(error) if error.is::<worker_registry::RegistryBusy>() => {}
+                Err(error) => panic!("reading fixture runner record: {error:#}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fixture registry observation did not become readable")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::AcpWorkerState;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stop_request_observes_a_gated_respawn_install_as_running() {
+        let supervisor = Arc::new(Supervisor::new(VecSink::new()));
+        let id = "gated-respawn-install".to_owned();
+        supervisor.test_install_stdio(&id).await;
+        let respawning_lease = {
+            let mut workers = supervisor.workers.lock().await;
+            let handle = workers.get_mut(&id).expect("test worker");
+            let (lease, _) = lock_recover(&supervisor.lifecycle)
+                .begin_respawn(&handle.lease)
+                .expect("running worker can begin a respawn");
+            handle.lease = lease.clone();
+            lease
+        };
+        assert_eq!(supervisor.worker_state(&id).await, AcpWorkerState::Resuming);
+
+        let workers_gate = supervisor.workers.lock().await;
+        let (install_started_tx, install_started_rx) = oneshot::channel();
+        let installing = {
+            let supervisor = Arc::clone(&supervisor);
+            let id = id.clone();
+            tokio::spawn(async move {
+                let (client, _events) = AcpClient::fake_for_test(AcpSessionId(format!("acp-{id}")));
+                install_started_tx.send(()).expect("test is waiting");
+                let mut workers = supervisor.workers.lock().await;
+                lock_recover(&supervisor.lifecycle)
+                    .install(&respawning_lease, None)
+                    .expect("the gated respawn installs before stop admission");
+                let handle = workers.get_mut(&id).expect("test worker");
+                handle.client = Arc::new(client);
+                handle.lease = respawning_lease;
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), install_started_rx)
+            .await
+            .expect("respawn reaches its gated install")
+            .expect("install task remains alive");
+
+        let stopping = {
+            let supervisor = Arc::clone(&supervisor);
+            let id = id.clone();
+            tokio::spawn(async move {
+                supervisor
+                    .begin_stop_request(&id, "user_stopped", None, false)
+                    .await
+            })
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !lock_recover(&supervisor.spawn_requests)
+            .stop_fences
+            .contains_key(&id)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stop request did not register its fence"
+            );
+            tokio::task::yield_now().await;
+        }
+        drop(workers_gate);
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), installing)
+            .await
+            .expect("respawn install completes")
+            .expect("install task does not panic");
+        let stop_request = tokio::time::timeout(std::time::Duration::from_secs(3), stopping)
+            .await
+            .expect("stop request observes the installed worker")
+            .expect("stop request task does not panic");
+        assert_eq!(supervisor.worker_state(&id).await, AcpWorkerState::Running);
+        assert!(!stop_request.cancelled_target());
+        drop(stop_request);
+        supervisor.test_remove_worker(&id).await;
     }
 }

@@ -364,10 +364,27 @@ export interface OperationErrorEvidence {
   generation?: { terminal_lifecycle: number } | { acp_worker: number } | null;
 }
 
-// One variant per Event::* in src/acp/state.rs, externally tagged.
+export interface AcpConnectionUnavailability {
+  source: "sdk" | "control" | "native" | "runner_record";
+  cause:
+    | "incoming_ended"
+    | "read_failed"
+    | "write_failed"
+    | "protocol_ended"
+    | "dispatch_failed"
+    | "forward_pump_ended"
+    | "stdout_eof"
+    | "control_protocol_unknown"
+    | "control_protocol_incompatible"
+    | "ownership_unconfirmed";
+  /** This daemon's local phase, not durable native establishment. */
+  phase: "initializing" | "establishing" | "established";
+}
+
 export type AcpEvent =
-  | { PlanUpdated: { plan: Plan } }
+  | { AcpConnectionUnavailable: AcpConnectionUnavailability }
   | { PlanRemoved: { plan_id: string } }
+  | { PlanUpdated: { plan: Plan } }
   | {
       TodoListUpdated: {
         todos: Array<{ id: string; text: string; completed: boolean }>;
@@ -529,7 +546,7 @@ export type AcpEvent =
         steering?: boolean;
       };
     }
-  | { AcpSessionAssigned: { acp_session_id: string } }
+  | { AcpSessionAssigned: { acp_session_id: string; connection_ready?: boolean | null } }
   | { SessionContextReset: { reason: string } }
   | { WakeupScheduled: { at: string; reason: string | null } }
   | { MonitorArmed: { description: string | null } }
@@ -614,6 +631,7 @@ export interface AcpFrame {
   session_id: string;
   seq: number;
   event: AcpEvent;
+  clear_after_seq?: number;
 }
 
 /** Which auth identity the agent process resolved for itself. An interim
@@ -632,6 +650,14 @@ export interface AuthStatus {
   } | null;
 }
 
+/** Stateless comparison digest, never Native authority or a callback capability. */
+export type EstablishmentRevision = readonly number[];
+
+export interface EstablishmentRecovery {
+  revision: EstablishmentRevision;
+  action: "same" | "fresh";
+}
+
 /** Fields this client adopts from the daemon's folded `AcpState`. */
 export interface ReducedState {
   agent: string;
@@ -643,6 +669,8 @@ export interface ReducedState {
   pending_elicitations: Elicitation[];
   thinking: { started_at: string } | null;
   rate_limit: RateLimitInfo | null;
+  /** Canonical quota park projection; null/omitted means unknown, never confirmed absence. */
+  rate_limit_park?: "none" | "armed" | "exhausted" | null;
   available_commands: AvailableCommand[];
   available_modes: Array<{
     id: string;
@@ -653,8 +681,6 @@ export interface ReducedState {
   /** A cold field, absent while `unchanged` lists it. */
   config_options?: ConfigOptionDescriptor[];
   auth_status?: AuthStatus | null;
-  /** Absent means no loss. */
-  integration_lost?: IntegrationLostReason | null;
   turn_active: boolean;
   /** Seq of the live turn's `TurnStarted` event, the `if_turn_seq` of a conditional cancel or stop; absent when idle. */
   turn_seq?: number | null;
@@ -662,6 +688,16 @@ export interface ReducedState {
   compacting: boolean;
   /** Absent on a daemon that predates session notices. */
   session_notices?: SessionNotice[];
+  /** Current daemons send null to clear; absence belongs to an older wire. */
+  integration_lost?: IntegrationLostReason | null;
+  connection_unavailable?: AcpConnectionUnavailability | null;
+  connection_ready?: boolean | null;
+  original_decision_nonces?: string[];
+  /** Existing current WorkerDown queue/wake eligibility, not native health. */
+  prompt_wake_eligible?: boolean | null;
+  host_prompt_intent?: string | null;
+  establishment_revision?: EstablishmentRevision | null;
+  last_seq?: number;
   operation_error?: OperationErrorEvidence | null;
   /** Whether late progress belongs to a failed prompt, even without its terminal frame. */
   prompt_failed?: boolean;
@@ -707,6 +743,7 @@ export interface InteractionError {
  * `repair` is the Daemon's `doctor --fix` line, which selects the adapter by a qualified selector.
  */
 export type StartupCause =
+  | { kind: "agent_sign_in_required" }
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
@@ -723,6 +760,7 @@ export type AdapterUnavailableReason =
   | "unknown";
 
 const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
+  "agent_sign_in_required",
   "container_missing",
   "sandbox_login_required",
   "sandbox_login_unsupported",
@@ -761,11 +799,11 @@ export interface AcpState {
   turnProjectionSeq?: number;
   /** Highest seq a `reduced_state` snapshot covered; replayed frames at or below it are already in its `runs`. */
   subagentsSeq?: number;
-  /** `session/new` or `session/load` answered, so the Agent's session exists. */
+  /** A current input receipt was observed for this connection. */
   sessionAssigned: boolean;
   /** This dashboard restarted a start still in progress; its own stop doesn't read as a stopped Worker. Not persisted. */
   restartInFlight: boolean;
-  /** Counts restarts ended by assignment, startup error or another stop, so a late acknowledgement is ignored. */
+  /** Counts restarts ended by a current receipt, startup error or another stop. */
   restartEpoch: number;
   /** Why a restart failed after its stop, which unmounts the startup line; the stopped banner shows it. Not persisted. */
   restartFailure: string | null;
@@ -779,10 +817,11 @@ export interface AcpState {
   oldestSeq: number;
   lagged: boolean;
   startupError: string | null;
+  integrationLost: IntegrationLostReason | null;
+  /** The accepted diagnostic boundary, independent of native-input authority. */
+  integrationLostSnapshotSeq: number | null;
   /** Why `startupError` happened, when the Daemon said; set and cleared with it. */
   startupCause: StartupCause | null;
-  /** Why the Agent's plugin integration was lost; cleared when the Agent's session is assigned again. */
-  integrationLost: IntegrationLostReason | null;
   /** Counts the events that cleared the startup error; a late blocked launch from before one is stale. */
   startupRecoveries: number;
   /** `startupRecoveries` as each in-flight prompt was sent, for the refused-launch guard. */
@@ -791,6 +830,18 @@ export interface AcpState {
   incompatibleAgent: IncompatibleAgentDetail | null;
   lastError: string | null;
   lastErrorEvidence: OperationErrorEvidence | null;
+  connectionUnavailable: AcpConnectionUnavailability | null;
+  /** Historical diagnostic, never permission to control a native runtime. */
+  connectionUnavailableNotice: AcpConnectionUnavailability | null;
+  connectionReady: boolean;
+  /** Only a live daemon snapshot supplies current control authority, even at seq 0. */
+  nativeSnapshotSeq: number | null;
+  /** Live canonical per-request authority; never restored from history or cache. */
+  originalDecisionNonces: string[];
+  promptWakeEligible: boolean;
+  /** Live actor-local cancellation identity; never restored from history or cache. */
+  hostPromptIntent: string | null;
+  establishmentRevision: EstablishmentRevision | null;
   interactionError: InteractionError | null;
   /** Queued rows shown again while their DELETE is unanswered; they are not editable until it settles. */
   unresolvedRemovals: string[];
@@ -799,6 +850,8 @@ export interface AcpState {
   turnActive: boolean;
   /** The daemon's `turn_active`; only it knows whether a mid-turn prompt was steered into the running turn. */
   serverTurnActive: boolean;
+  /** Turn context at the raw cursor, not the current daemon projection. Missing in old caches. */
+  replayTurnActive?: boolean;
   /** Prompt ids POSTed but not yet echoed or failed; covers the POST-to-echo gap. */
   inflightPromptIds: string[];
   /** Monotonic prompt count; an echo of this client's own optimistic prompt counts once. */
@@ -820,12 +873,10 @@ export interface AcpState {
   workerRestarting: boolean;
   /** The worker was reaped for inactivity; the next prompt POST wakes it without a reconnect. */
   workerIdleStopped: boolean;
-  /** Auto-resume gave up re-delivering the interrupted prompt and parked the session. */
-  rateLimitRetriesExhausted: boolean;
-  /** Parked on a rate limit, cap not yet reached. The daemon sends a prompt into this park
-   *  rather than queueing it (the reconciler holds the respawn, so a queue row would wait on a
-   *  worker nothing starts), so the composer must treat a worker-down 503 here as re-queueable. */
-  rateLimitParked: boolean;
+  /** Canonical retry cap knowledge; null until a current quota projection confirms it. */
+  rateLimitRetriesExhausted: boolean | null;
+  /** Canonical park knowledge, including cap parks; null means unknown. */
+  rateLimitParked: boolean | null;
   /** Prompts submitted while a turn was running; the head is dispatched on `Stopped`. */
   queuedPrompts: QueuedPrompt[];
   nextWakeupAt: string | null;
@@ -866,6 +917,8 @@ export interface AcpState {
   backgroundTasks: BackgroundTask[];
   /** Workflow runs by the `Workflow` tool call that launched them. */
   workflowRuns: Record<string, WorkflowRun>;
+  /** Runs explicitly covered by the latest current daemon snapshot. */
+  workflowSnapshotKeys?: string[];
   /** Open workflow runs reported through `_meta.aoe`, oldest first. */
   lifecycleRuns: LifecycleRun[];
   /** Agent-pushed advisories for the current turn, oldest first. */
@@ -1073,7 +1126,6 @@ export interface ActivityRow {
     | "user_prompt"
     | "user_diff_comments"
     | "elicitation_answered"
-    | "empty_output"
     | "context_reset"
     | "notice"
     | "advisory"
@@ -1082,6 +1134,8 @@ export interface ActivityRow {
     | "compaction_summary"
     | "summary";
   text: string;
+  seq?: number;
+  clearAfterSeq?: number;
   toolCallId?: string;
   tool?: ToolCall;
   /** Rendered as `DiffCommentsUserCard`; `text` holds the markdown fallback. */
@@ -1138,6 +1192,8 @@ export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe
 /** Wire mirror of the Rust `TranscriptRow` (src/acp/transcript.rs). */
 export interface TranscriptRow {
   id: string;
+  seq?: number;
+  clear_after_seq?: number;
   group_id: string;
   kind: ActivityRow["kind"];
   at: string;
@@ -1228,6 +1284,8 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
       : undefined;
   return {
     id: row.id,
+    seq: row.seq,
+    clearAfterSeq: row.clear_after_seq,
     kind: row.kind,
     text: row.text,
     at: row.at,
@@ -1397,8 +1455,6 @@ export function emptyAcpState(): AcpState {
     locallyResolved: [],
     thinking: false,
     rateLimit: null,
-    rateLimitRetriesExhausted: false,
-    rateLimitParked: false,
     sessionUsage: null,
     usageBaseline: null,
     compactionReminderDismissed: null,
@@ -1413,11 +1469,6 @@ export function emptyAcpState(): AcpState {
     retriedError: null,
     oldestSeq: 0,
     lagged: false,
-    startupError: null,
-    startupCause: null,
-    integrationLost: null,
-    startupRecoveries: 0,
-    promptRecoveries: {},
     incompatibleAgent: null,
     lastError: null,
     lastErrorEvidence: null,
@@ -1426,7 +1477,6 @@ export function emptyAcpState(): AcpState {
     promptFailed: false,
     turnActive: false,
     serverTurnActive: false,
-    inflightPromptIds: [],
     promptSeq: 0,
     availableModes: [],
     currentModeId: null,
@@ -1449,9 +1499,9 @@ export function emptyAcpState(): AcpState {
     agentUnresponsive: false,
     agentOrphaned: false,
     backgroundAgents: [],
-    subagents: [],
     backgroundTasks: [],
     workflowRuns: {},
+    workflowSnapshotKeys: [],
     lifecycleRuns: [],
     modeSwitchFailed: null,
     lastAgentSwitch: null,
@@ -1462,19 +1512,96 @@ export function emptyAcpState(): AcpState {
     dismissedNoticeIds: [],
     dismissedLabels: [],
     failedHandoffs: [],
+    connectionUnavailableNotice: null,
+    replayTurnActive: false,
+    rateLimitRetriesExhausted: null,
+    rateLimitParked: null,
+    connectionUnavailable: null,
+    connectionReady: false,
+    nativeSnapshotSeq: null,
+    originalDecisionNonces: [],
+    promptWakeEligible: false,
+    hostPromptIntent: null,
+    establishmentRevision: null,
+    inflightPromptIds: [],
+    integrationLost: null,
+    integrationLostSnapshotSeq: null,
+    subagents: [],
+    startupError: null,
+    startupCause: null,
+    startupRecoveries: 0,
+    promptRecoveries: {},
   };
 }
 
-/** A prompt steered into the running turn must not run {@link applyNewTurnResets}. Reads `serverTurnActive`, since `turnActive` is also true for this client's own unechoed prompt. */
-function isSteeredContinuation(state: AcpState): boolean {
-  return state.serverTurnActive && !!state.promptCapabilities?.steering;
+export function nativeInputAvailable(
+  state: Pick<AcpState, "connectionReady" | "nativeSnapshotSeq" | "connectionUnavailable">,
+): boolean {
+  return (
+    state.nativeSnapshotSeq != null &&
+    Number.isFinite(state.nativeSnapshotSeq) &&
+    state.connectionReady &&
+    state.connectionUnavailable === null
+  );
+}
+
+/** Original handshake decisions grant only their exact nonce, never native input. */
+export function canDecideRequest(state: AcpState, nonce: string): boolean {
+  return (
+    state.connectionUnavailable === null &&
+    (nativeInputAvailable(state) || state.originalDecisionNonces.includes(nonce))
+  );
+}
+
+/** Managed wake/queue intents retain the existing governor. Generic Unknown
+ *  grants neither a native write nor implicit wake permission. */
+export function canSubmitPromptIntent(
+  state: Pick<AcpState, "connectionReady" | "nativeSnapshotSeq" | "connectionUnavailable" | "promptWakeEligible">,
+): boolean {
+  return (
+    state.nativeSnapshotSeq != null &&
+    Number.isFinite(state.nativeSnapshotSeq) &&
+    state.connectionUnavailable === null &&
+    (nativeInputAvailable(state) || state.promptWakeEligible)
+  );
+}
+/** A cache or a new socket dial is historical data, not a current native receipt. */
+export function revokeNativeAuthority(state: AcpState): AcpState {
+  if (
+    !state.connectionReady &&
+    !state.promptWakeEligible &&
+    state.nativeSnapshotSeq == null &&
+    !state.originalDecisionNonces?.length &&
+    state.hostPromptIntent == null &&
+    state.establishmentRevision == null &&
+    state.connectionUnavailable === null &&
+    state.rateLimitRetriesExhausted === null &&
+    state.rateLimitParked === null
+  )
+    return state;
+  return {
+    ...state,
+    connectionReady: false,
+    nativeSnapshotSeq: null,
+    originalDecisionNonces: [],
+    promptWakeEligible: false,
+    hostPromptIntent: null,
+    establishmentRevision: null,
+    connectionUnavailableNotice: state.connectionUnavailable ?? state.connectionUnavailableNotice,
+    connectionUnavailable: null,
+    rateLimitRetriesExhausted: null,
+    rateLimitParked: null,
+  };
+}
+
+/** Classify a raw prompt using its preceding raw turn, not a newer snapshot. */
+function isSteeredContinuation(state: AcpState, precedingTurnActive: boolean): boolean {
+  return precedingTurnActive && !!state.promptCapabilities?.steering;
 }
 
 const PROXY_DEGRADED_NOTICE_ID = "notice-proxy-degraded";
-const ADAPTER_SETUP_NOTICE_ID = "notice-adapter-setup";
 
 function applyNewTurnResets(next: AcpState): void {
-  next.startupRecoveries += 1;
   next.startupError = null;
   next.startupCause = null;
   if (!next.restartInFlight) next.retriedError = null;
@@ -1486,8 +1613,6 @@ function applyNewTurnResets(next: AcpState): void {
   next.workerStopped = false;
   next.workerRestarting = false;
   next.workerIdleStopped = false;
-  next.rateLimitRetriesExhausted = false;
-  next.rateLimitParked = false;
   next.rejectedPrompts = [];
   next.agentUnresponsive = false;
   next.agentOrphaned = false;
@@ -1514,21 +1639,119 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   if (frame.seq <= state.lastSeq) {
     return state;
   }
-  const next = reduceRawEvent(state, frame);
-  if (frame.seq <= (state.turnProjectionSeq ?? 0)) {
-    next.promptFailed = state.promptFailed;
-    next.serverTurnActive = state.serverTurnActive;
-    next.turnActive = deriveTurnActive(next);
+  const covered = state.nativeSnapshotSeq != null && frame.seq <= state.nativeSnapshotSeq;
+  const rawTurnActive = covered ? (state.replayTurnActive ?? state.serverTurnActive) : state.serverTurnActive;
+  let rawState = state;
+  let protectedRuns: Record<string, WorkflowRun> | undefined;
+  if (
+    covered &&
+    typeof frame.event === "object" &&
+    ("BackgroundTaskStarted" in frame.event || "BackgroundTaskFinished" in frame.event)
+  ) {
+    const current = new Set(state.workflowSnapshotKeys ?? []);
+    const entries = Object.entries(state.workflowRuns);
+    const protectedEntries = entries.filter(([key, run]) => current.has(key) || run.finished);
+    const protectedKeys = new Set(protectedEntries.map(([key]) => key));
+    protectedRuns = Object.fromEntries(protectedEntries);
+    rawState = {
+      ...state,
+      workflowRuns: Object.fromEntries(entries.filter(([key]) => !protectedKeys.has(key))),
+    };
+  }
+  const next = applyRawEvent(rawState, frame, rawTurnActive, covered);
+  if (protectedRuns) next.workflowRuns = { ...next.workflowRuns, ...protectedRuns };
+  next.replayTurnActive =
+    typeof frame.event === "object" &&
+    "AcpConnectionUnavailable" in frame.event &&
+    frame.event.AcpConnectionUnavailable.source !== "runner_record"
+      ? false
+      : next.serverTurnActive;
+  if (!covered) {
+    if (frame.seq <= (state.turnProjectionSeq ?? 0)) {
+      next.promptFailed = state.promptFailed;
+      next.serverTurnActive = state.serverTurnActive;
+      next.turnActive = deriveTurnActive(next);
+    }
+    return next;
+  }
+
+  // A header can arrive before its raw catch-up. Replay still owns fields absent
+  // from ReducedState: config/results, usage/cost, capabilities, diagnostics,
+  // wake/monitor/primer state and background-agent history.
+  // Only the daemon-folded control projection wins over covered raw effects.
+  next.agent = state.agent;
+  next.model = state.model;
+  next.mode = state.mode;
+  next.plan = state.plan;
+  next.inFlightTool = state.inFlightTool;
+  next.pendingApprovals = state.pendingApprovals;
+  next.pendingElicitations = state.pendingElicitations;
+  next.locallyResolved = state.locallyResolved;
+  next.thinking = state.thinking;
+  next.rateLimit = state.rateLimit;
+  next.rateLimitRetriesExhausted = state.rateLimitRetriesExhausted;
+  next.rateLimitParked = state.rateLimitParked;
+  next.availableCommands = state.availableCommands;
+  next.availableModes = state.availableModes;
+  next.currentModeId = state.currentModeId;
+  next.authStatus = state.authStatus;
+  next.lastErrorEvidence = state.lastErrorEvidence;
+  next.connectionReady = state.connectionReady;
+  next.connectionUnavailable = state.connectionUnavailable;
+  next.connectionUnavailableNotice = state.connectionUnavailable ?? next.connectionUnavailableNotice;
+  next.nativeSnapshotSeq = state.nativeSnapshotSeq;
+  next.hostPromptIntent = state.hostPromptIntent;
+  next.establishmentRevision = state.establishmentRevision;
+  next.promptFailed = state.promptFailed;
+  next.originalDecisionNonces = state.originalDecisionNonces;
+  next.promptWakeEligible = state.promptWakeEligible;
+  next.serverTurnActive = state.serverTurnActive;
+  next.cancelling = state.cancelling;
+  next.compacting = state.compacting;
+  next.sessionNotices = state.sessionNotices;
+  next.backgroundTasks = state.backgroundTasks;
+  next.lifecycleRuns = state.lifecycleRuns;
+  // A stale stop cannot settle a newer local POST. Only its own unique echo can.
+  const event = frame.event;
+  const acknowledgedId = typeof event === "object" && "UserPromptSent" in event ? event.UserPromptSent.prompt_id : null;
+  const acknowledgesOwnPrompt = !!acknowledgedId && state.inflightPromptIds.includes(acknowledgedId);
+  if (typeof event !== "object" || !("UserPromptSent" in event)) next.inflightPromptIds = state.inflightPromptIds;
+  next.turnActive = deriveTurnActive(next);
+  const callbackResolution =
+    typeof event === "object" && ("ApprovalResolved" in event || "ElicitationResolved" in event);
+  // Raw callback resolutions settle only their unique matching nonce; unlike a
+  // historical turn reset, that acknowledgement may clear its transient error.
+  if (!acknowledgesOwnPrompt && !callbackResolution) next.interactionError = state.interactionError;
+  // Live input or a fenced pending constructor heals old lifecycle chrome only.
+  // Neither the comparison revision nor governed wake is Native input authority.
+  if (
+    nativeInputAvailable(state) ||
+    state.connectionUnavailable ||
+    (state.promptWakeEligible && state.establishmentRevision !== null)
+  ) {
+    next.workerStopped = state.workerStopped;
+    next.workerRestarting = state.workerRestarting;
+    next.workerIdleStopped = state.workerIdleStopped;
+    next.agentUnresponsive = state.agentUnresponsive;
+    next.agentOrphaned = state.agentOrphaned;
+    next.incompatibleAgent = state.incompatibleAgent;
   }
   return next;
 }
 
-function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
-  const next = { ...state, lastSeq: frame.seq };
+/** Raw history effects; callers fence snapshot-owned fields after folding. */
+function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean, covered: boolean): AcpState {
+  const next = {
+    ...state,
+    lastSeq: frame.seq,
+    serverTurnActive: rawTurnActive,
+    // A current loss cannot change whether an older raw prompt began a turn.
+    connectionUnavailable: covered ? null : state.connectionUnavailable,
+  };
   const event = frame.event;
   if (typeof event === "string") {
     // The agent reports lifetime cost, so each context boundary snapshots a baseline.
-    if (event === "ThinkingStarted" && !next.promptFailed) {
+    if (event === "ThinkingStarted" && !next.connectionUnavailable && !next.promptFailed) {
       // Agent-initiated work still opens a turn, mirroring `AcpState::apply_event`.
       next.serverTurnActive = true;
       next.turnActive = true;
@@ -1550,7 +1773,7 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
   }
   if ("AgentThoughtChunk" in event) {
     // Same turn signal as `ThinkingStarted`.
-    if (!next.promptFailed) {
+    if (!next.promptFailed && !next.connectionUnavailable) {
       next.serverTurnActive = true;
       next.turnActive = true;
     }
@@ -1661,6 +1884,8 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("Stopped" in event) {
+    // A raw stop has no host-intent identity and may belong to prior history.
+    // Only a canonical snapshot or management boundary revokes live comparison data.
     // Whether this `Stopped` ends the turn is the daemon's call (see closeTurn); the escalation deadline is ours.
     next.cancelEscalatesAt = null;
     closeTurn(next);
@@ -1700,10 +1925,6 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.workerIdleStopped = true;
       next.workerStopped = false;
       next.workerRestarting = false;
-    } else if (event.Stopped.reason === "rate_limit_exhausted_retries") {
-      next.rateLimitRetriesExhausted = true;
-    } else if (event.Stopped.reason === "rate_limited") {
-      next.rateLimitParked = true;
     }
     return next;
   }
@@ -1713,16 +1934,22 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("IntegrationLost" in event) {
-    next.integrationLost = event.IntegrationLost.reason;
+    if (state.integrationLostSnapshotSeq == null || frame.seq > state.integrationLostSnapshotSeq) {
+      next.integrationLost = event.IntegrationLost.reason;
+    }
     next.agentUnresponsive = false;
     closeTurn(next);
     return next;
   }
   if ("AgentStartupError" in event) {
-    next.startupError = event.AgentStartupError.message;
     const cause = event.AgentStartupError.cause;
     // A kind from a newer Daemon reads as none, as an old client would see it.
-    next.startupCause = cause && STARTUP_CAUSE_KINDS.includes(cause.kind) ? cause : null;
+    const diagnosed = cause && STARTUP_CAUSE_KINDS.includes(cause.kind) ? cause : null;
+    if (covered && state.connectionReady && diagnosed && diagnosed.kind !== "agent_sign_in_required") return next;
+    next.hostPromptIntent = null;
+    next.establishmentRevision = null;
+    next.startupError = event.AgentStartupError.message;
+    next.startupCause = diagnosed;
     // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error.
     const retried = state.restartInFlight && !next.startupCause ? state.retriedError : null;
     endRestart(next);
@@ -1733,14 +1960,26 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("PromptRuntimeError" in event) {
+    next.hostPromptIntent = null;
+    next.establishmentRevision = null;
     next.lastError = event.PromptRuntimeError.message;
     next.lastErrorEvidence = event.PromptRuntimeError.evidence ?? null;
     closeTurn(next);
     return next;
   }
+  if ("AcpConnectionUnavailable" in event) {
+    next.originalDecisionNonces = [];
+    next.connectionUnavailableNotice = event.AcpConnectionUnavailable;
+    next.connectionReady = false;
+    next.promptWakeEligible = false;
+    next.hostPromptIntent = null;
+    next.establishmentRevision = null;
+    return next;
+  }
   if ("ApprovalResolved" in event || "ElicitationResolved" in event) {
     const kind = "ApprovalResolved" in event ? "approval" : "elicitation";
     const nonce = "ApprovalResolved" in event ? event.ApprovalResolved.nonce : event.ElicitationResolved.nonce;
+    next.originalDecisionNonces = state.originalDecisionNonces.filter((id) => id !== nonce);
     if (kind === "approval") {
       next.pendingApprovals = next.pendingApprovals.filter((card) => card.nonce !== nonce);
     } else {
@@ -1779,9 +2018,10 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.inflightPromptIds = next.inflightPromptIds.filter((id) => !merged.includes(id));
       next.optimisticRows = next.optimisticRows.filter((r) => !merged.includes(r.id));
     }
-    next.serverTurnActive = true;
-    next.turnActive = true;
-    if (!isSteeredContinuation(state)) {
+    next.serverTurnActive = !next.connectionUnavailable;
+    next.turnActive = deriveTurnActive(next);
+    if (!isSteeredContinuation(state, rawTurnActive)) {
+      if (!covered || wasInflight) next.startupRecoveries += 1;
       applyNewTurnResets(next);
     }
     return next;
@@ -1791,42 +2031,22 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.lastError = null;
     next.lastErrorEvidence = null;
     next.promptSeq += 1;
-    next.serverTurnActive = true;
-    next.turnActive = true;
-    if (!isSteeredContinuation(state)) {
+    next.serverTurnActive = !next.connectionUnavailable;
+    next.turnActive = deriveTurnActive(next);
+    if (!isSteeredContinuation(state, rawTurnActive)) {
+      if (!covered) next.startupRecoveries += 1;
       applyNewTurnResets(next);
     }
     return next;
   }
   if ("AcpSessionAssigned" in event) {
-    next.sessionAssigned = true;
-    endRestart(next);
-    next.startupError = null;
-    next.startupCause = null;
-    next.integrationLost = null;
-    next.startupRecoveries += 1;
-    next.incompatibleAgent = null;
-    next.workerStopped = false;
-    next.workerRestarting = false;
-    next.workerIdleStopped = false;
-    next.agentUnresponsive = false;
-    next.agentOrphaned = false;
-    next.rateLimit = null;
-    // A degraded worker re-asserts the notice after assignment; a failed install is stale once a start succeeds.
-    next.sessionNotices = next.sessionNotices.filter(
-      (n) => n.id !== PROXY_DEGRADED_NOTICE_ID && !(n.id === ADAPTER_SETUP_NOTICE_ID && n.severity === "error"),
-    );
-    next.rateLimitParked = false;
-    return next;
-  }
-  if ("RateLimitAutoResumed" in event) {
-    // Only the cap park ends here. The armed park outlives an auto-resume attempt: the daemon's
-    // `rate_limit_park` does not treat this event as superseding it, so a failed respawn leaves
-    // the session parked and a prompt still has to wake it.
-    next.rateLimitRetriesExhausted = false;
+    // Session ids and replayed availability are history. Only a current daemon
+    // projection may restore native controls or physical-worker chrome.
     return next;
   }
   if ("SessionContextReset" in event) {
+    next.hostPromptIntent = null;
+    next.establishmentRevision = null;
     next.lifecycleRuns = [];
     next.sessionUsage = null;
     next.usageBaseline = null;
@@ -1868,15 +2088,15 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.lastError = null;
     next.lastErrorEvidence = null;
     next.interactionError = null;
-    next.integrationLost = null;
+    if (state.integrationLostSnapshotSeq == null || frame.seq > state.integrationLostSnapshotSeq) {
+      next.integrationLost = null;
+    }
     next.retriedError = null;
     next.lastAgentSwitch = { from, to, reason, at: now };
     // The switch emits Stopped { user_stopped } first; keep its banner hidden through the handshake.
     next.workerStopped = false;
     next.workerRestarting = false;
     next.agentUnresponsive = false;
-    next.rateLimitRetriesExhausted = false;
-    next.rateLimitParked = false;
     next.configOptions = [];
     next.configOptionSwitchFailed = null;
     next.pendingConfigOption = null;
@@ -2049,13 +2269,12 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
   return next;
 }
 
-/** Folds a child's RFD snapshot into its agent; `at` stamps a newly ended one. */
-function reconcileChild(a: BackgroundAgent, child: SubagentRecord, at: string): BackgroundAgent {
+/** Fold a child's state; only a raw update's timestamp may supply a new end. */
+function reconcileChild(a: BackgroundAgent, child: SubagentRecord, at?: string): BackgroundAgent {
   const status = subagentStatus(child);
   const error = child.error ?? null;
-  return child.state === "idle"
-    ? { ...a, status, error, endedAt: a.endedAt ?? at }
-    : { ...a, status, error, endedAt: null };
+  const endedAt = at === undefined ? a.endedAt : child.state === "idle" ? (a.endedAt ?? at) : null;
+  return a.status === status && a.endedAt === endedAt && a.error === error ? a : { ...a, status, error, endedAt };
 }
 
 /** The agent status a child's session state stands for. */
@@ -2149,13 +2368,35 @@ function adoptBackgroundAgents(
   return [...held, ...adopted.filter((a) => !heldIds.has(a.agentId))];
 }
 
+// A roster refresh can change a held card's status without supplying a new event time.
+function refreshHeldAgents(held: BackgroundAgent[], children?: SubagentRecord[]): BackgroundAgent[] {
+  if (!children?.length || !held.length) return held;
+  let next = held;
+  for (const child of children) {
+    if (!child.parent_tool_call_id) continue;
+    const index = held.findIndex((agent) => agent.toolCallId === child.parent_tool_call_id);
+    if (index < 0) continue;
+    const agent = next[index]!;
+    const updated = reconcileChild(agent, child);
+    if (updated === agent) continue;
+    if (next === held) next = held.slice();
+    next[index] = updated;
+  }
+  return next;
+}
+
 /** Adopt the daemon's folded control state. Leaves `lastSeq` to the raw frames that dedupe replays. */
 export function applyReducedState(
   state: AcpState,
   reduced: ReducedState,
   unchanged: string[] = [],
-  seq?: number,
+  snapshotSeq?: number,
 ): AcpState {
+  const authoritative = snapshotSeq != null && Number.isFinite(snapshotSeq) && snapshotSeq >= 0;
+  if (authoritative && snapshotSeq < Math.max(state.lastSeq, state.nativeSnapshotSeq ?? 0)) return state;
+  if (!authoritative && state.nativeSnapshotSeq != null) return state;
+  const connectionUnavailable = authoritative ? (reduced.connection_unavailable ?? null) : null;
+  const connectionReady = authoritative && reduced.connection_ready === true && connectionUnavailable === null;
   // Omitted cold fields arrive as empty defaults; adopting them would blank the pickers.
   const holds = (field: string) => unchanged.includes(field);
   const stillPending = new Set<string>([
@@ -2164,6 +2405,7 @@ export function applyReducedState(
   ]);
   const locallyResolved = state.locallyResolved.filter((nonce) => stillPending.has(nonce));
   const resolved = new Set(locallyResolved);
+  const seq = snapshotSeq;
   const snapshotIsNewer = seq === undefined || seq >= state.lastSeq;
   const adoptTurn = snapshotIsNewer && (seq === undefined || seq >= (state.turnProjectionSeq ?? 0));
   const serverTurnActive = adoptTurn ? reduced.turn_active : state.serverTurnActive;
@@ -2175,8 +2417,9 @@ export function applyReducedState(
         ? reduced.pending_elicitations.some(({ nonce }) => nonce === target.nonce)
         : true;
   const subagents = mergeSubagents(state.subagents, reduced.subagents ?? [], snapshotIsNewer);
-  return {
+  const next: AcpState = {
     ...state,
+    replayTurnActive: state.replayTurnActive ?? state.serverTurnActive,
     agent: reduced.agent,
     model: reduced.model,
     mode: reduced.mode,
@@ -2191,19 +2434,39 @@ export function applyReducedState(
     turnProjectionSeq:
       adoptTurn && reduced.prompt_failed !== undefined && seq !== undefined ? seq : state.turnProjectionSeq,
     interactionError: adoptTurn && !targetPending ? null : state.interactionError,
+    rateLimitParked: authoritative && reduced.rate_limit_park != null ? reduced.rate_limit_park !== "none" : null,
+    rateLimitRetriesExhausted:
+      authoritative && reduced.rate_limit_park != null ? reduced.rate_limit_park === "exhausted" : null,
+    connectionUnavailable,
+    connectionUnavailableNotice: connectionUnavailable ?? state.connectionUnavailableNotice,
+    connectionReady,
+    ...(connectionReady && state.startupCause?.kind === "container_missing"
+      ? { startupError: null, startupCause: null }
+      : {}),
+    nativeSnapshotSeq: authoritative ? snapshotSeq : null,
+    originalDecisionNonces:
+      authoritative && connectionUnavailable === null ? [...(reduced.original_decision_nonces ?? [])] : [],
+    promptWakeEligible: authoritative && reduced.prompt_wake_eligible === true && connectionUnavailable === null,
+    hostPromptIntent:
+      authoritative && connectionUnavailable === null && typeof reduced.host_prompt_intent === "string"
+        ? reduced.host_prompt_intent
+        : null,
+    establishmentRevision: authoritative
+      ? holds("establishment_revision")
+        ? state.establishmentRevision
+        : (reduced.establishment_revision ?? null)
+      : null,
     availableCommands: holds("available_commands") ? state.availableCommands : reduced.available_commands,
     availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
     currentModeId: reduced.current_mode_id,
     configOptions: reduced.config_options ?? state.configOptions,
     authStatus: reduced.auth_status ?? null,
-    // The daemon is authoritative: a loss whose frame is outside the replay
-    // window still shows, and a snapshot without the field clears a stale one.
-    integrationLost: reduced.integration_lost ?? null,
     // A false frame cannot suppress a prompt whose POST is still unacknowledged.
     serverTurnActive,
     turnActive: deriveTurnActive({
       serverTurnActive,
       inflightPromptIds: state.inflightPromptIds,
+      connectionUnavailable,
     }),
     cancelling: reduced.cancelling,
     compacting: reduced.compacting,
@@ -2218,14 +2481,49 @@ export function applyReducedState(
       seq !== undefined && seq < state.lastSeq,
     ),
     workflowRuns: restoreWorkflowRuns(state.workflowRuns, reduced.workflow_runs ?? []),
+    workflowSnapshotKeys: reduced.workflow_runs?.map((run) => run.tool_call_id) ?? [],
     lifecycleRuns: (reduced.lifecycle_runs ?? []).map((r) => ({ runId: r.run_id, progress: r.progress ?? null })),
     subagents,
     backgroundAgents: holds("background_agents")
-      ? state.backgroundAgents
+      ? refreshHeldAgents(state.backgroundAgents, reduced.subagents)
       : adoptBackgroundAgents(state.backgroundAgents, reduced.background_agents ?? [], subagents, snapshotIsNewer),
     subagentsSeq: seq === undefined ? state.subagentsSeq : Math.max(state.subagentsSeq ?? 0, seq),
     locallyResolved,
   };
+  // A current projection can restore a loss outside replay or explicitly clear it.
+  // Older daemons omit the field and leave raw diagnostics in charge.
+  if (
+    authoritative &&
+    reduced.integration_lost !== undefined &&
+    (state.integrationLostSnapshotSeq == null || snapshotSeq >= state.integrationLostSnapshotSeq)
+  ) {
+    next.integrationLost = reduced.integration_lost;
+    next.integrationLostSnapshotSeq = snapshotSeq;
+  }
+  if (authoritative && next.promptWakeEligible && next.establishmentRevision !== null) {
+    // The same fenced observation still has a pending actor, not a retired worker.
+    next.workerStopped = false;
+  }
+  if (connectionReady) {
+    if (!state.connectionReady) {
+      // Only a current ready projection can confirm that a failed launch recovered.
+      next.startupRecoveries += 1;
+      if (next.startupCause?.kind !== "agent_sign_in_required") {
+        next.startupError = null;
+        next.startupCause = null;
+      }
+    }
+    next.sessionAssigned = true;
+    endRestart(next);
+    next.workerStopped = false;
+    next.workerRestarting = false;
+    next.workerIdleStopped = false;
+    next.agentUnresponsive = false;
+    next.agentOrphaned = false;
+    next.incompatibleAgent = null;
+  }
+  if (next.connectionUnavailable) closeUnavailableConnection(next);
+  return next;
 }
 
 /** A snapshot older than a finish already applied must not reopen the task.
@@ -2359,7 +2657,14 @@ export function appendElicitationAnswerRow(
 }
 
 /** Mid-turn steering can complete several prompts with one event, so prompt counters cannot derive this. */
-export function deriveTurnActive(state: Pick<AcpState, "serverTurnActive" | "inflightPromptIds">): boolean {
+export function deriveTurnActive(
+  state: Pick<AcpState, "serverTurnActive" | "inflightPromptIds"> & Partial<Pick<AcpState, "connectionUnavailable">>,
+): boolean {
+  if (state.connectionUnavailable) {
+    // Refused management does not finish observed native work. Optimistic
+    // local intent alone still cannot establish a turn under that refusal.
+    return state.connectionUnavailable.source === "runner_record" && state.serverTurnActive;
+  }
   return state.serverTurnActive || state.inflightPromptIds.length > 0;
 }
 
@@ -2389,6 +2694,30 @@ export function isVisiblyBusy(
 function closeTurn(next: AcpState): void {
   next.serverTurnActive = false;
   next.turnActive = deriveTurnActive(next);
+}
+
+function closeUnavailableConnection(next: AcpState): void {
+  next.hostPromptIntent = null;
+  // A refused management attachment grants no controls, but does not prove
+  // that the retained native turn, tool or callbacks ended.
+  if (next.connectionUnavailable?.source === "runner_record") return;
+  next.serverTurnActive = false;
+  next.turnActive = false;
+  next.thinking = false;
+  next.cancelling = false;
+  next.cancelEscalatesAt = null;
+  next.compacting = false;
+  next.inFlightTool = null;
+  next.pendingApprovals = [];
+  next.pendingElicitations = [];
+  next.locallyResolved = [];
+  next.pendingConfigOption = null;
+  next.interactionError = null;
+  if (next.monitorArmed && next.monitorWorkSeen) {
+    next.monitorArmed = false;
+    next.monitorWorkSeen = false;
+    next.monitorDescription = null;
+  }
 }
 
 /** Whether to show the compaction reminder. Needs an advertised `compact` command and a reported window; `used > size` counts as due. */
@@ -2422,6 +2751,13 @@ export function normaliseTurnState(
     compactionReminderDismissed?: SessionUsage | null;
     sessionNotices?: SessionNotice[];
     dismissedNoticeIds?: string[];
+    connectionUnavailable?: AcpConnectionUnavailability | null;
+    connectionUnavailableNotice?: AcpConnectionUnavailability | null;
+    connectionReady?: boolean;
+    nativeSnapshotSeq?: number | null;
+    promptWakeEligible?: boolean;
+    integrationLost?: IntegrationLostReason | null;
+    integrationLostSnapshotSeq?: number | null;
   },
 ): AcpState {
   const serverTurnActive =
@@ -2449,11 +2785,27 @@ export function normaliseTurnState(
     typeof state.oldestSeq === "number" && Number.isFinite(state.oldestSeq)
       ? Math.max(0, Math.floor(state.oldestSeq))
       : 0;
-  return {
+  const next: AcpState = {
     ...state,
     // Pages read after a reload have these failures.
     failedHandoffs: [],
+    connectionUnavailable: state.connectionUnavailable ?? null,
+    connectionUnavailableNotice: state.connectionUnavailableNotice ?? state.connectionUnavailable ?? null,
+    connectionReady: state.connectionReady === true,
+    nativeSnapshotSeq: typeof state.nativeSnapshotSeq === "number" ? state.nativeSnapshotSeq : null,
+    originalDecisionNonces: [],
+    hostPromptIntent: null,
+    establishmentRevision: null,
+    promptWakeEligible: state.promptWakeEligible === true,
+    turnActive: serverTurnActive,
     oldestSeq,
+    integrationLost: state.integrationLost ?? null,
+    integrationLostSnapshotSeq:
+      typeof state.integrationLostSnapshotSeq === "number" &&
+      Number.isFinite(state.integrationLostSnapshotSeq) &&
+      state.integrationLostSnapshotSeq >= 0
+        ? state.integrationLostSnapshotSeq
+        : null,
     rejectedPrompts,
     agentUnresponsive,
     agentOrphaned,
@@ -2467,6 +2819,7 @@ export function normaliseTurnState(
     serverTurnActive,
     promptSeq,
     inflightPromptIds: [],
-    turnActive: serverTurnActive,
   };
+  if (next.connectionUnavailable) closeUnavailableConnection(next);
+  return next;
 }

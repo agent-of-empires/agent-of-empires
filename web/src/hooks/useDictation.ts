@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchSpeech, type SpeechStatus, type SpeechText } from "../lib/api";
 import { microphoneInUse, NoSound, startRecorder, type Recorder } from "../lib/speechRecorder";
 
@@ -40,10 +40,10 @@ export function useDictation(
   const [phase, setPhase] = useState<keyof typeof STATUS>("idle");
   // The phase as of now, for callbacks that outlive the render they came from.
   const now = useRef<keyof typeof STATUS>("idle");
-  const enter = (next: keyof typeof STATUS) => {
+  const enter = useCallback((next: keyof typeof STATUS) => {
     now.current = next;
     setPhase(next);
-  };
+  }, []);
   /** `anew`: there is no sound to send again, so Try again records. */
   const [problem, setProblem] = useState<{ text: string; retry: boolean; anew?: boolean } | null>(null);
   // Unknown counts as set up, so the first tap records at once; the Daemon's refusal then opens the form.
@@ -88,21 +88,21 @@ export function useDictation(
     unheard.current = false;
   };
   /** Drops the recording, its final text and Try again: a cancelled recording cannot be finished. */
-  const drop = () => {
+  const drop = useCallback(() => {
     attempt.current = null;
     opening.current?.abort();
     recorder.current?.cancel();
     forget();
     setProblem(null);
     enter("idle");
-  };
+  }, [enter]);
   useEffect(() => {
     if (!enabled) return;
     void fetchSpeech().then(learn);
     return drop;
-  }, [enabled]);
+  }, [enabled, drop]);
   // `scope` names the text being written into; another one drops the recording.
-  useEffect(() => drop, [scope]);
+  useEffect(() => drop, [scope, drop]);
 
   const anchor = () => {
     const { text, start, end } = box.read();

@@ -4,21 +4,20 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, expect } from "../helpers/liveTest";
 import { appDirFor, resolveAoeBinary, seedSessionViaAoeAdd } from "../helpers/aoeServe";
-import { enableStructuredViewAndWait, sessionIdByTitle } from "../helpers/acp";
+import { spawnAcpAgentAndWait, sessionIdByTitle } from "../helpers/acp";
 
 test("a global MCP server switched off stays on for the Session that overrides it", async ({ page, spawnServe }) => {
-  const seedSession = seedSessionViaAoeAdd({ title: "mcp-toggle-session" });
   const serve = await spawnServe({
     acp: true,
     seedFn: (seed) => {
       const appDir = appDirFor(seed.home, seed.xdg, resolveAoeBinary());
       mkdirSync(appDir, { recursive: true });
       writeFileSync(join(appDir, "mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "mcp-docs" } } }));
-      seedSession(seed);
     },
   });
+  seedSessionViaAoeAdd({ title: "mcp-toggle-session", structuredView: true })(serve);
   const sessionId = await sessionIdByTitle(serve.baseUrl, "mcp-toggle-session");
-  await enableStructuredViewAndWait(serve.baseUrl, sessionId, 30_000, serve.home);
+  await spawnAcpAgentAndWait(serve.baseUrl, sessionId, 30_000, serve.home);
 
   await page.goto(`${serve.baseUrl}/settings/mcp-servers`);
   const globalDocs = page.getByTestId("mcp-server-row").filter({ hasText: "mcp-docs" });

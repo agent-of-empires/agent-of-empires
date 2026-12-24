@@ -2,20 +2,29 @@
 //! dispatch that applies a requested value.
 
 use super::commands::{ModeConfirmation, ModeFailure};
+use crate::acp::establishment::NativeRequestContext;
+use crate::acp::event_sender::EventSender;
+use crate::acp::protocol::AcpOriginalRequestResult;
 use crate::acp::state::{
     ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor, Event, ModeInfo,
     MODEL_CONFIG_CATEGORY,
 };
 use agent_client_protocol::v1::schema::{
     SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionModeState,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionModeState,
     SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::Agent;
 use std::collections::BTreeMap;
-use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+use super::connection::ConnectionState;
+use super::errors::{acp_internal_error, public_error_message};
+use super::session_identity::{
+    ordered_native_request, prepare_native_request, OrderedRequestResult,
+};
+use std::sync::Arc;
 
 /// `None` when the response carried no options, so cached selectors persist.
 /// An empty list is a real replacement and must propagate (#1403).
@@ -112,51 +121,109 @@ pub(super) fn config_option_failure_event(
     }
 }
 
-/// The adapter answers with the full option list but sends no follow-up
-/// notification, so the response itself is re-emitted. Runs detached so the
-/// command loop never blocks.
+/// The adapter's response supplies the option list. SDK-owned application
+/// custody lasts through the ordered result and publication of its events.
 pub(super) fn dispatch_set_config_option(
     connection: &ConnectionTo<Agent>,
-    acp_session_id: &SessionId,
-    config_id: String,
-    value: String,
+    state: &Arc<ConnectionState>,
+    request: SetSessionConfigOptionRequest,
     purpose: ConfigOptionDispatchPurpose,
-    event_tx: mpsc::Sender<Event>,
+    event_tx: EventSender,
+    context: Option<NativeRequestContext>,
     confirmed: Option<ModeConfirmation>,
 ) {
+    let config_id = request.config_id.0.to_string();
+    let value = request
+        .value
+        .as_value_id()
+        .expect("select config request")
+        .0
+        .to_string();
     info!(
         target: "acp.protocol",
         "sending session/set_config_option {config_id}={value}"
     );
-    let sent = connection.send_request(SetSessionConfigOptionRequest::new(
-        acp_session_id.clone(),
-        SessionConfigId::new(config_id.clone()),
-        SessionConfigValueId::new(value.clone()),
-    ));
-    tokio::spawn(async move {
-        let result = sent.block_task().await;
-        if let Some(confirmed) = confirmed {
-            let _ = confirmed.send(
-                result
-                    .as_ref()
-                    .map(|_| ())
-                    .map_err(ModeFailure::from_response_error),
-            );
-        }
-        let result = result.map_err(|e| e.to_string());
-        let events = match result {
-            Ok(resp) => config_option_success_events(resp.config_options, value, purpose),
-            Err(reason) => {
-                warn!(target: "acp.protocol", "session/set_config_option failed: {reason}");
-                vec![config_option_failure_event(
-                    config_id, value, reason, purpose,
-                )]
+    let native = state.control.get().is_some();
+    let sender = if native {
+        event_tx.with_context(context.clone().map(Arc::new))
+    } else {
+        event_tx
+    };
+    let request = state
+        .admit(|| prepare_native_request(connection, state, context, request))
+        .and_then(|request| request);
+    let refused = request.is_err();
+    let publish = async move {
+        let (request, _outcome) = match request {
+            Ok((request, outcome)) => (Ok(request), Some(outcome)),
+            Err(error) => (Err(error), None),
+        };
+        let result = match request {
+            Ok(request) => request.wait().await,
+            Err(error) => {
+                OrderedRequestResult::Refused(acp_internal_error(format!("NotIssued: {error}")))
             }
         };
+        confirm_mode(confirmed, &result);
+        let (sender, events) = match result {
+            OrderedRequestResult::Correlated(Ok(response)) => (
+                sender.with_outcome(AcpOriginalRequestResult::Succeeded),
+                config_option_success_events(response.config_options, value, purpose),
+            ),
+            OrderedRequestResult::Correlated(Err(error)) => (
+                sender.with_outcome(AcpOriginalRequestResult::Failed),
+                vec![config_option_failure_event(
+                    config_id,
+                    value,
+                    public_error_message(&error),
+                    purpose,
+                )],
+            ),
+            OrderedRequestResult::Refused(error) => (
+                sender.historical(),
+                vec![config_option_failure_event(
+                    config_id,
+                    value,
+                    public_error_message(&error),
+                    purpose,
+                )],
+            ),
+            OrderedRequestResult::Unavailable(_) | OrderedRequestResult::Abandoned => (
+                sender.historical(),
+                vec![config_option_failure_event(
+                    config_id,
+                    value,
+                    "Config response was not observed".into(),
+                    purpose,
+                )],
+            ),
+        };
         for event in events {
-            let _ = event_tx.send(event).await;
+            let _ = sender.send(event).await;
         }
-    });
+        Ok(())
+    };
+    if refused {
+        tokio::spawn(async move {
+            let _ = publish.await;
+        });
+    } else if let Err(error) = connection.spawn(publish) {
+        warn!(target: "acp.protocol", %error, "config response task could not be admitted");
+    }
+}
+
+fn confirm_mode<T>(confirmed: Option<ModeConfirmation>, result: &OrderedRequestResult<T>) {
+    if let Some(confirmed) = confirmed {
+        let _ = confirmed.send(match result {
+            OrderedRequestResult::Correlated(Ok(_)) => Ok(()),
+            OrderedRequestResult::Correlated(Err(error)) => {
+                Err(ModeFailure::from_response_error(error))
+            }
+            OrderedRequestResult::Refused(_)
+            | OrderedRequestResult::Unavailable(_)
+            | OrderedRequestResult::Abandoned => Err(ModeFailure::Lost),
+        });
+    }
 }
 
 /// Best-effort application of a configured default. A value the agent no
@@ -164,39 +231,39 @@ pub(super) fn dispatch_set_config_option(
 /// Returns the agent's option list, or the rejection reason.
 pub(super) async fn apply_config_default(
     connection: &ConnectionTo<Agent>,
-    event_tx: &mpsc::Sender<Event>,
-    session_id: SessionId,
-    config_id: SessionConfigId,
-    value: &str,
+    state: &Arc<ConnectionState>,
+    event_tx: &EventSender,
+    request: SetSessionConfigOptionRequest,
     session_label: &str,
+    context: Option<NativeRequestContext>,
 ) -> Result<Vec<SessionConfigOption>, String> {
     info!(
         target: "acp.protocol",
         session = %session_label,
-        config_id = %config_id.0,
-        value,
+        config_id = %request.config_id.0,
+        value = ?request.value,
         "applying structured view default"
     );
-    let request = SetSessionConfigOptionRequest::new(
-        session_id,
-        config_id,
-        SessionConfigValueId::new(value.to_string()),
-    );
-    match connection.send_request(request).block_task().await {
-        Ok(resp) => {
+    let sender = if state.control.get().is_some() {
+        event_tx.with_context(context.clone().map(Arc::new))
+    } else {
+        event_tx.clone()
+    };
+    let request = ordered_native_request(connection, state, context, request)
+        .map_err(|_| "ACP connection unavailable".to_string())?;
+    match request.wait().await {
+        OrderedRequestResult::Correlated(Ok(resp)) => {
             if let Some(event) = config_options_event(Some(resp.config_options.clone())) {
-                let _ = event_tx.send(event).await;
+                let _ = sender.send(event).await;
             }
             Ok(resp.config_options)
         }
-        Err(e) => {
-            warn!(
-                target: "acp.protocol",
-                session = %session_label,
-                "structured view default failed: {e}"
-            );
-            Err(e.to_string())
+        OrderedRequestResult::Correlated(Err(error)) | OrderedRequestResult::Refused(error) => {
+            warn!(target: "acp.protocol", session = %session_label, ?error, "structured view default failed");
+            Err(public_error_message(&error))
         }
+        OrderedRequestResult::Unavailable(_) => Err("ACP connection unavailable".into()),
+        OrderedRequestResult::Abandoned => Err("Config response was not observed".into()),
     }
 }
 
@@ -362,13 +429,14 @@ fn resolve_mode_set_target<'a>(
 
 pub(super) fn dispatch_set_mode(
     connection: &ConnectionTo<Agent>,
-    acp_session_id: &SessionId,
-    mode_id: String,
+    state: &Arc<ConnectionState>,
+    request: SetSessionModeRequest,
     channels: &SessionChannels,
-    event_tx: mpsc::Sender<Event>,
-    while_prompting: bool,
+    event_tx: EventSender,
+    (while_prompting, context): (bool, Option<NativeRequestContext>),
     confirmed: Option<ModeConfirmation>,
 ) {
+    let mode_id = request.mode_id.0.to_string();
     let target = resolve_mode_set_target(
         &mode_id,
         &channels.available_mode_ids,
@@ -386,11 +454,15 @@ pub(super) fn dispatch_set_mode(
     if let ModeSetTarget::ConfigOption(config_id) = target {
         dispatch_set_config_option(
             connection,
-            acp_session_id,
-            config_id.to_string(),
-            mode_id,
+            state,
+            SetSessionConfigOptionRequest::new(
+                request.session_id,
+                SessionConfigId::new(config_id.to_string()),
+                SessionConfigValueId::new(mode_id),
+            ),
             ConfigOptionDispatchPurpose::Mode,
             event_tx,
+            context,
             confirmed,
         );
         return;
@@ -400,37 +472,120 @@ pub(super) fn dispatch_set_mode(
         while_prompting,
         "sending session/set_mode mode={mode_id}"
     );
-    let sent = connection.send_request(SetSessionModeRequest::new(
-        acp_session_id.clone(),
-        mode_id.clone(),
-    ));
-    tokio::spawn(async move {
-        let result = sent.block_task().await;
-        if let Some(confirmed) = confirmed {
-            let _ = confirmed.send(
-                result
-                    .as_ref()
-                    .map(|_| ())
-                    .map_err(ModeFailure::from_response_error),
-            );
-        }
-        let result = result.map_err(|e| e.to_string());
-        let event = match result {
-            Ok(_) => Event::CurrentModeChanged {
-                current_mode_id: mode_id,
-            },
-            Err(reason) => {
-                warn!(target: "acp.protocol", while_prompting, "session/set_mode failed: {reason}");
-                Event::ModeSwitchFailed { mode_id, reason }
+    let native = state.control.get().is_some();
+    let sender = if native {
+        event_tx.with_context(context.clone().map(Arc::new))
+    } else {
+        event_tx
+    };
+    let request = state
+        .admit(|| prepare_native_request(connection, state, context, request))
+        .and_then(|request| request);
+    let refused = request.is_err();
+    let publish = async move {
+        let (request, _outcome) = match request {
+            Ok((request, outcome)) => (Ok(request), Some(outcome)),
+            Err(error) => (Err(error), None),
+        };
+        let result = match request {
+            Ok(request) => request.wait().await,
+            Err(error) => {
+                OrderedRequestResult::Refused(acp_internal_error(format!("NotIssued: {error}")))
             }
         };
-        let _ = event_tx.send(event).await;
-    });
+        confirm_mode(confirmed, &result);
+        let (sender, event) = match result {
+            OrderedRequestResult::Correlated(Ok(_)) => (
+                sender.with_outcome(AcpOriginalRequestResult::Succeeded),
+                Event::CurrentModeChanged {
+                    current_mode_id: mode_id,
+                },
+            ),
+            OrderedRequestResult::Correlated(Err(error)) => (
+                sender.with_outcome(AcpOriginalRequestResult::Failed),
+                Event::ModeSwitchFailed {
+                    mode_id,
+                    reason: public_error_message(&error),
+                },
+            ),
+            OrderedRequestResult::Refused(error) => (
+                sender.historical(),
+                Event::ModeSwitchFailed {
+                    mode_id,
+                    reason: public_error_message(&error),
+                },
+            ),
+            OrderedRequestResult::Unavailable(_) | OrderedRequestResult::Abandoned => (
+                sender.historical(),
+                Event::ModeSwitchFailed {
+                    mode_id,
+                    reason: "Mode response was not observed".into(),
+                },
+            ),
+        };
+        let _ = sender.send(event).await;
+        Ok(())
+    };
+    if refused {
+        tokio::spawn(async move {
+            let _ = publish.await;
+        });
+    } else if let Err(error) = connection.spawn(publish) {
+        warn!(target: "acp.protocol", %error, "mode response task could not be admitted");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3403: `ModelConfig` maps explicitly, without the unknown-variant warning.
+    #[test]
+    fn model_config_options() {
+        use agent_client_protocol::v1::schema::SessionConfigSelectOption;
+        let logs = crate::session::test_support::LogCapture::start();
+        let mapped = map_acp_config_option(
+            SessionConfigOption::select(
+                "reasoning-effort",
+                "Reasoning effort",
+                "high",
+                vec![SessionConfigSelectOption::new("high", "High")],
+            )
+            .category(SessionConfigOptionCategory::ModelConfig),
+        )
+        .unwrap();
+        assert_eq!(
+            mapped.category,
+            ConfigOptionCategory::Other("model_config".to_string())
+        );
+        assert!(!logs
+            .contents()
+            .contains("unknown SessionConfigOptionCategory"));
+
+        {
+            use agent_client_protocol::v1::schema::SessionConfigSelectOption;
+            let options = [SessionConfigOption::select(
+                "model",
+                "Model",
+                "claude-opus-5",
+                vec![
+                    SessionConfigSelectOption::new("claude-opus-5", "Opus"),
+                    SessionConfigSelectOption::new("claude-sonnet-5", "Sonnet"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::Model)];
+            let option = model_option(&options).unwrap();
+            assert_eq!(option.id, "model");
+            for (pick, want) in [
+                ("claude-opus-5", true),
+                ("opus", true),
+                ("sonnet", false),
+                ("claude-sonnet-5", false),
+            ] {
+                assert_eq!(option.is_current(pick), want, "{pick}");
+            }
+        }
+    }
 
     #[test]
     fn resolve_mode_set_target_cases() {

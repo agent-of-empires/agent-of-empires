@@ -128,6 +128,24 @@ pub struct WsHandle {
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 impl WsHandle {
+    /// Keeps the frame channel open until shutdown without yielding a frame.
+    #[cfg(any(test, debug_assertions))]
+    pub fn for_test() -> Self {
+        let (tx, rx) = mpsc::channel(1);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let token = shutdown.clone();
+        let task = tokio::spawn(async move {
+            token.cancelled().await;
+            drop(tx);
+        });
+        Self {
+            rx,
+            task,
+            _drop_guard: shutdown.clone().drop_guard(),
+            shutdown,
+        }
+    }
+
     /// A handle fed by the test, with no socket behind it.
     #[cfg(any(test, debug_assertions))]
     pub fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {

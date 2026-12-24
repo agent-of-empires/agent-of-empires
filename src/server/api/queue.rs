@@ -20,7 +20,7 @@ use super::acp::validate_attachments;
 use super::read_only_block;
 use crate::acp::dispatch::PromptReceipt;
 use crate::acp::protocol::PromptAttachmentUpload;
-use crate::daemon::{ApiErrorCode, PromptAttachmentRef};
+use crate::daemon::ApiErrorCode;
 use crate::server::api::sessions::cityhall_block_non_structured;
 use crate::server::session_service::{
     EditQueuedOutcome, PromptAdmission, QueuePersistFailed, QueueRoom, QueueSender, QueuedRemoval,
@@ -227,18 +227,30 @@ pub(super) async fn buffer_and_enqueue(
     ) {
         return Err(refusal);
     }
-    let drop_blobs = || {
-        state
-            .acp_event_store
-            .delete_pending_attachments_for_ref(id, prompt_id)
-    };
-    // Discard a previous attempt's orphaned bytes before buffering this new row.
-    drop_blobs();
-    if !blobs.is_empty() {
-        let incoming: u64 = blobs.iter().map(|b| b.data.len() as u64).sum();
-        let session_total = state.acp_event_store.pending_attachment_bytes(id);
-        let projected = session_total + incoming;
-        if projected > MAX_QUEUED_ATTACHMENT_BYTES_PER_SESSION {
+    if !blobs.is_empty()
+        && state.instances.read().await.iter().any(|inst| {
+            inst.id == id
+                && inst.queued_prompts.iter().any(|row| {
+                    row.id == prompt_id
+                        && row
+                            .attachments
+                            .iter()
+                            .any(|r| blobs.iter().any(|blob| blob.id == r.id))
+                })
+        })
+    {
+        // Even a referenced ID whose bytes have expired cannot be reused.
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, QUEUE_SAVE_FAILED.into()));
+    }
+    let store = &state.acp_event_store;
+    match store.stage_pending_attachments(
+        id,
+        prompt_id,
+        blobs,
+        MAX_QUEUED_ATTACHMENT_BYTES_PER_SESSION,
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!(
@@ -247,38 +259,22 @@ pub(super) async fn buffer_and_enqueue(
                 ),
             ));
         }
-    }
-
-    let refs: Vec<PromptAttachmentRef> = blobs
-        .iter()
-        .map(|b| PromptAttachmentRef {
-            id: b.id.clone(),
-            kind: b.kind,
-            mime_type: b.mime_type.clone(),
-            name: b.name.clone(),
-            size: b.data.len() as u64,
-        })
-        .collect();
-    for blob in blobs {
-        if !state
-            .acp_event_store
-            .record_pending_attachment(id, prompt_id, blob)
-        {
-            drop_blobs();
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                QUEUE_SAVE_FAILED.to_string(),
-            ));
+        Err(error) => {
+            tracing::warn!(session = %id, %prompt_id, %error, "could not stage queued attachments");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, QUEUE_SAVE_FAILED.into()));
         }
     }
 
+    let discard_staged = || {
+        store.clean_pending_attachments(id, prompt_id, blobs.iter().map(|b| b.id.as_str()), false);
+    };
     let entry = state
         .session_service
         .enqueue_prompt_durably(
             id,
             prompt_id.to_string(),
             text,
-            refs,
+            blobs.iter().map(|blob| blob.to_ref()).collect(),
             origin_device,
             QueueSender {
                 plugin: origin_plugin,
@@ -289,14 +285,25 @@ pub(super) async fn buffer_and_enqueue(
         )
         .await;
     match entry {
-        Ok(Some(entry)) => Ok(entry),
+        Ok(Some(entry)) => {
+            store.clean_pending_attachments(
+                id,
+                prompt_id,
+                entry.attachments.iter().map(|r| r.id.as_str()),
+                true,
+            );
+            Ok(entry)
+        }
         // Session vanished between the existence check and the enqueue.
         Ok(None) => {
-            drop_blobs();
+            discard_staged();
             Err((StatusCode::NOT_FOUND, "session not found".to_string()))
         }
-        Err(_) => {
-            drop_blobs();
+        Err(error) => {
+            // An unconfirmed write may have published the staged IDs.
+            if matches!(error, QueuePersistFailed::RolledBack) {
+                discard_staged();
+            }
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 QUEUE_SAVE_FAILED.to_string(),
@@ -1002,61 +1009,74 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_re_post_of_a_delivered_id_queues_nothing() {
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let mut inst = Instance::new("queue-redeliver", "/tmp/aoe-5730-redeliver");
-        inst.id = "sess-5730".to_string();
-        inst.view = crate::session::View::Structured;
-        inst.status = crate::session::Status::Idle;
-        let id = inst.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        crate::server::test_support::seed_native_rows_for_test(&state).await;
-        let service = state.session_service.clone();
-        let commands = service
-            .acp_supervisor
-            .test_insert_worker_cmd_recording(&id)
-            .await;
-        let _live = crate::acp::supervisor::test_support::save_agent_record(&id, "claude", true);
-        service.acp_supervisor.test_publish_worker_attached(&id);
-        let post = || async {
-            queue_enqueue(
-                State(Arc::clone(&state)),
-                Path(id.clone()),
-                axum::http::HeaderMap::new(),
-                Ok(Json(EnqueueRequest {
-                    id: "q1".to_string(),
-                    text: "follow-up".to_string(),
-                    origin_device: None,
-                    attachments: Vec::new(),
-                })),
-            )
-            .await
-            .into_response()
-        };
+        crate::server::managed::with_managed(|scope| {
+            Box::pin(async move {
+                let mut live = crate::server::test_support::managed_control_session(
+                    scope,
+                    "queue-redeliver",
+                    "claude",
+                    None,
+                )
+                .await;
+                let id = live.id().to_owned();
+                let state = live.state.clone();
+                let service = state.session_service.clone();
+                let post = || async {
+                    queue_enqueue(
+                        State(Arc::clone(&state)),
+                        Path(id.clone()),
+                        axum::http::HeaderMap::new(),
+                        Ok(Json(EnqueueRequest {
+                            id: "q1".to_string(),
+                            text: "follow-up".to_string(),
+                            origin_device: None,
+                            attachments: Vec::new(),
+                        })),
+                    )
+                    .await
+                    .into_response()
+                };
 
-        assert_eq!(post().await.status(), StatusCode::OK);
-        service.drain_queued_prompts_once(&id).await;
-        assert!(service.queued_prompts_snapshot(&id).await.is_empty());
-        service.acp_supervisor.test_flush_worker_commands(&id).await;
-        let delivered = commands.lock().unwrap().len();
-        assert_eq!(delivered, 1, "the drain delivered the prompt once");
+                assert_eq!(post().await.status(), StatusCode::OK);
+                service.drain_queued_prompts_once(&id).await;
+                assert!(service.queued_prompts_snapshot(&id).await.is_empty());
+                let request = live.next_prompt().await;
+                assert_eq!(request["params"]["prompt"][0]["text"], "follow-up");
+                live.finish_prompt(&request, None).await;
+                let delivered = live
+                    .native
+                    .requests()
+                    .iter()
+                    .filter(|method| method.as_str() == "session/prompt")
+                    .count();
+                assert_eq!(delivered, 1);
 
-        let removed = queue_remove(
-            State(state.clone()),
-            Path((id.clone(), "q1".into())),
-            Query(RemoveQuery { removal: None }),
-        )
+                let removed = queue_remove(
+                    State(state.clone()),
+                    Path((id.clone(), "q1".into())),
+                    Query(RemoveQuery { removal: None }),
+                )
+                .await;
+                assert_eq!(removed.into_response().status(), StatusCode::NOT_FOUND);
+                let response = post().await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["delivered"], true);
+                assert!(service.queued_prompts_snapshot(&id).await.is_empty());
+                service.drain_queued_prompts_once(&id).await;
+                assert_eq!(
+                    live.native
+                        .requests()
+                        .iter()
+                        .filter(|method| method.as_str() == "session/prompt")
+                        .count(),
+                    delivered
+                );
+            })
+        })
         .await;
-        assert_eq!(removed.into_response().status(), StatusCode::NOT_FOUND);
-        let response = post().await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["delivered"], true);
-        assert!(service.queued_prompts_snapshot(&id).await.is_empty());
-        service.drain_queued_prompts_once(&id).await;
-        service.acp_supervisor.test_flush_worker_commands(&id).await;
-        assert_eq!(commands.lock().unwrap().len(), delivered);
     }
 }

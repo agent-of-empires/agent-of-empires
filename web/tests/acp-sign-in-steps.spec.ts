@@ -64,17 +64,24 @@ test("a message the signed-out Agent refuses opens the steps once, and typing go
   });
   await openStructuredSession(page, mock);
   const steps = page.getByRole("dialog", { name: "Claude Code isn't signed in" });
+  const signedOut = page.getByRole("button", { name: "Not logged in" });
   const composer = page.locator("[data-session-composer] textarea");
+  await expect(signedOut).toBeVisible();
   await composer.fill("next");
   await expect(steps).toHaveCount(0);
 
-  // The Daemon ends the turn with a startup error, then restarts the Agent, which clears that error.
+  mock.setNativeState({ ready: false });
   mock.pushEvents([
     { AgentStartupError: { message: "ACP connection failed: Authentication required" } },
     { AuthStatusUpdated: { status: null } },
-    status,
-    { AcpSessionAssigned: { acp_session_id: "acp-1" } },
   ]);
+  await expect(signedOut).toHaveCount(0);
+  mock.pushEvents([{ AcpSessionAssigned: { acp_session_id: "acp-1" } }, status]);
+  await expect(signedOut).toBeVisible();
+  await expect(steps).toHaveCount(0);
+
+  // The current recovery receipt, not the retained session id, clears the startup error.
+  mock.setNativeState({ ready: true });
   await expect(steps.getByTestId("sign-in-command")).toHaveText("claude auth login");
   await expect(composer).toBeFocused();
   await page.keyboard.type(" one");
@@ -85,6 +92,7 @@ test("a message the signed-out Agent refuses opens the steps once, and typing go
   mock.pushEvents([{ SessionNotice: { severity: "info", title: "Still here", description: null } }]);
   await expect(page.getByText("Still here").first()).toBeVisible();
   await expect(steps).toHaveCount(0);
+  expect(mock.promptBodies).toEqual([]);
 });
 
 for (const [server, about] of [

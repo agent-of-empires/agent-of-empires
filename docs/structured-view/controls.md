@@ -34,6 +34,8 @@ destructive_require_double_confirm = true
 
 The card clears as soon as your decision is accepted, and resolving one that already settled (a concurrent decision, or the watchdog) clears it quietly instead of erroring. An expired approval sends the agent a structured cancellation, so it usually asks again.
 
+During initialization you can answer a live request even before the composer is ready. This does not enable other controls. Stopping, replacing or disconnecting the agent revokes that request.
+
 On a phone, a pending approval, plan or question also shows in a bar just above the composer, which stays while the composer is folded away. A new request never opens anything by itself. **Answer** opens a sheet on the oldest request, with the same buttons as its card (a destructive one keeps its hold), and its arrows step through the rest. **Show in chat**, Escape or a swipe down folds the sheet back to the bar and keeps what you had typed; Show in chat also scrolls to the request's card. On a plan, **Keep planning** declines it and puts the cursor in the composer for your reply.
 
 Some agents put a **question** in the permission options rather than an allow/deny vocabulary (pi's `ask_user_question` sends one `allow_once` option per answer). The daemon spots that (every option carries the same kind, so there is no allow/deny meaning to read) and renders the labels as one button each. **Dismiss** cancels the request rather than answering it, so the agent is never handed an answer you did not pick, and a destructive tool keeps its hold-to-confirm on every answer that would run it. Lists mixing kinds stay on the Allow / Always / Deny buttons.
@@ -78,3 +80,7 @@ When the Agent reports it isn't signed in, the composer footer shows **Not logge
 ## Session persistence
 
 Workers and transcripts outlive an `aoe serve` restart, a closed laptop, and a reconnect: in-flight turns continue and the next daemon reattaches. To actually terminate a worker, use `aoe acp stop <session>` (graceful) or `aoe acp kill` (force). For agents that support session restoration (Claude today) the model keeps its context across restarts too, so a follow-up like "what did we just decide?" still works. The mechanics are in [Structured View Internals](../development/internals/structured-view.md#worker-lifecycle).
+
+If a provider cannot load the selected conversation, reconnecting does not authorize replacing it. AoE keeps the transcript. When the outcome of an interrupted turn is unknown, it holds automatic retries rather than risk sending the prompt twice.
+
+Use `/clear` only to start a new conversation deliberately. Let pending decisions and configuration changes settle first. A timeout does not cancel a reset already sent to the agent. Check the session before trying again.

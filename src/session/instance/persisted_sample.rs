@@ -296,6 +296,7 @@ pub(crate) fn instance() -> Value {
         "agent_provider": "anthropic",
         "acp_effort": "high",
         "acp_model_config": {"k": "v"},
+        "acp_establishment": {"state": "applied", "attempt_id": "00000000-0000-4000-8000-000000000001"},
         "acp_session_id": "acp",
         "import_pending": true,
         "fork_pending": "parent",
