@@ -53,6 +53,16 @@ const MAX_MATCHES = 500;
 /** The filter per Session for this page load, kept like the open folders when a phone switches views. */
 const filterBySession = new Map<string, string>();
 
+/** Whether `path`'s row may still appear: a folder on its way down is open and loading. */
+function mayStillList(path: string, rows: TreeRow[], status: (dir: string) => string | null) {
+  const dirs = path.split("/").slice(0, -1);
+  for (let depth = 0; ; depth++) {
+    if (status(dirs.slice(0, depth).join("/")) === "loading") return true;
+    const next = dirs.slice(0, depth + 1).join("/");
+    if (depth === dirs.length || !rows.some((r) => r.path === next && r.expanded)) return false;
+  }
+}
+
 /** The session's project tree: browse it, open files in the main area, and manage entries. */
 export function FilesPane({ sessionId, ...props }: Props) {
   if (!sessionId) {
@@ -112,13 +122,10 @@ function ProjectTree({
       return;
     }
     const row = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(focusPath)}"]`);
-    const parent = parentOf(focusPath);
-    const listing =
-      root === "loading" || (rows.some((r) => r.path === parent && r.expanded) && status(parent) === "loading");
-    if (!row && listing) return;
+    if (!row && mayStillList(focusPath, rows, status)) return;
     (row ?? filterRef.current)?.focus();
     onFocused?.();
-  }, [focusPath, onFocused, root, rows, status]);
+  }, [focusPath, onFocused, rows, status]);
 
   const query = filter.trim().toLowerCase();
   const matches: TreeRow[] = useMemo(() => {

@@ -201,6 +201,32 @@ describe("FilesPane", () => {
     expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Filter files" }));
   });
 
+  it("waits for every open folder above the row, not only its parent", async () => {
+    const tree: Record<string, api.DirEntry[]> = {
+      "": [{ name: "src", kind: "dir" }],
+      src: [{ name: "lib", kind: "dir" }],
+      "src/lib": [{ name: "x.ts", kind: "file" }],
+    };
+    vi.mocked(api.listSessionDir).mockImplementation(async (_id, path) => listing(tree[path] ?? []));
+    const { unmount } = render(<FilesPane sessionId="s11" onOpenFile={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    fireEvent.click(await screen.findByRole("button", { name: "lib" }));
+    await screen.findByRole("button", { name: "x.ts" });
+    unmount();
+
+    // Remounted, as a reopened sheet is: the root lists first while `src` is still on its way.
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    let src!: () => void;
+    vi.mocked(api.listSessionDir).mockImplementation((id, path) =>
+      path === "src" ? new Promise((r) => (src = () => r(base(id, path) as never))) : base(id, path),
+    );
+    render(<FilesPane sessionId="s11" onOpenFile={vi.fn()} focusPath="src/lib/x.ts" />);
+    await screen.findByRole("button", { name: "src" });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => src());
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "x.ts" })));
+  });
+
   it("shows the Daemon's refusal and keeps the unsaved edits", async () => {
     editingOn();
     const error = vi.fn();
