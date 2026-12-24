@@ -1668,8 +1668,7 @@ fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
         if let (Some(prev_tool), Some(inc_tool)) = (prev.tool.as_ref(), incoming.tool.as_ref()) {
             // A synthesized start has neither the name nor the start time.
             let mut inc_tool = inc_tool.clone();
-            let placeholder = inc_tool.name == PLACEHOLDER_TOOL_NAME;
-            if placeholder {
+            if inc_tool.name == PLACEHOLDER_TOOL_NAME {
                 inc_tool.name.clear();
                 inc_tool.started_at = prev_tool.started_at;
             }

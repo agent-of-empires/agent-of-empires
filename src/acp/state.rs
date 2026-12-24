@@ -1201,7 +1201,7 @@ pub enum Event {
         /// A header the agent profile builds once the call's input arrives.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_presentation: Option<ToolPresentation>,
-        /// A repeated `tool_call` for a call already completed, which must not start it again.
+        /// Set when a completed call's repeated `tool_call` marks its output as a placeholder.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_redacted: Option<bool>,
     },
