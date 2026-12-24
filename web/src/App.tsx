@@ -2169,7 +2169,7 @@ function AppContent({
     // Back returns to the Files sheet the file was opened from, whose row then takes focus.
     if (selectedFile?.fromTree && sheetClosedFor.current === selectedTreePath) setDockCollapsed("right", false);
     sheetClosedFor.current = null;
-    setTreeFocusPath(selectedTreePath);
+    setTreeFocusPath(selectedFile?.fromTree ? selectedTreePath : null);
     setSelectedFile(null);
   }, [selectedFile, selectedTreePath, setDockCollapsed]);
 
