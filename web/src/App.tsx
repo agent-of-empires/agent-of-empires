@@ -2070,7 +2070,7 @@ function AppContent({
         setTreeFocusPath(null);
         revealMain();
       } else if (!openInMain({ path, cited: true, external: true, fromTree: true })) return;
-      if (closesSheet) sheetClosedFor.current = path;
+      sheetClosedFor.current = closesSheet ? path : null;
     },
     [
       openInMain,
