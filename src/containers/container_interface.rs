@@ -201,6 +201,9 @@ pub struct ProviderBinding {
     pub delivered: DeliveredEnv,
     /// Whether one of those values comes from the host, which the label holds by name only.
     pub inherits: bool,
+    /// What this build delivers for every variable and mount path the selection policy can
+    /// apply, compared in memory with a container of the same policy.
+    pub policy: PolicyInputs,
 }
 
 /// Values compared in memory only; `Debug` shows the keys.
@@ -213,6 +216,32 @@ impl std::fmt::Debug for DeliveredEnv {
             .entries(self.0.iter().map(|(key, _)| key))
             .finish()
     }
+}
+
+/// A build's final value for each variable (`None`: not set) and its final bind for each
+/// container path (`None`: nothing bound there, else the canonical host file and the
+/// read-only flag). Compared in memory only; `Debug` shows the keys and paths.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PolicyInputs {
+    pub env: Vec<(String, Option<String>)>,
+    pub mounts: Vec<(String, Option<(String, bool)>)>,
+}
+
+impl std::fmt::Debug for PolicyInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.env.iter().map(|(key, _)| key))
+            .entries(self.mounts.iter().map(|(path, _)| path))
+            .finish()
+    }
+}
+
+/// The file a bind reads, however its source is spelled.
+pub(crate) fn canonical_source(host_path: &str) -> String {
+    std::fs::canonicalize(host_path).map_or_else(
+        |_| host_path.to_string(),
+        |p| p.to_string_lossy().into_owned(),
+    )
 }
 
 impl ProviderBinding {
@@ -231,34 +260,66 @@ impl ProviderBinding {
         Self::parts(&self.label).1 == applied || self.accepted.as_deref() == Some(declared)
     }
 
-    /// Whether a container labelled `label` may serve this selection: [`Self::accepts`], with
-    /// values compared in memory where the label cannot tell. `inspect_env`, the container's
-    /// `KEY=value` environment, must hold every value this build delivers for the provider's
-    /// keys when the container applies the same keys and mounts under another applied digest
-    /// (a literal where this build forwards a host value, or the reverse), and on a switch
-    /// when the applied digest matches but holds a host value, which it names only. `None`
-    /// replaces it; nothing is inspected otherwise.
+    /// Whether a container labelled `label` may serve this selection: [`Self::accepts`], else
+    /// what the container was created with, read from the runtime and compared in memory.
+    ///
+    /// - Under the same selection policy, the container could only have received what that
+    ///   policy can apply, so every such variable and mount path must hold what this build
+    ///   delivers, `None` included ([`Self::policy`]). Which entries count as the provider's
+    ///   does not matter: a provider value that wins over an equal or different hook value
+    ///   reaches the container the same.
+    /// - Under another policy, the container must apply the same variable names and mounts
+    ///   (the `keys` digest) and hold every value this build delivers for them.
+    /// - An accepted label that names a host value on a switch is compared as above.
+    ///
+    /// `inspect_env` returns the container's `KEY=value` environment, `None` where the
+    /// runtime does not report it (Apple Container), which replaces the container;
+    /// `inspect_binds` its bind mounts. Nothing is read when the label alone decides.
     pub fn reuses<E>(
         &self,
         label: &str,
         inspect_env: impl FnOnce() -> Result<Option<Vec<String>>, E>,
+        inspect_binds: impl FnOnce() -> Result<Vec<VolumeMount>, E>,
     ) -> Result<bool, E> {
-        if self.accepts(label) {
-            if self.accepted.is_some() || !self.inherits {
-                return Ok(true);
-            }
-        } else {
-            let keys = Self::parts(label).2;
-            if keys.is_none() || keys != Self::parts(&self.label).2 {
-                return Ok(false);
-            }
+        let accepts = self.accepts(label);
+        if accepts && (self.accepted.is_some() || !self.inherits) {
+            return Ok(true);
         }
-        Ok(inspect_env()?.is_some_and(|env| {
-            self.delivered.0.iter().all(|(key, value)| {
-                env.iter()
-                    .find_map(|entry| entry.strip_prefix(key.as_str())?.strip_prefix('='))
-                    == Some(value.as_str())
-            })
+        let (declared, _, keys) = Self::parts(label);
+        let (own_declared, _, own_keys) = Self::parts(&self.label);
+        let same_policy = declared == own_declared;
+        if !accepts && !same_policy && (keys.is_none() || keys != own_keys) {
+            return Ok(false);
+        }
+        let Some(env) = inspect_env()? else {
+            return Ok(false);
+        };
+        let value = |key: &str| {
+            env.iter()
+                .find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
+        };
+        if !same_policy {
+            return Ok(self
+                .delivered
+                .0
+                .iter()
+                .all(|(key, delivered)| value(key) == Some(delivered.as_str())));
+        }
+        if !self
+            .policy
+            .env
+            .iter()
+            .all(|(key, delivered)| value(key) == delivered.as_deref())
+        {
+            return Ok(false);
+        }
+        let binds = inspect_binds()?;
+        Ok(self.policy.mounts.iter().all(|(path, delivered)| {
+            let bound = binds
+                .iter()
+                .find(|bind| &bind.container_path == path)
+                .map(|bind| (canonical_source(&bind.host_path), bind.read_only));
+            bound.as_ref() == delivered.as_ref()
         }))
     }
 }

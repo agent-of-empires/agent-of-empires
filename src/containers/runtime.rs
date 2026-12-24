@@ -836,7 +836,15 @@ impl ContainerRuntime {
             return Ok(Some(true));
         };
         binding
-            .reuses(&label, || self.inspect_container_env(name))
+            .reuses(
+                &label,
+                || self.inspect_container_env(name),
+                || {
+                    Ok(self
+                        .inspect_container(name)?
+                        .map_or_else(Vec::new, |inspected| inspected.bind_mounts))
+                },
+            )
             .map(Some)
     }
 

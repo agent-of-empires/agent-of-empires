@@ -2964,6 +2964,9 @@ struct ProviderInputs {
     common: Vec<EnvEntry>,
     mounts: Vec<VolumeMount>,
     declared: String,
+    /// The variables and container paths the selection policy can apply.
+    policy_keys: std::collections::BTreeSet<String>,
+    policy_paths: std::collections::BTreeSet<String>,
     switch: bool,
 }
 
@@ -3006,11 +3009,33 @@ fn resolve_provider_inputs(
     .into_iter()
     .map(|(_, volume)| volume)
     .collect();
+    // The providers `declared_digest` covers, with what each can apply.
+    let picked = pick.and_then(|pick| providers.iter().find(|p| p.id == pick));
+    let policy: Vec<_> = match picked {
+        Some(picked) => vec![picked],
+        None => providers
+            .iter()
+            .filter(|p| p.active_when.is_some())
+            .collect(),
+    };
+    let routing = policy
+        .iter()
+        .filter(|_| picked.is_some())
+        .flat_map(|p| p.env.keys());
     ProviderInputs {
         environment: collect_environment(sandbox_config, sandbox_info, providers),
         common: collect_environment(sandbox_config, sandbox_info, &[]),
         mounts,
         declared: declared_digest(providers, pick),
+        policy_keys: routing
+            .chain(policy.iter().flat_map(|p| &p.forward))
+            .cloned()
+            .collect(),
+        policy_paths: policy
+            .iter()
+            .flat_map(|p| &p.mounts)
+            .map(|m| format!("{CONTAINER_HOME}/{}", m.container_path))
+            .collect(),
         switch,
     }
 }
@@ -3037,6 +3062,12 @@ impl ProviderInputs {
     ///   another applied digest (a literal routing flag where this build forwards the same
     ///   host value, or the reverse) is reused when its environment, read from the runtime
     ///   and compared in memory, holds every value this build delivers for those keys.
+    /// - Under the same `declared` digest, which keys count as the provider's may differ while
+    ///   the container gets the same: a hook value equal to a forward makes the forward apply
+    ///   nothing, another hook value makes it apply, and the forward reaches the container
+    ///   either way. A switch then compares what is delivered, not the label: every variable
+    ///   and mount path the policy can apply must hold in the container what this build
+    ///   delivers, absence included (`ProviderBinding::reuses`).
     /// - `declared` digests the selection policy: the picked provider's grants, else every
     ///   activation rule in declared order with the grants it selects (`active_when` key
     ///   names, forwarded names, mounts). A launch of the same agent also reuses a container
@@ -3054,6 +3085,7 @@ impl ProviderInputs {
     /// | `extra_volumes` and AoE-managed mounts | this label, where one replaces a provider mount |
     /// | the host file a provider mount resolves to | this label, by its canonical path, hashed |
     /// | forwarded and inherited host values | in memory on a switch or a value-only change; the label holds the key |
+    /// | every variable and mount the policy can apply, on a switch under the same policy whose label differs | in memory, two ways |
     /// | grant (the profile-resolved agent), pick, activation rules, runtime read-only support | this label |
     /// | agent tool, sandbox store generation, shared credential mounts | their own labels |
     /// | workspace mount | the project check before a launch |
@@ -3064,13 +3096,14 @@ impl ProviderInputs {
         provider_mounts: std::ops::Range<usize>,
         environment: &[EnvEntry],
     ) -> crate::containers::container_interface::ProviderBinding {
+        use crate::containers::container_interface::canonical_source;
         use std::collections::{BTreeMap, BTreeSet};
         let canonical = |v: &VolumeMount| {
-            let source = std::fs::canonicalize(&v.host_path).map_or_else(
-                |_| v.host_path.clone(),
-                |p| p.to_string_lossy().into_owned(),
-            );
-            (source, v.container_path.clone(), v.read_only)
+            (
+                canonical_source(&v.host_path),
+                v.container_path.clone(),
+                v.read_only,
+            )
         };
         let without: BTreeSet<_> = dedup_mounts(
             volumes[..provider_mounts.start]
@@ -3081,8 +3114,9 @@ impl ProviderInputs {
         .iter()
         .map(canonical)
         .collect();
+        let final_mounts = dedup_mounts(volumes.iter().cloned());
         // A mount counts by the file the runtime binds, however the declaration reaches it.
-        let applied_mounts: BTreeSet<_> = dedup_mounts(volumes.iter().cloned())
+        let applied_mounts: BTreeSet<_> = final_mounts
             .iter()
             .map(canonical)
             .filter(|mount| !without.contains(mount))
@@ -3090,9 +3124,11 @@ impl ProviderInputs {
         let added = &environment[self.environment.len()..];
         let common = dedup_env(self.common.iter().chain(added).cloned());
         let delivered: BTreeMap<_, _> = common.iter().map(|e| (e.key(), e.value())).collect();
-        let applied_env: Vec<_> = dedup_env(environment.iter().cloned())
-            .into_iter()
+        let final_env = dedup_env(environment.iter().cloned());
+        let applied_env: Vec<_> = final_env
+            .iter()
             .filter(|entry| delivered.get(entry.key()) != Some(&entry.value()))
+            .cloned()
             .collect();
         let digest = |env: &BTreeMap<&str, Option<&str>>| {
             if env.is_empty() && applied_mounts.is_empty() {
@@ -3126,6 +3162,21 @@ impl ProviderInputs {
             inherits: applied_env
                 .iter()
                 .any(|e| matches!(e, EnvEntry::Inherit { .. })),
+            policy: crate::containers::container_interface::PolicyInputs {
+                env: (self.policy_keys.iter())
+                    .map(|key| {
+                        let entry = final_env.iter().find(|e| e.key() == key);
+                        (key.clone(), entry.map(|e| e.value().to_string()))
+                    })
+                    .collect(),
+                mounts: (self.policy_paths.iter())
+                    .map(|path| {
+                        let bind = final_mounts.iter().find(|v| &v.container_path == path);
+                        let bind = bind.map(|v| (canonical_source(&v.host_path), v.read_only));
+                        (path.clone(), bind)
+                    })
+                    .collect(),
+            },
         }
     }
 }
@@ -9017,7 +9068,11 @@ volume_ignores = ["target", "node_modules"]
         assert!(!literal.accepts(&forwarded.label));
         for (value, reused) in [("1", true), ("2", false)] {
             let env = || Ok::<_, ()>(Some(vec![format!("AOE_TEST_KEY={value}")]));
-            assert_eq!(literal.reuses(&forwarded.label, env), Ok(reused), "{value}");
+            assert_eq!(
+                literal.reuses(&forwarded.label, env, || Err(())),
+                Ok(reused),
+                "{value}"
+            );
         }
         // Picked, `other` also writes its routing flags; without them it applies the same.
         let mut other = forwarding.clone();
@@ -9034,15 +9089,21 @@ volume_ignores = ["target", "node_modules"]
         for (value, reused) in [(Some("1"), true), (Some("2"), false), (None, false)] {
             let env = || Ok::<_, ()>(value.map(|value| vec![format!("AOE_TEST_KEY={value}")]));
             assert_eq!(
-                unrouted.reuses(&forwarded.label, env),
+                unrouted.reuses(&forwarded.label, env, || Err(())),
                 Ok(reused),
                 "{value:?}"
             );
         }
         let same_agent = binding(std::slice::from_ref(&other), Some("other"), false, home);
-        assert_eq!(same_agent.reuses(&forwarded.label, || Err(())), Ok(true));
+        assert_eq!(
+            same_agent.reuses(&forwarded.label, || Err(()), || Err(())),
+            Ok(true)
+        );
         let granted_nothing = binding(&[], None, true, home);
-        assert_eq!(granted_nothing.reuses(&nothing.label, || Err(())), Ok(true));
+        assert_eq!(
+            granted_nothing.reuses(&nothing.label, || Err(()), || Err(())),
+            Ok(true)
+        );
 
         // A switch compares the mounts a build applies now, not those declared; a launch of
         // the same agent under the same declaration keeps the container whether the file is
@@ -9101,6 +9162,47 @@ volume_ignores = ["target", "node_modules"]
                 );
             }
             std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+        }
+
+        // Under one policy, a forward the sandbox environment matches and a provider mount an
+        // `extra_volumes` bind of the same file shadows apply nothing, yet the container gets
+        // them. A switch then decides on what the container holds, absence included; the old
+        // code compared the `keys` digest and replaced it in the first row too.
+        let adc_path = format!("{CONTAINER_HOME}/{}", mounting.mounts[0].container_path);
+        let adc_file = adc.to_string_lossy().into_owned();
+        let matched = crate::session::config::SandboxConfig {
+            environment: vec!["AOE_TEST_KEY=1".to_string()],
+            extra_volumes: vec![format!("{adc_file}:{adc_path}:ro")],
+            ..Default::default()
+        };
+        let built = binding_in(
+            &matched,
+            std::slice::from_ref(&mounting),
+            Some("other"),
+            true,
+            home,
+        );
+        let target = binding(std::slice::from_ref(&mounting), Some("other"), true, home);
+        assert!(!target.accepts(&built.label));
+        let bound = vec![VolumeMount {
+            host_path: adc_file,
+            container_path: adc_path,
+            read_only: true,
+        }];
+        // (container's AOE_TEST_KEY, its binds, reused)
+        for (value, binds, reused) in [
+            (Some("1"), bound.clone(), true),
+            (Some("2"), bound.clone(), false),
+            (None, bound.clone(), false),
+            (Some("1"), Vec::new(), false),
+        ] {
+            let env = || Ok::<_, ()>(value.map(|value| vec![format!("AOE_TEST_KEY={value}")]));
+            let case = format!("{value:?} {}", binds.len());
+            assert_eq!(
+                target.reuses(&built.label, env, || Ok(binds)),
+                Ok(reused),
+                "{case}"
+            );
         }
 
         // The applied digest reads the container's final inputs: a forward the common

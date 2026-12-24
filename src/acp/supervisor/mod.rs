@@ -931,6 +931,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.lifecycle).current_lease(session_id)
     }
 
+    /// The session's lease and worker phase, read together, so a caller that gave its launch
+    /// guards up can tell whether another launch took the worker meanwhile.
+    pub fn worker_owner(&self, session_id: &str) -> (Option<Lease>, WorkerPhase) {
+        let lifecycle = lock_recover(&self.lifecycle);
+        (
+            lifecycle.current_lease(session_id),
+            lifecycle.phase(session_id),
+        )
+    }
+
     /// The running epoch, for a caller that must stop only that epoch.
     pub fn running_lease(&self, session_id: &str) -> Option<Lease> {
         lock_recover(&self.lifecycle)

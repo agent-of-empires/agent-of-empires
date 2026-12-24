@@ -27,8 +27,10 @@
 //!   hook is given). Anything else is dropped and overwritten when found.
 //!   The come-up consumes it; an already-running container attaches with it without
 //!   consuming it, and forwards that fresh resolution rather than an older row cache.
-//! - A come-up that has to mint again gates again, with the admission's agent and request
-//!   environment kept on the row ([`LaunchAdmission`]), before any destructive step.
+//! - A come-up gates the environment it comes up with again, consumed or minted, with the
+//!   admission's agent and request environment kept on the row ([`LaunchAdmission`]), before
+//!   any destructive step. So does a launch that resolves the hook before it discards its
+//!   container for its provider grants.
 //! - A restart resolves the hook first, before the title and lifecycle locks and before it
 //!   stops or discards anything, wanting [`RESTART_RESOLUTION_MARGIN`] of life left. Under the
 //!   locks it re-checks strictly and runs no hook.
@@ -950,7 +952,10 @@ impl Instance {
     /// mounts, routing or activation rules a plugin update has since changed while a build
     /// now applies something else. A container without the label predates it and is kept.
     /// A stale verdict is taken on the `before_start` environment a replacement comes up
-    /// with: `run_hook` resolves it into the session's slot, which that come-up consumes.
+    /// with: `run_hook` resolves it into the session's slot, which that come-up consumes, and
+    /// the admission's gate refuses it before anything is discarded. A switch under the same
+    /// selection policy decides on what the container holds, not on which entries count as
+    /// the provider's (`ProviderBinding::reuses`).
     pub fn provider_binding_stale(
         &mut self,
         store: &dyn SessionStore,
@@ -996,11 +1001,14 @@ impl Instance {
             return stale(self);
         }
         // The row's hook result (none after a Daemon restart) may not be the one a
-        // replacement comes up with, so a discard waits for that one.
+        // replacement comes up with, so a discard waits for that one. It may postdate the
+        // admission, so it is gated first, and kept fresh for the come-up after a discard.
         if !stale(self)? {
             return Ok(false);
         }
-        self.resolve_before_start_in_slot(&config, std::time::Duration::ZERO, run_hook)?;
+        let env =
+            self.resolve_before_start_in_slot(&config, RESTART_RESOLUTION_MARGIN, run_hook)?;
+        self.gate_before_start_env(&config, env)?;
         stale(self)
     }
 
@@ -2127,7 +2135,8 @@ impl Instance {
         self.settled(run_hook, backfilled)
     }
 
-    /// The come-up's values: the consumed resolution, or a mint gated again.
+    /// The come-up's values: the consumed resolution or a mint, gated again either way, since
+    /// a resolution a pre-flight left may postdate the admission.
     fn come_up_before_start_env(
         &mut self,
         config: &crate::session::LaunchConfig,
@@ -2143,30 +2152,42 @@ impl Instance {
                         sandbox.before_start_env.clone_from(&resolved.env);
                     }
                     scrub(&mut resolved.env);
-                    return Ok(());
                 }
-                Some(mut stale) => scrub(&mut stale.env),
-                None => {}
+                stale => {
+                    if let Some(mut stale) = stale {
+                        scrub(&mut stale.env);
+                    }
+                    run_hook.run(this, config)?;
+                }
             }
-            run_hook.run(this, config)?;
-            if let Some(admission) = this.launch_admission.clone() {
-                let minted = this
-                    .sandbox_info
-                    .as_ref()
-                    .map(|sandbox| sandbox.before_start_env.clone())
-                    .unwrap_or_default();
-                let gate = this.sandbox_login_gate_with(
-                    config,
-                    None,
-                    admission.agent.as_deref(),
-                    &admission.request_env,
-                    minted,
-                );
-                this.admission_result(gate)?;
-            }
-            Ok(())
+            let env = this
+                .sandbox_info
+                .as_ref()
+                .map(|sandbox| sandbox.before_start_env.clone())
+                .unwrap_or_default();
+            this.gate_before_start_env(config, env)
         });
         self.settled(run_hook, come_up)
+    }
+
+    /// The admission's gate on `env`, with the agent and request environment the launch was
+    /// admitted with; a launch without an admission is not gated.
+    fn gate_before_start_env(
+        &self,
+        config: &crate::session::LaunchConfig,
+        env: Vec<(String, String)>,
+    ) -> Result<()> {
+        let Some(admission) = self.launch_admission.as_ref() else {
+            return Ok(());
+        };
+        let gate = self.sandbox_login_gate_with(
+            config,
+            None,
+            admission.agent.as_deref(),
+            &admission.request_env,
+            env,
+        );
+        self.admission_result(gate)
     }
 
     /// Runs the configured `before_start` hooks now, all commands under one deadline
