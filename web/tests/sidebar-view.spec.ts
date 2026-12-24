@@ -249,4 +249,27 @@ test.describe("shared sidebar view (#5896)", () => {
     }, box);
     expect(covered).toEqual([]);
   });
+
+  test("List options closes with the sidebar it opened from", async ({ page }) => {
+    await open(page);
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    await expect(menu).toBeVisible();
+    await page.keyboard.press("ControlOrMeta+b");
+    await expect(page.locator(TOGGLE)).toBeHidden();
+    await expect(menu).toBeHidden();
+  });
+
+  test("List options follows its button down when a banner opens above", async ({ page }) => {
+    await page.route("**/api/boom", (r) => r.fulfill({ status: 500, json: {} }));
+    await open(page);
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    const before = (await page.locator(TOGGLE).boundingBox())!;
+    await page.evaluate(() => fetch("/api/boom").then(() => {}));
+    await expect(page.getByTestId("error-line")).toBeVisible();
+    await expect.poll(async () => (await page.locator(TOGGLE).boundingBox())!.y).toBeGreaterThan(before.y);
+    const trigger = (await page.locator(TOGGLE).boundingBox())!;
+    await expect.poll(async () => (await menu.boundingBox())!.y).toBe(trigger.y + trigger.height + 4);
+  });
 });

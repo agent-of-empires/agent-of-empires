@@ -99,12 +99,18 @@ export function SidebarViewMenu({
   const anchorRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   // Portalled and fixed, so neither the sidebar's scroll box nor its stacking context cuts it off, and clamped to
-  // the window: 15rem can be wider than a narrow sidebar. It follows the trigger through a scroll or resize.
+  // the window: 15rem can be wider than a narrow sidebar. Checked every frame while open, so it follows the trigger
+  // through a scroll, a resize or a banner above, and closes with the sidebar that hides it (Cmd/Ctrl+B).
   useLayoutEffect(() => {
     const menu = menuRef.current;
     const anchor = anchorRef.current;
     if (!open || !menu || !anchor) return;
+    let frame = 0;
     const place = () => {
+      if (anchor.checkVisibility?.({ visibilityProperty: true }) === false) {
+        setOpen(false);
+        return;
+      }
       const a = anchor.getBoundingClientRect();
       const { width, height } = menu.getBoundingClientRect();
       const { x } = clampMenuPosition({
@@ -115,21 +121,12 @@ export function SidebarViewMenu({
         viewportWidth: window.innerWidth,
         viewportHeight: window.innerHeight,
       });
-      setPos({ left: x, top: a.bottom + 4 });
+      const top = a.bottom + 4;
+      setPos((p) => (p?.left === x && p.top === top ? p : { left: x, top }));
+      frame = requestAnimationFrame(place);
     };
     place();
-    const onScroll = (e: Event) => {
-      if (!menu.contains(e.target as Node)) place();
-    };
-    document.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", place);
-    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
-    ro?.observe(menu);
-    return () => {
-      document.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", place);
-      ro?.disconnect();
-    };
+    return () => cancelAnimationFrame(frame);
   }, [open]);
   useOutsideDismiss(open, [triggerRef, menuRef], (e) => {
     setOpen(false);
