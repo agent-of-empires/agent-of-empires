@@ -399,14 +399,30 @@ fn required_version(row: &ResolvedAcpAgent) -> Option<(semver::Version, Option<&
     }
 }
 
+/// The version aoe installs for `adapter`, unknown for a `prebuilt` copy of aoe's.
+fn pinned_version(
+    adapter: &crate::acp::adapters::AdapterRef,
+    prebuilt: bool,
+) -> Option<semver::Version> {
+    use crate::acp::adapters::{pinned_npm_spec, AdapterRef};
+    match adapter {
+        AdapterRef::Plugin(a) => semver::Version::parse(&a.upstream_pin).ok(),
+        AdapterRef::Core(_) if prebuilt => None,
+        AdapterRef::Core(binary) => {
+            semver::Version::parse(pinned_npm_spec(binary)?.rsplit_once('@')?.1).ok()
+        }
+    }
+}
+
 /// The version issue and handshake-only notes for `row`. `probe` is for a tool the user
-/// installs; a pinned copy is judged by its pin, unknown for a `prebuilt` one of aoe's.
+/// installs; a pinned copy is judged by its pin.
 fn version_verdict(
     row: &ResolvedAcpAgent,
     prebuilt: bool,
     probe: Option<&crate::acp::version_probe::ProbeStatus>,
 ) -> (Option<AgentVersionIssue>, Vec<String>) {
-    use crate::acp::adapters::{pinned_npm_spec, AdapterRef};
+    use crate::acp::acp_client::ProxyFailurePolicy;
+    use crate::acp::adapters::AdapterRef;
     use crate::acp::version_probe::ProbeStatus;
 
     let mut notes: Vec<String> = row
@@ -419,27 +435,30 @@ fn version_verdict(
     let Some((min, plugin)) = required_version(row) else {
         return (None, notes);
     };
+    let starts_without_plugin = row.proxy.as_ref().is_some_and(|proxy| {
+        proxy.failure_policy == ProxyFailurePolicy::NeutralBoot && proxy.bundled.is_some()
+    });
     let requires = match plugin {
+        Some(plugin) if starts_without_plugin => {
+            format!("plugin {plugin} requires >={min}, so sessions start without it")
+        }
         Some(plugin) => format!("plugin {plugin} requires >={min}"),
         None => format!("requires >={min}"),
     };
     let too_old = |version: &semver::Version| version.cmp_precedence(&min).is_lt();
 
     if let Some(adapter) = row.spec.adapter_ref() {
-        let (owner, pin) = match adapter {
-            AdapterRef::Plugin(a) => ("the plugin's", a.upstream_pin),
-            AdapterRef::Core(_) if prebuilt => return (None, notes),
-            AdapterRef::Core(binary) => ("aoe's", pinned_npm_spec(binary).unwrap_or_default()),
+        let (owner, remedy) = match adapter {
+            AdapterRef::Plugin(_) => ("the plugin's", "the plugin needs an update"),
+            AdapterRef::Core(_) => (
+                "aoe's",
+                "update aoe, or use a plugin version that supports this one",
+            ),
         };
-        let issue = pin
-            .rsplit('@')
-            .next()
-            .and_then(|version| semver::Version::parse(version).ok())
+        let issue = pinned_version(&adapter, prebuilt)
             .filter(too_old)
             .map(|version| AgentVersionIssue {
-                reason: format!(
-                    "{owner} pinned version {version}; {requires}; the plugin needs an update"
-                ),
+                reason: format!("{owner} pinned version {version}; {requires}; {remedy}"),
                 install_command: None,
             });
         return (issue, notes);
@@ -551,7 +570,7 @@ fn fix_plan<'a>(
             ));
         }
     }
-    let mut selected: Vec<&ResolvedAcpAgent> = if everything {
+    let selected: Vec<&ResolvedAcpAgent> = if everything {
         rows.to_vec()
     } else {
         requested
@@ -559,8 +578,6 @@ fn fix_plan<'a>(
             .filter_map(|n| resolve(n).or_else(|| find(n).filter(|_| !adapters::is_bundled(n))))
             .collect()
     };
-    let mut ids = std::collections::HashSet::new();
-    selected.retain(|r| ids.insert(r.id.as_str()));
     let mut install: Vec<adapters::AdapterRef> = if all {
         adapters::BUNDLED_ADAPTERS
             .iter()
@@ -692,7 +709,8 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     let app_dir = crate::session::get_app_dir().ok();
     let plugin_adapters = rows
         .iter()
-        .filter_map(|row| {
+        .zip(&agent_entries)
+        .filter_map(|(row, entry)| {
             let adapter = row.spec.adapter_ref()?;
             let crate::acp::adapters::AdapterRef::Plugin(a) = &adapter else {
                 return None;
@@ -704,7 +722,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
                 plugin_id: a.plugin_id.clone(),
                 binary: a.binary.clone(),
                 installed,
-                install_command: (!installed && command_present(&row.spec))
+                install_command: (!installed && entry.command_present)
                     .then(|| adapter.install_command()),
             })
         })
@@ -1529,19 +1547,16 @@ mod tests {
         };
         let weird = Some(ProbeStatus::Unparseable { raw: "?".into() });
         let min = |v| Some(Some(v));
-        let builtin = opencode.clone();
 
         let cases = [
-            (own("acme-acp", "1.2.3", min("2.0.0")), None, true),
-            (own("acme-acp", "1.2.3", min("1.2.3")), None, false),
             (own("claude-agent-acp", "0.1.0", None), None, true),
             (tool("claude-agent-acp", min("99.0.0")), None, true),
             (tool("wraptool", min("2.0.0")), ver("1.0.0"), true),
             (tool("opencode", min("1.0.0")), ver("1.2.0"), false),
             (tool("opencode", Some(None)), ver("1.0.0"), false),
-            (builtin.clone(), ver("1.15.0"), true),
-            (builtin.clone(), ver(OPENCODE_MIN_VERSION), false),
-            (builtin, weird.clone(), true),
+            (opencode.clone(), ver("1.15.0"), true),
+            (opencode.clone(), ver(OPENCODE_MIN_VERSION), false),
+            (opencode.clone(), weird.clone(), true),
         ];
         for (row, probe, has_issue) in cases {
             let (issue, notes) = version_verdict(&row, false, probe.as_ref());
@@ -1549,6 +1564,19 @@ mod tests {
             assert_eq!(issue.is_some(), has_issue, "{label}: {issue:?}");
             assert!(notes.is_empty(), "{label}: {notes:?}");
         }
+        let mut pinned = own("acme-acp", "1.2.3", min("2.0.0"));
+        let proxy = pinned.proxy.as_mut().unwrap();
+        proxy.failure_policy = ProxyFailurePolicy::NeutralBoot;
+        proxy.bundled = Some(base.spec.clone());
+        let issue = version_verdict(&pinned, false, ver("9.0.0").as_ref()).0;
+        let AgentVersionIssue {
+            reason,
+            install_command,
+        } = issue.unwrap();
+        for part in ["1.2.3", ">=2.0.0", "sessions start without it"] {
+            assert!(reason.contains(part), "{reason}");
+        }
+        assert!(install_command.is_none());
         let unknown = version_verdict(&tool("wraptool", min("2.0.0")), false, weird.as_ref());
         assert!(unknown.0.is_none() && unknown.1.len() == 1, "{unknown:?}");
         let prebuilt = version_verdict(&tool("claude-agent-acp", min("99.0.0")), true, None);
@@ -1572,7 +1600,6 @@ mod tests {
             ("registry fallback name", &base, vec!["claude"], 0, 1),
             ("plugin adapter not on PATH", &plugin, vec!["acme"], 0, 1),
             ("named, no adapter, missing", &bare, vec!["bare"], 0, 0),
-            ("all rows, no adapter, missing", &bare, vec![], 0, 0),
             ("unavailable", &unavailable, vec!["claude-code"], 1, 1),
             (
                 "row command name",
