@@ -305,7 +305,25 @@ const requestCases: RequestCase[] = [
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
     { body: { text: "edited" }, result: "saved" },
   ],
-  ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: "removed" }],
+  [
+    "DELETE /api/sessions/a%2Fb/queue/c%20d",
+    () => api.removeServerQueuedPrompt("a/b", "c d"),
+    { respond: new Response(null, { status: 204 }), result: "removed" },
+  ],
+  [
+    "DELETE /api/sessions/s1/queue/q1?removal=t%2F1",
+    () => api.removeServerQueuedPrompt("s1", "q1", "t/1"),
+    { respond: new Response(null, { status: 204 }), result: "removed" },
+  ],
+  [
+    "POST /api/sessions/s1/queue/q1/keep",
+    () => api.keepServerQueuedPrompt("s1", "q1", ["t1"]),
+    {
+      body: { removals: ["t1"] },
+      respond: json({ queued: true, cleared: false }),
+      result: { queued: true, cleared: false },
+    },
+  ],
   ["GET /api/devices", () => api.fetchDevices()],
   ["DELETE /api/login/sessions/sess%2F1", () => api.revokeDevice("sess/1"), { result: true }],
   ["POST /api/login/logout-all", () => api.signOutAllDevices(), { result: true }],
@@ -1043,14 +1061,71 @@ it("callPluginWorker gives up on a reply whose body stalls, later than any decla
 });
 
 describe("removeServerQueuedPrompt", () => {
-  it("tells a row that is gone from a removal that failed", async () => {
+  it("tells a removal's answers apart, and one that has none", async () => {
     const remove = () => api.removeServerQueuedPrompt("s1", "q1");
     fetchSpy.mockResolvedValueOnce(new Response("queued prompt not found", { status: 404 }));
     expect(await remove()).toBe("gone");
-    fetchSpy.mockResolvedValueOnce(new Response("not saved", { status: 500 }));
+    fetchSpy.mockResolvedValueOnce(
+      new Response("not saved", { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } }),
+    );
     expect(await remove()).toBe("failed");
+    fetchSpy.mockResolvedValueOnce(new Response("404 page not found", { status: 404 }));
+    expect(await remove()).toBe("unanswered");
+    fetchSpy.mockResolvedValueOnce(new Response("<!doctype html>", { status: 200 }));
+    expect(await remove()).toBe("unanswered");
     fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
-    expect(await remove()).toBe("failed");
+    expect(await remove()).toBe("unanswered");
+    for (const status of [400, 401, 403, 408, 409, 429, 500, 502, 503, 504]) {
+      fetchSpy.mockResolvedValueOnce(new Response("gave up", { status }));
+      expect(await remove(), String(status)).toBe("unanswered");
+    }
+    fetchSpy.mockResolvedValueOnce(
+      new Response(null, { status: 409, headers: { "AoE-Error-Code": "queue_removal_withdrawn" } }),
+    );
+    expect(await remove()).toBe("withdrawn");
+  });
+
+  const forbidden = (code: string) => new Response("{}", { status: 403, headers: { "AoE-Error-Code": code } });
+  it.each([
+    ["the read-only Daemon's 403", forbidden("read_only"), "refused"],
+    ["CityHall's 403", forbidden("cityhall_mode"), "refused"],
+    ["the host gate's 403", forbidden("access_policy_denied"), "refused"],
+    ["the sign-in wall's 401", json({ error: "login_required", message: "Sign in" }, 401), "unanswered"],
+    ["the token gate's 401", json({ error: "unauthorized" }, 401), "unanswered"],
+    ["a 403 with another code", forbidden("proxy_denied"), "unanswered"],
+  ])("takes %s as a lasting refusal only by the Daemon's own mark", async (_, response, answer) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.removeServerQueuedPrompt("s1", "q1")).toBe(answer);
+  });
+
+  it("reads keep's answer, and ends the asking only on the Daemon's own refusal", async () => {
+    const signal = new AbortController().signal;
+    const keep = () => api.keepServerQueuedPrompt("s1", "q1", ["t1"], signal);
+    fetchSpy.mockResolvedValueOnce(json({ queued: false, cleared: true }));
+    expect(await keep()).toEqual({ queued: false, cleared: true });
+    for (const [response, answer] of [
+      [new Response(null, { status: 405 }), "no_route"],
+      [forbidden("read_only"), "refused"],
+      [forbidden("cityhall_mode"), "refused"],
+      [forbidden("access_policy_denied"), "refused"],
+      [forbidden("proxy_denied"), "failed"],
+      [new Response("denied", { status: 403 }), "failed"],
+      [new Response("404 page not found", { status: 404 }), "failed"],
+      [new Response("<!doctype html>", { status: 405 }), "no_route"],
+      [new Response("busy", { status: 503 }), "failed"],
+      [new Response("<!doctype html>", { status: 200 }), "failed"],
+      [json({}), "failed"],
+      [json(null), "failed"],
+      [json({ queued: true }), "failed"],
+      [json({ queued: false, cleared: "false" }), "failed"],
+      [json({ queued: false, cleared: false }, 202), "failed"],
+    ] as const) {
+      fetchSpy.mockResolvedValueOnce(response);
+      expect(await keep()).toBe(answer);
+    }
+    fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
+    expect(await keep()).toBe("failed");
+    expect(fetchSpy.mock.lastCall?.[1]?.signal).toBe(signal);
   });
 });
 

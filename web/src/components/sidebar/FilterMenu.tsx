@@ -105,7 +105,7 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
           {sections.map((section) => (
             <fieldset
               key={section.id}
-              className="border-0 m-0 p-0 [&+&]:border-t [&+&]:border-surface-700/60 [&+&]:mt-1"
+              className="min-w-0 border-0 m-0 p-0 [&+&]:border-t [&+&]:border-surface-700/60 [&+&]:mt-1"
             >
               <legend className="px-2 pt-2 pb-1 text-[10px] md:text-meta font-mono uppercase tracking-wider text-text-dim">
                 {section.legend}

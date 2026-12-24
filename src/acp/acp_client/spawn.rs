@@ -23,7 +23,7 @@ pub enum ProxyFailurePolicy {
 /// A plugin-supplied process that sits between the runner and the adapter.
 /// The runner launches `command args... <adapter argv>`; `SpawnConfig::spec`
 /// stays the adapter.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProxySpec {
     pub plugin_id: String,
     pub command: String,
@@ -35,6 +35,10 @@ pub struct ProxySpec {
     /// `ExpectedAgent` policy; `None` keeps that policy.
     #[serde(default)]
     pub adapter: Option<DeclaredCompat>,
+    /// The spec of the bundled agent a takeover replaced, which its neutral boot launches in
+    /// place of the plugin's; `None` boots the plugin's adapter without the proxy.
+    #[serde(skip)]
+    pub bundled: Option<AgentSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,8 +119,11 @@ pub struct SpawnConfig {
     pub mcp_credentials: crate::acp::mcp_rewrite::McpCredentialEnv,
     /// Runner launches only; the in-proc stdio spawn never uses a proxy.
     pub proxy: Option<ProxySpec>,
-    /// The compat the plugin declared for the adapter. It outlives a `NeutralBoot` fallback
-    /// that drops `proxy`, so a raw relaunch is still held to the declared floors.
+    /// The operator's command override preparation applied, which a `NeutralBoot` fallback
+    /// applies again to the bundled spec it swaps in.
+    pub command_override: Option<crate::acp::supervisor::AgentCommandOverride>,
+    /// The compat the plugin declared for the adapter. A `NeutralBoot` fallback that keeps the
+    /// plugin's adapter keeps it, so a raw relaunch is still held to the declared floors.
     pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     /// Display name of the proxy a `NeutralBoot` fallback dropped: the adapter
     /// runs raw under the neutral profile.
@@ -124,6 +131,9 @@ pub struct SpawnConfig {
     /// The execution the worker is pinned with, which the runner writes into its first
     /// record so a reattach restores it.
     pub execution: Option<crate::acp::agent_profiles::Execution>,
+    /// The plugin registry row this launch was prepared from, which it runs only while that
+    /// row stands unchanged. `None` for a built-in or custom agent.
+    pub admitted: Option<Box<crate::acp::resolved_agent::ResolvedAcpAgent>>,
 }
 
 impl SpawnConfig {
@@ -565,7 +575,7 @@ pub(super) fn spawn_subprocess(
     // The daemon's PATH is frozen at launch, so resolve against known
     // node-manager dirs too (#1048).
     let app_dir = crate::session::get_app_dir().ok();
-    let resolved = resolve_agent_command(&config.spec.command, app_dir.as_deref());
+    let resolved = resolve_agent_command(&config.spec, app_dir.as_deref());
     let (spawn_command, extra_path_dirs) = match &resolved {
         Ok(r) => (
             r.path.to_string_lossy().into_owned(),
@@ -592,16 +602,22 @@ pub(super) fn spawn_subprocess(
     };
 
     // Keeps another aoe sharing the app dir from removing this version while it runs.
-    let adapter_lease = match &app_dir {
-        Some(dir) => crate::acp::adapters::hold_version_lease(
-            dir,
-            &std::iter::once(spawn_command.clone())
-                .chain(config.spec.args.iter().cloned())
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|e| AcpError::Spawn(format!("lease the adapter version: {e}")))?,
-        None => None,
-    };
+    let version_dir = resolved
+        .as_ref()
+        .ok()
+        .and_then(|r| r.version_dir.clone())
+        .or_else(|| {
+            crate::acp::adapters::explicit_version_dir(
+                app_dir.as_deref()?,
+                std::iter::once(config.spec.command.as_str())
+                    .chain(config.spec.args.iter().map(String::as_str)),
+            )
+        });
+    let adapter_lease = version_dir
+        .as_deref()
+        .map(crate::acp::adapters::hold_version_lease)
+        .transpose()
+        .map_err(|e| AcpError::Spawn(format!("lease the adapter version: {e}")))?;
 
     let mut cmd = tokio::process::Command::new(&spawn_command);
     cmd.args(&config.spec.args)
@@ -1167,7 +1183,7 @@ mod tests {
             let acp: aoe_plugin_api::agent_integration::AcpDeclaration = toml::from_str(&format!(
                 "id = \"zzgrok\"\ndisplay_name = \"Grok\"\nfailure_policy = \"refuse\"\n\
                  adapter_args = {adapter_args}\n\
-                 [proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 3\n"
+                 [proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 4\n"
             ))
             .unwrap();
             let resolved = crate::acp::resolved_agent::ResolvedAcpAgent::from_plugin(

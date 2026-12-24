@@ -25,7 +25,7 @@ pub enum GroupCommands {
     Move(GroupMoveArgs),
 
     /// Hide a group: it and every session in it, later ones included, move to the
-    /// Hidden section and keep running, notifying and taking sends
+    /// Hidden section and keep running and taking sends but go quiet
     Hide(GroupHideArgs),
 
     /// Unhide a group

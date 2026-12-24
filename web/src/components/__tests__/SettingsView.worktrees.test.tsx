@@ -42,7 +42,7 @@ const SCHEMA = [
   row("worktree", "auto_cleanup", "Remove the worktree with the Session", toggle),
   row("worktree", "delete_branch_on_cleanup", "Delete the branch too", toggle, advanced),
   row("worktree", "workspace_path_template", "Where multi-repo workspaces go", { kind: "text" }, advanced),
-  row("worktree", "workspace_by_default", "Workspace by Default", toggle, advanced),
+  row("worktree", "workspace_by_default", "Always use a workspace folder", toggle, advanced),
   row("worktree", "init_submodules", "Set up submodules", toggle, advanced),
   row("worktree", "default_base_branch", "Base branch for new worktrees", { kind: "optional_text" }, advanced),
   row("session", "smart_rename", "Smart Session Rename", toggle),

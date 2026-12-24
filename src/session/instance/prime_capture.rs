@@ -114,6 +114,10 @@ pub(super) struct PrimeAgentLaunchOptions {
 }
 
 impl PrimeAgentLaunchOptions {
+    fn supports_managed_launch(&self) -> bool {
+        !self.no_session && !matches!(self.mode.as_deref(), Some("daemon" | "rpc" | "acp"))
+    }
+
     pub(super) fn is_print(&self) -> bool {
         self.print || self.mode.as_deref() == Some("json")
     }
@@ -226,12 +230,29 @@ impl Instance {
     }
 
     pub(super) fn prime_agent_launch_options(&self) -> Option<PrimeAgentLaunchOptions> {
-        let parsed = parse_launch_command(&self.get_tool_command())?;
-        let mut words = parsed.words;
+        self.prime_agent_launch_options_from(None)
+    }
+
+    fn prime_agent_launch_options_from(
+        &self,
+        selected_command: Option<&str>,
+    ) -> Option<PrimeAgentLaunchOptions> {
+        self.prime_agent_arguments_from(selected_command)
+            .filter(PrimeAgentLaunchOptions::supports_managed_launch)
+    }
+
+    fn prime_agent_arguments_from(
+        &self,
+        selected_command: Option<&str>,
+    ) -> Option<PrimeAgentLaunchOptions> {
+        let mut words = parse_launch_command(&self.tool_command_from(selected_command))?.words;
         words.extend(shell_words::split(&self.extra_args).ok()?);
-        let options = parse_prime_agent_launch_options(&words)?;
-        (!options.no_session && !matches!(options.mode.as_deref(), Some("daemon" | "rpc" | "acp")))
-            .then_some(options)
+        parse_prime_agent_launch_options(&words)
+    }
+
+    pub(super) fn prime_agent_requests_unmanaged_launch(&self) -> bool {
+        self.prime_agent_arguments_from(None)
+            .is_some_and(|options| !options.supports_managed_launch())
     }
 
     pub(super) fn prime_agent_capture_plan_in(
@@ -290,6 +311,7 @@ impl Instance {
         inputs: &super::execution::NativeLaunchInputs,
         agent_dir: &Path,
         home: &Path,
+        selected_command: Option<&str>,
     ) -> anyhow::Result<PrimeAgentCapturePlan> {
         let root = inputs.canonical_path(agent_dir)?;
         let store = if let Some(container) = &inputs.container {
@@ -304,7 +326,7 @@ impl Instance {
             root.clone()
         };
         let mut options = self
-            .prime_agent_launch_options()
+            .prime_agent_launch_options_from(selected_command)
             .context("Prime launch options do not support a managed conversation")?;
         if let Some(cwd) = options.cwd.as_deref() {
             let cwd = resolve_prime_agent_path(cwd, &inputs.cwd, home);

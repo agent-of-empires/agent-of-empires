@@ -29,6 +29,8 @@ pub struct PhonePush {
     /// Names the plugin, so one plugin's tag never replaces another's or a Session's notification.
     pub tag: String,
     pub target: PushTarget,
+    /// The Session the message is about, whatever a tap opens; a hidden one holds it back.
+    pub session_id: Option<String>,
     /// Whether aoe's own screens show the message too; only then does their use hold the push back.
     pub toast: bool,
 }
@@ -57,6 +59,10 @@ impl PhonePush {
             body: shorten(body.unwrap_or_default(), MAX_BODY_CHARS),
             // A plugin id has no colon, and no other tag starts with `plugin:`.
             tag: format!("plugin:{plugin_id}:{tag}"),
+            session_id: match &target {
+                PushTarget::Session(id) => Some(id.clone()),
+                PushTarget::Page(_) | PushTarget::Dashboard => None,
+            },
             target,
             toast: true,
         }

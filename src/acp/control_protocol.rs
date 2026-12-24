@@ -60,6 +60,10 @@ pub enum ControlBody {
         /// will not receive again: the runner counts every one, and the
         /// backlog it still holds is replayed after this frame.
         adapter_frames: u64,
+        /// The runner replays the open turn's `turn_error` and `rate_limit`
+        /// frames to a daemon that adopts it. Absent from an older runner.
+        #[serde(default)]
+        turn_signals_kept: bool,
     },
     /// Adapter frames the runner shed from a full queue. They stay numbered by
     /// the proxy, so the daemon counts them in the position they held.

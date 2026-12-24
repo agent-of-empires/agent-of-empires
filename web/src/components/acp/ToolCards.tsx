@@ -19,16 +19,13 @@ import {
   ThinkToolCard,
 } from "./CoreToolCards";
 import {
-  HARNESS_TOOLS,
   MemoryCard,
   MemoryRecallCard,
   McpToolCard,
-  SCHEDULE_TOOLS,
   SkillToolCard,
-  SpecialToolCard,
+  PresentedToolCard,
   WorkflowToolCard,
   classifySkill,
-  classifySpecialTool,
   classifyWorkflow,
 } from "./NamedToolCards";
 import { useSubagentFor } from "./backgroundAgentsContext";
@@ -85,20 +82,14 @@ function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile
   if (memory.isMemory) return <MemoryCard tool={tool} result={result} hit={memory} />;
   const mcp = classifyMcp(tool, profile);
   if (mcp.isMcp) return <McpToolCard tool={tool} result={result} server={mcp.server} verb={mcp.verb} />;
-  const { special_titles: specialTitles } = profile;
   if (profile.skills) {
     const skill = classifySkill(tool, profile);
     if (skill.isSkill) return <SkillToolCard tool={tool} result={result} skillName={skill.name} />;
   }
-  if (profile.todos) {
-    const todos = classifyTodoWrite(tool, profile);
-    if (todos.isTodoWrite) return <TodoUpdateCard tool={tool} result={result} todos={todos.todos} />;
-  }
+  const todos = classifyTodoWrite(tool, profile);
+  if (todos.isTodoWrite) return <TodoUpdateCard tool={tool} result={result} todos={todos.todos} />;
   if (classifyWorkflow(tool, profile)) return <WorkflowToolCard tool={tool} result={result} />;
-  const special =
-    (profile.supports_wakeup_tools ? classifySpecialTool(tool, specialTitles.schedule_names, SCHEDULE_TOOLS) : null) ??
-    classifySpecialTool(tool, specialTitles.harness_names, HARNESS_TOOLS);
-  if (special) return <SpecialToolCard tool={tool} result={result} name={special} />;
+  if (tool.kind === "other" && tool.tool_presentation) return <PresentedToolCard tool={tool} result={result} />;
   const { kind, provenance } = reclassifyBash(tool);
   const effectiveKind = resolveEffectiveKind(tool, kind, profile);
   if (effectiveKind === "search") return <SearchToolCard tool={tool} result={result} provenance={provenance} />;

@@ -22,6 +22,9 @@ struct Args {
     /// Pin only this plugin id
     #[arg(long, value_name = "ID")]
     only: Option<String>,
+    /// Leave this release tag out; repeat it for more than one
+    #[arg(long, value_name = "TAG")]
+    exclude: Vec<String>,
     /// Print the featured plugin ids, one per line, and exit
     #[arg(long)]
     list_ids: bool,
@@ -38,7 +41,12 @@ fn main() {
             }
         }
     }
-    match bump(&args.index, args.only.as_deref(), args.summary.as_deref()) {
+    match bump(
+        &args.index,
+        args.only.as_deref(),
+        &args.exclude,
+        args.summary.as_deref(),
+    ) {
         Ok(0) => println!("Featured pins are current."),
         Ok(added) => println!("Added {added} pin(s) to {}.", args.index.display()),
         Err(error) => {
@@ -98,7 +106,12 @@ impl Pin {
 
 /// Pins every release above a plugin's newest pinned version, so an install naming
 /// any published `@ref` verifies. Returns how many pins were added.
-fn bump(path: &Path, only: Option<&str>, summary: Option<&Path>) -> Result<usize> {
+fn bump(
+    path: &Path,
+    only: Option<&str>,
+    exclude: &[String],
+    summary: Option<&Path>,
+) -> Result<usize> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut document: DocumentMut = text
@@ -136,7 +149,7 @@ fn bump(path: &Path, only: Option<&str>, summary: Option<&Path>) -> Result<usize
             .filter_map(|(pinned, _)| semver::Version::parse(pinned).ok())
             .max();
         let missing = match published_releases(&repository) {
-            Ok(releases) => releases_to_pin(releases, newest.as_ref()),
+            Ok(releases) => releases_to_pin(releases, newest.as_ref(), exclude),
             Err(error) => {
                 failures.push(format!("{id} ({repository}): {error:#}"));
                 continue;
@@ -216,8 +229,11 @@ fn write_summary(path: &Path, pins: &[Pin]) -> Result<()> {
 fn releases_to_pin(
     mut releases: Vec<(semver::Version, String)>,
     newest: Option<&semver::Version>,
+    exclude: &[String],
 ) -> Vec<(semver::Version, String)> {
-    releases.retain(|(version, _)| newest.is_none_or(|newest| version > newest));
+    releases.retain(|(version, tag)| {
+        newest.is_none_or(|newest| version > newest) && !exclude.contains(tag)
+    });
     releases.sort_by(|left, right| left.0.cmp(&right.0));
     releases
 }
@@ -389,13 +405,21 @@ mod tests {
         let above = releases_to_pin(
             tagged(&["1.0.0", "1.2.0", "1.1.0", "0.9.0"]),
             Some(&version("1.1.0")),
+            &[],
         );
         assert_eq!(tags(&above), vec!["v1.2.0"]);
 
-        let backfill = releases_to_pin(tagged(&["0.2.0", "0.1.0"]), Some(&version("0.0.9")));
+        let backfill = releases_to_pin(tagged(&["0.2.0", "0.1.0"]), Some(&version("0.0.9")), &[]);
         assert_eq!(tags(&backfill), vec!["v0.1.0", "v0.2.0"]);
 
-        let unpinned = releases_to_pin(tagged(&["0.2.0", "0.1.0"]), None);
+        let around = releases_to_pin(
+            tagged(&["0.3.0", "0.2.0", "0.1.0"]),
+            None,
+            &["v0.2.0".to_owned()],
+        );
+        assert_eq!(tags(&around), vec!["v0.1.0", "v0.3.0"], "one left out");
+
+        let unpinned = releases_to_pin(tagged(&["0.2.0", "0.1.0"]), None, &[]);
         assert_eq!(
             tags(&unpinned),
             vec!["v0.1.0", "v0.2.0"],

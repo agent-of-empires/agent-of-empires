@@ -1413,7 +1413,8 @@ where
     let Some(push) = state.push.as_ref() else {
         return;
     };
-    if !state.push_enabled {
+    // A clear still goes to a hidden Session, so an alert sent before the hide is withdrawn.
+    if !state.push_enabled || (!silent && state.session_hidden(session_id).await) {
         return;
     }
     let path = format!("/sessions/{session_id}/acp");
@@ -1870,6 +1871,7 @@ mod tests {
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
             destructive: false,
@@ -2070,6 +2072,7 @@ mod tests {
                     started_at: at,
                     parent_tool_call_id: None,
                     memory_recall: None,
+                    tool_presentation: None,
                     diffs: Vec::new(),
                 },
             };
@@ -2427,6 +2430,7 @@ mod tests {
                 started_at: at,
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             };
             state
@@ -2580,6 +2584,7 @@ mod tests {
                     started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
                     parent_tool_call_id: None,
                     memory_recall: None,
+                    tool_presentation: None,
                     diffs: Vec::new(),
                 },
             });
@@ -2647,6 +2652,7 @@ mod tests {
                 started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
         };
@@ -3106,6 +3112,7 @@ mod tests {
             started_at: Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         };
         let mut events = Vec::new();
@@ -3127,6 +3134,7 @@ mod tests {
                 started_at: None,
                 diffs: None,
                 parent_tool_call_id: None,
+                tool_presentation: None,
             });
             events.push(Event::ToolCallCompleted {
                 tool_call_id: format!("t-{t}"),

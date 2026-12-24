@@ -31,7 +31,7 @@ type Step = "pick" | "checks" | "done";
 const POLL_MS = 2000;
 const GHOST = "h-8 rounded-md px-3 text-xs md:text-meta text-text-secondary hover:bg-surface-800 disabled:opacity-50";
 const PRIMARY =
-  "h-8 rounded-md bg-brand-500 px-3 text-xs md:text-meta font-medium text-black hover:bg-brand-400 disabled:opacity-50";
+  "h-8 rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-text-on-brand hover:bg-brand-hover disabled:opacity-50";
 
 export function SuggestionsSetupSheet({ sources, onClose, onFinished, onOpenMarketplace }: Props) {
   const [step, setStep] = useState<Step>("pick");
@@ -456,4 +456,4 @@ function isReady(s: SuggestionsSnapshot): boolean {
 
 const glyph = (status: "ok" | "warn" | "fail") => (status === "ok" ? "✓" : status === "warn" ? "!" : "✕");
 const glyphClass = (status: "ok" | "warn" | "fail") =>
-  status === "ok" ? "text-status-running" : status === "warn" ? "text-status-waiting" : "text-status-error-text";
+  status === "ok" ? "text-status-running" : status === "warn" ? "text-status-warning" : "text-status-error-text";

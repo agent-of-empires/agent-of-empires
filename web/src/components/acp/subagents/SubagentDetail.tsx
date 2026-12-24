@@ -14,7 +14,7 @@ import { StopSession, StopSubagent } from "./StopSession";
 import { BUTTON_INLINE } from "../../../lib/surfaces";
 
 const STATUS: Record<SubagentStatus, { glyph: string; word: string; dot: string; tone: string }> = {
-  running: { glyph: "●", word: "running", dot: "bg-status-waiting animate-pulse", tone: "text-text-dim" },
+  running: { glyph: "●", word: "running", dot: "bg-status-running animate-pulse", tone: "text-text-dim" },
   waiting: { glyph: "●", word: "Waiting on you", dot: "bg-status-waiting animate-pulse", tone: "text-text-dim" },
   done: { glyph: "✓", word: "done", dot: "bg-status-running", tone: "text-text-dim" },
   stopped: { glyph: "■", word: "stopped", dot: "bg-text-dim/60", tone: "text-text-dim" },

@@ -14,6 +14,8 @@ pub(crate) struct WorktreeCleanupOptions {
     pub force: bool,
     pub allow_container_removal: bool,
     pub allow_root_cleanup: bool,
+    /// Many large checkouts deleted in a row can stall a Mac.
+    pub in_background: bool,
 }
 
 /// Cap on the number of dirty file entries we list inline in error messages so
@@ -211,7 +213,9 @@ fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true)
         .recurse_untracked_dirs(true)
-        .include_ignored(false);
+        .include_ignored(false)
+        // A check must not take `index.lock` from an agent's git.
+        .update_index(false);
 
     let statuses = repo.statuses(Some(&mut opts))?;
 
@@ -496,6 +500,7 @@ pub(crate) fn remove_managed_worktree(
         force,
         allow_container_removal,
         allow_root_cleanup,
+        in_background,
     } = options;
     let mut errors = Vec::new();
     let has_dot_git = worktree_path.join(".git").exists();
@@ -551,7 +556,12 @@ pub(crate) fn remove_managed_worktree(
             errors.push(format!("Worktree: {}", e));
         }
     } else {
-        match git_wt.remove_worktree(worktree_path, force) {
+        let removed = if in_background {
+            git_wt.remove_worktree_in_background(worktree_path, force)
+        } else {
+            git_wt.remove_worktree(worktree_path, force)
+        };
+        match removed {
             Ok(()) => {
                 worktree_removed = true;
             }
@@ -782,6 +792,7 @@ mod tests {
                     force: false,
                     allow_container_removal: true,
                     allow_root_cleanup,
+                    in_background: false,
                 },
                 &[&CleanupProtection::default()],
             );
@@ -847,6 +858,7 @@ mod tests {
                 force: false,
                 allow_container_removal: false,
                 allow_root_cleanup: true,
+                in_background: false,
             },
             &[&CleanupProtection::default()],
         );
@@ -972,6 +984,7 @@ mod tests {
                 force: true,
                 allow_container_removal: false,
                 allow_root_cleanup: true,
+                in_background: false,
             },
             &[&CleanupProtection::default()],
         );
@@ -996,6 +1009,7 @@ mod tests {
                 force: true,
                 allow_container_removal: false,
                 allow_root_cleanup: true,
+                in_background: false,
             },
             &[&CleanupProtection::default()],
         );

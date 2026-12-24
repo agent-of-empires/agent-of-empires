@@ -17,7 +17,7 @@ import { useWebSettings } from "../hooks/useWebSettings";
 import { SidebarCompactContext } from "../lib/sidebarCompact";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { useServerDown } from "../lib/connectionState";
-import { sessionNeedsAttention } from "../lib/sidebarSort";
+import { sessionNeedsYou } from "../lib/sidebarSort";
 import { useUnreadIndicatorEnabled } from "../lib/unreadIndicator";
 import { useSidebarTriage } from "../hooks/useSidebarTriage";
 import { sessionWorkspaces } from "../lib/sessionWorkspace";
@@ -203,8 +203,8 @@ export function WorkspaceSidebar(props: Props) {
     () => (isNested ? nestedGroups.flatMap((ng) => ng.subgroups) : groups),
     [isNested, groups, nestedGroups],
   );
-  const sessionNeedsYou = useCallback(
-    (s: Workspace["sessions"][number]) => sessionNeedsAttention(s, pluginAttention, unreadCounts),
+  const keepsNeedsYou = useCallback(
+    (s: Workspace["sessions"][number]) => sessionNeedsYou(s, pluginAttention, unreadCounts),
     [pluginAttention, unreadCounts],
   );
   const menu = useMenuFilters(everyGroup, props.projects ?? [], facets);
@@ -215,9 +215,9 @@ export function WorkspaceSidebar(props: Props) {
       [
         menuOn ? menu.sessionTest : null,
         menuOn ? facets.sessionTest : null,
-        activeNeedsYou ? sessionNeedsYou : null,
+        activeNeedsYou ? keepsNeedsYou : null,
       ].filter((t): t is SessionTest => t !== null),
-    [menuOn, menu.sessionTest, facets.sessionTest, activeNeedsYou, sessionNeedsYou],
+    [menuOn, menu.sessionTest, facets.sessionTest, activeNeedsYou, keepsNeedsYou],
   );
   // Headers and the result line count the Sessions every test accepts.
   const countSession = useMemo(
@@ -233,7 +233,7 @@ export function WorkspaceSidebar(props: Props) {
     return [filterFlat(groups, keep), filterNested(nestedGroups, keep)] as const;
   }, [hasFilter, q, pathTest, sessionTests, groups, nestedGroups]);
   // Global, whatever else is on: the chip says how many Sessions Needs you would show.
-  const needsYouCount = useMemo(() => shownSessionCount(everyGroup, sessionNeedsYou), [everyGroup, sessionNeedsYou]);
+  const needsYouCount = useMemo(() => shownSessionCount(everyGroup, keepsNeedsYou), [everyGroup, keepsNeedsYou]);
 
   // An expanded sibling keeps its own optimistic override, which has to reconcile against its one session,
   // also after its siblings are gone. Groups repeats a workspace per Group, so the records come from every

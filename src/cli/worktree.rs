@@ -27,7 +27,17 @@ pub enum WorktreeCommands {
 
     /// Cleanup orphaned worktrees
     Cleanup {
-        /// Actually remove worktrees (default is dry-run), except those with uncommitted changes
+        /// Clean up only orphaned Session records through the Daemon; never remove checkouts
+        ///
+        /// Keeps records with runtime ownership or stored history.
+        #[arg(long)]
+        sessions_only: bool,
+
+        /// Skip this many orphaned Session records before previewing a batch
+        #[arg(long, requires = "sessions_only")]
+        offset: Option<usize>,
+
+        /// Ask for confirmation before removing eligible items (default is dry-run)
         #[arg(short = 'f', long = "force")]
         force: bool,
     },
@@ -38,8 +48,175 @@ pub async fn run(profile: &str, command: WorktreeCommands) -> Result<()> {
     match command {
         WorktreeCommands::List => list_worktrees().await,
         WorktreeCommands::Info { identifier } => show_info(profile, &identifier).await,
-        WorktreeCommands::Cleanup { force } => cleanup_orphaned(profile, force).await,
+        WorktreeCommands::Cleanup {
+            force,
+            sessions_only: false,
+            ..
+        } => cleanup_orphaned(profile, force).await,
+        WorktreeCommands::Cleanup {
+            force,
+            sessions_only: true,
+            offset,
+        } => cleanup_session_records(profile, force, offset.unwrap_or_default()).await,
     }
+}
+
+async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> Result<()> {
+    use super::terminal_text;
+    use crate::acp::client::HttpClient;
+    use crate::daemon::{
+        ApiErrorCode, DaemonClientError, OrphanSessionApplyBody, OrphanSessionKeepReason,
+        OrphanSessionPlanBody,
+    };
+    use std::io::{self, Write};
+
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let endpoint = super::daemon_start::require_config_daemon().await?;
+    let (client, info, _) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
+    anyhow::ensure!(
+        info.cli_orphan_session_cleanup,
+        "Daemon does not support Session-only cleanup; upgrade the Daemon"
+    );
+    let plan = client
+        .plan_orphan_sessions(
+            &OrphanSessionPlanBody {
+                profile: (!profile.is_empty()).then(|| profile.to_owned()),
+                prepare_apply: force,
+                offset,
+            },
+            &info.epoch,
+        )
+        .await?
+        .outcome;
+
+    println!(
+        "Orphaned Sessions in profile '{}':",
+        terminal_text(&plan.profile)
+    );
+    for row in &plan.sessions {
+        println!(
+            "  {} ({})",
+            terminal_text(&row.title),
+            terminal_text(&row.id)
+        );
+        println!("    Missing checkout: {}", terminal_text(&row.missing_path));
+    }
+    if !plan.unchecked.is_empty() {
+        println!("Sessions whose checkout could not be verified (not eligible for cleanup):");
+        for row in &plan.unchecked {
+            println!(
+                "  {} ({})",
+                terminal_text(&row.title),
+                terminal_text(&row.id)
+            );
+            if let Some(reason) = &row.reason {
+                println!("    {}", terminal_text(reason));
+            }
+        }
+        if plan.more_unchecked > 0 {
+            println!(
+                "  {} more Sessions could not be verified.",
+                plan.more_unchecked
+            );
+        }
+    }
+    if plan.sessions.is_empty() {
+        println!(
+            "No verified orphaned Sessions at this offset ({} total).",
+            plan.total_candidates
+        );
+        return Ok(());
+    }
+    if plan.sessions.len() < plan.total_candidates {
+        println!(
+            "Showing {} of {} orphaned Sessions (offset {offset}). Use --offset to skip a busy batch.",
+            plan.sessions.len(),
+            plan.total_candidates
+        );
+    }
+    if !force {
+        println!("Dry-run: use --force to confirm removal of Session records.");
+        return Ok(());
+    }
+    let plan_id = plan
+        .plan_id
+        .context("Daemon did not return an applicable cleanup plan")?;
+    print!(
+        "Remove these {} Session records (no checkouts)? (y/N): ",
+        plan.sessions.len()
+    );
+    io::stdout().flush()?;
+    let mut response = String::new();
+    let input = io::stdin().read_line(&mut response);
+    if input.is_err() || !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        let _ = client
+            .apply_orphan_session_plan(
+                &OrphanSessionApplyBody {
+                    plan_id,
+                    discard: true,
+                },
+                &info.epoch,
+            )
+            .await;
+        input?;
+        println!("Cleanup cancelled.");
+        return Ok(());
+    }
+    let outcome = client
+        .apply_orphan_session_plan(
+            &OrphanSessionApplyBody {
+                plan_id,
+                discard: false,
+            },
+            &info.epoch,
+        )
+        .await
+        .map_err(|error| match &error {
+            DaemonClientError::Status {
+                code: Some(ApiErrorCode::StaleTarget),
+                ..
+            } => anyhow!("Cleanup plan is no longer applicable; run a fresh preview."),
+            DaemonClientError::Status {
+                code:
+                    Some(
+                        ApiErrorCode::RuntimeEpochMismatch
+                        | ApiErrorCode::CleanupInventoryUnavailable
+                        | ApiErrorCode::ReadOnly
+                        | ApiErrorCode::CityhallMode
+                        | ApiErrorCode::AccessPolicyDenied,
+                    ),
+                ..
+            } => error.into(),
+            _ => anyhow!(error).context(
+                "Cleanup outcome unconfirmed; inspect the same Daemon before trying again",
+            ),
+        })?
+        .outcome;
+    for id in &outcome.removed {
+        println!("Removed Session {}", terminal_text(id));
+    }
+    for row in outcome.kept {
+        let reason = match row.reason {
+            OrphanSessionKeepReason::Busy => "busy",
+            OrphanSessionKeepReason::Changed => "no longer matches the preview",
+            OrphanSessionKeepReason::WorkerUnretired => "Worker retirement is not proven",
+            OrphanSessionKeepReason::TerminalUnretired => "Terminal retirement is not proven",
+            OrphanSessionKeepReason::SandboxUnretired => {
+                "Sandbox container retirement is not proven"
+            }
+            OrphanSessionKeepReason::HistoryRetained => {
+                "Conversation binding or history exists or could not be checked; use normal purge"
+            }
+        };
+        println!("Kept Session {}: {reason}", terminal_text(&row.id));
+    }
+    Ok(())
 }
 
 async fn list_worktrees() -> Result<()> {

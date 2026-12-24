@@ -75,18 +75,26 @@ pub(crate) fn resolve_cli_parent<'a>(
     Ok(parent)
 }
 
+/// `custom_agents` are the runnable ones: those with a command.
 pub(crate) fn unknown_agent_message<'a>(
     description: &str,
-    custom_agents: impl Iterator<Item = &'a str>,
+    registry: &'a crate::plugin::PluginRegistry,
+    custom_agents: impl Iterator<Item = &'a str> + Clone,
 ) -> String {
     let mut names = crate::agents::agent_names();
+    names.extend(
+        crate::plugin::agent_integration::catalog(
+            registry,
+            crate::agents::builtin_tool_names(),
+            custom_agents.clone(),
+        )
+        .iter()
+        .map(|agent| agent.tool),
+    );
     names.extend(custom_agents);
     names.sort_unstable();
     names.dedup();
-    format!(
-        "{description}\nSupported built-in and configured custom agents: {}",
-        names.join(", ")
-    )
+    format!("{description}\nSupported agents: {}", names.join(", "))
 }
 
 struct InheritedSandbox {
@@ -184,14 +192,6 @@ pub(super) async fn resolve_cli_creation(
     Ok((body, warnings))
 }
 
-/// The agent a configured default names exactly, by name or alias. Substring
-/// matching is for commands: a default of "retired-agent" must not launch Cursor.
-fn configured_tool(name: &str) -> Option<String> {
-    crate::agents::canonical_agent_name(name.trim())
-        .and_then(crate::agents::get_agent)
-        .map(|agent| agent.name.to_owned())
-}
-
 /// The refusal for a retired bundled agent name that no custom or plugin
 /// agent supplies.
 fn retired_agent_refusal(name: &str) -> anyhow::Error {
@@ -244,16 +244,6 @@ fn is_retired_agent_command(command: &str) -> bool {
         .is_some_and(|name| name == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
 }
 
-/// The configured default tool name, trimmed; a blank one is unset.
-fn configured_default(config: &crate::session::Config) -> Option<&str> {
-    config
-        .session
-        .default_tool
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-}
-
 /// The canonical tool the creation path would launch for this selection.
 pub(crate) fn resolve_offer_tool(
     explicit_tool: &str,
@@ -276,7 +266,6 @@ pub(crate) fn resolve_offer_tool(
             configured_custom_agents.iter().copied(),
         )
     };
-    // A configured default names a tool; only `-t` and `--cmd` take a command.
     let plugin_name = |name: &str| {
         crate::plugin::agent_integration::resolve_declared_name(
             &plugin_registry,
@@ -309,33 +298,28 @@ pub(crate) fn resolve_offer_tool(
         return Ok(resolved);
     }
     let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
-    let configured = inherited_tool.map(str::to_owned).or_else(|| {
-        configured_default(config).map(|name| {
-            if config
-                .session
-                .custom_agents
-                .get(name)
-                .is_some_and(|command| !command.trim().is_empty())
-                || available.available_list().iter().any(|tool| tool == name)
-            {
-                name.to_owned()
-            } else {
-                configured_tool(name)
-                    .or_else(|| plugin_name(name).ok())
-                    .unwrap_or_else(|| name.to_owned())
-            }
-        })
-    });
-    let mut resolved = crate::agents::resolve_default_tool(configured, available.available_list())?;
-    if !config.session.custom_agents.contains_key(&resolved) {
-        if let Some(name) = configured_tool(&resolved) {
-            resolved = name;
-        } else if resolved.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
-            return match plugin_name(&resolved) {
-                Ok(tool) => Ok(tool),
-                Err(_) => Err(retired_agent_refusal(&resolved)),
-            };
-        }
+    let resolved = match inherited_tool {
+        Some(tool) => crate::agents::resolve_inherited_tool(
+            &config.session,
+            tool.to_owned(),
+            available.available_list(),
+        )?,
+        None => match crate::agents::resolve_session_default(
+            &config.session,
+            available.available_list(),
+        ) {
+            Ok(tool) => tool,
+            Err(crate::agents::DefaultToolError::Unresolved { name, .. }) => name,
+            Err(crate::agents::DefaultToolError::NoneAvailable(error)) => return Err(error),
+        },
+    };
+    if !config.session.custom_agents.contains_key(&resolved)
+        && resolved.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT
+    {
+        return match plugin_name(&resolved) {
+            Ok(tool) => Ok(tool),
+            Err(_) => Err(retired_agent_refusal(&resolved)),
+        };
     }
     Ok(resolved)
 }
@@ -512,21 +496,14 @@ fn resolve_host_creation(
     let unknown_tool = |description: &str| {
         unknown_agent_message(
             description,
-            config.session.custom_agents.keys().map(String::as_str),
+            &plugin_registry,
+            configured_custom_agents.iter().copied(),
         )
     };
     let plugin_tool = |command: &str| {
         crate::plugin::agent_integration::resolve_declared_tool(
             &plugin_registry,
             command,
-            configured_custom_agents.iter().copied(),
-        )
-    };
-    // A configured default names a tool; only `-t` and `--cmd` take a command.
-    let plugin_name = |name: &str| {
-        crate::plugin::agent_integration::resolve_declared_name(
-            &plugin_registry,
-            name,
             configured_custom_agents.iter().copied(),
         )
     };
@@ -668,37 +645,27 @@ fn resolve_host_creation(
         }
     } else {
         let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
-        let configured = match inherited_tool {
-            Some(tool) => Some(tool),
-            None => configured_default(&config)
-                .map(|name| {
-                    if config
-                        .session
-                        .custom_agents
-                        .get(name)
-                        .is_some_and(|command| !command.trim().is_empty())
-                        || available.available_list().iter().any(|tool| tool == name)
-                    {
-                        return Ok(name.to_owned());
-                    }
-                    match configured_tool(name) {
-                        Some(tool) => Ok(tool),
-                        None => plugin_name(name).map_err(|held| match held {
-                            Some(held) => anyhow::Error::new(DefaultAgentUnresolved(format!(
-                                "{held}{default_fix}"
-                            ))),
-                            None => unresolved_tool(name, true),
-                        }),
-                    }
-                })
-                .transpose()?,
-        };
-        body.tool = crate::agents::resolve_default_tool(configured, available.available_list())?;
-        if !config.session.custom_agents.contains_key(&body.tool) {
-            if let Some(name) = configured_tool(&body.tool) {
-                body.tool = name;
+        body.tool = match inherited_tool {
+            Some(tool) => crate::agents::resolve_inherited_tool(
+                &config.session,
+                tool,
+                available.available_list(),
+            )?,
+            None => {
+                crate::agents::resolve_session_default(&config.session, available.available_list())
+                    .map_err(|error| match error {
+                        crate::agents::DefaultToolError::Unresolved {
+                            held: Some(held), ..
+                        } => anyhow::Error::new(DefaultAgentUnresolved(format!(
+                            "{held}{default_fix}"
+                        ))),
+                        crate::agents::DefaultToolError::Unresolved { name, held: None } => {
+                            unresolved_tool(&name, true)
+                        }
+                        crate::agents::DefaultToolError::NoneAvailable(error) => error,
+                    })?
             }
-        }
+        };
     }
     // Every selection path lands here with its canonical tool, so this one check
     // rejects the override for explicit and implicit plugin selections alike.
@@ -851,6 +818,45 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn an_unknown_agent_lists_only_the_plugin_agents_that_can_run() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir();
+        for (id, tool) in [("acme.on", "helper-on"), ("acme.off", "helper-off")] {
+            let manifest = format!(
+                "id = \"{id}\"\nname = \"Helper\"\nversion = \"1.0.0\"\napi_version = 19\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}\"\n"
+            );
+            crate::session::test_support::install_agent_plugin(id, &manifest);
+        }
+        crate::session::update_config(|config| {
+            config.plugins.get_mut("acme.off").unwrap().enabled = false;
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+
+        let message = unknown_agent_message(
+            "Unknown tool: nope",
+            &crate::plugin::registry(),
+            ["mine"].into_iter(),
+        );
+        let (_, listed) = message.split_once("Supported agents: ").unwrap();
+        let listed: Vec<_> = listed.split(", ").collect();
+        for (name, times) in [
+            ("claude", 1),
+            ("mine", 1),
+            ("helper-on", 1),
+            ("helper-off", 0),
+        ] {
+            assert_eq!(
+                listed.iter().filter(|n| **n == name).count(),
+                times,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn plugin_owned_override_follows_the_configured_command() {
         let home = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
@@ -885,6 +891,9 @@ provider_versions = ["^18"]
                         ),
                         capabilities: vec!["session.integration".into()],
                         env_policy: None,
+                        run_files: Default::default(),
+                        takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -960,24 +969,17 @@ provider_versions = ["^18"]
         assert_eq!(created(home.path()), "profile-agent");
     }
 
-    /// A configured default names an agent exactly, ignoring surrounding blanks; one
-    /// that only contains an agent's name or alias is kept as typed.
+    /// A configured default that only contains an agent's name or alias is kept as typed.
     #[test]
     #[serial_test::serial]
-    fn a_configured_default_matches_agent_names_exactly() {
+    fn a_default_that_only_contains_an_agent_name_is_kept_as_typed() {
         let home = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
         for (default, tool) in [
             ("retired-agent", "retired-agent"),
             ("lenovo-claude", "lenovo-claude"),
-            ("Claude", "claude"),
-            (" my-agent ", "my-agent"),
         ] {
             let mut config = crate::session::Config::default();
-            config
-                .session
-                .custom_agents
-                .insert("my-agent".into(), "my-agent --run".into());
             config.session.default_tool = Some(default.into());
             let resolved = resolve_offer_tool("", None, &config).unwrap();
             assert_eq!(resolved, tool, "{default}");

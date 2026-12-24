@@ -148,6 +148,23 @@ describe("mouse forwarding", () => {
     act(() => send(result.current));
     expect(ws.bytes()).toEqual([]);
   });
+
+  it("batches repeated wheel notches into chunks of 32 and caps at 256", () => {
+    const { result, ws } = mount();
+    const one = "\x1b[<64;3;3M";
+
+    ws.sent.length = 0;
+    act(() => result.current.forwardWheel(true, true, 3, 3, 5));
+    expect(ws.bytes()).toEqual([one.repeat(5)]);
+
+    ws.sent.length = 0;
+    act(() => result.current.forwardWheel(true, true, 3, 3, 70));
+    expect(ws.bytes()).toEqual([one.repeat(32), one.repeat(32), one.repeat(6)]);
+
+    ws.sent.length = 0;
+    act(() => result.current.forwardWheel(true, true, 3, 3, 500));
+    expect(ws.bytes()).toEqual(Array(8).fill(one.repeat(32)));
+  });
 });
 
 describe("clipboard", () => {

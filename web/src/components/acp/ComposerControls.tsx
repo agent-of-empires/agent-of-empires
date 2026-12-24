@@ -12,6 +12,8 @@ import { MENU, MENU_HEADING, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import { Tooltip } from "../Tooltip";
 import { authStatusExplanation, modeTone, postLegacyMode } from "./composerControlUtils";
+import { sendButtonClass } from "../messageFieldClasses";
+import { PaperPlaneIcon } from "../SendButton";
 import { SignInButton, type SignInContext, type SignInPanelPlacement } from "./SignInPopover";
 
 /** A menu row with a second line of description, so its marker sits by the first line. */
@@ -334,66 +336,6 @@ export function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
   );
 }
 
-function sendButtonClass(disabled: boolean, extra = "") {
-  return [
-    `group/send ${extra}inline-flex items-center justify-center gap-1`,
-    "rounded-lg bg-brand-600 px-2.5 py-1.5 text-text-on-brand shadow-sm",
-    "pointer-coarse:min-h-11 pointer-coarse:min-w-11",
-    "transition-all duration-100",
-    disabled ? "cursor-not-allowed opacity-40" : "hover:bg-brand-hover active:scale-[0.98]",
-  ].join(" ");
-}
-
-/** Remains clickable while disconnected so `sendPrompt` can queue the message. */
-export function SendButton({
-  connected = true,
-  disabled = false,
-  waitingFor = null,
-  connecting = false,
-  title: titleOverride = null,
-  label = null,
-  onSend,
-}: {
-  connected?: boolean;
-  disabled?: boolean;
-  /** Replaces the state's own tooltip, so it says what the composer's reason line says. */
-  title?: string | null;
-  /** Replaces the state's own accessible name, likewise. */
-  label?: string | null;
-  /** For a Session that has never started: the Agent it waits for. */
-  waitingFor?: string | null;
-  /** The Worker is running; only the connection is down. */
-  connecting?: boolean;
-  onSend: () => void;
-}) {
-  const disconnectedLabel = waitingFor
-    ? `Pending until ${waitingFor} is ready`
-    : connecting
-      ? "Send while disconnected"
-      : "Queue message until session resumes";
-  const title =
-    titleOverride ??
-    (disabled
-      ? "Type a message to send"
-      : connected
-        ? "Send, Enter"
-        : waitingFor || connecting
-          ? disconnectedLabel
-          : "Session not active, will send on resume");
-  return (
-    <button
-      type="button"
-      aria-label={label ?? (connected ? "Send message" : disconnectedLabel)}
-      title={title}
-      onClick={onSend}
-      disabled={disabled}
-      className={sendButtonClass(disabled)}
-    >
-      <PaperPlaneIcon />
-    </button>
-  );
-}
-
 export function StopButton() {
   const aui = useAui();
   return (
@@ -469,24 +411,5 @@ export function QueueSendButton({
     >
       <PaperPlaneIcon />
     </button>
-  );
-}
-
-function PaperPlaneIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="14"
-      height="14"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M22 2 11 13" />
-      <path d="M22 2 15 22l-4-9-9-4 20-7Z" />
-    </svg>
   );
 }

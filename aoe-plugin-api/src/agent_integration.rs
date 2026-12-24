@@ -90,9 +90,35 @@ fn pin_per_conversation_default() -> bool {
 /// Proxy wire versions the host speaks; `AcpProxy` must declare exactly these.
 pub const ACP_PROXY_PROTOCOL_VERSION: u32 = 2;
 
+/// The oldest primitive schema version the host still accepts.
+pub const ACP_PRIMITIVE_SCHEMA_MIN_VERSION: u32 = 3;
+
+/// Character limits of a tool card header, shared by `_meta.aoe.tool_presentation` and
+/// [`AgentToolPresentationDeclaration`].
+pub const TOOL_PRESENTATION_ICON_MAX: usize = 32;
+pub const TOOL_PRESENTATION_LABEL_MAX: usize = 64;
+pub const TOOL_PRESENTATION_PRIMARY_MAX: usize = 256;
+pub const TOOL_PRESENTATION_CHIPS_MAX: usize = 6;
+pub const TOOL_PRESENTATION_CHIP_MAX: usize = 32;
+/// Declaration bounds. The table travels in one `--execution` argv string (Linux caps it at
+/// 128 KiB). Titles and `primary_args` are bounded in bytes, which JSON escaping can double;
+/// labels and chips in characters. The template, fallback and omit fields are bounded in
+/// bytes and may not hold `"` or `\`, so they never escape. The worst case is about 75 KiB.
+pub const TOOL_PRESENTATION_TITLES_MAX: usize = 32;
+pub const TOOL_PRESENTATION_TITLE_MAX: usize = 64;
+pub const TOOL_PRESENTATION_PRIMARY_ARGS_MAX: usize = 4;
+pub const TOOL_PRESENTATION_PRIMARY_ARG_MAX: usize = 64;
+pub const TOOL_PRESENTATION_PRIMARY_TEMPLATES_MAX: usize = 2;
+pub const TOOL_PRESENTATION_PRIMARY_TEMPLATE_MAX: usize = 96;
+pub const TOOL_PRESENTATION_FALLBACK_PRIMARY_MAX: usize = 48;
+pub const TOOL_PRESENTATION_CHIP_TEMPLATES_MAX: usize = 3;
+pub const TOOL_PRESENTATION_CHIP_TEMPLATE_MAX: usize = 48;
+pub const TOOL_PRESENTATION_OMIT_ARGS_MAX: usize = 2;
+pub const TOOL_PRESENTATION_OMIT_ARG_MAX: usize = 48;
+
 /// The only `compat.capability_min_versions` key the host enforces: it floors `_session/steering`.
 pub const ACP_STEERING_CAPABILITY: &str = "steering";
-pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 3;
+pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 4;
 
 /// How a plugin supplies an agent's ACP adapter and proxy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,6 +163,22 @@ pub struct AcpAdapter {
     pub package_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<AcpAdapterBinary>,
+    /// Requires API 75: the user-installed agent CLI the adapter drives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cli: Option<AcpAgentCli>,
+}
+
+/// The agent CLI an adapter wraps, found on the user's PATH and handed to the adapter by `env`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpAgentCli {
+    /// A bare command name, not a path.
+    pub binary: String,
+    /// Variable that carries the resolved CLI path to the adapter.
+    pub env: String,
+    /// Shown when the CLI is missing; defaults to the declaration's `display_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 /// A prebuilt standalone adapter the host prefers over the package install.
@@ -260,6 +302,13 @@ pub const AGENT_PROFILE_ALIASES_MAX: usize = 8;
 /// Bytes in a reset or compact alias, its leading `/` included.
 pub const AGENT_PROFILE_ALIAS_MAX: usize = 32;
 pub const AGENT_PROFILE_MODE_ID_MAX: usize = 64;
+pub const AGENT_STARTUP_ERROR_HINTS_MAX: usize = 8;
+/// Bytes in a startup error hint's `match`, at least, so a hint cannot fire on a stray fragment.
+pub const AGENT_STARTUP_ERROR_HINT_MATCH_MIN: usize = 4;
+/// Bytes in a startup error hint's body.
+pub const AGENT_STARTUP_ERROR_HINT_BODY_MAX: usize = 1024;
+/// Bytes in a sign-in command or a hint's `docs_url`.
+pub const AGENT_PROFILE_COMMAND_MAX: usize = 256;
 
 /// Structured-view behavior of an agent; field names mirror the host's agent profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -278,6 +327,9 @@ pub struct AgentProfileDeclaration {
     pub mcp_title_separator: Option<String>,
     pub card_aliases: AgentCardAliasesDeclaration,
     pub special_titles: AgentSpecialTitlesDeclaration,
+    /// Card headers keyed by exact tool title, used when a tool call carries no
+    /// `_meta.aoe.tool_presentation`. Requires API 74.
+    pub tool_presentations: BTreeMap<String, AgentToolPresentationDeclaration>,
     /// Matched in the browser, so it must also avoid nested quantifiers.
     pub memory_path_regex: Option<String>,
     pub mobile_monitor_only: bool,
@@ -294,6 +346,42 @@ pub struct AgentProfileDeclaration {
     pub yolo_mode_id: Option<String>,
     /// Clients may offer Claude's mode taxonomy when the agent advertises no modes.
     pub legacy_mode_fallback: Option<bool>,
+    /// Requires API 74, as do the two fields after it: without a reset time, the usage-limit
+    /// banner quotes the agent's own status. Omitted means on.
+    pub use_agent_wording: Option<bool>,
+    /// How a user signs the agent in, shown when it reports a missing login.
+    pub sign_in: Option<AgentSignInDeclaration>,
+    /// Hints shown for a startup error whose message contains `match`, ignoring case.
+    pub startup_error_hints: Vec<AgentStartupErrorHint>,
+}
+
+/// How a user signs an agent in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSignInDeclaration {
+    /// Run in a terminal where the agent runs, such as `claude auth login`.
+    pub command: String,
+    /// The API key alternative, read from the environment that runs `aoe serve`.
+    pub api_key_env: String,
+    /// Replaces `command` in a sandboxed session, whose container cannot take a browser
+    /// callback on localhost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_command: Option<String>,
+}
+
+/// A hint for a startup error.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStartupErrorHint {
+    /// A literal substring of the error message, matched ignoring case.
+    #[serde(rename = "match")]
+    pub pattern: String,
+    pub title: String,
+    /// Plain text.
+    pub body: String,
+    /// An `https://` link to more help.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<String>,
 }
 
 impl AgentProfileDeclaration {
@@ -333,9 +421,101 @@ pub struct AgentCardAliasesDeclaration {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentSpecialTitlesDeclaration {
     pub skill_names: Vec<String>,
-    pub schedule_names: Vec<String>,
-    pub harness_names: Vec<String>,
     pub workflow_names: Vec<String>,
+    /// Deprecated: accepted so older manifests still parse, and ignored by the host.
+    #[serde(skip_serializing)]
+    pub schedule_names: Vec<String>,
+    /// Deprecated: accepted so older manifests still parse, and ignored by the host.
+    #[serde(skip_serializing)]
+    pub harness_names: Vec<String>,
+}
+
+/// One tool's card header. Each field obeys the `TOOL_PRESENTATION_*` limits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentToolPresentationDeclaration {
+    /// A lucide icon name such as `calendar-plus`.
+    pub icon: Option<String>,
+    pub label: Option<String>,
+    /// Templates tried in order; the first whose placeholders all resolve is the primary text.
+    /// See [`parse_tool_template`].
+    pub primary_templates: Vec<String>,
+    /// Input arguments tried after the templates; the first one holding a string is the primary.
+    pub primary_args: Vec<String>,
+    /// The primary text when no template or argument resolves.
+    pub fallback_primary: Option<String>,
+    pub chips: Vec<String>,
+    /// Chips appended after `chips`, each only when all its placeholders resolve.
+    pub chip_templates: Vec<String>,
+    /// Input arguments the card leaves out of its input block.
+    pub omit_args: Vec<String>,
+    pub role: Option<AgentToolRole>,
+}
+
+/// One piece of a tool presentation template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolTemplatePart<'a> {
+    Text(&'a str),
+    Arg {
+        name: &'a str,
+        format: ToolTemplateFormat,
+    },
+}
+
+/// How a `{name:format}` placeholder renders its argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolTemplateFormat {
+    /// `{name}`: a nonempty string.
+    Text,
+    /// `{name:duration}`: a number of seconds, such as `3m 14s`.
+    Duration,
+    /// `{name:duration_ms}`: a number of milliseconds.
+    DurationMs,
+    /// `{name:flag}`: the argument's name when it is `true`. Chip templates only.
+    Flag,
+}
+
+/// Splits a template into text and placeholders, or `None` for a stray brace, an empty
+/// argument name or an unknown format.
+pub fn parse_tool_template(template: &str) -> Option<Vec<ToolTemplatePart<'_>>> {
+    let mut parts = Vec::new();
+    let mut rest = template;
+    while let Some(open) = rest.find(['{', '}']) {
+        if rest[open..].starts_with('}') {
+            return None;
+        }
+        if open > 0 {
+            parts.push(ToolTemplatePart::Text(&rest[..open]));
+        }
+        let after = &rest[open + 1..];
+        let close = after
+            .find(['{', '}'])
+            .filter(|&i| after[i..].starts_with('}'))?;
+        let (name, format) = match after[..close].split_once(':') {
+            None => (&after[..close], ToolTemplateFormat::Text),
+            Some((name, "duration")) => (name, ToolTemplateFormat::Duration),
+            Some((name, "duration_ms")) => (name, ToolTemplateFormat::DurationMs),
+            Some((name, "flag")) => (name, ToolTemplateFormat::Flag),
+            Some(_) => return None,
+        };
+        if name.is_empty() {
+            return None;
+        }
+        parts.push(ToolTemplatePart::Arg { name, format });
+        rest = &after[close + 1..];
+    }
+    if !rest.is_empty() {
+        parts.push(ToolTemplatePart::Text(rest));
+    }
+    Some(parts)
+}
+
+/// The card a tool asks for where a header is not enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentToolRole {
+    TodoList,
+    Workflow,
 }
 
 /// Agent hooks installed into the agent's JSON settings file.

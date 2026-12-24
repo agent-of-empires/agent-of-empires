@@ -6,7 +6,7 @@ import { BUTTON_INLINE, MENU, MENU_PHONE } from "../lib/surfaces";
 import { useOutsideDismiss } from "./useOutsideDismiss";
 
 const TEXT = "Live updates are delayed";
-const DOT = "size-[7px] shrink-0 rounded-full bg-status-waiting";
+const DOT = "size-[7px] shrink-0 rounded-full bg-status-warning";
 const DISMISS =
   "size-8 max-md:size-11 shrink-0 inline-flex items-center justify-center rounded-lg text-text-secondary hover:bg-surface-700/60 hover:text-text-primary cursor-pointer";
 

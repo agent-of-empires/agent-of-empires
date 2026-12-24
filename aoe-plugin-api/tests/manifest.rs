@@ -1198,6 +1198,15 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
     let reparsed = PluginManifest::from_toml_str(&toml::to_string(&m).unwrap()).unwrap();
     assert_eq!(reparsed.agent_integrations[0], m.agent_integrations[0]);
 
+    // The removed schedule and harness lists still parse, at any api_version.
+    let deprecated = PROFILE.replace(
+        "skill_names = [\"Skill\"]\n",
+        "skill_names = [\"Skill\"]\nschedule_names = [\"Cron\"]\nharness_names = [\"Run\"]\n",
+    );
+    for api in [35, aoe_plugin_api::API_VERSION] {
+        parse(api, &deprecated);
+    }
+
     for extra in [
         "key = \"x\"\n",
         "oneshot_gate = \"x\"\n",
@@ -1276,6 +1285,50 @@ fn agent_profile_mcp_title_separator_needs_api_49_and_is_bounded() {
                 .any(|e| e.contains("agent_integrations[0].profile.mcp_title_separator must")),
             "{separator:?}: {errors:?}"
         );
+    }
+}
+
+#[test]
+fn agent_profile_help_needs_api_74_and_is_bounded() {
+    let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
+    let ok = with(
+        "use_agent_wording = false\n\
+         sign_in = { command = \"x login\", api_key_env = \"X_API_KEY\", sandbox_command = \"x login --device\" }\n\
+         startup_error_hints = [{ match = \"failed to launch\", title = \"T\", body = \"B\", docs_url = \"https://e.com/#a\" }]",
+    );
+    let profile = parse(74, &ok).agent_integrations[0]
+        .profile
+        .clone()
+        .unwrap();
+    assert_eq!(
+        profile.sign_in.unwrap().sandbox_command.as_deref(),
+        Some("x login --device")
+    );
+    assert_eq!(profile.startup_error_hints[0].pattern, "failed to launch");
+    parse(
+        74,
+        &with("startup_error_hints = [{ match = \"fail\", title = \"T\", body = \"B\" }]"),
+    );
+    let errors = invalid(73, &ok);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("require api_version >= 74")),
+        "{errors:?}"
+    );
+    for (extra, want) in [
+        ("sign_in = { command = \" \", api_key_env = \"K\" }", "sign_in.command"),
+        ("sign_in = { command = \"x\", api_key_env = \"1K\" }", "sign_in.api_key_env"),
+        ("startup_error_hints = [{ match = \"\", title = \"T\", body = \"B\" }]", ".match must be"),
+        ("startup_error_hints = [{ match = \"abc\", title = \"T\", body = \"B\" }]", ".match must be"),
+        ("startup_error_hints = [{ match = \"abc \", title = \"T\", body = \"B\" }]", ".match must be"),
+        (
+            "startup_error_hints = [{ match = \"fail\", title = \"T\", body = \"B\", docs_url = \"javascript:alert(1)\" }]",
+            "docs_url",
+        ),
+    ] {
+        let errors = invalid(74, &with(extra));
+        assert!(errors.iter().any(|e| e.contains(want)), "{extra}: {errors:?}");
     }
 }
 
@@ -1530,6 +1583,140 @@ fn agent_profile_is_validated() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn tool_presentations_are_validated() {
+    let entry = |title: &str, body: &str| {
+        format!("[agent_integrations.profile.tool_presentations.\"{title}\"]\n{body}\n")
+    };
+    let table = |title: &str, body: &str| acp_body(&format!("{}{ACP}", entry(title, body)));
+    let ok = table("Wake", "label = \"Wake\"");
+    let titles = (0..33)
+        .map(|n| format!("[agent_integrations.profile.tool_presentations.t{n}]\n"))
+        .collect::<String>();
+    let cases = [
+        (
+            ok.clone(),
+            68,
+            "tool_presentations requires api_version >= 74",
+        ),
+        (
+            agent(&entry("Wake", "label = \"Wake\"")),
+            74,
+            "tool_presentations require acp",
+        ),
+        (format!("{PROFILE}{titles}"), 74, "at most 32 tools"),
+        (table(&"x".repeat(65), ""), 74, "at most 64 bytes"),
+        (table("Wake", "icon = \"Bad_Icon\""), 74, ".icon"),
+        (table("Wake", "label = \"\""), 74, ".label"),
+        (
+            table("Wake", "primary_args = [\"a\", \"b\", \"c\", \"d\", \"e\"]"),
+            74,
+            ".primary_args",
+        ),
+        (
+            table("Wake", &format!("primary_args = [\"{}\"]", "a".repeat(65))),
+            74,
+            ".primary_args",
+        ),
+        (
+            table(
+                "Wake",
+                "chips = [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\"]",
+            ),
+            74,
+            ".chips",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a}\", \"{b}\", \"{c}\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table(
+                "Wake",
+                &format!("primary_templates = [\"{{a}}{}\"]", "x".repeat(94)),
+            ),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"no placeholder\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a:flag}\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a:hours}\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a}: '\\\"'\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table(
+                "Wake",
+                &format!("fallback_primary = \"{}\"", "x".repeat(49)),
+            ),
+            74,
+            ".fallback_primary",
+        ),
+        (
+            table(
+                "Wake",
+                "chip_templates = [\"{a}\", \"{b}\", \"{c}\", \"{d}\"]",
+            ),
+            74,
+            ".chip_templates",
+        ),
+        (
+            table(
+                "Wake",
+                &format!("chip_templates = [\"{{a}}{}\"]", "x".repeat(46)),
+            ),
+            74,
+            ".chip_templates",
+        ),
+        (
+            table("Wake", "omit_args = [\"a\", \"b\", \"c\"]"),
+            74,
+            ".omit_args",
+        ),
+        (
+            table("Wake", &format!("omit_args = [\"{}\"]", "a".repeat(49))),
+            74,
+            ".omit_args",
+        ),
+    ];
+    parse(
+        74,
+        &table(
+            "Wake",
+            "primary_templates = [\"in {d:duration}: {r}\"]\nfallback_primary = \"later\"\n\
+             chip_templates = [\"{p:flag}\", \"{t:duration_ms}\"]\nomit_args = [\"prompt\"]",
+        ),
+    );
+    parse(74, &ok);
+    for (body, api, want) in cases {
+        let errors = invalid(api, &body);
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{want}: {errors:?}"
+        );
     }
 }
 
@@ -2016,7 +2203,7 @@ fn acp_declaration_is_gated_and_round_trips() {
 
 #[test]
 fn acp_declaration_rejects_bad_fields() {
-    let cases: [(&str, &str, &str); 42] = [
+    let cases: [(&str, &str, &str); 43] = [
         ("id = \"example\"", "id = \"Bad Id\"", "acp.id"),
         ("id = \"example\"", "id = \"\"", "acp.id"),
         ("[\"example-cli\"]", "[\"example\"]", "aliases"),
@@ -2027,6 +2214,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
         ("protocol_version = 2", "protocol_version = 3", "protocol_version"),
         ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 5", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),
@@ -2071,6 +2259,53 @@ fn acp_declaration_rejects_bad_fields() {
 }
 
 #[test]
+fn acp_agent_cli_needs_api_75_and_a_bare_binary_and_allowed_env() {
+    let body = |binary: &str, env: &str| {
+        acp_body(&ACP.replace(
+            "[agent_integrations.acp.adapter.binary]\n",
+            &format!(
+                "[agent_integrations.acp.adapter.agent_cli]\nbinary = \"{binary}\"\nenv = \"{env}\"\n[agent_integrations.acp.adapter.binary]\n"
+            ),
+        ))
+    };
+    let ok = body("example", "EXAMPLE_CLI_PATH");
+    let parsed = parse(75, &ok);
+    let adapter = parsed.agent_integrations[0].acp.as_ref().unwrap();
+    assert_eq!(
+        adapter
+            .adapter
+            .as_ref()
+            .unwrap()
+            .agent_cli
+            .as_ref()
+            .unwrap()
+            .binary,
+        "example"
+    );
+    for (api, text, want) in [
+        (74, ok, "agent_cli requires api_version >= 75"),
+        (
+            75,
+            body("bin/example", "EXAMPLE_CLI_PATH"),
+            "agent_cli.binary",
+        ),
+        (
+            75,
+            body("--example", "EXAMPLE_CLI_PATH"),
+            "agent_cli.binary",
+        ),
+        (75, body("example", "NODE_OPTIONS"), "agent_cli.env"),
+        (75, body("example", "AOE_CLI_PATH"), "agent_cli.env"),
+    ] {
+        let errors = invalid(api, &text);
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{want}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn acp_initial_mode_requires_api_60() {
     let body = acp_body(&ACP.replace(
         "[[agent_integrations.acp.profile.modes]]",
@@ -2084,12 +2319,14 @@ fn acp_initial_mode_requires_api_60() {
 }
 
 #[test]
-fn session_transcript_provide_is_gated_on_v47() {
-    let body = "capabilities = [\"session.transcript.provide\"]\n";
-    let errors = invalid(46, body);
-    let want = "the session.transcript.provide capability requires api_version >= 47";
-    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
-    parse(47, body);
+fn a_capability_is_gated_on_its_version() {
+    for (capability, version) in [("session.transcript.provide", 47), ("speech.input", 74)] {
+        let body = format!("capabilities = [\"{capability}\"]\n");
+        let errors = invalid(version - 1, &body);
+        let want = format!("the {capability} capability requires api_version >= {version}");
+        assert!(errors.iter().any(|e| e.contains(&want)), "{errors:?}");
+        parse(version, &body);
+    }
 }
 
 #[test]

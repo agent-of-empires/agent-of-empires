@@ -268,6 +268,7 @@ mod attach {
             display_name: "Fake".into(),
             compat: ProxyCompat::default(),
             adapter: Default::default(),
+            bundled: None,
         }
     }
 
@@ -305,6 +306,7 @@ mod attach {
             Some(proxy_spec()),
             false,
             proxy_spec().adapter,
+            None,
         )
         .await
     }
@@ -327,7 +329,7 @@ mod attach {
                 });
                 if let Some(after) = after {
                     update["_meta"] = serde_json::json!({
-                        "aoe": {"v": 3, "key": text, "after_adapter_sequence": after}
+                        "aoe": {"v": 4, "key": text, "after_adapter_sequence": after}
                     });
                 }
                 let frame = serde_json::json!({

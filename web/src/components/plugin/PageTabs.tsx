@@ -32,7 +32,7 @@ function Extras({ tab: { count, mark } }: { tab: PageTab }) {
       {mark && (
         <PluginIdentityIcon
           icon={mark.icon}
-          className={`size-3.5 ${mark.tone === "warning" ? "text-status-waiting" : "text-text-dim"}`}
+          className={`size-3.5 ${mark.tone === "warning" ? "text-status-warning" : "text-text-dim"}`}
         />
       )}
     </>

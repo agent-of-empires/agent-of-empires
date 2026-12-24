@@ -175,8 +175,13 @@
             "capabilities": [
               "string"
             ],
+            "env_policy": "string",
             "granted_at": "string",
-            "manifest_hash": "string"
+            "manifest_hash": "string",
+            "run_files": {
+              "bin/worker": "string"
+            },
+            "takeover_policy": "string"
           },
           "settings": {
             "key": "string"
@@ -522,6 +527,7 @@
       "fork_pending": "string",
       "group_path": "string",
       "hidden_at": "string",
+      "host_terminal_takeover_owner": "string",
       "id": "string",
       "idempotency_key": "string",
       "idle_dormant_since": "string",
@@ -555,6 +561,11 @@
       ],
       "mcp_toggles": {
         "docs": "boolean"
+      },
+      "minted_launch": {
+        "confirmed": "boolean",
+        "launch_id": "string",
+        "session_id": "string"
       },
       "native_birth_checkpoint": {
         "capture_started_at": {
@@ -656,6 +667,11 @@
           "intent": {
             "kind": "string",
             "value": "string"
+          },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
           },
           "pi_session_path": "string",
           "resume_binding": {
@@ -784,6 +800,11 @@
           "intent": {
             "kind": "string",
             "value": "string"
+          },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
           },
           "pi_session_path": "string",
           "resume_binding": {
@@ -1308,6 +1329,11 @@
               "kind": "string",
               "value": "string"
             },
+            "minted_launch": {
+              "confirmed": "boolean",
+              "launch_id": "string",
+              "session_id": "string"
+            },
             "pi_session_path": "string",
             "resume_binding": {
               "execution": {
@@ -1435,6 +1461,11 @@
             "intent": {
               "kind": "string",
               "value": "string"
+            },
+            "minted_launch": {
+              "confirmed": "boolean",
+              "launch_id": "string",
+              "session_id": "string"
             },
             "pi_session_path": "string",
             "resume_binding": {
@@ -1626,6 +1657,11 @@
             "kind": "string",
             "value": "string"
           },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
+          },
           "pi_session_path": "string",
           "resume_binding": {
             "execution": {
@@ -1744,6 +1780,11 @@
             "kind": "string",
             "value": "string"
           },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
+          },
           "pi_session_path": "string",
           "resume_binding": {
             "execution": {
@@ -1795,6 +1836,10 @@
       "trashed_at": "string",
       "unproven_native_birth_generation": "number",
       "unread": "boolean",
+      "unwritten_pin": {
+        "launch_id": "string",
+        "session_id": "string"
+      },
       "view": "string",
       "workspace_info": {
         "branch": "string",

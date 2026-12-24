@@ -65,6 +65,9 @@ pub struct ApprovalOption {
     pub option_id: String,
     pub name: String,
     pub kind: ApprovalOptionKind,
+    /// Markdown from the request's `_meta.aoe.option_preview`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// Mirror of ACP `PermissionOptionKind`, owned here so the wire type the
@@ -117,8 +120,14 @@ pub struct ResolvedApproval {
 const SYSTEM_DIRS: [&str; 4] = ["/etc/", "/private/etc/", "/usr/", "/system/"];
 
 /// Heuristic for "this tool call is destructive enough that mobile UI
-/// should require long-press confirmation."
-pub fn is_destructive(tool_name: &str, kind: &str, args_preview: &str) -> bool {
+/// should require long-press confirmation." `input` is the call's arguments where the caller
+/// still has them: `args_preview` is cut at 16 KiB, and then its path can't be read.
+pub fn is_destructive(
+    tool_name: &str,
+    kind: &str,
+    args_preview: &str,
+    input: Option<&serde_json::Value>,
+) -> bool {
     let runs_command = matches!(tool_name, "Bash" | "Terminal") || kind == "execute";
     let edits_file = matches!(tool_name, "Write" | "Edit") || kind == "edit";
     let title_and_args = format!("{tool_name}\n{args_preview}").to_lowercase();
@@ -137,7 +146,11 @@ pub fn is_destructive(tool_name: &str, kind: &str, args_preview: &str) -> bool {
 
     // The arguments also hold the file's text, where `#!/usr/bin/env`
     // would match, so they only count when no path can be read.
-    let path = summarize_target("edit", args_preview).to_lowercase();
+    let path = input
+        .and_then(serde_json::Value::as_object)
+        .and_then(|args| target_text("edit", args))
+        .unwrap_or_else(|| summarize_target("edit", args_preview))
+        .to_lowercase();
     if path.is_empty() {
         return title_and_args.contains(".ssh/")
             || SYSTEM_DIRS.iter().any(|dir| title_and_args.contains(dir));
@@ -179,10 +192,12 @@ pub fn summarize_target(kind: &str, args_preview: &str) -> String {
     let Ok(serde_json::Value::Object(args)) = serde_json::from_str(args_preview) else {
         return String::new();
     };
-    match tool_target(kind, &args) {
-        Some(ToolTarget::Path(value) | ToolTarget::Command(value)) => value.to_owned(),
-        None => String::new(),
-    }
+    target_text(kind, &args).unwrap_or_default()
+}
+
+fn target_text(kind: &str, args: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    tool_target(kind, args)
+        .map(|(ToolTarget::Path(value) | ToolTarget::Command(value))| value.to_owned())
 }
 
 #[cfg(test)]
@@ -195,6 +210,7 @@ mod tests {
             option_id: id.into(),
             name: id.into(),
             kind,
+            preview: None,
         };
         let cases = [
             ("empty", vec![], false),

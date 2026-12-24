@@ -1507,6 +1507,14 @@ pub(crate) fn lifecycle_rejection(
     state: &AppState,
     error: &anyhow::Error,
 ) -> Option<axum::response::Response> {
+    if let Some(&busy) = error.downcast_ref::<super::restart_all::TargetBusy>() {
+        let mut response = crate::server::api::api_error_with_code_header(
+            ApiErrorCode::LifecycleLocked,
+            busy.to_string(),
+        );
+        response.extensions_mut().insert(busy);
+        return Some(response);
+    }
     match error.downcast_ref::<LifecycleTargetError>() {
         Some(LifecycleTargetError::Missing) => {
             return Some(if state.cityhall_mode {
@@ -1580,6 +1588,12 @@ pub(crate) fn lifecycle_rejection(
     // is talking to a session that no longer exists, not to a busy one.
     if error.is::<crate::session::SessionGone>() {
         return Some(crate::server::api::session_not_found());
+    }
+    if error.is::<crate::session::PaneNotRunning>() {
+        return Some(crate::server::api::api_error_with_code_header(
+            ApiErrorCode::SessionNotRunning,
+            error.to_string(),
+        ));
     }
     let (code, operation, message) = match error
         .downcast_ref::<crate::session::LifecycleReservationError>()
@@ -1705,11 +1719,42 @@ pub(crate) fn reserve_structured_user_stop(row: &mut Instance) -> anyhow::Result
     Ok(generation)
 }
 
+pub(crate) enum StructuredStopTarget {
+    Session {
+        turn: Option<crate::acp::acp_client::TurnProbe>,
+        highest_seq: Option<u64>,
+    },
+    Worker {
+        runner: crate::acp::runner_lifecycle::RunnerIdentity,
+        term_grace: std::time::Duration,
+        storage: crate::session::Storage,
+        profile_retention: crate::server::state::WorkerProfileRetention,
+    },
+}
+
+#[cfg(test)]
+impl StructuredStopTarget {
+    const SESSION: Self = Self::Session {
+        turn: None,
+        highest_seq: None,
+    };
+}
+
+pub(crate) fn worker_stop_refused(message: impl Into<String>) -> axum::response::Response {
+    crate::server::api::api_error_with_code_header(ApiErrorCode::StaleTarget, message)
+}
+
 struct StructuredStopCommit {
     native: crate::server::session_store::NativeSessionStore,
     generation: u64,
     target: crate::acp::supervisor::RetirementTarget,
     publication: anyhow::Result<()>,
+    worker_fence: Option<ExactWorkerStopFence>,
+}
+
+struct ExactWorkerStopFence {
+    _claim: crate::server::acp_reconciler::WorkerRetirementClaim,
+    _profile: crate::server::state::WorkerProfileRetention,
 }
 
 /// A conditional stop's turn ended before the worker was captured.
@@ -1740,29 +1785,67 @@ fn commit_structured_user_stop(
     state: Arc<AppState>,
     profile: &str,
     id: &str,
-    turn: Option<crate::acp::acp_client::TurnProbe>,
-    highest_seq: Option<u64>,
+    selected: StructuredStopTarget,
 ) -> anyhow::Result<StructuredStopCommit> {
+    use crate::server::session_store::NativeSessionStore;
     use crate::session::SessionStore;
-    let native = crate::server::session_store::NativeSessionStore::open(
-        state.clone(),
-        profile,
-        Some(id.to_owned()),
-    )?;
+    let (native, worker, turn, highest_seq) = match selected {
+        StructuredStopTarget::Session { turn, highest_seq } => (
+            NativeSessionStore::open(state.clone(), profile, Some(id.to_owned()))?,
+            None,
+            turn,
+            highest_seq,
+        ),
+        StructuredStopTarget::Worker {
+            runner,
+            term_grace,
+            storage,
+            profile_retention,
+        } => (
+            NativeSessionStore::from_bound_storage(state.clone(), storage, id.to_owned())?,
+            Some((runner, term_grace, profile_retention)),
+            None,
+            None,
+        ),
+    };
     let _title = crate::session::acquire_session_title_lock(id)?;
+    if worker.is_some() {
+        native
+            .storage()
+            .verify_bound_profile()
+            .map_err(|_| crate::session::SessionGone)?;
+    }
     let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
     // Capture after the birth flock: a child born before this fence is ours to settle.
-    let target = state.acp_supervisor.capture_retirement(id)?;
-    // The probe watches the claiming worker's tracker; a respawn since the claim
-    // gives the captured lease another epoch (or none), and that worker does not
-    // own the turn.
-    let epoch = target
-        .lease
-        .as_ref()
-        .map(crate::acp::runner_lifecycle::Lease::epoch);
-    if turn.is_some_and(|turn| !turn_is_owned(&turn, epoch)) {
-        return Err(StaleStopTarget.into());
-    }
+    let exact = worker.is_some();
+    let (target, worker_fence) = if let Some((runner, term_grace, profile_retention)) = worker {
+        native
+            .storage()
+            .verify_bound_profile()
+            .map_err(|_| crate::session::SessionGone)?;
+        // The orphan sweep can see the Stopped row before the supervisor takes ownership.
+        let claim =
+            crate::server::acp_reconciler::WorkerRetirementClaim::try_acquire(&state, id, runner)
+                .ok_or(LifecycleTargetError::Busy)?;
+        let target = state
+            .acp_supervisor
+            .capture_worker_retirement(id, profile, runner, term_grace)?;
+        let fence = ExactWorkerStopFence {
+            _claim: claim,
+            _profile: profile_retention,
+        };
+        (target, Some(fence))
+    } else {
+        let target = state.acp_supervisor.capture_retirement(id)?;
+        let epoch = target
+            .lease
+            .as_ref()
+            .map(crate::acp::runner_lifecycle::Lease::epoch);
+        if turn.is_some_and(|turn| !turn_is_owned(&turn, epoch)) {
+            return Err(StaleStopTarget.into());
+        }
+        (target, None)
+    };
     let mut generation = None;
     let mut mutation = |rows: &mut Vec<Instance>, _: &mut Vec<crate::session::Group>| {
         #[cfg(test)]
@@ -1773,10 +1856,11 @@ fn commit_structured_user_stop(
                 }
             });
         }
-        let row = rows
-            .iter_mut()
-            .find(|row| row.id == id)
-            .ok_or(crate::session::SessionGone)?;
+        let mut matching = rows.iter_mut().filter(|row| row.id == id);
+        let row = matching.next().ok_or(crate::session::SessionGone)?;
+        if exact && matching.next().is_some() {
+            return Err(crate::acp::supervisor::SupervisorError::Superseded(id.into()).into());
+        }
         generation = Some(reserve_structured_user_stop(row)?);
         if row
             .pending_initial_turn
@@ -1803,6 +1887,7 @@ fn commit_structured_user_stop(
         generation,
         target,
         publication,
+        worker_fence,
     })
 }
 
@@ -1812,12 +1897,12 @@ async fn finish_structured_user_stop(
     committed: StructuredStopCommit,
     initiator: Option<String>,
 ) -> Result<(), axum::response::Response> {
-    use crate::session::SessionStore;
     let StructuredStopCommit {
         native,
         generation,
         target,
         publication,
+        worker_fence,
     } = committed;
     let retirement = state
         .acp_supervisor
@@ -1828,76 +1913,104 @@ async fn finish_structured_user_stop(
             initiator,
         )
         .await;
-    let released = if retirement.is_ok() {
-        let release_id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let lifecycle = native
-                .storage()
-                .acquire_instance_lifecycle_lock(&release_id)?;
-            native.storage().verify_bound_profile()?;
-            // A newer stop or explicit resume owns its own hook status files.
-            let rows = native.storage().load()?;
-            if let Some(row) = rows
-                .iter()
-                .find(|row| row.id == release_id && row.lifecycle_generation == generation)
-            {
-                crate::hooks::cleanup_hook_status_dir(&release_id);
-                if let Err(error) = crate::session::worktree_edit::stop_pinned_sandbox_container(row) {
-                    tracing::warn!(target: "containers.runtime", session = %release_id, %error, "sandbox container stop after structured stop failed");
-                }
-            }
-            native.release_lifecycle_reservation(
-                &release_id,
-                crate::session::LifecycleRelease::Reservation(LifecycleOperation::Stop),
-                generation,
-                Some(lifecycle),
-            )
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|result| result)
-    } else {
-        Ok(())
-    };
-    // A committed stop must still settle its captured runner when adoption fails.
-    publication.map_err(|error| structured_lifecycle_error(state, error))?;
     if let Err(error) = retirement {
         tracing::warn!(target: "http.api.sessions", session = %id, %error, "structured stop retirement unproven");
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "teardown_pending",
-            "The original structured worker is still stopping",
-        ));
-    }
-    released.map_err(|error| structured_lifecycle_error(state, error))?;
-    {
-        let _publication = state.publication.write().await;
-        if let Some(row) = state
-            .instances
-            .write()
-            .await
-            .iter_mut()
-            .find(|row| row.id == id && row.lifecycle_generation == generation)
-        {
-            row.plugin_revival_pending = false;
+        let message = "The original structured worker is still stopping";
+        if let Some(fence) = worker_fence {
+            if let Err(error) = publication {
+                tracing::warn!(target: "http.api.sessions", session = %id, %error, "pending Worker stop could not be published");
+            }
+            let pending = state.clone();
+            let id = id.to_owned();
+            // The reaper owns teardown. Reacquire Session locks only to finalize a proven stop.
+            state.runtime.work.spawn("acp.exact_stop_settlement", async move {
+                    let _fence = fence;
+                    let admission = async {
+                        target.wait_for_exact_settlement().await;
+                        let submission = pending.session_service.prompt_submission_for_session(&id).await?;
+                        let instance = pending.instance_lock(&id).await.lock_owned().await;
+                        Some((submission, instance))
+                    };
+                    let Some((_submission, _instance)) = (tokio::select! {
+                        biased;
+                        _ = pending.shutdown.cancelled() => None,
+                        guards = admission => guards,
+                    }) else {
+                        return;
+                    };
+                    if let Err(error) = release_structured_stop(native, id.clone(), generation).await {
+                    tracing::warn!(target: "http.api.sessions", session = %id, %error, "settled Worker stop could not release its reservation");
+                } else {
+                    clear_structured_stop_revival(&pending, &id, generation).await;
+                }
+            });
+            return Err(crate::server::api::api_error_with_code_header(
+                ApiErrorCode::AcpWorkerRetirementPending,
+                message,
+            ));
         }
+        publication.map_err(|error| structured_lifecycle_error(state, error))?;
+        return Err(api_error(StatusCode::CONFLICT, "teardown_pending", message));
     }
+    let released = release_structured_stop(native, id.to_owned(), generation).await;
+    publication.map_err(|error| structured_lifecycle_error(state, error))?;
+    released.map_err(|error| structured_lifecycle_error(state, error))?;
+    clear_structured_stop_revival(state, id, generation).await;
     Ok(())
 }
 
-/// The caller retains namespace, submission and instance exclusion.
+async fn release_structured_stop(
+    native: crate::server::session_store::NativeSessionStore,
+    id: String,
+    generation: u64,
+) -> anyhow::Result<()> {
+    use crate::session::SessionStore;
+    tokio::task::spawn_blocking(move || {
+        let lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
+        native.storage().verify_bound_profile()?;
+        let rows = native.storage().load()?;
+        if let Some(row) = rows.iter().find(|row| row.id == id && row.lifecycle_generation == generation) {
+            crate::hooks::cleanup_hook_status_dir(&id);
+            if let Err(error) = crate::session::worktree_edit::stop_pinned_sandbox_container(row) {
+                tracing::warn!(target: "containers.runtime", session = %id, %error, "sandbox container stop after structured stop failed");
+            }
+        }
+        native.release_lifecycle_reservation(
+            &id,
+            crate::session::LifecycleRelease::Reservation(LifecycleOperation::Stop),
+            generation,
+            Some(lifecycle),
+        )
+    })
+    .await?
+}
+
+async fn clear_structured_stop_revival(state: &AppState, id: &str, generation: u64) {
+    let _publication = state.publication.write().await;
+    if let Some(row) = state
+        .instances
+        .write()
+        .await
+        .iter_mut()
+        .find(|row| row.id == id && row.lifecycle_generation == generation)
+    {
+        row.plugin_revival_pending = false;
+    }
+}
+
+/// The caller retains submission and instance exclusion for the request.
 pub(crate) async fn stop_structured_with_commit(
     state: &Arc<AppState>,
     profile: String,
     id: &str,
-    turn: Option<crate::acp::acp_client::TurnProbe>,
+    selected: StructuredStopTarget,
     initiator: Option<String>,
-    highest_seq: Option<u64>,
 ) -> Result<(), axum::response::Response> {
     let worker_state = state.clone();
     let stop_id = id.to_owned();
+    let exact = matches!(selected, StructuredStopTarget::Worker { .. });
     let committed = tokio::task::spawn_blocking(move || {
-        commit_structured_user_stop(worker_state, &profile, &stop_id, turn, highest_seq)
+        commit_structured_user_stop(worker_state, &profile, &stop_id, selected)
     })
     .await
     .map_err(anyhow::Error::from)
@@ -1909,6 +2022,16 @@ pub(crate) async fn stop_structured_with_commit(
                 || error.is::<crate::server::session_store::StopHistoryAdvanced>() =>
         {
             return Err(crate::server::api::acp::stale_target_response(state, id).await)
+        }
+        Err(error)
+            if exact
+                && (error.is::<crate::session::SessionGone>()
+                    || error.is::<crate::acp::supervisor::SupervisorError>()) =>
+        {
+            tracing::warn!(target: "http.api.sessions", session = %id, %error, "exact worker stop refused");
+            return Err(worker_stop_refused(
+                "The selected worker changed or its Session could not be verified; nothing changed",
+            ));
         }
         Err(error) => return Err(structured_lifecycle_error(state, error)),
     };
@@ -2061,9 +2184,15 @@ async fn stop_with_commit(
             .iter()
             .any(|row| row.id == id && row.is_structured())
     {
-        return stop_structured_with_commit(state, profile, id, turn, initiator, highest_seq)
-            .await
-            .map(|()| StopTerminalOutcome::Stopped);
+        return stop_structured_with_commit(
+            state,
+            profile,
+            id,
+            StructuredStopTarget::Session { turn, highest_seq },
+            initiator,
+        )
+        .await
+        .map(|()| StopTerminalOutcome::Stopped);
     }
     let stop_profile = profile.clone();
     let stop_id = id.to_owned();
@@ -2621,7 +2750,7 @@ async fn restart_on_account(
 
 /// A user restart. One that requires the conversation to move with the account and fails puts
 /// the account it found back, so the session never sits on an account without its transcript.
-async fn explicit_restart(
+pub(super) async fn explicit_restart(
     state: Arc<AppState>,
     id: String,
     body: crate::daemon::RestartSessionBody,
@@ -3311,6 +3440,7 @@ fn admit_restart(
     body: &crate::daemon::RestartSessionBody,
     account_swap: bool,
     launched: bool,
+    preserve_triage: bool,
 ) -> anyhow::Result<()> {
     let now = crate::time::Timestamp::now();
     if let Err(blocked) = row.ensure_startable() {
@@ -3345,7 +3475,9 @@ fn admit_restart(
     if body.unsnooze {
         row.unsnooze();
     }
-    row.touch_last_accessed();
+    if !preserve_triage {
+        row.touch_last_accessed();
+    }
     row.idle_dormant_since = None;
     row.set_idle_entry(None);
     row.last_error.clear();
@@ -3451,6 +3583,7 @@ async fn admit_restart_sandbox_login(
     state: &Arc<AppState>,
     id: &str,
     body: &crate::daemon::RestartSessionBody,
+    batch_generation: Option<u64>,
 ) -> Option<axum::response::Response> {
     let mut row = state
         .instances
@@ -3510,6 +3643,7 @@ async fn admit_restart_sandbox_login(
             };
         }
         check_terminal_launch_target(&row, &row.source_profile, expected_profile.as_deref())?;
+        check_restart_batch_admission(&row, batch_generation)?;
         apply_restart_settings(
             &mut row,
             target.as_deref(),
@@ -3526,7 +3660,12 @@ async fn admit_restart_sandbox_login(
     .await;
     match checked {
         Ok(Ok(())) => None,
-        Ok(Err(error)) => launch_rejection(state, &error, body.expected_terminal_profile.is_some()),
+        Ok(Err(error)) => {
+            if batch_generation.is_some() && error.is::<LifecycleTargetError>() {
+                return lifecycle_rejection(state, &error);
+            }
+            launch_rejection(state, &error, body.expected_terminal_profile.is_some())
+        }
         Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }
@@ -3594,7 +3733,7 @@ fn reserve_structured_restart(
             .filter(|target| *target != instance.source_profile),
         body.tool.as_deref(),
     );
-    admit_restart(&mut probe, body, account_swap, launched)?;
+    admit_restart(&mut probe, body, account_swap, launched, false)?;
     if probe.is_sandboxed() {
         // Strictly, under the locks, before the caller stops the worker; the target
         // profile's store when the restart moves the session.
@@ -4292,9 +4431,47 @@ fn check_terminal_launch_target(
     Ok(())
 }
 
+fn check_restart_batch_target(
+    row: &Instance,
+    generation: Option<u64>,
+) -> Result<(), LifecycleTargetError> {
+    if generation.is_some_and(|generation| {
+        generation != row.lifecycle_generation || !super::restart_all::eligible(row)
+    }) {
+        return Err(LifecycleTargetError::TerminalTargetStale);
+    }
+    Ok(())
+}
+
+fn check_restart_batch_admission(row: &Instance, generation: Option<u64>) -> anyhow::Result<()> {
+    check_restart_batch_target(row, generation)?;
+    if generation.is_some() && row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
+        return Err(super::restart_all::TargetBusy.into());
+    }
+    Ok(())
+}
+
 struct GuardedStart {
     profile: String,
     local_owner: bool,
+}
+
+fn managed_resume_refusal(cause: crate::session::ManagedResumeCause) -> axum::response::Response {
+    let mut response = crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::ManagedResumeRefused(cause),
+        cause.message(),
+    );
+    response.headers_mut().insert(
+        crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
+        axum::http::HeaderValue::from_static(cause.as_str()),
+    );
+    if let crate::session::ManagedResumeCause::UnsupportedManagedArguments(Some(selector)) = cause {
+        response.headers_mut().insert(
+            crate::daemon::MANAGED_RESUME_ARGUMENT_HEADER,
+            axum::http::HeaderValue::from_static(selector),
+        );
+    }
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4317,10 +4494,14 @@ async fn prepare_agent_session_inner(
         return crate::server::api::cityhall_response();
     }
     if state.read_only && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None, None, None).await;
+        return super::ensure::agent_target_response(&state, &id, None, None, None, false).await;
     }
     if state.read_only {
         return crate::server::api::read_only_response();
+    }
+    let only_if_running = matches!(&body, Ok(Some(Json(body))) if body.only_if_running);
+    if only_if_running && preparation == AgentPreparation::Ensure {
+        return super::ensure::agent_target_response(&state, &id, None, None, None, true).await;
     }
     let report_start = guarded_start.is_some();
     let local_start_owner = guarded_start
@@ -4330,6 +4511,7 @@ async fn prepare_agent_session_inner(
         .as_ref()
         .and_then(|body| body.expected_terminal_profile.as_ref());
     let report_restart = guarded_restart.is_some();
+    let batch_generation = expected_generation.filter(|_| report_restart);
     let expected_terminal_profile = guarded_start
         .map(|start| start.profile)
         .or_else(|| guarded_restart.cloned());
@@ -4344,13 +4526,21 @@ async fn prepare_agent_session_inner(
             .iter()
             .find(|row| row.id == id)
             .cloned();
+        if batch_generation.is_some() && row.is_none() {
+            return lifecycle_rejection(&state, &LifecycleTargetError::TerminalTargetStale.into())
+                .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
+        }
         if let Some(error) = row.as_ref().and_then(|row| {
-            check_terminal_launch_target(
-                row,
-                &row.source_profile,
-                guarded_restart.map(String::as_str),
-            )
-            .err()
+            check_restart_batch_target(row, batch_generation)
+                .err()
+                .or_else(|| {
+                    check_terminal_launch_target(
+                        row,
+                        &row.source_profile,
+                        guarded_restart.map(String::as_str),
+                    )
+                    .err()
+                })
         }) {
             return lifecycle_rejection(&state, &error.into())
                 .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
@@ -4367,7 +4557,9 @@ async fn prepare_agent_session_inner(
                 format!("{message} Nothing changed."),
             );
         }
-        if let Some(response) = admit_restart_sandbox_login(&state, &id, body).await {
+        if let Some(response) =
+            admit_restart_sandbox_login(&state, &id, body, batch_generation).await
+        {
             return response;
         }
     }
@@ -4650,6 +4842,7 @@ async fn prepare_agent_session_inner(
                 }
                 return Err(error);
             }
+            check_restart_batch_admission(&outgoing, batch_generation)?;
             if let Some(expected) = expected_restart_generation {
                 anyhow::ensure!(
                     outgoing.lifecycle_generation == expected,
@@ -4732,7 +4925,13 @@ async fn prepare_agent_session_inner(
                     .into());
                 }
             }
-            admit_restart(&mut probe, body, account_swap, launched)?;
+            admit_restart(
+                &mut probe,
+                body,
+                account_swap,
+                launched,
+                batch_generation.is_some(),
+            )?;
             // A restart that substitutes a startup turn supplies one the conversation has not
             // received, so this launch must still deliver it. An edit that keeps the same turn
             // and changes only flags (`--model haiku 'fix it'` to `--model sonnet 'fix it'`)
@@ -4817,7 +5016,7 @@ async fn prepare_agent_session_inner(
                     }
                     restart_before =
                         (!candidate.is_structured()).then(|| Box::new(candidate.clone()));
-                    admit_restart(candidate, body, account_swap, launched)?;
+                    admit_restart(candidate, body, account_swap, launched, false)?;
                     moved = Some(candidate.clone());
                     Ok(())
                 },
@@ -4949,6 +5148,7 @@ async fn prepare_agent_session_inner(
                     admission.check(&native, row)?;
                 }
                 if let Some(body) = &worker_restart {
+                    check_restart_batch_admission(row, batch_generation)?;
                     check_terminal_launch_target(
                         row,
                         &profile,
@@ -4956,7 +5156,13 @@ async fn prepare_agent_session_inner(
                     )?;
                     restart_before = (!row.is_structured()).then(|| Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
-                    admit_restart(row, body, account_swap, launched)?;
+                    admit_restart(
+                        row,
+                        body,
+                        account_swap,
+                        launched,
+                        batch_generation.is_some(),
+                    )?;
                     return Ok(Some(row.clone()));
                 }
                 let now = crate::time::Timestamp::now();
@@ -5409,15 +5615,7 @@ async fn prepare_agent_session_inner(
             } else if let Some(refusal) =
                 error.downcast_ref::<crate::session::ManagedResumeRefused>()
             {
-                let mut response = crate::server::api::api_error_with_code_header(
-                    crate::daemon::ApiErrorCode::ManagedResumeRefused(refusal.0),
-                    refusal.0.message(),
-                );
-                response.headers_mut().insert(
-                    crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
-                    axum::http::HeaderValue::from_static(refusal.0.as_str()),
-                );
-                response
+                managed_resume_refusal(refusal.0)
             } else if let Some(failure) =
                 error.downcast_ref::<crate::migrations::SandboxMigrationError>()
             {
@@ -5596,6 +5794,7 @@ async fn prepare_agent_session_inner(
             outcome,
             launch_resume_command,
             launch_generation,
+            false,
         )
         .await;
         if response.status().is_success() {
@@ -5689,6 +5888,17 @@ mod restart_reason_tests {
     use super::*;
 
     #[test]
+    fn a_refused_selector_reaches_clients_in_the_response_headers() {
+        let cause =
+            crate::session::ManagedResumeCause::UnsupportedManagedArguments(Some("--resume"));
+        let response = managed_resume_refusal(cause);
+        assert_eq!(
+            crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+            Some(crate::daemon::ApiErrorCode::ManagedResumeRefused(cause))
+        );
+    }
+
+    #[test]
     #[serial_test::serial]
     fn a_profile_move_keeps_the_repair_decided_before_it() {
         let _app = crate::session::test_support::isolate_app_dir();
@@ -5700,7 +5910,7 @@ mod restart_reason_tests {
             require_account_carry: true,
             ..Default::default()
         };
-        admit_restart(&mut row, &body, true, true).unwrap();
+        admit_restart(&mut row, &body, true, true, false).unwrap();
         assert_eq!(row.agent_name, None);
     }
 }
@@ -6150,9 +6360,15 @@ mod durable_stop_tests {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        stop_structured_with_commit(&state, "default".into(), &row.id, None, None, None)
-            .await
-            .unwrap_or_else(|response| panic!("stop failed: {}", response.status()));
+        stop_structured_with_commit(
+            &state,
+            "default".into(),
+            &row.id,
+            StructuredStopTarget::SESSION,
+            None,
+        )
+        .await
+        .unwrap_or_else(|response| panic!("stop failed: {}", response.status()));
         let stop = Storage::open_unwatched("default")
             .unwrap()
             .load()
@@ -6223,7 +6439,12 @@ mod durable_stop_tests {
             let worker_state = state.clone();
             let id = row.id.clone();
             let mut committed = tokio::task::spawn_blocking(move || {
-                commit_structured_user_stop(worker_state, "default", &id, None, None)
+                commit_structured_user_stop(
+                    worker_state,
+                    "default",
+                    &id,
+                    StructuredStopTarget::SESSION,
+                )
             })
             .await
             .unwrap()
@@ -6279,10 +6500,15 @@ mod durable_stop_tests {
         let (_runner, mut record) = live_runner(&row).await;
         record.runner_identity = None;
         worker_registry::save(&record).unwrap();
-        let response =
-            stop_structured_with_commit(&state, "default".into(), &row.id, None, None, None)
-                .await
-                .expect_err("unproven retirement must not report success");
+        let response = stop_structured_with_commit(
+            &state,
+            "default".into(),
+            &row.id,
+            StructuredStopTarget::SESSION,
+            None,
+        )
+        .await
+        .expect_err("unproven retirement must not report success");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert!(
             std::fs::read_to_string(&calls)
@@ -6308,6 +6534,130 @@ mod durable_stop_tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn acp_stop_worker_refuses_a_recreated_profile_without_effect() -> anyhow::Result<()> {
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+
+        let (_guards, state, row) = conditional_stop_fixture().await;
+        let (mut child, record) = live_runner(&row).await;
+        let bound = state.bind_profile_for_retirement("default".into()).await?;
+        let source = crate::session::get_profile_dir_path("default")?;
+        let original = source.with_file_name("original");
+        let target = StructuredStopTarget::Worker {
+            runner: RunnerIdentity::from_record(&record),
+            term_grace: std::time::Duration::ZERO,
+            profile_retention: bound.retain_for_worker(&state).unwrap(),
+            storage: bound.storage,
+        };
+        std::fs::rename(&source, &original)?;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let replacement_path = source.join("sessions.json");
+        let original_path = original.join("sessions.json");
+        let replacement = std::fs::read(&replacement_path)?;
+        let original = std::fs::read(&original_path)?;
+        let record_path = worker_registry::record_path(&row.id)?;
+        let record_bytes = std::fs::read(&record_path)?;
+
+        let response = stop_structured_with_commit(&state, "default".into(), &row.id, target, None)
+            .await
+            .expect_err("the replacement store must not receive the stop");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()["aoe-error-code"], "stale_target");
+        assert_eq!(std::fs::read(&replacement_path)?, replacement);
+        assert_eq!(std::fs::read(&original_path)?, original);
+        assert_eq!(std::fs::read(&record_path)?, record_bytes);
+        assert!(!worker_registry::stop_requested(&row.id));
+        assert!(child.try_wait()?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_stop_worker_reports_pending_after_durable_commit() -> anyhow::Result<()> {
+        use crate::acp::protocol::StopAcpWorkerBody;
+        use crate::process::worker_registry::ScopeOwnership;
+
+        let (_guards, state, row) = conditional_stop_fixture().await;
+        let (_child, mut record) = live_runner(&row).await;
+        // The Worker is attested, but its native scope cannot be proven retired.
+        record.scope = ScopeOwnership::Unresolved;
+        worker_registry::save(&record)?;
+        let response = crate::server::api::stop_acp_worker(
+            State(state),
+            Path(row.id.clone()),
+            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::AcpWorkerRetirementPending.as_str()
+        );
+        let stopped = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(stopped.id, row.id);
+        assert_eq!(stopped.status, Status::Stopped);
+        assert!(stopped.lifecycle_generation > row.lifecycle_generation);
+        assert!(stopped.lifecycle_reservation_is_owned(
+            LifecycleOperation::Stop,
+            stopped.lifecycle_generation
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn exact_stop_reports_pending_even_when_commit_adoption_fails() -> anyhow::Result<()> {
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+        use crate::process::worker_registry::ScopeOwnership;
+
+        let (_guards, state, row) = conditional_stop_fixture().await;
+        let (_child, mut record) = live_runner(&row).await;
+        record.scope = ScopeOwnership::Unresolved;
+        worker_registry::save(&record)?;
+        let bound = state.bind_profile_for_retirement("default".into()).await?;
+        let target = StructuredStopTarget::Worker {
+            runner: RunnerIdentity::from_record(&record),
+            term_grace: std::time::Duration::ZERO,
+            profile_retention: bound.retain_for_worker(&state).unwrap(),
+            storage: bound.storage,
+        };
+        let commit_state = state.clone();
+        let id = row.id.clone();
+        let committed = tokio::task::spawn_blocking(move || {
+            let failing_state = commit_state.clone();
+            crate::server::session_store::before_next_adoption_for_test(move || {
+                failing_state
+                    .canonical_metadata
+                    .blocking_write()
+                    .profiles
+                    .clear();
+            });
+            commit_structured_user_stop(commit_state, "default", &id, target)
+        })
+        .await??;
+        assert!(committed
+            .publication
+            .as_ref()
+            .is_err_and(|e| e.is::<crate::session::SessionCommitApplied>()));
+
+        let response = finish_structured_user_stop(&state, &row.id, committed, None)
+            .await
+            .expect_err("retirement is still unproven");
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "acp_worker_retirement_pending"
+        );
+        assert_eq!(
+            Storage::open_unwatched("default")?.load()?[0].status,
+            Status::Stopped
+        );
+        state.shutdown.cancel();
+        state.runtime.work.drain().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn conditional_stop_rechecks_its_turn_where_the_worker_is_captured() {
         use crate::acp::acp_client::TurnTracker;
         let (_guards, state, row) = conditional_stop_fixture().await;
@@ -6318,10 +6668,18 @@ mod durable_stop_tests {
         let probe = claim.probe();
         // The claimed turn is replaced between the claim and the capture.
         tracker.begin_for_test();
-        let response =
-            stop_structured_with_commit(&state, "default".into(), &row.id, probe, None, None)
-                .await
-                .expect_err("a stale turn must refuse the stop");
+        let response = stop_structured_with_commit(
+            &state,
+            "default".into(),
+            &row.id,
+            StructuredStopTarget::Session {
+                turn: probe,
+                highest_seq: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("a stale turn must refuse the stop");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(
             response.headers().get("aoe-error-code").unwrap(),
@@ -6349,7 +6707,15 @@ mod durable_stop_tests {
         let worker_state = state.clone();
         let id = row.id.clone();
         let err = tokio::task::spawn_blocking(move || {
-            commit_structured_user_stop(worker_state, "default", &id, None, Some(0))
+            commit_structured_user_stop(
+                worker_state,
+                "default",
+                &id,
+                StructuredStopTarget::Session {
+                    turn: None,
+                    highest_seq: Some(0),
+                },
+            )
         })
         .await
         .unwrap()
@@ -6364,7 +6730,15 @@ mod durable_stop_tests {
         let worker_state = state.clone();
         let id = row.id.clone();
         let err = tokio::task::spawn_blocking(move || {
-            commit_structured_user_stop(worker_state, "default", &id, None, Some(1))
+            commit_structured_user_stop(
+                worker_state,
+                "default",
+                &id,
+                StructuredStopTarget::Session {
+                    turn: None,
+                    highest_seq: Some(1),
+                },
+            )
         })
         .await
         .unwrap()
@@ -6384,7 +6758,15 @@ mod durable_stop_tests {
                     release_rx.recv().unwrap();
                 }));
             });
-            commit_structured_user_stop(worker_state, "default", &id, None, Some(1))
+            commit_structured_user_stop(
+                worker_state,
+                "default",
+                &id,
+                StructuredStopTarget::Session {
+                    turn: None,
+                    highest_seq: Some(1),
+                },
+            )
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
             .await
@@ -6409,6 +6791,51 @@ mod durable_stop_tests {
         assert_eq!(publisher.await.unwrap(), Status::Stopped);
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_stop_worker_reserves_retirement_across_the_commit_to_adoption_gap() {
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+        use crate::server::acp_reconciler::WorkerRetirementClaim;
+        let (_guards, state, row) = conditional_stop_fixture().await;
+        let (_child, record) = live_runner(&row).await;
+        let runner = RunnerIdentity::from_record(&record);
+        let bound = state
+            .bind_profile_for_retirement("default".into())
+            .await
+            .unwrap();
+        let profile_retention = bound.retain_for_worker(&state).unwrap();
+        let committed = tokio::task::spawn_blocking({
+            let state = state.clone();
+            let id = row.id.clone();
+            move || {
+                commit_structured_user_stop(
+                    state,
+                    "default",
+                    &id,
+                    StructuredStopTarget::Worker {
+                        runner,
+                        term_grace: std::time::Duration::ZERO,
+                        storage: bound.storage,
+                        profile_retention,
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            Storage::open_unwatched("default").unwrap().load().unwrap()[0].status,
+            Status::Stopped
+        );
+        assert!(!state.acp_supervisor.is_owned(&row.id).await);
+        assert!(WorkerRetirementClaim::try_acquire(&state, &row.id, runner).is_none());
+        finish_structured_user_stop(&state, &row.id, committed, None)
+            .await
+            .unwrap();
+        assert!(WorkerRetirementClaim::try_acquire(&state, &row.id, runner).is_some());
+    }
+
     /// A worker respawned since the claim (another epoch) does not own the turn.
     #[tokio::test]
     #[serial_test::serial]
@@ -6428,9 +6855,18 @@ mod durable_stop_tests {
         id: &str,
         probe: Option<crate::acp::acp_client::TurnProbe>,
     ) {
-        let response = stop_structured_with_commit(state, "default".into(), id, probe, None, None)
-            .await
-            .expect_err("a turn this worker does not own must refuse the stop");
+        let response = stop_structured_with_commit(
+            state,
+            "default".into(),
+            id,
+            StructuredStopTarget::Session {
+                turn: probe,
+                highest_seq: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("a turn this worker does not own must refuse the stop");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let stored = Storage::open_unwatched("default")
             .unwrap()
@@ -6474,7 +6910,12 @@ mod durable_stop_tests {
                             .clear();
                     });
                 }
-                commit_structured_user_stop(worker_state, "default", &id, None, None)
+                commit_structured_user_stop(
+                    worker_state,
+                    "default",
+                    &id,
+                    StructuredStopTarget::SESSION,
+                )
             })
             .await
             .unwrap();

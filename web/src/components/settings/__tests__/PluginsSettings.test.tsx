@@ -2,7 +2,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 
 import type {
   PluginInstallPreviewResult,
@@ -56,6 +56,7 @@ const STATUS: PluginView = {
   ui_contributions: [],
   granted: true,
   needs_reapproval: false,
+  revision: null,
 } as PluginView;
 const EXAMPLE: PluginView = {
   ...STATUS,
@@ -67,6 +68,7 @@ const EXAMPLE: PluginView = {
   builtin: false,
   validation: "community",
   source: "gh:example/plugin",
+  revision: "abc1234",
   capabilities: ["net"],
   ui_contributions: [
     { slot: "status-bar", id: "s" },
@@ -121,6 +123,7 @@ const WIDGET = {
 };
 
 beforeEach(() => {
+  localStorage.clear();
   Object.values(api).forEach((fn) => fn.mockReset());
   reportInfo.mockReset();
   api.fetchPlugins.mockResolvedValue(list());
@@ -142,7 +145,7 @@ const onPluginsChanged = vi.fn();
 const onClosePlugin = vi.fn();
 
 /** The Plugins page as Settings hosts it, with the open plugin in state in place of the URL. */
-function Host({ initial, settings }: { initial: string | null; settings?: string }) {
+function Host({ initial, settings, readOnly }: { initial: string | null; settings?: string; readOnly?: boolean }) {
   const [open, setOpen] = useState(initial);
   return (
     <PluginsSettings
@@ -154,14 +157,15 @@ function Host({ initial, settings }: { initial: string | null; settings?: string
         setOpen(null);
       }}
       onPluginsChanged={onPluginsChanged}
+      readOnly={readOnly}
       renderSettings={(id) => (settings ? <p>{`${settings} of ${id}`}</p> : null)}
     />
   );
 }
 
-function renderWith(plugins?: PluginView[], open: string | null = null, settings?: string) {
+function renderWith(plugins?: PluginView[], open: string | null = null, settings?: string, readOnly = false) {
   if (plugins) api.fetchPlugins.mockResolvedValue(list(plugins));
-  return render(<Host initial={open} settings={settings} />);
+  return render(<Host initial={open} settings={settings} readOnly={readOnly} />);
 }
 
 describe("installed plugins", () => {
@@ -176,9 +180,20 @@ describe("installed plugins", () => {
   it("a list that failed to load can be read again", async () => {
     api.fetchPlugins.mockResolvedValueOnce(null);
     renderWith();
-    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    // A check needs the list to know which version each result is for.
+    expect((screen.getByTestId("plugins-check-updates") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(retry);
     await screen.findByTestId("plugin-aoe.status");
     expect(screen.queryByText("Failed to load plugins.")).toBeNull();
+  });
+
+  it("read-only (CityHall) offers no Check for updates, Marketplace or ⋯", async () => {
+    renderWith(undefined, null, undefined, true);
+    await screen.findByTestId("plugin-example.plugin");
+    expect(screen.queryByTestId("plugins-check-updates")).toBeNull();
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(screen.queryByRole("button", { name: "More for Example" })).toBeNull();
   });
 
   it("a read still on its way when a toggle lands does not bring back the old list", async () => {
@@ -308,6 +323,7 @@ describe("updates", () => {
           agent_integrations: [{ tool: "session-agent", command: "TOKEN=local agent --flag" }],
           runtime_change: null,
           trust_downgrade: false,
+          replaced_files: [],
           fingerprint: "treeB||community",
           stays_active_if_declined: true,
           changelog: changelog({
@@ -361,7 +377,7 @@ describe("updates", () => {
     );
   });
 
-  it("renders removed caps, runtime change, trust downgrade, and an empty changelog", async () => {
+  it("renders removed caps, runtime change, trust downgrade, edited files, and an empty changelog", async () => {
     await openReview(
       consentPreview({
         added_capabilities: [],
@@ -370,11 +386,13 @@ describe("updates", () => {
         build_steps: [],
         runtime_change: "the worker is now a downloaded release binary",
         trust_downgrade: true,
+        replaced_files: ["bin/worker"],
         changelog: changelog(),
       }),
     );
     expect((await screen.findByTestId("plugin-update-runtime-change")).textContent).toContain("release binary");
     await screen.findByTestId("plugin-update-trust-downgrade");
+    expect((await screen.findByTestId("plugin-update-replaced-files")).textContent).toContain("bin/worker");
     await screen.findByTestId("plugin-update-changelog-empty");
   });
 
@@ -390,10 +408,50 @@ describe("updates", () => {
     if (failed) {
       expect((await screen.findByTestId("plugin-update-consent-error")).textContent).toContain("read-only");
       expect(screen.getByTestId("plugin-update-consent-modal")).toBeTruthy();
-      await screen.findByTestId("plugin-update-available-example.plugin");
+      await screen.findByTestId("plugin-update-example.plugin");
     } else {
       await waitFor(() => expect(screen.queryByTestId("plugin-update-consent-modal")).toBeNull());
     }
+  });
+
+  it("lists your plugins apart from built-in ones, and keeps the last check for the next visit", async () => {
+    outdated({});
+    const first = renderWith();
+    await click("plugins-check-updates");
+    const yours = await screen.findByTestId("plugins-yours");
+    await waitFor(() => expect(yours.textContent).toContain("1 update available"));
+    expect(within(yours).getByTestId("plugin-update-example.plugin").textContent).toBe("Update to def5678");
+    const builtIn = screen.getByTestId("plugins-built-in");
+    expect(within(builtIn).getByTestId("plugin-aoe.status").textContent).not.toContain(STATUS.version);
+    first.unmount();
+
+    // A later visit shows the stored result without checking again, until the plugin is reinstalled, even at the same version.
+    api.fetchPluginUpdates.mockClear();
+    const second = renderWith();
+    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to def5678");
+    expect(screen.getByText("Checked just now")).toBeTruthy();
+    expect(api.fetchPluginUpdates).not.toHaveBeenCalled();
+    second.unmount();
+    renderWith([STATUS, { ...EXAMPLE, revision: "def5678" }]);
+    await screen.findByTestId("plugin-example.plugin");
+    expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
+    expect(screen.getByTestId("plugins-yours").textContent).not.toContain("update available");
+  });
+
+  it("a check another tab started later keeps its result, whatever its clock said", async () => {
+    let finish!: (res: unknown) => void;
+    api.fetchPluginUpdates.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    renderWith();
+    await click("plugins-check-updates");
+    // Another tab starts a check after this one and saves an update, stamped earlier by its clock.
+    const later = Number(localStorage.getItem("aoe-plugin-update-checks-started")) + 1;
+    localStorage.setItem("aoe-plugin-update-checks-started", String(later));
+    const update = { id: "example.plugin", source: "gh:example/plugin", current: "abc1234", available: "def5678" };
+    const saved = { ...update, needs_update: true, error: null, installed: EXAMPLE.revision };
+    const check = { at: 0, seq: later, updates: { [update.id]: saved } };
+    localStorage.setItem("aoe-plugin-update-check", JSON.stringify(check));
+    finish({ kind: "ok", updates: [] });
+    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to def5678");
   });
 
   it("a safe update reviews a truncated changelog before applying", async () => {
@@ -513,6 +571,23 @@ describe("uninstall and job progress", () => {
     await waitFor(() => expect(screen.queryByTestId("plugin-job-modal")).toBeNull());
     // The page of a plugin that is gone gives way to the list.
     await screen.findByTestId("plugin-aoe.status");
+  });
+
+  it("a row's ⋯ offers Uninstall, with the same confirm, and the plugin's GitHub page", async () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    // Without a recorded source the Daemon can't uninstall it and there is no page to open, so it has no ⋯.
+    renderWith([STATUS, EXAMPLE, { ...EXAMPLE, id: "local.plugin", name: "Local", source: null }]);
+    fireEvent.click(await screen.findByRole("button", { name: "More for Example" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "View on GitHub" }));
+    expect(open).toHaveBeenCalledWith("https://github.com/example/plugin", "_blank", "noopener");
+    fireEvent.click(screen.getByRole("button", { name: "More for Example" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Uninstall" }));
+    expect(document.activeElement).toBe(screen.getByTestId("plugin-uninstall-cancel"));
+    await click("plugin-uninstall-confirm-button");
+    await waitFor(() => expect(api.startPluginUninstall).toHaveBeenCalledWith("example.plugin"));
+    expect(screen.queryByRole("button", { name: "More for Agent Status Detection" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "More for Local" })).toBeNull();
+    open.mockRestore();
   });
 
   it("leaves the user where they went while the list was still refreshing", async () => {
