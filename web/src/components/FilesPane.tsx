@@ -437,10 +437,12 @@ function ProjectTree({
         </Centered>
       );
     }
-    // The filter cannot see past a folder's entry cap.
-    const capNote = query && truncated && (
+    // The filter cannot see past a folder's entry cap, nor the index's.
+    const capNote = query && (truncated || index.truncated) && (
       <div className={`${ROW} text-text-dim`} style={indent(0)}>
-        Some folders list only their first 5,000 entries
+        {index.truncated
+          ? "The search covers only the project's first 5,000 files"
+          : "Some folders list only their first 5,000 entries"}
       </div>
     );
     // Unopened folders are searched only through the index, so a failed index is not "no matches".
