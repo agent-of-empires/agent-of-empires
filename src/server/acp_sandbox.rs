@@ -95,6 +95,24 @@ impl LaunchExclusion {
     }
 }
 
+/// The published text of a launch error. A failed image pull keeps to the outermost context,
+/// because its chain carries the runtime's output.
+pub(crate) fn launch_error_text(error: &anyhow::Error) -> String {
+    use crate::containers::{error::DockerError, sandbox_image::AutomaticImagesUnavailable};
+    let pull_failed = error.chain().any(|cause| {
+        cause.is::<AutomaticImagesUnavailable>()
+            || matches!(
+                cause.downcast_ref::<DockerError>(),
+                Some(DockerError::ImagePullFailed { .. } | DockerError::PullCancelled(_))
+            )
+    });
+    if pull_failed {
+        error.to_string()
+    } else {
+        format!("{error:#}")
+    }
+}
+
 /// The sandbox login admission of a launch, without bringing anything up: a refusal leaves
 /// the session's worker and container as they are. It resolves a `before_start` hook the
 /// cheap decision cannot see, once per session, so the launch that follows finds the

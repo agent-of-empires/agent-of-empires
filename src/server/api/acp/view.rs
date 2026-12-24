@@ -464,7 +464,7 @@ async fn deferred_enable_request(
     {
         Ok(info) => info,
         Err(e) => {
-            tracing::warn!(target: "acp.switch", session = %session_id, "container ensure failed: {e}");
+            tracing::warn!(target: "acp.switch", session = %session_id, "container ensure failed: {e:#}");
             if let Some(login) = e.downcast_ref::<crate::session::SandboxLoginRequired>() {
                 // The user switched the view, so no push.
                 state.session_service.sandbox_login.hold(
@@ -475,8 +475,11 @@ async fn deferred_enable_request(
                 return Some(Err(EnableFailure::LoginRequired(login.clone())));
             }
             return Some(Err(EnableFailure::Other {
-                message: format!("container start failed: {e}"),
-                cause: crate::session::SandboxLoginUnsupported::cause_of(&e),
+                message: format!(
+                    "container start failed: {}",
+                    crate::server::acp_sandbox::launch_error_text(&e)
+                ),
+                cause: StartupCause::of_launch_error(&e),
             }));
         }
     };

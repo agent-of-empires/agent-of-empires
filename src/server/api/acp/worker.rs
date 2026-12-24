@@ -7,6 +7,7 @@ use crate::acp::protocol::{
     StopAcpWorkerBody, StopAcpWorkerReceipt, SwitchAgentRequest, SwitchAgentResponse,
     SwitchProviderRequest, SwitchProviderResponse,
 };
+use crate::acp::state::StartupCause;
 use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
 use crate::server::acp_reconciler::{
     discard_restart_continuation, install_rate_limit_continuation, prepare_restart_continuation,
@@ -212,8 +213,9 @@ pub async fn spawn_acp(
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         Err(e) => {
-            if let Some(prepared) = prepared {
-                prepared.fail_preparation(&agent, &e);
+            match prepared {
+                Some(prepared) => prepared.fail_preparation(&agent, &e),
+                None => publish_unreadable_config(&state, &instance, &e).await,
             }
             return launch_error_response("sandbox container ensure", &e);
         }
@@ -692,8 +694,9 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         Err(error) => {
-            if let Some(prepared) = prepared {
-                prepared.fail_preparation(&agent, &error);
+            match prepared {
+                Some(prepared) => prepared.fail_preparation(&agent, &error),
+                None => publish_unreadable_config(&state, &instance, &error).await,
             }
             return launch_error_response("sandbox container ensure", &error);
         }
@@ -850,6 +853,34 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             supervisor_error_response("restart spawn failed", &e)
         }
     }
+}
+
+/// Takes the session's instance lock.
+async fn publish_unreadable_config(
+    state: &Arc<AppState>,
+    instance: &crate::session::Instance,
+    error: &anyhow::Error,
+) {
+    let Some(cause @ StartupCause::SandboxConfigUnreadable { .. }) =
+        StartupCause::of_launch_error(error)
+    else {
+        return;
+    };
+    tracing::warn!(target: "http.api.acp", session = %instance.id,
+        "sandbox container ensure failed: {error:#}");
+    publish_startup_error_with_cause_if_current(
+        state,
+        &instance.id,
+        &instance.source_profile,
+        instance.lifecycle_generation,
+        format!(
+            "sandbox container ensure failed: {}",
+            crate::server::acp_sandbox::launch_error_text(error)
+        ),
+        Some(cause),
+        false,
+    )
+    .await;
 }
 
 /// A sandbox preparation failure a test injected; never one outside tests.

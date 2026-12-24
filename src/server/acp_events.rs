@@ -1915,11 +1915,14 @@ impl RetryStartingGuard {
         {
             return;
         }
+        tracing::warn!(target: "acp.retry_starting", session = %self.id,
+            "sandbox preparation failed: {error:#}");
         self.failure = Some(RetryFailure {
             message: format!(
-                "Failed to prepare the sandbox for structured view agent {agent:?}: {error:#}"
+                "Failed to prepare the sandbox for structured view agent {agent:?}: {}",
+                crate::server::acp_sandbox::launch_error_text(error)
             ),
-            cause: crate::session::SandboxLoginUnsupported::cause_of(error),
+            cause: crate::acp::state::StartupCause::of_launch_error(error),
         });
     }
 

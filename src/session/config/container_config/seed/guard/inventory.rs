@@ -9,6 +9,7 @@ use super::super::canonical_expected_path;
 use super::super::policy::Exception;
 use super::{Changed, DirectoryIdentity, NativeStateBoundary, ReadAccess, StateOrigin};
 use crate::session::anchored_fs::AnchoredDir;
+use crate::session::SandboxConfigUnreadable;
 
 pub(super) struct Inventory<'a> {
     boundary: &'a NativeStateBoundary,
@@ -79,6 +80,20 @@ impl<'a> Inventory<'a> {
                         .stopped_original
                         .as_ref()
                         .is_some_and(|original| physical == original)))
+    }
+
+    fn unreadable(&self, path: PathBuf) -> SandboxConfigUnreadable {
+        let store = &self.boundary.own_store;
+        // A recursive chown outside the Session's own store could hit the user's own files.
+        let repair = path.starts_with(store).then(|| {
+            format!(
+                "sudo chown -R {}:{} {}",
+                nix::unistd::geteuid(),
+                nix::unistd::getegid(),
+                shell_words::quote(&store.to_string_lossy())
+            )
+        });
+        SandboxConfigUnreadable { path, repair }
     }
 
     fn resolve(&mut self, lookup: &Path, origin: StateOrigin, linked: bool) -> Result<()> {
@@ -154,6 +169,9 @@ impl<'a> Inventory<'a> {
                         lookup.display()
                     ))
                     .into()
+                } else if error.downcast_ref() == Some(&nix::errno::Errno::EACCES) {
+                    let unreadable = self.unreadable(directory.path().join(leaf));
+                    error.context(unreadable)
                 } else {
                     error
                 }

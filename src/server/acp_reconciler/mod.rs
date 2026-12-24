@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 
 use super::AppState;
 use crate::acp::event_store::EventStore;
+use crate::acp::state::StartupCause;
 use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
@@ -545,14 +546,29 @@ pub async fn reconcile_acp_workers(
                 "structured-view worker respawn budget exhausted; parking session"
             );
             if parked.insert(id.clone()) {
-                crate::server::api::publish_startup_error_if_current(
-                    state,
+                let newest = query_flushed(
+                    &state.acp_supervisor,
+                    &state.acp_event_store,
                     &id,
-                    &target.source_profile,
-                    target.lifecycle_generation,
-                    park_message(&target.project_path),
+                    "startup error",
+                    EventStore::unassigned_startup_error,
                 )
-                .await;
+                .await
+                .flatten();
+                // The park notice would replace the only banner that says how to fix this.
+                if !matches!(
+                    newest,
+                    Some((_, _, Some(StartupCause::SandboxConfigUnreadable { .. })))
+                ) {
+                    crate::server::api::publish_startup_error_if_current(
+                        state,
+                        &id,
+                        &target.source_profile,
+                        target.lifecycle_generation,
+                        park_message(&target.project_path),
+                    )
+                    .await;
+                }
             }
             attempted.insert(id);
             continue;
