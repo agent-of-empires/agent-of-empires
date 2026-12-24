@@ -45,7 +45,7 @@ fn right_click_on_session_opens_session_menu_and_moves_cursor() {
 /// Session-menu entries route through the same helpers as their keys: Rename like `r`,
 /// Archive like `z` (immediate, no dialog), Delete like `d`. Esc cancels without a dialog.
 /// The menu reads New Session / Rename / Archive / Snooze / Mark unread / Hide / Add project /
-/// Delete.
+/// Stop / Delete.
 #[test]
 #[serial]
 fn session_menu_entries_route_like_their_keys() {
@@ -57,7 +57,7 @@ fn session_menu_entries_route_like_their_keys() {
         ("archive", 2, KeyCode::Enter, |v, id| {
             v.get_instance(id).unwrap().is_archived()
         }),
-        ("delete", 7, KeyCode::Enter, |v, _| {
+        ("delete", 8, KeyCode::Enter, |v, _| {
             v.unified_delete_dialog.is_some()
         }),
         ("esc", 0, KeyCode::Esc, |v, _| {
@@ -270,6 +270,74 @@ fn right_click_fork_requires_provenance_not_a_tool_label() {
         actions.contains(&ContextMenuAction::Fork),
         "a forkable agent (claude) must show the Fork row"
     );
+}
+
+/// The session menu offers Stop while the session has a runtime, and its row opens the
+/// same confirm as the Stop key without retargeting the visible terminal/tool.
+#[test]
+#[serial]
+fn session_menu_stop_confirms_stopping_the_agent() {
+    for terminal_view in [false, true] {
+        let mut env = create_test_env_with_sessions(1);
+        if terminal_view {
+            env.view.view_mode = ViewMode::Terminal;
+        }
+        setup_inner(&mut env);
+        assert!(env.view.handle_right_click(5, 1));
+        let id = env.view.selected_session.clone().unwrap();
+        let actions: Vec<ContextMenuAction> = env
+            .view
+            .context_menu
+            .as_ref()
+            .unwrap()
+            .items_for_test()
+            .iter()
+            .map(|(a, _)| *a)
+            .collect();
+        let idx = actions
+            .iter()
+            .position(|a| *a == ContextMenuAction::Stop)
+            .expect("a live session must show the Stop row");
+        for _ in 0..idx {
+            send_key(&mut env, KeyCode::Down);
+        }
+        send_key(&mut env, KeyCode::Enter);
+        assert!(env.view.context_menu.is_none());
+        assert_eq!(
+            env.view.confirm_dialog.as_ref().map(|d| d.action()),
+            Some("stop_session"),
+            "terminal_view={terminal_view}"
+        );
+        assert_eq!(env.view.pending_stop_session.as_deref(), Some(id.as_str()));
+        assert!(env.view.pending_stop_auxiliary.is_none());
+    }
+}
+
+/// Without a runtime to stop, the session menu omits the Stop row, mirroring the
+/// web sidebar's `stop` eligibility.
+#[test]
+#[serial]
+fn session_menu_hides_stop_without_a_runtime() {
+    use crate::session::Status;
+    for status in [Status::Stopped, Status::Deleting, Status::Creating] {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        env.view.mutate_instance(&id, |inst| inst.status = status);
+        env.view.flat_items = env.view.build_flat_items();
+        setup_inner(&mut env);
+        assert!(env.view.handle_right_click(5, 1), "{status:?}");
+        let actions: Vec<ContextMenuAction> = env
+            .view
+            .context_menu
+            .as_ref()
+            .unwrap()
+            .items_for_test()
+            .iter()
+            .map(|(a, _)| *a)
+            .collect();
+        assert!(!actions.contains(&ContextMenuAction::Stop), "{status:?}");
+        env.view.context_menu = None;
+    }
 }
 
 /// A resume-only agent (gemini declares `ForkStrategy::Unsupported`) cannot fork, so the

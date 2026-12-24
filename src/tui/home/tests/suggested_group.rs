@@ -508,6 +508,7 @@ fn open_in_source_is_offered_for_a_session_started_from_a_suggestion() {
                 None,
                 false,
                 None,
+                false,
             )
             .with_source_links([(
                 "Open in GitHub".to_string(),
@@ -597,6 +598,7 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
                 None,
                 false,
                 None,
+                false,
             )
             .with_source_links([
                 (
@@ -630,6 +632,7 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
                 None,
                 false,
                 None,
+                false,
             )
             .with_source_links([(
                 "Open ENG-7 in Linear".to_string(),
