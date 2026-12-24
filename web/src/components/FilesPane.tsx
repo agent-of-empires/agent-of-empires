@@ -202,8 +202,8 @@ function ProjectTree({
     const name = normalizePath(value.trim());
     if (!edit || !name || !canEdit) return;
     if (edit.kind === "rename") {
-      // A name containing "/" is a path from the project root, so renaming can also move.
-      return move(edit.path, name.includes("/") ? name : joinPath(parentOf(edit.path), name));
+      // A name typed with "/" is a path from the project root, so renaming can also move.
+      return move(edit.path, value.includes("/") ? name : joinPath(parentOf(edit.path), name));
     }
     const path = joinPath(edit.parent, name);
     const result = await createSessionEntry(sessionId, path, edit.kind);

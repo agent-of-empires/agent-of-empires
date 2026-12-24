@@ -87,11 +87,17 @@ describe("FilesPane", () => {
 
     await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", ".env.local"));
     expect(move).toHaveBeenCalledWith("s2", ".env", ".env.local");
+    // A leading "/" names the project root too.
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    fireEvent.keyDown(await screen.findByRole("button", { name: "main.rs" }), { key: "F2" });
+    fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "/main.rs" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    await waitFor(() => expect(move).toHaveBeenCalledWith("s2", "src/main.rs", "main.rs"));
 
     // A name left as it was is no rename, even one the trimming would change.
     fireEvent.keyDown(screen.getByRole("button", { name: "notes" }), { key: "F2" });
     fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
-    expect(move).toHaveBeenCalledOnce();
+    expect(move).toHaveBeenCalledTimes(2);
 
     // Consent covers the text confirmed, not what is typed while the move is in flight: declining keeps that.
     let settle!: (result: { ok: boolean }) => void;
@@ -105,7 +111,7 @@ describe("FilesPane", () => {
     settle({ ok: true });
     await waitFor(() => expect(window.confirm).toHaveBeenCalledTimes(2));
     expect(getFileDraft(key)?.text).toBe("typed meanwhile");
-    expect(onEntryMoved).toHaveBeenCalledTimes(1);
+    expect(onEntryMoved).toHaveBeenCalledTimes(2);
     setFileDraft(key, null);
   });
 
