@@ -295,6 +295,22 @@ test.describe("Dockable pane system", () => {
     expect(await strip.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
     await expectTabInStrip(strip, lastTab, lastClose);
 
+    // The number is all that tells one session's terminals apart, so truncation spares it.
+    for (let i = 0; i < 5; i++) {
+      const tab = page.getByTestId(`pane-tab-terminal:pinch-test:${i}`);
+      await expect(tab).toHaveText(`very-long-session-title-that-overflows · ${i + 1}`);
+      const overflow = await tab.evaluate((el) => {
+        const text = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        while (text.nextNode());
+        const lastChar = document.createRange();
+        lastChar.setStart(text.currentNode, text.currentNode.textContent!.length - 1);
+        lastChar.setEndAfter(text.currentNode);
+        return lastChar.getBoundingClientRect().right - el.getBoundingClientRect().right;
+      });
+      expect(overflow).toBeLessThanOrEqual(0);
+      await expect(tab).toHaveAttribute("title", `very-long-session-title-that-overflows · ${i + 1}`);
+    }
+
     // Switching back to an off-screen earlier tab via the terminal switcher scrolls it into view.
     await page.getByTestId("terminal-switcher-toggle").first().click();
     await page.getByTestId("terminal-switcher-menu").getByTestId(`terminal-switcher-item-${SESSION}-0-host`).click();
@@ -318,8 +334,8 @@ test.describe("Dockable pane system", () => {
 
     const strip = page.locator('[data-pane-dock="right"][data-pane-group="1"] [role="tablist"] > div').first();
     const tab = page.getByTestId("pane-tab-terminal:pinch-test:0");
-    const title = tab.locator("span").first();
-    const badge = tab.locator("span").nth(1);
+    const title = tab.locator("span span").first();
+    const badge = tab.locator("span").last();
     const close = page.getByLabel("Close sandboxed-session-title · 1");
 
     await expectWithinStrip(strip, close);

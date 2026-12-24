@@ -11,6 +11,8 @@ import { PaneIcon } from "./PaneIcon";
 
 export interface PaneDisplay {
   title: string;
+  /** The end of `title` that stays visible when the rest is truncated, e.g. a terminal's number. */
+  titleSuffix?: string;
   icon: LucideIcon;
   /** A plugin's manifest `icon_asset`, resolved to a fetchable URL. See
    *  `PaneIcon` for the precedence over `icon`. */
@@ -93,12 +95,20 @@ function SortableTab({
     [id, registerTabEl, setNodeRef],
   );
   const name = desc.title.toLowerCase();
+  const suffix = desc.titleSuffix ?? "";
+  const minWidth = suffix
+    ? desc.badge
+      ? "min-w-[8.75rem]"
+      : "min-w-[6.75rem]"
+    : desc.badge
+      ? "min-w-[7.5rem]"
+      : "min-w-[5.5rem]";
   const style = { transform: CSS.Transform.toString(transform), transition };
   return (
     <div
       ref={setRefs}
       style={style}
-      className={`group flex items-center ${desc.badge ? "min-w-[7.5rem]" : "min-w-[5.5rem]"} transition-colors ${
+      className={`group flex items-center ${minWidth} transition-colors ${
         isDragging ? "opacity-40" : ""
       } ${isActive ? "text-text-primary" : "text-text-dim hover:text-text-secondary"}`}
     >
@@ -109,12 +119,16 @@ function SortableTab({
         role="tab"
         aria-selected={isActive}
         data-testid={`pane-tab-${id}`}
+        title={desc.title}
         onClick={() => onActivate(id)}
         {...listeners}
         className="flex items-center gap-1 pl-2 pr-1 cursor-pointer min-w-0 overflow-hidden touch-none"
       >
         <PaneIcon icon={desc.icon} iconAssetUrl={desc.iconAssetUrl} className="size-3.5 shrink-0" />
-        <span className="text-[11px] md:text-meta font-medium truncate min-w-[2rem] max-w-[10rem]">{desc.title}</span>
+        <span className="flex min-w-0 max-w-[10rem] text-[11px] md:text-meta font-medium">
+          <span className="truncate">{desc.title.slice(0, desc.title.length - suffix.length)}</span>
+          {suffix && <span className="shrink-0 whitespace-pre">{suffix}</span>}
+        </span>
         {desc.badge && <span className="font-mono text-[10px] md:text-meta text-text-dim shrink-0">{desc.badge}</span>}
       </button>
       <button
