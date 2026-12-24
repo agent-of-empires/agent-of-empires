@@ -1,6 +1,6 @@
 // Renaming a sidebar Group, in every profile it spans as Hide does.
 
-import { fetchSessions, renameGroup, WRITE_RECEIPT_DEADLINE_MS, type GroupWriteResult } from "./api";
+import { fetchAllSessions, renameGroup, WRITE_RECEIPT_DEADLINE_MS, type GroupWriteResult } from "./api";
 import { normalizeGroupPath } from "./sidebarGroups";
 import type { SessionResponse } from "./types";
 
@@ -44,11 +44,11 @@ export interface GroupFlagMove {
   clearNew: boolean;
 }
 
-/** Whether a profile has the Group `path` among these Sessions' Groups, its hidden Groups (empty ones too), and their
- *  parents. */
+/** Whether a profile has the Group `path` among these Sessions' Groups, its stored Groups (the Daemon's `group_order`,
+ *  empty and hidden ones too), and their parents. */
 export function groupPathTaken(
   sessions: readonly SessionResponse[],
-  hiddenGroups: Readonly<Record<string, readonly string[]>> = {},
+  stored: Readonly<Record<string, readonly string[]>> = {},
 ): (profile: string, path: string) => boolean {
   const taken = new Set<string>();
   const add = (profile: string, path: string) => {
@@ -56,7 +56,7 @@ export function groupPathTaken(
     for (let i = 1; i <= parts.length; i++) taken.add(`${profile}\n${parts.slice(0, i).join("/")}`);
   };
   for (const s of sessions) add(s.profile, normalizeGroupPath(s.group_path));
-  for (const [profile, paths] of Object.entries(hiddenGroups)) for (const path of paths) add(profile, path);
+  for (const [profile, paths] of Object.entries(stored)) for (const path of paths) add(profile, path);
   return (profile, path) => taken.has(`${profile}\n${path}`);
 }
 
@@ -72,13 +72,23 @@ export interface RenameOutcome {
 const inProfiles = (names: readonly string[]) =>
   `the ${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)} profiles` : `${names[0]} profile`}`;
 
-/** Whether a profile's write moved its Sessions, read back from the Daemon: only each at its moved path settles it. A
- *  list still showing the old paths may have been published before the write, so it says nothing. */
-async function readBack(ids: Map<string, string>, from: string, to: string): Promise<"moved" | "unknown"> {
-  const now = await fetchSessions(AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS));
+/** Whether a profile's write moved its Sessions, read back from the Daemon in every state, as the captured Sessions
+ *  can include trashed ones: only each listed in this profile at its moved path settles it. A list still showing the
+ *  old paths may have been published before the write, so it says nothing. */
+async function readBack(
+  profile: string,
+  ids: Map<string, string>,
+  from: string,
+  to: string,
+): Promise<"moved" | "unknown"> {
+  const now = await fetchAllSessions(AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS));
   if (!now) return "unknown";
-  const at = new Map(now.sessions.map((s) => [s.id, normalizeGroupPath(s.group_path)]));
-  return [...ids].every(([id, was]) => at.get(id) === movedPath(was, from, to)) ? "moved" : "unknown";
+  const at = new Map(now.sessions.filter((s) => s.profile === profile).map((s) => [s.id, s]));
+  const moved = (id: string, was: string) => {
+    const s = at.get(id);
+    return !!s && normalizeGroupPath(s.group_path) === movedPath(was, from, to);
+  };
+  return [...ids].every(([id, was]) => moved(id, was)) ? "moved" : "unknown";
 }
 
 /**
@@ -105,7 +115,8 @@ export async function renameGroupInProfiles(
     const result = await renameGroup(profile, from, to);
     if (result.ok) continue;
     // With no answer or a server error the Daemon may have committed, so the Sessions say whether this profile moved.
-    const back = result.status === 0 || result.status >= 500 ? await readBack(ids.get(profile)!, from, to) : "stayed";
+    const lost = result.status === 0 || result.status >= 500;
+    const back = lost ? await readBack(profile, ids.get(profile)!, from, to) : "stayed";
     if (back === "moved") continue;
     const done = order.slice(0, i);
     const rest = order.slice(i + 1);
