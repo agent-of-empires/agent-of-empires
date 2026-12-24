@@ -1206,6 +1206,29 @@ fn structured_fork_stays_structured_despite_terminal_default() {
     ));
 }
 
+#[test]
+#[serial_test::serial]
+fn structured_fork_keeps_the_sandbox_off_across_path_edits() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    config_with_sandbox_env(None);
+    let repo = tempfile::tempdir().expect("repo dir");
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.reload_config_defaults();
+    assert!(dialog.sandbox_enabled, "the config turns the sandbox on");
+
+    dialog.set_fork_from(crate::session::ForkSeed::Structured {
+        parent_acp_session_id: "acp-parent".into(),
+    });
+    assert!(!dialog.sandbox_enabled, "after the seed");
+
+    focus(&mut dialog, |f| f.path);
+    dialog.path = Input::new(repo.path().to_string_lossy().to_string());
+    dialog.handle_key(key(KeyCode::Tab));
+    assert!(!dialog.sandbox_enabled, "after a path edit");
+}
+
 /// A structured fork whose agent cannot run structured here is refused, not sent
 /// as a terminal session carrying an ACP parent id.
 #[test]
