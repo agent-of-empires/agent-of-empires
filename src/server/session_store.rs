@@ -545,8 +545,13 @@ impl NativeSessionStore {
                 &publication,
             ))
         {
-            *self.state.canonical_health.blocking_write() = error.health.clone();
-            self.state.runtime.request_publish();
+            if !self.own_profile_only
+                || *self.state.canonical_health.blocking_read()
+                    == crate::daemon::RuntimeHealth::Healthy
+            {
+                *self.state.canonical_health.blocking_write() = error.health.clone();
+                self.state.runtime.request_publish();
+            }
             return Err(anyhow::Error::new(error).context(crate::session::SessionCommitApplied));
         }
         Ok(())
@@ -1045,18 +1050,15 @@ fn ensure_healthy(state: &AppState) -> Result<()> {
     ensure_healthy_for(state, None)
 }
 
-/// With `profile`, a profile data failure that names only other profiles does not refuse.
+/// With `profile`, only a failure that names it refuses: that write reads the profile complete
+/// under its write transition, so it proves its own store rather than trusting the record.
 fn ensure_healthy_for(state: &AppState, profile: Option<&str>) -> Result<()> {
-    use crate::daemon::{ReloadFailureCode, RuntimeHealth};
+    use crate::daemon::RuntimeHealth;
     let healthy = match (&*state.canonical_health.blocking_read(), profile) {
         (RuntimeHealth::Healthy, _) => true,
-        (
-            RuntimeHealth::Degraded {
-                code: ReloadFailureCode::ProfileData,
-                profiles,
-            },
-            Some(profile),
-        ) => !profiles.is_empty() && !profiles.iter().any(|name| name == profile),
+        (RuntimeHealth::Degraded { profiles, .. }, Some(profile)) => {
+            !profiles.iter().any(|name| name == profile)
+        }
         _ => false,
     };
     anyhow::ensure!(healthy, NativeStoreUnavailable);
