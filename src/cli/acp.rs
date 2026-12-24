@@ -455,12 +455,16 @@ fn version_verdict(
                 "update aoe, or use a plugin version that supports this one",
             ),
         };
-        let issue = pinned_version(&adapter, prebuilt)
-            .filter(too_old)
-            .map(|version| AgentVersionIssue {
-                reason: format!("{owner} pinned version {version}; {requires}; {remedy}"),
-                install_command: None,
-            });
+        let version = pinned_version(&adapter, prebuilt);
+        if version.is_none() && plugin.is_some() {
+            notes.push(format!(
+                "prebuilt copy's version is unknown; only a session's handshake checks >={min}"
+            ));
+        }
+        let issue = version.filter(too_old).map(|version| AgentVersionIssue {
+            reason: format!("{owner} pinned version {version}; {requires}; {remedy}"),
+            install_command: None,
+        });
         return (issue, notes);
     }
 
@@ -1577,7 +1581,10 @@ mod tests {
         let unknown = version_verdict(&tool("wraptool", min("2.0.0")), false, weird.as_ref());
         assert!(unknown.0.is_none() && unknown.1.len() == 1, "{unknown:?}");
         let prebuilt = version_verdict(&tool("claude-agent-acp", min("99.0.0")), true, None);
-        assert!(prebuilt.0.is_none(), "{prebuilt:?}");
+        assert!(
+            prebuilt.0.is_none() && prebuilt.1.len() == 1,
+            "{prebuilt:?}"
+        );
     }
 
     #[test]
