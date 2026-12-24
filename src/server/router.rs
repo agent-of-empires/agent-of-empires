@@ -133,6 +133,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::restart_all_sessions).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/orphan-cleanup/plan",
+            post(super::orphan_session_cleanup::plan_orphan_sessions),
+        )
+        .route(
+            "/api/sessions/orphan-cleanup/apply",
+            post(super::orphan_session_cleanup::apply_orphan_session_plan).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/empty-trash",
             post(api::empty_trash).layer(read_only.clone()),
         )
@@ -770,6 +778,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/sessions/{id}/acp", delete(api::shutdown_acp))
         .route(
+            "/api/sessions/{id}/acp/stop-worker",
+            post(api::stop_acp_worker).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/{id}/acp/switch-agent",
             post(api::switch_acp_agent).layer(read_only.clone()),
         )
@@ -858,6 +870,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             patch(api::queue_edit)
                 .delete(api::queue_remove)
                 .layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/queue/{promptId}/keep",
+            post(api::queue_keep).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/acp/approvals/{nonce}",

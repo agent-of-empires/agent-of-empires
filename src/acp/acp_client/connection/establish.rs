@@ -950,6 +950,7 @@ mod tests {
                 min_version: min.map(|v| v.parse().unwrap()),
                 ..Default::default()
             }),
+            bundled: None,
         };
         // The Claude command policy would refuse this name and version; the declaration rules.
         let vet = |min| {

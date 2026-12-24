@@ -30,6 +30,7 @@ const GITHUB = plugin({
   builtin: false,
   validation: "community",
   source: "gh:acme/aoe-github",
+  revision: "4f0c2a91d3e8b7c6a5f4e3d2c1b0a9f8e7d6c5b4",
 });
 const UPDATE = {
   id: "acme.github",
@@ -68,6 +69,24 @@ test("with nothing of your own, Yours says so and leads to the Marketplace", asy
   const marketplace = page.getByRole("tab", { name: /marketplace/i });
   await expect(marketplace).toHaveAttribute("aria-selected", "true");
   await expect(marketplace).toBeFocused();
+});
+
+test("dismissing the uninstall confirm puts focus back on what opened it", async ({ page }) => {
+  await openInstalled(page, [WEB, GITHUB]);
+  const more = page.getByRole("button", { name: "More for GitHub" });
+  await more.click();
+  await page.getByRole("menuitem", { name: "Uninstall" }).click();
+  await expect(page.getByTestId("plugin-uninstall-confirm")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("plugin-uninstall-confirm")).toHaveCount(0);
+  await expect(more).toBeFocused();
+
+  await page.getByTestId("plugin-open-acme.github").click();
+  const uninstall = page.getByRole("button", { name: "Uninstall GitHub" });
+  // A click that doesn't focus the button, as in Safari.
+  await uninstall.dispatchEvent("click");
+  await page.getByTestId("plugin-uninstall-cancel").click();
+  await expect(uninstall).toBeFocused();
 });
 
 test.describe("on a phone", () => {

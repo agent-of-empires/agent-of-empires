@@ -1,10 +1,10 @@
-// Settings layout at 1440px: untitled content keeps the page's 760px, a titled section is two columns (240px heading,
-// 640px rows) 920px wide, and with a mouse the config key never adds a line to a row, yet always has room to show its
+// Settings layout at 1440px: a section is two columns (240px heading, 640px rows) 920px wide, so every card on a page
+// ends at one right edge, and with a mouse the config key never adds a line to a row, yet always has room to show its
 // copy button. Across 768px, focus on the Back that closes Settings moves to the other layout's Back. On a phone a
 // switch takes taps 44px tall. jsdom can't lay out, so this spec measures in a browser.
-
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
+import { SETTINGS_GROUPS, TRASH_FIELDS } from "../src/lib/generated/settingsLayout";
 import type { Locator, Page } from "@playwright/test";
 
 const IDLE_SUMMARY = "A Structured view Session with no turn running for this long stops its Agent.";
@@ -23,7 +23,8 @@ const SCHEMA = [
     label: "Stop Idle Structured view Sessions after",
     // A text control keeps the 240px cell these key-slot cases were measured against; a number's is 88px.
     widget: { kind: "text" },
-    web_tab: "defaults",
+    // Under Idle, not a Structured view heading, so the row keeps its "Structured view only" tag.
+    web_tab: "idle-and-sleep",
     summary: IDLE_SUMMARY,
   },
 ].map((d) => ({
@@ -46,23 +47,39 @@ async function open(page: Page, tab: string, first: string) {
 
 const box = async (l: Locator) => (await l.boundingBox())!;
 const row = (page: Page, key: string) => page.locator(`[data-settings-field="${key}"]`);
-const card = (page: Page, section: string) => page.locator(`[data-settings-section="${section}"] > div`).first();
 test.use({ viewport: { width: 1440, height: 960 } });
 
-test("untitled rows keep 760px, and a titled section is a 240px heading column beside 640px rows", async ({ page }) => {
-  await open(page, "defaults", "Start in Yolo mode");
-  const title = await box(page.getByRole("heading", { name: "Defaults", level: 2 }));
-  const session = await box(card(page, "session"));
-  expect(Math.round(session.x - title.x)).toBe(0);
-  expect(Math.round(session.width)).toBe(760);
-  const heading = await box(page.getByRole("heading", { name: "Structured view" }));
-  const acp = await box(card(page, "acp"));
-  expect(Math.round(acp.x - heading.x)).toBe(280);
-  expect(Math.round(acp.width)).toBe(640);
+test("every section is a 240px heading column beside 640px rows, and every card ends at one x", async ({ page }) => {
+  const row = (section: string, field: string, label: string, advanced = false) => ({
+    ...SCHEMA[0]!,
+    ...{ section, field, label, advanced, web_tab: "idle-and-sleep", widget: { kind: "toggle" } },
+  });
+  const schema = [
+    row("session", "auto_stop_idle_secs", "Stop Idle Terminal view Sessions after"),
+    row("session", "prevent_sleep_when_active", "Keep the computer awake"),
+    row("session", "prevent_sleep_idle_grace_minutes", "Let the computer sleep after", true),
+  ];
+  await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+  await mockSettingsApis(page, { schema, settings: () => ({ session: {} }) });
+  await page.goto("/settings/idle-and-sleep");
+  await page.getByRole("button", { name: /^Show 1 more setting/ }).click();
+  const title = await box(page.getByRole("heading", { name: "Idle & sleep", level: 2 }));
+  const sections = page.locator("[data-testid=settings-page] section");
+  await expect(sections).toHaveCount(3);
+  const rights = new Set<number>();
+  for (const section of await sections.all()) {
+    const heading = await box(section.getByRole("heading", { level: 3 }));
+    const rows = await box(section.locator(".rounded-xl").first());
+    expect(Math.round(heading.x - title.x)).toBe(0);
+    expect(Math.round(rows.x - heading.x)).toBe(280);
+    expect(Math.round(rows.width)).toBe(640);
+    rights.add(Math.round(rows.x + rows.width));
+  }
+  expect(rights.size).toBe(1);
 });
 
 test("with a mouse the key sits after a long label's tag, adding no line before the summary", async ({ page }) => {
-  await open(page, "defaults", "Start in Yolo mode");
+  await open(page, "idle-and-sleep", "Stop Idle Structured view Sessions after");
   const r = row(page, "acp.auto_stop_idle_secs");
   const tag = await box(r.getByText("Structured view only"));
   const key = await box(r.getByText("acp.auto_stop_idle_secs", { exact: true }));
@@ -99,7 +116,7 @@ test("with a mouse a focused copy button shows whole where its line leaves under
   page,
 }) => {
   await page.setViewportSize({ width: 1280, height: 960 });
-  await open(page, "defaults", "Start in Yolo mode");
+  await open(page, "idle-and-sleep", "Stop Idle Structured view Sessions after");
   const r = row(page, "acp.auto_stop_idle_secs");
   const tag = await box(r.getByText("Structured view only"));
   expect((await box(r.getByText(IDLE_SUMMARY))).y - (tag.y + tag.height)).toBeLessThanOrEqual(10);
@@ -176,5 +193,126 @@ test("on a phone stacked plugin switches each keep their own taps", async ({ pag
       [a.x + a.width / 2, y],
     );
     expect(hit, `tap at y=${y}`).toBe(name);
+  }
+});
+
+// Every page with one open, one advanced and one terminal app row in each section, captured at three widths for review.
+// At 1440px every card on a page ends at one right edge. Logs keeps its log viewer at the page's full width, MCP
+// servers' list is still an untitled block, and Plugins (empty here), Skills, Speech and Suggestions draw their own
+// surfaces, not cards; each is left to its own page issue.
+const EDGE_EXEMPT = new Set<string>(["logs", "mcp-servers", "plugins", "skills", "speech", "suggestions"]);
+// Hand-written pages and hand-written blocks: the headings the page shows with SWEEP's rows. Layout's "Panels" card
+// and Web terminal's "Every browser" card need rows SWEEP does not have. Defaults' "Profile" card has no schema row;
+// "Agent" and "Structured view" are its two schema sections.
+const HEADINGS: Record<string, string[]> = {
+  defaults: ["Profile", "Agent", "Structured view"],
+  layout: ["Sidebar", "Files pane", "Diff"],
+  trash: ["Deleted Sessions"],
+};
+const PAGES = SETTINGS_GROUPS.flatMap((g) => g.pages).filter((p) => !("unavailable" in p && p.unavailable));
+const SWEEP = [...new Set(PAGES.flatMap((p) => ("sections" in p ? (p.sections as readonly string[]) : [])))]
+  .flatMap((section) =>
+    [
+      { field: "open", label: `${section} open` },
+      { field: "folded", label: `${section} folded`, advanced: true },
+      { field: "tui", label: `${section} tui`, tui_only: true },
+    ].map((d) => ({ ...SCHEMA[0]!, web_tab: undefined, summary: "What it does.", section, ...d })),
+  )
+  .concat([
+    // Trash and Layout take their rows by field name and `web_tab`, not by section.
+    {
+      ...SCHEMA[0]!,
+      summary: "What it does.",
+      section: "session",
+      field: TRASH_FIELDS[0],
+      label: "trash open",
+      web_tab: undefined,
+    },
+    {
+      ...SCHEMA[0]!,
+      summary: "What it does.",
+      section: "web",
+      field: "layout_open",
+      label: "layout open",
+      web_tab: "layout",
+    },
+  ] as never);
+
+test.describe("every page", () => {
+  for (const { id } of PAGES) {
+    test(`${id} page: every card ends at one right edge`, async ({ page }, info) => {
+      await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+      // The reads hand-written pages make, empty.
+      await page.route("**/api/suggestions/mappings", (r) => r.fulfill({ json: { mappings: [] } }));
+      await page.route("**/api/mcp/auth", (r) => r.fulfill({ json: { logins: [] } }));
+      await page.route("**/api/mcp/servers", (r) =>
+        r.fulfill({
+          json: { agent: "claude", effective: [], keptOnRemoval: [], disabled: [], conflicts: [], driftPaused: false },
+        }),
+      );
+      await page.route("**/api/system/logs**", (r) =>
+        r.fulfill({ json: { status: "available", content: "a log line", lineCount: 1, truncated: false } }),
+      );
+      await page.route(/\/api\/profiles\/[^/]+\/settings$/, (r) => r.fulfill({ json: {} }));
+      await mockSettingsApis(page, { schema: SWEEP, settings: () => ({}), about: () => ({ platform: "linux" }) });
+      // A provider keeps the Suggestions tab, so its page does not fall back to another.
+      await page.route("**/api/suggestions", (r) =>
+        r.fulfill({
+          json: {
+            providers: [{ id: "gh", name: "GitHub", status: "ok", enabled: true, sources: [] }],
+            items: [],
+            prefs: { homepage: false, sidebar: false, refresh_minutes: 15, show_source_ref: true, provider_order: [] },
+          },
+        }),
+      );
+      await page.goto(`/settings/${id}`);
+      await expect(page.locator(`[data-settings-tab="${id}"]`)).toHaveAttribute("aria-current", "page");
+      const edges = () =>
+        page.getByTestId("settings-page").evaluate((root) =>
+          // Cards are CARD surfaces not set inside another card.
+          [...root.querySelectorAll<HTMLElement>(".rounded-xl.shadow-md")]
+            .filter((c) => !c.parentElement?.closest(".rounded-xl.shadow-md") && c.offsetParent !== null)
+            .map((c) => Math.round(c.getBoundingClientRect().right)),
+        );
+      const root = page.getByTestId("settings-page");
+      const sections = (PAGES.find((p) => p.id === id) as { sections?: readonly string[] }).sections ?? [];
+      // Every card the page must show: each section's fixture row, plus the headings of a hand-written page.
+      for (const section of sections) {
+        await expect(
+          root.getByText(`${section} open`, { exact: true }),
+          `${id}: fixture row of section "${section}"`,
+        ).toBeVisible();
+      }
+      if (EDGE_EXEMPT.has(id)) await expect(root.locator("h3").first()).toBeVisible();
+      else {
+        for (const title of HEADINGS[id] ?? []) {
+          const heading = root.getByRole("heading", { name: title, exact: true });
+          await expect(heading, `${id}: card "${title}"`).toBeVisible();
+          // A heading shares its <section> with the card of its rows.
+          await expect(
+            root
+              .locator("section")
+              .filter({ has: page.getByRole("heading", { name: title, exact: true }) })
+              .locator(".rounded-xl.shadow-md")
+              .first(),
+            `${id}: card "${title}" has a card surface`,
+          ).toBeVisible();
+        }
+        const expected = Math.max(1, sections.length, (HEADINGS[id] ?? []).length);
+        await expect
+          .poll(async () => (await edges()).length, `${id}: expected at least ${expected} cards`)
+          .toBeGreaterThanOrEqual(expected);
+      }
+      for (const width of [1280, 390, 1440]) {
+        await page.setViewportSize({ width, height: 960 });
+        await info.attach(`${id}-${width}`, {
+          body: await page.screenshot({ fullPage: true }),
+          contentType: "image/png",
+        });
+      }
+      if (EDGE_EXEMPT.has(id)) return;
+      const rights = await edges();
+      expect(new Set(rights).size, `card right edges ${rights.join(", ")}`).toBeLessThanOrEqual(1);
+    });
   }
 });

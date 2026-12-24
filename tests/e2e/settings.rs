@@ -58,8 +58,8 @@ fn settings_migration_applies_poller_limit_on_the_first_tui_start() {
 
     require_tmux!();
     let mut h = TuiTestHarness::new("settings_migration_poller_limit");
-    // Only agents with session-id capture compete for the poller budget.
-    h.install_path_command("claude");
+    // Only agents with session-id capture compete for the poller budget; codex has it.
+    h.use_codex_agent();
     h.set_env("AOE_LOG_LEVEL", "debug");
     let app = app_dir_in(h.home_path());
     let mut config: toml::Table = fs::read_to_string(app.join("config.toml"))
@@ -89,7 +89,7 @@ fn settings_migration_applies_poller_limit_on_the_first_tui_start() {
             );
             serde_json::json!({
                 "id": id, "title": title, "project_path": project, "group_path": "",
-                "command": "", "tool": "claude", "yolo_mode": false, "status": "idle",
+                "command": "", "tool": "codex", "yolo_mode": false, "status": "idle",
                 "created_at": "2026-01-01T00:00:00Z"
             })
         })

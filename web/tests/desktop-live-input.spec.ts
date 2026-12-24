@@ -1,10 +1,79 @@
+import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { mockTerminalApis } from "./helpers/terminal-mocks";
+import { openReviewPane } from "./helpers/panes";
 import { clickSidebarSession } from "./helpers/sidebar";
+import { mockTerminalApis } from "./helpers/terminal-mocks";
+
+async function openSessionWhileStarting(page: Page) {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route("**/api/sessions/pinch-test/ensure", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    started.resolve();
+    await release.promise;
+    await route.fulfill({ json: { ok: true } });
+  });
+  await page.goto("/");
+  await clickSidebarSession(page, "pinch-test");
+  await started.promise;
+  await expect(page.getByText("Starting session...")).toBeVisible();
+  return release.resolve;
+}
 
 // #2115: clicking the non-focusable rendered pane must refocus the hidden input so typing reaches the pane.
 test.describe("Desktop live terminal input", () => {
   test.use({ viewport: { width: 1280, height: 800 }, hasTouch: false });
+
+  test("late session startup leaves typed text in the file editor, not in the terminal", async ({ page }) => {
+    const handle = await mockTerminalApis(page);
+    await page.route("**/api/app-state/web-ui-state", (route) =>
+      route.request().method() === "GET"
+        ? route.fulfill({ json: { "aoe-web-settings": JSON.stringify({ fileEditing: true }) } })
+        : route.fulfill({ status: 204 }),
+    );
+    await page.route("**/api/sessions/pinch-test/acp/files", (route) =>
+      route.fulfill({ json: { files: ["notes.txt"] } }),
+    );
+    await page.route("**/api/sessions/pinch-test/file?*", (route) =>
+      route.fulfill({ json: { content: "", version: "v1", is_binary: false, truncated: false } }),
+    );
+
+    const release = await openSessionWhileStarting(page);
+    await openReviewPane(page, "files");
+    await page.getByRole("button", { name: "notes.txt", exact: true }).click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    const editor = page.getByRole("textbox", { name: "Edit notes.txt" });
+    await expect(editor).toBeFocused();
+    release();
+    await handle.waitForLiveReady();
+
+    await page.keyboard.type("keep this edit");
+    await expect.soft(editor).toHaveValue("keep this edit");
+    await expect.soft(editor).toBeFocused();
+
+    // Explicit Terminal still works. Send a marker on the agent socket to bound the no-input assertion.
+    const agent = page.locator('[data-term="agent"]');
+    const paired = page.locator('[data-term="paired"]');
+    await page.keyboard.press("ControlOrMeta+Backquote");
+    await expect(paired.getByRole("textbox", { name: "Live terminal input" })).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+Backquote");
+    await expect(agent.getByRole("textbox", { name: "Live terminal input" })).toBeFocused();
+    await page.keyboard.type("!");
+    await expect.poll(() => Buffer.concat(handle.liveInput).toString()).toMatch(/!$/);
+    expect(Buffer.concat(handle.liveInput).toString()).toBe("!");
+  });
+
+  test("late session startup focuses the terminal if focus hasn't moved", async ({ page }) => {
+    const handle = await mockTerminalApis(page);
+    const release = await openSessionWhileStarting(page);
+    release();
+    await handle.waitForLiveReady();
+
+    const input = page.getByRole("textbox", { name: "Live terminal input" });
+    await expect(input).toBeFocused();
+    await page.keyboard.type("ready");
+    await expect.poll(() => Buffer.concat(handle.liveInput).toString()).toBe("ready");
+  });
 
   test("a click focuses the input and marks the pane; keys reach the PTY at the desktop font size", async ({
     page,

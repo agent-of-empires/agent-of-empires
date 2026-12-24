@@ -598,8 +598,18 @@ pub(crate) fn run_tmux_command_with_timeout(cmd: &mut Command) -> std::io::Resul
 static SERVER_LIFE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub(crate) fn run_new_session(cmd: &mut Command) -> std::io::Result<Output> {
+    run_new_session_with_spawn(cmd, Command::spawn)
+}
+
+fn run_new_session_with_spawn(
+    cmd: &mut Command,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<std::process::Child>,
+) -> std::io::Result<Output> {
     let _alone = SERVER_LIFE.try_lock_for(TMUX_COMMAND_TIMEOUT);
-    cmd.output()
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    spawn(cmd)?.wait_with_output()
 }
 
 /// Runs a command that kills a session. If it was the last, also waits for the server to be gone.
@@ -778,6 +788,19 @@ pub(crate) fn any_owned_live_pane<'a>(
             })
             && !pane_dead(name)
     })
+}
+
+/// [`any_owned_live_pane`] restricted to the agent's own session, so a paired
+/// terminal or tool pane that outlives a stopped agent does not count.
+pub(crate) fn any_owned_live_agent_pane(
+    live: &HashMap<String, LiveSession>,
+    session_id: &str,
+    pane_dead: impl Fn(&str) -> bool,
+) -> bool {
+    let agents = marked_names(live)
+        .filter(|(name, marker)| SessionKind::of(name, *marker) == Some(SessionKind::Agent))
+        .map(|(name, _)| name);
+    any_owned_live_pane(agents, session_id, pane_dead)
 }
 
 /// Every live session as `(name, kind marker)` pairs, the shape the id
@@ -1186,6 +1209,15 @@ impl LiveSessionSnapshot {
     /// `list-panes -a`, however many instances are then looked up.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep a Session record when an owned tmux session exists or the inventory is uncertain.
+    pub fn session_resources_absent(&self, id: &str) -> bool {
+        self.sessions().is_some_and(|sessions| {
+            !any_owned_live_pane(sessions.iter().map(|(name, _)| name.as_str()), id, |_| {
+                false
+            })
+        })
     }
 
     /// Build a snapshot from already-known parts, for tests that must not
@@ -4128,6 +4160,33 @@ pub(crate) mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// A paired terminal or tool pane outliving a stopped agent is not the agent's pane.
+    #[test]
+    fn any_owned_live_agent_pane_ignores_auxiliary_sessions() {
+        let id = "abcdef1234567890";
+        let suffix = id_suffix(id);
+        let agent = format!("{SESSION_PREFIX}title{suffix}");
+        let terminal = format!("{TERMINAL_PREFIX}title{suffix}");
+        let tool = format!("{TOOL_PREFIX}lazygit{suffix}");
+        let live = |names: &[&str]| -> HashMap<String, LiveSession> {
+            names
+                .iter()
+                .map(|name| (name.to_string(), LiveSession::unmarked()))
+                .collect()
+        };
+        assert!(!any_owned_live_agent_pane(
+            &live(&[&terminal, &tool]),
+            id,
+            |_| false
+        ));
+        assert!(any_owned_live_agent_pane(
+            &live(&[&terminal, &agent]),
+            id,
+            |_| false
+        ));
+        assert!(!any_owned_live_agent_pane(&live(&[&agent]), id, |_| true));
     }
 
     /// A failed scan is unknown, never "nothing live"; only the recognized

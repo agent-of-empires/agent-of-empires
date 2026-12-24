@@ -1,10 +1,14 @@
 //! Fixed error discriminators shared by native clients and daemon handlers.
 
-use reqwest::{header::HeaderMap, StatusCode};
+use reqwest::{
+    header::{HeaderMap, HeaderValue},
+    StatusCode,
+};
 use serde::{Deserialize, Serialize};
 
 pub const ERROR_CODE_HEADER: &str = "aoe-error-code";
 pub const MANAGED_RESUME_CAUSE_HEADER: &str = "aoe-managed-resume-cause";
+pub const MANAGED_RESUME_ARGUMENT_HEADER: &str = "aoe-managed-resume-argument";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApiErrorCode {
@@ -39,6 +43,8 @@ pub enum ApiErrorCode {
     LifecycleSuperseded,
     /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
+    /// An exact ACP stop committed but the Worker retirement is not yet proven.
+    AcpWorkerRetirementPending,
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
     PendingTargetGone,
@@ -68,8 +74,12 @@ pub enum ApiErrorCode {
     PinSelectionRefused,
     PinNamespaceBusy,
     OutcomeUnconfirmed,
+    CleanupInventoryUnavailable,
+    CleanupPlanCapacity,
     RenameNotApplied,
     QueueClearNotSaved,
+    /// The Client withdrew this queue removal (`POST .../queue/{promptId}/keep`) before it ran.
+    QueueRemovalWithdrawn,
     /// The project path is not a directory on the Daemon host.
     WorkingDirMissing,
     /// A worktree checkout named a branch that exists neither locally nor on a remote.
@@ -204,6 +214,7 @@ impl ApiErrorCode {
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
             Self::StaleTarget => "stale_target",
+            Self::AcpWorkerRetirementPending => "acp_worker_retirement_pending",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
             Self::StartFailed => "start_failed",
@@ -230,8 +241,11 @@ impl ApiErrorCode {
             Self::PinSelectionRefused => "pin_selection_refused",
             Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
+            Self::CleanupInventoryUnavailable => "cleanup_inventory_unavailable",
+            Self::CleanupPlanCapacity => "cleanup_plan_capacity",
             Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
+            Self::QueueRemovalWithdrawn => "queue_removal_withdrawn",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
             Self::AttachBranchExists => "attach_branch_exists",
@@ -332,6 +346,7 @@ impl ApiErrorCode {
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
             | Self::StaleTarget
+            | Self::AcpWorkerRetirementPending
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
@@ -384,6 +399,7 @@ impl ApiErrorCode {
             | Self::SandboxLoginUnsupported
             | Self::AttachBranchExists
             | Self::AttachResumeBound
+            | Self::QueueRemovalWithdrawn
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PluginTerminalFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
@@ -426,7 +442,9 @@ impl ApiErrorCode {
             | Self::McpLoginNotFound
             | Self::PluginTerminalNotFound => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
-            Self::McpLoginRateLimited | Self::SpeechBusy => StatusCode::TOO_MANY_REQUESTS,
+            Self::McpLoginRateLimited | Self::SpeechBusy | Self::CleanupPlanCapacity => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
             Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded => StatusCode::CONFLICT,
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
@@ -447,9 +465,10 @@ impl ApiErrorCode {
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::OutcomeUnconfirmed | Self::RenameNotApplied | Self::WorkerNotReady => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::OutcomeUnconfirmed
+            | Self::CleanupInventoryUnavailable
+            | Self::RenameNotApplied
+            | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -507,6 +526,7 @@ impl ApiErrorCode {
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
             b"stale_target" => Self::StaleTarget,
+            b"acp_worker_retirement_pending" => Self::AcpWorkerRetirementPending,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
             b"tls_required" => Self::TlsRequired,
@@ -516,8 +536,11 @@ impl ApiErrorCode {
             b"pin_selection_refused" => Self::PinSelectionRefused,
             b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
+            b"cleanup_inventory_unavailable" => Self::CleanupInventoryUnavailable,
+            b"cleanup_plan_capacity" => Self::CleanupPlanCapacity,
             b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
+            b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
             b"worker_not_ready" => Self::WorkerNotReady,
@@ -633,7 +656,9 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
     match (values.next(), values.next()) {
         (Some(value), None) => match value.as_bytes() {
             b"wrapper_contract_required" => ManagedResumeCause::WrapperContractRequired,
-            b"unsupported_managed_arguments" => ManagedResumeCause::UnsupportedManagedArguments,
+            b"unsupported_managed_arguments" => {
+                ManagedResumeCause::UnsupportedManagedArguments(managed_resume_selector(headers))
+            }
             b"opencode_schema_unattested" => ManagedResumeCause::OpenCodeSchemaUnattested,
             b"pi_transcript_binding_required" => ManagedResumeCause::PiTranscriptBindingRequired,
             b"pi_pinned_fork_unsupported" => ManagedResumeCause::PiPinnedForkUnsupported,
@@ -643,6 +668,17 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
         },
         _ => ManagedResumeCause::ExecutionContextUnattested,
     }
+}
+
+fn managed_resume_selector(headers: &HeaderMap) -> Option<&'static str> {
+    let value = single_header(headers, MANAGED_RESUME_ARGUMENT_HEADER)?;
+    ManagedResumeCause::session_selector(value.to_str().ok()?)
+}
+
+pub(crate) fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderValue> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
 }
 
 macro_rules! fresh_recovery_footer {
@@ -687,13 +723,61 @@ macro_rules! transcript_recovery_message {
     };
 }
 
+macro_rules! session_selectors {
+    ($($selector:literal),+) => {
+        impl ManagedResumeCause {
+            pub fn session_selector(word: &str) -> Option<&'static str> {
+                match word {
+                    $($selector => Some($selector),)+
+                    _ => None,
+                }
+            }
+
+            fn unsupported_arguments_message(selector: Option<&str>) -> &'static str {
+                match selector {
+                    $(Some($selector) => concat!(
+                        "Managed resume refused: session selector ",
+                        $selector,
+                        " in the command or arguments.\n",
+                        "Conversation preserved. Remove it, with any value, in the TUI Restart dialog,\n",
+                        "then restart.\n",
+                        fresh_recovery_footer!()
+                    ),)+
+                    _ => recovery_message!(
+                        "Managed resume refused: unsupported command or arguments.\n\
+                         Remove native selectors and unsupported context overrides."
+                    ),
+                }
+            }
+        }
+    };
+}
+
+session_selectors!(
+    "-c",
+    "--continue",
+    "-r",
+    "--from-pr",
+    "--teleport",
+    "--cloud",
+    "--remote",
+    "--fork-session",
+    "--resume",
+    "--session",
+    "--session-id",
+    "--restore",
+    "--fork",
+    "resume",
+    "fork"
+);
+
 /// Finite reasons safe to present without exposing native diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ManagedResumeCause {
     #[error("wrapper execution contract is missing")]
     WrapperContractRequired,
     #[error("managed command or arguments cannot be attested")]
-    UnsupportedManagedArguments,
+    UnsupportedManagedArguments(Option<&'static str>),
     #[error("OpenCode session schema cannot be attested")]
     OpenCodeSchemaUnattested,
     #[error("Pi exact transcript binding is missing")]
@@ -712,7 +796,7 @@ impl ManagedResumeCause {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::WrapperContractRequired => "wrapper_contract_required",
-            Self::UnsupportedManagedArguments => "unsupported_managed_arguments",
+            Self::UnsupportedManagedArguments(_) => "unsupported_managed_arguments",
             Self::OpenCodeSchemaUnattested => "opencode_schema_unattested",
             Self::PiTranscriptBindingRequired => "pi_transcript_binding_required",
             Self::PiPinnedForkUnsupported => "pi_pinned_fork_unsupported",
@@ -722,7 +806,7 @@ impl ManagedResumeCause {
         }
     }
 
-    pub const fn message(self) -> &'static str {
+    pub fn message(self) -> &'static str {
         match self {
             Self::WrapperContractRequired => recovery_message!(
                 "Managed resume refused: wrapper contract missing.\n\
@@ -730,10 +814,9 @@ impl ManagedResumeCause {
                  session.agent_config_dir in trusted global/profile config.\n\
                  Both must match the original agent and store."
             ),
-            Self::UnsupportedManagedArguments => recovery_message!(
-                "Managed resume refused: unsupported command or arguments.\n\
-                 Remove native selectors and unsupported context overrides."
-            ),
+            Self::UnsupportedManagedArguments(selector) => {
+                Self::unsupported_arguments_message(selector)
+            }
             Self::OpenCodeSchemaUnattested => recovery_message!(
                 "Managed resume refused: OpenCode schema cannot be attested.\n\
                  Restore a verified release/build and its original database."
@@ -846,7 +929,10 @@ mod tests {
         use ManagedResumeCause::*;
         for (value, expected) in [
             ("wrapper_contract_required", WrapperContractRequired),
-            ("unsupported_managed_arguments", UnsupportedManagedArguments),
+            (
+                "unsupported_managed_arguments",
+                UnsupportedManagedArguments(None),
+            ),
             ("opencode_schema_unattested", OpenCodeSchemaUnattested),
             (
                 "pi_transcript_binding_required",
@@ -915,6 +1001,36 @@ mod tests {
                 ExecutionContextUnattested
             )),
         );
+        for (arguments, selector) in [
+            (&["--resume"][..], Some("--resume")),
+            (&["resume"], Some("resume")),
+            (&[], None),
+            (&["--resume", "--resume"], None),
+            (&["secret-token"], None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                ERROR_CODE_HEADER,
+                HeaderValue::from_static("managed_resume_refused"),
+            );
+            headers.insert(
+                MANAGED_RESUME_CAUSE_HEADER,
+                HeaderValue::from_static("unsupported_managed_arguments"),
+            );
+            for argument in arguments {
+                headers.append(
+                    "aoe-managed-resume-argument",
+                    HeaderValue::from_static(argument),
+                );
+            }
+            assert_eq!(
+                ApiErrorCode::from_headers(StatusCode::CONFLICT, &headers, false),
+                Some(ApiErrorCode::ManagedResumeRefused(
+                    UnsupportedManagedArguments(selector)
+                )),
+                "{arguments:?}"
+            );
+        }
     }
 
     /// Every code; the count is checked against the enum declaration.
@@ -969,8 +1085,12 @@ mod tests {
             PinSelectionRefused,
             PinNamespaceBusy,
             OutcomeUnconfirmed,
+            AcpWorkerRetirementPending,
+            CleanupInventoryUnavailable,
+            CleanupPlanCapacity,
             RenameNotApplied,
             QueueClearNotSaved,
+            QueueRemovalWithdrawn,
             WorkingDirMissing,
             BranchNotFound,
             AttachBranchExists,

@@ -66,13 +66,18 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// A test's home is deleted under a running `npm ci`, which then fills it again.
     pub fn without_adapter_installs(mut self) -> Self {
-        self.installs_adapters = false;
+        self.adapter_installer = None;
         self
     }
 
     pub fn with_launcher(mut self, launcher: Launcher) -> Self {
         self.launcher = launcher;
-        self.installs_adapters = false;
+        self.adapter_installer = None;
+        self
+    }
+
+    pub fn with_adapter_installer(mut self, installer: super::AdapterInstaller) -> Self {
+        self.adapter_installer = Some(installer);
         self
     }
 
@@ -703,6 +708,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
             description: "test fixture".into(),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),
@@ -725,6 +731,8 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         degraded: None,
         execution: None,
         adapter_compat: None,
+        admitted: None,
+        command_override: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
@@ -934,9 +942,9 @@ impl ProcessControl for ObservedProcessControl {
         self.inner.is_alive(identity)
     }
 
-    fn terminate_group(&self, identity: RunnerIdentity) {
+    fn terminate_group(&self, identity: RunnerIdentity) -> bool {
         self.signals.lock().unwrap().push((identity, "TERM"));
-        self.inner.terminate_group(identity);
+        self.inner.terminate_group(identity)
     }
 
     fn kill_group(&self, identity: RunnerIdentity) {

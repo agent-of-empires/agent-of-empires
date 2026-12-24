@@ -139,6 +139,7 @@ done
     assert!(clients(&h).is_empty());
     assert_eq!(panes(&h), before);
 
+    h.wait_for_processed_mutations();
     h.run_cli_ok(&["serve", "--stop"]);
     h.wait_for("[ r Reconnect ]");
     h.assert_screen_not_contains(title);

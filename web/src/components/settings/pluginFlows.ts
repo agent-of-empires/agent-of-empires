@@ -17,7 +17,7 @@ import {
   type PluginView,
 } from "../../lib/api";
 import { reportInfo } from "../../lib/toastBus";
-import { loadUpdateCheck, saveUpdateCheck } from "./installedPlugins";
+import { loadUpdateCheck, saveUpdateCheck, startUpdateCheck } from "./installedPlugins";
 
 export interface PluginJobRef {
   id: string;
@@ -90,26 +90,26 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
       return next;
     });
 
-  /** `plugins` is the list the check ran against, so a later version change retires its result. */
+  /** `plugins` is the list the check ran against, so a later reinstall or update retires its result. */
   const check = async (plugins: PluginView[]) => {
-    const at = Date.now();
+    const seq = startUpdateCheck();
     setChecking(true);
     setError(null);
     try {
       const res = await fetchPluginUpdates();
       if (res.kind === "ok") {
-        // A check started later, here or in another visit, has already saved its result; keep it.
+        // A check started later, in this tab or another, has already saved its result; keep it.
         const stored = loadUpdateCheck();
-        if (stored && stored.at > at) {
+        if (stored && (stored.seq ?? 0) > seq) {
           setLastCheck(stored);
           return;
         }
-        const installed = new Map(plugins.map((p) => [p.id, p.version]));
+        const installed = new Map(plugins.map((p) => [p.id, p.revision]));
         const updates = res.updates.flatMap((s) => {
-          const version = installed.get(s.id);
-          return version === undefined ? [] : [[s.id, { ...s, installed: version }] as const];
+          const revision = installed.get(s.id);
+          return revision === undefined ? [] : [[s.id, { ...s, installed: revision }] as const];
         });
-        const next = { at, updates: Object.fromEntries(updates) };
+        const next = { at: Date.now(), seq, updates: Object.fromEntries(updates) };
         setLastCheck(next);
         saveUpdateCheck(next);
       } else {

@@ -166,7 +166,6 @@ import {
   type PanelDefaults,
 } from "./lib/panelDefaults";
 import { MobileKeyBarContext, parseMobileKeyBar, type MobileKeyBar } from "./lib/mobileKeyBar";
-import { settleSettingsIntrosReadOnly } from "./lib/settingsIntros";
 import { latestSession } from "./lib/sidebarSort";
 import { onSettingsChanged } from "./lib/settingsEvents";
 import { parseSidebarCountsShown, SidebarCountsShownContext } from "./lib/sidebarCounts";
@@ -356,7 +355,7 @@ import { ClockStrip } from "./components/ClockStrip";
 import { clearErrors } from "./lib/errorLog";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
-import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, resetTokenExpired } from "./lib/fetchInterceptor";
+import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, noteSignIn, resetTokenExpired } from "./lib/fetchInterceptor";
 import { TipsModal } from "./components/TipsModal";
 import { useTips, shouldAutoPopTips } from "./hooks/useTips";
 import type { CommandAction } from "./components/command-palette/types";
@@ -466,10 +465,10 @@ export default function App() {
     // A request still under way at sign-out, or an expired login, can have left errors of whoever was here before.
     clearErrors();
     setLoginAuthenticated(true);
+    // Before the first read of the new login, so that its own rejection counts.
+    noteSignIn();
     // First point at which settings are readable on a login-walled server.
     void refreshAppSettings();
-    // Reset dedup flags so a future session expiry can re-fire the event.
-    resetTokenExpired();
   };
 
   const handleLogout = async () => {
@@ -1503,7 +1502,6 @@ function AppContent({
         setServerAbout(about);
         setServedProfileReady(true);
         setServedProfileCheck(null);
-        settleSettingsIntrosReadOnly(about.read_only);
       },
       settled: () => {
         setServerAboutLoaded(true);
@@ -1543,8 +1541,6 @@ function AppContent({
           if (!about || stopped()) return;
           setServerAbout(about);
           setServedProfileReady(true);
-          // Settings intro choices made before this answer was in wait to learn where they go.
-          settleSettingsIntrosReadOnly(about.read_only);
           // Read-only servers can't persist an opt-in choice, so skip the ping.
           if (!about.read_only) reportTelemetrySeen("web");
         })
