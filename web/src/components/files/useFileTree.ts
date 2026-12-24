@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listSessionDir, type DirEntry, type DirListing } from "../../lib/api";
 import { isWithin } from "../../lib/treePath";
 
-export type Folder = DirListing | "loading" | "error";
+type Folder = DirListing | "loading" | "error";
 
 export interface TreeRow {
   path: string;
