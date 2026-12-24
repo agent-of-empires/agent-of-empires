@@ -48,10 +48,9 @@ pub struct AgentQuery {
 /// configured default tool, else the first available agent.
 pub(super) fn resolve_agent(profile: &str, requested: Option<String>) -> String {
     requested.unwrap_or_else(|| {
-        let session = profile_config::resolve_config_or_warn(profile).session;
-        let available = crate::tmux::AvailableTools::detect_with_custom_agents(&session);
-        crate::agents::resolve_default_tool(session.default_tool, available.available_list())
-            .unwrap_or_default()
+        crate::agents::session_default_or_configured(
+            &profile_config::resolve_config_or_warn(profile).session,
+        )
     })
 }
 

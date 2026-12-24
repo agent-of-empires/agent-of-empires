@@ -1885,6 +1885,29 @@ async fn seed_deferred_statuses(state: Arc<AppState>, ids: Vec<String>) {
     tracing::debug!(target: "acp.control_fold", sessions, "boot seed finished");
 }
 
+/// The rows, locked once no boot seed of `profile` is pending, so its statuses are current.
+pub(crate) async fn settled_instances<'a>(
+    state: &'a Arc<AppState>,
+    profile: &str,
+) -> tokio::sync::RwLockReadGuard<'a, Vec<Instance>> {
+    loop {
+        let instances = state.instances.read().await;
+        let ids: Vec<String> = {
+            let seeds = lock_boot_seeds(&state.boot_seeds);
+            instances
+                .iter()
+                .filter(|i| seeds.contains_key(&i.id) && i.effective_profile() == profile)
+                .map(|i| i.id.clone())
+                .collect()
+        };
+        if ids.is_empty() {
+            return instances;
+        }
+        drop(instances);
+        seed_deferred_statuses(Arc::clone(state), ids).await;
+    }
+}
+
 /// A row as boot saw it. Every start, stop and handoff takes a new lifecycle
 /// generation, so a row that went there and back no longer matches.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4563,6 +4586,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An unreadable log gives no verdict, never the empty fold's `Idle`.
+    #[tokio::test]
+    async fn an_unreadable_log_projects_no_sidebar_status() {
+        let inst = stopped_structured_instance();
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let store = &state.acp_event_store;
+        let stopped = crate::acp::Event::Stopped {
+            reason: "prompt_complete".into(),
+            initiator: None,
+        };
+        store.record(&id, 1, &stopped).expect("record");
+        let service = &state.session_service;
+
+        store.test_set_unavailable(true);
+        assert_eq!(service.sidebar_status_at(&id, 1).await, None);
+        store.test_set_unavailable(false);
+
+        assert!(service.sidebar_status_at(&id, 1).await.is_some());
+        store.record(&id, 2, &stopped).expect("record");
+        store.test_fail_through_reads();
+        assert_eq!(service.sidebar_status_at(&id, 2).await, None);
     }
 
     /// Daemon restart: an in-flight turn unblocks a persisted Stopped, a

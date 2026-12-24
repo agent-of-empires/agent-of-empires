@@ -137,6 +137,8 @@ pub enum HttpError {
         "the selected Daemon does not support stopping an exact ACP worker; upgrade and restart it on its host"
     )]
     AcpWorkerStopUnsupported,
+    #[error("ACP stop committed; Worker retirement is pending")]
+    AcpWorkerRetirementPending,
     #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
     NamedCancelNotFound(String),
     #[error("approval already resolved")]
@@ -943,6 +945,11 @@ impl HttpClient {
             }
             StatusCode::OK => {}
             status if !status.is_success() => {
+                if crate::daemon::ApiErrorCode::from_headers(status, res.headers(), false)
+                    == Some(crate::daemon::ApiErrorCode::AcpWorkerRetirementPending)
+                {
+                    return Err(HttpError::AcpWorkerRetirementPending);
+                }
                 let error = status_error(&res, None, false);
                 return Err(match error {
                     HttpError::Server { status, body } => {

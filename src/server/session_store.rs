@@ -196,13 +196,29 @@ impl NativeSessionStore {
             }
         };
         Ok(Self {
+            own_profile_only,
+            ..Self::with_storage(state, storage, status_id)
+        })
+    }
+
+    pub(crate) fn from_bound_storage(
+        state: Arc<AppState>,
+        storage: Storage,
+        status_id: String,
+    ) -> Result<Self> {
+        ensure_healthy(&state)?;
+        Ok(Self::with_storage(state, storage, Some(status_id)))
+    }
+
+    fn with_storage(state: Arc<AppState>, storage: Storage, status_id: Option<String>) -> Self {
+        Self {
             storage,
             state,
             runtime: tokio::runtime::Handle::current(),
             status_id,
             launch_identity: None,
-            own_profile_only,
-        })
+            own_profile_only: false,
+        }
     }
 
     pub(crate) fn set_status_id(&mut self, id: String) {

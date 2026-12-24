@@ -1929,7 +1929,7 @@ pub mod test_support {
         /// Pids that ignore SIGTERM and SIGKILL.
         immortal: Mutex<HashSet<u32>>,
         failed_term: Mutex<HashSet<u32>>,
-        signals: Mutex<Vec<(u32, &'static str)>>,
+        signals: Mutex<Vec<(u32, &'static str, tokio::time::Instant)>>,
         terminated: tokio::sync::Notify,
         /// Each scope release, with the session's phase at that moment.
         releases: Mutex<Vec<(String, Option<WorkerPhase>)>>,
@@ -1962,7 +1962,22 @@ pub mod test_support {
         }
 
         pub fn signals(&self) -> Vec<(u32, &'static str)> {
-            self.signals.lock().unwrap().clone()
+            self.signals
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(pid, signal, _)| (pid, signal))
+                .collect()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn signal_times(&self) -> Vec<tokio::time::Instant> {
+            self.signals
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(_, _, time)| time)
+                .collect()
         }
 
         /// Resolves once a group was sent SIGTERM since the last call.
@@ -1992,12 +2007,11 @@ pub mod test_support {
             self.releases.lock().unwrap().clone()
         }
 
-        #[cfg(test)]
-        pub(crate) fn fail_scope(&self, unit: &str) {
+        pub fn fail_scope(&self, unit: &str) {
             self.failed_scopes.lock().unwrap().insert(unit.to_owned());
         }
-        #[cfg(test)]
-        pub(crate) fn exit_scope(&self, unit: &str) {
+
+        pub fn exit_scope(&self, unit: &str) {
             self.failed_scopes.lock().unwrap().remove(unit);
         }
         #[cfg(test)]
@@ -2013,7 +2027,10 @@ pub mod test_support {
 
         fn terminate_group(&self, identity: RunnerIdentity) -> bool {
             let pid = identity.pid;
-            self.signals.lock().unwrap().push((pid, "TERM"));
+            self.signals
+                .lock()
+                .unwrap()
+                .push((pid, "TERM", tokio::time::Instant::now()));
             let sent = !self.failed_term.lock().unwrap().remove(&pid);
             if sent && !self.immortal.lock().unwrap().contains(&pid) {
                 self.alive.lock().unwrap().remove(&pid);
@@ -2024,7 +2041,10 @@ pub mod test_support {
 
         fn kill_group(&self, identity: RunnerIdentity) {
             let pid = identity.pid;
-            self.signals.lock().unwrap().push((pid, "KILL"));
+            self.signals
+                .lock()
+                .unwrap()
+                .push((pid, "KILL", tokio::time::Instant::now()));
             if !self.immortal.lock().unwrap().contains(&pid) {
                 self.alive.lock().unwrap().remove(&pid);
             }

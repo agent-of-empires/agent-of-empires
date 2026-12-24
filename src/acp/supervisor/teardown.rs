@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::drain::{container_gone_error, probe_sandbox_container, ContainerState};
@@ -69,6 +70,7 @@ pub struct RetirementResources {
     clients: std::sync::Mutex<[Option<Arc<RetiringClient>>; 2]>,
     drain: std::sync::Mutex<Option<RetiringDrain>>,
     emit_events: std::sync::atomic::AtomicBool,
+    settlement: std::sync::Mutex<Option<Vec<CancellationToken>>>,
 }
 
 impl Default for RetirementResources {
@@ -83,6 +85,7 @@ impl Default for RetirementResources {
             clients: std::sync::Mutex::new([None, None]),
             drain: std::sync::Mutex::new(None),
             emit_events: std::sync::atomic::AtomicBool::new(true),
+            settlement: std::sync::Mutex::new(Some(Vec::new())),
         }
     }
 }
@@ -160,9 +163,22 @@ impl RetirementResources {
             })
     }
 
+    fn observe_settlement(&self, proof: &CancellationToken) {
+        if let Some(waiters) = lock_recover(&self.settlement).as_mut() {
+            waiters.push(proof.clone());
+        } else {
+            proof.cancel();
+        }
+    }
+
     pub(crate) fn clear(&self) {
         *lock_recover(&self.clients) = [None, None];
         lock_recover(&self.drain).take();
+        if let Some(waiters) = lock_recover(&self.settlement).take() {
+            for proof in waiters {
+                proof.cancel();
+            }
+        }
     }
 }
 
@@ -387,9 +403,19 @@ pub struct RetirementTarget {
     pub prime: PrimeOwnership,
     pub(crate) journalled: bool,
     pub(crate) term_grace: Option<Duration>,
+    pub(crate) exact_settlement: Option<CancellationToken>,
 }
 
 impl RetirementTarget {
+    /// Observe the exact retirement without starting another teardown.
+    pub async fn wait_for_exact_settlement(&self) {
+        self.exact_settlement
+            .as_ref()
+            .expect("exact retirement target")
+            .cancelled()
+            .await;
+    }
+
     pub fn is_unowned(&self) -> bool {
         self.lease.is_none()
             && self.identity.is_none()
@@ -627,6 +653,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(SupervisorError::Superseded(session_id.into()));
             }
         }
+        let exact_settlement = exact.map(|_| CancellationToken::new());
         Ok(RetirementTarget {
             lease,
             identity,
@@ -634,6 +661,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             prime,
             journalled: false,
             term_grace: exact.map(|(_, _, grace)| grace),
+            exact_settlement,
         })
     }
 
@@ -663,6 +691,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
         initiator: Option<String>,
     ) -> Result<(), SupervisorError> {
+        if let (Some(lease), Some(proof)) = (&target.lease, &target.exact_settlement) {
+            lease.retirement().observe_settlement(proof);
+        }
         self.cancel_restart_request(session_id).await;
         self.shutdown_and_wait_with_policy(session_id, deadline, false, Some(target), initiator)
             .await
@@ -1097,11 +1128,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             if let Some(target) = expected {
                 if term_grace.is_some() {
                     let current = lifecycle.current_lease(session_id);
-                    if current.is_some()
-                        && (current != target.lease
+                    if let Some(current) = current.filter(|current| {
+                        Some(current) != target.lease.as_ref()
                             || lifecycle.running(session_id).and_then(|(_, runner)| runner)
-                                != target.identity)
-                    {
+                                != target.identity
+                    }) {
+                        // A concurrent owner may settle this same runner, not a replacement.
+                        if Some(&current) != target.lease.as_ref()
+                            && current.spawned_runner() == target.identity
+                        {
+                            if let Some(proof) = &target.exact_settlement {
+                                current.retirement().observe_settlement(proof);
+                            }
+                        }
                         return Err(SupervisorError::TeardownPending(session_id.into()));
                     }
                 }
@@ -1208,6 +1247,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                     if let Some(lease) = &lease {
                         lease.record_runner(identity);
                         if let Some(target) = expected {
+                            if let Some(proof) = &target.exact_settlement {
+                                lease.retirement().observe_settlement(proof);
+                            }
                             lease.record_prime(target.prime.clone());
                             for scope in &target.scopes {
                                 lease.record_scope(scope.clone());
@@ -2264,6 +2306,7 @@ mod tests {
                 prime: crate::acp::runner_lifecycle::PrimeOwnership::NotPrime,
                 journalled: false,
                 term_grace: None,
+                exact_settlement: None,
             };
             let result = sup
                 .shutdown_captured_and_wait(id, &target, std::time::Duration::from_secs(5))
@@ -2645,14 +2688,16 @@ mod tests {
                 control.terminated().await;
                 expected.push((pid, "TERM"));
             }
-            let remaining = if failed { 20 } else { 4 };
-            tokio::time::advance(Duration::from_secs(remaining - 1)).await;
-            assert_eq!(control.signals(), expected);
-            let settle_by = tokio::time::Instant::now() + Duration::from_secs(2);
+            let deadline = *control.signal_times().last().unwrap() + Duration::from_secs(20);
             work.drain().await;
-            assert!(tokio::time::Instant::now() <= settle_by);
             expected.push((pid, "KILL"));
             assert_eq!(control.signals(), expected);
+            let kill = *control.signal_times().last().unwrap();
+            assert!(kill >= deadline, "KILL preceded the TERM deadline");
+            assert!(
+                kill <= deadline + Duration::from_secs(1),
+                "KILL restarted the grace"
+            );
             control.exit(pid);
             sup.retry_pending_teardowns_in(&work).await;
             work.drain().await;

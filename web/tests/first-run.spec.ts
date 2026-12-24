@@ -50,7 +50,9 @@ async function installFirstRunMocks(page: Page, opts: { readOnly?: boolean } = {
     (url) => url.pathname === "/api/agents",
     (r) =>
       r.fulfill({
-        json: [{ name: "claude", display_name: "Claude Code", kind: "builtin", installed: true, acp_capable: false }],
+        json: [
+          { name: "fake-agent", display_name: "Fake Agent", kind: "builtin", installed: true, acp_capable: false },
+        ],
       }),
   );
   return handle;

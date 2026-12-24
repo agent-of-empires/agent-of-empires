@@ -31,8 +31,8 @@ test("keyboard toggling keeps focus on the managed row across same-named native 
     (r) =>
       r.fulfill({
         json: {
-          agent: "claude",
-          effective: off ? [stdio("docs", "agent-native:claude")] : [stdio("docs", "global")],
+          agent: "fake-agent",
+          effective: off ? [stdio("docs", "agent-native:fake-agent")] : [stdio("docs", "global")],
           keptOnRemoval: [],
           disabled: off ? [stdio("docs", "global")] : [],
           conflicts: [],
@@ -51,7 +51,7 @@ test("keyboard toggling keeps focus on the managed row across same-named native 
                   enabled: false,
                   decided_by: "global",
                   own: false,
-                  shadowed_by: "agent-native:claude",
+                  shadowed_by: "agent-native:fake-agent",
                 })
               : toggleRow("docs", { enabled: true, decided_by: "global", own: true }),
           ],

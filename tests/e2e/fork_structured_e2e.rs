@@ -149,7 +149,7 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
         port
     );
 
-    // Parent: a structured claude session. The daemon's reconciler auto-spawns
+    // Parent: a structured fake-agent session. The daemon's reconciler auto-spawns
     // its worker, which handshakes via session/new and captures an acp id.
     let add = h.run_cli(&[
         "add",
@@ -157,7 +157,7 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
         "-t",
         "ForkParent",
         "-c",
-        "claude",
+        "fake-agent",
         "--structured-view",
     ]);
     assert!(
@@ -221,7 +221,7 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
             .json(&serde_json::json!({
                 "title": "ForkChild",
                 "path": project_str,
-                "tool": "claude",
+                "tool": "fake-agent",
                 "view": "structured",
                 "fork_from": parent_acp_for_post,
             }))
@@ -343,7 +343,7 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
     let cases = vec![
         (
             serde_json::json!({
-                "title": "BadBoth", "path": project_str, "tool": "claude",
+                "title": "BadBoth", "path": project_str, "tool": "fake-agent",
                 "import_acp_session_id": "some-import-id", "fork_from": "parent-uuid_123",
             }),
             "both import and fork set",
@@ -351,7 +351,7 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
         ),
         (
             serde_json::json!({
-                "title": "BadForkId", "path": project_str, "tool": "claude",
+                "title": "BadForkId", "path": project_str, "tool": "fake-agent",
                 "fork_from": "../etc/passwd",
             }),
             "malformed fork id",
