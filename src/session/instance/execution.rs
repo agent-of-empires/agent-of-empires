@@ -2224,24 +2224,7 @@ impl Instance {
         }) {
             return Ok(None);
         }
-        let entry = declared.contribution();
-        let launch = entry
-            .launch
-            .as_ref()
-            .expect("selected host Terminal declaration");
-        anyhow::ensure!(
-            entry.detection.is_none()
-                && launch.ready_markers.is_empty()
-                && launch.blocked_markers.is_empty()
-                && launch.send_keys_enter_delay_ms.is_none(),
-            "a Prime host Terminal takeover cannot replace native pane detection or input readiness"
-        );
-        if launch.managed_argv.is_some() && !self.extra_args.is_empty() {
-            let native = crate::agents::get_agent(&self.tool).expect("host Terminal fallback");
-            self.managed_user_argv(native)
-                .context("saved launch arguments must remain usable by native Prime")?;
-        }
-        let selected = entry.command.as_deref();
+        let selected = declared.contribution().command.as_deref();
         let execution = declared
             .with_definition(|agent| {
                 anyhow::ensure!(
@@ -2277,11 +2260,6 @@ impl Instance {
         let parsed =
             super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
                 .context("native program is missing")?;
-        if selected_command.is_some()
-            && agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::PrimeAgent)
-        {
-            super::prime_capture::validate_prime_takeover_namespace(&parsed, agent.launch_env)?;
-        }
         inputs.environment.extend(parsed.assignments);
         anyhow::ensure!(
             inputs.container.as_ref().is_none_or(|container| {

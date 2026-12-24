@@ -598,8 +598,18 @@ pub(crate) fn run_tmux_command_with_timeout(cmd: &mut Command) -> std::io::Resul
 static SERVER_LIFE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub(crate) fn run_new_session(cmd: &mut Command) -> std::io::Result<Output> {
+    run_new_session_with_spawn(cmd, Command::spawn)
+}
+
+fn run_new_session_with_spawn(
+    cmd: &mut Command,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<std::process::Child>,
+) -> std::io::Result<Output> {
     let _alone = SERVER_LIFE.try_lock_for(TMUX_COMMAND_TIMEOUT);
-    cmd.output()
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    spawn(cmd)?.wait_with_output()
 }
 
 /// Runs a command that kills a session. If it was the last, also waits for the server to be gone.
