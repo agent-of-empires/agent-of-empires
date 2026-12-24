@@ -640,7 +640,7 @@ pub async fn update_session_archive(
         let _title = crate::session::acquire_session_title_lock(&worker_id)?;
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&worker_id)?;
         tracing::info!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive locks acquired");
-        let kept = crate::server::acp_events::KeptSessionChanges::of(&worker_state, &worker_id, &profile);
+        let mut kept = crate::server::acp_events::KeptSessionChanges::of(&worker_state, &worker_id, &profile);
         let mut candidate = None;
         let reserved = store.update(|rows, _| {
             let row = rows.iter_mut().find(|row| row.id == worker_id)
@@ -663,7 +663,7 @@ pub async fn update_session_archive(
                 row.unarchive();
                 return Ok(None);
             }
-            if let Some(kept) = &kept { kept.apply(row); }
+            if let Some(kept) = &mut kept { kept.apply(row); }
             let generation = row.try_acquire_lifecycle_reservation(
                 LifecycleOperation::Stop, Instance::LIFECYCLE_RESERVATION_TTL, now,
             )?;
@@ -707,7 +707,7 @@ pub async fn update_session_archive(
         let Some((generation, mut instance)) = reserved else {
             return Ok(());
         };
-        if let Some(kept) = kept { kept.landed(&worker_state, &worker_id); }
+        if let Some(kept) = kept { kept.landed(&worker_state, &worker_id, generation); }
         let mut release = ArchiveReservationRelease {
             native: Some(native), id: worker_id.clone(), generation: Some(generation),
         };
@@ -901,7 +901,7 @@ pub async fn trash_session(
         let store: &dyn crate::session::SessionStore = native;
         let title = crate::session::acquire_session_title_lock(&worker_id)?;
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&worker_id)?;
-        let kept = crate::server::acp_events::KeptSessionChanges::of(&worker_state, &worker_id, &profile);
+        let mut kept = crate::server::acp_events::KeptSessionChanges::of(&worker_state, &worker_id, &profile);
         let instance = store.update(|rows, _| {
             let row = rows.iter_mut().find(|row| row.id == worker_id)
                 .ok_or(LifecycleTargetError::Missing)?;
@@ -924,7 +924,7 @@ pub async fn trash_session(
                     return Ok(None);
                 }
             }
-            if let Some(kept) = &kept { kept.apply(row); }
+            if let Some(kept) = &mut kept { kept.apply(row); }
             row.try_acquire_lifecycle_reservation(
                 LifecycleOperation::Trash, Instance::LIFECYCLE_RESERVATION_TTL, crate::time::Timestamp::now(),
             )?;
@@ -935,7 +935,7 @@ pub async fn trash_session(
         let Some((mut instance, retrying)) = instance else {
             return Ok((crate::session::trash::RelocateOutcome::Skipped, None));
         };
-        if let Some(kept) = kept { kept.landed(&worker_state, &worker_id); }
+        if let Some(kept) = kept { kept.landed(&worker_state, &worker_id, instance.lifecycle_generation); }
         instance.source_profile = profile;
         instance.file_watch = Some(worker_state.file_watch.clone());
         let generation = instance.lifecycle_generation;
@@ -1807,7 +1807,7 @@ fn commit_structured_user_stop(
     )?;
     let _title = crate::session::acquire_session_title_lock(id)?;
     let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
-    let kept = crate::server::acp_events::KeptSessionChanges::of(&state, id, profile);
+    let mut kept = crate::server::acp_events::KeptSessionChanges::of(&state, id, profile);
     // Capture after the birth flock: a child born before this fence is ours to settle.
     let exact = matches!(selected, StructuredStopTarget::Worker { .. });
     let (target, highest_seq, worker_claim) = match selected {
@@ -1849,7 +1849,7 @@ fn commit_structured_user_stop(
         if exact && matching.next().is_some() {
             return Err(crate::acp::supervisor::SupervisorError::Superseded(id.into()).into());
         }
-        if let Some(kept) = &kept {
+        if let Some(kept) = &mut kept {
             kept.apply(row);
         }
         generation = Some(reserve_structured_user_stop(row)?);
@@ -1871,8 +1871,8 @@ fn commit_structured_user_stop(
         Err(error) if error.is::<crate::session::SessionCommitApplied>() => Err(error),
         Err(error) => return Err(error),
     };
-    if let Some(kept) = kept {
-        kept.landed(&state, id);
+    if let (Some(kept), Some(generation)) = (kept, generation) {
+        kept.landed(&state, id, generation);
     }
     let generation = generation.ok_or_else(|| anyhow::anyhow!("stop commit has no generation"))?;
     // Both flocks drop here, before a late constructor's admission or cleanup.

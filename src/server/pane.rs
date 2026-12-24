@@ -597,12 +597,12 @@ pub(super) async fn stop_native_auxiliary(
         } else {
             None
         };
-        let kept = super::acp_events::KeptSessionChanges::of(
+        let mut kept = super::acp_events::KeptSessionChanges::of(
             &worker_state,
             &instance.id,
             &instance.source_profile,
         );
-        if let Some(kept) = kept {
+        if let Some(kept) = &mut kept {
             // Before the generation advances, so the kept clear is not dropped as stale.
             native.commit_metadata(&mut |rows, _| {
                 if let Some(row) = rows.iter_mut().find(|row| row.id == instance.id) {
@@ -610,13 +610,17 @@ pub(super) async fn stop_native_auxiliary(
                 }
                 Ok(())
             })?;
-            kept.landed(&worker_state, &instance.id);
         }
-        if tool_only {
-            instance.advance_auxiliary_generation_in(&native)?;
+        let advanced = if tool_only {
+            instance.advance_auxiliary_generation_in(&native)
         } else {
-            instance.acquire_lifecycle_reservation(&native, LifecycleOperation::Stop, None)?;
+            instance.acquire_lifecycle_reservation(&native, LifecycleOperation::Stop, None)
+        };
+        if let Some(kept) = kept {
+            // The worker outlives this stop, so the assignment it queued follows the row.
+            kept.landed(&worker_state, &instance.id, instance.lifecycle_generation);
         }
+        advanced?;
         let effect = (|| -> anyhow::Result<()> {
             native.check_available()?;
             for target in targets.iter().flatten() {

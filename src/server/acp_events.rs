@@ -1186,8 +1186,10 @@ pub(crate) async fn drain_unstored_session_changes(state: &Arc<AppState>, id: &s
 /// Changes still kept for a row, for a Stop, Archive or Trash commit that advances their
 /// generation to apply to the row itself rather than drop.
 pub(crate) struct KeptSessionChanges {
+    profile: String,
     generation: u64,
     changes: Vec<AcpSessionChange>,
+    applied: bool,
 }
 
 impl KeptSessionChanges {
@@ -1199,32 +1201,57 @@ impl KeptSessionChanges {
             .unwrap_or_else(|e| e.into_inner());
         let entry = kept.get(id).filter(|entry| entry.profile == profile)?;
         Some(Self {
+            profile: entry.profile.clone(),
             generation: entry.generation,
             changes: entry.changes.clone(),
+            applied: false,
         })
     }
 
     /// Call inside the commit, before it advances the row's generation.
-    pub(crate) fn apply(&self, row: &mut Instance) {
+    pub(crate) fn apply(&mut self, row: &mut Instance) {
         if row.lifecycle_generation == self.generation {
             let id = row.id.clone();
             for change in &self.changes {
                 apply_acp_session_change(row, &id, Some(change), false, false);
             }
+            self.applied = true;
         }
     }
 
-    /// Forget them, and the assignment queued behind them, once that commit landed.
-    pub(crate) fn landed(self, state: &AppState, id: &str) {
+    /// Once that commit landed, forget the changes it applied and bind what is still kept,
+    /// such as the assignment queued behind them, to the row's `generation` now.
+    pub(crate) fn landed(self, state: &AppState, id: &str, generation: u64) {
+        if !self.applied {
+            return;
+        }
         let mut kept = state
             .unstored_session_changes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if kept
-            .get(id)
-            .is_some_and(|entry| entry.generation == self.generation)
+        let Some(entry) = kept.remove(id) else {
+            return;
+        };
+        if entry.profile != self.profile
+            || entry.generation != self.generation
+            || !entry.changes.starts_with(&self.changes)
         {
-            kept.remove(id);
+            kept.insert(id.to_owned(), entry);
+            return;
+        }
+        let changes = entry.changes[self.changes.len()..].to_vec();
+        if !changes.is_empty() || entry.assignment.is_some() {
+            // A fresh entry: a write still in flight for the old one must not end it.
+            kept.insert(
+                id.to_owned(),
+                UnstoredSessionChange {
+                    profile: entry.profile,
+                    generation,
+                    changes,
+                    assignment: entry.assignment,
+                    writing: false,
+                },
+            );
         }
     }
 }
@@ -4105,6 +4132,43 @@ mod tests {
             assert_eq!(disk[0].acp_session_id, None, "{path} {stuck}");
             assert!(disk[0].fork_pending.is_none(), "{path} {stuck}");
         }
+    }
+
+    /// An auxiliary stop lands a kept clear through its own commit and keeps the assignment
+    /// its live worker queued behind it, which the next retry writes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_auxiliary_stop_keeps_the_assignment_behind_a_kept_clear() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id, epoch) = refused_clear_behind_a_worker().await;
+        let frame = assigned(&id, 1, "new", epoch);
+        persist_assigned_observation(&state, &frame, "new".into(), false).await;
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+        // An earlier write that never lands refuses the stop's drain.
+        state
+            .unstored_session_changes
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .writing = true;
+
+        let request = crate::server::pane::AuxiliaryStopRequest::PairedTerminals { index: 1 };
+        let _ = crate::server::pane::stop_native_auxiliary(&state, &id, request).await;
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert!(disk[0].fork_pending.is_none());
+        {
+            let kept = state.unstored_session_changes.lock().unwrap();
+            let entry = kept.get(&id).expect("the assignment stays queued");
+            assert!(entry.changes.is_empty());
+            assert_eq!(entry.generation, disk[0].lifecycle_generation);
+            assert!(entry.assignment.is_some());
+        }
+
+        retry_unstored_session_changes(&state).await;
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
+        assert!(state.unstored_session_changes.lock().unwrap().is_empty());
     }
 
     // Applying Cleared must null the stored id and force a clean restart by
