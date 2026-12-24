@@ -351,6 +351,8 @@ struct PluginAdapterEntry {
     plugin_id: String,
     binary: String,
     installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_command: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -365,6 +367,10 @@ struct AgentDoctorEntry {
     version_issue: Option<AgentVersionIssue>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     problems: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -374,102 +380,115 @@ struct AgentVersionIssue {
     install_command: Option<String>,
 }
 
-#[cfg(test)]
+fn path_install_hint(command: &str) -> Option<&'static str> {
+    install_hint_for(command.split('/').next_back().unwrap_or(command))
+}
+
+/// The lowest version a session accepts for `row`, and the plugin that declared it.
+fn required_version(row: &ResolvedAcpAgent) -> Option<(semver::Version, Option<&str>)> {
+    let declared = row
+        .proxy
+        .as_ref()
+        .and_then(|proxy| Some((&proxy.plugin_id, proxy.adapter.as_ref()?)));
+    match declared {
+        Some((plugin, compat)) => Some((compat.min_version.clone()?, Some(plugin))),
+        None => {
+            let expected = crate::acp::agent_compat::ExpectedAgent::from_command(&row.spec.command);
+            Some((expected.min_version()?, None))
+        }
+    }
+}
+
+/// The version issue and handshake-only notes for `row`. `probe` is for a tool the user
+/// installs; a pinned copy is judged by its pin, unknown for a `prebuilt` one of aoe's.
 fn version_verdict(
-    _row: &ResolvedAcpAgent,
-    _prebuilt: bool,
-    _probe: Option<&crate::acp::version_probe::ProbeStatus>,
+    row: &ResolvedAcpAgent,
+    prebuilt: bool,
+    probe: Option<&crate::acp::version_probe::ProbeStatus>,
 ) -> (Option<AgentVersionIssue>, Vec<String>) {
-    (None, Vec::new())
-}
-
-#[cfg(test)]
-fn install_hint(_row: &ResolvedAcpAgent) -> Option<String> {
-    None
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DoctorFixAction {
-    PrintHint { reason: String },
-    Skip,
-}
-
-fn doctor_fix_action(
-    gate: Option<crate::acp::agent_compat::VersionGate>,
-    probe: &crate::acp::version_probe::ProbeStatus,
-) -> DoctorFixAction {
+    use crate::acp::adapters::{pinned_npm_spec, AdapterRef};
     use crate::acp::version_probe::ProbeStatus;
-    let is_gated = gate.is_some();
 
-    match probe {
-        ProbeStatus::Missing if is_gated => DoctorFixAction::PrintHint {
-            reason: "not found on PATH".to_string(),
-        },
-        ProbeStatus::Missing => DoctorFixAction::Skip,
-        ProbeStatus::Version { parsed, .. } => {
-            let Some(gate) = gate else {
-                return DoctorFixAction::Skip;
+    let mut notes: Vec<String> = row
+        .proxy
+        .as_ref()
+        .and_then(|proxy| proxy.adapter.as_ref()?.expected_agent_name.as_ref())
+        .map(|name| format!("agent name `{name}` is only checked at a session's handshake"))
+        .into_iter()
+        .collect();
+    let Some((min, plugin)) = required_version(row) else {
+        return (None, notes);
+    };
+    let requires = match plugin {
+        Some(plugin) => format!("plugin {plugin} requires >={min}"),
+        None => format!("requires >={min}"),
+    };
+    let too_old = |version: &semver::Version| version.cmp_precedence(&min).is_lt();
+
+    if let Some(adapter) = row.spec.adapter_ref() {
+        let (owner, pin) = match adapter {
+            AdapterRef::Plugin(a) => ("the plugin's", a.upstream_pin),
+            AdapterRef::Core(_) if prebuilt => return (None, notes),
+            AdapterRef::Core(binary) => ("aoe's", pinned_npm_spec(binary).unwrap_or_default()),
+        };
+        let issue = pin
+            .rsplit('@')
+            .next()
+            .and_then(|version| semver::Version::parse(version).ok())
+            .filter(too_old)
+            .map(|version| AgentVersionIssue {
+                reason: format!(
+                    "{owner} pinned version {version}; {requires}; the plugin needs an update"
+                ),
+                install_command: None,
+            });
+        return (issue, notes);
+    }
+
+    let reason = match probe {
+        None | Some(ProbeStatus::Missing) => None,
+        Some(ProbeStatus::Version { parsed }) => {
+            too_old(parsed).then(|| format!("installed {parsed}; {requires}"))
+        }
+        Some(unread) => {
+            let why = match unread {
+                ProbeStatus::Unparseable { raw } => {
+                    format!("reported an unparseable version `{raw}`")
+                }
+                ProbeStatus::Failed { message } => format!("version probe failed: {message}"),
+                _ => "version probe timed out".to_string(),
             };
-            let Ok(min) = semver::Version::parse(gate.min_version) else {
-                return DoctorFixAction::Skip;
-            };
-            if parsed >= &min {
-                return DoctorFixAction::Skip;
-            }
-            DoctorFixAction::PrintHint {
-                reason: format!("installed {parsed}; requires >={}", gate.min_version),
+            if plugin.is_some() {
+                notes.push(format!("{why}; only a session's handshake checks >={min}"));
+                None
+            } else {
+                Some(why)
             }
         }
-        ProbeStatus::Unparseable { raw } if is_gated => DoctorFixAction::PrintHint {
-            reason: format!("reported an unparseable version `{raw}`"),
-        },
-        ProbeStatus::Failed { message } if is_gated => DoctorFixAction::PrintHint {
-            reason: format!("version probe failed: {message}"),
-        },
-        ProbeStatus::TimedOut if is_gated => DoctorFixAction::PrintHint {
-            reason: "version probe timed out".to_string(),
-        },
-        ProbeStatus::Unparseable { .. } | ProbeStatus::Failed { .. } | ProbeStatus::TimedOut => {
-            DoctorFixAction::Skip
-        }
-    }
+    };
+    let issue = reason.map(|reason| AgentVersionIssue {
+        reason,
+        install_command: path_install_hint(&row.spec.command).map(str::to_string),
+    });
+    (issue, notes)
 }
 
-/// A version issue for an adapter the user installs. aoe's own pinned copies
-/// meet the floor by construction, so they are never probed.
-async fn run_doctor_version_issue(
-    gate: &crate::acp::agent_compat::VersionGate,
-) -> Option<AgentVersionIssue> {
-    if crate::acp::adapters::is_bundled(gate.binary) {
-        return None;
+/// What a row whose command is missing says about getting it.
+fn install_hint(row: &ResolvedAcpAgent) -> Option<String> {
+    if let Some(adapter) = row.spec.adapter_ref() {
+        return crate::acp::adapters::pinned_launch_block(
+            &adapter,
+            &doctor_environment(),
+            None,
+            crate::session::Config::load_or_warn()
+                .acp
+                .auto_install_adapters,
+        );
     }
-    match crate::acp::version_probe::probe_binary_version(gate.binary).await {
-        crate::acp::version_probe::ProbeStatus::Missing => None,
-        probe => match doctor_fix_action(Some(*gate), &probe) {
-            DoctorFixAction::Skip => None,
-            DoctorFixAction::PrintHint { reason } => Some(AgentVersionIssue {
-                reason,
-                install_command: Some(gate.install_command.to_string()),
-            }),
-        },
-    }
-}
-
-async fn run_doctor_fix_action(binary: &str) {
-    let gate = crate::acp::agent_compat::version_gate_for(
-        crate::acp::agent_compat::ExpectedAgent::from_command(binary),
-    );
-    let probe = crate::acp::version_probe::probe_binary_version(binary).await;
-    if let DoctorFixAction::PrintHint { reason } = doctor_fix_action(gate, &probe) {
-        let hint = install_hint_for(binary).unwrap_or("(see project docs)");
-        println!("{binary}: {reason}. Install manually: {hint}");
-    }
-}
-
-#[derive(Debug, PartialEq)]
-struct FixPlan {
-    install: Vec<crate::acp::adapters::AdapterRef>,
-    hints: Vec<String>,
+    Some(match path_install_hint(&row.spec.command) {
+        Some(hint) => format!("install: {hint}"),
+        None => format!("aoe has no install command for `{}`", row.spec.command),
+    })
 }
 
 /// The bundled adapter core owns for `row`, never a plugin's own copy under the same name.
@@ -480,15 +499,14 @@ fn bundled_owner(row: &ResolvedAcpAgent) -> Option<&'static crate::acp::adapters
     }
 }
 
-/// What `--fix` does for each row. aoe installs the adapters it bundles; any other row
-/// whose command is missing gets a manual hint, since aoe cannot install it yet.
+/// The adapters `--fix` installs: aoe's bundled ones and the ones plugins declare.
 /// `resolve` maps a requested name to its row, as `AgentRegistry::resolved` does.
 fn fix_plan<'a>(
     rows: &[&'a ResolvedAcpAgent],
     resolve: impl Fn(&str) -> Option<&'a ResolvedAcpAgent>,
     requested: &[String],
     all: bool,
-) -> Result<FixPlan, String> {
+) -> Result<Vec<crate::acp::adapters::AdapterRef>, String> {
     use crate::acp::adapters;
     let everything = all || requested.is_empty();
     let resolve = |n: &str| {
@@ -560,18 +578,7 @@ fn fix_plan<'a>(
             })
             .collect()
     };
-    let mut hints = Vec::new();
-    for row in selected {
-        if let Some(adapter) = row.spec.adapter_ref() {
-            install.push(adapter);
-        } else if !command_present(&row.spec) {
-            hints.push(match install_hint_for(&row.spec.command) {
-                _ if everything => continue,
-                Some(hint) => format!("{}: {hint}", row.id),
-                None => format!("aoe cannot install {}", row.id),
-            });
-        }
-    }
+    install.extend(selected.iter().filter_map(|row| row.spec.adapter_ref()));
     let mut seen = Vec::new();
     install.retain(|a| {
         let new = !seen.contains(a);
@@ -580,7 +587,7 @@ fn fix_plan<'a>(
         }
         new
     });
-    Ok(FixPlan { install, hints })
+    Ok(install)
 }
 
 /// Failures a row carries before any process runs.
@@ -635,60 +642,29 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     let mut rows: Vec<&ResolvedAcpAgent> = registry.agents.values().collect();
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     if fix {
-        match fix_plan(&rows, |n| registry.resolved(n), &adapter, all_adapters) {
-            Err(message) => anyhow::bail!(message),
-            Ok(plan) => {
-                for hint in &plan.hints {
-                    if json {
-                        eprintln!("{hint}");
-                    } else {
-                        println!("{hint}");
-                    }
-                }
-                match crate::session::get_app_dir() {
-                    Err(e) => println!(
-                        "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
-                    ),
-                    Ok(app_dir) => {
-                        install_failed = !install_adapters(&app_dir, &plan.install).await;
-                    }
-                }
-            }
-        }
-        for gate in crate::acp::agent_compat::version_gates() {
-            if !crate::acp::adapters::is_bundled(gate.binary) {
-                run_doctor_fix_action(gate.binary).await;
-            }
+        let install = fix_plan(&rows, |n| registry.resolved(n), &adapter, all_adapters)
+            .map_err(anyhow::Error::msg)?;
+        match crate::session::get_app_dir() {
+            Err(e) => println!(
+                "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
+            ),
+            Ok(app_dir) => install_failed = !install_adapters(&app_dir, &install).await,
         }
     }
 
     let node_status = check_node();
-    let mut gate_issues: Vec<(&'static str, Option<AgentVersionIssue>)> = Vec::new();
+    let prebuilt = crate::acp::adapters::prebuilt_dir().is_some();
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
         let command_present = command_present(spec);
-        let version_issue = if command_present {
-            let expected = crate::acp::agent_compat::ExpectedAgent::from_command(&spec.command);
-            match crate::acp::agent_compat::version_gate_for(expected) {
-                None => None,
-                Some(gate) => {
-                    match gate_issues
-                        .iter()
-                        .find(|(binary, _)| *binary == gate.binary)
-                    {
-                        Some((_, cached)) => cached.clone(),
-                        None => {
-                            let issue = run_doctor_version_issue(&gate).await;
-                            gate_issues.push((gate.binary, issue.clone()));
-                            issue
-                        }
-                    }
-                }
-            }
-        } else {
-            None
-        };
+        let probe =
+            if command_present && spec.adapter_ref().is_none() && required_version(row).is_some() {
+                Some(crate::acp::version_probe::probe_binary_version(&spec.command).await)
+            } else {
+                None
+            };
+        let (version_issue, notes) = version_verdict(row, prebuilt, probe.as_ref());
         agent_entries.push(AgentDoctorEntry {
             lifecycle: registry_lifecycle(name),
             name: name.clone(),
@@ -697,6 +673,8 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
             description: spec.description.clone(),
             version_issue,
             problems: row_problems(row),
+            notes,
+            install_hint: (!command_present).then(|| install_hint(row)).flatten(),
         });
     }
 
@@ -719,12 +697,15 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
             let crate::acp::adapters::AdapterRef::Plugin(a) = &adapter else {
                 return None;
             };
+            let installed = app_dir
+                .as_deref()
+                .is_some_and(|dir| adapter.installed_bin(dir).is_some());
             Some(PluginAdapterEntry {
                 plugin_id: a.plugin_id.clone(),
                 binary: a.binary.clone(),
-                installed: app_dir
-                    .as_deref()
-                    .is_some_and(|dir| adapter.installed_bin(dir).is_some()),
+                installed,
+                install_command: (!installed && command_present(&row.spec))
+                    .then(|| adapter.install_command()),
             })
         })
         .collect();
@@ -777,41 +758,30 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
         if let Some(notice) = entry.lifecycle.notice() {
             println!("{}", crate::cli::lifecycle_notice_line("    ", &notice));
         }
-        if !entry.command_present {
-            if let Some(spec) = registry.get(&entry.name) {
-                let bin = spec.command.split('/').next_back().unwrap_or(&spec.command);
-                let config = crate::session::Config::load_or_warn();
-                if let Some(adapter) = spec.adapter_ref() {
-                    let environment = doctor_environment();
-                    let auto_install = config.acp.auto_install_adapters;
-                    if let Some(reason) = crate::acp::adapters::pinned_launch_block(
-                        &adapter,
-                        &environment,
-                        None,
-                        auto_install,
-                    ) {
-                        println!("    {reason}");
-                    }
-                } else if let Some(hint) = install_hint_for(bin) {
-                    println!("    install: {hint}");
-                }
-            }
-        } else if let Some(issue) = &entry.version_issue {
+        if let Some(hint) = &entry.install_hint {
+            println!("    {hint}");
+        }
+        if let Some(issue) = &entry.version_issue {
             println!("    {}", issue.reason);
             if let Some(command) = &issue.install_command {
                 println!("    install: {command}");
             }
+        }
+        for note in &entry.notes {
+            println!("    {note}");
         }
     }
     if !report.plugin_adapters.is_empty() {
         println!();
         println!("Plugin adapters:");
         for a in &report.plugin_adapters {
-            let mark = if a.installed { "[OK]" } else { "[!! ]" };
-            let state = if a.installed {
-                "installed"
-            } else {
-                "not installed"
+            let (mark, state) = match &a.install_command {
+                _ if a.installed => ("[OK]", "installed".to_string()),
+                Some(command) => (
+                    "[-- ]",
+                    format!("installed at the first session start; now: {command}"),
+                ),
+                None => ("[!! ]", "not installed".to_string()),
             };
             println!("{mark} {}  {}  ({state})", a.plugin_id, a.binary);
         }
@@ -1598,43 +1568,35 @@ mod tests {
         let mut unavailable = base.clone();
         unavailable.unavailable = Some("cannot launch".into());
         let cases = [
-            ("bundled", &base, vec!["claude-code"], 0, 1, 0),
-            ("registry fallback name", &base, vec!["claude"], 0, 1, 0),
-            ("plugin adapter not on PATH", &plugin, vec!["acme"], 0, 1, 0),
-            ("named, no adapter, missing", &bare, vec!["bare"], 0, 0, 1),
-            ("all rows, no adapter, missing", &bare, vec![], 0, 0, 0),
-            ("unavailable", &unavailable, vec!["claude-code"], 1, 1, 0),
+            ("bundled", &base, vec!["claude-code"], 0, 1),
+            ("registry fallback name", &base, vec!["claude"], 0, 1),
+            ("plugin adapter not on PATH", &plugin, vec!["acme"], 0, 1),
+            ("named, no adapter, missing", &bare, vec!["bare"], 0, 0),
+            ("all rows, no adapter, missing", &bare, vec![], 0, 0),
+            ("unavailable", &unavailable, vec!["claude-code"], 1, 1),
             (
                 "row command name",
                 &bare,
                 vec!["acme-acp-aoe-test-absent"],
                 0,
                 0,
-                1,
             ),
         ];
-        for (label, row, names, problems, installs, hints) in cases {
+        for (label, row, names, problems, installs) in cases {
             let resolve = |n: &str| reg.resolved(n).or(Some(row).filter(|r| r.answers_to(n)));
             let requested: Vec<String> = names.iter().map(|n| n.to_string()).collect();
             let plan = fix_plan(&[row], resolve, &requested, false).unwrap();
             assert_eq!(row_problems(row).len(), problems, "{label}");
-            assert_eq!(
-                (plan.install.len(), plan.hints.len()),
-                (installs, hints),
-                "{label}"
-            );
+            assert_eq!(plan.len(), installs, "{label}");
         }
         let plan = fix_plan(&[&plugin], |n| reg.resolved(n), &[], false).unwrap();
-        assert_eq!(plan.install, [plugin.spec.adapter_ref().unwrap()]);
+        assert_eq!(plan, [plugin.spec.adapter_ref().unwrap()]);
         let mut foreign = plugin.clone();
         foreign.spec.command = "pi-acp".into();
         foreign.spec.plugin_adapter.as_mut().unwrap().binary = "pi-acp".into();
         assert!(bundled_owner(&foreign).is_none() && bundled_owner(&base).is_some());
         let plan = fix_plan(&[&foreign], |_| None, &["pi-acp".into()], false).unwrap();
-        assert_eq!(
-            plan.install,
-            [crate::acp::adapters::AdapterRef::Core("pi-acp")]
-        );
+        assert_eq!(plan, [crate::acp::adapters::AdapterRef::Core("pi-acp")]);
         let resolve = |n: &str| Some(&foreign).filter(|r| r.answers_to(n));
         let plan = fix_plan(
             &[&foreign],
@@ -1645,7 +1607,7 @@ mod tests {
         .unwrap();
         let own = foreign.spec.adapter_ref().unwrap();
         assert!(matches!(own, crate::acp::adapters::AdapterRef::Plugin(_)));
-        assert_eq!(plan.install, [own]);
+        assert_eq!(plan, [own]);
         let mut clash = bare.clone();
         clash.id = "claude-agent-acp".into();
         let resolve = |n: &str| Some(&clash).filter(|r| r.answers_to(n));
@@ -1659,13 +1621,13 @@ mod tests {
         let selector = command.rsplit(' ').next().unwrap().to_string();
         let resolve = |n: &str| Some(&shadow).filter(|r| r.answers_to(n));
         let plan = fix_plan(&[&shadow], resolve, &[selector], false).unwrap();
-        assert_eq!(plan.install, [adapter]);
+        assert_eq!(plan, [adapter]);
         // So does the built-in's, past the plugin agent of the same id.
         let core = crate::acp::adapters::AdapterRef::Core("claude-agent-acp");
         let command = core.install_command();
         let selector = command.rsplit(' ').next().unwrap().to_string();
         let plan = fix_plan(&[&shadow], resolve, &[selector], false).unwrap();
-        assert_eq!(plan.install, [core]);
+        assert_eq!(plan, [core]);
         assert_eq!(row_problems(&unavailable), ["cannot launch"]);
         let opencode = reg.resolved("opencode").unwrap();
         for (row, part) in [
