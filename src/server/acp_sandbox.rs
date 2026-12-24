@@ -920,9 +920,10 @@ mod tests {
     }
 
     /// A Daemon restart empties the row's `before_start` result. A switch to an agent with
-    /// the same grants keeps the container when the hook's value still matches the forward
-    /// (the old code built without it, counted the forward as applied and discarded it), and
-    /// replaces it when the hook now mints another value.
+    /// the same grants keeps the container, writable layer included, when the hook's value
+    /// still matches the forward (the old code built without it, counted the forward as
+    /// applied and discarded it). A hook minting another value makes the forward count as
+    /// the provider's, which replaces it. Either way the launch runs the hook once.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -938,7 +939,14 @@ mod tests {
         .and_set("SHELL", "/bin/sh");
         for (minted_now, kept) in [("proj", true), ("other", false)] {
             let app = crate::session::test_support::isolate_app_dir();
-            let hook = |value: &str| vec![format!("echo ANTHROPIC_VERTEX_PROJECT_ID={value}")];
+            let counter = app.path().join("hook-runs");
+            let hook = |value: &str| {
+                let counter = crate::session::environment::shell_escape(&counter.to_string_lossy());
+                vec![format!(
+                    "echo x >> {counter}; echo ANTHROPIC_VERTEX_PROJECT_ID={value}"
+                )]
+            };
+            let runs = || std::fs::read_to_string(&counter).unwrap().lines().count();
             crate::session::config::update_config(|c| {
                 c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
                 let detect_as = &mut c.session.agent_detect_as;
@@ -963,6 +971,8 @@ mod tests {
             assert!(created);
             let resource = runtime.path().join("resources/built-original");
             std::fs::write(resource.join("running"), "false").unwrap();
+            std::fs::write(resource.join("shared"), "/root/.claude/.credentials.json").unwrap();
+            std::fs::write(resource.join("layer"), "").unwrap();
             crate::session::config::update_config(|c| c.host_hooks.before_start = hook(minted_now))
                 .unwrap();
             built
@@ -974,12 +984,17 @@ mod tests {
             let stale = tokio::task::spawn_blocking(move || {
                 let hook = &mut Instance::mint_before_start_env;
                 built.ensure_sandbox_launchable_for(&*store, Some("work-claude"), &[], hook)?;
-                built.provider_binding_stale(&*store, hook)
+                let stale = built.provider_binding_stale(&*store, hook)?;
+                let cancel = tokio_util::sync::CancellationToken::new();
+                built.ensure_container_with_hook_in(&*store, &cancel, None, hook)?;
+                anyhow::Ok(stale)
             })
             .await
             .unwrap()
             .unwrap();
             assert_eq!(stale, !kept, "{minted_now}");
+            assert_eq!(resource.join("layer").exists(), kept, "{minted_now}");
+            assert_eq!(runs(), 2, "{minted_now}: creation and this launch");
         }
     }
 
