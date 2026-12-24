@@ -2382,6 +2382,37 @@ pub(crate) async fn create_session_with(
             .unwrap_or_default();
     }
 
+    if let Some(crate::session::ForkSeed::Structured {
+        parent_acp_session_id,
+    }) = &fork_seed
+    {
+        let source_id = body
+            .fork_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let source_sandboxed = {
+            let rows = state.instances.read().await;
+            let mut sources = rows
+                .iter()
+                .filter(|row| match source_id {
+                    Some(id) => row.id == id,
+                    None => row.acp_session_id.as_ref() == Some(parent_acp_session_id),
+                })
+                .peekable();
+            sources.peek().is_some() && sources.all(|row| row.is_sandboxed())
+        };
+        let refusal = if source_sandboxed {
+            Some(crate::session::fork::SANDBOXED_SOURCE_STRUCTURED_FORK)
+        } else {
+            body.sandbox
+                .then_some(crate::session::fork::SANDBOXED_CHILD_STRUCTURED_FORK)
+        };
+        if let Some(message) = refusal {
+            return api_error(StatusCode::BAD_REQUEST, "fork_unsupported", message);
+        }
+    }
+
     let initial_turn = initial_turn.or(body
         .initial_prompt
         .take()

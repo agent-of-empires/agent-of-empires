@@ -903,6 +903,9 @@ impl NewSessionDialog {
         self.fork_seed = Some(seed);
         if self.terminal_fork() {
             self.structured_capable = false;
+        } else {
+            self.set_sandbox_enabled(false);
+            self.sandbox_dirty = true;
         }
         self.apply_structured_default();
     }

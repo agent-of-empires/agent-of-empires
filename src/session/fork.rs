@@ -24,6 +24,11 @@ pub enum ForkSeed {
     Structured { parent_acp_session_id: String },
 }
 
+// Each sandbox has its own agent store, so ACP `session/fork` cannot cross one.
+pub const SANDBOXED_SOURCE_STRUCTURED_FORK: &str =
+    "This session runs in a sandbox, so its conversation can't be forked in Structured view yet.";
+pub const SANDBOXED_CHILD_STRUCTURED_FORK: &str = "A Structured view fork can't run in a sandbox, because the new sandbox wouldn't have the conversation. Fork without a sandbox instead.";
+
 /// Why a fork was refused, for a user-facing message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForkDenied {
