@@ -232,6 +232,7 @@ fn trash_retained_transcript_is_read_only() {
                     parent_tool_call_id: None,
                     memory_recall: None,
                     tool_presentation: None,
+                    output_redacted: None,
                     diffs: Vec::new(),
                 },
             },
