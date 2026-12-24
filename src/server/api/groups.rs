@@ -219,6 +219,14 @@ pub async fn move_group(
     for id in &ids {
         instance_guards.push(state.instance_lock(id).await.lock_owned().await);
     }
+    // A kept clear is bound to the source profile, so it lands before the row leaves it.
+    if target.is_some() {
+        for id in &ids {
+            if !crate::server::acp_events::drain_unstored_session_changes(&state, id).await {
+                return super::acp::session_changes_unsaved_response();
+            }
+        }
+    }
     let cityhall = state.cityhall_mode;
     let committed = tokio::task::spawn_blocking(move || -> Result<()> {
         let _identity = crate::session::acquire_session_identity_lock()?;

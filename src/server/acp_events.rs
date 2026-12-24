@@ -4171,6 +4171,49 @@ mod tests {
         assert!(state.unstored_session_changes.lock().unwrap().is_empty());
     }
 
+    /// A profile move lands a kept clear before the row leaves the profile it is bound to,
+    /// and refuses while it does not land, so the moved row never keeps the cleared id.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_profile_move_lands_the_kept_clear_first() {
+        use axum::response::IntoResponse;
+        for stuck in [true, false] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (state, id, _) = refused_clear_behind_a_worker().await;
+            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+            crate::session::Storage::new("target", state.file_watch.clone()).unwrap();
+            test_support::refresh_canonical_metadata_for_test(&state).await;
+            if stuck {
+                let mut kept = state.unstored_session_changes.lock().unwrap();
+                kept.get_mut(&id).unwrap().writing = true;
+            }
+            let body = crate::daemon::RenameSessionBody {
+                title: None,
+                group: None,
+                profile: Some("target".into()),
+                rename_branch: false,
+                cli: None,
+            };
+            let status = crate::server::api::sessions::rename_session(
+                axum::extract::State(state.clone()),
+                axum::extract::Path(id.clone()),
+                Default::default(),
+                Ok(axum::Json(body)),
+            )
+            .await
+            .into_response()
+            .status();
+            let kept = !state.unstored_session_changes.lock().unwrap().is_empty();
+            assert_eq!(status.is_success(), !stuck, "{stuck}: {status}");
+            assert_eq!(kept, stuck, "{stuck}");
+            let profile = if stuck { "default" } else { "target" };
+            let disk = test_support::load_instances_from_disk_for_test(profile);
+            let row = disk.iter().find(|row| row.id == id).expect("the row");
+            let stored = if stuck { Some("old") } else { None };
+            assert_eq!(row.acp_session_id.as_deref(), stored, "{stuck}");
+        }
+    }
+
     // Applying Cleared must null the stored id and force a clean restart by
     // dropping the paired fork/import markers too: a /clear issued before a
     // pending fork/import resolves must still restart as session/new, not

@@ -677,6 +677,12 @@ async fn edit_session(
         ));
     }
     let target_profile = requested_profile.to_owned();
+    // A kept clear is bound to the source profile, so it lands before the row leaves it.
+    if target_profile != live.source_profile
+        && !crate::server::acp_events::drain_unstored_session_changes(state, id).await
+    {
+        return Err(crate::server::api::acp::session_changes_unsaved_response());
+    }
     let prepare_state = state.clone();
     let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let identity = crate::session::acquire_session_identity_lock()?;
