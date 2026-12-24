@@ -574,6 +574,10 @@ impl Instance {
             self.ensure_before_start_env(true, &launch_config, &mut run_hook)?;
             self.before_start_minted_for_launch = true;
         }
+        // One registry snapshot for the whole come-up: the store move below
+        // seeds a first copy from it, and the launch runs the plan it gives.
+        let mut plan = super::LaunchPlan::for_instance(self);
+        let _pin = crate::plugin::pin_registry(plan.registry.clone());
         // Migration takes the transition lock exclusively, before the shared guard below.
         if self.sandbox_store_move_pending() {
             // The move may reap a stopped container, so refuse a conflicting mount first.
@@ -621,13 +625,14 @@ impl Instance {
                 );
             }
         }
-        // After every reload above, which may have replaced the tool. Every step
-        // below runs this one value; a later reload applies to the next launch.
-        let plan = super::LaunchPlan::for_instance(self);
+        // A reload above may have replaced the tool; it is planned from the
+        // same snapshot. Every step below runs this one value; a later reload
+        // applies to the next launch.
+        if !plan.plans(self) {
+            plan = super::LaunchPlan::for_instance(self);
+        }
         self.planned_launch = Some(plan.clone());
         self.launch_plan = Some(plan.clone());
-        // Held to the end of the come-up, where the caller restores the outer plan.
-        let _pin = crate::plugin::pin_registry(plan.registry.clone());
         let super::LaunchPlan {
             stored_command,
             declaration,
@@ -2440,6 +2445,123 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Installs `update` once the store move has published its first copy.
+    struct UpdatesAfterMove(Storage, String);
+
+    impl SessionStore for UpdatesAfterMove {
+        fn storage(&self) -> &Storage {
+            &self.0
+        }
+        fn load(&self) -> Result<Vec<Instance>> {
+            self.0.load()
+        }
+        fn check_available(&self) -> Result<()> {
+            self.0.check_available()
+        }
+        fn configuration(&self, profile: Option<&str>) -> Result<crate::session::config::Config> {
+            self.0.configuration(profile)
+        }
+        fn commit(&self, mutation: &mut crate::session::SessionMutation<'_>) -> Result<()> {
+            self.0.commit(mutation)
+        }
+        fn managed_capture_store_is_exclusive(
+            &self,
+            current: &Instance,
+            backend: crate::agents::SessionCaptureBackend,
+            store: &Path,
+        ) -> Result<bool> {
+            self.0
+                .managed_capture_store_is_exclusive(current, backend, store)
+        }
+        fn commit_sandbox_checkpoint(
+            &self,
+            checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<'_>,
+        ) -> Result<()> {
+            self.0.commit_sandbox_checkpoint(checkpoint)
+        }
+        fn migrate_sandbox_store(
+            &self,
+            id: &str,
+            runtime: &crate::containers::ContainerRuntime,
+        ) -> Result<()> {
+            self.0.migrate_sandbox_store(id, runtime)?;
+            crate::session::test_support::install_agent_plugin("aoe.claude", &self.1);
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_tracked_start_runs_the_declaration_its_store_move_seeded() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _env = crate::session::test_support::EnvGuard::unset(&["DOCKER_CONTEXT"])
+            .and_set("DOCKER_HOST", "unix:///var/run/docker.sock");
+        crate::session::config::update_config(|config| {
+            config.systemd.enabled = false;
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })?;
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        let docker = bin.join("docker");
+        std::fs::write(
+            &docker,
+            "#!/bin/sh\ncase \"$*\" in\n'image inspect'*) exit 0;;\n\
+            *inspect*) echo 'Error: No such container' >&2; exit 1;;\n\
+            run\\ *|create\\ *|start\\ *) exit 1;;\nesac\nexit 0\n",
+        )?;
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755))?;
+        let _path = crate::session::test_support::path_prepended(&bin);
+        let host = dirs::home_dir().unwrap().join(".claude");
+        std::fs::create_dir_all(&host)?;
+        std::fs::write(host.join("settings.json"), "{}")?;
+        std::fs::write(host.join("CLAUDE.md"), "notes")?;
+        let manifest = "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+            api_version = 75\ncapabilities = [\"session.integration\"]\n[[agent_integrations]]\n\
+            tool = \"claude\"\ncommand = \"claude-x\"\nprovider_versions = [\">=0.1.0\"]\n\
+            [agent_integrations.launch]\n[[agent_integrations.sandbox_mounts]]\n\
+            host_dir = \".claude\"\ncontainer_dir = \".claude\"\ncopy_files = [\"settings.json\"]\n";
+        crate::session::test_support::install_agent_plugin("aoe.claude", manifest);
+        let updated = manifest
+            .replace("claude-x", "claude-y")
+            .replace("settings.json", "CLAUDE.md");
+        let store = UpdatesAfterMove(Storage::new_unwatched("default")?, updated);
+        let project = root.path().join("project");
+        std::fs::create_dir(&project)?;
+        let mut instance = Instance::new("tracked", project.to_str().unwrap());
+        instance.tool = "claude".into();
+        instance.source_profile = store.0.profile().into();
+        instance.sandbox_info = Some(super::super::test_helpers::test_sandbox("tracked", None));
+        store.0.update(|rows, _| {
+            *rows = vec![instance.clone()];
+            Ok(())
+        })?;
+        assert!(instance.sandbox_store_move_pending());
+        let token = tokio_util::sync::CancellationToken::new();
+        let hook = |_: &mut Instance, _: &crate::session::LaunchConfig| Ok(());
+        assert!(instance
+            .ensure_container_with_hook_in(&store, &token, None, hook)
+            .is_err());
+        let seeded = crate::migrations::v033_isolate_sandbox_content::instance_roots(&instance)?
+            .remove(0)
+            .path;
+        assert!(seeded.join("settings.json").exists() && !seeded.join("CLAUDE.md").exists());
+        let plan = instance
+            .planned_launch
+            .take()
+            .context("the come-up planned")?;
+        assert!(plan.plans(&instance));
+        let planned = plan
+            .declaration
+            .agent()
+            .context("the plan declares claude")?;
+        assert_eq!(planned.contribution().command.as_deref(), Some("claude-x"));
         Ok(())
     }
 

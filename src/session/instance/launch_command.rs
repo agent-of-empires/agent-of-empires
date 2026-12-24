@@ -1220,7 +1220,7 @@ impl Instance {
             return Ok(super::LaunchPlan::for_instance(self));
         };
         anyhow::ensure!(
-            plan.declaration.tool() == self.tool && plan.stored_command == self.command,
+            plan.plans(self),
             "session {} changed its agent during launch; relaunch it",
             self.id
         );

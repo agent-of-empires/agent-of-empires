@@ -705,6 +705,11 @@ impl LaunchPlan {
             registry,
         }
     }
+
+    /// Whether `instance` still runs the tool and stored command this plan resolved.
+    fn plans(&self, instance: &Instance) -> bool {
+        self.declaration.tool() == instance.tool && self.stored_command == instance.command
+    }
 }
 
 impl std::fmt::Debug for LaunchPlan {
