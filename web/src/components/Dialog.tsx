@@ -1,5 +1,6 @@
 import type { HTMLAttributes, MouseEvent, ReactNode, Ref } from "react";
 import { X } from "lucide-react";
+import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import {
   BACKDROP,
   BUTTON_DANGER,
@@ -57,6 +58,7 @@ export function ModalFrame({
   outside?: ReactNode;
   children: ReactNode;
 }) {
+  const { keyboardHeight } = useMobileKeyboard();
   const onBackdropEvent = (e: MouseEvent<HTMLDivElement>) => {
     if (e.target === e.currentTarget) onBackdrop?.();
   };
@@ -70,10 +72,12 @@ export function ModalFrame({
       <div
         {...panelProps}
         className={`${PANEL} ${panelClassName}`}
+        // iOS lays its keyboard over the panel. keyboardHeight leaves out the home indicator's inset.
+        style={keyboardHeight ? { paddingBottom: `calc(${keyboardHeight}px + var(--safe-area-bottom))` } : undefined}
         // Clicks inside never reach the overlay or whatever the dialog is rendered within.
         onClick={(e) => e.stopPropagation()}
       >
-        <div className={`${SHEET_HANDLE} md:hidden`} aria-hidden="true" />
+        <div className={`${SHEET_HANDLE} md:hidden phone-landscape:hidden`} aria-hidden="true" />
         {children}
       </div>
       {outside}
@@ -96,7 +100,7 @@ export function DialogHeader({
   end?: ReactNode;
 }) {
   return (
-    <div className="flex items-center gap-2 min-h-12 px-5 max-md:px-4 pt-3 pb-1 max-md:pt-1">
+    <div className="flex items-center gap-2 min-h-12 px-5 max-md:px-4 pt-3 pb-1 max-md:pt-1 phone-landscape:min-h-8 phone-landscape:pt-1">
       <Heading
         id={titleId}
         className={`flex-1 min-w-0 flex items-center gap-2 text-[16px] md:text-[15px] font-semibold ${titleClassName}`}

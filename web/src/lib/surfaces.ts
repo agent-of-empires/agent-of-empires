@@ -142,12 +142,12 @@ export const FIELD_HINT = "text-meta leading-normal text-text-secondary";
 export const NOTE_TEXT = "font-sans text-meta text-text-secondary";
 
 /** A dialog's body: scrolls once the panel reaches its height cap. */
-export const DIALOG_BODY = "min-h-0 flex-1 overflow-y-auto px-5 max-md:px-4 py-4";
+export const DIALOG_BODY = "min-h-0 flex-1 overflow-y-auto px-5 max-md:px-4 py-4 phone-landscape:py-2";
 
 /** A dialog's action row. A wrapped row scrolls within its bound so its last action stays reachable on short
  *  screens; on phones the actions share the row's width. */
 export const DIALOG_FOOTER =
-  "flex flex-wrap items-center justify-end gap-2 px-5 max-md:px-4 py-3 border-t border-surface-700/50 max-h-[40vh] overflow-y-auto max-md:[&_button]:flex-1";
+  "flex flex-wrap items-center justify-end gap-2 px-5 max-md:px-4 py-3 phone-landscape:shrink-0 phone-landscape:py-1.5 border-t border-surface-700/50 max-h-[40vh] overflow-y-auto max-md:[&_button]:flex-1";
 
 /** The dim behind a full-size image, darker than a dialog's. */
 export const LIGHTBOX = "page-dim-image fixed inset-0 flex items-center justify-center bg-black/85 p-4 animate-fade-in";
