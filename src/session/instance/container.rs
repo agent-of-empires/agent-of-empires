@@ -457,7 +457,6 @@ impl Instance {
         &mut self,
         container: &containers::DockerContainer,
         config: &crate::containers::ContainerConfig,
-        command: &str,
         session_config: &crate::session::config::SessionConfig,
         declaration: &container_config::LaunchDeclaration,
     ) -> Result<()> {
@@ -476,8 +475,7 @@ impl Instance {
         }
         self.reconcile_container_workdir(container);
         container_config::ensure_folder_trust_config_for_active_agent(
-            container_config::ContainerAgentSelection::new(&self.tool, Some(command))
-                .with_declaration(Some(declaration)),
+            container_config::ContainerAgentSelection::for_launch(declaration),
             session_config,
             &self.id,
             &self.container_workdir(),
@@ -603,14 +601,12 @@ impl Instance {
                 );
             }
         }
-        // After every reload above, which may have replaced the tool.
-        let command = self.get_tool_command().into_owned();
-        // Admission seeds, and the build mounts, from this one registry read.
-        let declaration = container_config::LaunchDeclaration::resolve(
-            &self.tool,
-            Some(&command),
-            &profile_config.session,
-        );
+        // After every reload above, which may have replaced the tool. Every step
+        // below runs this one value; a later reload applies to the next launch.
+        let declaration =
+            container_config::LaunchDeclaration::for_instance(self, &profile_config.session);
+        let selection = container_config::ContainerAgentSelection::for_launch(&declaration);
+        let command = selection.command.unwrap_or_default();
         // Fence native content around runtime effects, not reentrant hooks.
         let mut content_admission = Some(
             crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(
@@ -690,7 +686,7 @@ impl Instance {
                 return Ok((container, false));
             }
             // Still rotating the copy in its store.
-            if self.predates_shared_credential(&container, &command, &profile_config.session)? {
+            if self.predates_shared_credential(&container, command, &profile_config.session)? {
                 anyhow::bail!(
                     "running sandbox {} predates the shared credential file; stop it, then relaunch to rebuild it",
                     self.id
@@ -702,8 +698,7 @@ impl Instance {
             container_config::refresh_agent_configs_with(
                 profile_config,
                 &self.id,
-                container_config::ContainerAgentSelection::new(&self.tool, Some(command.as_str()))
-                    .with_declaration(Some(&declaration)),
+                selection,
                 fold,
                 (
                     global_config.skills.auto_propagate,
@@ -715,7 +710,6 @@ impl Instance {
             self.finish_container_reuse(
                 &container,
                 &config,
-                &command,
                 &profile_config.session,
                 &declaration,
             )?;
@@ -744,11 +738,7 @@ impl Instance {
                 container_config::refresh_agent_configs_with(
                     profile_config,
                     &self.id,
-                    container_config::ContainerAgentSelection::new(
-                        &self.tool,
-                        Some(command.as_str()),
-                    )
-                    .with_declaration(Some(&declaration)),
+                    selection,
                     container_config::CredentialFold::Freshest,
                     (
                         global_config.skills.auto_propagate,
@@ -782,11 +772,7 @@ impl Instance {
                     // container.
                     self.reconcile_container_workdir(&container);
                     container_config::ensure_folder_trust_config_for_active_agent(
-                        container_config::ContainerAgentSelection::new(
-                            &self.tool,
-                            Some(command.as_str()),
-                        )
-                        .with_declaration(Some(&declaration)),
+                        selection,
                         &profile_config.session,
                         &self.id,
                         &self.container_workdir(),
@@ -796,7 +782,6 @@ impl Instance {
                     self.finish_container_reuse(
                         &container,
                         &config,
-                        &command,
                         &profile_config.session,
                         &declaration,
                     )?;
@@ -844,8 +829,7 @@ impl Instance {
         }
         // No earlier container is left to mount a trust record this launch cannot clear.
         container_config::discard_staged_declared_trust(
-            container_config::ContainerAgentSelection::new(&self.tool, Some(command.as_str()))
-                .with_declaration(Some(&declaration)),
+            selection,
             &profile_config.session,
             &self.id,
         );
@@ -1721,17 +1705,21 @@ impl Instance {
             admission.map_or(&[], |admission| &admission.request_env),
             sandbox.before_start_env.clone(),
         );
+        let command;
+        let selection = match declaration {
+            Some(declaration) => container_config::ContainerAgentSelection::for_launch(declaration),
+            None => {
+                command = self.get_tool_command();
+                container_config::ContainerAgentSelection::new(&self.tool, Some(&command))
+            }
+        };
         container_config::build_container_config(
             &self.project_path,
             sandbox,
-            container_config::ContainerAgentSelection::new(
-                &self.tool,
-                Some(&self.get_tool_command()),
-            )
-            .with_selected_agent(selected_agent.as_deref())
-            .with_credential_fold(fold)
-            .with_launch_auth(&auth)
-            .with_declaration(declaration),
+            selection
+                .with_selected_agent(selected_agent.as_deref())
+                .with_credential_fold(fold)
+                .with_launch_auth(&auth),
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },

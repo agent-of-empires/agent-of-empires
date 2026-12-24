@@ -2658,12 +2658,20 @@ fn ensure_fresh_content_with(
 }
 
 pub(crate) fn instance_roots(instance: &crate::session::Instance) -> Result<Vec<ContentRoot>> {
+    launch_roots(instance, &instance.tool, &instance.get_tool_command())
+}
+
+fn launch_roots(
+    instance: &crate::session::Instance,
+    tool: &str,
+    command: &str,
+) -> Result<Vec<ContentRoot>> {
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
     let config =
         crate::session::config::profile_config::resolve_config(&instance.effective_profile())?;
     container_config::sandbox_content_roots(
-        &instance.tool,
-        Some(&instance.get_tool_command()),
+        tool,
+        Some(command),
         &config.session,
         &home,
         &instance.id,
@@ -2691,7 +2699,8 @@ pub(crate) fn admit_fresh_instance(
     admit_fresh_instance_with(instance, None)
 }
 
-/// [`admit_fresh_instance`] seeding with the launch's `declaration`.
+/// [`admit_fresh_instance`] for the tool, command and declaration the launch
+/// planned, read no further.
 pub(crate) fn admit_fresh_instance_with(
     instance: &crate::session::Instance,
     declaration: Option<&container_config::LaunchDeclaration>,
@@ -2703,14 +2712,24 @@ pub(crate) fn admit_fresh_instance_with(
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
     let config =
         crate::session::config::profile_config::resolve_config(&instance.effective_profile())?;
-    let command = instance.get_tool_command();
-    let selection = container_config::ContainerAgentSelection::new(&instance.tool, Some(&command));
+    let command;
+    let selection = match declaration {
+        Some(declaration) => container_config::ContainerAgentSelection::for_launch(declaration),
+        None => {
+            command = instance.get_tool_command();
+            container_config::ContainerAgentSelection::new(&instance.tool, Some(&command))
+        }
+    };
     ensure_fresh_content(
         &app,
         &home,
         &instance.id,
-        selection.with_declaration(declaration),
-        &instance_roots(instance)?,
+        selection,
+        &launch_roots(
+            instance,
+            selection.tool,
+            selection.command.unwrap_or_default(),
+        )?,
         &config,
         Path::new(&instance.container_workdir()),
     )

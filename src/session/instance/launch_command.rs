@@ -1012,7 +1012,7 @@ impl Instance {
     }
 
     /// The command for an empty `self.command`, given the caller's declaration lookup.
-    pub(super) fn tool_command_with(
+    pub(crate) fn tool_command_with(
         &self,
         declared: Option<&crate::plugin::agent_integration::DeclaredAgent>,
     ) -> std::borrow::Cow<'_, str> {

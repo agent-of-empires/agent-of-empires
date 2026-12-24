@@ -468,6 +468,26 @@ impl LaunchDeclaration {
         }
     }
 
+    /// The command a launch of `instance` runs and the declaration it selects,
+    /// from one registry read, so a later update cannot split the two.
+    pub(crate) fn for_instance(
+        instance: &crate::session::Instance,
+        session: &super::SessionConfig,
+    ) -> Self {
+        let agent = declared_sandbox_agent(&instance.tool, None, session);
+        let command = if instance.command.is_empty() {
+            instance.tool_command_with(agent.as_ref()).into_owned()
+        } else {
+            instance.command.clone()
+        };
+        Self {
+            tool: instance.tool.clone(),
+            agent: agent
+                .filter(|agent| agent.contribution().command.as_deref() == Some(command.as_str())),
+            command: Some(command),
+        }
+    }
+
     /// The rows the launch seeds. A launch with no stored command runs its
     /// declaration's own, so only a declaration that names one is selected then.
     fn rows(&self) -> std::borrow::Cow<'static, [AgentConfigMount]> {
@@ -3072,8 +3092,16 @@ impl<'a> ContainerAgentSelection<'a> {
         }
     }
 
+    /// The tool, command and declaration a launch planned, read no further.
+    pub(crate) fn for_launch(declaration: &'a LaunchDeclaration) -> Self {
+        Self {
+            declaration: Some(declaration),
+            ..Self::new(&declaration.tool, declaration.command.as_deref())
+        }
+    }
+
     /// Use `declaration` instead of reading the registry again, when it was
-    /// resolved for this tool and command.
+    /// resolved for this tool and command, as a receipt replay's is.
     pub(crate) fn with_declaration(mut self, declaration: Option<&'a LaunchDeclaration>) -> Self {
         self.declaration = declaration.filter(|declaration| {
             declaration.tool == self.tool && declaration.command.as_deref() == self.command
@@ -8358,8 +8386,9 @@ sandbox = "pane_scoped"
         }
     }
 
-    /// A first fill seeds with the declaration its launch resolved, even when a
-    /// plugin update that keeps the command and roots lands before staging.
+    /// A launch seeds, refreshes and mounts with the command and declaration it
+    /// planned, even when an update lands before admission: one that keeps the
+    /// command, or, for a blank stored command, one that changes its default.
     #[test]
     #[serial_test::serial]
     fn first_fill_seeds_with_the_launchs_resolved_declaration() {
@@ -8371,24 +8400,32 @@ sandbox = "pane_scoped"
         fs::write(host.join("settings.json"), "{}").unwrap();
         fs::write(host.join("CLAUDE.md"), "listed only after the update").unwrap();
         let manifest = claude_takeover(75, ".claude", "capabilities = [\"session.integration\"]\n");
-        crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
-        let mut instance = crate::session::Instance::new("fresh", home.path().to_str().unwrap());
-        instance.tool = "claude".into();
-        instance.command = "claude-next".into();
-        let session = super::super::SessionConfig::default();
-        let declaration = LaunchDeclaration::resolve("claude", Some("claude-next"), &session);
-        let updated = manifest.replace("[\"settings.json\"]", "[\"settings.json\", \"CLAUDE.md\"]");
-        crate::session::test_support::install_agent_plugin("aoe.claude", &updated);
+        let listed = manifest.replace("[\"settings.json\"]", "[\"settings.json\", \"CLAUDE.md\"]");
+        let retargeted = listed.replace("command = \"claude-next\"", "command = \"claude-y\"");
         use crate::migrations::v033_isolate_sandbox_content::{
             admit_fresh_instance_with, instance_roots,
         };
-        drop(admit_fresh_instance_with(&instance, Some(&declaration)).unwrap());
-        let store = instance_roots(&instance).unwrap().remove(0).path;
-        assert!(store.join("settings.json").exists());
-        assert!(
-            !store.join("CLAUDE.md").exists(),
-            "the fill used a declaration the launch did not plan with"
-        );
+        for (stored, updated) in [("claude-next", &listed), ("", &retargeted)] {
+            crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
+            let mut instance =
+                crate::session::Instance::new("fresh", home.path().to_str().unwrap());
+            instance.tool = "claude".into();
+            instance.command = stored.into();
+            let config = super::super::Config::default();
+            let declaration = LaunchDeclaration::for_instance(&instance, &config.session);
+            let store = instance_roots(&instance).unwrap().remove(0).path;
+            crate::session::test_support::install_agent_plugin("aoe.claude", updated);
+            let selection = ContainerAgentSelection::for_launch(&declaration);
+            assert_eq!(selection.command, Some("claude-next"), "{stored:?}");
+            drop(admit_fresh_instance_with(&instance, Some(&declaration)).unwrap());
+            assert!(store.join("settings.json").exists(), "{stored:?}");
+            let fold = CredentialFold::Freshest;
+            refresh_agent_configs_with(&config, &instance.id, selection, fold, false);
+            assert!(
+                !store.join("CLAUDE.md").exists(),
+                "{stored:?}: the launch used a declaration it did not plan with"
+            );
+        }
     }
 
     /// A takeover's container env var is enforced when its row names it, and
