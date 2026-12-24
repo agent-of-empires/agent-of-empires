@@ -513,7 +513,7 @@ Before v1.31.0 a relative path started from the folder you launched AoE in, so a
   2. Run `tmux -S /srv/aoe/aoe.sock kill-server`. This ends the sessions left on it.
   3. Quit the TUI, run `aoe serve --stop`, then start AoE with `AOE_TMUX_SOCKET=/srv/aoe/aoe.sock`.
 
-If a service manager runs the Daemon, set the variable in its service and restart that instead of `aoe serve --stop`. If the absolute path is over about 100 bytes, tmux can't open it; use a shorter symlink to the folder.
+If a service manager runs the Daemon, set the variable in its service and restart that instead of `aoe serve --stop`. After editing a systemd user unit, run `systemctl --user daemon-reload` before the restart. If the absolute path is over about 100 bytes, tmux can't open it; use a shorter symlink to the folder.
 
 AoE started inside a pane of a server with a relative socket misses it too, even with neither variable set. Use the `AOE_TMUX_SOCKET` steps.
 
