@@ -39,6 +39,7 @@ pub(super) struct PreparedLaunch {
     pub(super) launch_declaration: Option<super::LaunchDeclaration>,
     /// Relocated and store-adopted conversations require durable confirmation.
     pub(super) require_conversation_publication: bool,
+    pub(super) plan: super::LaunchPlan,
 }
 
 type LaunchRouting = (
@@ -1200,10 +1201,45 @@ impl Instance {
         self.prepare_launch_command_in(CaptureStorage::Profiles(&file_watch), expected_conversation)
     }
 
+    /// Prepares with the plan the sandbox come-up resolved, else one resolved here.
     pub(super) fn prepare_launch_command_in(
         &mut self,
         stores: CaptureStorage<'_>,
         expected_conversation: ConversationState,
+    ) -> Result<PreparedLaunch> {
+        let plan = match self.planned_launch.take() {
+            Some(plan) => {
+                anyhow::ensure!(
+                    plan.declaration.tool() == self.tool && plan.stored_command == self.command,
+                    "session {} changed its agent during launch; relaunch it",
+                    self.id
+                );
+                plan
+            }
+            None => super::LaunchPlan::for_instance(self),
+        };
+        self.with_launch_plan(plan.clone(), |this| {
+            this.prepare_planned_launch_in(stores, expected_conversation, plan)
+        })
+    }
+
+    /// Runs `step` with declaration lookups answering from `plan`.
+    pub(super) fn with_launch_plan<R>(
+        &mut self,
+        plan: super::LaunchPlan,
+        step: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let outer = self.launch_plan.replace(plan);
+        let result = step(self);
+        self.launch_plan = outer;
+        result
+    }
+
+    fn prepare_planned_launch_in(
+        &mut self,
+        stores: CaptureStorage<'_>,
+        expected_conversation: ConversationState,
+        plan: super::LaunchPlan,
     ) -> Result<PreparedLaunch> {
         let sandbox_context_reset = match self.resolved_agent() {
             Some(agent) => {
@@ -1350,6 +1386,7 @@ impl Instance {
             sandbox_launch,
             launch_declaration,
             require_conversation_publication,
+            plan,
         })
     }
 
@@ -1392,6 +1429,7 @@ impl Instance {
             );
         }
         self.absorb_published_prime_session(publication);
+        self.planned_launch = Some(prepared.plan);
         let mut refreshed =
             self.prepare_launch_command_in(stores, prepared.expected_conversation)?;
         refreshed.require_conversation_publication |= prepared.require_conversation_publication;
@@ -1540,36 +1578,8 @@ impl Instance {
         {
             return self.build_declared_launch_in(declared, stores, execution, unpinned, expected);
         }
-        if execution.is_none() && crate::agents::get_agent(&self.tool).is_none() {
-            let config = crate::session::config::repo_config::resolve_config_with_repo(
-                &self.effective_profile(),
-                std::path::Path::new(&self.project_path),
-            )?;
-            if !config
-                .session
-                .agent_command_override
-                .get(&self.tool)
-                .is_some_and(|command| !command.trim().is_empty())
-            {
-                let declared = crate::plugin::agent_integration::declared_agent(
-                    crate::plugin::registry(),
-                    &self.tool,
-                    config
-                        .session
-                        .custom_agents
-                        .iter()
-                        .filter(|(_, command)| !command.trim().is_empty())
-                        .map(|(name, _)| name.as_str()),
-                );
-                if let Some(declared) = declared.filter(|agent| {
-                    self.command.is_empty()
-                        || agent.contribution().command.as_deref() == Some(self.command.as_str())
-                }) {
-                    return self.build_declared_launch_in(
-                        &declared, stores, execution, unpinned, expected,
-                    );
-                }
-            }
+        if let Some(declared) = execution.is_none().then(|| self.declared_agent()).flatten() {
+            return self.build_declared_launch_in(&declared, stores, execution, unpinned, expected);
         }
         let agent = execution
             .and_then(|execution| execution.agent.builtin())
@@ -4038,6 +4048,34 @@ contains = "working"
                 .expect("native conversation selector must be refused");
             assert!(format!("{error:#}").contains(&format!("argument {flag} is not supported")));
         }
+    }
+
+    /// A launch builds the executable it planned with, even when an update
+    /// changes the declared default before the command is built.
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_runs_the_executable_it_planned_with() {
+        use crate::session::test_support::{install_agent_plugin, isolate_app_dir_at};
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = isolate_app_dir_at(temp.path());
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let manifest = "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 75\ncapabilities = [\"session.integration\"]\n\
+             [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-x\"\n\
+             provider_versions = [\">=0.1.0\"]\n[agent_integrations.launch]\n";
+        install_agent_plugin("aoe.claude", manifest);
+        let mut row = tool_instance("claude", temp.path().to_str().unwrap());
+        row.planned_launch = Some(super::super::LaunchPlan::for_instance(&row));
+        install_agent_plugin("aoe.claude", &manifest.replace("claude-x", "claude-y"));
+        let prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        let command = prepared.command.unwrap();
+        assert!(
+            command.contains("claude-x") && !command.contains("claude-y"),
+            "{command}"
+        );
     }
 
     fn prepared_launch(row: &Instance) -> PreparedLaunch {

@@ -516,6 +516,26 @@ impl Instance {
         store: &dyn SessionStore,
         cancel: &tokio_util::sync::CancellationToken,
         launch_generation: Option<u64>,
+        run_hook: impl BeforeStartHook,
+        acp_workspace_guard: bool,
+    ) -> Result<(containers::DockerContainer, bool)> {
+        let outer = self.launch_plan.clone();
+        let result = self.ensure_planned_container(
+            store,
+            cancel,
+            launch_generation,
+            run_hook,
+            acp_workspace_guard,
+        );
+        self.launch_plan = outer;
+        result
+    }
+
+    fn ensure_planned_container(
+        &mut self,
+        store: &dyn SessionStore,
+        cancel: &tokio_util::sync::CancellationToken,
+        launch_generation: Option<u64>,
         mut run_hook: impl BeforeStartHook,
         acp_workspace_guard: bool,
     ) -> Result<(containers::DockerContainer, bool)> {
@@ -603,10 +623,15 @@ impl Instance {
         }
         // After every reload above, which may have replaced the tool. Every step
         // below runs this one value; a later reload applies to the next launch.
-        let declaration = container_config::LaunchDeclaration::for_instance(self);
+        let plan = super::LaunchPlan::for_instance(self);
+        self.planned_launch = Some(plan.clone());
+        self.launch_plan = Some(plan.clone());
+        let super::LaunchPlan {
+            stored_command,
+            declaration,
+        } = plan;
         let selection = container_config::ContainerAgentSelection::for_launch(&declaration);
         let command = selection.command.unwrap_or_default();
-        let stored_command = self.command.clone();
         // Fence native content around runtime effects, not reentrant hooks.
         let mut content_admission = Some(
             crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(

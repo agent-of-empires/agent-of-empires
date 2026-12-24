@@ -782,6 +782,18 @@ impl Instance {
         &mut self,
         size: Option<(u16, u16)>,
         storage: &dyn crate::session::SessionStore,
+        prepared: PreparedLaunch,
+    ) -> std::result::Result<(LaunchSidOutcome, resume::LaunchProbe), Box<resume::LaunchFailure>>
+    {
+        self.with_launch_plan(prepared.plan.clone(), |this| {
+            this.spawn_planned_launch(size, storage, prepared)
+        })
+    }
+
+    fn spawn_planned_launch(
+        &mut self,
+        size: Option<(u16, u16)>,
+        storage: &dyn crate::session::SessionStore,
         mut prepared: PreparedLaunch,
     ) -> std::result::Result<(LaunchSidOutcome, resume::LaunchProbe), Box<resume::LaunchFailure>>
     {
@@ -1679,6 +1691,7 @@ mod tests {
                 sandbox_launch: launched.clone(),
                 launch_declaration: None,
                 require_conversation_publication: false,
+                plan: super::super::LaunchPlan::for_instance(&inst),
             };
             inst.apply_prepared_launch_state(&mut prepared, None);
             assert_eq!(inst.sandbox_launch, want, "{launched:?}");
@@ -1734,6 +1747,7 @@ mod tests {
             sandbox_launch: None,
             launch_declaration: None,
             require_conversation_publication: false,
+            plan: super::super::LaunchPlan::for_instance(&inst),
         };
         inst.apply_prepared_launch_state(&mut prepared, None);
         let minted = inst.minted_launch.unwrap();

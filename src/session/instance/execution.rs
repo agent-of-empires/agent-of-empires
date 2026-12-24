@@ -2133,47 +2133,26 @@ impl Instance {
             &self.effective_profile(),
             self.repo_config_path(),
         )?;
-        if crate::agents::get_agent(&self.tool).is_none()
-            && !config
-                .session
-                .agent_command_override
-                .get(&self.tool)
-                .is_some_and(|command| !command.trim().is_empty())
-        {
-            if let Some(declared) = crate::plugin::agent_integration::declared_agent(
-                crate::plugin::registry(),
-                &self.tool,
-                config
-                    .session
-                    .custom_agents
-                    .iter()
-                    .filter(|(_, command)| !command.trim().is_empty())
-                    .map(|(name, _)| name.as_str()),
-            )
-            .filter(|agent| {
-                self.command.is_empty()
-                    || agent.contribution().command.as_deref() == Some(self.command.as_str())
-            }) {
-                let identity = NativeAgent::Declared(declared.clone());
-                let selected = declared.contribution().command.as_deref();
-                let resolved = declared.with_definition(|agent| {
-                    anyhow::ensure!(
-                        !Self::contains_active_shell_syntax(&self.tool_command_from(selected))
-                            && self.launch_invokes_agent_directly_from(agent, selected),
-                        "managed conversation requires the declared direct executable"
-                    );
-                    self.resolve_native_execution_for(target, &config, agent, identity, selected)
-                });
-                // A declaration that records no store cannot answer a binding the
-                // bundled identity launched, so that launch keeps the recorded
-                // route; a store-backed declaration resolves it itself.
-                let records_a_store = matches!(
-                    &resolved,
-                    Some(Ok(execution)) if !execution.binding.stores.is_empty()
+        if let Some(declared) = self.declared_agent_in(&config.session) {
+            let identity = NativeAgent::Declared(declared.clone());
+            let selected = declared.contribution().command.as_deref();
+            let resolved = declared.with_definition(|agent| {
+                anyhow::ensure!(
+                    !Self::contains_active_shell_syntax(&self.tool_command_from(selected))
+                        && self.launch_invokes_agent_directly_from(agent, selected),
+                    "managed conversation requires the declared direct executable"
                 );
-                if records_a_store || !self.retains_bundled_execution(target) {
-                    return resolved.context("invalid agent declaration")?;
-                }
+                self.resolve_native_execution_for(target, &config, agent, identity, selected)
+            });
+            // A declaration that records no store cannot answer a binding the
+            // bundled identity launched, so that launch keeps the recorded
+            // route; a store-backed declaration resolves it itself.
+            let records_a_store = matches!(
+                &resolved,
+                Some(Ok(execution)) if !execution.binding.stores.is_empty()
+            );
+            if records_a_store || !self.retains_bundled_execution(target) {
+                return resolved.context("invalid agent declaration")?;
             }
         }
         let agent =

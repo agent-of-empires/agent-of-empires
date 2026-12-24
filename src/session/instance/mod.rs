@@ -684,6 +684,31 @@ pub struct LaunchDeclaration {
     pub command: String,
 }
 
+/// The tool, stored command and declaration one launch resolved, so each step of
+/// that launch reads them instead of the plugin registry.
+#[derive(Clone)]
+pub(crate) struct LaunchPlan {
+    stored_command: String,
+    declaration: container_config::LaunchDeclaration,
+}
+
+impl LaunchPlan {
+    fn for_instance(instance: &Instance) -> Self {
+        Self {
+            stored_command: instance.command.clone(),
+            declaration: container_config::LaunchDeclaration::for_instance(instance),
+        }
+    }
+}
+
+impl std::fmt::Debug for LaunchPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchPlan")
+            .field("stored_command", &self.stored_command)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -1345,6 +1370,12 @@ pub struct Instance {
     /// destructive steps of this launch: the come-up itself does not mint again.
     #[serde(skip)]
     before_start_minted_for_launch: bool,
+    /// The plan the sandbox come-up resolved, for the launch that prepares next.
+    #[serde(skip)]
+    planned_launch: Option<LaunchPlan>,
+    /// The plan of the launch step now running; declaration lookups answer from it.
+    #[serde(skip)]
+    launch_plan: Option<LaunchPlan>,
     /// The row is the Terminal destination a switch is preparing ahead of retirement: a reload
     /// from the store re-applies the pending agent rebind, so the container is the
     /// destination tool's. A running container built for another tool is the live runner's:

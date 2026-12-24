@@ -485,6 +485,14 @@ impl LaunchDeclaration {
         }
     }
 
+    pub(crate) fn tool(&self) -> &str {
+        &self.tool
+    }
+
+    pub(crate) fn agent(&self) -> Option<&crate::plugin::agent_integration::DeclaredAgent> {
+        self.agent.as_ref()
+    }
+
     /// The rows the launch seeds. A launch with no stored command runs its
     /// declaration's own, so only a declaration that names one is selected then.
     fn rows(&self) -> std::borrow::Cow<'static, [AgentConfigMount]> {

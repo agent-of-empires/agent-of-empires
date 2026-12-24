@@ -173,6 +173,8 @@ impl Instance {
             pending_host_env: Vec::new(),
             launch_admission: None,
             before_start_minted_for_launch: false,
+            planned_launch: None,
+            launch_plan: None,
             terminal_destination_preflight: false,
             capture_started_at: None,
             unproven_native_birth_generation: None,
@@ -384,6 +386,9 @@ impl Instance {
     }
 
     fn tool_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        if let Some(plan) = &self.launch_plan {
+            return plan.declaration.agent().cloned();
+        }
         if !self.may_be_declared() {
             return None;
         }
@@ -427,6 +432,9 @@ impl Instance {
         &self,
         config: &crate::session::config::SessionConfig,
     ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        if let Some(plan) = &self.launch_plan {
+            return plan.declaration.agent().cloned();
+        }
         if !self.may_be_declared() {
             return None;
         }
