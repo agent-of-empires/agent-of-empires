@@ -603,10 +603,10 @@ impl Instance {
         }
         // After every reload above, which may have replaced the tool. Every step
         // below runs this one value; a later reload applies to the next launch.
-        let declaration =
-            container_config::LaunchDeclaration::for_instance(self, &profile_config.session);
+        let declaration = container_config::LaunchDeclaration::for_instance(self);
         let selection = container_config::ContainerAgentSelection::for_launch(&declaration);
         let command = selection.command.unwrap_or_default();
+        let stored_command = self.command.clone();
         // Fence native content around runtime effects, not reentrant hooks.
         let mut content_admission = Some(
             crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(
@@ -653,6 +653,12 @@ impl Instance {
                 if *failed {
                     return Ok(());
                 }
+                // A hook's reload must not split this launch's plan.
+                anyhow::ensure!(
+                    instance.tool == selection.tool && instance.command == stored_command,
+                    "session {} changed its agent during launch; relaunch it",
+                    instance.id
+                );
                 checkpoint()?;
                 **admission = Some(
                     crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(

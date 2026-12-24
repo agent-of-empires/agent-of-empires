@@ -470,11 +470,8 @@ impl LaunchDeclaration {
 
     /// The command a launch of `instance` runs and the declaration it selects,
     /// from one registry read, so a later update cannot split the two.
-    pub(crate) fn for_instance(
-        instance: &crate::session::Instance,
-        session: &super::SessionConfig,
-    ) -> Self {
-        let agent = declared_sandbox_agent(&instance.tool, None, session);
+    pub(crate) fn for_instance(instance: &crate::session::Instance) -> Self {
+        let agent = instance.declared_agent();
         let command = if instance.command.is_empty() {
             instance.tool_command_with(agent.as_ref()).into_owned()
         } else {
@@ -8392,6 +8389,7 @@ sandbox = "pane_scoped"
     #[test]
     #[serial_test::serial]
     fn first_fill_seeds_with_the_launchs_resolved_declaration() {
+        let (_hg, _base_path, _hook_tmp) = BaseGuard::ready();
         let home = TempDir::new().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
@@ -8412,7 +8410,7 @@ sandbox = "pane_scoped"
             instance.tool = "claude".into();
             instance.command = stored.into();
             let config = super::super::Config::default();
-            let declaration = LaunchDeclaration::for_instance(&instance, &config.session);
+            let declaration = LaunchDeclaration::for_instance(&instance);
             let store = instance_roots(&instance).unwrap().remove(0).path;
             crate::session::test_support::install_agent_plugin("aoe.claude", updated);
             let selection = ContainerAgentSelection::for_launch(&declaration);
@@ -8421,6 +8419,16 @@ sandbox = "pane_scoped"
             assert!(store.join("settings.json").exists(), "{stored:?}");
             let fold = CredentialFold::Freshest;
             refresh_agent_configs_with(&config, &instance.id, selection, fold, false);
+            let sandbox = build_minimal_sandbox_info();
+            let path = home.path().to_str().unwrap();
+            let yolo = SandboxYolo::default();
+            let built =
+                build_container_config(path, &sandbox, selection, yolo, &instance.id, None, "");
+            let mounted = built.unwrap().volumes.into_iter().any(|volume| {
+                fs::canonicalize(&volume.host_path).ok() == fs::canonicalize(&store).ok()
+                    && volume.container_path == "/root/.claude"
+            });
+            assert!(mounted, "{stored:?}");
             assert!(
                 !store.join("CLAUDE.md").exists(),
                 "{stored:?}: the launch used a declaration it did not plan with"
