@@ -545,21 +545,35 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
     })?;
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    for (row, raw, tool, expected) in [
+    for (row, raw, tool, expected, error) in [
         (
             Some("missing-parent"),
             None,
             "claude",
             StatusCode::NOT_FOUND,
+            None,
         ),
-        (Some(id.as_str()), None, "codex", StatusCode::BAD_REQUEST),
+        (
+            Some(id.as_str()),
+            None,
+            "codex",
+            StatusCode::BAD_REQUEST,
+            None,
+        ),
         (
             Some(id.as_str()),
             Some("parent-id"),
-            "claude",
+            "codex",
             StatusCode::BAD_REQUEST,
+            Some("invalid_request"),
         ),
-        (None, Some("../escape"), "claude", StatusCode::BAD_REQUEST),
+        (
+            None,
+            Some("../escape"),
+            "codex",
+            StatusCode::BAD_REQUEST,
+            Some("fork_invalid"),
+        ),
     ] {
         let response = request(
             state.clone(),
@@ -570,6 +584,11 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
         )
         .await;
         assert_eq!(response.status(), expected);
+        if let Some(error) = error {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(json["error"], error);
+        }
     }
     state.instances.write().await[0].try_acquire_lifecycle_reservation(
         crate::session::LifecycleOperation::Launch,
@@ -4505,6 +4524,40 @@ fn build_rename_test_state(
         .unwrap();
     let state = crate::server::test_support::build_test_app_state(cached);
     (storage, state)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn rename_waits_for_a_brief_submission_without_holding_the_namespace() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("before", "/tmp");
+    row.source_profile = "default".into();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let held = state.session_service.prompt_submission(&row.id).await;
+    let mut claims = state.session_service.watch_submission_claims();
+    let rename = rename_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        Default::default(),
+        Ok(Json(RenameSessionBody {
+            title: Some("after".into()),
+            group: None,
+            profile: None,
+            rename_branch: false,
+            cli: None,
+        })),
+    );
+    tokio::pin!(rename);
+    assert!(futures_util::poll!(&mut rename).is_pending());
+    assert_eq!(claims.try_recv()?, row.id);
+    assert!(state.profile_namespace.try_write().is_ok());
+    drop(held);
+
+    assert_eq!(rename.await.into_response().status(), StatusCode::OK);
+    assert_eq!(storage.load()?[0].title, "after");
+    Ok(())
 }
 
 /// #3411: a rename to a duplicate title, or a tied rename whose derived path
@@ -10709,21 +10762,37 @@ async fn create_refuses_an_agent_whose_featured_plugin_is_missing() {
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"], "agent_unavailable", "{body}");
     }
-    // A configured default is classified before the view is validated.
     crate::session::config::update_config(|config| {
-        config.session.default_tool = Some("zzmissing".into());
+        let agents = &mut config.session.custom_agents;
+        agents.insert("blank-command".into(), " ".into());
     })
     .unwrap();
-    let (status, body) = post_create(
-        &state,
-        serde_json::json!({
-            "title": "missing", "path": "", "tool": "", "scratch": true,
-            "view": "structured", "profile": "test", "cli": {},
-        }),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"], "agent_unavailable", "{body}");
+    // A configured default is classified before the view is validated.
+    for (default, code, text) in [
+        ("zzmissing", "agent_unavailable", "aoe plugin install"),
+        ("nope", "default_agent_unresolved", "Unknown tool: nope"),
+        (
+            "blank-command",
+            "default_agent_unresolved",
+            "custom agent 'blank-command' has an empty command",
+        ),
+    ] {
+        crate::session::config::update_config(|config| {
+            config.session.default_tool = Some(default.into());
+        })
+        .unwrap();
+        let (status, body) = post_create(
+            &state,
+            serde_json::json!({
+                "title": "missing", "path": "", "tool": "", "scratch": true,
+                "view": "structured", "profile": "test", "cli": {},
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], code, "{body}");
+        assert!(body["message"].as_str().unwrap().contains(text), "{body}");
+    }
     assert!(state.instances.read().await.is_empty());
 }
 

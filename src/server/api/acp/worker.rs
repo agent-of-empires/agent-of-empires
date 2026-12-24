@@ -1119,6 +1119,24 @@ async fn stop_acp_worker_inner(
         return worker_stop_refused("Worker identity could not be verified; nothing changed");
     }
 
+    let bound = match state.bind_profile_for_retirement(profile.clone()).await {
+        Ok(bound) => bound,
+        Err(error) => {
+            tracing::warn!(target: "http.api.sessions", session = %id, %error, "worker profile could not be bound");
+            return worker_stop_refused("Worker profile could not be verified; nothing changed");
+        }
+    };
+    drop(_namespace);
+    if state.shutdown.is_cancelled() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let Some(profile_retention) = bound.retain_for_worker(&state) else {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::LifecycleLocked,
+            "The Profile catalogue is busy; nothing changed",
+        );
+    };
+
     let Some(_submission) = state
         .session_service
         .prompt_submission_for_session(&id)
@@ -1145,6 +1163,8 @@ async fn stop_acp_worker_inner(
     let selected = StructuredStopTarget::Worker {
         runner,
         term_grace: Duration::from_secs(body.timeout_secs),
+        storage: bound.storage,
+        profile_retention,
     };
     match stop_structured_with_commit(&state, profile, &id, selected, None).await {
         Ok(()) => Json(StopAcpWorkerReceipt::Stopped {
@@ -1905,9 +1925,16 @@ mod tests {
         let mut replacement = live_stop_runner(&row).await;
         let record_path = worker_registry::record_path(&row.id).unwrap();
         let bytes = std::fs::read(&record_path).unwrap();
+        let bound = state
+            .bind_profile_for_retirement(row.source_profile.clone())
+            .await
+            .unwrap();
+        let profile_retention = bound.retain_for_worker(&state).unwrap();
         let selected = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&original),
             term_grace: std::time::Duration::ZERO,
+            storage: bound.storage,
+            profile_retention,
         };
         let refused = stop_structured_with_commit(
             &state,

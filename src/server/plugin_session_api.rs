@@ -20,17 +20,20 @@ use aoe_plugin_api::acp::{
 };
 use aoe_plugin_api::session::{
     LastTurnRequest, LastTurnResponse, MessageDisposition, MessageSendRequest, MessageSendResponse,
-    SessionsCreateRequest, SessionsCreateResponse, TranscriptAppendRequest,
-    TranscriptAppendResponse, TranscriptEntry, TurnSendRequest,
+    ReachCheckRequest, ReachCheckResponse, SessionsCreateRequest, SessionsCreateResponse,
+    TranscriptAppendRequest, TranscriptAppendResponse, TranscriptEntry, TurnSendRequest,
 };
 
+use super::mcp::reach::reach_for;
 use crate::acp::control_cache::ControlStateCache;
 use crate::acp::option_catalog::{AgentOptionEntry, OptionCatalog};
 use crate::acp::state::{ConfigOptionCategory, Event, ToolCall};
 use crate::plugin::automation_policy::{
     classify_mode, session_mode, AutomationPolicy, ModeDecision, MAX_ACTIVE_PLUGIN_SESSIONS,
 };
-use crate::plugin::host_api::{DispatchError, PluginRpcContext};
+use crate::plugin::host_api::{
+    plugin_api_version, DispatchError, PluginRpcContext, CAP_SESSION_READ,
+};
 use crate::plugin::message_keys::delivery_timeout;
 use crate::plugin::protocol::codes;
 use crate::plugin::session_rpc::{
@@ -135,6 +138,20 @@ async fn dispatch(
             ctx.require(CAP_ACP_CAPABILITIES_PROBE)?;
             capabilities_probe(&deps.profile, params).await
         }
+        "sessions.reach.check" => {
+            ctx.require(CAP_SESSION_READ)?;
+            if plugin_api_version(ctx) < REACH_CHECK_API_VERSION {
+                return Err(DispatchError::method_not_found(method));
+            }
+            sessions_reach_check(deps, params).await
+        }
+        "sessions.status.list" => {
+            ctx.require(CAP_SESSION_READ)?;
+            if plugin_api_version(ctx) < STATUS_LIST_API_VERSION {
+                return Err(DispatchError::method_not_found(method));
+            }
+            sessions_status_list(deps).await
+        }
         "sessions.create" => {
             ctx.require(CAP_SESSION_CREATE)?;
             sessions_create(deps, ctx, params).await
@@ -159,6 +176,58 @@ async fn dispatch(
             "session_api routed unknown method {other:?}"
         ))),
     }
+}
+
+const REACH_CHECK_API_VERSION: u32 = 75;
+
+const MAX_REACH_TARGETS: usize = 50;
+
+async fn sessions_reach_check(
+    deps: &Arc<SessionRpcDeps>,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    let req: ReachCheckRequest = serde_json::from_value(params.clone())
+        .map_err(|e| DispatchError::invalid_params(format!("sessions.reach.check params: {e}")))?;
+    if !(1..=MAX_REACH_TARGETS).contains(&req.target_session_ids.len()) {
+        return Err(DispatchError::invalid_params(format!(
+            "\"target_session_ids\" takes 1 to {MAX_REACH_TARGETS} ids"
+        )));
+    }
+    let home = crate::session::config::effective_profile(&deps.profile);
+    let rows = &deps.session_service.instances;
+    let reach = reach_for(rows, &req.session_id).await;
+    let rows = rows.read().await;
+    let at_home = |id: &str| rows.iter().any(|i| i.id == id && i.source_profile == home);
+    let mut reachable = req.target_session_ids;
+    reachable.retain(|id| at_home(&req.session_id) && at_home(id) && reach.reaches(&rows, id));
+    serde_json::to_value(ReachCheckResponse { reachable })
+        .map_err(|e| DispatchError::internal(format!("reach response encode failed: {e}")))
+}
+
+const STATUS_LIST_API_VERSION: u32 = 75;
+
+/// `sessions.status.list`: the status the Daemon shows Clients, for every session of the
+/// host's profile. `at` shares its clock with `session.status.changed`, which is stamped
+/// after the row moved: a change stamped no later than `at` is in this reply.
+async fn sessions_status_list(deps: &SessionRpcDeps) -> Result<Value, DispatchError> {
+    let state = deps
+        .session_service
+        .native_state()
+        .map_err(|e| DispatchError::internal(e.to_string()))?;
+    let profile = crate::session::config::effective_profile(&deps.profile);
+    let instances = crate::server::acp_events::settled_instances(&state, &profile).await;
+    let at = crate::time::Timestamp::now();
+    let sessions: Vec<Value> = instances
+        .iter()
+        .filter(|i| i.effective_profile() == profile)
+        .map(|i| {
+            serde_json::json!({
+                "session_id": i.id,
+                "status": i.shown_status().wire_str(),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "at": at.to_rfc3339(), "sessions": sessions }))
 }
 
 /// Merge the static agent registry with the last advertised option catalog
@@ -1919,6 +1988,8 @@ mod tests {
             "sessions.turn.send",
             "sessions.message.send",
             "sessions.last_turn.get",
+            "sessions.reach.check",
+            "sessions.status.list",
         ] {
             let err = dispatch(&deps, &none, method, &serde_json::json!({}))
                 .await
@@ -1932,6 +2003,116 @@ mod tests {
             .await
             .expect_err("session.prompt must not grant sessions.create");
         assert_eq!(err.code, codes::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reach_check_names_only_what_the_caller_reaches() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let caps = ["runtime.worker", "session.read"];
+        crate::plugin::install_test_plugin("acme.watch", 75, &caps, r#"["node"]"#);
+        crate::plugin::install_test_plugin("acme.old", 74, &caps, r#"["node"]"#);
+        crate::plugin::reload_registry();
+        let rows = [
+            ("me", None, "test"),
+            ("child", Some("me"), "test"),
+            ("stranger", None, "test"),
+            ("away", Some("me"), "other"),
+        ]
+        .map(|(id, parent, profile)| {
+            let mut row = Instance::new(id, "/tmp");
+            row.id = id.into();
+            row.parent_session_id = parent.map(str::to_string);
+            row.source_profile = profile.into();
+            row
+        });
+        let (deps, _state, _dir) = test_deps(rows.into());
+        let check = |plugin: &str, caller: &str, targets: Vec<&str>| {
+            let ctx = ctx_as(plugin, &["session.read"]);
+            let deps = deps.clone();
+            let params = serde_json::json!({"session_id": caller, "target_session_ids": targets});
+            async move { dispatch(&deps, &ctx, "sessions.reach.check", &params).await }
+        };
+        let targets = vec!["child", "stranger", "missing", "away", "me"];
+        for (caller, expected) in [("me", &["child", "me"][..]), ("gone", &[]), ("away", &[])] {
+            let reply = check("acme.watch", caller, targets.clone()).await.unwrap();
+            assert_eq!(
+                reply,
+                serde_json::json!({ "reachable": expected }),
+                "{caller}"
+            );
+        }
+        for (count, accepted) in [(0, false), (50, true), (51, false)] {
+            let reply = check("acme.watch", "me", vec!["me"; count]).await;
+            assert_eq!(reply.is_ok(), accepted, "{count} targets");
+        }
+        let err = check("acme.old", "me", targets).await.unwrap_err();
+        assert_eq!(err.code, codes::METHOD_NOT_FOUND);
+    }
+
+    fn api_version_registry(api_version: u32) -> crate::plugin::TestRegistryGuard {
+        let manifest = aoe_plugin_api::PluginManifest::from_toml_str(&format!(
+            "id = \"cron\"\nname = \"Cron\"\nversion = \"1.0.0\"\napi_version = {api_version}\n"
+        ))
+        .unwrap();
+        crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }])
+    }
+
+    /// Right after a restart the stored status lags the log; the snapshot waits for the boot
+    /// seed and covers only the host's profile.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn status_list_reports_live_statuses_of_the_host_profile() {
+        let _registry = api_version_registry(75);
+        let mut own = structured("own");
+        own.source_profile = "test".to_string();
+        let mut other = structured("other");
+        other.source_profile = "elsewhere".to_string();
+        let (deps, state, _dir) = test_deps(vec![own, other]);
+        let prompt = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            prompt_id: None,
+            text: "go".into(),
+            attachments: Vec::new(),
+            synthesized: false,
+            origin_plugin: None,
+            origin_session: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
+        };
+        state.acp_event_store.record("own", 1, &prompt).unwrap();
+        let _seeding = crate::server::acp_events::seed_acp_statuses(state.clone()).await;
+
+        let ctx = ctx_with(&["session.read"]);
+        let reply = dispatch(&deps, &ctx, "sessions.status.list", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            reply["sessions"],
+            serde_json::json!([{ "session_id": "own", "status": "Running" }])
+        );
+        assert!(serde_json::from_value::<crate::time::Timestamp>(reply["at"].clone()).is_ok());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn status_list_needs_a_manifest_at_the_gate_version() {
+        let _registry = api_version_registry(74);
+        let (deps, _state, _dir) = test_deps(Vec::new());
+        let ctx = ctx_with(&["session.read"]);
+        let err = dispatch(&deps, &ctx, "sessions.status.list", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::METHOD_NOT_FOUND);
     }
 
     /// An unattended-classified mode needs the distinct session.unattended

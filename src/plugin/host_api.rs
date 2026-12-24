@@ -22,7 +22,7 @@ use crate::session::Storage;
 pub(crate) const EVENTS_DB: &str = "plugin_events.db";
 
 const CAP_WORKER: &str = "runtime.worker";
-pub(crate) const CAP_SESSION_READ: &str = "session.read";
+pub const CAP_SESSION_READ: &str = "session.read";
 const CAP_SESSION_WRITE: &str = "session.write";
 pub const CAP_NOTIFICATIONS: &str = "notifications";
 const CAP_COMPOSER_WRITE: &str = "composer.write";
@@ -324,7 +324,7 @@ impl DispatchError {
             data: None,
         }
     }
-    fn method_not_found(method: &str) -> Self {
+    pub fn method_not_found(method: &str) -> Self {
         Self {
             code: codes::METHOD_NOT_FOUND,
             message: format!("unknown method {method:?}"),
@@ -471,7 +471,7 @@ pub fn dispatch(
 
 /// The `api_version` of the plugin's manifest, which gates payload fields a
 /// worker may publish.
-fn plugin_api_version(ctx: &PluginRpcContext) -> u32 {
+pub fn plugin_api_version(ctx: &PluginRpcContext) -> u32 {
     crate::plugin::registry()
         .get(&ctx.plugin_id)
         .filter(|p| p.active())

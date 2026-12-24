@@ -45,7 +45,7 @@ fn add_project_keeps_local_dirty_checkout_diagnostics_multiline() {
         return;
     }
     let mut h = TuiTestHarness::new("add_project_dirty_diagnostic");
-    h.use_claude_agent();
+    h.use_codex_agent();
     let backend = h.home_path().join("backend");
     let frontend = h.home_path().join("frontend");
     init_repo(&backend);
@@ -54,7 +54,7 @@ fn add_project_keeps_local_dirty_checkout_diagnostics_multiline() {
         "add",
         backend.to_str().unwrap(),
         "--cmd",
-        "claude",
+        "codex",
         "-t",
         "Dirty",
     ]);
@@ -86,7 +86,7 @@ fn failed_worktree_checkout_releases_branch_and_restores_agent() {
         return;
     }
     let mut h = TuiTestHarness::new("add_project_checkout_failure");
-    h.use_claude_agent();
+    h.use_codex_agent();
     let backend = h.home_path().join("backend");
     let frontend = h.home_path().join("frontend");
     init_repo(&backend);
@@ -156,7 +156,7 @@ fn failed_worktree_checkout_releases_branch_and_restores_agent() {
 #[parallel]
 fn add_project_gates_an_existing_branch_behind_the_opt_in() {
     let mut h = TuiTestHarness::new("add_project_branch");
-    h.use_claude_agent();
+    h.use_codex_agent();
     let backend = h.home_path().join("backend");
     let frontend = h.home_path().join("frontend");
     init_repo(&backend);
@@ -168,7 +168,7 @@ fn add_project_gates_an_existing_branch_behind_the_opt_in() {
         "add",
         backend.to_str().unwrap(),
         "--cmd",
-        "claude",
+        "codex",
         "-t",
         "Branchy",
         "-w",
@@ -251,14 +251,14 @@ fn add_project_accepts_path_shaped_registry_names() {
         return;
     }
     let mut h = TuiTestHarness::new("add_project_path_shaped_names");
-    h.use_claude_agent();
+    h.use_codex_agent();
     let backend = h.home_path().join("backend");
     init_repo(&backend);
     h.run_cli_ok(&[
         "add",
         backend.to_str().unwrap(),
         "--cmd",
-        "claude",
+        "codex",
         "-t",
         "Registered",
     ]);
@@ -285,7 +285,7 @@ fn add_project_accepts_path_shaped_registry_names() {
 #[parallel]
 fn workspace_by_default_applies_on_the_daemon() {
     let mut h = TuiTestHarness::new("add_workspace_by_default");
-    h.use_claude_agent();
+    h.use_codex_agent();
     h.append_config("[worktree]\nworkspace_by_default = true");
     let repo = h.home_path().join("backend");
     init_repo(&repo);
@@ -294,7 +294,7 @@ fn workspace_by_default_applies_on_the_daemon() {
             "add",
             repo.to_str().unwrap(),
             "--cmd",
-            "claude",
+            "codex",
             "-t",
             title,
             "-w",
@@ -328,7 +328,7 @@ fn workspace_by_default_applies_on_the_daemon() {
         "add",
         repo.to_str().unwrap(),
         "--cmd",
-        "claude",
+        "codex",
         "-t",
         "Attached",
         "-w",

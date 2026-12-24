@@ -18,6 +18,34 @@ use crate::server::{login, session_service};
 
 pub(crate) const ACP_CHANNEL_CAPACITY: usize = 256;
 
+type ProfileRetirementLanes =
+    std::collections::HashMap<super::reload::ProfileIdentity, std::sync::Weak<RwLock<()>>>;
+
+pub(crate) struct BoundRetirementProfile {
+    pub(crate) storage: crate::session::Storage,
+    pub(crate) lane: Arc<RwLock<()>>,
+}
+
+pub(crate) struct WorkerProfileRetention {
+    _profile: tokio::sync::OwnedRwLockReadGuard<()>,
+    _aliased_store: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl BoundRetirementProfile {
+    pub(crate) fn retain_for_worker(&self, state: &AppState) -> Option<WorkerProfileRetention> {
+        let profile = self.lane.clone().try_read_owned().ok()?;
+        let aliased_store = if self.storage.has_data_file_aliases() {
+            Some(state.aliased_worker_stores.clone().try_read_owned().ok()?)
+        } else {
+            None
+        };
+        Some(WorkerProfileRetention {
+            _profile: profile,
+            _aliased_store: aliased_store,
+        })
+    }
+}
+
 /// Per-profile cleanup defaults with a refresh timestamp. Re-resolved from
 /// disk after `CLEANUP_DEFAULTS_TTL`.
 pub struct CleanupDefaultsCache {
@@ -160,6 +188,8 @@ pub struct AppState {
     pub cityhall_mode: bool,
     pub instances: Arc<RwLock<Vec<Instance>>>,
     pub(crate) profile_namespace: Arc<RwLock<()>>,
+    pub(crate) profile_retirements: std::sync::Mutex<ProfileRetirementLanes>,
+    pub(crate) aliased_worker_stores: Arc<RwLock<()>>,
     pub(crate) publication: Arc<RwLock<()>>,
     pub(crate) reload_lane: tokio::sync::Mutex<()>,
     /// Orders sidebar view commits without holding `publication` across the storage write.
@@ -449,6 +479,27 @@ pub(crate) fn hidden_in(inst: &Instance, profiles: &[crate::daemon::ProfileSnaps
 }
 
 impl AppState {
+    pub(crate) async fn bind_profile_for_retirement(
+        self: &Arc<Self>,
+        profile: String,
+    ) -> anyhow::Result<BoundRetirementProfile> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let storage = crate::session::Storage::open(&profile, state.file_watch.clone())?;
+            let identity = super::reload::ProfileIdentity::from_storage(&storage)?;
+            let mut lanes = state.profile_retirements.lock().unwrap();
+            lanes.retain(|_, lane| lane.strong_count() != 0);
+            let slot = lanes.entry(identity).or_default();
+            let lane = slot.upgrade().unwrap_or_else(|| {
+                let lane = Arc::new(RwLock::new(()));
+                *slot = Arc::downgrade(&lane);
+                lane
+            });
+            Ok(BoundRetirementProfile { storage, lane })
+        })
+        .await?
+    }
+
     /// Namespace exclusion must cover profile selection and configuration resolution.
     pub fn served_profile(&self) -> std::sync::RwLockReadGuard<'_, String> {
         self.profile
