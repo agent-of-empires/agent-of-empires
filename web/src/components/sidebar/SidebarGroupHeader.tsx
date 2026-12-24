@@ -22,6 +22,7 @@ import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMar
 import { useContextMenu } from "../useContextMenu";
 import { useLongPress } from "./useLongPress";
 import { GroupRenameField } from "./GroupRenameField";
+import { renameHandoff } from "./renameHandoff";
 import { FoldChevron, PlusIcon } from "../icons";
 import { COUNT_PILL, DISABLED_ICON_BUTTON } from "./styles";
 import { rowSessionCount, type SessionTest } from "./filterGroups";
@@ -57,10 +58,6 @@ interface Props {
   scope?: string;
 }
 
-// After a rename, focus goes to the header at the new path in the same Repository, once the refresh has removed the
-// one the rename started from.
-let handoff: { path: string; scope: string; from: HTMLElement } | null = null;
-
 export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props) {
   const { group, hasActiveChild, onClick, onNewSession, offline, dragHandle, rowsId } = props;
   const pluginAttention = usePluginAttention();
@@ -83,8 +80,9 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   // On each render of the group, so a header already at the new path can take focus as well as one the refresh mounts.
   const scope = props.scope ?? "";
   useEffect(() => {
+    const handoff = renameHandoff.current;
     if (!handoff || handoff.from.isConnected || handoff.path !== group.groupPath || handoff.scope !== scope) return;
-    handoff = null;
+    renameHandoff.current = null;
     if (!document.activeElement || document.activeElement === document.body) buttonRef.current?.focus();
   }, [group, scope]);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
@@ -148,7 +146,8 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           rowRef.current = el;
           dragHandle?.setActivatorNodeRef(el);
         }}
-        {...dragHandle?.listeners}
+        // The name field's presses are its own: dnd-kit starts on mousedown and touchstart, which it doesn't stop.
+        {...(renaming ? undefined : dragHandle?.listeners)}
       >
         {dot}
         <button
@@ -282,20 +281,21 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             path={group.groupPath}
             onRename={props.onRename}
             onSaving={(to) => {
-              if (buttonRef.current) handoff = { path: to, scope, from: buttonRef.current };
+              if (buttonRef.current) renameHandoff.current = { path: to, scope, from: buttonRef.current };
             }}
             onClose={(renamedTo) => {
               // Focus comes back only from the field, not from wherever the user went while it saved.
               const active = document.activeElement;
               const ours = !active || active === document.body || !!rowRef.current?.contains(active);
               // The slot is shared: another header's pending rename may hold it.
-              if (handoff?.from === buttonRef.current && (!ours || !renamedTo)) handoff = null;
+              const mine = renameHandoff.current?.from === buttonRef.current;
+              if (mine && (!ours || !renamedTo)) renameHandoff.current = null;
               // Shows the button again before handing it focus back.
               flushSync(() => setRenaming(false));
               if (ours) buttonRef.current?.focus();
             }}
             onLeave={() => {
-              if (handoff?.from === buttonRef.current) handoff = null;
+              if (renameHandoff.current?.from === buttonRef.current) renameHandoff.current = null;
               setRenaming(false);
             }}
           />

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePluginAttention, usePluginUiEntries } from "../lib/pluginUiContext";
 import { pluginSortSpecs } from "../lib/pluginUi";
 import type { ProjectInfo, RepoGroup, Workspace } from "../lib/types";
@@ -42,6 +42,7 @@ import {
 } from "./sidebar/filterGroups";
 import { FlatGroupList, NestedGroupList, type DragOptions, type ListContext } from "./sidebar/GroupLists";
 import { HiddenSection } from "./sidebar/HiddenSection";
+import { settleRenameHandoff } from "./sidebar/renameHandoff";
 import { SessionRow } from "./sidebar/SessionRow";
 import { SidebarSuggestions } from "./sidebar/SidebarSuggestions";
 import { SidebarToolbar } from "./sidebar/SidebarToolbar";
@@ -77,6 +78,8 @@ interface Props {
   nestedGroups: NestedSidebarGroup[];
   /** Each profile's topmost hidden Groups, which the Hidden section heads even without rows. */
   hiddenGroups: Record<string, string[]>;
+  /** Every stored Group path per profile, empty ones included (the Daemon's `group_order`). */
+  storedGroups?: Record<string, string[]>;
   /** Workspaces whose every session is trashed, computed by the parent from the unsliced list. */
   trashedWorkspaces?: Workspace[];
   /** Trashed sessions the daemon holds; the rows load on demand, so this keeps the Trash control visible before then. */
@@ -249,8 +252,13 @@ export function WorkspaceSidebar(props: Props) {
   }, [groups, nestedGroups]);
   const triage = useSidebarTriage(triageWorkspaces);
   const everySession = useMemo(() => triageWorkspaces.flatMap((ws) => ws.sessions), [triageWorkspaces]);
-  const { onGroupCreated, onGroupRenamed, hiddenGroups } = props;
-  const pathTaken = useMemo(() => groupPathTaken(everySession, hiddenGroups), [everySession, hiddenGroups]);
+  const { onGroupCreated, onGroupRenamed, storedGroups } = props;
+  const pathTaken = useMemo(() => groupPathTaken(everySession, storedGroups), [everySession, storedGroups]);
+  // A renamed Group the list doesn't show leaves focus to the filter that hid it, or the list's options.
+  useEffect(() => {
+    const at = (testId: string) => panelRef.current?.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+    settleRenameHandoff(() => at("sidebar-filter-menu") ?? at("sidebar-view-toggle"));
+  }, [everySession, panelRef]);
   // A partial rename's result, kept here because the header that started it can go with the refresh. Only renaming
   // the same Group again clears it; other renames and refusals leave it.
   const [renameNotice, setRenameNotice] = useState<{ text: string; from: string } | null>(null);

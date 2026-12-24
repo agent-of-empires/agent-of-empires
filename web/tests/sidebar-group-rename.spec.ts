@@ -96,3 +96,36 @@ test.describe("on a phone", () => {
     expect(renames).toEqual(RENAMED);
   });
 });
+
+test("a drag that starts in the name field moves no Group", async ({ page }) => {
+  const sessions = [
+    sessionResponse({ id: "plan", title: "Plan", project_path: "/repo/shop", group_path: "web" }),
+    sessionResponse({ id: "docs", title: "Docs", project_path: "/repo/shop", group_path: "api" }),
+  ];
+  await page.route(/\/api\/sessions(\?.*)?$/, (route) =>
+    route.fulfill({
+      headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+      json: { sessions, workspace_ordering: [], sidebar_view: { group_by: "group", sort: "custom" } },
+    }),
+  );
+  const reorders: string[] = [];
+  page.on("request", (r) => void (r.url().includes("/api/reorder") && reorders.push(r.method())));
+  await page.goto("/");
+  const headers = page.getByTestId("sidebar-group-header");
+  await expect(headers).toHaveCount(2);
+  const order = await headers.allTextContents();
+  const web = headers.filter({ hasText: "web" });
+  await web.click({ button: "right" });
+  await page.getByTestId("sidebar-group-context-menu-rename").click();
+  const field = page.getByRole("textbox", { name: "Group name" });
+  const from = (await field.boundingBox())!;
+  const to = (await headers.filter({ hasText: "api" }).boundingBox())!;
+  await page.mouse.move(from.x + 2, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x + 40, to.y + to.height / 2, { steps: 12 });
+  await page.mouse.up();
+  await expect(field).toBeFocused();
+  // A drag would have reordered the headers as it dropped.
+  expect((await headers.allTextContents()).map((t) => t.includes("api"))).toEqual(order.map((t) => t.includes("api")));
+  expect(reorders).toEqual([]);
+});

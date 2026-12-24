@@ -479,14 +479,16 @@ describe("Rename group", () => {
   const PART = "web was renamed to app only in part. Renamed in the default profile.";
   const UNSURE = "Couldn't confirm the rename in the mid profile; check its Groups there.";
   const LEFT = "Not tried in the zed profile. Rename web again to finish.";
-  it.each<[string, number[], string | null, string | null]>([
+  it.each<[string, number[], string | null, string | null, boolean?]>([
     ["a later profile refusing", [204, 409], "web", `${PART} Not renamed in the mid profile: ${TAKEN} ${LEFT}`],
     ["a 500 after the move", [204, 500, 204], "app", null],
+    // Trash loaded: only a read of every state lists it.
+    ["a 500 after the move of a trashed Session", [204, 500, 204], "app", null, true],
     // The list may have been published before the write committed.
     ["a 500 with the old paths still listed", [204, 500], "web", `${PART} ${UNSURE} ${LEFT}`],
     ["a 500 with the Sessions elsewhere", [204, 500], "other", `${PART} ${UNSURE} ${LEFT}`],
     ["a 500 and no list in time", [204, 500], null, `${PART} ${UNSURE} ${LEFT}`],
-  ])("reports %s in the sidebar, by the Sessions' paths", async (_n, statuses, midNow, said) => {
+  ])("reports %s in the sidebar, by the Sessions' paths", async (_n, statuses, midNow, said, trashed) => {
     const deadline = new AbortController();
     const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
     onTestFinished(() => timeout.mockRestore());
@@ -500,9 +502,12 @@ describe("Rename group", () => {
       if (!listing(url)) return answer(url, init);
       if (midNow === null) return stall(init?.signal);
       const paths: Record<string, string> = { default: "app", mid: midNow, zed: "web" };
-      const now = Object.entries(paths).map(([p, g]) => ws(p, { group_path: g, profile: p }));
+      const gone = trashed ? { trashed_at: "2026-01-01T00:00:00Z" } : {};
+      const now = Object.entries(paths).map(([p, g]) => ws(p, { group_path: g, profile: p, ...(p === "mid" && gone) }));
+      const listed = (x: { trashed_at?: string | null }) => !x.trashed_at || String(url).includes("state=all");
       const headers = { "aoe-runtime-epoch": "boot", "aoe-runtime-revision": "2" };
-      return Response.json({ sessions: now.flatMap((w) => w.sessions), workspace_ordering: [] }, { headers });
+      const sessions = now.flatMap((w) => w.sessions).filter(listed);
+      return Response.json({ sessions, workspace_ordering: [] }, { headers });
     });
     renderSidebar(["default", "mid", "zed"].map((profile) => ws(profile, { group_path: "web", profile })));
     const field = openRename("web");
@@ -613,9 +618,28 @@ describe("Rename group", () => {
     await waitFor(() => expect(document.activeElement).toBe(renamed));
   });
 
-  it("refuses a name an empty hidden Group has in a later profile, before sending anything", async () => {
+  it("gives focus to the filter menu when the renamed Group's header is filtered out", async () => {
+    const before = [ws("a", { group_path: "web" })];
+    const { rerender } = render(sidebar(before, sidebarProps(before)));
+    toggleFilter();
+    const filter = screen.getByTestId("sidebar-filter-input");
+    // The bar focuses its field a frame after opening; the rename starts from there.
+    await waitFor(() => expect(document.activeElement).toBe(filter));
+    fireEvent.change(filter, { target: { value: "web" } });
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
+    const after = [ws("a", { group_path: "app" })];
+    rerender(sidebar(after, sidebarProps(after)));
+    expect(screen.queryAllByTestId("sidebar-group-header")).toHaveLength(0);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-filter-menu")));
+  });
+
+  it("refuses a name an empty stored Group has in a later profile, before sending anything", async () => {
     const workspaces = [ws("a", { group_path: "web" }), ws("b", { group_path: "web", profile: "work" })];
-    renderSidebar(workspaces, { hiddenGroups: { work: ["app"] } });
+    // Not hidden, and with no Sessions: only the Daemon's stored Groups know it.
+    renderSidebar(workspaces, { storedGroups: { default: ["web"], work: ["web", "app"] } });
     const field = openRename("web");
     fireEvent.change(field, { target: { value: "app" } });
     fireEvent.keyDown(field, { key: "Enter" });
