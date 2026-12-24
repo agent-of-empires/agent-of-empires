@@ -178,8 +178,10 @@ test("reload restores the editable draft and requires a new Send", async ({ page
     release.resolve();
   }
   await cleared.promise;
+  const send = page.getByRole("button", { name: "Send message", exact: true });
+  await expect(send).toBeEnabled();
   expect(mock.promptBodies).toEqual([]);
-  await composer.press("Enter");
+  await send.click();
   await expect
     .poll(() => mock.promptBodies)
     .toMatchObject([{ text: "recover me", attachments: [{ name: "notes.txt", data: bytes.toString("base64") }] }]);

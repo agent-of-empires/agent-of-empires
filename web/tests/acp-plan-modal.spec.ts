@@ -6,6 +6,7 @@ import { test, expect, pressShortcut } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 import { copiedBy } from "./helpers/clipboard";
 import { mockSessionsList } from "./helpers/sessions";
+import type { Approval } from "../src/lib/acpTypes";
 
 const TITLE = "plan-modal";
 const PLAN = `# Plan\n\nRead [PLAN.md](/tmp/${TITLE}/PLAN.md) first.\n\n- step one\n- step two`;
@@ -20,7 +21,11 @@ const approval = {
     started_at: new Date().toISOString(),
   },
   destructive: false,
-  options: [],
+  options: [
+    { option_id: "allow", name: "Allow", kind: "allow_once" },
+    { option_id: "always", name: "Always", kind: "allow_always" },
+    { option_id: "deny", name: "Deny", kind: "reject_once" },
+  ] satisfies Approval["options"],
   choice: false,
   plan: PLAN,
   requested_at: new Date().toISOString(),
