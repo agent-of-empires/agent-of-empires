@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listSessionDir, type DirEntry, type DirListing } from "../../lib/api";
 import { isWithin } from "../../lib/treePath";
 
-type Folder = DirListing | "loading" | "error";
+/** A listing with the time its request started. */
+type Folder = (DirListing & { at: number }) | "loading" | "error";
 
 export interface TreeRow {
   path: string;
@@ -38,9 +39,10 @@ export function useFileTree(sessionId: string) {
     (path: string) => {
       const seq = ++lastRequest.current;
       requests.current.set(path, seq);
+      const at = Date.now();
       void listSessionDir(sessionId, path).then((listing) => {
         if (requests.current.get(path) !== seq) return;
-        setFolders((prev) => new Map(prev).set(path, listing ?? "error"));
+        setFolders((prev) => new Map(prev).set(path, listing ? { ...listing, at } : "error"));
       });
     },
     [sessionId],
@@ -158,6 +160,15 @@ export function useFileTree(sessionId: string) {
     [folders],
   );
 
+  /** Whether `dir` was listed in full from `time` on, so it answers for its entries over an older index. */
+  const listedSince = useCallback(
+    (dir: string, time: number) => {
+      const folder = folders.get(dir);
+      return typeof folder === "object" && !folder.truncated && folder.at >= time;
+    },
+    [folders],
+  );
+
   const root = folders.get("");
   return {
     /** Some loaded folder lists only its first entries, so the filter may miss a name. */
@@ -165,6 +176,7 @@ export function useFileTree(sessionId: string) {
     root: root === undefined ? "loading" : typeof root === "object" ? "ready" : root,
     rows,
     loaded,
+    listedSince,
     status,
     setOpen,
     reveal,

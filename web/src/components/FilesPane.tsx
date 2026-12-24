@@ -85,7 +85,8 @@ function ProjectTree({
 }: Props & { sessionId: string }) {
   const { settings } = useWebSettings();
   const canEdit = settings.fileEditing && !readOnly;
-  const { root, rows, loaded, truncated, status, setOpen, reveal, load, refresh, relocate } = useFileTree(sessionId);
+  const { root, rows, loaded, listedSince, truncated, status, setOpen, reveal, load, refresh, relocate } =
+    useFileTree(sessionId);
   // Unopened folders are searched through the project index, which skips hidden and ignored files.
   const index = useFilesIndex(sessionId);
   const [filter, setFilterState] = useState(() => filterBySession.get(sessionId) ?? "");
@@ -136,12 +137,13 @@ function ProjectTree({
     return [
       ...loaded,
       ...index.files
-        .filter((path) => !known.has(path))
+        // A folder listed in full since the index answers for it: the agent may have moved a file out.
+        .filter((path) => !known.has(path) && !listedSince(parentOf(path), index.at))
         .map((path) => ({ path, kind: "file" as const, unlisted: true })),
     ]
       .filter((entry) => entry.path.toLowerCase().includes(query))
       .map((entry) => ({ ...entry, name: entry.path, depth: 0, expanded: false }));
-  }, [query, loaded, index.files]);
+  }, [query, loaded, listedSince, index.files, index.at]);
   const shown = query ? matches.slice(0, MAX_MATCHES) : rows;
 
   const fail = (action: string, error?: string) =>

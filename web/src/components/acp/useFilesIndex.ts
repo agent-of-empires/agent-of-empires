@@ -28,6 +28,8 @@ export function useFilesIndex(sessionId: string): {
   files: string[];
   /** The Daemon listed only the first files. */
   truncated: boolean;
+  /** When the last list arrived. */
+  at: number;
   loading: boolean;
   /** The last fetch failed, as opposed to an empty list. */
   error: boolean;
@@ -35,6 +37,7 @@ export function useFilesIndex(sessionId: string): {
 } {
   const [files, setFiles] = useState<string[]>([]);
   const [truncated, setTruncated] = useState(false);
+  const [at, setAt] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -58,6 +61,7 @@ export function useFilesIndex(sessionId: string): {
         if (cancelled) return;
         setFiles(data.files ?? []);
         setTruncated(!!data.truncated);
+        setAt(Date.now());
         setError(false);
       })
       .catch(() => {
@@ -73,5 +77,8 @@ export function useFilesIndex(sessionId: string): {
       cancelled = true;
     };
   }, [sessionId, attempt]);
-  return useMemo(() => ({ files, truncated, loading, error, reload }), [files, truncated, loading, error, reload]);
+  return useMemo(
+    () => ({ files, truncated, at, loading, error, reload }),
+    [files, truncated, at, loading, error, reload],
+  );
 }

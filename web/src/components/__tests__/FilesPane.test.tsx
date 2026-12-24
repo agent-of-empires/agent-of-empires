@@ -53,8 +53,10 @@ describe("FilesPane", () => {
     expect(api.listSessionDir).toHaveBeenCalledWith("s1", "src");
     expect(onOpenFile).toHaveBeenCalledWith("src/main.rs");
 
-    // The filter also finds files in folders not opened yet, and ones added to a folder opened and closed before.
+    // The filter also finds files in folders not opened yet, and, once Refresh reloads the index, ones added to a
+    // folder opened and closed before.
     fireEvent.click(screen.getByRole("button", { name: "src" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
     expect(await screen.findByRole("button", { name: "docs/guide.md" })).toBeTruthy();
     fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "new" } });
@@ -163,6 +165,22 @@ describe("FilesPane", () => {
     // An absolute path's first folder is not the tree's entry of that name.
     expect(getFileDraft(outside)).toBeDefined();
     setFileDraft(outside, null);
+  });
+
+  it("drops an index match that a folder listed after the index no longer has", async () => {
+    indexed = ["src/old.rs", "docs/guide.md"];
+    render(<FilesPane sessionId="s15" onOpenFile={vi.fn()} />);
+    const filter = await screen.findByRole("textbox", { name: "Filter files" });
+    fireEvent.change(filter, { target: { value: "old" } });
+    // Before `src` is listed, only the index knows it.
+    await screen.findByRole("button", { name: "src/old.rs" });
+
+    // The agent deleted it since: the newer listing of `src` answers for that folder.
+    fireEvent.change(filter, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    await screen.findByRole("button", { name: "main.rs" });
+    fireEvent.change(filter, { target: { value: "old" } });
+    expect(screen.getByText("No matching files")).toBeTruthy();
   });
 
   it("never changes a file found only through the project index", async () => {
