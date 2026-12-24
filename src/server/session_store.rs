@@ -370,6 +370,11 @@ impl NativeSessionStore {
         ensure_healthy(&self.state)?;
         let unavailable = |error: anyhow::Error| {
             tracing::warn!(target: "server.session_store", source = self.storage.profile(), target = target.storage.profile(), %error, "profile move unavailable");
+            if profile_vanished(self.storage.profile())
+                || profile_vanished(target.storage.profile())
+            {
+                return error.context(NativeStoreUnavailable);
+            }
             *self.state.canonical_health.blocking_write() = error
                 .downcast_ref::<super::reload::ReloadFailure>()
                 .map(|failure| failure.health.clone())
@@ -1073,6 +1078,12 @@ fn mark_failure_for(
     }
 }
 
+/// A profile renamed or deleted since a caller read its name. Opening it is that stale caller's
+/// refusal, not a data failure, so health stays as the rename or delete left it.
+fn profile_vanished(profile: &str) -> bool {
+    crate::session::get_profile_dir_path(profile).is_ok_and(|dir| !dir.exists())
+}
+
 fn mark_profile_failure(
     state: &AppState,
     profile: &str,
@@ -1080,6 +1091,9 @@ fn mark_profile_failure(
     _publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
 ) {
     tracing::warn!(target: "server.session_store", profile, %error, "session store unavailable");
+    if profile_vanished(profile) {
+        return;
+    }
     *state.canonical_health.blocking_write() = crate::daemon::RuntimeHealth::Degraded {
         code: crate::daemon::ReloadFailureCode::ProfileData,
         profiles: vec![profile.to_owned()],
