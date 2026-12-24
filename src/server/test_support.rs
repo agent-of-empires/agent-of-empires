@@ -704,6 +704,33 @@ pub(crate) async fn refused_clear_for_test(
     (state, id, failing)
 }
 
+/// A pending fork in `profile` whose clear the store refused while health was degraded, kept
+/// off disk; health is healthy again on return.
+#[cfg(test)]
+pub(crate) async fn refused_fork_clear_in_for_test(profile: &str) -> (Arc<AppState>, String) {
+    let mut row = Instance::new("fork", "/tmp");
+    row.view = crate::session::View::Structured;
+    row.source_profile = profile.into();
+    row.acp_session_id = Some("old".into());
+    row.fork_pending = Some("parent".into());
+    let (id, generation) = (row.id.clone(), row.lifecycle_generation);
+    let state = build_native_test_app_state(vec![row]).await;
+    *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+        code: crate::daemon::ReloadFailureCode::ProfileData,
+        profiles: vec![profile.into()],
+    };
+    let (owner, wanted, profile) = (state.clone(), id.clone(), profile.to_owned());
+    let refused = tokio::task::spawn_blocking(move || {
+        let cleared = Some(crate::server::acp_events::AcpSessionChange::Cleared);
+        crate::server::acp_events::persist_or_keep(&owner, profile, &wanted, generation, cleared)
+    })
+    .await
+    .unwrap();
+    assert!(refused.is_err());
+    *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+    (state, id)
+}
+
 /// Fail writes to this profile's sessions file while retaining readable rows.
 #[cfg(test)]
 pub(crate) fn fail_session_writes_for_test(profile: &str) -> impl Drop {

@@ -181,6 +181,46 @@ fn stored_fork_row(profile: &str, id: &str) -> anyhow::Result<Option<crate::sess
     Ok(rows.into_iter().find(|row| row.id == id))
 }
 
+/// The pending fork's `(from, roster)` as stored in `profile`, or `Err` to retry. A kept clear
+/// still off disk would leave a dropped roster there, so it lands first; under the profile
+/// namespace, a rename can neither rebind it mid-flush nor move the row out of `profile`.
+async fn pending_fork_roster(
+    state: &Arc<AppState>,
+    id: &str,
+    profile: &str,
+) -> Result<Option<(String, Vec<crate::acp::state::SubagentRecord>)>, ()> {
+    let _namespace = state.profile_namespace.read().await;
+    let lock = state.instance_lock(id).await;
+    let _guard = lock.lock().await;
+    let moved = !state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|row| row.id == id && row.source_profile == profile);
+    if moved || !crate::server::acp_events::flush_unstored_session_changes(state, id).await {
+        return Err(());
+    }
+    let (profile, wanted) = (profile.to_owned(), id.to_owned());
+    match tokio::task::spawn_blocking(move || stored_fork_row(&profile, &wanted)).await {
+        Ok(Ok(row)) => Ok(row.and_then(|row| {
+            let from = row.fork_pending?;
+            if row.fork_children.is_none() {
+                tracing::warn!(target: "acp.supervisor", session = %id, "pending fork has no recorded roster; attaching with none");
+            }
+            Some((from, row.fork_children.unwrap_or_default()))
+        })),
+        Ok(Err(error)) => {
+            tracing::warn!(target: "acp.supervisor", session = %id, "could not read the fork's roster; not attaching: {error:#}");
+            Err(())
+        }
+        Err(error) => {
+            tracing::warn!(target: "acp.supervisor", session = %id, "could not read the fork's roster; not attaching: {error}");
+            Err(())
+        }
+    }
+}
+
 pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> ResumeOutcome {
     let id = target.id.clone();
     let in_flight_turn = target.in_flight_turn;
@@ -251,43 +291,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 };
                 // The launch records the fork's roster on disk, which the cache may not hold yet.
                 let fork = if fork_pending {
-                    // A kept clear still off disk would leave a dropped roster there. A profile
-                    // rename must not rebind it mid-flush or move the row from the snapshot.
-                    let _namespace = state.profile_namespace.read().await;
-                    let lock = state.instance_lock(&id).await;
-                    let _guard = lock.lock().await;
-                    let moved = !state
-                        .instances
-                        .read()
-                        .await
-                        .iter()
-                        .any(|row| row.id == id && row.source_profile == target.source_profile);
-                    if moved
-                        || !crate::server::acp_events::flush_unstored_session_changes(&state, &id)
-                            .await
-                    {
-                        return ResumeOutcome::Retry;
-                    }
-                    let (profile, wanted) = (target.source_profile.clone(), id.clone());
-                    let row =
-                        tokio::task::spawn_blocking(move || stored_fork_row(&profile, &wanted))
-                            .await;
-                    match row {
-                        Ok(Ok(row)) => row.and_then(|row| {
-                            let from = row.fork_pending?;
-                            if row.fork_children.is_none() {
-                                tracing::warn!(target: "acp.supervisor", session = %id, "pending fork has no recorded roster; attaching with none");
-                            }
-                            Some((from, row.fork_children.unwrap_or_default()))
-                        }),
-                        Ok(Err(error)) => {
-                            tracing::warn!(target: "acp.supervisor", session = %id, "could not read the fork's roster; not attaching: {error:#}");
-                            return ResumeOutcome::Retry;
-                        }
-                        Err(error) => {
-                            tracing::warn!(target: "acp.supervisor", session = %id, "could not read the fork's roster; not attaching: {error}");
-                            return ResumeOutcome::Retry;
-                        }
+                    match pending_fork_roster(&state, &id, &target.source_profile).await {
+                        Ok(fork) => fork,
+                        Err(()) => return ResumeOutcome::Retry,
                     }
                 } else {
                     None
@@ -851,6 +857,62 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
 mod tests {
     use super::super::test_fixtures::{structured_instance, test_state};
     use super::*;
+
+    /// A kept clear the roster read flushes lands before a profile rename moves its row, so the
+    /// moved row holds neither the cleared id nor the pending fork.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn a_fork_roster_flush_lands_before_a_profile_rename() {
+        use axum::response::IntoResponse;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id) = crate::server::test_support::refused_fork_clear_in_for_test("work").await;
+        let gate = crate::server::acp_events::kept_change_gate_for_test(&id);
+        let (reader, wanted) = (state.clone(), id.clone());
+        let roster =
+            tokio::spawn(async move { pending_fork_roster(&reader, &wanted, "work").await });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let arrived = tokio::time::timeout_at(deadline, gate.arrived).await;
+        arrived.expect("the flush reached its write").unwrap();
+        assert!(
+            state.profile_namespace.try_write().is_err(),
+            "a rename can rebind the clear mid-flush"
+        );
+
+        let body = crate::daemon::RenameProfileBody {
+            new_name: "renamed".into(),
+        };
+        let path = axum::extract::Path("work".to_owned());
+        let state_arg = axum::extract::State(state.clone());
+        let rename = tokio::spawn(async move {
+            crate::server::api::rename_profile(state_arg, path, Ok(axum::Json(body)))
+                .await
+                .into_response()
+        });
+        while state.profile_namespace.try_read().is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the rename never queued"
+            );
+            tokio::task::yield_now().await;
+        }
+        gate.release.send(()).unwrap();
+        let read = tokio::time::timeout_at(deadline, roster).await;
+        let read = read.expect("the roster read ended").unwrap();
+        assert!(
+            matches!(read, Ok(None)),
+            "the cleared row still had a pending fork"
+        );
+        let renamed = tokio::time::timeout_at(deadline, rename).await;
+        assert!(renamed
+            .expect("the rename ended")
+            .unwrap()
+            .status()
+            .is_success());
+        let disk = crate::server::test_support::load_instances_from_disk_for_test("renamed");
+        assert_eq!(disk[0].acp_session_id, None);
+        assert!(disk[0].fork_pending.is_none());
+        assert!(state.unstored_session_changes.lock().unwrap().is_empty());
+    }
 
     /// An unreadable neighbouring row fails a pending fork's roster read, which the
     /// adoption retries, and the row is not quarantined.

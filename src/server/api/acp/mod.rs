@@ -1168,10 +1168,10 @@ mod tests {
                         crate::server::acp_reconciler::seed_in_flight_status(&state, &id).await;
                     } else {
                         crate::server::acp_events::recover_structured_unread_after_lag(
+                            &state.profile_namespace,
                             &state.instances,
                             &state.session_service,
                             &state.instance_locks,
-                            crate::file_watch::FileWatchService::noop(),
                             &state.status_tx,
                             &state.retry_starting,
                             &state.boot_seeds,
