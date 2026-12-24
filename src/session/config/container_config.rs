@@ -2955,70 +2955,40 @@ impl<'a> ContainerAgentSelection<'a> {
     }
 }
 
-/// What a container takes from its agent's providers, as [`build_container_config`] creates
-/// it.
+/// What a container takes from its agent's providers, before [`build_container_config`] adds
+/// its own entries; [`ProviderInputs::binding`] reads the result.
 struct ProviderInputs {
     /// The common environment with the provider's routing flags and forwards merged in.
     environment: Vec<EnvEntry>,
-    /// The provider's mounts that no `extra_volumes` entry shadows.
+    /// The common environment alone.
+    common: Vec<EnvEntry>,
     mounts: Vec<VolumeMount>,
-    binding: crate::containers::container_interface::ProviderBinding,
+    declared: String,
+    switch: bool,
 }
 
-/// The provider binding [`build_container_config`] gives a container of `agent_selection`.
-pub(crate) fn container_provider_binding(
-    agent_selection: &ContainerAgentSelection<'_>,
-    sandbox_info: &SandboxInfo,
-    launch_config: &crate::session::LaunchConfig,
-) -> Result<crate::containers::container_interface::ProviderBinding> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?;
-    Ok(agent_selection
-        .provider_inputs(
-            launch_config.sandbox(),
-            sandbox_info,
-            &launch_config.profile.session,
-            &home,
-        )
-        .binding)
+/// Last writer wins per container path, so `extra_volumes` override automatic mounts.
+fn dedup_mounts(volumes: impl DoubleEndedIterator<Item = VolumeMount>) -> Vec<VolumeMount> {
+    let mut seen = std::collections::HashSet::new();
+    let mut deduped: Vec<_> = volumes
+        .rev()
+        .filter(|volume| seen.insert(volume.container_path.clone()))
+        .collect();
+    deduped.reverse();
+    deduped
 }
 
-/// The environment and provider mounts a container gets, and its provider binding: the
-/// label is `{declared}.{applied}`, each `none` when empty, so two providers that apply the
-/// same thing share an applied digest.
-///
-/// - `applied` digests what the provider changes in the container created from these inputs,
-///   comparing what each key delivers: an environment entry counts when the common
-///   environment alone delivers another value or none for its key, whether either is
-///   inherited or literal, and enters the label by key name (with its value only for routing
-///   flags the plugin declares); a mount counts when no `extra_volumes` entry replaces it,
-///   by the canonical host file it binds, its container path and read-only flag, so
-///   declarations that reach the same file through another variable or the fallback agree.
-///   A container holding the applied digest a build gets now is always reused, on a switch
-///   too.
-/// - `declared` digests the selection policy: the picked provider's grants, else every
-///   activation rule in declared order with the grants it selects (`active_when` key names,
-///   forwarded names, mounts). A launch of the same agent also reuses a container with the
-///   declared digest a build gets now, so a daemon restarted under another environment keeps
-///   it while a changed rule, order or grant falls back to the applied comparison. A
-///   `switch` to another agent accepts no declared digest.
-///
-/// The label holds digests only: no host value or path appears in it in plain text. The
-/// applied digest hashes each mount's resolved source, which `docker inspect` shows anyway;
-/// inherited values are compared in memory and enter only by key name. Other inputs and
-/// what compares them for reuse:
-///
-/// | Input | Compared by |
-/// |---|---|
-/// | common environment, `extra_env`, before-start values | this label, only where a provider key collides |
-/// | `extra_volumes` | this label, only where one replaces a provider mount |
-/// | the host file a provider mount resolves to | this label, by its canonical path, hashed |
-/// | forwarded and inherited host values | in memory against the common environment; the label holds the key |
-/// | grant (the profile-resolved agent), pick, activation rules, runtime read-only support | this label |
-/// | AoE-managed variables the build adds later | never override a provider entry: the first entry of a key wins |
-/// | AoE-managed mounts the build adds later | not compared; a provider mount they replace still counts |
-/// | agent tool, sandbox store generation, shared credential mounts | their own labels |
-/// | workspace mount | the project check before a launch |
-/// | image and other `extra_volumes` | not compared; a running container is always reused |
+/// First entry per key wins, as the runtime and every reader take it.
+fn dedup_env(entries: impl IntoIterator<Item = EnvEntry>) -> Vec<EnvEntry> {
+    let mut seen = std::collections::HashSet::new();
+    entries
+        .into_iter()
+        .filter(|entry| seen.insert(entry.key().to_string()))
+        .collect()
+}
+
+/// The environment and provider mounts a container gets before the build adds its own.
+/// [`ProviderInputs::binding`] states the binding rule.
 fn resolve_provider_inputs(
     providers: &[aoe_plugin_api::agent_integration::AgentProvider],
     sandbox_config: &super::SandboxConfig,
@@ -3026,57 +2996,133 @@ fn resolve_provider_inputs(
     switch: bool,
     home: &Path,
 ) -> ProviderInputs {
-    use std::collections::{BTreeMap, BTreeSet};
     let pick = sandbox_info.provider.as_deref();
     let effective = crate::session::environment::effective_provider(providers, pick);
-    let environment = collect_environment(sandbox_config, sandbox_info, providers);
-    let common = collect_environment(sandbox_config, sandbox_info, &[]);
-    // An entry counts by the value it delivers, inherited or literal alike.
-    let delivered: BTreeMap<_, _> = common.iter().map(|e| (e.key(), e.value())).collect();
-    let applied_env: BTreeMap<_, _> = environment
-        .iter()
-        .filter(|entry| delivered.get(entry.key()) != Some(&entry.value()))
-        .map(|entry| match entry {
-            EnvEntry::Literal { key, value } => (key, Some(value)),
-            EnvEntry::Inherit { key, .. } => (key, None),
-        })
-        .collect();
-    let shadowed: BTreeSet<_> = sandbox_config
-        .extra_volumes
-        .iter()
-        .filter_map(|entry| parse_extra_volume(entry))
-        .map(|volume| volume.container_path)
-        .collect();
-    let mounts: Vec<_> = provider_mounts(
+    let mounts = provider_mounts(
         effective.map(|(provider, _)| provider),
         home,
         crate::containers::get_container_runtime().supports_read_only_volumes(),
     )
     .into_iter()
     .map(|(_, volume)| volume)
-    .filter(|volume| !shadowed.contains(&volume.container_path))
     .collect();
-    // A mount counts by the file the runtime binds, however the declaration reaches it.
-    let applied_mounts: BTreeSet<_> = mounts
-        .iter()
-        .map(|v| {
+    ProviderInputs {
+        environment: collect_environment(sandbox_config, sandbox_info, providers),
+        common: collect_environment(sandbox_config, sandbox_info, &[]),
+        mounts,
+        declared: declared_digest(providers, pick),
+        switch,
+    }
+}
+
+impl ProviderInputs {
+    /// The binding of a container created from `volumes` and `environment`, the build's
+    /// final lists before deduplication: `volumes[provider_mounts]` are [`Self::mounts`] and
+    /// `environment` starts with [`Self::environment`]. The label is
+    /// `{declared}.{applied}.{keys}`, each `none` when empty.
+    ///
+    /// The binding is derived from the final deduplicated creation inputs: the build's lists
+    /// deduplicated by [`dedup_mounts`] and [`dedup_env`], against the same lists built
+    /// without the provider. What differs is what the provider applies.
+    ///
+    /// - `applied` digests those differences: a variable by key name, with its value only
+    ///   for routing flags the plugin declares; a mount by the canonical host file it binds,
+    ///   its container path and read-only flag, so declarations that reach the same file
+    ///   through another variable or the fallback agree. A provider mount a later mount at
+    ///   its container path replaces, or a variable the build delivers the same without the
+    ///   provider, applies nothing. A container holding the applied digest a build gets now
+    ///   is always reused, on a switch too.
+    /// - `keys` digests the same with variable names only. A container with these keys and
+    ///   another applied digest (a literal routing flag where this build forwards the same
+    ///   host value, or the reverse) is reused when its environment, read from the runtime
+    ///   and compared in memory, holds every value this build delivers for those keys.
+    /// - `declared` digests the selection policy: the picked provider's grants, else every
+    ///   activation rule in declared order with the grants it selects (`active_when` key
+    ///   names, forwarded names, mounts). A launch of the same agent also reuses a container
+    ///   with the declared digest a build gets now, so a daemon restarted under another
+    ///   environment keeps it while a changed rule, order or grant falls back to the applied
+    ///   comparison. A `switch` to another agent accepts no declared digest.
+    ///
+    /// The label holds digests only: no host value or path appears in it in plain text. The
+    /// applied digest hashes each mount's resolved source, which `docker inspect` shows
+    /// anyway; forwarded and inherited values never enter it. What compares each input:
+    ///
+    /// | Input | Compared by |
+    /// |---|---|
+    /// | common environment, `extra_env`, before-start values, AoE-managed variables | this label, where a provider key collides |
+    /// | `extra_volumes` and AoE-managed mounts | this label, where one replaces a provider mount |
+    /// | the host file a provider mount resolves to | this label, by its canonical path, hashed |
+    /// | forwarded and inherited host values | in memory; the label holds the key |
+    /// | grant (the profile-resolved agent), pick, activation rules, runtime read-only support | this label |
+    /// | agent tool, sandbox store generation, shared credential mounts | their own labels |
+    /// | workspace mount | the project check before a launch |
+    /// | image and other mounts | not compared; a running container is always reused |
+    fn binding(
+        &self,
+        volumes: &[VolumeMount],
+        provider_mounts: std::ops::Range<usize>,
+        environment: &[EnvEntry],
+    ) -> crate::containers::container_interface::ProviderBinding {
+        use std::collections::{BTreeMap, BTreeSet};
+        let canonical = |v: &VolumeMount| {
             let source = std::fs::canonicalize(&v.host_path).map_or_else(
                 |_| v.host_path.clone(),
                 |p| p.to_string_lossy().into_owned(),
             );
-            (source, &v.container_path, v.read_only)
-        })
+            (source, v.container_path.clone(), v.read_only)
+        };
+        let without: BTreeSet<_> = dedup_mounts(
+            volumes[..provider_mounts.start]
+                .iter()
+                .chain(&volumes[provider_mounts.end..])
+                .cloned(),
+        )
+        .iter()
+        .map(canonical)
         .collect();
-    let applied = if applied_env.is_empty() && applied_mounts.is_empty() {
-        "none".to_string()
-    } else {
-        grants_digest(&(applied_env, applied_mounts))
-    };
-    let binding = provider_binding(providers, pick, switch, &applied);
-    ProviderInputs {
-        environment,
-        mounts,
-        binding,
+        // A mount counts by the file the runtime binds, however the declaration reaches it.
+        let applied_mounts: BTreeSet<_> = dedup_mounts(volumes.iter().cloned())
+            .iter()
+            .map(canonical)
+            .filter(|mount| !without.contains(mount))
+            .collect();
+        let added = &environment[self.environment.len()..];
+        let common = dedup_env(self.common.iter().chain(added).cloned());
+        let delivered: BTreeMap<_, _> = common.iter().map(|e| (e.key(), e.value())).collect();
+        let applied_env: Vec<_> = dedup_env(environment.iter().cloned())
+            .into_iter()
+            .filter(|entry| delivered.get(entry.key()) != Some(&entry.value()))
+            .collect();
+        let digest = |env: &BTreeMap<&str, Option<&str>>| {
+            if env.is_empty() && applied_mounts.is_empty() {
+                "none".to_string()
+            } else {
+                grants_digest(&(env, &applied_mounts))
+            }
+        };
+        let by_value: BTreeMap<_, _> = applied_env
+            .iter()
+            .map(|entry| match entry {
+                EnvEntry::Literal { key, value } => (key.as_str(), Some(value.as_str())),
+                EnvEntry::Inherit { key, .. } => (key.as_str(), None),
+            })
+            .collect();
+        let by_key: BTreeMap<_, _> = by_value.keys().map(|key| (*key, None)).collect();
+        crate::containers::container_interface::ProviderBinding {
+            label: format!(
+                "{}.{}.{}",
+                self.declared,
+                digest(&by_value),
+                digest(&by_key)
+            ),
+            accepted: (!self.switch).then(|| self.declared.clone()),
+            delivered: crate::containers::container_interface::DeliveredEnv(
+                applied_env
+                    .iter()
+                    .map(|e| (e.key().to_string(), e.value().to_string()))
+                    .collect(),
+            ),
+        }
     }
 }
 
@@ -3088,14 +3134,12 @@ fn grants_digest(grants: &impl serde::Serialize) -> String {
         .collect()
 }
 
-/// The binding of [`resolve_provider_inputs`] for the `applied` digest. The agent's name is
-/// left out: an alias reaches the same grants under another name.
-fn provider_binding(
+/// The `declared` digest of [`ProviderInputs::binding`]. The agent's name is left out: an
+/// alias reaches the same grants under another name.
+fn declared_digest(
     providers: &[aoe_plugin_api::agent_integration::AgentProvider],
     pick: Option<&str>,
-    switch: bool,
-    applied: &str,
-) -> crate::containers::container_interface::ProviderBinding {
+) -> String {
     fn grants(
         p: &aoe_plugin_api::agent_integration::AgentProvider,
         picked: bool,
@@ -3114,7 +3158,7 @@ fn provider_binding(
         let empty = routing.is_empty() && forward.is_empty() && mounts.is_empty();
         (!empty).then_some((routing, forward, mounts))
     }
-    let declared = match pick.and_then(|pick| providers.iter().find(|p| p.id == pick)) {
+    match pick.and_then(|pick| providers.iter().find(|p| p.id == pick)) {
         Some(picked) => grants(picked, true).map(|grants| grants_digest(&grants)),
         // Without a pick the host selects the first provider whose rule it meets, so this
         // digests every rule in declared order with what it selects.
@@ -3129,10 +3173,7 @@ fn provider_binding(
                 .then(|| grants_digest(&policy))
         }
     }
-    .unwrap_or_else(|| "none".to_string());
-    let label = format!("{declared}.{applied}");
-    let accepted = (!switch).then_some(declared);
-    crate::containers::container_interface::ProviderBinding { label, accepted }
+    .unwrap_or_else(|| "none".to_string())
 }
 
 /// A `volume_ignores` entry containing glob metacharacters is expanded against the
@@ -3915,15 +3956,14 @@ pub(crate) fn build_container_config(
         profile_session_config,
         &home,
     );
-    let mut environment = provider_inputs.environment;
+    let mut environment = provider_inputs.environment.clone();
     // Pin the home used to place agent hooks. Container images may declare a
     // different ENV HOME, so absence is not proof that `/root` is effective.
-    if !environment.iter().any(|entry| entry.key() == "HOME") {
-        environment.push(EnvEntry::Literal {
-            key: "HOME".to_string(),
-            value: CONTAINER_HOME.to_string(),
-        });
-    }
+    // An earlier HOME wins, as for every key.
+    environment.push(EnvEntry::Literal {
+        key: "HOME".to_string(),
+        value: CONTAINER_HOME.to_string(),
+    });
     let mounts = launch_config_mounts(plugin_agent.as_ref().map(|agent| agent.contribution()));
     validate_managed_container_environment(&environment, active_agent, CONTAINER_HOME, &mounts)?;
     if let Some(agent) = &plugin_agent {
@@ -3938,18 +3978,16 @@ pub(crate) fn build_container_config(
             })
             .transpose()?;
     }
-    if !environment.iter().any(|entry| entry.key() == "CODEX_HOME") {
-        if let Some(codex_home) = managed_codex_home_from_config(
-            agent_selection.tool,
-            agent_selection.command,
-            profile_session_config,
-            instance_id,
-        )? {
-            environment.push(EnvEntry::Literal {
-                key: "CODEX_HOME".to_string(),
-                value: codex_home,
-            });
-        }
+    if let Some(codex_home) = managed_codex_home_from_config(
+        agent_selection.tool,
+        agent_selection.command,
+        profile_session_config,
+        instance_id,
+    )? {
+        environment.push(EnvEntry::Literal {
+            key: "CODEX_HOME".to_string(),
+            value: codex_home,
+        });
     }
 
     // Bind-mount the session's managed artifact dir and point the agent at it
@@ -3991,7 +4029,8 @@ pub(crate) fn build_container_config(
         }
     }
 
-    volumes.extend(provider_inputs.mounts);
+    let provider_mounts = volumes.len()..volumes.len() + provider_inputs.mounts.len();
+    volumes.extend(provider_inputs.mounts.iter().cloned());
 
     // Bind only the resolved agent's config, including declared custom roots.
     let declared_config_dir =
@@ -4475,18 +4514,9 @@ pub(crate) fn build_container_config(
             }
         };
 
-    // Deduplicate volumes by container_path (last writer wins, so extra_volumes
-    // from user config override automatic mounts).
-    let mut seen = std::collections::HashSet::new();
-    let mut deduped = Vec::with_capacity(volumes.len());
-    for vol in volumes.into_iter().rev() {
-        if seen.insert(vol.container_path.clone()) {
-            deduped.push(vol);
-        } else {
-            tracing::debug!(target: "session.profile", "Dropping duplicate mount for {}", vol.container_path);
-        }
-    }
-    deduped.reverse();
+    let provider_binding = provider_inputs.binding(&volumes, provider_mounts, &environment);
+    let deduped = dedup_mounts(volumes.into_iter());
+    let environment = dedup_env(environment);
 
     if plugin_sidecar_publisher {
         let candidate = ContainerConfig {
@@ -4551,7 +4581,7 @@ pub(crate) fn build_container_config(
         identity_publisher_installed,
         shared_credential_mounts,
         agent_tool: agent_identity(agent_selection.tool, config_tool),
-        provider_binding: provider_inputs.binding,
+        provider_binding,
         workspace_root_identity: None,
         run_policy: RunPolicy {
             privileged: sandbox_config.privileged,
@@ -8851,6 +8881,60 @@ volume_ignores = ["target", "node_modules"]
             assert_eq!(mount, mounted, "{agent}");
         }
 
+        // The binding reads the mounts and variables the container is created with: a
+        // provider mount the agent's config dir mount replaces, from any file, and a HOME the
+        // build sets the same apply nothing, so a switch keeps the container; the old code
+        // counted both. A mount that survives still replaces it when its file changes.
+        let claude = crate::plugin::bundled_agents::providers("claude");
+        let mut base = claude.iter().find(|p| p.id == "vertex").unwrap().clone();
+        (base.id, base.active_when) = ("p".to_string(), None);
+        (base.env, base.forward, base.mounts) = Default::default();
+        let with = |container_path: &str, host: &str, home_env: bool| {
+            let mut p = base.clone();
+            p.mounts = vec![aoe_plugin_api::agent_integration::AgentProviderMount {
+                host_path_env: None,
+                host_path: Some(host.to_string()),
+                container_path: container_path.to_string(),
+            }];
+            if home_env {
+                p.env.insert("HOME".to_string(), CONTAINER_HOME.to_string());
+            }
+            p
+        };
+        fs::write(temp_home.path().join("a.json"), "{}").unwrap();
+        fs::write(temp_home.path().join("b.json"), "{}").unwrap();
+        let built = |p: &aoe_plugin_api::agent_integration::AgentProvider| {
+            let dir = TempDir::new().unwrap();
+            let selection = Some(std::slice::from_ref(p));
+            let mut binding = run_build_for_vertex_test("claude", selection, Some("p"), dir.path())
+                .provider_binding;
+            // A switch: only the applied comparison can keep it.
+            binding.accepted = None;
+            binding
+        };
+        for (built_for, target, reused) in [
+            (with(".claude", "a.json", false), base.clone(), true),
+            (
+                with(".claude", "a.json", false),
+                with(".claude", "b.json", false),
+                true,
+            ),
+            (with(".claude", "a.json", true), base.clone(), true),
+            (
+                with(".aoe.json", "a.json", false),
+                with(".aoe.json", "b.json", false),
+                false,
+            ),
+            (with(".aoe.json", "a.json", false), base.clone(), false),
+        ] {
+            let case = format!("{:?} -> {:?}", built_for.mounts, target.mounts);
+            assert_eq!(
+                built(&target).accepts(&built(&built_for).label),
+                reused,
+                "{case}"
+            );
+        }
+
         // A runtime that cannot mount read-only still gets the file, writable.
         let providers = crate::plugin::bundled_agents::providers("claude");
         let vertex = providers.iter().find(|p| p.id == "vertex");
@@ -8905,7 +8989,7 @@ volume_ignores = ["target", "node_modules"]
         std::env::set_var("AOE_TEST_PLAIN_ACTIVE", "1");
         for switch in [true, false] {
             let binding = binding(std::slice::from_ref(&plain), None, switch, home);
-            assert_eq!(binding.label, "none.none");
+            assert_eq!(binding.label, "none.none.none");
             assert!(binding.accepts(&nothing.label), "switch {switch}");
         }
         // A forwarded variable the host leaves unset is not applied.
@@ -8917,6 +9001,20 @@ volume_ignores = ["target", "node_modules"]
         let forwarded = binding(std::slice::from_ref(&forwarding), None, true, home);
         std::env::remove_var("AOE_TEST_PLAIN_ACTIVE");
         assert!(!forwarded.accepts(&nothing.label));
+        // A picked literal delivering the value a forward delivers keeps the container once
+        // its environment shows that value, read in memory; the old code compared the label
+        // alone and replaced it. Another host value replaces it.
+        let mut literal = plain.clone();
+        (literal.id, literal.env) = ("literal".to_string(), Default::default());
+        literal
+            .env
+            .insert("AOE_TEST_KEY".to_string(), "1".to_string());
+        let literal = binding(std::slice::from_ref(&literal), Some("literal"), true, home);
+        assert!(!literal.accepts(&forwarded.label));
+        for (value, reused) in [("1", true), ("2", false)] {
+            let env = || Ok::<_, ()>(Some(vec![format!("AOE_TEST_KEY={value}")]));
+            assert_eq!(literal.reuses(&forwarded.label, env), Ok(reused), "{value}");
+        }
         // Picked, `other` also writes its routing flags; without them it applies the same.
         let mut other = forwarding.clone();
         other.id = "other".to_string();
@@ -9047,7 +9145,7 @@ volume_ignores = ["target", "node_modules"]
         std::env::remove_var("AOE_TEST_KEY");
     }
 
-    /// [`resolve_provider_inputs`]'s binding under the default sandbox settings.
+    /// [`ProviderInputs::binding`] under the default sandbox settings.
     fn binding(
         providers: &[aoe_plugin_api::agent_integration::AgentProvider],
         pick: Option<&str>,
@@ -9066,7 +9164,16 @@ volume_ignores = ["target", "node_modules"]
     ) -> crate::containers::container_interface::ProviderBinding {
         let mut info = build_minimal_sandbox_info();
         info.provider = pick.map(str::to_owned);
-        resolve_provider_inputs(providers, sandbox, &info, switch, home).binding
+        let inputs = resolve_provider_inputs(providers, sandbox, &info, switch, home);
+        // `extra_volumes` come after the provider's mounts, as in the build.
+        let mut volumes = inputs.mounts.clone();
+        volumes.extend(
+            sandbox
+                .extra_volumes
+                .iter()
+                .filter_map(|e| parse_extra_volume(e)),
+        );
+        inputs.binding(&volumes, 0..inputs.mounts.len(), &inputs.environment)
     }
 
     // --- named_volume_for tests ---

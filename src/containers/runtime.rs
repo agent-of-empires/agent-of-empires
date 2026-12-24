@@ -825,11 +825,39 @@ impl ContainerRuntime {
         name: &str,
         binding: &crate::containers::container_interface::ProviderBinding,
     ) -> Result<Option<bool>> {
-        self.label_matches(
+        if !self.base.supports_labels {
+            return Ok(None);
+        }
+        let label = self.inspect_container_label(
             name,
             crate::containers::container_interface::PROVIDER_BINDING_LABEL,
-            |value| value.is_none_or(|value| binding.accepts(value)),
-        )
+        )?;
+        let Some(label) = label else {
+            return Ok(Some(true));
+        };
+        binding
+            .reuses(&label, || self.inspect_container_env(name))
+            .map(Some)
+    }
+
+    /// The container's `KEY=value` environment; `None` where the runtime does not report it.
+    fn inspect_container_env(&self, name: &str) -> Result<Option<Vec<String>>> {
+        if !matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
+            return Ok(None);
+        }
+        let mut cmd = self.base.command();
+        cmd.args(["container", "inspect", "-f", "{{json .Config.Env}}", name]);
+        let output = self
+            .base
+            .probe_output(&mut cmd)
+            .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+        if !output.status.success() {
+            return Err(DockerError::InspectFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|error| DockerError::InspectFailed(error.to_string()))
     }
 
     pub fn shared_credential_mounts_match(

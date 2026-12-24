@@ -961,13 +961,25 @@ impl Instance {
         if !container.exists()? {
             return Ok(false);
         }
-        let providers = self.launch_providers(&config.profile);
-        let binding = container_config::container_provider_binding(
-            &self.provider_selection(&self.get_tool_command(), &providers),
-            sandbox,
-            &config,
-        )?;
-        Ok(container.provider_binding_matches(&binding)? == Some(false))
+        // Where the launch reuses or refuses the container without a build, so does this check:
+        // a pending store transition, or a running container still rotating its store copy
+        // that a build would fold.
+        let command = self.get_tool_command();
+        if self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION
+            || (container.is_running()?
+                && self.predates_shared_credential(
+                    &container,
+                    &command,
+                    &config.profile.session,
+                )?)
+        {
+            return Ok(false);
+        }
+        // The binding comes from the build that creates the container, so both read one set
+        // of final inputs. It leaves a running container's credential rotation alone.
+        let built =
+            self.build_container_config_with(&config, container_config::CredentialFold::SeedOnly)?;
+        Ok(container.provider_binding_matches(&built.provider_binding)? == Some(false))
     }
 
     fn container_agent_identity(&self) -> Result<String> {

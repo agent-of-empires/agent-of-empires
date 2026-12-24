@@ -190,21 +190,68 @@ pub struct RunPolicy {
 /// selection may carry to be reused.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderBinding {
-    /// `{declared}.{applied}`: digests of the selection policy and of what a build applies
-    /// under the host's environment now.
+    /// `{declared}.{applied}.{keys}`: digests of the selection policy, of what a build
+    /// applies under the host's environment now, and of the variable names and mounts alone.
     pub label: String,
     /// This build's declared digest, which a launch of the same agent also reuses; none on
     /// a switch.
     pub accepted: Option<String>,
+    /// The values this build delivers for the keys the provider applies, compared in memory
+    /// with a container's environment and never written to the label.
+    pub delivered: DeliveredEnv,
+}
+
+/// Values compared in memory only; `Debug` shows the keys.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct DeliveredEnv(pub Vec<(String, String)>);
+
+impl std::fmt::Debug for DeliveredEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(key, _)| key))
+            .finish()
+    }
 }
 
 impl ProviderBinding {
-    /// Whether a container labelled `label` may serve this selection: it holds what a build
-    /// applies now, or its declared digest is accepted.
+    fn parts(label: &str) -> (&str, &str, Option<&str>) {
+        let (declared, rest) = label.split_once('.').unwrap_or((label, ""));
+        let (applied, keys) = rest
+            .split_once('.')
+            .map_or((rest, None), |(applied, keys)| (applied, Some(keys)));
+        (declared, applied, keys)
+    }
+
+    /// Whether a container labelled `label` may serve this selection without reading its
+    /// environment: it holds what a build applies now, or its declared digest is accepted.
     pub fn accepts(&self, label: &str) -> bool {
-        let (declared, applied) = label.split_once('.').unwrap_or((label, ""));
-        self.label.split_once('.').map(|(_, own)| own) == Some(applied)
-            || self.accepted.as_deref() == Some(declared)
+        let (declared, applied, _) = Self::parts(label);
+        Self::parts(&self.label).1 == applied || self.accepted.as_deref() == Some(declared)
+    }
+
+    /// Whether a container labelled `label` may serve this selection. One that applies the
+    /// same keys and mounts with another applied digest (a literal where this build forwards
+    /// a host value, or the reverse) is reused when `inspect_env`, its `KEY=value`
+    /// environment, holds every value this build delivers for them; `None` replaces it.
+    pub fn reuses<E>(
+        &self,
+        label: &str,
+        inspect_env: impl FnOnce() -> Result<Option<Vec<String>>, E>,
+    ) -> Result<bool, E> {
+        if self.accepts(label) {
+            return Ok(true);
+        }
+        let keys = Self::parts(label).2;
+        if keys.is_none() || keys != Self::parts(&self.label).2 {
+            return Ok(false);
+        }
+        Ok(inspect_env()?.is_some_and(|env| {
+            self.delivered.0.iter().all(|(key, value)| {
+                env.iter()
+                    .find_map(|entry| entry.strip_prefix(key.as_str())?.strip_prefix('='))
+                    == Some(value.as_str())
+            })
+        }))
     }
 }
 

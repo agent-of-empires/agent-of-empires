@@ -431,6 +431,7 @@ case "$1" in
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
                 *shared-credential-mounts*) cat "$resource/shared" 2>/dev/null || true ;;
                 *provider-binding*) cat "$resource/binding" 2>/dev/null || true ;;
+                '{{json .Config.Env}}') echo null ;;
                 '{{json .Config.Labels}}')
                     if [ -e "$resource/root" ]; then
                         printf '{"com.agent-of-empires.workspace-root":"%s"}\n' "$(cat "$resource/root")"
