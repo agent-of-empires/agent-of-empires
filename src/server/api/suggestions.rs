@@ -1114,7 +1114,6 @@ pub(super) async fn start_suggestion_with(
 
     let prefill = {
         let (host, id) = (host.clone(), id.clone());
-        let expected_occurrence = expected_occurrence;
         tokio::task::spawn_blocking(move || {
             if let Some(project) = project {
                 if let Err(message) = link_project(&host, &provider, &id, &project.path)? {
