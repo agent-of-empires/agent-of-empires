@@ -150,10 +150,19 @@ export function discardComposeDraft(
   text: string,
   offerUndo: (undo: () => void) => (() => void) | undefined,
 ): void {
+  // A copy kept over another tab's draft comes back as that copy, leaving their draft stored.
+  const kept = unstored.get(key)?.theirs ? safeGetItem(key) : undefined;
   if (!clearComposeDraftIfHeld(key, text)) return;
   const at = versions.get(key);
   const dismiss = offerUndo(() => {
-    if (versions.get(key) === at && getComposeDraft(key) === "") setComposeDraft(key, text);
+    if (versions.get(key) !== at) return;
+    if (kept === undefined) {
+      if (getComposeDraft(key) === "") setComposeDraft(key, text);
+    } else if (safeGetItem(key) === kept) {
+      bump(key);
+      unstored.set(key, { text, over: kept, theirs: true });
+      for (const cb of listeners) cb();
+    }
   });
   if (dismiss) undoDismissers.set(key, dismiss);
 }

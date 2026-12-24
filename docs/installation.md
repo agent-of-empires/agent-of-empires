@@ -70,7 +70,7 @@ cd agent-of-empires && cargo build --release
 
 Add `--features web` for the dashboard, which requires Node and npm. The default-enabled `vendored` feature selects OpenSSL and SQLite vendoring.
 
-For system libraries, install `pkg-config` and compatible libgit2, OpenSSL and SQLite development packages. SQLite must provide JSON functions. Then build with vendoring disabled and system libgit2 required:
+For system libraries, install `pkg-config`, libgit2 2.0.x, and OpenSSL and SQLite development packages. SQLite must provide JSON functions. Then build with vendoring disabled and system libgit2 required:
 
 ```bash
 LIBGIT2_NO_VENDOR=1 cargo build --release --no-default-features --features default-plugins

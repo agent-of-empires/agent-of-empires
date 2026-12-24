@@ -42,7 +42,7 @@ struct Candidate {
 fn collect_default_branch_candidates(repo: &git2::Repository) -> Vec<Candidate> {
     let remote_names: Vec<String> = repo
         .remotes()
-        .map(|rs| rs.iter().flatten().flatten().map(String::from).collect())
+        .map(|rs| rs.iter().flatten().map(String::from).collect())
         .unwrap_or_default();
 
     let mut wanted: Vec<(String, Option<String>, bool)> = Vec::new();
@@ -103,7 +103,7 @@ impl GitWorktree {
         let repo = open_repo_at(&self.repo_path).ok()?;
         let remotes = repo.remotes().ok()?;
         let mut best: Option<(String, i64)> = None;
-        for remote in remotes.iter().flatten().flatten() {
+        for remote in remotes.iter().flatten() {
             let Some(t) = repo
                 .find_branch(&format!("{remote}/{branch_name}"), git2::BranchType::Remote)
                 .ok()
@@ -144,7 +144,7 @@ impl GitWorktree {
         if repo.is_bare() {
             names.extend(symbolic_branch("HEAD", "refs/heads/"));
         }
-        for remote in repo.remotes()?.iter().flatten().flatten() {
+        for remote in repo.remotes()?.iter().flatten() {
             names.extend(symbolic_branch(
                 &format!("refs/remotes/{remote}/HEAD"),
                 &format!("refs/remotes/{remote}/"),
@@ -177,7 +177,7 @@ impl GitWorktree {
 
         if candidates.is_empty() {
             if let Some(Ok((branch, _))) = repo.branches(Some(git2::BranchType::Local))?.next() {
-                if let Ok(Some(name)) = branch.name() {
+                if let Ok(name) = branch.name() {
                     return Ok(DefaultBranchInfo {
                         name: name.to_string(),
                         remote: None,

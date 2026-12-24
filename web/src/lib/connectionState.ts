@@ -1,6 +1,6 @@
 // Whether the backend is reachable, driven by the `/api/sessions` poller; lets the fetch interceptor suppress toast floods.
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 
 let serverDown = false;
 const listeners = new Set<(down: boolean) => void>();
@@ -65,20 +65,21 @@ export function setServerDown(down: boolean): void {
   if (serverDown === down) return;
   serverDown = down;
   for (const fn of listeners) fn(down);
-  if (!down) noteDaemonChanged();
+  if (!down) noteDaemonChanged(false);
 }
 
-const changeListeners = new Set<() => void>();
+const changeListeners = new Set<(restarted: boolean) => void>();
 
 /** The Daemon may have changed under the page: it reconnected, or a read reached a new Daemon epoch. A restart
- *  between two polls shows only as the epoch, so callers that re-read server settings listen here. */
-export function onDaemonChanged(fn: () => void): () => void {
+ *  between two polls shows only as the epoch, so callers that re-read server settings listen here. `restarted` is
+ *  false for a mere reconnect; if the Daemon did restart, its new epoch follows as a second call. */
+export function onDaemonChanged(fn: (restarted: boolean) => void): () => void {
   changeListeners.add(fn);
   return () => changeListeners.delete(fn);
 }
 
-export function noteDaemonChanged(): void {
-  for (const fn of changeListeners) fn();
+export function noteDaemonChanged(restarted = true): void {
+  for (const fn of changeListeners) fn(restarted);
 }
 
 export function isServerDown(): boolean {
@@ -90,11 +91,11 @@ export function onServerDownChange(fn: (down: boolean) => void): () => void {
   return () => listeners.delete(fn);
 }
 
+const subscribeServerDown = (onChange: () => void) => onServerDownChange(onChange);
+
 /** Lets controls that need the API disable themselves without prop drilling. */
 export function useServerDown(): boolean {
-  const [down, setDown] = useState<boolean>(serverDown);
-  useEffect(() => onServerDownChange(setDown), []);
-  return down;
+  return useSyncExternalStore(subscribeServerDown, isServerDown, isServerDown);
 }
 
 export const OFFLINE_TITLE = "Disconnected — reconnect to use";

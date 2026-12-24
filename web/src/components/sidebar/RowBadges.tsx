@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Archive, ExternalLink, Hourglass, Moon, Pencil, Sparkles, WrenchOff } from "lucide-react";
 import type { ContextResumeAvailability, SessionResponse, SubagentSummary, Workspace } from "../../lib/types";
 import { useHasDraftForSessions } from "../../lib/acpDrafts";
@@ -13,7 +13,7 @@ import { PluginRowLine } from "../plugin/PluginSlots";
 import { contextResumeBadgeTitle } from "./contextResume";
 import { workspaceQueuedReason } from "./sessionQueuedReason";
 import { formatDurationSecondsShort, formatSnoozeRemainingShort, subagentSummaryId } from "./format";
-import type { RowModel } from "./rowModel";
+import type { RowModel, SubagentGroup } from "./rowModel";
 
 const CHIP = "inline-flex shrink-0 items-center rounded border px-1 py-0 md:text-meta max-md:text-[12px]";
 const MUTED = "border-surface-700/40 bg-surface-800/40 font-mono font-medium text-text-dim";
@@ -310,18 +310,11 @@ function PlanProgressMini({ summary }: { summary: NonNullable<SessionResponse["p
 /** The newest working subagents as display-only rows; the Session row stays the only control.
  *  The rows are hidden from the accessibility tree so they stay out of the link's name; a hidden
  *  summary describes the link instead. */
-function SubagentRows({
-  sessionId,
-  subagents,
-  total,
-}: {
-  sessionId: string;
-  subagents: SubagentSummary[];
-  total: number;
-}) {
-  const hidden = Math.max(0, total - subagents.length);
+function SubagentRows({ summaryId, groups }: { summaryId: string; groups: SubagentGroup[] }) {
+  const hidden = groups.reduce((sum, g) => sum + g.hidden, 0);
+  const state = (c: SubagentSummary) => `${c.title}, ${c.state === "requires_action" ? "needs input" : "working"}`;
   const summary = [
-    ...subagents.map((c) => `${c.title}, ${c.state === "requires_action" ? "needs input" : "working"}`),
+    ...groups.flatMap((g) => g.shown.map((c) => (g.label ? `${g.label}: ${state(c)}` : state(c)))),
     ...(hidden > 0 ? [`${hidden} more`] : []),
   ].join("; ");
   return (
@@ -330,16 +323,29 @@ function SubagentRows({
       className="mt-0.5 ml-3 border-l border-surface-700/50 pl-2 text-meta text-text-secondary"
       data-testid="sidebar-subagent-rows"
     >
-      <span id={subagentSummaryId(sessionId)} hidden>
+      <span id={summaryId} hidden>
         {summary}
       </span>
-      {subagents.map((child) => (
-        <span key={child.id} data-testid="sidebar-subagent-row" className="flex items-center gap-1.5">
-          <span className="shrink-0 font-mono">{child.state === "requires_action" ? "!" : "●"}</span>
-          <span className="truncate" title={child.title}>
-            {child.title}
-          </span>
-        </span>
+      {groups.map((g) => (
+        <Fragment key={g.sessionId}>
+          {g.label && g.shown.length > 0 && (
+            <span data-testid="sidebar-subagent-group" className="block truncate text-text-muted" title={g.label}>
+              {g.label}
+            </span>
+          )}
+          {g.shown.map((child) => (
+            <span
+              key={`${g.sessionId}:${child.id}`}
+              data-testid="sidebar-subagent-row"
+              className="flex items-center gap-1.5"
+            >
+              <span className="shrink-0 font-mono">{child.state === "requires_action" ? "!" : "●"}</span>
+              <span className="truncate" title={child.title}>
+                {child.title}
+              </span>
+            </span>
+          ))}
+        </Fragment>
       ))}
       {hidden > 0 && <span className="block">+{hidden} more</span>}
     </div>
@@ -347,7 +353,13 @@ function SubagentRows({
 }
 
 /** Plugin line, plan progress, subagents, and multi-repo chips below the label; hidden in the compact rail. */
-export function RowSubRows({ first }: { first: SessionResponse | undefined }) {
+export function RowSubRows({
+  first,
+  subagentGroups,
+}: {
+  first: SessionResponse | undefined;
+  subagentGroups: SubagentGroup[];
+}) {
   if (!first) return null;
   const plan = first.plan_summary;
   // A finished plan on an idle session is static clutter; it returns with the next prompt.
@@ -356,13 +368,7 @@ export function RowSubRows({ first }: { first: SessionResponse | undefined }) {
     <>
       <PluginRowLine sessionId={first.id} />
       {showPlan && <PlanProgressMini summary={plan} />}
-      {first.subagents && first.subagents.length > 0 && (
-        <SubagentRows
-          sessionId={first.id}
-          subagents={first.subagents}
-          total={first.subagents_total ?? first.subagents.length}
-        />
-      )}
+      {subagentGroups.length > 0 && <SubagentRows summaryId={subagentSummaryId(first.id)} groups={subagentGroups} />}
       {(first.workspace_repos?.length ?? 0) > 1 && (
         <span
           className="mt-0.5 flex flex-wrap gap-1 text-[10px] md:text-meta font-mono text-text-secondary"

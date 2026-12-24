@@ -2812,6 +2812,7 @@ fn tool_card_from_rows(
         kind: tool.map(|t| t.kind.clone()).unwrap_or_default(),
         args: tool.map(|t| t.args_preview.clone()).unwrap_or_default(),
         diffs: tool.map(|t| t.diffs.clone()).unwrap_or_default(),
+        presentation: tool.and_then(|t| t.tool_presentation.clone()),
         completed,
     }
 }
@@ -2887,7 +2888,7 @@ fn render_tool_lines(
         return vec![compact_tool_line(tool, theme, path_roots, tool_diffs)];
     }
     let mut lines = Vec::new();
-    let header = format!(
+    let mut header = format!(
         "tool {} · {}",
         match tool.completed.as_ref() {
             None => "▶",
@@ -2897,8 +2898,14 @@ fn render_tool_lines(
                 ToolOutcome::Error => "✗",
             },
         },
-        tool.name
+        tool_title(tool)
     );
+    if let Some(primary) = presented_primary(tool) {
+        header.push_str(&format!(" · {primary}"));
+    }
+    for chip in presentation(tool).into_iter().flat_map(|p| &p.chips) {
+        header.push_str(&format!(" [{chip}]"));
+    }
     lines.push(Line::from(Span::styled(
         header,
         Style::default().add_modifier(Modifier::BOLD),
@@ -2934,7 +2941,9 @@ fn compact_tool_line(
     tool_diffs: &RefCell<DiffMemo>,
 ) -> Line<'static> {
     let args = parse_args_object(&tool.args);
-    let target = if let Some(diff) = tool.diffs.first() {
+    let target = if let Some(primary) = presented_primary(tool) {
+        Some(primary.to_string())
+    } else if let Some(diff) = tool.diffs.first() {
         Some(relative_display_path(&diff.path, path_roots))
     } else {
         display_tool_target(&tool.kind, args.as_ref(), path_roots)
@@ -2942,7 +2951,7 @@ fn compact_tool_line(
     let mut spans = vec![
         Span::styled("✓ ", Style::default().fg(theme.running)),
         Span::styled(
-            tool.name.clone(),
+            tool_title(tool),
             Style::default().add_modifier(Modifier::BOLD),
         ),
     ];
@@ -2959,7 +2968,32 @@ fn compact_tool_line(
             Style::default().fg(theme.hint),
         ));
     }
+    for chip in presentation(tool).into_iter().flat_map(|p| &p.chips) {
+        spans.push(Span::styled(
+            format!(" [{chip}]"),
+            Style::default().fg(theme.dimmed),
+        ));
+    }
     Line::from(spans)
+}
+
+/// Only an "other" call takes a header; every other kind keeps its own rendering.
+fn presentation(tool: &ToolCallRow) -> Option<&crate::acp::state::ToolPresentation> {
+    tool.presentation.as_ref().filter(|_| tool.kind == "other")
+}
+
+fn tool_title(tool: &ToolCallRow) -> String {
+    presentation(tool)
+        .and_then(|p| p.label.as_deref())
+        .filter(|label| !label.is_empty())
+        .unwrap_or(&tool.name)
+        .to_string()
+}
+
+fn presented_primary(tool: &ToolCallRow) -> Option<&str> {
+    presentation(tool)
+        .and_then(|p| p.primary.as_deref())
+        .filter(|primary| !primary.is_empty())
 }
 
 struct ToolDiff {
@@ -4055,6 +4089,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn presentation_replaces_the_tool_name_and_target() {
+        let tool = ToolCallRow {
+            name: "mcp__x__do".into(),
+            kind: "other".into(),
+            args: "{}".into(),
+            diffs: Vec::new(),
+            presentation: Some(crate::acp::state::ToolPresentation {
+                label: Some("Search".into()),
+                primary: Some("needle".into()),
+                chips: vec!["3 hits".into()],
+                ..Default::default()
+            }),
+            completed: Some(ToolCompletion {
+                outcome: ToolOutcome::Ok,
+                content: String::new(),
+            }),
+        };
+        let memo = RefCell::new(DiffMemo::default());
+        let line = compact_tool_line(&tool, &Theme::default(), None, &memo);
+        assert_eq!(line_text(&line), "✓ Search · needle [3 hits]");
+        let edit = ToolCallRow {
+            kind: "edit".into(),
+            ..tool
+        };
+        let line = compact_tool_line(&edit, &Theme::default(), None, &memo);
+        assert_eq!(line_text(&line), "✓ mcp__x__do");
+    }
+
     fn tool_event(id: &str, name: &str, parent: Option<&str>) -> Event {
         Event::ToolCallStarted {
             tool_call: crate::acp::state::ToolCall {
@@ -4066,6 +4129,7 @@ mod tests {
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: parent.map(Into::into),
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
         }
@@ -4084,6 +4148,7 @@ mod tests {
             started_at: crate::time::Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: vec![crate::acp::state::DiffPreview {
                 path: format!("src/f{n}.rs"),
                 old_text: Some(old.into()),
@@ -4317,6 +4382,7 @@ mod tests {
                         started_at: crate::time::Timestamp::now(),
                         parent_tool_call_id: None,
                         memory_recall: None,
+                        tool_presentation: None,
                         diffs: if edit {
                             vec![crate::acp::state::DiffPreview {
                                 path: format!("src/file_{tool}.rs"),

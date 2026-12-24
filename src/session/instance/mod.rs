@@ -43,7 +43,8 @@ pub use container::{
 mod execution;
 pub use capture_slot::{Held, Unserved};
 pub use execution::{
-    ActiveExecution, CaptureContext, ConversationKey, ConversationState, SandboxLaunch,
+    ActiveExecution, CaptureContext, ConversationKey, ConversationState, MintedLaunch,
+    SandboxLaunch, UnwrittenPin,
 };
 pub use execution::{
     ConversationBinding, ConversationProvenance, ExecutionBinding, ExecutionLocation,
@@ -51,7 +52,7 @@ pub use execution::{
 mod flags;
 mod hooks;
 pub use hooks::HostHookApprovalRequired;
-pub use status_update::{ModeEvidence, CAPTURE_FAILED_RULE};
+pub use status_update::{ModeEvidence, CAPTURE_FAILED_RULE, PANE_UNREADABLE_RULE};
 mod identity_sidecar;
 mod kill;
 mod last_error;
@@ -123,7 +124,7 @@ pub use status::{
     OperationErrorEvidence, RuntimeEvidence, Status, TMUX_SERVER_UNREACHABLE_ERROR,
     TMUX_SESSION_GONE_ERROR,
 };
-pub use terminal::ToolLaunchUnavailable;
+pub use terminal::{PaneNotRunning, ToolLaunchUnavailable};
 #[cfg(any(test, debug_assertions))]
 pub use test_helpers::install_aliases;
 pub use tmux_session::{duplicate_session_error, is_duplicate_session, AgentSeed};
@@ -483,6 +484,8 @@ pub struct TerminalHandoffLaunch {
     /// Negative evidence only; never substitutes for the launch's birth receipt.
     #[serde(default)]
     pub birth_inventory: Option<crate::tmux::utils::PaneBirthInventory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) launch_declaration: Option<LaunchDeclaration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,6 +497,8 @@ pub struct NativeBirthCheckpoint {
     launched: ConversationState,
     capture_started_at: Option<SystemTime>,
     launch_executable: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_declaration: Option<LaunchDeclaration>,
     omp_capture_metadata: Option<OmpCaptureMetadata>,
 }
 
@@ -671,6 +676,14 @@ pub struct ScheduledPrompt {
     pub delivery_attempt: Option<uuid::Uuid>,
 }
 
+/// The reserved-namespace plugin and declared command that launched a Session, so its declared
+/// pane rules can read it (ADR 0008).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchDeclaration {
+    pub plugin: String,
+    pub command: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -765,6 +778,13 @@ pub struct Instance {
     /// declaration. Absent on rows that predate it, which fall back to classifying the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launched_startup_turns: Option<crate::session::capture::LaunchedTurns>,
+    /// The plugin declaration that took over a bundled fallback's tool for the last launch.
+    /// `None` for a native, fallback or legacy launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_declaration: Option<LaunchDeclaration>,
+    /// The plugin eligible to reclaim this session on restart, subject to current consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_terminal_takeover_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
 
@@ -778,9 +798,9 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_at: Option<Timestamp>,
 
-    /// Hide marker: the session is listed in the folded Hidden section and
-    /// otherwise behaves as before, so it runs, notifies and takes every
-    /// send. Only `hide`, `unhide` and pin change it, not use. Additive: no
+    /// Hide marker: the session is listed in the folded Hidden section, keeps
+    /// running and takes every send, but goes quiet (CONTEXT.md **Hidden**).
+    /// Only `hide`, `unhide` and pin change it, not use. Additive: no
     /// migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_at: Option<Timestamp>,
@@ -1035,6 +1055,12 @@ pub struct Instance {
     /// without it is unmarked: a restart stops nothing in its container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sandbox_launch: Option<SandboxLaunch>,
+    /// The launch that minted the stored unconfirmed id; gates a capture owner's absence report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) minted_launch: Option<MintedLaunch>,
+    /// Set by a capture owner's absence report; consumed by the next launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unwritten_pin: Option<UnwrittenPin>,
     /// Poller observations must carry this through the storage CAS to update the sid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omp_capture_generation: Option<String>,

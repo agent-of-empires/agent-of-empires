@@ -440,7 +440,7 @@ impl GitWorktree {
                 is_detached: repo.head_detached()?,
             });
         }
-        for name in repo.worktrees()?.iter().filter_map(|r| r.ok().flatten()) {
+        for name in repo.worktrees()?.iter().flatten() {
             let Ok(wt) = repo.find_worktree(name) else {
                 continue;
             };
@@ -470,6 +470,16 @@ impl GitWorktree {
     }
 
     pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<()> {
+        self.remove_checkout(path, force, false)
+    }
+
+    /// Low priority on macOS, where a busy machine can hold it up for minutes, so never under the
+    /// store locks. `aoe rm --purge` of a trashed session still waits for it.
+    pub(crate) fn remove_worktree_in_background(&self, path: &Path, force: bool) -> Result<()> {
+        self.remove_checkout(path, force, true)
+    }
+
+    fn remove_checkout(&self, path: &Path, force: bool, background: bool) -> Result<()> {
         if !path.exists() {
             return Err(GitError::WorktreeNotFound(path.to_path_buf()));
         }
@@ -480,7 +490,11 @@ impl GitWorktree {
             args.push("--force");
         }
         args.push(path_str(path)?);
-        let output = super::command::run_git_throttled(&self.repo_path, &args)?;
+        let output = if background {
+            super::command::run_git_throttled(&self.repo_path, &args)?
+        } else {
+            super::command::run_git(&self.repo_path, &args)?
+        };
         if !output.status.success() {
             return Err(command_failed(&output));
         }

@@ -3,11 +3,12 @@
 // prose of the finished turn is spoken.
 
 import { useEffect, useRef, useState } from "react";
-import { Check, Mic, Volume2, X } from "lucide-react";
+import { AudioLines, Check, Volume2, X } from "lucide-react";
 
 import { subscribeQueueDrops, type PromptSendOutcome } from "../../hooks/useAcpSession";
 import type { ActivityRow } from "../../lib/acpTypes";
 import { initialVoiceState, voiceTransition, type VoiceAction, type VoiceEvent } from "../../lib/voiceLoop";
+import { leaveSoundType } from "../../lib/soundPlayer";
 import { recognitionCtor, type SpeechRecognitionLike } from "../../lib/voiceSupport";
 import { holdScreenWakeLock } from "../../lib/wakeLock";
 import { promptTurn } from "../../lib/voiceScript";
@@ -90,6 +91,7 @@ export function VoiceMode({
   onSend,
   onClose,
 }: Props) {
+  useEffect(leaveSoundType, []);
   const [state, setState] = useState(initialVoiceState);
   const [sent, setSent] = useState<SentCommand | null>(null);
   const [autoSend, toggleAutoSend] = usePersistedFlag(AUTO_SEND_FLAG, true);
@@ -506,7 +508,7 @@ export function VoiceMode({
       className="mx-4 mb-2 rounded-xl border border-surface-700 bg-surface-850 p-4"
     >
       <div className="flex items-center gap-2">
-        <Mic className={`h-4 w-4 ${state.phase === "listening" ? "text-brand-400" : "text-text-dim"}`} />
+        <AudioLines className={`h-4 w-4 ${state.phase === "listening" ? "text-brand-400" : "text-text-dim"}`} />
         <span className="text-sm font-medium text-text-primary">Voice mode</span>
         <button
           type="button"

@@ -28,7 +28,9 @@ pub use session::{
 };
 pub use status_bar::{get_session_info_for_current, get_status_for_current_session};
 pub(crate) use status_detection::has_pane_detector;
-pub use status_detection::{detect_status_from_content_in, detector_applies, DetectionPlan};
+pub use status_detection::{
+    detect_status_from_content_for, detect_status_from_content_in, detector_applies, DetectionPlan,
+};
 pub use terminal_session::{ContainerTerminalSession, TerminalSession};
 pub use tool_session::ToolSession;
 pub use tool_session::{LegacyToolScope, LegacyToolUnavailable};
@@ -513,7 +515,7 @@ impl TmuxCommandDeadline {
         }
     }
 
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(test)]
     fn with_timeout(timeout: Duration) -> Self {
         Self {
             deadline: Instant::now() + timeout,
@@ -588,6 +590,71 @@ fn run_tmux_command_with_timeout_inner(
 
 pub(crate) fn run_tmux_command_with_timeout(cmd: &mut Command) -> std::io::Result<Output> {
     TmuxCommandDeadline::new().run(cmd)
+}
+
+/// Held while a kill may end tmux's server and while `new-session` runs, so that a session
+/// started beside a kill does not reach a server that is exiting: tmux can accept that connection
+/// and then drop it. A holder that is stuck delays the others, but does not stop them.
+static SERVER_LIFE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub(crate) fn run_new_session(cmd: &mut Command) -> std::io::Result<Output> {
+    run_new_session_with_spawn(cmd, Command::spawn)
+}
+
+fn run_new_session_with_spawn(
+    cmd: &mut Command,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<std::process::Child>,
+) -> std::io::Result<Output> {
+    let _alone = SERVER_LIFE.try_lock_for(TMUX_COMMAND_TIMEOUT);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    spawn(cmd)?.wait_with_output()
+}
+
+/// Runs a command that kills a session. If it was the last, also waits for the server to be gone.
+pub(crate) fn run_kill(cmd: &mut Command) -> std::io::Result<Output> {
+    let _alone = SERVER_LIFE.try_lock_for(TMUX_COMMAND_TIMEOUT);
+    let output = run_tmux_command_with_timeout(cmd)?;
+    if output.status.success() {
+        if let Err(error) = wait_for_settled_server(Duration::from_secs(2)) {
+            tracing::warn!(target: "tmux.command", %error, "tmux did not settle after a kill");
+        }
+    }
+    Ok(output)
+}
+
+/// Waits until the tmux server holds a session or is gone, and so is not exiting.
+fn wait_for_settled_server(timeout: Duration) -> Result<(), String> {
+    // One budget for the probes and the retries, so a server that never answers fails here too.
+    let deadline = TmuxCommandDeadline::until(Instant::now() + timeout);
+    loop {
+        let out = deadline
+            .run(tmux_query_command().args([
+                "show-options",
+                "-gv",
+                "exit-empty",
+                ";",
+                "list-sessions",
+                "-F",
+                "x",
+            ]))
+            .map_err(|error| error.to_string())?;
+        if out.status.success() {
+            // An empty server exits once this client leaves, unless exit-empty is off.
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut lines = stdout.lines();
+            if lines.next() == Some("off") || lines.next().is_some() {
+                return Ok(());
+            }
+        } else if tmux_no_server_running(&out.stderr) {
+            return Ok(());
+        }
+        if deadline.remaining().is_zero() {
+            return Err(format!("{out:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Result of the authoritative `list-sessions` scan performed by
@@ -723,6 +790,19 @@ pub(crate) fn any_owned_live_pane<'a>(
     })
 }
 
+/// [`any_owned_live_pane`] restricted to the agent's own session, so a paired
+/// terminal or tool pane that outlives a stopped agent does not count.
+pub(crate) fn any_owned_live_agent_pane(
+    live: &HashMap<String, LiveSession>,
+    session_id: &str,
+    pane_dead: impl Fn(&str) -> bool,
+) -> bool {
+    let agents = marked_names(live)
+        .filter(|(name, marker)| SessionKind::of(name, *marker) == Some(SessionKind::Agent))
+        .map(|(name, _)| name);
+    any_owned_live_pane(agents, session_id, pane_dead)
+}
+
 /// Every live session as `(name, kind marker)` pairs, the shape the id
 /// lookups take.
 pub fn marked_names(
@@ -834,8 +914,16 @@ fn parse_session_scan(stdout: &str) -> HashMap<String, LiveSession> {
 pub fn refresh_session_cache() -> SessionCacheRefresh {
     let refresh_id = next_refresh_id(&SESSION_REFRESH_ID);
     let start = Instant::now();
-    let mut command = session_scan_command();
-    let output = run_tmux_command_with_timeout(&mut command);
+    let scan = || run_tmux_command_with_timeout(&mut session_scan_command());
+    let mut output = scan();
+    if output
+        .as_ref()
+        .is_ok_and(|out| out.stderr.trim_ascii() == b"server exited unexpectedly")
+    {
+        // The connection was lost, which does not prove that the server is gone. Ask once more.
+        let _ = wait_for_settled_server(Duration::from_secs(2));
+        output = scan();
+    }
     let (new_data, outcome) = match output {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1121,6 +1209,15 @@ impl LiveSessionSnapshot {
     /// `list-panes -a`, however many instances are then looked up.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep a Session record when an owned tmux session exists or the inventory is uncertain.
+    pub fn session_resources_absent(&self, id: &str) -> bool {
+        self.sessions().is_some_and(|sessions| {
+            !any_owned_live_pane(sessions.iter().map(|(name, _)| name.as_str()), id, |_| {
+                false
+            })
+        })
     }
 
     /// Build a snapshot from already-known parts, for tests that must not
@@ -2901,7 +2998,15 @@ pub fn current_session_for_current_pane_on(
         .ok_or_else(|| anyhow::anyhow!("TMUX_PANE is not a valid pane id"))?;
     let tmux_context = std::env::var("TMUX")
         .map_err(|_| anyhow::anyhow!("TMUX is missing from the caller's tmux environment"))?;
-    let (expected_socket, expected_pid) = tmux_server_context(&tmux_context)
+    session_for_pane_context(&tmux_context, pane_id, required_socket)
+}
+
+pub fn session_for_pane_context(
+    tmux_context: &str,
+    pane_id: &str,
+    required_socket: Option<&str>,
+) -> anyhow::Result<Option<CurrentTmuxSession>> {
+    let (expected_socket, expected_pid) = tmux_server_context(tmux_context)
         .ok_or_else(|| anyhow::anyhow!("TMUX does not contain a valid server context"))?;
     anyhow::ensure!(
         required_socket.is_none_or(|socket| socket == expected_socket),
@@ -4055,6 +4160,33 @@ pub(crate) mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// A paired terminal or tool pane outliving a stopped agent is not the agent's pane.
+    #[test]
+    fn any_owned_live_agent_pane_ignores_auxiliary_sessions() {
+        let id = "abcdef1234567890";
+        let suffix = id_suffix(id);
+        let agent = format!("{SESSION_PREFIX}title{suffix}");
+        let terminal = format!("{TERMINAL_PREFIX}title{suffix}");
+        let tool = format!("{TOOL_PREFIX}lazygit{suffix}");
+        let live = |names: &[&str]| -> HashMap<String, LiveSession> {
+            names
+                .iter()
+                .map(|name| (name.to_string(), LiveSession::unmarked()))
+                .collect()
+        };
+        assert!(!any_owned_live_agent_pane(
+            &live(&[&terminal, &tool]),
+            id,
+            |_| false
+        ));
+        assert!(any_owned_live_agent_pane(
+            &live(&[&terminal, &agent]),
+            id,
+            |_| false
+        ));
+        assert!(!any_owned_live_agent_pane(&live(&[&agent]), id, |_| true));
     }
 
     /// A failed scan is unknown, never "nothing live"; only the recognized
@@ -6105,6 +6237,46 @@ pub(crate) mod tests {
             SessionExistence::Present,
             "a live SessionCacheGuard must own the snapshot"
         );
+    }
+
+    /// tmux can accept a client while it exits and then drop it, so a session started right after
+    /// the last one was killed failed (#7773).
+    #[test]
+    #[serial_test::serial]
+    fn a_kill_and_a_listing_wait_for_an_exiting_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = crate::session::test_support::isolate_app_dir();
+        let drops = home.path().join("drops");
+        let drop_clients = || std::fs::write(&drops, "3").unwrap();
+        // After a kill, the server drops three clients and is gone.
+        let tmux = home.path().join("tmux");
+        let script = r#"#!/bin/sh
+drops=$(cat "${0%/*}/drops")
+case "$*" in
+*kill-session*) echo 3 >"${0%/*}/drops"; exit ;;
+esac
+if [ "$drops" -gt 0 ]; then
+    echo $((drops - 1)) >"${0%/*}/drops"
+    echo "server exited unexpectedly" >&2
+    exit 1
+fi
+case "$*" in
+*new-session*) exit ;;
+esac
+echo "no server running on /s" >&2
+exit 1
+"#;
+        std::fs::write(&tmux, script).unwrap();
+        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(home.path());
+
+        drop_clients();
+        utils::kill_session_if_present("last").unwrap();
+        let started = run_new_session(tmux_command().arg("new-session")).unwrap();
+        assert!(started.status.success(), "{started:?}");
+
+        drop_clients();
+        assert_eq!(refresh_session_cache(), SessionCacheRefresh::NoServer);
     }
 
     #[test]

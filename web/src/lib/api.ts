@@ -861,6 +861,8 @@ export interface PluginView {
   ui_contributions: { slot: string; id: string }[];
   granted: boolean;
   needs_reapproval: boolean;
+  /** The installed commit or file hash, null when none is recorded. A reinstall can change it but not `version`. */
+  revision: string | null;
 }
 
 export interface PluginListResponse {
@@ -1095,7 +1097,7 @@ export interface PluginAgentProfile {
   mcp_prefixes?: string[];
   mcp_title_separator?: string | null;
   card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
-  special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
+  special_titles?: Partial<Record<"skill_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
   free_text_options?: FreeTextOptions | null;
@@ -1104,6 +1106,9 @@ export interface PluginAgentProfile {
   clear_requires_driven_reset?: boolean | null;
   yolo_mode_id?: string | null;
   legacy_mode_fallback?: boolean | null;
+  use_agent_wording?: boolean | null;
+  sign_in?: { command: string; api_key_env: string; sandbox_command?: string | null } | null;
+  startup_error_hints?: { match: string; title: string; body: string; docs_url?: string | null }[];
 }
 
 export interface PluginAcpDeclaration {
@@ -1115,6 +1120,7 @@ export interface PluginAcpDeclaration {
     upstream_package: string;
     upstream_pin: string;
     package_dir: string;
+    agent_cli?: { binary: string; env: string; display_name?: string };
     binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
   };
   adapter_args?: string[];
@@ -1170,6 +1176,8 @@ export interface PluginUpdateConsent {
   sandbox_report_dir: string;
   runtime_change: string | null;
   trust_downgrade: boolean;
+  /** Files the plugin runs that were edited since the last approval; the update discards the edits. */
+  replaced_files: string[];
   fingerprint: string;
   stays_active_if_declined: boolean;
   changelog: PluginUpdateChangelog;
@@ -1451,8 +1459,11 @@ export interface PluginUiState {
 }
 
 /** A plugin's sessions in its worker's `sessions.list` row shape; null unless it declares `session.read`. */
-export function fetchPluginSessions(pluginId: string): Promise<{ sessions: Record<string, unknown>[] } | null> {
-  return fetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/sessions`);
+export function fetchPluginSessions(
+  pluginId: string,
+  init?: RequestInit,
+): Promise<{ sessions: Record<string, unknown>[] } | null> {
+  return fetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/sessions`, init);
 }
 
 /** The host's aggregated UI-state snapshot. Returns an empty state (not null)
@@ -2445,6 +2456,10 @@ const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
 
 type QueueWriteOutcome = "accepted" | "refused" | "unconfirmed";
 
+/** The Daemon's own word that a removal changed nothing. A 500 without it can come from a proxy, with the request still running. */
+const removalNotSaved = (response: Response) =>
+  response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved";
+
 async function queueWrite<T>(
   sessionId: string,
   init: RequestInit,
@@ -2454,10 +2469,7 @@ async function queueWrite<T>(
     const response = await fetch(queuePath(sessionId), init);
     const result = read(response);
     if (result !== undefined) return await result;
-    if (
-      (response.status >= 400 && response.status < 500 && response.status !== 408) ||
-      (response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved")
-    ) {
+    if ((response.status >= 400 && response.status < 500 && response.status !== 408) || removalNotSaved(response)) {
       return "refused";
     }
   } catch {
@@ -2527,15 +2539,58 @@ export async function editServerQueuedPrompt(
   }
 }
 
-/** Remove one queued prompt (DELETE /queue/{id}). */
+/** Whether the Daemon itself refuses to change the queue: every code of a 403 it gives on these routes. */
+const refusesQueueChange = (response: Response) =>
+  response.status === 403 &&
+  ["read_only", "cityhall_mode", "access_policy_denied"].includes(response.headers.get("AoE-Error-Code") ?? "");
+
+/**
+ * Remove one queued prompt (DELETE /queue/{id}); `removal` names it for `keepServerQueuedPrompt`.
+ * "refused": this dashboard may not remove rows, now or on a retry.
+ * "unanswered": anything else, as a status alone can come from a proxy while the request still runs, and a 401
+ * lasts only until the next sign-in.
+ */
 export async function removeServerQueuedPrompt(
   sessionId: string,
   promptId: string,
-): Promise<"removed" | "gone" | "failed"> {
+  removal?: string,
+  signal?: AbortSignal,
+): Promise<"removed" | "gone" | "withdrawn" | "refused" | "failed" | "unanswered"> {
+  const query = removal === undefined ? "" : `?removal=${encodeURIComponent(removal)}`;
   try {
-    const response = await fetch(queuePath(sessionId, promptId), { method: "DELETE" });
-    if (response.ok) return "removed";
-    return response.status === 404 ? "gone" : "failed";
+    const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE", signal });
+    if (response.status === 204) return "removed";
+    if (response.status === 404 && (await response.text()) === "queued prompt not found") return "gone";
+    if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
+      return "withdrawn";
+    }
+    if (refusesQueueChange(response)) return "refused";
+    return removalNotSaved(response) ? "failed" : "unanswered";
+  } catch {
+    return "unanswered";
+  }
+}
+
+/**
+ * Withdraw unanswered removals of one row (POST /queue/{id}/keep). Once it answers, none of
+ * them can take the row while it is queued; `cleared` says a removal took the row out of the queue.
+ * "refused": this dashboard may not change the queue. Anything else is to ask again, "no_route" too: a Daemon
+ * without the route answers 405, but so can a proxy.
+ */
+export async function keepServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  removals: readonly string[],
+  signal?: AbortSignal,
+): Promise<{ queued: boolean; cleared: boolean } | "refused" | "no_route" | "failed"> {
+  try {
+    const init = { ...jsonInit("POST", { removals }), signal };
+    const response = await fetch(`${queuePath(sessionId, promptId)}/keep`, init);
+    if (refusesQueueChange(response)) return "refused";
+    if (response.status === 405) return "no_route";
+    if (response.status !== 200) return "failed";
+    const { queued, cleared } = (await response.json()) as { queued?: unknown; cleared?: unknown };
+    return typeof queued === "boolean" && typeof cleared === "boolean" ? { queued, cleared } : "failed";
   } catch {
     return "failed";
   }
@@ -3873,7 +3928,7 @@ export async function setSessionIgnored(id: string, ignored: boolean): Promise<S
   }
 }
 
-/** Hide or unhide a Session in the Hidden section. Placement only: it still runs, notifies and takes sends. */
+/** Hide or unhide a Session in the Hidden section. It still runs and takes sends, but goes quiet (CONTEXT.md **Hidden**). */
 export async function setSessionHidden(id: string, hidden: boolean): Promise<SessionResponse | null> {
   try {
     return await sessionUpdate(id, "hidden", jsonInit("PATCH", { hidden }));
@@ -4820,6 +4875,8 @@ export interface SpeechConnection {
   address: string;
   model: string;
   signed_in: boolean;
+  /** Whether to send the words still being said about every second; a cloud provider hears each second once. */
+  live_drafts: boolean;
 }
 
 export interface SpeechCloudProvider {
@@ -4827,6 +4884,8 @@ export interface SpeechCloudProvider {
   name: string;
   /** Where the user gets a key. */
   keys_at: string;
+  /** What it costs beyond other providers. */
+  note?: string;
 }
 
 export interface SpeechStatus {
@@ -4855,7 +4914,7 @@ export type SpeechConnectResult = { ok: true; connection: SpeechConnection; seco
 /** `"refused"` where this Daemon offers no speech, as in CityHall mode; `null` when it did not answer. */
 export async function fetchSpeech(): Promise<SpeechStatus | "refused" | null> {
   try {
-    const reply = await fetch("/api/speech");
+    const reply = await fetch("/api/speech", { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) });
     if (reply.status === 403) return "refused";
     return reply.ok ? ((await reply.json()) as SpeechStatus) : null;
   } catch {
@@ -4878,11 +4937,28 @@ export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 
-/** `hints` are words to expect, such as names. */
-export function transcribeSpeech(wav: Blob, hints: string[]): Promise<SpeechText> {
+/** The first hints that make a short header, since a proxy may refuse 8 KB. The Daemon uses 50 characters of each and
+ *  1,000 in all. */
+function hintHeader(hints: string[]): string {
+  let header = "";
+  for (const hint of hints) {
+    // Without half characters, as a cut label can end in: encoding throws on one.
+    const next = `${header}${header && "%0A"}${encodeURIComponent(hint.slice(0, 100).replace(/\p{Surrogate}/gu, ""))}`;
+    if (next.length > 4000) break;
+    header = next;
+  }
+  return header;
+}
+
+/** `hints` are words to expect, such as names. The Daemon refuses it once `provider` is not the connected one. */
+export function transcribeSpeech(wav: Blob, hints: string[], provider: string): Promise<SpeechText> {
   return askSpeech("/api/speech/transcriptions", {
     method: "POST",
-    headers: { "Content-Type": "audio/wav", "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")) },
+    headers: {
+      "Content-Type": "audio/wav",
+      "AoE-Speech-Hints": hintHeader(hints),
+      "AoE-Speech-Provider": provider,
+    },
     body: wav,
   });
 }

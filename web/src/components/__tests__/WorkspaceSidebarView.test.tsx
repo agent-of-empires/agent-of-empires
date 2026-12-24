@@ -141,7 +141,7 @@ describe("the Hidden section", () => {
       .filter(([url]) => url === "/api/groups/hide")
       .map(([, init]) => JSON.parse(init!.body as string));
 
-  it("folds hidden rows above the footer with their waiting count, and a filter opens it", () => {
+  it("folds hidden rows above the footer, counting none that need you, and a filter opens it", () => {
     const old = { group_path: "old", hidden: true, hidden_group: "old" };
     const { onCreateSession } = renderSidebar(
       [
@@ -152,34 +152,41 @@ describe("the Hidden section", () => {
       ],
       { hiddenGroups: { default: ["old"] }, onCreateSession: vi.fn() },
     );
-    const section = screen.getByTestId("sidebar-hidden-section");
-    const toggle = screen.getByTestId("sidebar-hidden-toggle");
+    const section = () => screen.getByTestId("sidebar-hidden-section");
+    const toggle = () => screen.getByTestId("sidebar-hidden-toggle");
     expect(titles().map((t) => t.match(/kept|quiet|asks|done/)?.[0])).toEqual(["kept"]);
-    expect(toggle.textContent).toContain("Hidden (2)");
-    expect(screen.getByTestId("sidebar-hidden-waiting").textContent).toBe("· 1 waiting");
+    expect(toggle().textContent).toContain("Hidden (2)");
+    expect(within(section()).queryAllByText(/waiting/)).toEqual([]);
     const sunk = screen.getByTestId("sidebar-sunk-section");
-    expect(section.compareDocumentPosition(sunk) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(section().compareDocumentPosition(sunk) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // Needs you lists the waiting hidden row, under its Group's header in the section.
+    // Needs you leaves the waiting hidden row out; a query lists it under its Group's header in the section.
     toggleFilter();
-    fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
+    const needsYou = screen.getByTestId("sidebar-filter-needs-you");
+    fireEvent.click(needsYou);
+    expect(screen.getByTestId("sidebar-filter-needs-you-count").textContent).toBe("0");
+    expect(titles()).toEqual([]);
+    fireEvent.click(needsYou);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "asks" } });
     expect(
-      within(section)
+      within(section())
         .getAllByTestId("sidebar-session-row")
         .map((r) => r.textContent),
     ).toEqual([expect.stringContaining("asks")]);
-    expect(within(section).getByTestId("sidebar-group-header").textContent).toContain("old");
+    expect(within(section()).getByTestId("sidebar-group-header").textContent).toContain("old");
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "" } });
     toggleFilter();
 
-    fireEvent.click(toggle);
+    fireEvent.click(toggle());
+    expect(within(section()).queryByTestId("sidebar-group-waiting-badge")).toBeNull();
     expect(
-      within(section)
+      within(section())
         .getAllByTestId("sidebar-session-row")
         .map((r) => r.textContent),
     ).toEqual([expect.stringContaining("asks"), expect.stringContaining("quiet")]);
 
     // A hidden row keeps the ordinary row's project action, under a Group and on its own.
-    for (const row of within(section).getAllByTestId("sidebar-session-row")) {
+    for (const row of within(section()).getAllByTestId("sidebar-session-row")) {
       fireEvent.contextMenu(row);
       fireEvent.click(screen.getByTestId("sidebar-context-menu-new-session"));
     }

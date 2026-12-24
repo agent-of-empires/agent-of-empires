@@ -125,6 +125,9 @@ pub struct AcpRunnerArgs {
     /// Launch config the daemon wrote for the proxy; the runner removes it at exit.
     #[arg(long)]
     pub proxy_launch_config: Option<PathBuf>,
+    /// Version dir of aoe's adapter install the agent runs from; leased for the run.
+    #[arg(long)]
+    pub adapter_version_dir: Option<PathBuf>,
     /// Agent program + args after `--`.
     #[arg(last = true, required = true)]
     pub agent_argv: Vec<String>,
@@ -164,11 +167,19 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Paths are derived from the session id; reject traversal before touching the filesystem.
     worker_registry::validate_session_id(&args.session_id).context("invalid --session-id")?;
     init_runner_logging(&args.session_id)?;
-    let _adapter_lease = match crate::session::get_app_dir() {
-        Ok(dir) => crate::acp::adapters::hold_version_lease(&dir, &args.agent_argv)
-            .context("lease the adapter version")?,
-        Err(_) => None,
-    };
+    // A runner started by an older Daemon has no flag; its argv names the version.
+    let adapter_version_dir = args.adapter_version_dir.clone().or_else(|| {
+        let app_dir = crate::session::get_app_dir().ok()?;
+        crate::acp::adapters::explicit_version_dir(
+            &app_dir,
+            args.agent_argv.iter().map(String::as_str),
+        )
+    });
+    let _adapter_lease = adapter_version_dir
+        .as_deref()
+        .map(crate::acp::adapters::hold_version_lease)
+        .transpose()
+        .context("lease the adapter version")?;
 
     if let Ok(dir) = crate::session::get_app_dir() {
         let mut poll =
@@ -786,6 +797,7 @@ mod tests {
             adapter_compat: None,
             execution: None,
             proxy_launch_config: None,
+            adapter_version_dir: None,
             agent_argv: vec!["sh".into(), "-c".into(), "printf born > agent-born".into()],
         };
         let record = WorkerRecord::new(

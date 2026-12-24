@@ -6,13 +6,13 @@ export function ServerSettingsBanner({ onRetry }: { onRetry: () => void }) {
   return (
     <div
       role="alert"
-      className="bg-status-waiting/10 border-b border-status-waiting/30 px-4 py-2 flex items-center justify-center gap-3 text-meta text-text-primary animate-fade-in"
+      className="bg-status-warning/10 border-b border-status-warning/30 px-4 py-2 flex items-center justify-center gap-3 text-meta text-text-primary animate-fade-in"
     >
       <span>Couldn't load this server's settings, so actions that change things are hidden.</span>
       <button
         type="button"
         onClick={onRetry}
-        className="rounded border border-status-waiting/40 px-2 py-0.5 text-text-primary hover:bg-status-waiting/10 cursor-pointer"
+        className="rounded border border-status-warning/40 px-2 py-0.5 text-text-primary hover:bg-status-warning/10 cursor-pointer"
       >
         Retry
       </button>

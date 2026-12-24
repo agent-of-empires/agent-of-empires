@@ -383,34 +383,22 @@ impl HomeView {
 
     /// Sessions that need you under each header path, by profile, in one pass. Under
     /// Repository a header holds the rows at or beneath its `repo/group` path; under Groups,
-    /// the rows at or beneath its group path.
+    /// the rows at or beneath its group path. A hidden row counts nowhere, as on the web.
     pub(super) fn needs_you_counts(&self) -> NeedsYouCounts {
         let active = self.active_profile.as_deref();
         let mut counts = NeedsYouCounts::default();
         for inst in self.instances.values() {
-            if !inst.needs_you() || active.is_some_and(|p| inst.source_profile != p) {
+            if !self.needs_you_outside_hidden(inst)
+                || active.is_some_and(|p| inst.source_profile != p)
+            {
                 continue;
             }
             let path = match self.group_by {
                 GroupByMode::Project => project_view_path(inst),
                 GroupByMode::Group => inst.group_path.clone(),
             };
-            // A hidden row counts for the Hidden section and the hidden groups inside it.
-            let hidden = self.in_hidden_section(inst);
-            let tree = self.group_trees.get(&inst.source_profile);
-            let counted = |p: &str| {
-                !hidden
-                    || (self.group_by == GroupByMode::Group
-                        && tree.is_some_and(|tree| tree.hides_group(p)))
-            };
             let ends = path.match_indices('/').map(|(at, _)| at);
-            let section = hidden.then_some(crate::session::HIDDEN_SECTION_PATH);
-            for key in ends
-                .chain([path.len()])
-                .map(|end| &path[..end])
-                .filter(|p| counted(p))
-                .chain(section)
-            {
+            for key in ends.chain([path.len()]).map(|end| &path[..end]) {
                 *counts
                     .0
                     .entry(key.to_owned())
@@ -496,10 +484,22 @@ impl HomeView {
         }
     }
 
-    /// Whether the needs-you filter lists `inst`: it needs you, or it is the selection kept.
+    /// Whether the needs-you filter lists `inst`: it needs you, or it is the selection kept,
+    /// and it is not hidden.
     pub(super) fn listed_by_needs_you(&self, inst: &Instance) -> bool {
-        inst.needs_you()
-            || (self.needs_you_kept.as_deref() == Some(inst.id.as_str()) && !inst.is_dismissed())
+        let kept = self.needs_you_kept.as_deref() == Some(inst.id.as_str()) && !inst.is_dismissed();
+        (inst.needs_you() || kept) && !self.stored_row_hidden(inst)
+    }
+
+    /// A hidden row needs you nowhere: no header counts it and the filter does not list it.
+    fn needs_you_outside_hidden(&self, inst: &Instance) -> bool {
+        inst.needs_you() && !self.stored_row_hidden(inst)
+    }
+
+    /// Repository grouping hands over a copy whose `group_path` is a display path, so the
+    /// Hidden section is read from the stored row.
+    fn stored_row_hidden(&self, inst: &Instance) -> bool {
+        self.in_hidden_section(self.get_instance(&inst.id).unwrap_or(inst))
     }
 
     /// Keep the selected session listed under the needs-you filter until the selection leaves

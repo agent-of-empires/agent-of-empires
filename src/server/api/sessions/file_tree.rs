@@ -10,7 +10,7 @@ use axum::extract::{rejection::JsonRejection, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use cap_std::fs::{Dir, Metadata, OpenOptions};
+use cap_std::fs::{Dir, FileType, Metadata, OpenOptions};
 use serde::{Deserialize, Serialize};
 
 use super::diff::SessionFileScope;
@@ -32,12 +32,31 @@ pub struct TreePathQuery {
     pub path: String,
 }
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryKind {
     Dir,
     File,
     Symlink,
+}
+
+impl From<FileType> for EntryKind {
+    fn from(kind: FileType) -> Self {
+        if kind.is_dir() {
+            Self::Dir
+        } else if kind.is_symlink() {
+            Self::Symlink
+        } else {
+            Self::File
+        }
+    }
+}
+
+/// The entry the user confirmed deleting: a replacement of another kind is kept.
+#[derive(Deserialize)]
+pub struct DeleteEntryQuery {
+    pub path: String,
+    pub kind: EntryKind,
 }
 
 #[derive(Serialize)]
@@ -132,11 +151,24 @@ fn is_git_name(name: &std::ffi::OsStr) -> bool {
 }
 
 /// The layout git itself looks for, so a `.bare` or any other git dir counts
-/// whatever its name and whether or not a repository library can open it.
+/// whatever its name and whether or not a repository library can open it. A
+/// linked worktree's admin folder has `commondir` in place of `objects` and `refs`.
+fn git_layout(has: impl Fn(&str) -> bool) -> bool {
+    has("HEAD") && (has("commondir") || (has("objects") && has("refs")))
+}
+
 fn is_git_dir(dir: &Dir) -> bool {
-    ["HEAD", "objects", "refs"]
-        .iter()
-        .all(|name| dir.symlink_metadata(name).is_ok())
+    git_layout(|name| dir.symlink_metadata(name).is_ok())
+}
+
+/// Whether `path`, under the session root `root`, is or lies in git data. Both canonical.
+pub(super) fn in_git_data(root: &FsPath, path: &FsPath) -> bool {
+    path.ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .any(|dir| {
+            dir.file_name().is_some_and(is_git_name)
+                || git_layout(|name| dir.join(name).symlink_metadata().is_ok())
+        })
 }
 
 /// Walks up from `fd` through `..` until the folder with identity `root`.
@@ -389,9 +421,7 @@ fn list(roots: &[PathBuf], path: &str) -> Result<TreeListing, TreeError> {
             kind = folder.dir.symlink_metadata(&name).map(|m| m.file_type());
         }
         let kind = match kind {
-            Ok(kind) if kind.is_dir() => EntryKind::Dir,
-            Ok(kind) if kind.is_symlink() => EntryKind::Symlink,
-            Ok(_) => EntryKind::File,
+            Ok(kind) => EntryKind::from(kind),
             // Removed since the folder was read.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(io_error(error)),
@@ -450,19 +480,36 @@ fn move_entry(
     crate::process::rename_exclusive(&from.fd()?, &from.leaf, &to.fd()?, &to.leaf).map_err(io_error)
 }
 
-fn delete(roots: &[PathBuf], instance: &Instance, path: &str) -> Result<(), TreeError> {
+fn delete(
+    roots: &[PathBuf],
+    instance: &Instance,
+    path: &str,
+    confirmed: EntryKind,
+) -> Result<(), TreeError> {
     let protected = Protected::new(roots);
     let entry = protected.entry(path)?;
     entry.sandbox_check(instance, Some(&entry.metadata()?))?;
     let _save = SAVES.lock();
     let entry = protected.recheck(path, &entry)?;
     let dir = &entry.folder.dir;
-    if entry.metadata()?.is_dir() {
-        dir.remove_dir_all(&entry.leaf)
-    } else {
-        dir.remove_file(&entry.leaf)
+    let kind = EntryKind::from(entry.metadata()?.file_type());
+    if kind != confirmed {
+        return Err((
+            StatusCode::CONFLICT,
+            "This entry changed since you chose to delete it; check it and try again",
+        ));
     }
-    .map_err(io_error)
+    if kind == EntryKind::Dir {
+        // The removal can fail after deleting part of the folder.
+        dir.remove_dir_all(&entry.leaf).map_err(|error| {
+            (
+                io_error(error).0,
+                "Could not delete the whole folder; part of it may be gone",
+            )
+        })
+    } else {
+        dir.remove_file(&entry.leaf).map_err(io_error)
+    }
 }
 
 pub async fn list_session_dir(
@@ -563,10 +610,10 @@ pub async fn move_session_entry(
 pub async fn delete_session_entry(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Query(query): Query<TreePathQuery>,
+    Query(query): Query<DeleteEntryQuery>,
 ) -> Response {
     write(state, id, StatusCode::NO_CONTENT, move |roots, instance| {
-        delete(roots, instance, &query.path)
+        delete(roots, instance, &query.path, query.kind)
     })
     .await
 }
@@ -617,7 +664,7 @@ mod tests {
         move_entry(&roots, &inst, &mv).unwrap();
         assert_eq!(names(&roots, "src").len(), 2);
 
-        delete(&roots, &inst, "src").unwrap();
+        delete(&roots, &inst, "src", EntryKind::Dir).unwrap();
         assert!(names(&roots, "").is_empty());
     }
 
@@ -653,6 +700,10 @@ mod tests {
             fs::create_dir_all(roots[0].join("nested/.bare").join(sub)).unwrap();
         }
         fs::write(roots[0].join("nested/.bare/HEAD"), "garbage").unwrap();
+        // A linked worktree's admin folder, whose common repository is elsewhere.
+        fs::create_dir(roots[0].join("admin")).unwrap();
+        fs::write(roots[0].join("admin/HEAD"), "ref: refs/heads/b\n").unwrap();
+        fs::write(roots[0].join("admin/commondir"), "/elsewhere/.git\n").unwrap();
         // A workspace repo outside the project, reached through an alias to its `.git`.
         let external = tempfile::tempdir().unwrap();
         let external = external.path().canonicalize().unwrap();
@@ -660,7 +711,7 @@ mod tests {
         std::os::unix::fs::symlink(external.join(".git"), roots[0].join("ext-git")).unwrap();
         let with_external = [roots[0].clone(), external.clone()];
 
-        let cases: [(&str, Result<(), TreeError>, StatusCode); 17] = [
+        let cases: [(&str, Result<(), TreeError>, StatusCode); 19] = [
             (
                 "parent dir",
                 create(&roots, &inst, &new("../x")),
@@ -673,12 +724,12 @@ mod tests {
             ),
             (
                 "session root",
-                delete(&roots, &inst, ""),
+                delete(&roots, &inst, "", EntryKind::Dir),
                 StatusCode::BAD_REQUEST,
             ),
             (
                 "workspace repo",
-                delete(&workspace, &inst, "repo"),
+                delete(&workspace, &inst, "repo", EntryKind::Dir),
                 StatusCode::FORBIDDEN,
             ),
             (
@@ -688,22 +739,22 @@ mod tests {
             ),
             (
                 "delete .git",
-                delete(&roots, &inst, ".git"),
+                delete(&roots, &inst, ".git", EntryKind::Dir),
                 StatusCode::FORBIDDEN,
             ),
             (
                 "delete .GIT",
-                delete(&roots, &inst, ".GIT"),
+                delete(&roots, &inst, ".GIT", EntryKind::Dir),
                 StatusCode::FORBIDDEN,
             ),
             (
                 "delete .bare",
-                delete(&bare, &inst, ".bare"),
+                delete(&bare, &inst, ".bare", EntryKind::Dir),
                 StatusCode::FORBIDDEN,
             ),
             (
                 "delete a worktree",
-                delete(&roots, &inst, "wt"),
+                delete(&roots, &inst, "wt", EntryKind::Dir),
                 StatusCode::FORBIDDEN,
             ),
             (
@@ -713,33 +764,43 @@ mod tests {
             ),
             (
                 "delete a folder holding a clone",
-                delete(&roots, &inst, "vendor"),
+                delete(&roots, &inst, "vendor", EntryKind::Dir),
                 StatusCode::FORBIDDEN,
             ),
             (
                 "delete through a .git alias",
-                delete(&roots, &inst, "git-alias/objects"),
+                delete(&roots, &inst, "git-alias/objects", EntryKind::Dir),
                 StatusCode::FORBIDDEN,
             ),
             (
                 "delete a nested git dir",
-                delete(&roots, &inst, "nested/.bare"),
+                delete(&roots, &inst, "nested/.bare", EntryKind::Dir),
                 StatusCode::FORBIDDEN,
             ),
             (
                 "delete inside a nested git dir",
-                delete(&roots, &inst, "nested/.bare/objects"),
+                delete(&roots, &inst, "nested/.bare/objects", EntryKind::Dir),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "move a linked worktree's admin folder",
+                move_entry(&roots, &inst, &mv("admin", "admin2")),
                 StatusCode::FORBIDDEN,
             ),
             (
                 "delete through an external repo's .git alias",
-                delete(&with_external, &inst, "ext-git/objects"),
+                delete(&with_external, &inst, "ext-git/objects", EntryKind::Dir),
                 StatusCode::FORBIDDEN,
             ),
             (
                 "move into .git",
                 move_entry(&roots, &inst, &mv("a", ".git/a")),
                 StatusCode::FORBIDDEN,
+            ),
+            (
+                "a file confirmed, a folder there now",
+                delete(&roots, &inst, "repo", EntryKind::File),
+                StatusCode::CONFLICT,
             ),
             (
                 "into itself",
@@ -752,9 +813,11 @@ mod tests {
         }
         assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
         assert_eq!(fs::read_to_string(roots[0].join("b")).unwrap(), "b");
+        assert!(roots[0].join("repo/sub").is_dir());
         assert!(roots[0].join(".git/objects").is_dir());
         assert!(bare[0].join(".bare").is_dir() && roots[0].join("vendor/lib/.git").is_dir());
         assert!(roots[0].join("nested/.bare/objects").is_dir());
+        assert!(roots[0].join("admin/commondir").is_file());
         assert!(external.join(".git/objects").is_dir());
     }
 
@@ -767,8 +830,11 @@ mod tests {
         inst.archived_at = Some(crate::time::Timestamp::now());
         let id = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        let path = || TreePathQuery { path: "a".into() };
-        let delete = delete_session_entry(State(state.clone()), Path(id.clone()), Query(path()));
+        let query = DeleteEntryQuery {
+            path: "a".into(),
+            kind: EntryKind::File,
+        };
+        let delete = delete_session_entry(State(state.clone()), Path(id.clone()), Query(query));
         let save = super::super::file_edit::save_session_file(
             State(state),
             Path(id),

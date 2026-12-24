@@ -305,6 +305,10 @@ impl Instance {
             stored.sandbox_info = self.sandbox_info.clone();
             stored.capture_started_at = self.capture_started_at;
             stored.launch_executable = self.launch_executable.clone();
+            stored.launch_declaration = self.launch_declaration.clone();
+            stored
+                .host_terminal_takeover_owner
+                .clone_from(&self.host_terminal_takeover_owner);
             stored.active_execution = self.active_execution.clone();
             if restart && stored.agent_session_id == self.agent_session_id {
                 stored.resume_probe_failed_sid = self.resume_probe_failed_sid.clone();
@@ -391,6 +395,7 @@ impl Instance {
             acp_load_session_capable,
             resume_probe_failed_sid,
             active_execution,
+            unwritten_pin,
             sandbox_launch,
             acp_effort,
             acp_model_config,
@@ -428,6 +433,9 @@ impl Instance {
             }
             row.capture_started_at = self.capture_started_at;
             row.launch_executable.clone_from(&self.launch_executable);
+            row.launch_declaration.clone_from(&self.launch_declaration);
+            row.host_terminal_takeover_owner
+                .clone_from(&self.host_terminal_takeover_owner);
             if let (Some(prior), Some(current), Some(stored)) = (
                 sandbox_prior,
                 self.sandbox_info.as_ref(),
@@ -974,6 +982,19 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_restart_restores_the_unwritten_pin() {
+        let mut before = Instance::new("pinned", "/tmp");
+        before.unwritten_pin = Some(UnwrittenPin {
+            session_id: "sid".into(),
+            launch_id: "launch-1".into(),
+        });
+        let admitted = Instance::new("pinned", "/tmp");
+        let mut row = admitted.clone();
+        assert!(row.restore_refused_restart_fields(&before, &admitted, Status::Starting));
+        assert_eq!(row.unwritten_pin, before.unwritten_pin);
+    }
 
     #[test]
     #[serial_test::serial]
@@ -1689,6 +1710,7 @@ mod tests {
         let storage =
             crate::session::storage::Storage::new_unwatched("lifecycle-launch-commit").unwrap();
         let mut committed = Instance::new("committed", "/tmp/test");
+        committed.tool = "prime-agent".into();
         let mut stale = Instance::new("stale", "/tmp/test");
         let mut overflow = Instance::new("overflow", "/tmp/test");
         overflow.lifecycle_generation = u64::MAX;
@@ -1710,7 +1732,12 @@ mod tests {
         let capture_floor = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567);
         committed.status = Status::Running;
         committed.capture_started_at = Some(capture_floor);
-        committed.launch_executable = Some("/opt/agent/bin/claude".into());
+        committed.record_launch_declaration(Some(LaunchDeclaration {
+            plugin: "agent-of-empires.prime-agent".into(),
+            command: "prime-fixture".into(),
+        }));
+        committed.record_launch_declaration(None);
+        committed.launch_executable = Some("/opt/agent/bin/prime-agent".into());
         committed
             .commit_lifecycle_launch(&storage, reserved_generation, false, None)
             .unwrap();
@@ -1724,9 +1751,14 @@ mod tests {
         assert_eq!(disk.lifecycle_generation, committed.lifecycle_generation);
         assert_eq!(disk.status, Status::Running);
         assert_eq!(disk.capture_started_at, Some(capture_floor));
+        assert!(disk.launch_declaration.is_none());
+        assert_eq!(
+            disk.host_terminal_takeover_owner.as_deref(),
+            Some("agent-of-empires.prime-agent")
+        );
         assert_eq!(
             disk.launch_executable.as_deref(),
-            Some(std::path::Path::new("/opt/agent/bin/claude"))
+            Some(std::path::Path::new("/opt/agent/bin/prime-agent"))
         );
 
         stale

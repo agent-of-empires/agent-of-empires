@@ -1,8 +1,9 @@
 //! Events synthesized from a tool call's raw input: wakeups, monitors, and
 //! background agent launches.
 
+use crate::acp::aoe_meta::{Handled, Primitive};
 use crate::acp::state::{Event, WorkflowLaunch};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 /// Claude cuts a longer `ScheduleWakeup` delay to this.
 const WAKEUP_MAX_DELAY_SECS: f64 = 60.0 * 60.0;
@@ -43,13 +44,6 @@ pub(super) fn wakeup_event_from_raw(raw_input: &serde_json::Value) -> Option<Eve
         .get("reason")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    info!(
-        target: "acp.protocol.wakeup",
-        delay_secs,
-        wake_at = %at,
-        reason = ?reason,
-        "emitting WakeupScheduled from ScheduleWakeup tool args"
-    );
     Some(Event::WakeupScheduled {
         at,
         reason,
@@ -74,11 +68,6 @@ pub(super) fn monitor_event_from_raw(raw_input: &serde_json::Value) -> Option<Ev
     if description.is_none() && !has_command {
         return None;
     }
-    info!(
-        target: "acp.protocol.wakeup",
-        description = ?description,
-        "emitting MonitorArmed from Monitor tool args"
-    );
     let persistent = raw_input.get("persistent").and_then(|v| v.as_bool()) == Some(true);
     let timeout_ms = (!persistent).then(|| {
         raw_input
@@ -113,7 +102,10 @@ pub(super) fn background_command_launched_from_value(v: &serde_json::Value) -> O
 /// The background task such a `Bash` launch, or a `Workflow` run, started, so
 /// the session stays busy until the task ends (reported through the session
 /// transcript, see `crate::acp::task_transcript`).
-pub(super) fn background_task_started_from_value(v: &serde_json::Value) -> Option<Event> {
+pub(super) fn background_task_started_from_value(
+    v: &serde_json::Value,
+    handled: Handled,
+) -> Option<Event> {
     let cc = v.get("_meta")?.get("claudeCode")?;
     let tr = cc.get("toolResponse")?;
     let tool_call_id = v
@@ -126,15 +118,21 @@ pub(super) fn background_task_started_from_value(v: &serde_json::Value) -> Optio
             .filter(|s| !s.is_empty())
     };
     match cc.get("toolName").and_then(|t| t.as_str())? {
-        "Bash" => Some(Event::BackgroundTaskStarted {
-            task_id: tr.get("backgroundTaskId")?.as_str()?.to_string(),
-            tool_call_id,
-            description: Some(String::new()),
-            workflow: None,
-            started_at: Some(crate::time::Timestamp::now()),
-        }),
+        "Bash" if !handled.contains(Primitive::BackgroundTask) => {
+            Some(Event::BackgroundTaskStarted {
+                task_id: tr.get("backgroundTaskId")?.as_str()?.to_string(),
+                tool_call_id,
+                description: Some(String::new()),
+                workflow: None,
+                started_at: Some(crate::time::Timestamp::now()),
+            })
+        }
         // The task tailer needs the tool call id to recognise the run's end.
-        "Workflow" if str_field("status") == Some("async_launched") && tool_call_id.is_some() => {
+        "Workflow"
+            if !handled.contains(Primitive::WorkflowRun)
+                && str_field("status") == Some("async_launched")
+                && tool_call_id.is_some() =>
+        {
             let name = str_field("workflowName").unwrap_or("Workflow").to_string();
             Some(Event::BackgroundTaskStarted {
                 task_id: str_field("taskId")?.to_string(),
@@ -182,9 +180,20 @@ pub(super) fn monitor_task_started_from_value(v: &serde_json::Value) -> Option<E
     if cc.get("toolName")?.as_str()? != "Monitor" {
         return None;
     }
+    let response = cc.get("toolResponse")?;
+    // Claude Code can put a timeout on a call that asked for `persistent`.
+    let timed = response
+        .get("persistent")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    let timeout_ms = response
+        .get("timeoutMs")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|ms| timed && *ms > 0);
     Some(Event::MonitorTaskStarted {
         tool_call_id: v.get("toolCallId")?.as_str()?.to_string(),
-        task_id: cc.get("toolResponse")?.get("taskId")?.as_str()?.to_string(),
+        task_id: response.get("taskId")?.as_str()?.to_string(),
+        timeout_ms,
     })
 }
 
@@ -252,6 +261,34 @@ mod tests {
                 ),
                 "{raw}"
             );
+        }
+    }
+
+    #[test]
+    fn a_monitor_reports_the_timeout_claude_gave_it() {
+        use serde_json::json;
+        for (response, want) in [
+            (
+                json!({"persistent": false, "timeoutMs": 1_800_000}),
+                Some(1_800_000),
+            ),
+            (json!({"persistent": true, "timeoutMs": 1_800_000}), None),
+            (json!({"persistent": false}), None),
+            (json!({"persistent": false, "timeoutMs": "1800000"}), None),
+            (json!({"persistent": false, "timeoutMs": 0}), None),
+            (json!({"timeoutMs": 1_800_000}), None),
+            (json!({"persistent": "false", "timeoutMs": 1_800_000}), None),
+        ] {
+            let mut response = response;
+            response["taskId"] = json!("t");
+            let update = json!({"toolCallId": "c",
+                "_meta": {"claudeCode": {"toolName": "Monitor", "toolResponse": response}}});
+            let mut expected = json!({"MonitorTaskStarted": {"tool_call_id": "c", "task_id": "t"}});
+            if let Some(ms) = want {
+                expected["MonitorTaskStarted"]["timeout_ms"] = json!(ms);
+            }
+            let event = monitor_task_started_from_value(&update);
+            assert_eq!(serde_json::to_value(event).unwrap(), expected, "{update}");
         }
     }
 
@@ -336,7 +373,10 @@ mod tests {
                 "_meta": {"claudeCode": {"toolName": "Workflow", "toolResponse": response}},
             })
         };
-        match background_task_started_from_value(&update(Some("toolu_1"), launched.clone())) {
+        match background_task_started_from_value(
+            &update(Some("toolu_1"), launched.clone()),
+            Handled::default(),
+        ) {
             Some(Event::BackgroundTaskStarted {
                 task_id,
                 tool_call_id,
@@ -373,7 +413,11 @@ mod tests {
             ("not launched", Some("toolu_1"), without("status")),
         ] {
             assert!(
-                background_task_started_from_value(&update(tool_call_id, response)).is_none(),
+                background_task_started_from_value(
+                    &update(tool_call_id, response),
+                    Handled::default()
+                )
+                .is_none(),
                 "{label}"
             );
         }

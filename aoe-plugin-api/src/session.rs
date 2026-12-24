@@ -1,5 +1,5 @@
-//! DTOs for the `sessions.create`, `sessions.turn.send`, `sessions.message.send` and
-//! `sessions.last_turn.get` RPCs.
+//! DTOs for the `sessions.create`, `sessions.turn.send`, `sessions.message.send`,
+//! `sessions.last_turn.get` and `sessions.reach.check` RPCs.
 
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +51,18 @@ pub struct SessionsCreateResponse {
 pub struct TurnSendRequest {
     pub session_id: String,
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReachCheckRequest {
+    pub session_id: String,
+    pub target_session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReachCheckResponse {
+    pub reachable: Vec<String>,
 }
 
 /// Request of `sessions.message.send`.

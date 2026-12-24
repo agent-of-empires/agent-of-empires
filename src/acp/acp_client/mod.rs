@@ -57,8 +57,9 @@ pub use reset::ResetSessionOutcome;
 #[cfg(any(test, debug_assertions))]
 pub use resolve_command::skip_fixed_search_dirs;
 pub use resolve_command::{
-    adapter_needing_setup, find_agent_binary, inject_agent_cli_env, install_pinned_adapter,
-    is_bare_command, on_agent_path, resolve_agent_command, ResolvedAgentCommand, Unresolved,
+    adapter_needing_setup, check_admitted_plugin_adapter, derived_agent_cli_env, find_agent_binary,
+    inject_agent_cli_env, install_pinned_adapter, is_bare_command, on_agent_path,
+    resolve_agent_command, ResolvedAgentCommand, Unresolved,
 };
 pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
@@ -190,6 +191,8 @@ struct SessionState {
     cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     rate_limit_rejections: Arc<std::sync::Mutex<HashMap<String, i64>>>,
     turns: Arc<TurnTracker>,
+    /// The pinned execution's card headers; unset falls back to the profile's.
+    tool_presentations: std::sync::OnceLock<Arc<agent_profiles::ToolPresentations>>,
     /// Holding its write lock stalls every cancel send.
     #[cfg(test)]
     cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
@@ -200,6 +203,15 @@ struct SessionState {
 }
 
 impl SessionState {
+    /// An empty table is a record from before headers were pinned; the profile's applies.
+    fn pin_presentations(&self, execution: Option<&agent_profiles::Execution>) {
+        if let Some(execution) = execution.filter(|e| !e.tool_presentations.is_empty()) {
+            let _ = self
+                .tool_presentations
+                .set(Arc::new(execution.tool_presentations.clone()));
+        }
+    }
+
     /// Allowed fs roots are the cwd plus any additional directories. A root
     /// that cannot be opened now stays unavailable; `spawn` rejects that case.
     fn pin_fs_roots(&self, cwd: &Path, additional_dirs: &[PathBuf]) -> &FsPolicy {
@@ -244,6 +256,7 @@ impl Default for SessionState {
             cancel_deadline: Arc::default(),
             rate_limit_rejections: Arc::default(),
             turns: Arc::default(),
+            tool_presentations: std::sync::OnceLock::new(),
             #[cfg(test)]
             cancel_send_gate: Arc::default(),
             #[cfg(test)]
@@ -694,8 +707,10 @@ impl AcpClient {
         if let Some(path) = config.additional_dirs.iter().find(|dir| !dir.exists()) {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
+        check_admitted_plugin_adapter(&mut config)?;
         inject_agent_cli_env(&mut config)?;
         let state = Arc::<SessionState>::default();
+        state.pin_presentations(config.execution.as_ref());
         state.pin_fs_roots(&config.cwd, &config.additional_dirs);
         state.turns.set_generation(config.generation);
         state.verify_fs_root(
@@ -928,7 +943,10 @@ impl AcpClient {
         proxy: Option<ProxySpec>,
         degraded: bool,
         adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
+        execution: Option<&agent_profiles::Execution>,
     ) -> Result<Self, AcpError> {
+        let state = Arc::<SessionState>::default();
+        state.pin_presentations(execution);
         let spec = ReattachSpec {
             socket_path,
             cwd,
@@ -940,7 +958,7 @@ impl AcpClient {
             proxy,
             degraded,
             adapter_compat,
-            state: Arc::default(),
+            state,
         };
         let mode = ConnectMode::Resume {
             acp_session_id: stored_acp_session_id,

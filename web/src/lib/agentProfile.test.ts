@@ -20,6 +20,6 @@ it.each<[string, string[], boolean]>([
 it("usableAgentProfile ignores a profile with an unknown version", () => {
   const monitor = { ...DEFAULT_AGENT_PROFILE, mobile_monitor_only: true };
   expect(usableAgentProfile(monitor).mobile_monitor_only).toBe(true);
-  expect(usableAgentProfile({ ...monitor, v: 2 } as unknown as AgentProfile)).toBe(DEFAULT_AGENT_PROFILE);
+  expect(usableAgentProfile({ ...monitor, v: 3 } as unknown as AgentProfile)).toBe(DEFAULT_AGENT_PROFILE);
   expect(usableAgentProfile(undefined)).toBe(DEFAULT_AGENT_PROFILE);
 });

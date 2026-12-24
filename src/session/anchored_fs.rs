@@ -168,6 +168,10 @@ pub(crate) struct DataFileStamp {
 }
 
 impl ResolvedDataFile {
+    pub(crate) fn is_alias(&self) -> bool {
+        self._source.is_some()
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let parent = path.parent().context("data file needs a parent")?;
         let parent = AnchoredDir::open(if parent.as_os_str().is_empty() {

@@ -12,6 +12,7 @@ pub(super) struct LaunchCommandParts {
     fork_mints_child: bool,
     fork_child_capturable: bool,
     sandbox_launch: Option<super::SandboxLaunch>,
+    launch_declaration: Option<super::LaunchDeclaration>,
 }
 
 #[derive(Default)]
@@ -34,6 +35,8 @@ pub(super) struct PreparedLaunch {
     pub(super) expected_prior_omp_generation: Option<String>,
     pub(super) execution: Option<super::execution::NativeExecution>,
     pub(super) sandbox_launch: Option<super::SandboxLaunch>,
+    /// The takeover declaration the launch branch taken runs, recorded on commit.
+    pub(super) launch_declaration: Option<super::LaunchDeclaration>,
     /// Relocated and store-adopted conversations require durable confirmation.
     pub(super) require_conversation_publication: bool,
 }
@@ -1132,6 +1135,9 @@ impl Instance {
     /// routing that keep it on the store its conversation was verified in. An
     /// admitted sandbox has neither: its container already routes to its store.
     fn resolve_launch_routing(&self) -> Result<LaunchRouting> {
+        if let Some(execution) = self.resolve_host_terminal_takeover()? {
+            return Ok((Some(execution), None));
+        }
         let target = self.conversation_target();
         let mut resolved = self.resolve_native_execution(target);
         if let (Err(error), Some((sid, binding, false))) = (&resolved, target) {
@@ -1297,6 +1303,7 @@ impl Instance {
                 fork_mints_child,
                 fork_child_capturable,
                 sandbox_launch,
+                launch_declaration,
             },
             mut execution,
             canonical_conversation,
@@ -1341,6 +1348,7 @@ impl Instance {
             sandbox_context_reset,
             execution,
             sandbox_launch,
+            launch_declaration,
             require_conversation_publication,
         })
     }
@@ -1463,15 +1471,36 @@ impl Instance {
         stripped.flatten().unwrap_or(supplied)
     }
 
+    /// The tool command, with the selected declaration's command standing in for the default
+    /// of a blank stored command.
+    pub(super) fn tool_command_from(
+        &self,
+        selected_command: Option<&str>,
+    ) -> std::borrow::Cow<'_, str> {
+        match selected_command {
+            Some(command) if self.command.is_empty() => std::borrow::Cow::Owned(command.to_owned()),
+            _ => self.get_tool_command(),
+        }
+    }
+
+    /// The launch command, with the selected declaration's command standing in for the default
+    /// of a blank stored command so one declaration answers for both command and owner.
+    fn launch_command_from(&self, selected_command: Option<&str>) -> String {
+        match selected_command {
+            Some(command) if self.command.is_empty() => command.to_owned(),
+            _ => self.get_launch_command(),
+        }
+    }
+
     /// Launch arguments for this launch. `omp` sends a bare word as a turn, so a
     /// positional startup prompt is dropped only when this launch replays the
     /// conversation that already received it. With `extra_args_delivered_turns` set, only
     /// those leading words drop.
-    fn launch_extra_args(&self) -> String {
+    fn launch_extra_args(&self, selected_command: Option<&str>) -> String {
         if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
             return self.extra_args.clone();
         }
-        let Ok(command) = shell_words::split(&self.get_launch_command()) else {
+        let Ok(command) = shell_words::split(&self.launch_command_from(selected_command)) else {
             return self.extra_args.clone();
         };
         let declared = self.declared_options();
@@ -1509,17 +1538,7 @@ impl Instance {
         if let Some(super::execution::NativeAgent::Declared(declared)) =
             execution.map(|execution| &execution.agent)
         {
-            return declared
-                .with_definition(|agent| {
-                    self.build_launch_command_for_agent_in(
-                        stores,
-                        execution,
-                        unpinned,
-                        expected,
-                        Some(agent),
-                    )
-                })
-                .context("invalid agent declaration")?;
+            return self.build_declared_launch_in(declared, stores, execution, unpinned, expected);
         }
         if execution.is_none() && crate::agents::get_agent(&self.tool).is_none() {
             let config = crate::session::config::repo_config::resolve_config_with_repo(
@@ -1546,24 +1565,42 @@ impl Instance {
                     self.command.is_empty()
                         || agent.contribution().command.as_deref() == Some(self.command.as_str())
                 }) {
-                    return declared
-                        .with_definition(|agent| {
-                            self.build_launch_command_for_agent_in(
-                                stores,
-                                execution,
-                                unpinned,
-                                expected,
-                                Some(agent),
-                            )
-                        })
-                        .context("invalid agent declaration")?;
+                    return self.build_declared_launch_in(
+                        &declared, stores, execution, unpinned, expected,
+                    );
                 }
             }
         }
         let agent = execution
             .and_then(|execution| execution.agent.builtin())
             .or_else(|| self.default_selector_agent());
-        self.build_launch_command_for_agent_in(stores, execution, unpinned, expected, agent)
+        self.build_launch_command_for_agent_in(stores, execution, unpinned, expected, agent, None)
+    }
+
+    /// Launch through `declared` and record it as the owner when it takes over a bundled tool.
+    fn build_declared_launch_in(
+        &mut self,
+        declared: &crate::plugin::agent_integration::DeclaredAgent,
+        stores: CaptureStorage<'_>,
+        execution: Option<&super::execution::NativeExecution>,
+        unpinned: Option<&UnpinnedCodexLaunch>,
+        expected: &mut ConversationState,
+    ) -> Result<LaunchCommandParts> {
+        let selected_command = declared.contribution().command.clone();
+        let mut parts = declared
+            .with_definition(|agent| {
+                self.build_launch_command_for_agent_in(
+                    stores,
+                    execution,
+                    unpinned,
+                    expected,
+                    Some(agent),
+                    selected_command.as_deref(),
+                )
+            })
+            .context("invalid agent declaration")??;
+        parts.launch_declaration = self.launch_owner(declared);
+        Ok(parts)
     }
 
     fn build_launch_command_for_agent_in(
@@ -1573,6 +1610,7 @@ impl Instance {
         unpinned: Option<&UnpinnedCodexLaunch>,
         expected: &mut ConversationState,
         agent: Option<&crate::agents::AgentDef>,
+        selected_command: Option<&str>,
     ) -> Result<LaunchCommandParts> {
         let parts = if self.is_sandboxed() {
             let fallback_container_name = execution
@@ -1681,11 +1719,11 @@ impl Instance {
             // The guard is about the text the user or declaration wrote, before
             // AoE renders and pins it: quoting AoE adds for a model value or a
             // program path is not a shell construct.
-            let supplied = self.launch_base_command(self.get_launch_command());
+            let supplied = self.launch_base_command(self.launch_command_from(selected_command));
             let guarded = appended_flag_invocation(&supplied, &self.extra_args);
             let launch_cmd =
                 self.freeze_native_invocation(supplied.clone(), execution, None, launch_context)?;
-            let extra_args = self.launch_extra_args();
+            let extra_args = self.launch_extra_args(selected_command);
             let base_cmd = if extra_args.is_empty() {
                 launch_cmd
             } else if self.command.is_empty() {
@@ -1822,10 +1860,17 @@ impl Instance {
                     fallback_runtime.as_ref(),
                     fallback_container_name.as_deref(),
                 ),
+                launch_declaration: None,
             }
         } else {
-            let mut result =
-                self.build_host_command_in(stores, agent, execution, unpinned, expected)?;
+            let mut result = self.build_host_command_in(
+                stores,
+                agent,
+                execution,
+                unpinned,
+                expected,
+                selected_command,
+            )?;
             result.launch_env.pane = if execution.is_none() {
                 crate::session::environment::resolve_host_environment_pairs(
                     &self.resolved_host_environment(),
@@ -1857,6 +1902,7 @@ impl Instance {
             execution,
             None,
             expected,
+            None,
         )
     }
 
@@ -1867,6 +1913,7 @@ impl Instance {
         execution: Option<&super::execution::NativeExecution>,
         unpinned: Option<&UnpinnedCodexLaunch>,
         expected: &mut ConversationState,
+        selected_command: Option<&str>,
     ) -> Result<LaunchCommandParts> {
         let fallback_identity = execution
             .is_none()
@@ -1882,6 +1929,7 @@ impl Instance {
             execution,
             unpinned,
             expected,
+            selected_command,
         )
     }
 
@@ -1901,6 +1949,7 @@ impl Instance {
             execution,
             None,
             expected,
+            None,
         )
     }
 
@@ -1952,6 +2001,7 @@ impl Instance {
         Ok(prefix)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_host_command_with_identity_extension_in(
         &mut self,
         stores: CaptureStorage<'_>,
@@ -1960,6 +2010,7 @@ impl Instance {
         execution: Option<&super::execution::NativeExecution>,
         unpinned: Option<&UnpinnedCodexLaunch>,
         expected: &mut ConversationState,
+        selected_command: Option<&str>,
     ) -> Result<LaunchCommandParts> {
         let routing = execution
             .map(|execution| execution.routing.as_slice())
@@ -1993,7 +2044,11 @@ impl Instance {
             fallback_profile = self.effective_profile();
             &fallback_profile
         };
-        let program = parse_launch_command(&self.get_tool_command()).and_then(|parsed| {
+        let tool_command = match selected_command {
+            Some(command) if self.command.is_empty() => std::borrow::Cow::Borrowed(command),
+            _ => self.get_tool_command(),
+        };
+        let program = parse_launch_command(&tool_command).and_then(|parsed| {
             parsed.words.first().and_then(|word| {
                 Path::new(word)
                     .file_name()
@@ -2019,7 +2074,8 @@ impl Instance {
                     // A blank stored command can still select an approved
                     // declaration whose command carries an assignment and fixed
                     // arguments; the binary alone would drop them.
-                    let supplied = self.launch_base_command(self.get_launch_command());
+                    let supplied =
+                        self.launch_base_command(self.launch_command_from(selected_command));
                     let guarded = appended_flag_invocation(&supplied, &self.extra_args);
                     let mut cmd = self.freeze_native_invocation(
                         supplied.clone(),
@@ -2030,7 +2086,7 @@ impl Instance {
                     if let Some((ref flag, _)) = identity_extension {
                         cmd.push_str(flag);
                     }
-                    let extra_args = self.launch_extra_args();
+                    let extra_args = self.launch_extra_args(selected_command);
                     if !extra_args.is_empty() {
                         // A model id carrying shell metacharacters (a
                         // context-window suffix such as `[1m]`) would abort the
@@ -2119,6 +2175,7 @@ impl Instance {
                         fork_child_capturable,
                         launch_env: LaunchEnvironment::default(),
                         sandbox_launch: None,
+                        launch_declaration: None,
                     })
                 }
                 None => Ok(LaunchCommandParts {
@@ -2129,6 +2186,7 @@ impl Instance {
                     fork_child_capturable,
                     launch_env: LaunchEnvironment::default(),
                     sandbox_launch: None,
+                    launch_declaration: None,
                 }),
             }
         } else {
@@ -2143,7 +2201,7 @@ impl Instance {
             if let Some((ref flag, _)) = identity_extension {
                 cmd.push_str(flag);
             }
-            let extra_args = self.launch_extra_args();
+            let extra_args = self.launch_extra_args(selected_command);
             if !extra_args.is_empty() {
                 cmd = format!("{} {}", cmd, extra_args);
             }
@@ -2222,6 +2280,7 @@ impl Instance {
                 fork_child_capturable,
                 launch_env: LaunchEnvironment::default(),
                 sandbox_launch: None,
+                launch_declaration: None,
             })
         }
     }
@@ -3276,22 +3335,22 @@ mod tests {
             ),
             None,
         );
-        assert_eq!(custom.launch_extra_args(), "haiku");
+        assert_eq!(custom.launch_extra_args(None), "haiku");
         // A command whose last word is a consumed value leaves no pending option,
         // so the message here is still a message.
         let mut consumed = custom.clone();
         consumed.command = "omp --system-prompt --model".into();
         consumed.extra_args = "'Reply with exactly: ok'".into();
-        assert_eq!(consumed.launch_extra_args(), "");
+        assert_eq!(consumed.launch_extra_args(None), "");
         // A trailing optional value does not swallow the next option's own value.
         let mut planned = custom.clone();
         planned.command = "omp --plan".into();
         planned.extra_args = "--model haiku 'Reply with exactly: ok'".into();
-        assert_eq!(planned.launch_extra_args(), "--model haiku");
+        assert_eq!(planned.launch_extra_args(None), "--model haiku");
         let mut replaced = custom.clone();
         replaced.extra_args_delivered_turns = Some(Vec::new());
         assert_eq!(
-            replaced.launch_extra_args(),
+            replaced.launch_extra_args(None),
             "haiku 'Reply with exactly: ok'"
         );
         // An explicit target has not received this prompt yet, so its turn is new.
@@ -3302,13 +3361,13 @@ mod tests {
             let mut explicit = custom.clone();
             explicit.resume_intent = intent.clone();
             assert_eq!(
-                explicit.launch_extra_args(),
+                explicit.launch_extra_args(None),
                 "haiku 'Reply with exactly: ok'",
                 "{intent:?}"
             );
             // Once the one-shot fork is consumed, the restart strips it.
             explicit.resume_intent = ResumeIntent::Default;
-            assert_eq!(explicit.launch_extra_args(), "haiku");
+            assert_eq!(explicit.launch_extra_args(None), "haiku");
         }
 
         resumed.set_agent_conversation(Some(sid.into()), Some(binding), None);
@@ -3606,6 +3665,379 @@ mod tests {
         assert!(launch(&[bind(&mounted_dir, true)]).is_err());
         let env = launch(&[bind(&mounted_dir, false)]).unwrap().env;
         assert!(env.contains(&("DIR".to_owned(), mounted_dir)), "{env:?}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(hook_base)]
+    async fn prime_host_terminal_takeover_dispatches_once_and_keeps_native_fallback() {
+        use crate::session::test_support::{
+            install_agent_plugin, install_login_shell_path_command, isolate_app_dir_at,
+        };
+        const ID: &str = "agent-of-empires.prime-agent";
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = isolate_app_dir_at(temp.path());
+        let starts = temp.path().join("daemon-starts");
+        let script = format!(
+            r#"#!/bin/sh
+case "$1" in
+    --mode) echo started >> '{}' ;;
+    shutdown) printf '%s\n' '{{"failed":[]}}'; exit 0 ;;
+esac
+exit 41
+"#,
+            starts.display()
+        );
+        let _native = install_login_shell_path_command(temp.path(), "prime-agent", &script);
+        crate::plugin::reload_registry();
+
+        let make_row = |args: &str| {
+            let mut row = Instance::new("prime-fixture", temp.path().to_str().unwrap());
+            row.tool = "prime-agent".into();
+            row.extra_args = args.into();
+            row
+        };
+        let prepare_with = |args: &str| {
+            let mut row = make_row(args);
+            row.prepare_launch_command(row.conversation_state())
+        };
+        let prepare = || prepare_with("");
+        let absent = prepare().unwrap();
+        assert!(absent.launch_declaration.is_none());
+        assert_eq!(
+            absent.execution.unwrap().program.file_name().unwrap(),
+            "prime-agent"
+        );
+
+        let manifest = r#"
+id = "agent-of-empires.prime-agent"
+name = "Prime fixture"
+version = "1.0.0"
+api_version = 21
+[[agent_integrations]]
+tool = "prime-agent"
+command = "prime-agent"
+[agent_integrations.launch]
+"#;
+        install_agent_plugin(ID, manifest);
+        crate::session::update_config(|config| {
+            let grant = config.plugins.get_mut(ID).unwrap().grant.as_mut().unwrap();
+            grant.takeover_policy = Some(aoe_plugin_api::PluginManifest::hash_bytes(b"[]"));
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        let stale_consent = prepare().unwrap();
+        assert!(stale_consent.launch_declaration.is_none());
+        assert_eq!(
+            stale_consent
+                .execution
+                .unwrap()
+                .program
+                .file_name()
+                .unwrap(),
+            "prime-agent"
+        );
+
+        install_agent_plugin(ID, manifest);
+        for args in ["--no-session", "--mode rpc", "--mode daemon", "--mode acp"] {
+            let unmanaged = prepare_with(args).unwrap();
+            assert!(unmanaged.launch_declaration.is_none(), "{args}");
+            assert!(unmanaged.execution.is_none(), "{args}");
+            let command = unmanaged.command.unwrap();
+            assert!(
+                command.contains("prime-agent") && command.contains(args),
+                "{command}"
+            );
+        }
+
+        let store_args = "--session-dir .prime/agent/native-session-dir";
+        let custom_store = prepare_with(store_args).unwrap().execution.unwrap().binding;
+        assert_eq!(
+            custom_store.stores,
+            [temp
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(".prime/agent/native-session-dir")]
+        );
+
+        let mut previously_native = make_row("");
+        previously_native.capture_started_at = Some(std::time::SystemTime::now());
+        let native_restart = previously_native
+            .prepare_launch_command(previously_native.conversation_state())
+            .unwrap();
+        assert!(native_restart.launch_declaration.is_none());
+
+        let mut plugin_row = make_row("");
+        let selected = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        plugin_row.capture_started_at = Some(std::time::SystemTime::now());
+        plugin_row.record_launch_declaration(selected.launch_declaration.clone());
+        let owner = selected.launch_declaration.unwrap();
+        assert_eq!(owner.plugin, ID);
+        assert_eq!(owner.command, "prime-agent");
+        let execution = selected.execution.unwrap();
+        assert_eq!(execution.binding.agent, "prime-agent");
+        let runtime = prime_runtime_for_capture(execution.capture.as_ref()).unwrap();
+        let failure = crate::process::prime::run(crate::process::prime::PrimeRunnerArgs {
+            runtime: serde_json::to_string(runtime).unwrap(),
+            daemon_command: None,
+            rewind_container_env: false,
+            command: vec!["sh".into(), "-c".into(), "exit 42".into()],
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{failure:#}").contains("Prime daemon exited during startup"));
+        assert_eq!(std::fs::read_to_string(starts).unwrap(), "started\n");
+        assert!(!runtime.directory.exists());
+
+        let restart = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert_eq!(restart.launch_declaration.as_ref(), Some(&owner));
+
+        let sid = "11111111-2222-4333-8444-555555555555";
+        plugin_row.set_agent_conversation(
+            Some(sid.into()),
+            Some(ConversationBinding {
+                session_id: sid.into(),
+                execution: Some(execution.binding),
+                provenance: ConversationProvenance::Observed,
+                transcript_path: None,
+            }),
+            None,
+        );
+        plugin_row.preflight_resume_launch().unwrap();
+        let continued = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert_eq!(continued.launch_declaration.as_ref(), Some(&owner));
+        assert!(continued
+            .command
+            .unwrap()
+            .contains(&format!("--resume {sid}")));
+
+        plugin_row.resume_intent = ResumeIntent::Use(sid.into());
+        plugin_row.resume_binding = plugin_row.agent_session_binding.clone();
+        let fallback = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert!(fallback.launch_declaration.is_none());
+        plugin_row.record_launch_declaration(fallback.launch_declaration);
+        let mut plugin_row: Instance =
+            serde_json::from_slice(&serde_json::to_vec(&plugin_row).unwrap()).unwrap();
+        let still_pinned = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert!(still_pinned.launch_declaration.is_none());
+        plugin_row.resume_intent = ResumeIntent::Default;
+        plugin_row.resume_binding = None;
+        let next = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert_eq!(next.launch_declaration.as_ref(), Some(&owner));
+
+        let super::super::execution::NativeAgent::Declared(prepared_agent) =
+            next.execution.unwrap().agent
+        else {
+            panic!("owned restart should prepare a declared launch");
+        };
+        crate::plugin::reload_registry();
+        assert!(prepared_agent.dispatch_with_host_terminal_grant(std::convert::identity));
+        let mut pending = make_row("");
+        let mut prepared = pending
+            .prepare_launch_command(pending.conversation_state())
+            .unwrap();
+        assert_eq!(prepared.launch_declaration.as_ref(), Some(&owner));
+        crate::session::update_config(|config| config.plugins.get_mut(ID).unwrap().enabled = false)
+            .unwrap();
+        crate::plugin::reload_registry();
+        if crate::tmux::is_tmux_available() {
+            use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+
+            let storage = crate::session::Storage::new_unwatched("prime-revoked-dispatch").unwrap();
+            pending.source_profile = storage.profile().to_owned();
+            storage
+                .update(|rows, _| {
+                    rows.push(pending.clone());
+                    Ok(())
+                })
+                .unwrap();
+            let generation = pending
+                .acquire_lifecycle_reservation(
+                    &storage,
+                    LifecycleOperation::Launch,
+                    Some(Status::Starting),
+                )
+                .unwrap();
+            let name = pending.tmux_session().unwrap().name().to_owned();
+            let _pane = TmuxTestSession::from_name(&name);
+            let dispatches = temp.path().join("revoked-dispatches");
+            // Keep the spawned pane alive without requiring a real Prime daemon in this fixture.
+            prepared.command = Some(format!(
+                "echo spawned >> '{}'; exec sleep 60",
+                dispatches.display()
+            ));
+            let _ = pending
+                .spawn_prepared_launch(None, &storage, prepared)
+                .unwrap_or_else(|failure| panic!("{:#}", failure.error));
+            wait_for_pane_command(&only_pane_id(&name), "sleep");
+            pending
+                .commit_lifecycle_launch(&storage, generation, false, None)
+                .unwrap();
+            let rows = storage.load().unwrap();
+            let stored = rows.iter().find(|row| row.id == pending.id).unwrap();
+            assert!(stored.launch_declaration.is_none());
+            assert!(stored.host_terminal_takeover_owner.is_none());
+            assert_eq!(std::fs::read_to_string(dispatches).unwrap(), "spawned\n");
+        }
+        let disabled = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert!(disabled.launch_declaration.is_none());
+        assert_eq!(
+            disabled.execution.unwrap().program.file_name().unwrap(),
+            "prime-agent"
+        );
+
+        crate::session::update_config(|config| {
+            let plugin = config.plugins.get_mut(ID).unwrap();
+            plugin.enabled = true;
+            plugin.grant = None;
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        assert!(plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap()
+            .launch_declaration
+            .is_none());
+
+        install_agent_plugin(ID, manifest);
+        let reapproved = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert_eq!(reapproved.launch_declaration.as_ref(), Some(&owner));
+
+        let mut resume = Instance::new("prime-fixture", temp.path().to_str().unwrap());
+        resume.tool = "prime-agent".into();
+        resume.extra_args = store_args.into();
+        resume.launch_declaration = Some(owner);
+        resume.capture_started_at = plugin_row.capture_started_at;
+        resume.resume_intent = ResumeIntent::Use(sid.into());
+        resume.resume_binding = Some(ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(custom_store.clone()),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        let resumed = resume
+            .prepare_launch_command(resume.conversation_state())
+            .unwrap();
+        assert!(resumed.launch_declaration.is_none());
+        assert_eq!(
+            resumed.execution.unwrap().binding.stores,
+            custom_store.stores
+        );
+        resume.resume_intent = ResumeIntent::Fork { from: sid.into() };
+        assert!(resume.resolve_host_terminal_takeover().unwrap().is_none());
+
+        let with_metadata = manifest.replace("api_version = 21", "api_version = 72");
+        for ineligible in [
+            manifest.replace("command = \"prime-agent\"", "command = \"prime-wrapper\""),
+            manifest.replace(
+                "command = \"prime-agent\"",
+                "command = \"PRIME_AGENT_SESSION_DIR=other prime-agent\"",
+            ),
+            format!("{with_metadata}\n[agent_integrations.launch.env]\nEXTRA = \"value\""),
+            format!("{with_metadata}\nready_markers = [\"input ready\"]"),
+            format!("{with_metadata}\nyolo = {{kind = \"flag\", flag = \"--no-session\"}}"),
+        ] {
+            let parsed = aoe_plugin_api::PluginManifest::from_toml_str(&ineligible).unwrap();
+            let disclosure = crate::plugin::agent_integration::host_terminal_consent_line(
+                ID,
+                &parsed.agent_integrations[0],
+            )
+            .unwrap();
+            assert!(disclosure.contains("Does not replace bundled launch"));
+            install_agent_plugin(ID, &ineligible);
+            assert!(prepare().unwrap().launch_declaration.is_none());
+        }
+        let wrapper = manifest.replace("command = \"prime-agent\"", "command = \"prime-wrapper\"");
+        install_agent_plugin(ID, &wrapper);
+        crate::session::update_config(|config| {
+            let grant = config.plugins.get_mut(ID).unwrap().grant.as_mut().unwrap();
+            grant.takeover_policy = Some(aoe_plugin_api::PluginManifest::hash_bytes(
+                br#"[["prime-agent","HostTerminal"]]"#,
+            ));
+        })
+        .unwrap();
+        let upgraded = crate::plugin::reload_registry();
+        assert!(upgraded.active().any(|plugin| plugin.id() == ID));
+        assert!(prepare().unwrap().launch_declaration.is_none());
+        let status_claim = with_metadata
+            .replace(
+                "api_version = 72",
+                "api_version = 72\ncapabilities = [\"session.integration\"]",
+            )
+            .replace(
+                "tool = \"prime-agent\"",
+                "tool = \"prime-agent\"\nprovider_versions = [\"=0.10.0\"]\nreplies = true",
+            );
+        install_agent_plugin(
+            "acme.alias-status",
+            r#"
+id = "acme.alias-status"
+name = "Alias status"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "alias-status"
+command = "alias-status"
+provider_versions = ["=1.0.0"]
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "working"
+"#,
+        );
+        let mut native_row = make_row("");
+        native_row.status = Status::Running;
+        native_row.detect_as = "alias-status".into();
+        let status = |row: &Instance| crate::plugin::agent_integration::owned_status(row, false);
+        assert!(crate::plugin::agent_integration::owns_status(
+            &native_row,
+            "alias-status",
+            native_row.status,
+        ));
+        assert_eq!(status(&native_row), None);
+        install_agent_plugin(ID, &status_claim);
+        assert_eq!(status(&native_row), Some((Status::Unknown, false)));
+        native_row.launch_declaration = Some(LaunchDeclaration {
+            plugin: ID.into(),
+            command: "prime-agent".into(),
+        });
+        assert_eq!(status(&native_row), Some((Status::Unknown, false)));
+        assert!(crate::plugin::agent_integration::replies_configured(
+            &native_row
+        ));
+        install_agent_plugin(ID, manifest);
+        assert_eq!(status(&native_row), None);
+        assert!(!crate::plugin::agent_integration::replies_configured(
+            &native_row
+        ));
+        let ordinary = prepare_with("--model test-model").unwrap();
+        assert_eq!(ordinary.launch_declaration.unwrap().plugin, ID);
+        assert!(ordinary.command.unwrap().contains("--model test-model"));
+        for flag in ["--resume", "--fork"] {
+            let error = prepare_with(&format!("{flag} prior-id"))
+                .err()
+                .expect("native conversation selector must be refused");
+            assert!(format!("{error:#}").contains(&format!("argument {flag} is not supported")));
+        }
     }
 
     fn prepared_launch(row: &Instance) -> PreparedLaunch {

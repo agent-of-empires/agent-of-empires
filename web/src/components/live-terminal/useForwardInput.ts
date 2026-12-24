@@ -34,7 +34,7 @@ export function useForwardInput({
   pointerCell: (clientX: number, clientY: number) => Cell;
   inputPaneMiddleRow: () => number;
   inputPaneMiddleCol: () => number;
-  forwardWheel: (up: boolean, sgr: boolean, col: number, row: number) => void;
+  forwardWheel: (up: boolean, sgr: boolean, col: number, row: number, count?: number) => void;
   forwardButton: (
     baseButton: number,
     release: boolean,
@@ -53,15 +53,15 @@ export function useForwardInput({
   const lastForwardCellRef = useRef<{ col: number; row: number } | null>(null);
   const onWheel = useCallback(
     (e: React.WheelEvent) => {
-      if (!forwardModeRef.current) return;
+      if (!forwardModeRef.current || !Number.isFinite(e.deltaY)) return;
       const unit = lineH || 16;
       const factor = e.deltaMode === 1 ? unit : e.deltaMode === 2 ? unit * (rowsRef.current || 1) : 1;
       wheelAccumRef.current += e.deltaY * factor;
       const { notches, remainder } = wheelNotches(wheelAccumRef.current, unit, 8);
       wheelAccumRef.current = remainder;
-      if (notches === 0) return;
+      if (!Number.isFinite(notches) || notches === 0) return;
       const { col, row } = pointerCell(e.clientX, e.clientY);
-      for (let i = 0; i < Math.abs(notches); i++) forwardWheel(notches < 0, mouseSgrRef.current, col, row);
+      forwardWheel(notches < 0, mouseSgrRef.current, col, row, Math.abs(notches));
     },
     [lineH, rowsRef, pointerCell, forwardWheel, forwardModeRef, mouseSgrRef],
   );
@@ -77,7 +77,7 @@ export function useForwardInput({
         if (!forwardModeRef.current) return;
         const { col } = pointerCell(clientX, clientY);
         const row = inputPaneMiddleRow();
-        for (let i = 0; i < count; i++) forwardWheel(up, mouseSgrRef.current, col, row);
+        forwardWheel(up, mouseSgrRef.current, col, row, count);
       });
     },
     [lineH, notchPacer, pointerCell, forwardWheel, forwardModeRef, mouseSgrRef, inputPaneMiddleRow],
@@ -91,7 +91,7 @@ export function useForwardInput({
         if (!forwardModeRef.current) return;
         const col = inputPaneMiddleCol();
         const row = inputPaneMiddleRow();
-        for (let i = 0; i < count; i++) forwardWheel(up, mouseSgrRef.current, col, row);
+        forwardWheel(up, mouseSgrRef.current, col, row, count);
       });
     },
     [notchPacer, forwardWheel, forwardModeRef, mouseSgrRef, inputPaneMiddleCol, inputPaneMiddleRow],

@@ -71,6 +71,16 @@ impl AccountState {
     pub fn has_headroom(&self, now_ms: i64) -> bool {
         self.unusable_until_ms <= now_ms && self.windows.iter().all(|w| w.until_ms <= now_ms)
     }
+
+    /// When the account has headroom again, or `None` when that is not known: the login failed,
+    /// or a deadline is only an estimate.
+    pub fn free_at_ms(&self, now_ms: i64) -> Option<i64> {
+        let in_force = || self.windows.iter().filter(|w| w.until_ms > now_ms);
+        if self.unusable_until_ms > now_ms || in_force().any(|w| w.estimated) {
+            return None;
+        }
+        in_force().map(|w| w.until_ms).max()
+    }
 }
 
 impl EventStore {

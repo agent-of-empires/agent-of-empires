@@ -23,6 +23,7 @@ describe("useNeedsYouCount", () => {
     session({ id: "unread", unread: true }),
     session({ id: "calm" }),
     session({ id: "snoozed", status: "Waiting", snoozed_until: "2026-01-01T00:00:00Z" }),
+    session({ id: "hidden", status: "Waiting", hidden: true }),
   ];
 
   it("counts Waiting, Error, urgent and, with the unread indicator on, unread Sessions, as the headers do", () => {
@@ -33,5 +34,10 @@ describe("useNeedsYouCount", () => {
       const { result } = renderHook(() => useNeedsYouCount(sessions), { wrapper: withUnread(enabled) });
       expect(result.current, `unread ${enabled}`).toBe(count);
     }
+  });
+
+  it("counts a hidden Session only for a focus-mode window, which counts its own", () => {
+    const { result } = renderHook(() => useNeedsYouCount(sessions, true), { wrapper: withUnread(false) });
+    expect(result.current).toBe(4);
   });
 });

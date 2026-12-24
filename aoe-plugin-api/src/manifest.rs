@@ -1219,6 +1219,150 @@ fn has_rust_only_regex_syntax(pattern: &str) -> bool {
     false
 }
 
+fn validate_tool_presentations(
+    i: usize,
+    presentations: &std::collections::BTreeMap<
+        String,
+        crate::agent_integration::AgentToolPresentationDeclaration,
+    >,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{
+        parse_tool_template, ToolTemplateFormat, ToolTemplatePart, TOOL_PRESENTATION_CHIPS_MAX,
+        TOOL_PRESENTATION_CHIP_MAX, TOOL_PRESENTATION_CHIP_TEMPLATES_MAX,
+        TOOL_PRESENTATION_CHIP_TEMPLATE_MAX, TOOL_PRESENTATION_FALLBACK_PRIMARY_MAX,
+        TOOL_PRESENTATION_ICON_MAX, TOOL_PRESENTATION_LABEL_MAX, TOOL_PRESENTATION_OMIT_ARGS_MAX,
+        TOOL_PRESENTATION_OMIT_ARG_MAX, TOOL_PRESENTATION_PRIMARY_ARGS_MAX,
+        TOOL_PRESENTATION_PRIMARY_ARG_MAX, TOOL_PRESENTATION_PRIMARY_TEMPLATES_MAX,
+        TOOL_PRESENTATION_PRIMARY_TEMPLATE_MAX, TOOL_PRESENTATION_TITLES_MAX,
+        TOOL_PRESENTATION_TITLE_MAX,
+    };
+    let titles: Vec<String> = presentations.keys().cloned().collect();
+    check(
+        titles.len() <= TOOL_PRESENTATION_TITLES_MAX
+            && titles.iter().all(|t| {
+                !t.is_empty()
+                    && t.len() <= TOOL_PRESENTATION_TITLE_MAX
+                    && t.chars().all(declaration_character_ok)
+            }),
+        format!(
+            "agent_integrations[{i}].profile.tool_presentations must name at most \
+             {TOOL_PRESENTATION_TITLES_MAX} tools, each a nonempty printable title of at most \
+             {TOOL_PRESENTATION_TITLE_MAX} bytes"
+        ),
+    );
+    let text_ok = |value: &str, max: usize| {
+        !value.is_empty()
+            && value.chars().count() <= max
+            && value.chars().all(declaration_character_ok)
+    };
+    // Unescaped in JSON, so the byte bounds hold in the `--execution` argv.
+    let unescaped = |value: &str, max: usize| value.len() <= max && !value.contains(['"', '\\']);
+    // At least one placeholder, so a template never shadows the later fallbacks.
+    let template_ok = |template: &str, max: usize, flag: bool| {
+        unescaped(template, max)
+            && parse_tool_template(template).is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|p| matches!(p, ToolTemplatePart::Arg { .. }))
+                    && parts.iter().all(|p| {
+                        flag || !matches!(
+                            p,
+                            ToolTemplatePart::Arg {
+                                format: ToolTemplateFormat::Flag,
+                                ..
+                            }
+                        )
+                    })
+            })
+    };
+    for (title, decl) in presentations {
+        let field = format!("agent_integrations[{i}].profile.tool_presentations.{title:?}");
+        check(
+            decl.icon.as_deref().is_none_or(|icon| {
+                icon.len() <= TOOL_PRESENTATION_ICON_MAX && lucide_icon_name_ok(icon)
+            }),
+            format!(
+                "{field}.icon must be a lucide kebab-case icon name of at most \
+                 {TOOL_PRESENTATION_ICON_MAX} bytes"
+            ),
+        );
+        check(
+            decl.label
+                .as_deref()
+                .is_none_or(|label| text_ok(label, TOOL_PRESENTATION_LABEL_MAX)),
+            format!("{field}.label must be 1..={TOOL_PRESENTATION_LABEL_MAX} printable characters"),
+        );
+        check(
+            decl.primary_args.len() <= TOOL_PRESENTATION_PRIMARY_ARGS_MAX
+                && profile_list_ok(&decl.primary_args, |arg| {
+                    arg.len() <= TOOL_PRESENTATION_PRIMARY_ARG_MAX
+                }),
+            format!(
+                "{field}.primary_args must hold at most {TOOL_PRESENTATION_PRIMARY_ARGS_MAX} \
+                 unique, nonempty printable names of at most {TOOL_PRESENTATION_PRIMARY_ARG_MAX} \
+                 bytes"
+            ),
+        );
+        check(
+            decl.chips.len() <= TOOL_PRESENTATION_CHIPS_MAX
+                && decl
+                    .chips
+                    .iter()
+                    .all(|chip| text_ok(chip, TOOL_PRESENTATION_CHIP_MAX)),
+            format!(
+                "{field}.chips must hold at most {TOOL_PRESENTATION_CHIPS_MAX} chips of \
+                 1..={TOOL_PRESENTATION_CHIP_MAX} printable characters"
+            ),
+        );
+        check(
+            decl.primary_templates.len() <= TOOL_PRESENTATION_PRIMARY_TEMPLATES_MAX
+                && profile_list_ok(&decl.primary_templates, |t| {
+                    template_ok(t, TOOL_PRESENTATION_PRIMARY_TEMPLATE_MAX, false)
+                }),
+            format!(
+                "{field}.primary_templates must hold at most \
+                 {TOOL_PRESENTATION_PRIMARY_TEMPLATES_MAX} unique templates of at most \
+                 {TOOL_PRESENTATION_PRIMARY_TEMPLATE_MAX} bytes without '\"' or '\\', each \
+                 with a {{arg}}, {{arg:duration}} or {{arg:duration_ms}} placeholder"
+            ),
+        );
+        check(
+            decl.fallback_primary.as_deref().is_none_or(|text| {
+                text_ok(text, TOOL_PRESENTATION_FALLBACK_PRIMARY_MAX)
+                    && unescaped(text, TOOL_PRESENTATION_FALLBACK_PRIMARY_MAX)
+            }),
+            format!(
+                "{field}.fallback_primary must be 1..={TOOL_PRESENTATION_FALLBACK_PRIMARY_MAX} \
+                 printable bytes without '\"' or '\\'"
+            ),
+        );
+        check(
+            decl.chip_templates.len() <= TOOL_PRESENTATION_CHIP_TEMPLATES_MAX
+                && profile_list_ok(&decl.chip_templates, |t| {
+                    template_ok(t, TOOL_PRESENTATION_CHIP_TEMPLATE_MAX, true)
+                }),
+            format!(
+                "{field}.chip_templates must hold at most {TOOL_PRESENTATION_CHIP_TEMPLATES_MAX} \
+                 unique templates of at most {TOOL_PRESENTATION_CHIP_TEMPLATE_MAX} bytes without \
+                 '\"' or '\\', each with a {{arg}}, {{arg:duration}}, {{arg:duration_ms}} or \
+                 {{arg:flag}} placeholder"
+            ),
+        );
+        check(
+            decl.omit_args.len() <= TOOL_PRESENTATION_OMIT_ARGS_MAX
+                && profile_list_ok(&decl.omit_args, |arg| {
+                    unescaped(arg, TOOL_PRESENTATION_OMIT_ARG_MAX)
+                }),
+            format!(
+                "{field}.omit_args must hold at most {TOOL_PRESENTATION_OMIT_ARGS_MAX} unique, \
+                 nonempty printable names of at most {TOOL_PRESENTATION_OMIT_ARG_MAX} bytes \
+                 without '\"' or '\\'"
+            ),
+        );
+    }
+}
+
 fn validate_agent_profile(
     i: usize,
     profile: &crate::agent_integration::AgentProfileDeclaration,
@@ -1232,7 +1376,7 @@ fn validate_agent_profile(
     const AGENT_PROFILE_REGEX_QUANTIFIER_MAX: usize = 2;
     let cards = &profile.card_aliases;
     let titles = &profile.special_titles;
-    let lists: [(&str, &[String]); 14] = [
+    let lists: [(&str, &[String]); 12] = [
         ("parent_meta_namespaces", &profile.parent_meta_namespaces),
         ("subagent_tool_names", &profile.subagent_tool_names),
         ("mcp_prefixes", &profile.mcp_prefixes),
@@ -1244,8 +1388,6 @@ fn validate_agent_profile(
         ("card_aliases.fetch", &cards.fetch),
         ("card_aliases.think", &cards.think),
         ("special_titles.skill_names", &titles.skill_names),
-        ("special_titles.schedule_names", &titles.schedule_names),
-        ("special_titles.harness_names", &titles.harness_names),
         ("special_titles.workflow_names", &titles.workflow_names),
     ];
     for (field, values) in lists {
@@ -1333,6 +1475,7 @@ fn validate_agent_profile(
             ),
         );
     }
+    validate_tool_presentations(i, &profile.tool_presentations, check);
     if let Some(pattern) = &profile.memory_path_regex {
         let ok = !pattern.is_empty()
             && pattern.len() <= AGENT_PROFILE_REGEX_MAX
@@ -1379,6 +1522,87 @@ fn validate_agent_profile(
                     "agent_integrations[{i}].profile.memory_path_regex must not use `(?` groups other \
                      than `(?:`, or Rust-only escapes (`\\A`, `\\z`, `\\Z`, `\\p`, `\\P`, `\\x{{`, \
                      `\\u{{`), the Unicode-aware `\\d`, `\\s`, `\\w` and `\\b`, or a `]` first in a bracket class, which browsers do not read the same"
+                ),
+            );
+        }
+    }
+    validate_agent_help(i, profile, check);
+}
+
+/// The sign-in steps and startup error hints the dashboard shows the user.
+fn validate_agent_help(
+    i: usize,
+    profile: &crate::agent_integration::AgentProfileDeclaration,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{
+        valid_env_key, AGENT_PROFILE_COMMAND_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_STARTUP_ERROR_HINTS_MAX, AGENT_STARTUP_ERROR_HINT_BODY_MAX,
+        AGENT_STARTUP_ERROR_HINT_MATCH_MIN,
+    };
+    let text_ok = |value: &str, max: usize| {
+        !value.trim().is_empty()
+            && value.len() <= max
+            && value.chars().all(declaration_character_ok)
+    };
+    if let Some(sign_in) = &profile.sign_in {
+        for (field, command) in [
+            ("command", Some(&sign_in.command)),
+            ("sandbox_command", sign_in.sandbox_command.as_ref()),
+        ] {
+            if let Some(command) = command {
+                check(
+                    text_ok(command, AGENT_PROFILE_COMMAND_MAX),
+                    format!(
+                        "agent_integrations[{i}].profile.sign_in.{field} must be 1..={AGENT_PROFILE_COMMAND_MAX} \
+                         printable bytes"
+                    ),
+                );
+            }
+        }
+        check(
+            sign_in.api_key_env.len() <= AGENT_PROFILE_STRING_MAX
+                && valid_env_key(&sign_in.api_key_env),
+            format!(
+                "agent_integrations[{i}].profile.sign_in.api_key_env must be an environment \
+                 variable name of at most {AGENT_PROFILE_STRING_MAX} bytes"
+            ),
+        );
+    }
+    let hints = &profile.startup_error_hints;
+    check(
+        hints.len() <= AGENT_STARTUP_ERROR_HINTS_MAX,
+        format!(
+            "agent_integrations[{i}].profile.startup_error_hints must hold at most \
+             {AGENT_STARTUP_ERROR_HINTS_MAX} hints"
+        ),
+    );
+    for (h, hint) in hints.iter().enumerate() {
+        let at = format!("agent_integrations[{i}].profile.startup_error_hints[{h}]");
+        check(
+            text_ok(&hint.pattern, AGENT_PROFILE_STRING_MAX)
+                && hint.pattern.trim().len() >= AGENT_STARTUP_ERROR_HINT_MATCH_MIN,
+            format!(
+                "{at}.match must be {AGENT_STARTUP_ERROR_HINT_MATCH_MIN}..={AGENT_PROFILE_STRING_MAX} printable bytes"
+            ),
+        );
+        check(
+            text_ok(&hint.title, AGENT_PROFILE_STRING_MAX),
+            format!("{at}.title must be 1..={AGENT_PROFILE_STRING_MAX} printable bytes"),
+        );
+        check(
+            text_ok(&hint.body, AGENT_STARTUP_ERROR_HINT_BODY_MAX),
+            format!("{at}.body must be 1..={AGENT_STARTUP_ERROR_HINT_BODY_MAX} printable bytes"),
+        );
+        if let Some(url) = &hint.docs_url {
+            check(
+                url.len() <= AGENT_PROFILE_COMMAND_MAX
+                    && url.strip_prefix("https://").is_some_and(|rest| {
+                        !rest.is_empty() && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
+                    }),
+                format!(
+                    "{at}.docs_url must be an https:// URL of at most {AGENT_PROFILE_COMMAND_MAX} bytes \
+                     without whitespace"
                 ),
             );
         }
@@ -1550,6 +1774,17 @@ fn acp_env_name_ok(name: &str) -> bool {
         && !crate::agent_integration::acp_env_denied(name)
 }
 
+/// A command looked up on PATH: no path separator, placeholder, whitespace or leading `-`.
+fn acp_cli_binary_ok(binary: &str) -> bool {
+    (1..=128).contains(&binary.len())
+        && !binary.starts_with('-')
+        && !binary.contains(['/', '\\'])
+        && !binary.contains("${")
+        && binary
+            .chars()
+            .all(|c| !c.is_whitespace() && declaration_character_ok(c))
+}
+
 /// An npm package name: an optional `@scope/` then a name, each made of URL-safe characters
 /// and not starting with `.` or `_`.
 fn acp_package_name_ok(package: &str) -> bool {
@@ -1583,8 +1818,8 @@ fn validate_acp_declaration(
     check: &mut impl FnMut(bool, String),
 ) {
     use crate::agent_integration::{
-        ACP_PRIMITIVE_SCHEMA_VERSION, ACP_PROXY_PROTOCOL_VERSION, ACP_STEERING_CAPABILITY,
-        AGENT_DISPLAY_NAME_MAX,
+        ACP_PRIMITIVE_SCHEMA_MIN_VERSION, ACP_PRIMITIVE_SCHEMA_VERSION, ACP_PROXY_PROTOCOL_VERSION,
+        ACP_STEERING_CAPABILITY, AGENT_DISPLAY_NAME_MAX,
     };
     let at = format!("agent_integrations[{i}].acp");
     check(
@@ -1621,8 +1856,12 @@ fn validate_acp_declaration(
         format!("{at}.proxy.protocol_version must be {ACP_PROXY_PROTOCOL_VERSION}"),
     );
     check(
-        acp.proxy.primitive_schema_version == ACP_PRIMITIVE_SCHEMA_VERSION,
-        format!("{at}.proxy.primitive_schema_version must be {ACP_PRIMITIVE_SCHEMA_VERSION}"),
+        (ACP_PRIMITIVE_SCHEMA_MIN_VERSION..=ACP_PRIMITIVE_SCHEMA_VERSION)
+            .contains(&acp.proxy.primitive_schema_version),
+        format!(
+            "{at}.proxy.primitive_schema_version must be {ACP_PRIMITIVE_SCHEMA_MIN_VERSION} to \
+             {ACP_PRIMITIVE_SCHEMA_VERSION}"
+        ),
     );
     check(
         acp.adapter_args.len() <= ACP_ADAPTER_ARGS_MAX
@@ -1654,6 +1893,29 @@ fn validate_acp_declaration(
             declaration_rel_path_ok(&adapter.package_dir),
             format!("{at}.adapter.package_dir must be a plugin-relative path without `..`"),
         );
+        if let Some(cli) = &adapter.agent_cli {
+            check(
+                acp_cli_binary_ok(&cli.binary),
+                format!("{at}.adapter.agent_cli.binary must be a bare command name"),
+            );
+            check(
+                acp_env_name_ok(&cli.env),
+                format!(
+                    "{at}.adapter.agent_cli.env must be a valid variable name that the host does not reserve"
+                ),
+            );
+            check(
+                cli.display_name.as_deref().is_none_or(|n| {
+                    !n.is_empty()
+                        && n.chars().count() <= AGENT_DISPLAY_NAME_MAX
+                        && n.trim() == n
+                        && n.chars().all(declaration_character_ok)
+                }),
+                format!(
+                    "{at}.adapter.agent_cli.display_name must be 1..={AGENT_DISPLAY_NAME_MAX} printable characters without surrounding whitespace"
+                ),
+            );
+        }
         if let Some(binary) = &adapter.binary {
             check(
                 !binary.assets.is_empty()
@@ -2809,9 +3071,29 @@ impl PluginManifest {
                     ),
                 );
                 check(
+                    self.api_version >= 74 || profile.tool_presentations.is_empty(),
+                    format!(
+                        "agent_integrations[{i}].profile.tool_presentations requires api_version >= 74"
+                    ),
+                );
+                check(
+                    integration.acp.is_some() || profile.tool_presentations.is_empty(),
+                    format!("agent_integrations[{i}].profile.tool_presentations require acp"),
+                );
+                check(
                     self.api_version >= 49 || profile.mcp_title_separator.is_none(),
                     format!(
                         "agent_integrations[{i}].profile.mcp_title_separator requires api_version >= 49"
+                    ),
+                );
+                check(
+                    self.api_version >= 74
+                        || (profile.use_agent_wording.is_none()
+                            && profile.sign_in.is_none()
+                            && profile.startup_error_hints.is_empty()),
+                    format!(
+                        "agent_integrations[{i}].profile.use_agent_wording, sign_in and \
+                         startup_error_hints require api_version >= 74"
                     ),
                 );
                 if profile.declares_execution() {
@@ -2843,6 +3125,16 @@ impl PluginManifest {
                         .any(|capability| capability.as_str() == "acp.agent.provide"),
                     format!(
                         "agent_integrations[{i}].acp requires the acp.agent.provide capability"
+                    ),
+                );
+                check(
+                    self.api_version >= 75
+                        || acp
+                            .adapter
+                            .as_ref()
+                            .is_none_or(|adapter| adapter.agent_cli.is_none()),
+                    format!(
+                        "agent_integrations[{i}].acp.adapter.agent_cli requires api_version >= 75"
                     ),
                 );
                 check(
@@ -3469,6 +3761,16 @@ impl PluginManifest {
                     .iter()
                     .any(|c| c.as_str() == MCP_SERVE_CAPABILITY),
                 "the mcp.confirm capability requires mcp.serve".into(),
+            );
+        }
+        if self
+            .capabilities
+            .iter()
+            .any(|c| c.as_str() == "speech.input")
+        {
+            check(
+                self.api_version >= 74,
+                "the speech.input capability requires api_version >= 74".into(),
             );
         }
         if self.api_version < 29 {

@@ -1,4 +1,4 @@
-// A read-only daemon still draws the composer microphone (#6874). Opening the panel
+// A read-only daemon still draws the composer's voice mode button (#6874). Opening the panel
 // has to explain the refusal rather than listen or send.
 
 import { test, expect } from "./helpers/mockedTest";

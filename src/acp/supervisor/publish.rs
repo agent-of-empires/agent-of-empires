@@ -190,8 +190,8 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Record a prompt the daemon withheld, so the transcript offers it again.
-    /// True only once the rejection is stored.
-    /// Stores `attachments` under the rejection's seq so a retry can reload them.
+    /// True only once the rejection is stored. Copies of `attachments` are stored under
+    /// fresh ids and the rejection's seq, so each rejection owns what its Retry reloads.
     pub fn publish_prompt_rejected(
         &self,
         session_id: &str,
@@ -199,6 +199,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         text: String,
         attachments: &[AttachmentBlob],
     ) -> bool {
+        let attachments: &[AttachmentBlob] = &attachments
+            .iter()
+            .map(|blob| AttachmentBlob {
+                id: uuid::Uuid::new_v4().to_string(),
+                ..blob.clone()
+            })
+            .collect::<Vec<_>>();
         let event = Event::PromptRejected {
             reason: reason.to_string(),
             text,
@@ -581,6 +588,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             &*self.sink,
             &self.next_seqs,
             session_id,
+            self.sink.unresolved_background_task_ids(session_id),
             WORKER_REPLACED_DETACH_WARNING,
         );
     }
@@ -600,9 +608,10 @@ pub(super) fn detach_orphaned_background_agents_on<S: BroadcastSink>(
     sink: &S,
     next_seqs: &SeqMap,
     session_id: &str,
+    task_ids: Vec<String>,
     warning: &str,
 ) {
-    for task_id in sink.unresolved_background_task_ids(session_id) {
+    for task_id in task_ids {
         publish_next_persisted(
             sink,
             next_seqs,

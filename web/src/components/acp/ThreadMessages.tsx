@@ -1,6 +1,7 @@
 import { createContext, Fragment, useContext, useMemo, useState } from "react";
 
 import { MessagePrimitive, useAui, useAuiState } from "@assistant-ui/react";
+import { FileText } from "lucide-react";
 
 import {
   isElicitationAnswersPayload,
@@ -12,9 +13,11 @@ import {
 import { parseJsonObject } from "../../lib/acpArgs";
 import { pickDiffs } from "../../lib/diffPreview";
 import { pickMemoryRecall } from "../../lib/memoryRecall";
+import { pickToolPresentation } from "../../lib/toolPresentation";
 import { openInNewTab } from "../../lib/openInNewTab";
+import { attachmentCaption } from "./attachmentCaption";
 import { ArtifactImage } from "./artifactMedia";
-import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
 import {
@@ -161,6 +164,8 @@ export function UserMessage() {
     return typeof label === "number" || label === null ? label : undefined;
   });
   const dismissLabelled = useContext(DismissLabelledPromptContext);
+  const putBack = useContext(PutBackLabelledPromptContext);
+  const [putBackBusy, setPutBackBusy] = useState(false);
   // Cards (diff comments, elicitation answers) bring their own chrome.
   const shareBubble = useAuiState((s) => {
     const custom = s.message.metadata?.custom as { diffComments?: unknown; elicitationAnswers?: unknown } | undefined;
@@ -194,6 +199,18 @@ export function UserMessage() {
               {unconfirmed === true ? UNCONFIRMED_SEND : OUTCOME_UNKNOWN}
             </div>
           )}
+          {notSent === true && putBack && (
+            <button
+              type="button"
+              onClick={() =>
+                setPutBackBusy(putBack(messageId, attempt, browserLabel, () => setPutBackBusy(false)) === "busy")
+              }
+              aria-label="Put this unsent message back in the message box"
+              className={LABEL_DISMISS}
+            >
+              Put back
+            </button>
+          )}
           {dismissLabelled && (
             <button
               type="button"
@@ -210,6 +227,16 @@ export function UserMessage() {
               Dismiss
             </button>
           )}
+        </div>
+      )}
+      {labelled && notSent === true && putBack && (
+        // Mounted with the row, so the reason is announced when a press finds the message box in use.
+        <div
+          data-testid="user-message-put-back-status"
+          role="status"
+          className="text-meta text-text-secondary text-right"
+        >
+          {putBackBusy && "Empty the message box to put this back"}
         </div>
       )}
       {labelled && typeof sendFailure === "string" && (
@@ -261,8 +288,35 @@ export function UserMessage() {
 // A bare <img src> can't carry the auth headers the attachment route requires
 // (e.g. the passphrase device-binding header), so route it through the same
 // authenticated-fetch-to-blob-URL path artifacts already use.
-function UserImage({ image }: { image: string }) {
-  return <ArtifactImage url={image} alt="attachment" expandable />;
+function UserImage({ image, filename }: { image: string; filename?: string }) {
+  const size = useAttachmentSize(image);
+  const [pixels, setPixels] = useState<{ width: number; height: number }>();
+  const caption = attachmentCaption(pixels, size);
+  return (
+    <figure data-testid="user-image" className="m-0 flex w-[150px] max-w-full flex-col items-end gap-1 self-end">
+      <ArtifactImage
+        url={image}
+        alt={filename ?? "attachment"}
+        expandable
+        caption={filename}
+        onLoad={(img) => setPixels({ width: img.naturalWidth, height: img.naturalHeight })}
+      />
+      {(filename || caption) && (
+        <figcaption className="flex max-w-full min-w-0 flex-col items-end text-meta leading-tight">
+          {filename && <span className="max-w-full truncate text-text-primary">{filename}</span>}
+          {caption && <span className="text-text-secondary tabular-nums">{caption}</span>}
+        </figcaption>
+      )}
+    </figure>
+  );
+}
+
+/** A sent image's byte size, which its message part doesn't hold. */
+function useAttachmentSize(url: string) {
+  return useAuiState(
+    (s) =>
+      (s.message.metadata?.custom as { attachmentSizes?: Record<string, number> } | undefined)?.attachmentSizes?.[url],
+  );
 }
 
 // Documents are not rendered; they open in a new tab through the authenticated fetch.
@@ -274,7 +328,7 @@ function UserFile({ data, filename, mimeType }: { data: string; filename?: strin
       className="flex max-w-full cursor-pointer items-center gap-1.5 self-end rounded-md border border-surface-700 bg-surface-900/60 px-2 py-1 text-left text-xs md:text-meta text-text-secondary hover:text-text-primary"
       onClick={() => void openInNewTab(data, filename)}
     >
-      <span aria-hidden>📎</span>
+      <FileText aria-hidden className="h-3.5 w-3.5 shrink-0" />
       <span className="min-w-0 truncate">{filename ?? "attachment"}</span>
     </button>
   );
@@ -451,6 +505,7 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
     args_preview: part.argsText ?? safeStringify(part.args ?? null),
     started_at: pickStartedAt(part.args, part.argsText) ?? fallbackAt,
     memory_recall: pickMemoryRecall(part.args, part.argsText),
+    tool_presentation: pickToolPresentation(part.args, part.argsText),
     diffs: pickDiffs(part.args, part.argsText),
     prompt: pickPrompt(part.args, part.argsText),
   };

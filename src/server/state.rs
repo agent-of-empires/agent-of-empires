@@ -18,6 +18,34 @@ use crate::server::{login, session_service};
 
 pub(crate) const ACP_CHANNEL_CAPACITY: usize = 256;
 
+type ProfileRetirementLanes =
+    std::collections::HashMap<super::reload::ProfileIdentity, std::sync::Weak<RwLock<()>>>;
+
+pub(crate) struct BoundRetirementProfile {
+    pub(crate) storage: crate::session::Storage,
+    pub(crate) lane: Arc<RwLock<()>>,
+}
+
+pub(crate) struct WorkerProfileRetention {
+    _profile: tokio::sync::OwnedRwLockReadGuard<()>,
+    _aliased_store: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl BoundRetirementProfile {
+    pub(crate) fn retain_for_worker(&self, state: &AppState) -> Option<WorkerProfileRetention> {
+        let profile = self.lane.clone().try_read_owned().ok()?;
+        let aliased_store = if self.storage.has_data_file_aliases() {
+            Some(state.aliased_worker_stores.clone().try_read_owned().ok()?)
+        } else {
+            None
+        };
+        Some(WorkerProfileRetention {
+            _profile: profile,
+            _aliased_store: aliased_store,
+        })
+    }
+}
+
 /// Per-profile cleanup defaults with a refresh timestamp. Re-resolved from
 /// disk after `CLEANUP_DEFAULTS_TTL`.
 pub struct CleanupDefaultsCache {
@@ -160,6 +188,8 @@ pub struct AppState {
     pub cityhall_mode: bool,
     pub instances: Arc<RwLock<Vec<Instance>>>,
     pub(crate) profile_namespace: Arc<RwLock<()>>,
+    pub(crate) profile_retirements: std::sync::Mutex<ProfileRetirementLanes>,
+    pub(crate) aliased_worker_stores: Arc<RwLock<()>>,
     pub(crate) publication: Arc<RwLock<()>>,
     pub(crate) reload_lane: tokio::sync::Mutex<()>,
     /// Orders sidebar view commits without holding `publication` across the storage write.
@@ -341,8 +371,10 @@ pub struct AppState {
     /// point and shared with `ChannelSink`. Prompt dispatch reads it instead
     /// of replaying the log on every POST; see `crate::acp::control_cache`.
     pub acp_control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
-    /// One orphan teardown per exact runner identity until its cleanup completes.
-    pub(crate) acp_orphan_cleanups: std::sync::Mutex<std::collections::HashSet<(String, u32, u64)>>,
+    /// Excludes an exact stop and the orphan sweep for the same runner incarnation.
+    pub(crate) acp_worker_retirements: std::sync::Mutex<
+        std::collections::HashSet<(String, crate::acp::runner_lifecycle::RunnerIdentity)>,
+    >,
     /// Owns the per-session ACP agent subprocesses.
     pub acp_supervisor:
         Arc<crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>>,
@@ -434,7 +466,40 @@ pub struct AppState {
         Arc<tokio::sync::Mutex<std::collections::HashMap<String, DiskWatchEntry>>>,
 }
 
+/// Whether a hide covers `inst`, its own or a hidden Group's above it, also while archived. A
+/// hidden Session plays no sound and sends no push.
+pub(crate) fn hidden_in(inst: &Instance, profiles: &[crate::daemon::ProfileSnapshot]) -> bool {
+    inst.is_hidden()
+        || profiles
+            .iter()
+            .find(|profile| profile.name == inst.source_profile)
+            .is_some_and(|profile| {
+                crate::session::hiding_group(&inst.group_path, &profile.groups).is_some()
+            })
+}
+
 impl AppState {
+    pub(crate) async fn bind_profile_for_retirement(
+        self: &Arc<Self>,
+        profile: String,
+    ) -> anyhow::Result<BoundRetirementProfile> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let storage = crate::session::Storage::open(&profile, state.file_watch.clone())?;
+            let identity = super::reload::ProfileIdentity::from_storage(&storage)?;
+            let mut lanes = state.profile_retirements.lock().unwrap();
+            lanes.retain(|_, lane| lane.strong_count() != 0);
+            let slot = lanes.entry(identity).or_default();
+            let lane = slot.upgrade().unwrap_or_else(|| {
+                let lane = Arc::new(RwLock::new(()));
+                *slot = Arc::downgrade(&lane);
+                lane
+            });
+            Ok(BoundRetirementProfile { storage, lane })
+        })
+        .await?
+    }
+
     /// Namespace exclusion must cover profile selection and configuration resolution.
     pub fn served_profile(&self) -> std::sync::RwLockReadGuard<'_, String> {
         self.profile
@@ -600,6 +665,22 @@ impl AppState {
             .map(|(key, _)| key.client)
     }
 
+    /// Whether a hide covers the Session `id`, so it stays quiet; false once it is gone.
+    pub(crate) async fn session_hidden(&self, id: &str) -> bool {
+        // One lock at a time: the instances are read apart from the metadata.
+        let found = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|i| i.id == id)
+            .cloned();
+        match found {
+            Some(inst) => hidden_in(&inst, &self.canonical_metadata.read().await.profiles),
+            None => false,
+        }
+    }
+
     /// Returns what dashboard windows that recently reported themselves visible
     /// and focused are watching. Stale entries are swept here, on the only read
     /// path.
@@ -701,6 +782,39 @@ pub(crate) fn served_profile_pause(profile: &str) -> Option<ServedProfileEnd> {
 mod tests {
     use super::*;
     use crate::server::test_support;
+
+    #[test]
+    fn a_session_is_hidden_by_its_own_mark_or_a_hidden_group_of_its_profile() {
+        let mut old = crate::session::Group::new("old", "work/old");
+        old.hidden_at = Some(crate::time::Timestamp::now());
+        let profile = |name: &str| crate::daemon::ProfileSnapshot {
+            name: name.into(),
+            description: None,
+            groups: vec![old.clone()],
+            projects: Vec::new(),
+        };
+        let profiles = [profile("main")];
+        for (group, own, source, hidden) in [
+            ("work", false, "main", false),
+            ("work", true, "main", true),
+            ("work/old", false, "main", true),
+            ("work/old/deep", false, "main", true),
+            ("work/older", false, "main", false),
+            ("work/old", false, "other", false),
+        ] {
+            let mut inst = Instance::new("s", "/tmp/p");
+            inst.group_path = group.into();
+            inst.source_profile = source.into();
+            if own {
+                inst.hide();
+            }
+            assert_eq!(
+                hidden_in(&inst, &profiles),
+                hidden,
+                "{group} own={own} {source}"
+            );
+        }
+    }
 
     /// `idempotency_locks` must not grow for the daemon's lifetime: keys are
     /// caller-supplied and unbounded, so an entry nobody holds is pruned on

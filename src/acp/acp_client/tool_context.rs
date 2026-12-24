@@ -5,8 +5,9 @@ use super::tool_output::full_prompt;
 use crate::acp::acp_client::update_events::is_wake_tool_title;
 use crate::acp::state::Event;
 use agent_client_protocol::v1::schema::{SessionUpdate, ToolCallStatus};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use tracing::warn;
 
 pub(super) type ToolContextCache = Arc<std::sync::Mutex<ToolCallContextCache>>;
 
@@ -17,7 +18,44 @@ pub(super) struct ToolCallContextCache {
     raw_inputs: HashMap<String, serde_json::Value>,
     insertion_order: VecDeque<String>,
     /// Wake tools only: their later updates may omit the title.
-    wake_titles: HashMap<String, String>,
+    wake_titles: BoundedTitles,
+    /// Calls with a declared card header, whose input may arrive on an untitled update.
+    presented_titles: BoundedTitles,
+    /// Calls with a start event and no completion yet. Never evicted: a live
+    /// call must keep its marker, so completion and denial remove it.
+    started: HashSet<String>,
+}
+
+/// Call titles with the same oldest-first eviction as the raw inputs, so a call that
+/// never completes cannot grow the map.
+#[derive(Debug, Default)]
+struct BoundedTitles {
+    titles: HashMap<String, String>,
+    insertion_order: VecDeque<String>,
+}
+
+impl BoundedTitles {
+    fn insert(&mut self, id: String, title: String) {
+        if self.titles.insert(id.clone(), title).is_none() {
+            self.insertion_order.push_back(id);
+        }
+        while self.titles.len() > TOOL_CONTEXT_CACHE_LIMIT {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            self.titles.remove(&oldest);
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<String> {
+        self.titles.get(id).cloned()
+    }
+
+    fn remove(&mut self, id: &str) {
+        if self.titles.remove(id).is_some() {
+            self.insertion_order.retain(|i| i != id);
+        }
+    }
 }
 
 impl ToolCallContextCache {
@@ -32,11 +70,25 @@ impl ToolCallContextCache {
         self.enforce_limit();
     }
 
+    fn record_started(&mut self, tool_call_id: String) {
+        if self.started.insert(tool_call_id) && self.started.len() == TOOL_CONTEXT_CACHE_LIMIT + 1 {
+            warn!(
+                limit = TOOL_CONTEXT_CACHE_LIMIT,
+                "many tool calls are in flight"
+            );
+        }
+    }
+
+    pub(super) fn is_started(&self, tool_call_id: &str) -> bool {
+        self.started.contains(tool_call_id)
+    }
+
     pub(super) fn get(&self, tool_call_id: &str) -> Option<serde_json::Value> {
         self.raw_inputs.get(tool_call_id).cloned()
     }
 
-    fn remove(&mut self, tool_call_id: &str) {
+    pub(super) fn remove(&mut self, tool_call_id: &str) {
+        self.started.remove(tool_call_id);
         self.raw_inputs.remove(tool_call_id);
         self.insertion_order.retain(|id| id != tool_call_id);
     }
@@ -120,6 +172,10 @@ pub(super) fn update_tool_context_cache(
 ) {
     match event {
         Event::ToolCallStarted { tool_call } => {
+            cache
+                .lock()
+                .expect("tool context cache mutex poisoned")
+                .record_started(tool_call.id.clone());
             if let Some(raw_input) = raw_input_for_tool_event(source_update, &tool_call.id) {
                 cache
                     .lock()
@@ -153,6 +209,80 @@ pub(super) fn update_tool_context_cache(
     }
 }
 
+/// The title of the call an untitled update belongs to, when `presentations` declares a
+/// card header for it.
+pub(super) fn restore_presented_title(
+    cache: &ToolContextCache,
+    presentations: &crate::acp::agent_profiles::ToolPresentations,
+    update: &SessionUpdate,
+) -> Option<String> {
+    let mut cache = cache.lock().expect("tool context cache mutex poisoned");
+    match update {
+        SessionUpdate::ToolCall(tc) if presentations.contains_key(&tc.title) => {
+            cache
+                .presented_titles
+                .insert(tc.tool_call_id.0.to_string(), tc.title.clone());
+            None
+        }
+        SessionUpdate::ToolCallUpdate(u) => {
+            let id = u.tool_call_id.0.as_ref();
+            let restored = match &u.fields.title {
+                None => cache.presented_titles.get(id),
+                Some(title) if presentations.contains_key(title) => {
+                    cache.presented_titles.insert(id.to_string(), title.clone());
+                    None
+                }
+                Some(_) => {
+                    cache.presented_titles.remove(id);
+                    None
+                }
+            };
+            if matches!(
+                u.fields.status,
+                Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
+            ) {
+                cache.presented_titles.remove(id);
+            }
+            restored
+        }
+        _ => None,
+    }
+}
+
+/// The header an untitled update's input fills in for a call whose title declared one.
+/// An update without input yields none, so it cannot erase a header already built.
+pub(super) fn restore_presentation(
+    cache: &ToolContextCache,
+    presentations: &crate::acp::agent_profiles::ToolPresentations,
+    update: &SessionUpdate,
+) -> Option<crate::acp::state::ToolPresentation> {
+    let title = restore_presented_title(cache, presentations, update)?;
+    let SessionUpdate::ToolCallUpdate(u) = update else {
+        return None;
+    };
+    let input = u.fields.raw_input.as_ref()?;
+    crate::acp::agent_profiles::tool_presentation(presentations, &title, Some(input))
+}
+
+/// Gives each header-less update event the restored header.
+pub(super) fn apply_restored_presentation(
+    events: &mut [Event],
+    presentation: Option<crate::acp::state::ToolPresentation>,
+) {
+    let Some(presentation) = presentation else {
+        return;
+    };
+    for event in events {
+        if let Event::ToolCallUpdated {
+            tool_presentation: slot @ None,
+            ..
+        } = event
+        {
+            *slot = Some(presentation.clone());
+        }
+    }
+}
+
 /// claude-agent-acp can send a `Monitor` call's args in `ToolCallUpdate`s
 /// whose title is unset, so the name the wake-tool synthesis keys on is
 /// remembered from the initial `ToolCall`. Returns it for an untitled update.
@@ -174,7 +304,7 @@ pub(super) fn restore_wake_tool_title(
                 .fields
                 .title
                 .is_none()
-                .then(|| cache.wake_titles.get(&id).cloned())
+                .then(|| cache.wake_titles.get(&id))
                 .flatten();
             if matches!(
                 u.fields.status,
@@ -211,6 +341,17 @@ pub(super) fn raw_input_for_tool_event(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn started_markers_outlive_the_cache_limit() {
+        let mut cache = ToolCallContextCache::default();
+        for i in 0..=TOOL_CONTEXT_CACHE_LIMIT {
+            cache.record_started(format!("t{i}"));
+        }
+        assert!(cache.is_started("t0"));
+        cache.remove("t0");
+        assert!(!cache.is_started("t0"));
+    }
 
     #[test]
     fn tool_context_cases() {

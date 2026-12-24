@@ -35,8 +35,31 @@ export interface ToolCall {
   /** Parent `Task` call for sub-agent tool calls. */
   parent_tool_call_id?: string;
   memory_recall?: MemoryRecall | null;
+  /** Header the card renders from; absent for a tool no profile or agent described. */
+  tool_presentation?: ToolPresentation | null;
   /** Structured diffs from ACP `ToolCallContent::Diff` (Codex `apply_patch`); preferred over the args shape. */
   diffs?: DiffPreview[] | null;
+}
+
+export interface ToolPresentation {
+  /** A lucide kebab-case name; an unknown one renders the default icon. */
+  icon?: string;
+  label?: string;
+  primary?: string;
+  chips?: string[];
+  role?: "todo_list" | "workflow";
+  /** Input arguments the card leaves out of its input block. */
+  omit_args?: string[];
+  /** Built by AoE rather than sent by the agent; never replaces the agent's own header. */
+  synthesized?: true;
+}
+
+/** Newer wins, except a synthesized header never replaces one the agent sent. */
+export function mergeToolPresentation(
+  incoming: ToolPresentation | null | undefined,
+  prev: ToolPresentation | null | undefined,
+): ToolPresentation | null | undefined {
+  return incoming?.synthesized && prev && !prev.synthesized ? prev : (incoming ?? prev);
 }
 
 export interface MemoryRecall {
@@ -131,6 +154,8 @@ export interface ApprovalOption {
   option_id: string;
   name: string;
   kind: ApprovalOptionKind;
+  /** Markdown shown while the option is focused. */
+  preview?: string | null;
 }
 
 export interface Approval {
@@ -379,6 +404,9 @@ export type AcpEvent =
         started_at?: string | null;
         /** A non-empty list replaces the card's diffs; null leaves them untouched. */
         diffs?: DiffPreview[] | null;
+        /** Adopted only while the call has no parent yet. */
+        parent_tool_call_id?: string | null;
+        tool_presentation?: ToolPresentation | null;
       };
     }
   | { ApprovalRequested: { approval: Approval } }
@@ -622,6 +650,8 @@ export interface ReducedState {
     description?: string | null;
   }>;
   current_mode_id: string | null;
+  /** A cold field, absent while `unchanged` lists it. */
+  config_options?: ConfigOptionDescriptor[];
   auth_status?: AuthStatus | null;
   /** Absent means no loss. */
   integration_lost?: IntegrationLostReason | null;
@@ -673,15 +703,16 @@ export interface InteractionError {
 
 /**
  * A startup failure the daemon diagnosed; mirrors `StartupCause` in `src/acp/state.rs`. A login-required
- * cause carries the `command` and `profile` the banner hands to the login it starts.
+ * cause carries the `command` and `profile` the banner hands to the login it starts. An adapter cause's
+ * `repair` is the Daemon's `doctor --fix` line, which selects the adapter by a qualified selector.
  */
 export type StartupCause =
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
-  | { kind: "adapter_setup_failed"; adapter: string }
+  | { kind: "adapter_setup_failed"; adapter: string; repair?: string }
   | { kind: "agent_cli_missing"; agent: string }
-  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason };
+  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string };
 
 /** Mirrors `AdapterUnavailable`; a newer Daemon's reason arrives as `unknown`. */
 export type AdapterUnavailableReason =
@@ -1167,6 +1198,8 @@ const handoffLabel = (failure: PromptHandoffFailure): Partial<ActivityRow> => ({
 
 /** Names a server prompt row's attempt, so a retry under the same id is another one. */
 export const handoffKey = (row: ActivityRow) => `${row.id}@${row.promptSeq}`;
+/** Kept with the dismissed labels: an attempt put back into the message box, whose row the transcript drops. */
+export const putBackKey = (row: ActivityRow) => `${handoffKey(row)}:put-back`;
 
 export const isLabelled = (r: ActivityRow) => r.notSent === true || r.outcomeUnknown === true;
 
@@ -2161,6 +2194,7 @@ export function applyReducedState(
     availableCommands: holds("available_commands") ? state.availableCommands : reduced.available_commands,
     availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
     currentModeId: reduced.current_mode_id,
+    configOptions: reduced.config_options ?? state.configOptions,
     authStatus: reduced.auth_status ?? null,
     // The daemon is authoritative: a loss whose frame is outside the replay
     // window still shows, and a snapshot without the field clears a stale one.
@@ -2266,6 +2300,7 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
     diffs: incoming.diffs && incoming.diffs.length > 0 ? incoming.diffs : prev.diffs,
     parent_tool_call_id: incoming.parent_tool_call_id ?? prev.parent_tool_call_id,
     memory_recall: incoming.memory_recall ?? prev.memory_recall,
+    tool_presentation: mergeToolPresentation(incoming.tool_presentation, prev.tool_presentation),
   };
 }
 

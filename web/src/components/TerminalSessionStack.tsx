@@ -66,7 +66,7 @@ export function TerminalSessionStack({
               creatingView(session, selected)
             ) : session.trashed_at ? (
               // The Daemon refuses a trashed Session, so no live terminal (and no ensure) mounts for it.
-              <div className="flex-1 min-h-0 overflow-y-auto max-md:pt-[var(--phone-overlay-top,0px)]">
+              <div className="flex-1 min-h-0 overflow-y-auto">
                 <TrashedWorkerStoppedBanner
                   sessionId={session.id}
                   terminal

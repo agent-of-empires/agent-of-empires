@@ -2,7 +2,6 @@
 
 import { getWebUiState, patchWebUiState } from "./api";
 import { configureStorageSync } from "./safeStorage";
-import { SETTINGS_INTRO_KEY_PREFIX } from "./settingsIntros";
 import { markWebUiStateHydrated } from "./webUiHydration";
 
 const EXACT_KEYS = new Set<string>([
@@ -15,13 +14,8 @@ const EXACT_KEYS = new Set<string>([
   "aoe-suggestions-hint-dismissed", // first-run "Set up suggestions" hint hidden
 ]);
 
-// Group-collapse keys are per repo/group and Settings intro folds per tab, so match by prefix.
-const KEY_PREFIXES = [
-  "aoe-repo-collapsed-",
-  "aoe-nested-group-collapsed-",
-  "aoe-group-collapsed-",
-  SETTINGS_INTRO_KEY_PREFIX,
-];
+// Group-collapse keys are per repo or group, so match by prefix.
+const KEY_PREFIXES = ["aoe-repo-collapsed-", "aoe-nested-group-collapsed-", "aoe-group-collapsed-"];
 
 export function isSyncedKey(key: string): boolean {
   return EXACT_KEYS.has(key) || KEY_PREFIXES.some((p) => key.startsWith(p));

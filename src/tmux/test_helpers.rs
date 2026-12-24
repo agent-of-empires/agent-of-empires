@@ -45,36 +45,7 @@ pub fn settle_server() {
 }
 
 fn wait_for_settled_server() -> Result<(), String> {
-    // One budget for the probes and the retries, so a server that never answers fails here too.
-    let deadline =
-        crate::tmux::TmuxCommandDeadline::with_timeout(std::time::Duration::from_secs(5));
-    loop {
-        let out = deadline
-            .run(crate::tmux::tmux_query_command().args([
-                "show-options",
-                "-gv",
-                "exit-empty",
-                ";",
-                "list-sessions",
-                "-F",
-                "x",
-            ]))
-            .map_err(|error| error.to_string())?;
-        if out.status.success() {
-            // An empty server exits once this client leaves, unless exit-empty is off.
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let mut lines = stdout.lines();
-            if lines.next() == Some("off") || lines.next().is_some() {
-                return Ok(());
-            }
-        } else if crate::tmux::tmux_no_server_running(&out.stderr) {
-            return Ok(());
-        }
-        if deadline.remaining().is_zero() {
-            return Err(format!("{out:?}"));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    crate::tmux::wait_for_settled_server(std::time::Duration::from_secs(5))
 }
 
 /// The server's answer to `list-sessions`, for a failure's diagnostics. Bounded like any tmux

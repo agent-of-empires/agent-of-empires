@@ -7,7 +7,7 @@ export async function pickPhoneView(page: Page, label: "Agent" | "Terminal" | "D
   await page.getByRole("menuitemradio", { name: label }).click();
 }
 
-/** The phone shows `label`'s view: the agent, or another view the title pill names. */
+/** The phone shows `label`'s view: the agent, or another view the header names. */
 export async function expectPhoneView(page: Page, label: string) {
   const status = page.getByTestId("session-title-status");
   // The agent's pill says what the Session is doing; another view names itself, then the folder unless it repeats the title.

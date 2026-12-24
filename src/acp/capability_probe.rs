@@ -20,7 +20,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         return Ok(false);
     };
     // Absent adapter would just ENOENT at exec; skip the spawn entirely.
-    if !crate::acp::command_lookup::command_present(&spec.command) {
+    if !crate::acp::command_lookup::command_present(&spec) {
         return Ok(false);
     }
     if spec.command.contains("${aoe_data_dir}") {
@@ -70,6 +70,8 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         degraded: None,
         execution: None,
         adapter_compat: None,
+        admitted: None,
+        command_override: None,
         claude_store_pin: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
@@ -111,11 +113,9 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
     Ok(recorded)
 }
 
-/// The adapter spec to probe, or `None` for an unknown agent or one behind a proxy: the
-/// in-proc probe has no proxy, so it would report the direct adapter's catalog.
+/// The adapter spec to probe, or `None` for an unknown agent or one the probe cannot run.
 fn in_proc_spec(registry: &AgentRegistry, agent: &str) -> Option<crate::acp::AgentSpec> {
-    let row = registry.resolved(agent)?;
-    row.proxy.is_none().then(|| row.spec.clone())
+    registry.resolved(agent)?.in_proc_spec().cloned()
 }
 
 /// Drain events until the first non-empty `ConfigOptionsUpdated`, record it, and
@@ -144,7 +144,7 @@ mod tests {
     use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
 
     #[test]
-    fn proxy_row_is_not_probed_in_proc() {
+    fn a_proxied_or_refusing_row_is_not_probed_in_proc() {
         let mut registry = AgentRegistry::with_snapshot(
             &crate::plugin::PluginRegistry::from_test_plugins(Vec::new()),
         );
@@ -158,7 +158,12 @@ mod tests {
             display_name: "P".into(),
             compat: Default::default(),
             adapter: None,
+            bundled: None,
         });
+        assert!(in_proc_spec(&registry, "codex").is_none());
+        let codex = registry.agents.get_mut("codex").unwrap();
+        codex.proxy = None;
+        codex.unavailable = Some("its takeover refuses".into());
         assert!(in_proc_spec(&registry, "codex").is_none());
     }
 }

@@ -7,12 +7,14 @@ import {
   emptyAcpState,
   isVisiblyBusy,
   mergeSnapshotRows,
+  mergeToolPresentation,
   patchServerRow,
   MAX_FINISHED_BACKGROUND_TASKS,
   shellTasks,
   transcriptRowToActivity,
   type AcpEvent,
   type AcpState,
+  type ConfigOptionDescriptor,
   type ReducedState,
   type ToolCall,
 } from "./acpTypes";
@@ -98,6 +100,20 @@ describe("applyReducedState (Tier 1.2)", () => {
   it("leaves lastSeq alone so the raw-frame dedupe still governs replay", () => {
     const seeded = { ...emptyAcpState(), lastSeq: 12 };
     expect(applyReducedState(seeded, reducedState()).lastSeq).toBe(12);
+  });
+
+  it("replaces config options from old history with the daemon's, and keeps them when omitted", () => {
+    const model = (current_value: string): ConfigOptionDescriptor => ({
+      id: "model",
+      name: "Model",
+      category: "model",
+      current_value,
+      options: [{ value: current_value, name: current_value }],
+    });
+    const stale = { ...emptyAcpState(), configOptions: [model("old")] };
+    const adopted = applyReducedState(stale, reducedState({ config_options: [model("new")] }));
+    expect(adopted.configOptions).toEqual([model("new")]);
+    expect(applyReducedState(adopted, reducedState(), ["config_options"]).configOptions).toEqual([model("new")]);
   });
 
   it("keeps a locally-resolved card hidden until the server drops it", () => {
@@ -415,5 +431,16 @@ describe("mergeSnapshotRows", () => {
     const merged = mergeSnapshotRows([msg("c", "full")], [msg("a"), msg("c", "partial"), msg("d")], true);
     expect(ids(merged)).toEqual(["c", "d"]);
     expect(merged[0]!.text).toBe("full");
+  });
+});
+
+describe("mergeToolPresentation", () => {
+  const agent = { label: "agent" };
+  const synthesized = { label: "synth", synthesized: true as const };
+  it("lets the newer header win, but never a synthesized one over the agent's", () => {
+    expect(mergeToolPresentation({ label: "new" }, agent)).toEqual({ label: "new" });
+    expect(mergeToolPresentation(synthesized, agent)).toBe(agent);
+    expect(mergeToolPresentation(synthesized, synthesized)).toBe(synthesized);
+    expect(mergeToolPresentation(undefined, agent)).toBe(agent);
   });
 });

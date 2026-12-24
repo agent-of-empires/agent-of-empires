@@ -3,6 +3,7 @@
 mod endpoint;
 mod error;
 mod runtime;
+pub mod runtime_read;
 mod scope;
 mod selector;
 pub mod suggestions;
@@ -14,7 +15,7 @@ mod wire;
 pub use endpoint::{DaemonEndpoint, Source};
 pub use error::{
     ApiErrorCode, ManagedResumeCause, TerminalSwitchReason, ERROR_CODE_HEADER,
-    MANAGED_RESUME_CAUSE_HEADER,
+    MANAGED_RESUME_ARGUMENT_HEADER, MANAGED_RESUME_CAUSE_HEADER,
 };
 pub use runtime::*;
 pub use scope::SessionScope;
@@ -179,6 +180,10 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     }
     match code {
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
+        Some(ApiErrorCode::CleanupInventoryUnavailable) =>
+            "The Daemon could not check the Session inventory; inspect Daemon health and try a fresh preview.".into(),
+        Some(ApiErrorCode::CleanupPlanCapacity) =>
+            "The Daemon has too many pending cleanup plans; try a fresh preview shortly.".into(),
         Some(ApiErrorCode::SessionRunning) =>
             "Stop the session before renaming its worktree directory or branch".into(),
         Some(ApiErrorCode::DuplicateSession) =>
@@ -236,6 +241,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             .unwrap_or_else(|| "The plugin's program did not start; check the Daemon logs".into()),
         Some(ApiErrorCode::PluginTerminalNotFound) => "No installed plugin has this page any more".into(),
         Some(ApiErrorCode::PluginInactive) => "The plugin is off or needs approval".into(),
+        Some(ApiErrorCode::SessionNotRunning) => rejection_message(body)
+            .unwrap_or_else(|| "The program in this pane is not running".into()),
         Some(ApiErrorCode::AttachProjectRefused) => rejection_message(body)
             .unwrap_or_else(|| "Project attachment refused; inspect the Daemon log".into()),
         Some(ApiErrorCode::AttachBranchExists) => rejection_message(body)
@@ -749,6 +756,25 @@ impl DaemonClient {
             cursor,
             outcome: body.outcome,
         })
+    }
+
+    pub async fn restart_all(
+        &self,
+        body: &RestartAllBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<RestartAllOutcome>, DaemonClientError> {
+        let url = format!(
+            "{}/restart-all",
+            self.sessions_url.as_str().trim_end_matches('/')
+        );
+        self.request_mutation_with_outcome(
+            self.http
+                .post(url)
+                .json(body)
+                .timeout(SANDBOX_PREPARATION_WINDOW),
+            epoch,
+        )
+        .await
     }
 
     pub async fn set_pin_by_selector(
@@ -1299,6 +1325,26 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn plan_orphan_sessions(
+        &self,
+        body: &OrphanSessionPlanBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<OrphanSessionPlan>, DaemonClientError> {
+        let url = format!("{}/orphan-cleanup/plan", self.sessions_url);
+        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await
+    }
+
+    pub async fn apply_orphan_session_plan(
+        &self,
+        body: &OrphanSessionApplyBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<OrphanSessionOutcome>, DaemonClientError> {
+        let url = format!("{}/orphan-cleanup/apply", self.sessions_url);
+        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await
+    }
+
     pub async fn empty_trash(
         &self,
         body: &EmptyTrashBody,
@@ -1676,15 +1722,10 @@ fn mutation_cursor(
     headers: &reqwest::header::HeaderMap,
     expected_epoch: &str,
 ) -> Result<RuntimeCursor, DaemonClientError> {
-    fn single<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option<&'a HeaderValue> {
-        let mut values = headers.get_all(name).iter();
-        let value = values.next()?;
-        values.next().is_none().then_some(value)
-    }
-    single(headers, RUNTIME_EPOCH_HEADER)
+    error::single_header(headers, RUNTIME_EPOCH_HEADER)
         .filter(|value| !expected_epoch.is_empty() && value.as_bytes() == expected_epoch.as_bytes())
         .ok_or(DaemonClientError::InvalidMutationReceipt)?;
-    let revision = single(headers, RUNTIME_REVISION_HEADER)
+    let revision = error::single_header(headers, RUNTIME_REVISION_HEADER)
         .and_then(|value| value.to_str().ok())
         .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|value| value.parse::<u64>().ok())

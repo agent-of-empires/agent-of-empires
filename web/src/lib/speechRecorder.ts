@@ -3,6 +3,7 @@
 import { transcribeSpeech, type SpeechText } from "./api";
 // Served as a file, since the page's policy allows no inline script.
 import workletUrl from "./speechWorklet.js?url&no-inline";
+import { holdSounds } from "./soundPlayer";
 import { holdScreenWakeLock } from "./wakeLock";
 
 /** What Speech servers take. */
@@ -18,8 +19,12 @@ const SHORTEST_S = 0.4;
 const LIVE_S = 1;
 /** This long without any sound is worth a word to the user. */
 const SILENT_S = 3;
-/** Some browsers leave `resume()` pending for ever. */
-const RESUME_MS = 3000;
+/** This long for the microphone itself: iOS may be asking for the permission. */
+const ASK_MS = 30_000;
+/** This long for each later step, and between two blocks of sound: one takes a twentieth of a second. */
+const SOUND_MS = 5000;
+/** Opening longer than this is worth a word to the user. */
+const SLOW_MS = 8000;
 
 /** Follows the loudness of a recording and says when a piece of it is worth a draft. */
 export class PauseCutter {
@@ -99,12 +104,18 @@ async function wav(blocks: Float32Array<ArrayBuffer>[], rate: number): Promise<B
   return new Blob([out], { type: "audio/wav" });
 }
 
+/** Where a recording goes, and whether hearing the same sound again there costs nothing. */
+export interface SpeechPolicy {
+  provider: string;
+  live: boolean;
+}
+
 export interface RecorderEvents {
   /** Everything recognised so far, and how much of it still holds next time. The final text replaces it. */
   onDraft: (text: string, settled?: number) => void;
-  /** True after a few seconds without any sound, false once there is some. */
+  /** True after a few seconds without any sound, also while it still opens, false once there is some. */
   onSilent?: (silent: boolean) => void;
-  /** The recording ended without `stop`: too long, the app went to the background, the microphone is gone. */
+  /** The recording ended without `stop`: too long, the app went to the background, no more sound comes. */
   onEnded: () => void;
 }
 
@@ -121,76 +132,136 @@ const REFUSED: Record<string, string> = {
   NotAllowedError: "Allow the microphone for this site in the browser's settings.",
   NotFoundError: "No microphone was found.",
   NotReadableError: "Another app is using the microphone.",
-  TimeoutError: "The sound did not start. Reload the page and try again.",
 };
 
+/** No sound came from the microphone in time. */
+export class NoSound extends Error {
+  constructor() {
+    super("The microphone sends no sound. If it stays so, close the app and open it again.");
+  }
+}
+
+/** WebKit can leave any of the opening's steps unanswered. */
+const inTime = <T>(step: Promise<T>, ms: number) => {
+  let limit: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => (limit = setTimeout(() => reject(new NoSound()), ms)));
+  return Promise.race([step, late]).finally(() => clearTimeout(limit));
+};
+
+let inUse = false;
+/** Whether something in this dashboard records: one microphone serves one text field at a time. */
+export const microphoneInUse = () => inUse;
+
 /**
- * Opens the microphone. Call it inside the tap: iOS starts sound only from one. Rejects with a message for the user.
+ * Opens the microphone, and resolves once sound comes from it. Rejects with a message for the user; with `NoSound`,
+ * trying again can help.
  */
 export async function startRecorder(
   {
     hints,
-    live,
+    policy,
     signal,
   }: {
     hints: string[];
-    /** Whether to draft the running piece too, not only at a pause. Read anew for each draft. */
-    live: () => boolean;
+    /** Asked at the start and before each Try again; null when the Daemon does not answer. No sound leaves before. */
+    policy: () => Promise<SpeechPolicy | null>;
     /** Aborting it while the microphone opens closes it at once. */
     signal: AbortSignal;
   },
   { onDraft, onSilent, onEnded }: RecorderEvents,
 ): Promise<Recorder> {
   if (!navigator.mediaDevices) throw new Error("The microphone needs https. Open aoe over its https address.");
-  const context = new AudioContext();
+  if (inUse) throw new Error("Another recording is still running.");
+  inUse = true;
+  holdSounds(true);
+  let asked: Promise<SpeechPolicy | null> | null = policy();
   let stream: MediaStream | undefined;
-  let limit: ReturnType<typeof setTimeout> | undefined;
+  let context: AudioContext | undefined;
   let closed = false;
   const close = () => {
     stream?.getTracks().forEach((track) => track.stop());
-    if (!closed) void context.close();
+    context?.close().catch(() => {});
+    context = undefined;
+    if (closed) return;
     closed = true;
+    inUse = false;
+    holdSounds(false);
+  };
+  const stillWanted = () => {
+    if (closed) throw new DOMException("", "AbortError");
+  };
+  /** What came before the recording began. */
+  const early: Float32Array<ArrayBuffer>[] = [];
+  const openSound = async () => {
+    const given = navigator.mediaDevices
+      .getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      })
+      .then((media) => {
+        stream = media;
+        // Given after the limit or a cancel, it is still on.
+        if (closed) close();
+      });
+    await inTime(given, ASK_MS);
+    stillWanted();
+    // After the microphone, which changes the kind of sound on iOS. A page that records needs no tap to start sound.
+    const sound = (context = new AudioContext());
+    sound.resume().catch(() => {});
+    await inTime(sound.audioWorklet.addModule(workletUrl), SOUND_MS);
+    stillWanted();
+    const node = new AudioWorkletNode(sound, "aoe-speech");
+    const first = new Promise<void>((come) => {
+      node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => come(void early.push(data));
+    });
+    // It puts out silence; only a connected node runs in every browser.
+    sound.createMediaStreamSource(stream!).connect(node).connect(sound.destination);
+    await inTime(first, SOUND_MS);
+    stillWanted();
+    // Nobody sees that it records.
+    if (document.hidden) throw new NoSound();
+    return { node, rate: sound.sampleRate };
   };
   signal.addEventListener("abort", close);
+  let slow = false;
+  const slowly = setTimeout(() => !closed && onSilent?.((slow = true)), SLOW_MS);
+  let opened: Awaited<ReturnType<typeof openSound>>;
   try {
-    context.resume().catch(() => {});
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
-    signal.throwIfAborted();
-    await context.audioWorklet.addModule(workletUrl);
-    signal.throwIfAborted();
-    // Asked again, since the permission prompt can take the first one away.
-    await Promise.race([
-      context.resume(),
-      new Promise((_, reject) => {
-        limit = setTimeout(() => reject(new DOMException("", "TimeoutError")), RESUME_MS);
-      }),
-    ]);
+    opened = await openSound();
   } catch (e) {
     close();
+    if (e instanceof NoSound) throw e;
     throw new Error(REFUSED[(e as Error).name] ?? "The microphone did not open.", { cause: e });
   } finally {
-    clearTimeout(limit);
+    clearTimeout(slowly);
     signal.removeEventListener("abort", close);
   }
+  if (slow) onSilent?.(false);
 
-  const { sampleRate: rate } = context;
+  const { node, rate } = opened;
+  const perSecond = rate / BLOCK;
   const blocks: Float32Array<ArrayBuffer>[] = [];
   const levels: number[] = [];
   const cutter = new PauseCutter();
-  const perSecond = rate / BLOCK;
+  /** Ends the recording when no more sound comes. */
+  let limit: ReturnType<typeof setTimeout>;
   let open = true;
   let silent = false;
   /** The cut pieces in order; with a cloud provider they make the final text. */
   const pieces: { sound: Float32Array<ArrayBuffer>[]; answer?: Promise<SpeechText> }[] = [];
   let cancelled = false;
-  const hear = (sound: Float32Array<ArrayBuffer>[]): Promise<SpeechText> =>
-    wav(sound, rate).then(
-      (it) => (cancelled ? { ok: false, code: null, message: null } : transcribeSpeech(it, hints)),
-      () => ({ ok: false, code: null, message: "The browser could not read the recording." }),
-    );
-  const hearPiece = (piece: (typeof pieces)[number]) => (piece.answer = hear(piece.sound));
+  /** Never rejects: a recording must not wait for its text for ever. */
+  const hear = async (sound: Float32Array<ArrayBuffer>[], { provider }: SpeechPolicy): Promise<SpeechText> => {
+    let message: string | null = "The browser could not read the recording.";
+    try {
+      const file = await wav(sound, rate);
+      message = null;
+      if (!cancelled) return await transcribeSpeech(file, hints, provider);
+    } catch {
+      // Told as any other failure, with Try again.
+    }
+    return { ok: false, code: null, message };
+  };
+  const hearPiece = (piece: (typeof pieces)[number], bound: SpeechPolicy) => (piece.answer = hear(piece.sound, bound));
   /** The text of the pieces that ended, and of the running one. */
   let ended = "";
   let running = "";
@@ -203,21 +274,24 @@ export async function startRecorder(
   const draft = async () => {
     if (sending) return;
     sending = true;
-    while (open && (cut !== null || (live() && cutter.spoke && blocks.length >= next))) {
+    // Without an answer there are no drafts, and Stop offers Try again.
+    const bound = await asked;
+    while (bound && open && (cut !== null || (bound.live && cutter.spoke && blocks.length >= next))) {
       const end = cut;
       cut = null;
-      const asked = blocks.length;
+      const sent = blocks.length;
       let result: SpeechText;
-      if (end === null) result = await hear(blocks.slice(from));
+      if (end === null) result = await hear(blocks.slice(from), bound);
       else {
         const piece = { sound: blocks.slice(from, end) };
         from = end;
         pieces.push(piece);
-        result = await hearPiece(piece);
+        result = await hearPiece(piece, bound);
       }
       // The server rests at least as long as it worked.
-      next = Math.max(asked + LIVE_S * perSecond, 2 * blocks.length - asked);
+      next = Math.max(sent + LIVE_S * perSecond, 2 * blocks.length - sent);
       if (!open) break;
+      if (!result.ok && result.code === "speech_changed") return finish();
       // A lost draft changes nothing, since the final text covers it.
       const text = result.ok ? result.text : running;
       const join = (...parts: string[]) => parts.filter(Boolean).join(" ");
@@ -233,12 +307,13 @@ export async function startRecorder(
       running = now;
       if (now) onDraft(join(ended, now), (ended ? ended.length + 1 : 0) + settled);
     }
-    sending = false;
+    sending = !bound;
   };
 
   const releaseScreen = holdScreenWakeLock();
   const end = () => {
     open = false;
+    clearTimeout(limit);
     releaseScreen();
     document.removeEventListener("visibilitychange", onHidden);
     close();
@@ -251,11 +326,11 @@ export async function startRecorder(
     if (document.hidden) finish();
   };
   document.addEventListener("visibilitychange", onHidden);
-  for (const track of stream.getAudioTracks()) track.onended = finish;
 
-  const node = new AudioWorkletNode(context, "aoe-speech");
-  node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => {
+  const take = (data: Float32Array<ArrayBuffer>) => {
     if (!open) return;
+    clearTimeout(limit);
+    limit = setTimeout(finish, SOUND_MS);
     blocks.push(data);
     levels.push(loudness(data));
     if (cutter.push(levels.at(-1)!, 1 / perSecond)) cut = blocks.length;
@@ -263,8 +338,9 @@ export async function startRecorder(
     if (silent !== (!cutter.heard && blocks.length >= SILENT_S * perSecond)) onSilent?.((silent = !silent));
     if (blocks.length >= LONGEST_S * perSecond) finish();
   };
-  // It puts out silence; only a connected node runs in every browser.
-  context.createMediaStreamSource(stream).connect(node).connect(context.destination);
+  for (const track of stream!.getAudioTracks()) track.onended = finish;
+  node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => take(data);
+  early.forEach(take);
 
   return {
     levels,
@@ -275,23 +351,30 @@ export async function startRecorder(
     stop: () => {
       end();
       if (!cutter.heard || blocks.length < SHORTEST_S * perSecond) return null;
-      // Heard whole, words at the cuts come out better than in the pieces.
-      if (live()) return () => hear(blocks);
-      // A cloud provider bills each second it hears, so it gets only the rest.
       if (cutter.spoke || cut !== null) pieces.push({ sound: blocks.slice(from) });
-      return async () => {
+      const hearAll = async (bound: SpeechPolicy): Promise<SpeechText> => {
+        // Heard whole, words at the cuts come out better than in the pieces.
+        if (bound.live) return hear(blocks, bound);
+        // A cloud provider bills each second it hears, so it gets only what has no text yet.
         const unsent = pieces.filter((piece) => !piece.answer);
-        unsent.forEach(hearPiece);
+        unsent.forEach((piece) => hearPiece(piece, bound));
         const texts: string[] = [];
         for (const piece of pieces) {
           let answer = await piece.answer!;
           // A failed piece goes once more, one at a time, since the Daemon takes only a few at once. If only its
           // answer was lost, that bills it twice.
-          if (!answer.ok && !unsent.includes(piece)) answer = await hearPiece(piece);
+          if (!answer.ok && !unsent.includes(piece)) answer = await hearPiece(piece, bound);
           if (!answer.ok) return answer;
           if (answer.text) texts.push(answer.text);
         }
         return { ok: true, text: texts.join(" ") };
+      };
+      return async () => {
+        const bound = await (asked ??= policy());
+        const answer: SpeechText = bound ? await hearAll(bound) : { ok: false, code: null, message: null };
+        // Try again may go to another provider: the user asked for it.
+        if (!answer.ok) asked = null;
+        return answer;
       };
     },
   };

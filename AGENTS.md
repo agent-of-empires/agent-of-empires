@@ -177,7 +177,10 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   architectural or design direction a change touches. Agent support is migrating
   out of core into plugins (#5308, #5289): agent-specific behavior belongs in a
   plugin rather than in core, except the fallbacks the plan keeps there (for
-  example pane detection while a plugin is missing or disabled). A PR that
+  example pane detection, which a plugin's declared rules replace for status only
+  for a Session whose launch declaration matches an enabled declaration, while
+  mode and prompt-box readiness stay core's, per
+  [ADR 0008](docs/adr/0008-agent-integrations-are-plugins.md)). A PR that
   contradicts an agreed migration plan is a blocking finding even when it is
   locally correct; name the issue or ADR it conflicts with.
 

@@ -129,6 +129,8 @@ impl Instance {
             resume_binding: None,
             active_execution: None,
             sandbox_launch: None,
+            minted_launch: None,
+            unwritten_pin: None,
             omp_capture_generation: None,
             lifecycle_generation: 0,
             resume_probe_failed_sid: None,
@@ -176,6 +178,8 @@ impl Instance {
             unproven_native_birth_generation: None,
             native_birth_checkpoint: None,
             launch_executable: None,
+            launch_declaration: None,
+            host_terminal_takeover_owner: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,
             pi_session_path: None,
@@ -444,6 +448,53 @@ impl Instance {
         )
     }
 
+    /// The owner recorded by a bundled or host Terminal takeover.
+    pub(crate) fn launch_owner(
+        &self,
+        declared: &crate::plugin::agent_integration::DeclaredAgent,
+    ) -> Option<LaunchDeclaration> {
+        if !crate::plugin::bundled_agents::contains(&self.tool)
+            && crate::plugin::bundled_agents::host_terminal_provider(&self.tool)
+                != Some(declared.plugin_id())
+        {
+            return None;
+        }
+        Some(LaunchDeclaration {
+            plugin: declared.plugin_id().to_string(),
+            command: declared.contribution().command.clone()?,
+        })
+    }
+
+    pub(super) fn record_launch_declaration(&mut self, declaration: Option<LaunchDeclaration>) {
+        if let Some(owner) = declaration.as_ref() {
+            let plugin = owner.plugin.as_str();
+            if crate::plugin::bundled_agents::host_terminal_provider(&self.tool) == Some(plugin)
+                && self.host_terminal_takeover_owner.as_deref() != Some(plugin)
+            {
+                self.host_terminal_takeover_owner = Some(owner.plugin.clone());
+            }
+        }
+        self.launch_declaration = declaration;
+    }
+
+    /// Whether the declaration that launched this session still stands and has its pane rules
+    /// installed, so they outrank core's detector (ADR 0008). Reads no config for a session
+    /// without a declaration.
+    pub(crate) fn declared_detection_wins(&self) -> bool {
+        let Some(owner) = &self.launch_declaration else {
+            return false;
+        };
+        let Ok(config) = crate::plugin::agent_integration::effective_config(self) else {
+            return false;
+        };
+        self.declared_agent_in(&config.session)
+            .is_some_and(|declared| {
+                declared.plugin_id() == owner.plugin
+                    && declared.contribution().command.as_deref() == Some(owner.command.as_str())
+            })
+            && crate::tmux::detect::declares_pane_rules(&self.tool, &owner.plugin)
+    }
+
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.
     pub(crate) fn may_be_declared(&self) -> bool {
         crate::agents::get_agent(&self.tool).is_none()
@@ -693,8 +744,16 @@ impl Instance {
         &self,
         agent: &crate::agents::AgentDef,
     ) -> bool {
+        self.launch_invokes_agent_directly_from(agent, None)
+    }
+
+    pub(super) fn launch_invokes_agent_directly_from(
+        &self,
+        agent: &crate::agents::AgentDef,
+        selected_command: Option<&str>,
+    ) -> bool {
         let contains_active_shell_syntax = Self::contains_active_shell_syntax;
-        let raw_command = self.get_tool_command();
+        let raw_command = self.tool_command_from(selected_command);
         let launch_extra_args = if self.command.is_empty() {
             crate::session::config::quote_model_value_in_args(&self.extra_args)
         } else {
@@ -1206,6 +1265,7 @@ impl Instance {
             resume_binding: Some(binding),
             active: None,
             pi_session_path: None,
+            minted_launch: None,
         })
     }
 

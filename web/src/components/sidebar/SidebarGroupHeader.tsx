@@ -213,7 +213,8 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             {group.displayName}
           </span>
           {/* The compact rail fits one badge's width, so there both stack and the amber one drops its dot. */}
-          {countsShown && (otherAttention > 0 || waitingCount > 0) && (
+          {/* A hidden Group needs you only through its rows' own markers. */}
+          {countsShown && !props.hidden && (otherAttention > 0 || waitingCount > 0) && (
             <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>
               {otherAttention > 0 && (
                 <Tooltip text={attentionBadgeText(otherAttention, errorCount)}>
@@ -229,7 +230,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               {waitingCount > 0 && (
                 <Tooltip text={`${waitingCount} waiting for you`}>
                   <span
-                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] md:text-meta tabular-nums text-status-waiting ${
+                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] md:text-meta tabular-nums text-status-waiting-text ${
                       compact
                         ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
                         : "inline-flex items-center gap-1 h-[18px] font-medium"

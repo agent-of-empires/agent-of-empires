@@ -135,6 +135,9 @@ impl Instance {
         self.capture_started_at = src.capture_started_at;
         self.launch_executable = src.launch_executable.clone();
         self.launched_startup_turns = src.launched_startup_turns.clone();
+        self.launch_declaration = src.launch_declaration.clone();
+        self.host_terminal_takeover_owner
+            .clone_from(&src.host_terminal_takeover_owner);
         self.sandbox_launch.clone_from(&src.sandbox_launch);
     }
 
@@ -360,6 +363,8 @@ impl Instance {
         self.acp_load_session_capable = None;
         self.resume_probe_failed_sid = None;
         self.active_execution = None;
+        // The pin names a launch of the outgoing tool, which no later launch can match.
+        self.unwritten_pin = None;
         self.sandbox_launch = None;
         self.acp_effort = None;
         self.acp_model_config.clear();
@@ -789,6 +794,10 @@ mod tests {
         disk.idle_entered_at = None;
         disk.last_error.clear();
         disk.capture_started_at = floor(2_000_000);
+        disk.launch_declaration = Some(LaunchDeclaration {
+            plugin: "agent-of-empires.claude".into(),
+            command: "claude".into(),
+        });
         live.merge_post_start(&disk);
         assert_eq!(live.lifecycle_generation, 8);
         assert_eq!(live.status, Status::Stopped);
@@ -797,6 +806,7 @@ mod tests {
             (None, None)
         );
         assert_eq!(live.capture_started_at, floor(2_000_000));
+        assert_eq!(live.launch_declaration, disk.launch_declaration);
 
         let mut stored = inst();
         stored.archive();
@@ -1229,9 +1239,14 @@ mod tests {
         inst.agent_model = Some("claude-opus-4-7".to_string());
         inst.agent_name = Some("claude-code".to_string());
         inst.acp_mode_id = Some("plan".to_string());
+        inst.unwritten_pin = Some(super::UnwrittenPin {
+            session_id: "claude-session-123".into(),
+            launch_id: "launch-1".into(),
+        });
 
         inst.swap_tool("pi");
         assert_eq!(inst.tool, "pi");
+        assert!(inst.unwritten_pin.is_none());
         assert_eq!(
             (inst.agent_session_id.clone(), inst.acp_session_id.clone()),
             (None, None)
