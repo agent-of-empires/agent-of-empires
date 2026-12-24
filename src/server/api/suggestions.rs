@@ -1189,6 +1189,25 @@ pub(super) async fn start_suggestion_with(
         }
     }
 
+    // A preset that supplies its own prompt sends it as the Session's first
+    // turn; a worker needs the session.prompt grant for that.
+    if let Some(ctx) = worker {
+        if prefill["prompt_customized"].as_bool().unwrap_or(false) {
+            let cap = crate::plugin::session_rpc::CAP_SESSION_PROMPT;
+            if ctx.require(cap).is_err() {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "prompt_grant_required",
+                        "message": "Starting this suggestion sends a preset prompt and needs the session.prompt grant",
+                        "required_capability": cap,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     // The create gate still refuses unapproved hooks; this tells the caller what to approve.
     let (review_profile, review_path) = (profile.clone(), path.clone());
     let review = tokio::task::spawn_blocking(move || {
@@ -1748,7 +1767,7 @@ fn handler_error(status: StatusCode, body: Value) -> DispatchError {
         | "profile_mismatch" => codes::CONFLICT,
         "hooks_need_trust" | "start_failed" => codes::FAILED_PRECONDITION,
         "read_only" | "cityhall_mode" | "hooks_user_approval" => codes::FORBIDDEN,
-        "unattended_grant_required" => codes::POLICY_DENIED,
+        "unattended_grant_required" | "prompt_grant_required" => codes::POLICY_DENIED,
         _ => codes::INTERNAL_ERROR,
     };
     let message = body["message"]
@@ -1780,7 +1799,8 @@ pub(super) async fn dispatch_from_worker(
     let cap = required_capability(method)
         .ok_or_else(|| DispatchError::internal(format!("unknown suggestions method {method:?}")))?;
     ctx.require(cap)?;
-    match method {
+    Box::pin(async {
+        match method {
         "suggestions.get" => {
             let params: ProfileOnly = parse_params(params)?;
             let host = handler(state)?.clone();
@@ -1954,6 +1974,21 @@ pub(super) async fn dispatch_from_worker(
         "suggestions.preset.set" => {
             write_guard(state)?;
             let body: PresetBody = parse_params(params)?;
+            // A preset that supplies its own prompt sends it as the Session's
+            // first turn; a worker needs the session.prompt grant for that.
+            if body.preset.prompt.is_some() {
+                let cap = crate::plugin::session_rpc::CAP_SESSION_PROMPT;
+                if ctx.require(cap).is_err() {
+                    return Err(DispatchError {
+                        code: codes::POLICY_DENIED,
+                        message: "Storing a suggestion preset with a prompt needs the session.prompt grant".into(),
+                        data: Some(json!({
+                            "kind": "prompt_grant_required",
+                            "required_capability": cap,
+                        })),
+                    });
+                }
+            }
             response_value(
                 put_suggestion_preset(
                     State(state.clone()),
@@ -2005,6 +2040,8 @@ pub(super) async fn dispatch_from_worker(
         }
         "suggestions.auto_start.set" => {
             write_guard(state)?;
+            // TODO: this persists without an owner or grant; a revoked grant
+            // leaves the setting in place (see PR #7833 review).
             let body: AutoStartBody = parse_params(params)?;
             response_value(
                 put_suggestion_auto_start(
@@ -2043,6 +2080,7 @@ pub(super) async fn dispatch_from_worker(
             "suggestions RPC routed unknown method {other:?}"
         ))),
     }
+    }).await
 }
 
 pub async fn delete_suggestion_mapping(

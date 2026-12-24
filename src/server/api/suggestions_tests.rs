@@ -2124,6 +2124,38 @@ async fn worker_rpc_start_refuses_hooks_approval_and_needs_unattended_grant_for_
 
 #[tokio::test]
 #[serial_test::serial]
+async fn worker_rpc_preset_set_requires_prompt_grant_for_a_prompt() {
+    use crate::plugin::session_rpc::CAP_SESSION_PROMPT;
+    use crate::plugin::suggestions_rpc::CAP_SUGGESTIONS_WRITE;
+    let f = fixture();
+    let write = worker_ctx(&[CAP_SUGGESTIONS_WRITE]);
+    let preset = json!({ "agent": "claude", "view": "terminal", "worktree": false,
+        "sandbox": false, "yolo": false, "prompt": "Do it" });
+    let err = call_rpc(
+        &f.state,
+        &write,
+        "suggestions.preset.set",
+        json!({ "provider_id": PROVIDER, "criterion": "assigned", "preset": preset }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, crate::plugin::protocol::codes::POLICY_DENIED);
+    let data = err.data.unwrap();
+    assert_eq!(data["kind"], "prompt_grant_required");
+    assert_eq!(data["required_capability"], CAP_SESSION_PROMPT);
+    let granted = worker_ctx(&[CAP_SUGGESTIONS_WRITE, CAP_SESSION_PROMPT]);
+    call_rpc(
+        &f.state,
+        &granted,
+        "suggestions.preset.set",
+        json!({ "provider_id": PROVIDER, "criterion": "assigned", "preset": preset }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn worker_rpc_rejects_unknown_params_and_profile_mismatch() {
     use crate::plugin::suggestions_rpc::{CAP_SUGGESTIONS_READ, CAP_SUGGESTIONS_WRITE};
     let f = fixture();

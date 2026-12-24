@@ -79,6 +79,9 @@ pub(super) fn eligible(
     if let Some(reason) = yolo_refusal(prefill, session) {
         return Err(reason.into());
     }
+    if prefill["prompt_customized"].as_bool().unwrap_or(false) {
+        return Err("its preset supplies a prompt, which needs the session.prompt grant".into());
+    }
     if prefill["extra_projects"]
         .as_array()
         .is_some_and(|extras| !extras.is_empty())

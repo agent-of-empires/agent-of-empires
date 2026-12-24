@@ -1173,12 +1173,12 @@ the served profile, as the HTTP routes do: a mismatch is refused with
 | `suggestions.restore` | `suggestions.write` | `{ provider_id, id }` | `{ ok }` |
 | `suggestions.source.set` | `suggestions.write` | `{ provider_id, criterion, enabled }` | `{ provider_id, criterion, enabled }`; notifies the provider to refresh |
 | `suggestions.prefs.set` | `suggestions.write` | Any of `{ homepage, sidebar, refresh_minutes, show_source_ref, provider_order, provider_enabled }` | `{ ok }`; notifies providers when `refresh_minutes` changes |
-| `suggestions.preset.set` | `suggestions.write` | `{ provider_id, criterion, preset }` | `{ provider_id, criterion, customized: true, preset, defaults, project_overrides }` |
+| `suggestions.preset.set` | `suggestions.write` (+ `session.prompt` for a non-null `preset.prompt`) | `{ provider_id, criterion, preset }` | `{ provider_id, criterion, customized: true, preset, defaults, project_overrides }` |
 | `suggestions.preset.reset` | `suggestions.write` | `{ provider_id, criterion }` | `{}` |
 | `suggestions.mapping.set` | `suggestions.write` | `{ provider_id, mapping_key, projects }` | `{ provider_id, mapping_key, projects }` |
 | `suggestions.mapping.delete` | `suggestions.write` | `{ provider_id, mapping_key }` | `{ ok, deleted }` |
 | `suggestions.auto_start.set` | `suggestions.write` | `{ provider_id, criterion, enabled, cap?, in_flight? }` | `{ provider_id, criterion, auto_start: { cap, in_flight } \| null }`; switching on wakes the sweep |
-| `suggestions.start` | `suggestions.write` (+ `session.unattended` for a YOLO start) | `{ provider_id, id, project?: { path } }` | `{ session_id, title }`; creates the Session as `POST /api/suggestions/start` does |
+| `suggestions.start` | `suggestions.write` (+ `session.unattended` for a YOLO start, + `session.prompt` for a preset prompt) | `{ provider_id, id, project?: { path } }` | `{ session_id, title }`; creates the Session as `POST /api/suggestions/start` does |
 
 Values, defaults and validation match the [Suggestions API](#suggestions-api)
 routes. The host owns creation, profile checks and the hooks trust gate: a
@@ -1189,7 +1189,10 @@ approves hooks, in AoE: a worker call that sends `approve_hooks` or
 `hooks_need_trust` until the user approves the review. A start that runs the
 agent in YOLO mode (the preset sets `yolo`, or the agent always runs in YOLO
 mode) also needs `session.unattended`; without it the call is refused with
-`-32002` and `data.kind = "unattended_grant_required"`.
+`-32002` and `data.kind = "unattended_grant_required"`. A preset that supplies
+its own `prompt` needs `session.prompt`; without it the call is refused with
+`-32002` and `data.kind = "prompt_grant_required"` (and `preset.set` refuses to
+store such a preset).
 
 Write methods are refused with JSON-RPC `-32001` and `data.kind` `read_only` in
 read-only mode and `cityhall_mode` in CityHall mode. `suggestions.get`,

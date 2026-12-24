@@ -347,6 +347,7 @@ pub fn prepare(
         "title": item.draft.title,
         "initial_prompt": prompt,
         "customized": preset.is_some(),
+        "prompt_customized": preset.and_then(|p| p.prompt.as_ref()).is_some(),
         "source_ref": item.source_ref,
         "project": project.as_ref().map(describe),
         "extra_projects": extras.iter().map(describe).collect::<Vec<_>>(),
