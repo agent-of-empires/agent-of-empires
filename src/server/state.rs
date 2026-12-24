@@ -188,6 +188,11 @@ pub struct AppState {
     pub cityhall_mode: bool,
     pub instances: Arc<RwLock<Vec<Instance>>>,
     pub(crate) profile_namespace: Arc<RwLock<()>>,
+    /// Held shared by a kept-change write that can outlive its caller's namespace guard, and
+    /// exclusively by a profile mutation after it takes the namespace, so a profile never moves
+    /// under such a write. Taken with `try_read` only: a live caller's namespace guard keeps the
+    /// exclusive side out.
+    pub(crate) profile_write_fence: Arc<RwLock<()>>,
     pub(crate) profile_retirements: std::sync::Mutex<ProfileRetirementLanes>,
     pub(crate) aliased_worker_stores: Arc<RwLock<()>>,
     pub(crate) publication: Arc<RwLock<()>>,

@@ -601,7 +601,7 @@ pub(super) async fn stop_native_auxiliary(
             &worker_state,
             &instance.id,
             &instance.source_profile,
-        );
+        )?;
         if let Some(kept) = &mut kept {
             // Before the generation advances, so the kept clear is not dropped as stale.
             native.commit_metadata(&mut |rows, _| {

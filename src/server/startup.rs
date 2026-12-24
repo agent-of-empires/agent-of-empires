@@ -1182,6 +1182,7 @@ pub(crate) async fn start_server(
         cityhall_mode,
         instances,
         profile_namespace: Arc::new(RwLock::new(())),
+        profile_write_fence: Default::default(),
         profile_retirements: Default::default(),
         aliased_worker_stores: Default::default(),
         publication: Arc::new(RwLock::new(())),

@@ -2880,6 +2880,12 @@ async fn commit_bound_profile(
         _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         namespace = state.profile_namespace.write() => namespace,
     };
+    // A kept-change write whose caller was cancelled lands before the profile moves.
+    let fence = tokio::select! {
+        biased;
+        _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        fence = state.profile_write_fence.write() => fence,
+    };
     let transaction = Transaction::try_acquire();
     if state.shutdown.is_cancelled() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -3080,6 +3086,7 @@ async fn commit_bound_profile(
     }
     drop(catalogue);
     drop(aliases);
+    drop(fence);
     drop(namespace);
     drop(_retirement);
     let snapshot = match state.runtime.publish(&state).await {

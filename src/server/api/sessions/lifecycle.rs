@@ -640,7 +640,7 @@ pub async fn update_session_archive(
         let _title = crate::session::acquire_session_title_lock(&worker_id)?;
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&worker_id)?;
         tracing::info!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive locks acquired");
-        let mut kept = crate::server::acp_events::KeptSessionChanges::of(&worker_state, &worker_id, &profile);
+        let mut kept = crate::server::acp_events::KeptSessionChanges::of(&worker_state, &worker_id, &profile)?;
         let mut candidate = None;
         let reserved = store.update(|rows, _| {
             let row = rows.iter_mut().find(|row| row.id == worker_id)
@@ -901,7 +901,7 @@ pub async fn trash_session(
         let store: &dyn crate::session::SessionStore = native;
         let title = crate::session::acquire_session_title_lock(&worker_id)?;
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&worker_id)?;
-        let mut kept = crate::server::acp_events::KeptSessionChanges::of(&worker_state, &worker_id, &profile);
+        let mut kept = crate::server::acp_events::KeptSessionChanges::of(&worker_state, &worker_id, &profile)?;
         let instance = store.update(|rows, _| {
             let row = rows.iter_mut().find(|row| row.id == worker_id)
                 .ok_or(LifecycleTargetError::Missing)?;
@@ -1835,7 +1835,7 @@ fn commit_structured_user_stop(
             .map_err(|_| crate::session::SessionGone)?;
     }
     let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
-    let mut kept = crate::server::acp_events::KeptSessionChanges::of(&state, id, profile);
+    let mut kept = crate::server::acp_events::KeptSessionChanges::of(&state, id, profile)?;
     // Capture after the birth flock: a child born before this fence is ours to settle.
     let exact = worker.is_some();
     let (target, worker_fence) = if let Some((runner, term_grace, profile_retention)) = worker {
