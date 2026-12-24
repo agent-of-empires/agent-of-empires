@@ -78,6 +78,19 @@ export function ContextMenu({
     query?.addEventListener?.("change", onClose);
     return () => query?.removeEventListener?.("change", onClose);
   }, [sheetOnMobile, onClose]);
+  // A desktop menu leaves focus where it was, so its own onKeyDown never sees Escape. Listen on the
+  // document in the capture phase, so the key closes the menu and reaches nothing behind it.
+  useEffect(() => {
+    if (modal || !onClose) return;
+    const closeOnEscape = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    };
+    document.addEventListener("keydown", closeOnEscape, true);
+    return () => document.removeEventListener("keydown", closeOnEscape, true);
+  }, [modal, onClose]);
   // Focus enters on open and goes back to the trigger on close, unless the closing click
   // already focused something else.
   useLayoutEffect(() => {
