@@ -2990,9 +2990,11 @@ pub(crate) fn container_provider_binding(
 ///   comparing what each key delivers: an environment entry counts when the common
 ///   environment alone delivers another value or none for its key, whether either is
 ///   inherited or literal, and enters the label by key name (with its value only for routing
-///   flags the plugin declares); a mount counts when no `extra_volumes` entry replaces it
-///   (declared source, container path, read-only flag). A container holding the applied
-///   digest a build gets now is always reused, on a switch too.
+///   flags the plugin declares); a mount counts when no `extra_volumes` entry replaces it,
+///   by the canonical host file it binds, its container path and read-only flag, so
+///   declarations that reach the same file through another variable or the fallback agree.
+///   A container holding the applied digest a build gets now is always reused, on a switch
+///   too.
 /// - `declared` digests the selection policy: the picked provider's grants, else every
 ///   activation rule in declared order with the grants it selects (`active_when` key names,
 ///   forwarded names, mounts). A launch of the same agent also reuses a container with the
@@ -3000,13 +3002,17 @@ pub(crate) fn container_provider_binding(
 ///   it while a changed rule, order or grant falls back to the applied comparison. A
 ///   `switch` to another agent accepts no declared digest.
 ///
-/// Host values and resolved host paths never enter the label. Other inputs and what
-/// compares them for reuse:
+/// The label holds digests only: no host value or path appears in it in plain text. The
+/// applied digest hashes each mount's resolved source, which `docker inspect` shows anyway;
+/// inherited values are compared in memory and enter only by key name. Other inputs and
+/// what compares them for reuse:
 ///
 /// | Input | Compared by |
 /// |---|---|
 /// | common environment, `extra_env`, before-start values | this label, only where a provider key collides |
 /// | `extra_volumes` | this label, only where one replaces a provider mount |
+/// | the host file a provider mount resolves to | this label, by its canonical path, hashed |
+/// | forwarded and inherited host values | in memory against the common environment; the label holds the key |
 /// | grant (the profile-resolved agent), pick, activation rules, runtime read-only support | this label |
 /// | AoE-managed variables the build adds later | never override a provider entry: the first entry of a key wins |
 /// | AoE-managed mounts the build adds later | not compared; a provider mount they replace still counts |
@@ -3041,24 +3047,24 @@ fn resolve_provider_inputs(
         .filter_map(|entry| parse_extra_volume(entry))
         .map(|volume| volume.container_path)
         .collect();
-    let (declared_mounts, mounts): (Vec<_>, Vec<_>) = provider_mounts(
+    let mounts: Vec<_> = provider_mounts(
         effective.map(|(provider, _)| provider),
         home,
         crate::containers::get_container_runtime().supports_read_only_volumes(),
     )
     .into_iter()
-    .filter(|(_, volume)| !shadowed.contains(&volume.container_path))
-    .unzip();
-    let applied_mounts: BTreeSet<_> = declared_mounts
+    .map(|(_, volume)| volume)
+    .filter(|volume| !shadowed.contains(&volume.container_path))
+    .collect();
+    // A mount counts by the file the runtime binds, however the declaration reaches it.
+    let applied_mounts: BTreeSet<_> = mounts
         .iter()
-        .zip(&mounts)
-        .map(|(m, v)| {
-            (
-                &m.host_path_env,
-                &m.host_path,
-                &v.container_path,
-                v.read_only,
-            )
+        .map(|v| {
+            let source = std::fs::canonicalize(&v.host_path).map_or_else(
+                |_| v.host_path.clone(),
+                |p| p.to_string_lossy().into_owned(),
+            );
+            (source, &v.container_path, v.read_only)
         })
         .collect();
     let applied = if applied_env.is_empty() && applied_mounts.is_empty() {
@@ -3125,7 +3131,7 @@ fn provider_binding(
     }
     .unwrap_or_else(|| "none".to_string());
     let label = format!("{declared}.{applied}");
-    let accepted = if switch { Vec::new() } else { vec![declared] };
+    let accepted = (!switch).then_some(declared);
     crate::containers::container_interface::ProviderBinding { label, accepted }
 }
 
@@ -8921,7 +8927,8 @@ volume_ignores = ["target", "node_modules"]
         assert!(unrouted.accepts(&forwarded.label));
 
         // A switch compares the mounts a build applies now, not those declared; a launch of
-        // the same agent keeps the container whether the file is there or not.
+        // the same agent under the same declaration keeps the container whether the file is
+        // there or not.
         let no_file = TempDir::new().unwrap();
         let mut mounting = other.clone();
         mounting.mounts = providers
@@ -8933,13 +8940,33 @@ volume_ignores = ["target", "node_modules"]
         let label = |p: &aoe_plugin_api::agent_integration::AgentProvider, home: &Path| {
             binding(std::slice::from_ref(p), Some("other"), true, home).label
         };
-        // (built for, built home, target, target home, reused on a switch)
-        for (built, built_home, target, target_home, reused) in [
-            (&other, no_file.path(), &mounting, no_file.path(), true),
-            (&mounting, home, &mounting, no_file.path(), false),
-            (&mounting, no_file.path(), &mounting, home, false),
-            (&mounting, home, &mounting, home, true),
+        let mut fallback = mounting.clone();
+        fallback.mounts[0].host_path_env = None;
+        let mut renamed = mounting.clone();
+        renamed.mounts[0].host_path_env = Some("AOE_TEST_UNSET_SELECTOR".to_string());
+        let adc = home.join(".config//gcloud/application_default_credentials.json");
+        let empty = no_file.path();
+        let other_key = empty.join("key.json");
+        fs::write(&other_key, "{}").unwrap();
+        // (built for, built home, target, target home, selector value, reused on a switch)
+        for (built, built_home, target, target_home, cred, reused) in [
+            (&other, empty, &mounting, empty, None, true),
+            (&mounting, home, &mounting, empty, None, false),
+            (&mounting, empty, &mounting, home, None, false),
+            (&mounting, home, &mounting, home, None, true),
+            // An unset selector added, removed or renamed over the same fallback binds the
+            // same file; the old code digested the declared source and replaced it.
+            (&mounting, home, &fallback, home, None, true),
+            (&fallback, home, &mounting, home, None, true),
+            (&renamed, home, &mounting, home, None, true),
+            // A selector naming the fallback file, spelled another way, binds it too.
+            (&mounting, home, &fallback, home, Some(&adc), true),
+            (&mounting, home, &fallback, home, Some(&other_key), false),
         ] {
+            if let Some(cred) = cred {
+                std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", cred);
+            }
+            let same_declaration = built == target;
             let built = label(built, built_home);
             for switch in [true, false] {
                 let binding = binding(
@@ -8950,10 +8977,11 @@ volume_ignores = ["target", "node_modules"]
                 );
                 assert_eq!(
                     binding.accepts(&built),
-                    reused || !switch,
+                    reused || (!switch && same_declaration),
                     "{built} {switch}"
                 );
             }
+            std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
         }
 
         // The applied digest reads the container's final inputs: a forward the common

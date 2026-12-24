@@ -2342,7 +2342,12 @@ mod tests {
         }
         // Without a pick, a switch reuses a container only with the grant the target gets
         // under the host flag now; a launch of the same agent keeps it across a flag change.
-        let reused = |stored: &str, target: &str, built_flag: bool, flag: bool| {
+        // `cred` is what GOOGLE_APPLICATION_CREDENTIALS names for the target's build.
+        let reused_with = |stored: &str,
+                           target: &str,
+                           built_flag: bool,
+                           flag: bool,
+                           cred: Option<&std::path::Path>| {
             let set_flag = |on: bool| {
                 if on {
                     std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1")
@@ -2361,11 +2366,18 @@ mod tests {
                 request_env: Vec::new(),
             });
             set_flag(flag);
+            if let Some(cred) = cred {
+                std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", cred);
+            }
             let accepted = inst.build_container_config_for_test().unwrap();
             set_flag(false);
+            std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
             accepted
                 .provider_binding
                 .accepts(&built.provider_binding.label)
+        };
+        let reused = |stored: &str, target: &str, built_flag: bool, flag: bool| {
+            reused_with(stored, target, built_flag, flag, None)
         };
         for (stored, target, built_flag, flag, kept) in [
             ("codex", "claude", true, true, false),
@@ -2428,6 +2440,21 @@ mod tests {
         assert_eq!(granted(), (true, true), "profile");
         // A switch to an agent with the same grants keeps the container.
         assert!(reused("claude", "work-claude", true, true), "same grants");
+        // The switch compares the file the mount binds: the variable naming the same file
+        // keeps the container, another file replaces it (the old code compared the
+        // declaration and kept it).
+        let other_key = app.path().join("key.json");
+        std::fs::write(&other_key, "{}").unwrap();
+        for (cred, kept) in [
+            (
+                home.join(".config//gcloud/application_default_credentials.json"),
+                true,
+            ),
+            (other_key, false),
+        ] {
+            let kept_now = reused_with("claude", "work-claude", true, true, Some(&cred));
+            assert_eq!(kept_now, kept, "{}", cred.display());
+        }
 
         // The repository routes `work-codex` to Claude, the profile to Codex: the launch runs
         // Claude but takes Codex's grants, even with the host flag set.

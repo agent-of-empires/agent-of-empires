@@ -190,11 +190,12 @@ pub struct RunPolicy {
 /// selection may carry to be reused.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderBinding {
-    /// `{declared}.{applied}`: digests of what the provider in effect declares and of what a
-    /// build applies under the host's environment now.
+    /// `{declared}.{applied}`: digests of the selection policy and of what a build applies
+    /// under the host's environment now.
     pub label: String,
-    /// Declared digests a launch of the same agent reuses; empty on a switch.
-    pub accepted: Vec<String>,
+    /// This build's declared digest, which a launch of the same agent also reuses; none on
+    /// a switch.
+    pub accepted: Option<String>,
 }
 
 impl ProviderBinding {
@@ -203,7 +204,7 @@ impl ProviderBinding {
     pub fn accepts(&self, label: &str) -> bool {
         let (declared, applied) = label.split_once('.').unwrap_or((label, ""));
         self.label.split_once('.').map(|(_, own)| own) == Some(applied)
-            || self.accepted.iter().any(|accepted| accepted == declared)
+            || self.accepted.as_deref() == Some(declared)
     }
 }
 
