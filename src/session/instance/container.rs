@@ -459,6 +459,7 @@ impl Instance {
         config: &crate::containers::ContainerConfig,
         command: &str,
         session_config: &crate::session::config::SessionConfig,
+        declaration: &container_config::LaunchDeclaration,
     ) -> Result<()> {
         self.identity_publisher_launched = self.identity_publisher_launched_from(
             config.identity_publisher_installed,
@@ -475,8 +476,8 @@ impl Instance {
         }
         self.reconcile_container_workdir(container);
         container_config::ensure_folder_trust_config_for_active_agent(
-            &self.tool,
-            Some(command),
+            container_config::ContainerAgentSelection::new(&self.tool, Some(command))
+                .with_declaration(Some(declaration)),
             session_config,
             &self.id,
             &self.container_workdir(),
@@ -711,7 +712,13 @@ impl Instance {
             );
             let config =
                 self.build_container_config_with(&launch_config, fold, Some(&declaration))?;
-            self.finish_container_reuse(&container, &config, &command, &profile_config.session)?;
+            self.finish_container_reuse(
+                &container,
+                &config,
+                &command,
+                &profile_config.session,
+                &declaration,
+            )?;
             return Ok((container, false));
         }
 
@@ -775,8 +782,11 @@ impl Instance {
                     // container.
                     self.reconcile_container_workdir(&container);
                     container_config::ensure_folder_trust_config_for_active_agent(
-                        &self.tool,
-                        Some(command.as_str()),
+                        container_config::ContainerAgentSelection::new(
+                            &self.tool,
+                            Some(command.as_str()),
+                        )
+                        .with_declaration(Some(&declaration)),
                         &profile_config.session,
                         &self.id,
                         &self.container_workdir(),
@@ -788,6 +798,7 @@ impl Instance {
                         &config,
                         &command,
                         &profile_config.session,
+                        &declaration,
                     )?;
                     return Ok((container, false));
                 }
@@ -833,8 +844,8 @@ impl Instance {
         }
         // No earlier container is left to mount a trust record this launch cannot clear.
         container_config::discard_staged_declared_trust(
-            &self.tool,
-            Some(command.as_str()),
+            container_config::ContainerAgentSelection::new(&self.tool, Some(command.as_str()))
+                .with_declaration(Some(&declaration)),
             &profile_config.session,
             &self.id,
         );

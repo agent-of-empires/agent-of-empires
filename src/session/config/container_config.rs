@@ -2789,23 +2789,23 @@ fn apply_folder_trust_config(
     }
 }
 
+/// Stages the trust of the `selection`'s declaration, pinned when the launch
+/// resolved one, so it is the record its container mounts.
 pub(crate) fn ensure_folder_trust_config_for_active_agent(
-    tool: &str,
-    command: Option<&str>,
+    selection: ContainerAgentSelection<'_>,
     session_config: &super::SessionConfig,
     instance_id: &str,
     container_workspace_path: &str,
     is_yolo_mode: bool,
 ) -> Result<()> {
+    let (tool, command) = (selection.tool, selection.command);
     let Some(home) = dirs::home_dir() else {
         return Ok(());
     };
 
-    let declared = declared_sandbox_agent(tool, command, session_config);
-    if let Some(trust) = declared
-        .as_ref()
-        .and_then(|declared| declared.contribution().trust.clone())
-    {
+    let declaration = selection.declaration(session_config);
+    let declared = declaration.agent.as_ref();
+    if let Some(trust) = declared.and_then(|declared| declared.contribution().trust.clone()) {
         let applies = crate::hooks::declared_trust_applies_in_sandbox(&trust, is_yolo_mode);
         // A file name declared by an earlier launch stays staged, and a running
         // container may still mount it.
@@ -3618,13 +3618,16 @@ fn stage_declared_sandbox(
 /// path needs a directory or a file, never blocks it. The caller guarantees no earlier
 /// container is left to mount them.
 pub(crate) fn discard_staged_declared_trust(
-    tool: &str,
-    command: Option<&str>,
+    selection: ContainerAgentSelection<'_>,
     session_config: &super::SessionConfig,
     instance_id: &str,
 ) {
-    if declared_sandbox_agent(tool, command, session_config)
-        .and_then(|declared| declared.contribution().trust.clone())
+    let tool = selection.tool;
+    if selection
+        .declaration(session_config)
+        .agent
+        .as_ref()
+        .and_then(|declared| declared.contribution().trust.as_ref())
         .is_none()
     {
         return;
@@ -4338,8 +4341,7 @@ pub(crate) fn build_container_config(
     // The agent registry distinguishes approval gates from startup-only trust prompts.
     // A new container mounts only what applies, so a failed revocation is not fatal here.
     if let Err(e) = ensure_folder_trust_config_for_active_agent(
-        agent_selection.tool,
-        agent_selection.command,
+        agent_selection,
         profile_session_config,
         instance_id,
         &workspace_path,
@@ -7342,8 +7344,7 @@ sandbox = "SANDBOX"
         fs::create_dir_all(stage.join("home")).unwrap();
         std::os::unix::fs::symlink(&outside, stage.join("home/.example.json")).unwrap();
         discard_staged_declared_trust(
-            "example-helper",
-            Some("example-helper"),
+            ContainerAgentSelection::new("example-helper", Some("example-helper")),
             &super::super::SessionConfig::default(),
             "declared-link",
         );
@@ -7412,8 +7413,7 @@ sandbox = "SANDBOX"
         fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
         let revoke = |yolo: bool| {
             ensure_folder_trust_config_for_active_agent(
-                "example-helper",
-                Some("example-helper"),
+                ContainerAgentSelection::new("example-helper", Some("example-helper")),
                 &super::super::SessionConfig::default(),
                 "declared-revoke",
                 "/workspace/project",
@@ -7459,8 +7459,7 @@ sandbox = "SANDBOX"
             .join("takeover/.claude.json");
         let trust = |id: &str| {
             ensure_folder_trust_config_for_active_agent(
-                "claude",
-                Some("claude-next"),
+                ContainerAgentSelection::new("claude", Some("claude-next")),
                 &super::super::SessionConfig::default(),
                 id,
                 "/workspace/project",
@@ -7535,8 +7534,7 @@ sandbox = "SANDBOX"
         let mounted = fs::metadata(&file).unwrap().ino();
 
         ensure_folder_trust_config_for_active_agent(
-            "example-helper",
-            Some("example-helper"),
+            ContainerAgentSelection::new("example-helper", Some("example-helper")),
             &super::super::SessionConfig::default(),
             "declared-hardlink",
             "/workspace/project",
@@ -7570,8 +7568,7 @@ sandbox = "SANDBOX"
         };
         let ensure = |yolo: bool| {
             ensure_folder_trust_config_for_active_agent(
-                "example-helper",
-                Some("example-helper"),
+                ContainerAgentSelection::new("example-helper", Some("example-helper")),
                 &super::super::SessionConfig::default(),
                 "declared-held",
                 "/workspace/project",
@@ -7625,8 +7622,7 @@ sandbox = "SANDBOX"
         };
         let ensure = || {
             ensure_folder_trust_config_for_active_agent(
-                "example-helper",
-                Some("example-helper"),
+                ContainerAgentSelection::new("example-helper", Some("example-helper")),
                 &super::super::SessionConfig::default(),
                 "declared-retire",
                 "/workspace/project",
@@ -7682,8 +7678,7 @@ sandbox = "SANDBOX"
         let plugin = DECLARED_SANDBOX_PLUGIN.replace("SANDBOX", "always");
         let launch = || {
             ensure_folder_trust_config_for_active_agent(
-                "example-helper",
-                Some("example-helper"),
+                ContainerAgentSelection::new("example-helper", Some("example-helper")),
                 &super::super::SessionConfig::default(),
                 "declared-dropped",
                 "/workspace/project",
@@ -7726,8 +7721,7 @@ sandbox = "SANDBOX"
         let _app = crate::session::test_support::isolate_app_dir_at(temp_home.path());
         let try_launch = || {
             ensure_folder_trust_config_for_active_agent(
-                "example-helper",
-                Some("example-helper"),
+                ContainerAgentSelection::new("example-helper", Some("example-helper")),
                 &super::super::SessionConfig::default(),
                 "declared-renamed",
                 "/workspace/project",
@@ -7771,8 +7765,7 @@ sandbox = "SANDBOX"
             assert!(try_launch().is_err(), "{from} -> {to} reuses the container");
             assert_eq!(fs::read_to_string(home.join(from)).unwrap(), "{}");
             discard_staged_declared_trust(
-                "example-helper",
-                Some("example-helper"),
+                ContainerAgentSelection::new("example-helper", Some("example-helper")),
                 &super::super::SessionConfig::default(),
                 "declared-renamed",
             );
