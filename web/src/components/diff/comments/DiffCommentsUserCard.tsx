@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { USER_REPLY_ITEM, UserReplyCard } from "../../acp/UserReplyCard";
 import { CommentMarkdown } from "./CommentMarkdown";
-import { buildDiffCommentsPrompt, compareComments, type DiffCommentsCardPayload } from "./buildPrompt";
+import { compareComments, diffCommentsPromptText, type DiffCommentsCardPayload } from "./buildPrompt";
 import type { DiffComment } from "./types";
 import { highlightSnippet } from "../../../lib/snippetHighlighter";
 import { useShikiTheme } from "../../../hooks/useShikiTheme";
@@ -14,11 +14,7 @@ interface Props {
 export function DiffCommentsUserCard({ payload }: Props) {
   const { intro, outro, isMultiRepo, comments } = payload;
   const sorted = [...comments].sort(compareComments);
-  // Rebuilt from the payload; it is the text the agent received.
-  const sentPrompt = useMemo(
-    () => buildDiffCommentsPrompt(comments, intro, outro, { isMultiRepo }).assembledMarkdown,
-    [comments, intro, outro, isMultiRepo],
-  );
+  const sentPrompt = useMemo(() => diffCommentsPromptText(payload), [payload]);
   return (
     <UserReplyCard
       tag="diff review"

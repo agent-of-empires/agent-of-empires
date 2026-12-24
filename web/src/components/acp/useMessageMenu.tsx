@@ -5,21 +5,30 @@ import { useLongPress } from "../sidebar/useLongPress";
 import { useContextMenu } from "../useContextMenu";
 import { MESSAGE_ACTION_LABELS, type MessageAction } from "./messageActions";
 
-/** Selects the text part under `at`, else every `[data-message-body]` part, or the whole message for a card, so the
- *  browser's own handles adjust it. One range can't skip the tool cards between parts. */
+/** Selects the `[data-message-body]` part under `at`, else the part nearest it, or the whole message for a card, so the
+ *  browser's own handles adjust it. */
 export function selectMessageText(root: HTMLElement, at: Element | null) {
   const bodies = root.querySelectorAll("[data-message-body]");
   const selection = window.getSelection();
   if (!selection) return;
   const range = document.createRange();
   const under = at?.closest("[data-message-body]");
-  if (under && root.contains(under)) range.selectNodeContents(under);
-  else {
-    range.setStartBefore(bodies[0] ?? root.firstChild ?? root);
-    range.setEndAfter(bodies[bodies.length - 1] ?? root.lastChild ?? root);
-  }
+  // One range can't skip the tool cards between text parts, so off a part it takes the one nearest the press.
+  const part = under && root.contains(under) ? under : nearest(bodies, at);
+  if (part) range.selectNodeContents(part);
+  else range.selectNodeContents(root);
   selection.removeAllRanges();
   selection.addRange(range);
+}
+
+function nearest(bodies: NodeListOf<Element>, at: Element | null) {
+  if (bodies.length < 2 || !at) return bodies[0];
+  const y = at.getBoundingClientRect().top;
+  const away = (el: Element) => {
+    const { top, bottom } = el.getBoundingClientRect();
+    return y < top ? top - y : y > bottom ? y - bottom : 0;
+  };
+  return [...bodies].reduce((best, el) => (away(el) < away(best) ? el : best));
 }
 
 /** The message's text parts as shown, without the controls marked `data-copy-skip`. A part not rendered, as in a
@@ -27,6 +36,12 @@ export function selectMessageText(root: HTMLElement, at: Element | null) {
 export function messageBodyText(root: HTMLElement) {
   return [...root.querySelectorAll<HTMLElement>("[data-message-body]")]
     .map((body) => {
+      // A part not rendered gives its text content, which ignores `hidden`, so its controls come out of a copy.
+      if (body.getClientRects().length === 0) {
+        const copy = body.cloneNode(true) as HTMLElement;
+        for (const el of copy.querySelectorAll("[data-copy-skip]")) el.remove();
+        return copy.textContent ?? "";
+      }
       const skipped = [...body.querySelectorAll<HTMLElement>("[data-copy-skip]")].filter((el) => !el.hidden);
       for (const el of skipped) el.hidden = true;
       const text = body.innerText || body.textContent || "";
