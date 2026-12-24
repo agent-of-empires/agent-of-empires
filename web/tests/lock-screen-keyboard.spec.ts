@@ -1,7 +1,8 @@
 // The iOS keyboard shrinks only the visual viewport. The box that takes a secret, its error and its button must stay
-// above it on the token, passphrase and step-up screens.
+// above it on the token, passphrase and step-up screens, and so must the focused field and buttons of a long dialog.
 
 import type { Page } from "@playwright/test";
+import { mockSettingsApis, mockStaticApis } from "./helpers/apiMocks";
 import { test, expect } from "./helpers/mockedTest";
 import { iPhone13 } from "./helpers/viewports";
 
@@ -69,3 +70,39 @@ for (const screen of SCREENS) {
     });
   }
 }
+
+test("a dialog longer than the space left keeps the focused field and its buttons whole", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 664 });
+  await mockStaticApis(page);
+  await mockSettingsApis(page);
+  await page.route("**/api/mcp/auth", (r) => r.fulfill({ json: { logins: [] } }));
+  await page.route("**/api/mcp/toggles", (r) =>
+    r.fulfill({ json: { rows: [], plugins: [], layers_unreadable: false } }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/mcp/servers",
+    (r) =>
+      r.fulfill({
+        json: {
+          agent: "claude",
+          effective: [],
+          keptOnRemoval: [],
+          disabled: [],
+          conflicts: [],
+          driftPaused: false,
+        },
+      }),
+  );
+  await page.goto("/settings/mcp");
+  await page.getByRole("button", { name: "Add server" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add MCP server" });
+  const command = dialog.getByLabel("Command");
+  await command.click();
+  await openKeyboard(page, 336);
+
+  // The ratio counts what the dialog's own scrolling body and footer clip.
+  const save = dialog.getByRole("button", { name: "Save" });
+  await expect.poll(async () => (await save.boundingBox())!.y).toBeLessThan(664 - 336);
+  await expect.soft(command).toBeInViewport({ ratio: 1 });
+  await expect.soft(save).toBeInViewport({ ratio: 1 });
+});

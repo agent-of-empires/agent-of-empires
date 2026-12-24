@@ -1,4 +1,4 @@
-import type { HTMLAttributes, MouseEvent, ReactNode, Ref } from "react";
+import { useLayoutEffect, useRef, type HTMLAttributes, type MouseEvent, type ReactNode, type Ref } from "react";
 import { X } from "lucide-react";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import {
@@ -59,6 +59,14 @@ export function ModalFrame({
   children: ReactNode;
 }) {
   const { keyboardHeight } = useMobileKeyboard();
+  const handleRef = useRef<HTMLDivElement>(null);
+  // The lift shortens the scrolling body, which can clip the field being typed in.
+  useLayoutEffect(() => {
+    const focused = document.activeElement;
+    if (keyboardHeight && handleRef.current?.parentElement?.contains(focused)) {
+      focused?.scrollIntoView({ block: "nearest" });
+    }
+  }, [keyboardHeight]);
   const onBackdropEvent = (e: MouseEvent<HTMLDivElement>) => {
     if (e.target === e.currentTarget) onBackdrop?.();
   };
@@ -77,7 +85,7 @@ export function ModalFrame({
         // Clicks inside never reach the overlay or whatever the dialog is rendered within.
         onClick={(e) => e.stopPropagation()}
       >
-        <div className={`${SHEET_HANDLE} md:hidden phone-landscape:hidden`} aria-hidden="true" />
+        <div ref={handleRef} className={`${SHEET_HANDLE} md:hidden phone-landscape:hidden`} aria-hidden="true" />
         {children}
       </div>
       {outside}

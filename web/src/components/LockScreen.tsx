@@ -6,7 +6,8 @@ export const LOCK_INPUT =
 
 /**
  * The card both sign-in screens share. iOS lays its keyboard over the page without resizing it, so on touch screens
- * the card starts at the top with the box and its button first: they clear the keyboard and nothing moves when it opens.
+ * the card starts at the top with the box and its button first: they clear the keyboard, and on iOS nothing moves when
+ * it opens.
  */
 export function LockScreen({
   note,
