@@ -3275,6 +3275,47 @@ time.sleep(60)
         }
     }
 
+    /// The profile's `CODEX_HOME` makes Codex open another config than the `~/.codex` AoE reads.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_server_missing_from_the_config_codex_opens_is_listed_but_needs_mcp_json() {
+        let (_home, temp) = isolate_home();
+        let opened = temp.path().join("other-codex");
+        let read = dirs::home_dir().unwrap().join(".codex");
+        let app = crate::session::get_app_dir().unwrap();
+        let table = |name: &str| format!("[mcp_servers.{name}]\ncommand = \"n\"\n");
+        for (path, config) in [
+            (
+                read.join("config.toml"),
+                table("unavailable") + &table("workaround"),
+            ),
+            (opened.join("config.toml"), table("only-opened")),
+            (
+                app.join("config.toml"),
+                format!("environment = [\"CODEX_HOME={}\"]\n", opened.display()),
+            ),
+            (
+                app.join("mcp.json"),
+                r#"{"mcpServers":{"workaround":{"command":"n"}}}"#.into(),
+            ),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, config).unwrap();
+        }
+        let mut request = spawn_request("codex-other-config");
+        request.agent = "codex".into();
+        request.tool = "codex".into();
+        let supervisor = Supervisor::new(VecSink::new());
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+
+        let codex_home = ("CODEX_HOME".to_string(), opened.display().to_string());
+        assert!(config.host_environment.contains(&codex_home));
+        assert_eq!(mcp_names(&config.mcp_servers), ["workaround"]);
+        let listed = crate::session::mcp::mcp_model::resolve_surface("codex", None, &read, None);
+        let listed = listed.effective.iter().map(|s| s.def.name.as_str());
+        assert_eq!(listed.collect::<Vec<_>>(), ["unavailable", "workaround"]);
+    }
+
     #[test]
     #[serial_test::serial]
     fn claude_route_distinguishes_implicit_explicit_and_custom_stores() {
