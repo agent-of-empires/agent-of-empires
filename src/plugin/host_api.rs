@@ -2239,6 +2239,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ui_notify_clear_retracts_with_a_queued_or_rate_limited_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ui_ctx(&state, &[CAP_NOTIFICATIONS], UiSlot::Notification, "n");
+        let mut sent = state.phone_pushes();
+        let params = json!({ "push": { "tag": "c-1" } });
+        let reply = dispatch(&state, &c, "ui.notify.clear", &params).unwrap();
+        assert_eq!(reply["push"], json!("queued"));
+        assert!(sent.try_recv().unwrap().clear);
+        // Missing push tag is invalid_params.
+        let err = dispatch(&state, &c, "ui.notify.clear", &json!({})).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+    }
+
+    #[test]
     fn ui_notify_link_builds_a_dashboard_path_for_an_opted_in_page() {
         let tmp = tempfile::tempdir().unwrap();
         let state = state(tmp.path());
