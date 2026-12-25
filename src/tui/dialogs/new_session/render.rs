@@ -545,10 +545,9 @@ impl NewSessionDialog {
         let hint_chunk = ci;
         let confirm = match (self.confirm_create_dir, self.confirm_host_fork) {
             (Some(selected), _) => Some(("⚠ Path does not exist. Create? ", selected)),
-            (None, Some(selected)) => Some((
-                "⚠ Your default is a sandbox. Run this fork on the host? ",
-                selected,
-            )),
+            (None, Some(selected)) => {
+                Some(("⚠ Sandbox is your default. Fork on the host? ", selected))
+            }
             (None, None) => None,
         };
         if let Some((question, selected)) = confirm {
@@ -1531,7 +1530,7 @@ impl NewSessionDialog {
 
     fn render_help_overlay(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let has_tool_selection = self.available_tools.len() > 1;
-        let has_sandbox = self.docker_available;
+        let has_sandbox = self.docker_available && !self.structured_fork();
         let show_sandbox_options_help = has_sandbox && self.sandbox_enabled;
 
         let dialog_width: u16 = HELP_DIALOG_WIDTH;

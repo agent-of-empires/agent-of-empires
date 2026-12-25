@@ -912,6 +912,7 @@ impl NewSessionDialog {
         } else {
             self.fork_leaves_sandbox = self.sandbox_enabled;
             self.set_sandbox_enabled(false);
+            self.seed_defaults_for_path();
         }
         self.apply_structured_default();
     }
@@ -928,7 +929,7 @@ impl NewSessionDialog {
     /// A structured fork seeds the child through the ACP `session/fork` handshake; a
     /// terminal child would carry the parent's ACP id without that handshake, so the
     /// view follows the seed whatever the configured default.
-    fn structured_fork(&self) -> bool {
+    pub(super) fn structured_fork(&self) -> bool {
         matches!(
             self.fork_seed,
             Some(crate::session::ForkSeed::Structured { .. })
