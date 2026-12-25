@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ActivityRow } from "./acpTypes";
 import {
   DEFAULT_HISTORY_WINDOW,
+  growHistoryWindow,
   historyWindow,
   historyWindowStart,
   clearHistoryProjection,
@@ -19,6 +20,33 @@ function transcript(turns: number, perTurn: number): ActivityRow[] {
     rows.push(row("user_prompt", t));
     for (let r = 0; r < perTurn; r += 1) rows.push(row("message", t * 100 + r));
   }
+  return rows;
+}
+
+function toolRow(id: string, parentId?: string): ActivityRow {
+  return {
+    id,
+    kind: "tool_start",
+    text: id,
+    tool: {
+      id,
+      name: id,
+      kind: "other",
+      args_preview: "{}",
+      started_at: "",
+      parent_tool_call_id: parentId,
+    },
+  };
+}
+
+function subagentTranscript(lead: number, children: number, parentChain: string[] = ["task1"]): ActivityRow[] {
+  const rows: ActivityRow[] = [row("user_prompt", 0)];
+  for (let i = 0; i < lead; i += 1) rows.push(row("tool_complete", i));
+  for (let p = 0; p < parentChain.length; p += 1) {
+    rows.push(toolRow(parentChain[p]!, p === 0 ? undefined : parentChain[p - 1]!));
+  }
+  const leafParent = parentChain[parentChain.length - 1]!;
+  for (let c = 0; c < children; c += 1) rows.push(toolRow(`child-${c}`, leafParent));
   return rows;
 }
 
@@ -58,33 +86,6 @@ describe("certified clear history projection", () => {
   });
 });
 
-function toolRow(id: string, parentId?: string): ActivityRow {
-  return {
-    id,
-    kind: "tool_start",
-    text: id,
-    tool: {
-      id,
-      name: id,
-      kind: "other",
-      args_preview: "{}",
-      started_at: "",
-      parent_tool_call_id: parentId,
-    },
-  };
-}
-
-function subagentTranscript(lead: number, children: number, parentChain: string[] = ["task1"]): ActivityRow[] {
-  const rows: ActivityRow[] = [row("user_prompt", 0)];
-  for (let i = 0; i < lead; i += 1) rows.push(row("tool_complete", i));
-  for (let p = 0; p < parentChain.length; p += 1) {
-    rows.push(toolRow(parentChain[p]!, p === 0 ? undefined : parentChain[p - 1]!));
-  }
-  const leafParent = parentChain[parentChain.length - 1]!;
-  for (let c = 0; c < children; c += 1) rows.push(toolRow(`child-${c}`, leafParent));
-  return rows;
-}
-
 describe("historyWindowStart", () => {
   const hugeTurn = () => [row("user_prompt", 0), ...Array.from({ length: 500 }, (_, i) => row("tool_complete", i))];
   const diffTurn = () => {
@@ -107,5 +108,29 @@ describe("historyWindowStart", () => {
     ["walks a nested parent chain", () => subagentTranscript(100, 49, ["task1", "task2"]), 40, 101],
   ])("%s", (_name, rows, visible, expected) => {
     expect(historyWindowStart(rows(), visible)).toBe(expected);
+  });
+});
+
+describe("growHistoryWindow", () => {
+  function countReads(rows: ActivityRow[]): { rows: ActivityRow[]; reads: () => number } {
+    let reads = 0;
+    const get = (target: ActivityRow[], key: string | symbol) => {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads += 1;
+      return Reflect.get(target, key);
+    };
+    return { rows: new Proxy(rows, { get }), reads: () => reads };
+  }
+
+  it.each<[string, () => ActivityRow[], number]>([
+    ["turn", () => [...transcript(2, 30_000), row("user_prompt", 2)], 30_001],
+    ["sub-agent without a loaded prompt", () => subagentTranscript(200, 30_000).slice(1), 51],
+  ])("crosses a 30,000-row %s in one click without rereading it", (_name, build, expected) => {
+    const rows = build();
+    const start = historyWindowStart(rows, DEFAULT_HISTORY_WINDOW);
+    const counted = countReads(rows);
+    const grown = growHistoryWindow(counted.rows, DEFAULT_HISTORY_WINDOW, start);
+
+    expect(historyWindowStart(rows, grown)).toBe(expected);
+    expect(counted.reads()).toBeLessThanOrEqual(2 * rows.length);
   });
 });

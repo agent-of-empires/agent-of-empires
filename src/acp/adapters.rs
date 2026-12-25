@@ -1049,19 +1049,30 @@ pub fn explicit_version_dir<'a>(
 /// as long as the returned file lives. An error once cleanup has removed the
 /// version, which then must not start.
 pub fn hold_version_lease(version_dir: &Path) -> std::io::Result<std::fs::File> {
-    // Never created here: a lease made inside a dir being removed would protect nothing.
-    let lease = std::fs::OpenOptions::new()
-        .write(true)
-        .open(version_dir.join(LEASE_FILE))?;
-    lease.lock_shared()?;
-    // Cleanup may have held the lock through the removal this waited on.
-    if !version_dir.join(DIGEST_FILE).is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("{} was removed", version_dir.display()),
-        ));
+    hold_version_lease_after(version_dir, || {})
+}
+
+/// `after_open` runs between opening the lease file and locking it.
+fn hold_version_lease_after(
+    version_dir: &Path,
+    mut after_open: impl FnMut(),
+) -> std::io::Result<std::fs::File> {
+    let path = version_dir.join(LEASE_FILE);
+    for _ in 0..8 {
+        // Never created here: a lease made inside a dir being removed would protect nothing.
+        let lease = std::fs::OpenOptions::new().write(true).open(&path)?;
+        after_open();
+        lease.lock_shared()?;
+        // Cleanup may have removed the version, even reinstalled it, while this waited:
+        // a lock on an unlinked file protects nothing.
+        if lock_is_current(&lease, &path) && version_dir.join(DIGEST_FILE).is_file() {
+            return Ok(lease);
+        }
     }
-    Ok(lease)
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("{} was removed", version_dir.display()),
+    ))
 }
 
 /// Remove the versions in `parent` other than `current` that no runner holds.
@@ -1689,6 +1700,46 @@ mod tests {
             hold_version_lease(&leased).is_err(),
             "a removed version must not start"
         );
+    }
+
+    /// A version removed and reinstalled between opening the lease file and locking it must
+    /// not leave the runner holding the unlinked old file.
+    #[cfg(unix)]
+    #[test]
+    fn lease_survives_a_same_dir_reinstall_between_open_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = dir.path().join("1.0.0");
+        let install = || {
+            std::fs::create_dir_all(&version).unwrap();
+            std::fs::write(version.join(DIGEST_FILE), "d").unwrap();
+            std::fs::write(version.join(LEASE_FILE), b"").unwrap();
+        };
+        install();
+        let cleanup = std::fs::OpenOptions::new()
+            .write(true)
+            .open(version.join(LEASE_FILE))
+            .unwrap();
+        cleanup.lock().unwrap();
+        let mut cleanup = Some(cleanup);
+
+        let lease = hold_version_lease_after(&version, || {
+            if let Some(held) = cleanup.take() {
+                std::fs::remove_dir_all(&version).unwrap();
+                install();
+                drop(held);
+            }
+        })
+        .unwrap();
+
+        let current = std::fs::OpenOptions::new()
+            .write(true)
+            .open(version.join(LEASE_FILE))
+            .unwrap();
+        assert!(
+            current.try_lock().is_err(),
+            "the lease must protect the reinstalled version"
+        );
+        drop(lease);
     }
 
     /// Uninstalling a plugin keeps a version a runner leases and removes the rest.
