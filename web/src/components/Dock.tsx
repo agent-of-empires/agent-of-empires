@@ -212,8 +212,8 @@ export function Dock({
   const isDraggingRef = useRef(isDragging);
   /** The active tab last brought into view. */
   const alignedIdRef = useRef("");
-  /** Set when a drag held an alignment back. */
-  const alignPendingRef = useRef(false);
+  /** The strip's width and each tab's ends, as last seen by an alignment. */
+  const layoutRef = useRef({ width: 0, ends: new Map<HTMLElement, string>() });
   /** A key press turns a mouse-focused tab `:focus-visible`, so how it got focus is recorded on arrival. */
   const focusedByKeyboardRef = useRef(false);
 
@@ -226,35 +226,40 @@ export function Dock({
   }, []);
 
   const alignActiveTab = useCallback(() => {
-    if (isDraggingRef.current) {
-      alignPendingRef.current = true;
-      return;
-    }
+    if (isDraggingRef.current) return;
     const strip = stripRef.current;
     const focused = focusedByKeyboardRef.current ? strip?.querySelector<HTMLElement>(":focus-visible") : null;
     // Unless the active tab changed, a tab with keyboard focus is the one to keep in view.
     const focusedTab = alignedIdRef.current === activeId ? focused?.parentElement : null;
     const tab = focusedTab ?? tabElsRef.current.get(activeId);
     if (!strip || !tab) return;
-    // A tab wider than the strip cannot show all its controls: the focused one goes first, then the close button.
-    const tooWide = tab.offsetWidth > strip.clientWidth;
-    const control = tooWide && focused?.parentElement === tab ? focused : null;
-    // A short title leaves blank space after the close button, so the tab's own right edge can hide it.
-    const last = control ?? (tooWide ? (tab.lastElementChild as HTMLElement) : null);
-    alignedIdRef.current = activeId;
-    alignPendingRef.current = false;
+    const width = strip.clientWidth;
     // Offsets ignore the transform a drag leaves on a displaced tab; client rects include it.
     // The tab is `relative`, so a control's offset counts from the tab.
-    const tabLeft = tab.offsetLeft - strip.offsetLeft;
-    const elLeft = tabLeft + (control?.offsetLeft ?? 0);
-    const elRight = tabLeft + (last ? last.offsetLeft + last.offsetWidth : tab.offsetWidth);
+    const leftOf = (el: HTMLElement) => el.offsetLeft - strip.offsetLeft;
+    // A tab wider than the strip ends at its close button: a short title leaves blank space after it.
+    const rightOf = (el: HTMLElement) => {
+      const close = el.lastElementChild as HTMLElement;
+      return leftOf(el) + (el.offsetWidth > width ? close.offsetLeft + close.offsetWidth : el.offsetWidth);
+    };
+    const last = layoutRef.current;
+    const ends = new Map<HTMLElement, string>(
+      [...tabElsRef.current.values()].map((el) => [el, `${leftOf(el)} ${rightOf(el)}`]),
+    );
+    layoutRef.current = { width, ends };
+    // The user may have scrolled elsewhere, so an update that leaves this tab in place does not scroll.
+    if (alignedIdRef.current === activeId && last.width === width && last.ends.get(tab) === ends.get(tab)) return;
+    alignedIdRef.current = activeId;
+    // A tab wider than the strip cannot show all its controls, so the focused one goes first.
+    const control = tab.offsetWidth > width && focused?.parentElement === tab ? focused : null;
+    const elLeft = leftOf(tab) + (control?.offsetLeft ?? 0);
+    const elRight = control ? elLeft + control.offsetWidth : rightOf(tab);
     const viewLeft = strip.scrollLeft;
-    const viewRight = viewLeft + strip.clientWidth;
-    if (elRight > viewRight) {
-      strip.scrollLeft = elRight - strip.clientWidth;
+    if (elRight > viewLeft + width) {
+      strip.scrollLeft = elRight - width;
     } else if (elLeft < viewLeft) {
       // Anything wider than the strip keeps its right edge, where a tab's close button is.
-      strip.scrollLeft = Math.max(elLeft, elRight - strip.clientWidth);
+      strip.scrollLeft = Math.max(elLeft, elRight - width);
     }
   }, [activeId]);
 
@@ -265,7 +270,7 @@ export function Dock({
   // Declared after the effect above, so a change landing with the drop is held back and aligned once here.
   useLayoutEffect(() => {
     isDraggingRef.current = isDragging;
-    if (!isDragging && alignPendingRef.current) alignActiveTab();
+    if (!isDragging) alignActiveTab();
   }, [isDragging, alignActiveTab]);
 
   useEffect(() => {
@@ -273,17 +278,7 @@ export function Dock({
     // The tab's button, not the tab: at its minimum width a tab keeps its size while its close button moves.
     const button = tabElsRef.current.get(activeId)?.querySelector<HTMLElement>("[role=tab]");
     if (!strip || typeof ResizeObserver === "undefined") return;
-    let lastStripWidth = strip.clientWidth;
-    let lastButtonWidth = button?.offsetWidth ?? 0;
-    const observer = new ResizeObserver(() => {
-      const nextStripWidth = strip.clientWidth;
-      const nextButtonWidth = button?.offsetWidth ?? 0;
-      if (nextStripWidth !== lastStripWidth || nextButtonWidth !== lastButtonWidth) {
-        lastStripWidth = nextStripWidth;
-        lastButtonWidth = nextButtonWidth;
-        alignActiveTab();
-      }
-    });
+    const observer = new ResizeObserver(alignActiveTab);
     observer.observe(strip);
     if (button) observer.observe(button);
     return () => observer.disconnect();

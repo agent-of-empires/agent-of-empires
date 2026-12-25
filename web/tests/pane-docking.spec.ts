@@ -66,8 +66,9 @@ async function tabCenter(page: Page, id: string): Promise<{ x: number; y: number
   return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
 }
 
-/** Diff and the active terminal share one 280px-wide group; `resolveDiff` lands Diff's "123" count badge. */
+/** Diff and the active terminal share one 280px-wide group; `resolveDiff` lands Diff's count badge. */
 async function terminalAfterPendingDiff(page: Page) {
+  let count = 0;
   let release!: () => void;
   const diffReady = new Promise<void>((r) => {
     release = r;
@@ -77,7 +78,7 @@ async function terminalAfterPendingDiff(page: Page) {
   await mockSessionsList(page, () => [{ id: SESSION, title: "pinch-test" }]);
   await page.route("**/api/sessions/*/diff/files", async (r) => {
     await diffReady;
-    const files = Array.from({ length: 123 }, (_, i) => ({
+    const files = Array.from({ length: count }, (_, i) => ({
       path: `src/file-${i}.ts`,
       status: "modified",
       additions: 1,
@@ -93,11 +94,24 @@ async function terminalAfterPendingDiff(page: Page) {
   await expect(page.getByTestId("pane-tab-terminal:pinch-test:0")).toHaveAttribute("aria-selected", "true");
   return {
     strip: page.locator('[data-pane-dock="right"][data-pane-group="0"] [role="tablist"] > div').first(),
-    resolveDiff: async () => {
+    resolveDiff: async (files = 123) => {
+      count = files;
       release();
-      await expect(page.getByTestId("pane-tab-diff")).toContainText("123");
+      await expect(page.getByTestId("pane-tab-diff")).toHaveText(`Diff${files}`);
     },
   };
+}
+
+/** Adds a terminal to the group of `terminalAfterPendingDiff`. */
+async function openSecondTerminal(page: Page) {
+  const diffTab = page.getByTestId("pane-tab-diff");
+  // dnd-kit swallows clicks for a moment after a drop.
+  await expect(async () => {
+    await diffTab.click();
+    await expect(diffTab).toHaveAttribute("aria-selected", "true", { timeout: 100 });
+  }).toPass();
+  await page.getByLabel("New terminal for pinch-test").first().click();
+  await expect(page.getByTestId("pane-tab-terminal:pinch-test:1")).toHaveAttribute("aria-selected", "true");
 }
 
 /** Splits the bottom dock into Diff and a sandboxed terminal; returns the terminal's strip. */
@@ -405,15 +419,8 @@ test.describe("Dockable pane system", () => {
 
   test("a Diff badge does not scroll a keyboard-focused tab out of view", async ({ page }) => {
     const { resolveDiff, strip } = await terminalAfterPendingDiff(page);
-    const diffTab = page.getByTestId("pane-tab-diff");
-    // dnd-kit swallows clicks for a moment after a drop.
-    await expect(async () => {
-      await diffTab.click();
-      await expect(diffTab).toHaveAttribute("aria-selected", "true", { timeout: 100 });
-    }).toPass();
-    await page.getByLabel("New terminal for pinch-test").first().click();
-    await expect(page.getByTestId("pane-tab-terminal:pinch-test:1")).toHaveAttribute("aria-selected", "true");
-    await diffTab.click();
+    await openSecondTerminal(page);
+    await page.getByTestId("pane-tab-diff").click();
     const lastClose = page.getByLabel("Close pinch-test · 2");
     for (let i = 0; i < 5; i++) await page.keyboard.press("Tab");
     await expect(lastClose).toBeFocused();
@@ -427,14 +434,7 @@ test.describe("Dockable pane system", () => {
     page,
   }) => {
     const { resolveDiff, strip } = await terminalAfterPendingDiff(page);
-    const diffTab = page.getByTestId("pane-tab-diff");
-    // dnd-kit swallows clicks for a moment after a drop.
-    await expect(async () => {
-      await diffTab.click();
-      await expect(diffTab).toHaveAttribute("aria-selected", "true", { timeout: 100 });
-    }).toPass();
-    await page.getByLabel("New terminal for pinch-test").first().click();
-    await expect(page.getByTestId("pane-tab-terminal:pinch-test:1")).toHaveAttribute("aria-selected", "true");
+    await openSecondTerminal(page);
     await strip.evaluate((el) => (el.scrollLeft = 0));
     const diffClose = page.getByLabel("Close Diff");
     const { x, y } = await tabCenter(page, "diff");
@@ -445,6 +445,38 @@ test.describe("Dockable pane system", () => {
     });
     await expect(diffClose).toBeFocused();
     await expectWithinStrip(strip, diffClose);
+  });
+
+  test("a Diff count update keeps an inactive tab's close button where the user scrolled to it", async ({ page }) => {
+    await page.clock.install();
+    const { resolveDiff, strip } = await terminalAfterPendingDiff(page);
+    await resolveDiff(5);
+    await openSecondTerminal(page);
+    const lastClose = page.getByLabel("Close pinch-test · 2");
+    await expectWithinStrip(strip, lastClose);
+    await page.getByTestId("pane-tab-diff").click();
+    await expect(page.getByTestId("pane-tab-diff")).toHaveAttribute("aria-selected", "true");
+    await expectWithinStrip(strip, page.getByLabel("Close Diff"));
+
+    await strip.evaluate((el) => (el.scrollLeft = el.scrollWidth));
+    await expectWithinStrip(strip, lastClose);
+    const scrollLeft = () => strip.evaluate((el) => el.scrollLeft);
+    const before = await scrollLeft();
+    // 6 is as wide as 5; 123 widens the active tab's button.
+    for (const files of [6, 123]) {
+      const updated = resolveDiff(files);
+      await page.clock.fastForward(10_000);
+      await updated;
+      expect(await scrollLeft()).toBe(before);
+    }
+
+    // A resize still brings the active tab back.
+    const handle = (await page.getByTestId("content-split-resize-handle").boundingBox())!;
+    await page.mouse.move(handle.x + 2, 300);
+    await page.mouse.down();
+    await page.mouse.move(handle.x - 18, 300, { steps: 4 });
+    await page.mouse.up();
+    await expect(() => expectWithinStrip(strip, page.getByLabel("Close Diff"))).toPass({ timeout: 5000 });
   });
 
   test("shrinking a split terminal dock keeps a keyboard-focused tab button in view, not its close button", async ({
