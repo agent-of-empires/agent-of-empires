@@ -718,6 +718,11 @@ mod tests {
             .expect("the failed launch parks")
             .unwrap();
         assert!(spawn().await.is_success(), "the replacement launches");
+        state.acp_supervisor.shutdown(id).await.unwrap();
+        assert_eq!(
+            state.acp_supervisor.worker_state(id).await,
+            crate::daemon::AcpWorkerState::Absent
+        );
         gate.release();
         let failed = tokio::time::timeout(limit, failing).await.unwrap().unwrap();
         assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);

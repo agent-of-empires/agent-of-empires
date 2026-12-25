@@ -805,7 +805,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub fn no_launch_since(&self, session_id: &str, generation: u64) -> bool {
         let lifecycle = lock_recover(&self.lifecycle);
         lifecycle.last_generation(session_id) == generation
-            && AcpWorkerState::from(lifecycle.phase(session_id)) == AcpWorkerState::Absent
+            && lifecycle.phase(session_id) == WorkerPhase::Absent
     }
 
     pub fn last_generation(&self, session_id: &str) -> u64 {
