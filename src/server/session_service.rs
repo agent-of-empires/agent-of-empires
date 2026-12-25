@@ -3681,8 +3681,8 @@ impl SessionService {
         seq: u64,
     ) -> Option<crate::session::Status> {
         use crate::acp::state::{AcpSessionId, AcpState, AgentName};
-        let fold = self.fold_control_state(id).await;
-        if fold.last_seq == seq {
+        let cached = self.try_fold_control_state(id).await;
+        if let Some(fold) = cached.as_ref().filter(|fold| fold.last_seq == seq) {
             tracing::debug!(
                 target: "acp.sidebar_projection",
                 session = %id,
@@ -3693,6 +3693,11 @@ impl SessionService {
             );
             return Some(fold.sidebar_status());
         }
+        // After a failed hydrate the bounded replay can still succeed.
+        let fold = cached.unwrap_or_else(|| {
+            let id = AcpSessionId(id.to_string());
+            AcpState::new(id, AgentName(String::new()), None)
+        });
         let store = Arc::clone(&self.acp_event_store);
         let sid = id.to_string();
         let since = fold.last_seq;
@@ -3700,12 +3705,14 @@ impl SessionService {
         tokio::task::spawn_blocking(move || {
             if behind {
                 let (mut state, since, tail) =
-                    crate::acp::control_cache::checkpoint_through(&store, &sid, seq)
-                        .unwrap_or_else(|| {
+                    match crate::acp::control_cache::checkpoint_through(&store, &sid, seq) {
+                        Some(resumed) => resumed,
+                        None => {
                             let fresh = AcpSessionId(sid.clone());
                             let fresh = AcpState::new(fresh, AgentName(String::new()), None);
-                            (fresh, 0, store.replay_through(&sid, 0, seq))
-                        });
+                            (fresh, 0, store.try_replay_through(&sid, 0, seq).ok()?)
+                        }
+                    };
                 let mut folded = 0usize;
                 let mut found_event = since > 0;
                 for (at, event) in tail {
@@ -3726,7 +3733,7 @@ impl SessionService {
             }
             let mut state = fold;
             let mut folded = 0usize;
-            for (at, event) in store.replay_through(&sid, since, seq) {
+            for (at, event) in store.try_replay_through(&sid, since, seq).ok()? {
                 if state.apply_event(at, event).is_ok() {
                     folded += 1;
                 }

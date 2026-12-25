@@ -3,7 +3,7 @@
 
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 
-import { CLAUDE_PROFILE } from "../../src/lib/__tests__/agentProfileFixtures";
+import { profileFor } from "../../src/lib/__tests__/agentProfileFixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "../../src/lib/generated/runtimeProtocol";
 
 /** `prompt_id` is the client-minted id echoed on `UserPromptSent`. */
@@ -39,7 +39,9 @@ export interface AcpSessionMockOptions {
   rateLimitAutoResume?: boolean;
   /** Daemon control state sent on connect, over idle defaults; the only way a rate limit reaches the client. */
   reducedState?: Record<string, unknown>;
-  /** Extra `SessionResponse` fields, such as `agent_profile` (Claude's by default). */
+  /** The Session's Agent. Defaults to the neutral `fake-agent`; pass "claude" for a spec that asserts Claude's own behavior. */
+  agent?: string;
+  /** Extra `SessionResponse` fields, such as `agent_profile` (the `agent`'s by default). */
   sessionFields?: Record<string, unknown>;
   /** A second listed session, to leave the first one for. */
   otherTitle?: string;
@@ -148,6 +150,7 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
 export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {}): Promise<AcpSessionMock> {
   const sessionId = opts.sessionId ?? "sess-1";
   const title = opts.title ?? "acp-mock";
+  const agent = opts.agent ?? "fake-agent";
 
   let seq = 0;
   let ws: WebSocketRoute | null = null;
@@ -223,10 +226,10 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       r.fulfill({
         json: [
           {
-            name: "claude",
-            display_name: "Claude Code",
+            name: agent,
+            display_name: agent === "claude" ? "Claude Code" : "Fake Agent",
             kind: "builtin",
-            binary: "claude",
+            binary: agent,
             host_only: false,
             installed: true,
             install_hint: "",
@@ -255,7 +258,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       title,
       project_path: `/tmp/${title}`,
       group_path: "/tmp",
-      tool: "claude",
+      tool: agent,
       status: opts.trashedAt || opts.archivedAt ? "Stopped" : "Running",
       yolo_mode: false,
       created_at: new Date().toISOString(),
@@ -273,12 +276,12 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       acp_worker_state:
         opts.workerState ??
         (opts.trashedAt || opts.archivedAt ? "stopped" : opts.workerStarting ? "resuming" : "running"),
-      ...(opts.workerStarting ? { acp_agent: "claude" } : {}),
+      ...(opts.workerStarting ? { acp_agent: agent } : {}),
       ...(opts.acpSessionId || !(opts.unassigned || opts.workerStarting)
         ? { acp_session_id: opts.acpSessionId ?? "acp-mock" }
         : {}),
       ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
-      agent_profile: CLAUDE_PROFILE,
+      agent_profile: profileFor(agent),
       ...opts.sessionFields,
     };
     return r.fulfill({
@@ -292,6 +295,23 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       },
     });
   });
+  // A structured mock Session is a Worker (no terminal); a terminal one is a pane.
+  await page.route("**/api/sessions/*/surfaces", (r) =>
+    r.fulfill({
+      json:
+        opts.sessionFields?.view === "terminal"
+          ? {
+              runtime: "pane",
+              terminal: { keys: true, live_send: "single", attachment: "many" },
+              structured: { transcript: "plugin", prompt: "none", plan: "none", approvals: "none", keys: false },
+            }
+          : {
+              runtime: "worker",
+              terminal: null,
+              structured: { transcript: "worker", prompt: "worker", plan: "worker", approvals: "control", keys: false },
+            },
+    }),
+  );
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
   // Registered first: later, more specific routes win.
   await page.route("**/api/sessions/*/acp/**", (r) => r.fulfill({ json: {} }));
@@ -406,7 +426,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
 
   function snapshot(patch: Record<string, unknown> = {}) {
     return {
-      agent: "claude",
+      agent,
       model: null,
       mode: "Default",
       current_plan: null,

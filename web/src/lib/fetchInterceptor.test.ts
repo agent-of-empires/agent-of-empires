@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { isLoginAttemptPath } from "./fetchInterceptor";
+import { READ_RETRY_PAUSE_MS } from "./readRetry";
 
 const saveToken = vi.fn();
 const clearToken = vi.fn();
@@ -79,6 +80,7 @@ describe("installFetchErrorToasts", () => {
 
   afterEach(() => {
     for (const [name, spy] of listeners.splice(0)) window.removeEventListener(name, spy);
+    vi.useRealTimers();
   });
 
   describe("request headers", () => {
@@ -458,7 +460,111 @@ describe("installFetchErrorToasts", () => {
     await install();
     original.mockRejectedValue(error);
     await expect(window.fetch(url, init)).rejects.toBe(error);
-    if (toast) expect(reportError).toHaveBeenCalledWith(toast);
-    else expect(reportError).not.toHaveBeenCalled();
+    expect(reportError.mock.calls).toEqual(toast ? [[toast]] : []);
+  });
+
+  describe("a read whose connection is cut", () => {
+    const cut = new TypeError("Failed to fetch");
+    const read = (init?: RequestInit) => window.fetch("/api/projects", init);
+
+    it("goes out once more, without a message", async () => {
+      await install();
+      original.mockRejectedValueOnce(cut).mockResolvedValue(json(200, {}));
+      expect((await read()).status).toBe(200);
+      expect(original).toHaveBeenCalledTimes(2);
+      expect(reportError).not.toHaveBeenCalled();
+    });
+
+    it("gives one message when both tries fail", async () => {
+      await install();
+      original.mockRejectedValue(cut);
+      await expect(read()).rejects.toBe(cut);
+      expect(original).toHaveBeenCalledTimes(2);
+      expect(reportError.mock.calls).toEqual([[networkToast]]);
+    });
+
+    it.each<[string, string, RequestInit | undefined, boolean]>([
+      ["a write", "/api/projects", { method: "POST" }, false],
+      ["the sessions poll, which has a retry of its own", "/api/sessions", undefined, false],
+      ["another origin's", "https://example.com/api/projects", undefined, false],
+      ["one while the server is known down", "/api/projects", undefined, true],
+    ])("%s goes out once", async (_name, url, init, down) => {
+      serverDown = down;
+      await install();
+      original.mockRejectedValue(cut);
+      await expect(window.fetch(url, init)).rejects.toBe(cut);
+      expect(original).toHaveBeenCalledOnce();
+    });
+
+    it.each(["session.archive", "session.trash"] as const)(
+      "fails a plugin's %s instead of writing on a later answer",
+      async (method) => {
+        await install();
+        const { runCall } = await import("../components/plugin/pageBridgeCalls");
+        const url = "/api/plugins/acme.kit/sessions";
+        original.mockRejectedValueOnce(cut).mockImplementation(async () => json(200, { sessions: [{ id: "s" }] }));
+        const host = {} as Parameters<typeof runCall>[2];
+        await expect(runCall({ method, sessionId: "s" }, "acme.kit", host)).rejects.toThrow("sessions unavailable");
+        expect(original.mock.calls.map(([sent]) => sent)).toEqual([url]);
+        // The same read that no write waits on still goes out once more.
+        original.mockClear().mockRejectedValueOnce(cut);
+        await expect(runCall({ method: "sessions.list" }, "acme.kit", host)).resolves.toEqual([{ id: "s" }]);
+        expect(original.mock.calls.map(([sent]) => sent)).toEqual([url, url]);
+      },
+    );
+
+    it("waits for the network when the page has just returned, and stays quiet as before", async () => {
+      vi.useFakeTimers();
+      await install();
+      window.dispatchEvent(new Event("pageshow"));
+      original.mockRejectedValue(cut);
+      const reading = expect(read()).rejects.toBe(cut);
+      await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS - 1);
+      expect(original).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      await reading;
+      expect(original).toHaveBeenCalledTimes(2);
+      expect(reportError).not.toHaveBeenCalled();
+    });
+
+    it("does not end a login made meanwhile, whose own rejection still counts", async () => {
+      vi.useFakeTimers();
+      await install();
+      window.dispatchEvent(new Event("pageshow"));
+      const refused = () => json(401, { error: "login_required" });
+      original.mockRejectedValueOnce(cut).mockImplementation(async () => refused());
+      const onLogin = listen(mod.LOGIN_REQUIRED_EVENT);
+      const old = read();
+      await vi.advanceTimersByTimeAsync(100);
+      mod.noteSignIn();
+      await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+      expect((await old).status).toBe(401);
+      expect(onLogin).not.toHaveBeenCalled();
+      await read();
+      expect(onLogin).toHaveBeenCalledOnce();
+    });
+
+    it.each(["abort", "server down"])("is given up when the pause ends in: %s", async (end) => {
+      vi.useFakeTimers();
+      await install();
+      window.dispatchEvent(new Event("pageshow"));
+      // Late enough that the failure alone would show the message.
+      await vi.advanceTimersByTimeAsync(3000);
+      original.mockRejectedValue(cut);
+      const caller = new AbortController();
+      const reading = expect(read({ signal: caller.signal })).rejects.toMatchObject({
+        name: end === "abort" ? "AbortError" : "TypeError",
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      if (end === "abort") caller.abort();
+      else {
+        serverDown = true;
+        await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+      }
+      await reading;
+      expect(vi.getTimerCount()).toBe(0);
+      expect(original).toHaveBeenCalledOnce();
+      expect(reportError).not.toHaveBeenCalled();
+    });
   });
 });

@@ -14,10 +14,14 @@ pub(crate) struct ProfileIdentity {
 }
 
 impl ProfileIdentity {
-    pub(crate) fn verify_storage(self, storage: &Storage) -> anyhow::Result<()> {
+    pub(crate) fn from_storage(storage: &Storage) -> anyhow::Result<Self> {
         let (device, inode) = storage.bound_profile_identity()?;
+        Ok(Self { device, inode })
+    }
+
+    pub(crate) fn verify_storage(self, storage: &Storage) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self == Self { device, inode },
+            self == Self::from_storage(storage)?,
             "Profile identity changed during read"
         );
         Ok(())

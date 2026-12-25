@@ -53,7 +53,6 @@ import {
   noteCreatingSession,
 } from "../../lib/creatingSessions";
 import { normalizeProjectPathKey, overridesForPath } from "../../lib/registeredProjects";
-import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import {
   claimPendingCreate,
   isPendingCreateExpired,
@@ -575,7 +574,6 @@ export function SessionWizard({
   const unmountedRef = useRef(false);
   const approvingRef = useRef(false);
   const extensionDecisionPendingRef = useRef<LaunchAttempt | null>(null);
-  const { keyboardHeight } = useMobileKeyboard();
 
   // Launch-command preview maps, derived from the settings already fetched.
   const [commandMaps, setCommandMaps] = useState<CommandMaps>(EMPTY_COMMAND_MAPS);
@@ -2143,7 +2141,6 @@ export function SessionWizard({
         role: "dialog",
         "aria-modal": true,
         "aria-labelledby": "session-wizard-title",
-        style: { paddingBottom: keyboardHeight || undefined },
       }}
       outside={
         <>

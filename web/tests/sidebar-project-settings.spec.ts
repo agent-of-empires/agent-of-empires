@@ -31,7 +31,7 @@ async function mockApis(page: Page, sessions: MockSession[], projects: MockProje
           title: s.title,
           project_path: s.project_path,
           scratch: s.scratch ?? false,
-          tool: "claude",
+          tool: "fake-agent",
           status: "Idle",
           yolo_mode: false,
           created_at: new Date().toISOString(),

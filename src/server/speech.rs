@@ -512,7 +512,20 @@ pub async fn transcribe(
         // xAI ignores fields after the file.
         .multipart(form.part("file", file));
     let transcript: Transcript = answer(request, connection).await?;
+    if echoes(&transcript.text, hints) {
+        return Ok(String::new());
+    }
     Ok(transcript.text.trim().to_string())
+}
+
+/// Whether the text is only the hints: Qwen3-ASR can answer a breath with the whole list.
+fn echoes(text: &str, hints: &[String]) -> bool {
+    fn bare(text: &str) -> impl Iterator<Item = char> + '_ {
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+    }
+    hints.len() > 1 && bare(text).eq(hints.iter().flat_map(|hint| bare(hint)))
 }
 
 /// Hints come from what is on screen, such as the title of somebody's pull request, followed by
