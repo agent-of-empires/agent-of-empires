@@ -738,11 +738,6 @@ impl SubscriptionStore {
         self.subs.write().await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn hold_persist_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.persist_lock.clone().lock_owned().await
-    }
-
     async fn persist(&self) -> anyhow::Result<()> {
         // Mark pending before waiting for the lock so a writer cancelled while queued still
         // leaves its mutation recorded for a later retry.
