@@ -133,10 +133,7 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
     }
 }
 
-async fn invoke_plugin_command(
-    fqid: &str,
-    session_id: &str,
-) -> Result<(), HttpError> {
+async fn invoke_plugin_command(fqid: &str, session_id: &str) -> Result<(), HttpError> {
     let endpoint = match crate::acp::client::locate_daemon().await {
         Ok(endpoint) => endpoint,
         Err(error) => {
@@ -216,7 +213,11 @@ pub(crate) trait IntoInvokeResult {
 #[cfg(test)]
 impl IntoInvokeResult for bool {
     fn into_invoke_result(self) -> Result<(), HttpError> {
-        if self { Ok(()) } else { Err(HttpError::Transport) }
+        if self {
+            Ok(())
+        } else {
+            Err(HttpError::Transport)
+        }
     }
 }
 
@@ -226,8 +227,6 @@ impl IntoInvokeResult for Result<(), HttpError> {
         self
     }
 }
-
-
 
 /// Ephemeral view of the active daemon's plugin contributions. The poller
 /// clears it when the daemon is genuinely gone, keeps the last good snapshot on
@@ -316,23 +315,14 @@ impl PluginUiState {
     /// Start a plugin command in `session_id`. Returns immediately; the daemon
     /// result is collected by `poll_invoke` during normal polling. In tests the
     /// seam answers synchronously.
-    pub(crate) fn invoke_command(
-        &mut self,
-        fqid: &str,
-        session_id: &str,
-    ) -> Result<(), HttpError> {
+    pub(crate) fn invoke_command(&mut self, fqid: &str, session_id: &str) -> Result<(), HttpError> {
         #[cfg(test)]
         if let Some(seam) = &self.invoke_seam {
             seam.calls
                 .lock()
                 .unwrap()
                 .push((fqid.to_string(), session_id.to_string()));
-            return seam
-                .result
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or(Ok(()));
+            return seam.result.lock().unwrap().take().unwrap_or(Ok(()));
         }
         let fqid = fqid.to_string();
         let session_id = session_id.to_string();

@@ -519,5 +519,4 @@ mod tests {
             _ => panic!("expected JumpToSession"),
         }
     }
-
 }

@@ -5100,9 +5100,7 @@ impl HomeView {
                 self.open_web_dashboard();
                 None
             }
-            PaletteAction::PluginCommand { fqid, .. } => {
-                self.run_plugin_command(&fqid)
-            }
+            PaletteAction::PluginCommand { fqid, .. } => self.run_plugin_command(&fqid),
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
         }
     }
@@ -5119,7 +5117,10 @@ impl HomeView {
             ));
             return None;
         };
-        if self.get_instance(&session_id).is_some_and(|inst| inst.is_trashed()) {
+        if self
+            .get_instance(&session_id)
+            .is_some_and(|inst| inst.is_trashed())
+        {
             self.flash_status("Plugin commands cannot run in a trashed session");
             return None;
         }
