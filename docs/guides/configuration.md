@@ -513,7 +513,12 @@ Before v1.31.0 a relative path started from the folder you launched AoE in, so a
   2. Run `tmux -S /srv/aoe/aoe.sock kill-server`. This ends the sessions left on it.
   3. Quit the TUI, run `aoe serve --stop`, then start AoE with `AOE_TMUX_SOCKET=/srv/aoe/aoe.sock`.
 
-If a service manager runs the Daemon, set the variable in its service and restart that instead of `aoe serve --stop`. After editing a systemd user unit, run `systemctl --user daemon-reload` before the restart. After editing a macOS LaunchAgent, unload it with `launchctl bootout gui/$(id -u)/com.agentofempires.daemon`, then load it again with [`launchctl bootstrap`](web-dashboard.md). If the absolute path is over about 100 bytes, tmux can't open it; use a shorter symlink to the folder.
+If a service manager runs the Daemon, set the variable in its service and restart that instead of `aoe serve --stop`. Export the same absolute path in every shell where you run `aoe` commands, because they don't read the service's environment.
+
+- **systemd**: a restart can stop the tmux server and its sessions, depending on `KillMode` and `survive_daemon_restart`. Check both under [systemd](#systemd), or finish your work in tmux first. After editing a user unit, run `systemctl --user daemon-reload`, then restart it.
+- **macOS LaunchAgent**: unload it with `launchctl bootout gui/$(id -u)/<label>`, where `<label>` is the `Label` in the plist you edited. Then load that file with `launchctl bootstrap gui/$(id -u) <path-to-plist>`.
+
+After the restart, run `aoe list` and check that your sessions are there. If the absolute path is over about 100 bytes, tmux can't open it; use a shorter symlink to the folder.
 
 AoE started inside a pane of a server with a relative socket misses it too, even with neither variable set. Use the `AOE_TMUX_SOCKET` steps.
 
