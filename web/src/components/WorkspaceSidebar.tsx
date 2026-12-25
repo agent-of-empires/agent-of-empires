@@ -52,7 +52,7 @@ import { useMenuFilters } from "./sidebar/useMenuFilters";
 import { SidebarNav } from "./sidebar/SidebarNav";
 import { PluginPageDrawerRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
-import { groupPathTaken, profilesUnder, renameGroupInProfiles, type GroupFlagMove } from "../lib/groupRename";
+import { inProfiles, profilesUnder, renameGroupInProfiles, type GroupFlagMove } from "../lib/groupRename";
 import { TrashMenu } from "./sidebar/TrashMenu";
 import { useFacetFilter } from "./sidebar/useFacetFilter";
 import { useSidebarSelection } from "./sidebar/useSidebarSelection";
@@ -154,6 +154,15 @@ interface Props {
   };
 }
 
+/** A rename that ended part-way: its Retry button runs it again in `left`, the profiles it didn't reach. */
+interface RenameNotice {
+  id: number;
+  text: string;
+  from: string;
+  to: string;
+  left: string[];
+}
+
 export function WorkspaceSidebar(props: Props) {
   const { groups, nestedGroups, trashedWorkspaces = [], activeId, activeSessionId, open, readOnly, groupBy } = props;
   const { settings: webSettings, update: updateWebSettings } = useWebSettings();
@@ -253,31 +262,44 @@ export function WorkspaceSidebar(props: Props) {
   const triage = useSidebarTriage(triageWorkspaces);
   const everySession = useMemo(() => triageWorkspaces.flatMap((ws) => ws.sessions), [triageWorkspaces]);
   const { onGroupCreated, onGroupRenamed, storedGroups } = props;
-  const pathTaken = useMemo(() => groupPathTaken(everySession, storedGroups), [everySession, storedGroups]);
   // A renamed Group the list doesn't show leaves focus to the filter that hid it, or the list's options.
   useEffect(() => {
     const at = (testId: string) => panelRef.current?.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
     settleRenameHandoff(() => at("sidebar-filter-menu") ?? at("sidebar-view-toggle"));
   }, [everySession, panelRef]);
-  // A partial rename's result, kept here because the header that started it can go with the refresh. Only renaming
-  // the same Group again clears it; other renames and refusals leave it.
-  const [renameNotice, setRenameNotice] = useState<{ text: string; from: string } | null>(null);
+  // Each partial rename's result, kept here because the header that started it can go with the refresh. Only that
+  // rename finishing, or Dismiss, removes it.
+  const [renameNotices, setRenameNotices] = useState<RenameNotice[]>([]);
+  const noticeSeq = useRef(0);
   // With the header gone and nothing focused, focus goes to the notice rather than the page.
   const noticeDismissRef = useCallback((button: HTMLButtonElement | null) => {
     if (button && (!document.activeElement || document.activeElement === document.body)) button.focus();
   }, []);
-  const onRenameGroup = useCallback(
-    async (from: string, to: string) => {
+  // `retry` is the notice whose remaining profiles this run finishes; it takes the run's result.
+  const runRename = useCallback(
+    async (from: string, to: string, retry?: RenameNotice) => {
       const clearNew = profilesUnder(everySession, to).length === 0;
-      // Every Session in the Group or under it, whichever header or view the rename started from.
-      const { refusal, notice, moved } = await renameGroupInProfiles(from, to, everySession, pathTaken);
+      const { refusal, notice, left, moved } = await renameGroupInProfiles(from, to, storedGroups, retry?.left);
       if (moved) onGroupRenamed?.(from, to, { keepOld: notice !== null, clearNew });
-      setRenameNotice((was) => (notice ? { text: notice, from } : !refusal && was?.from === from ? null : was));
+      setRenameNotices((was) => {
+        if (notice) {
+          const next = { id: retry?.id ?? ++noticeSeq.current, text: notice, from, to, left };
+          return retry ? was.map((n) => (n.id === retry.id ? next : n)) : [next, ...was];
+        }
+        if (refusal) return retry ? was.map((n) => (n.id === retry.id ? { ...n, text: refusal } : n)) : was;
+        return was.filter((n) => n.from !== from || n.to !== to);
+      });
       onGroupCreated?.();
       return refusal;
     },
-    [everySession, pathTaken, onGroupCreated, onGroupRenamed],
+    [everySession, storedGroups, onGroupCreated, onGroupRenamed],
   );
+  const onRenameGroup = useCallback((from: string, to: string) => runRename(from, to), [runRename]);
+  const [finishing, setFinishing] = useState<number | null>(null);
+  const finishRename = (n: RenameNotice) => {
+    setFinishing(n.id);
+    void runRename(n.from, n.to, n).finally(() => setFinishing(null));
+  };
   // Rows, not workspaces: Groups renders a workspace once per Group, and each row's actions belong to its
   // own session. Filtering keeps the selection, so ranges use `filtered`.
   const [orderedIds, rows] = useMemo(() => {
@@ -595,24 +617,37 @@ export function WorkspaceSidebar(props: Props) {
             )}
           </div>
           <div className="px-2 pt-1">
-            {renameNotice && (
+            {renameNotices.map((n) => (
               <div
+                key={n.id}
                 role="alert"
                 data-testid="sidebar-rename-notice"
                 className="mb-1 flex items-start gap-1 rounded-md border border-status-error/30 bg-status-error/10 py-1.5 pl-2.5 text-meta text-text-primary"
               >
-                <p className="min-w-0 flex-1">{renameNotice.text}</p>
+                <div className="min-w-0 flex-1">
+                  <p>{n.text}</p>
+                  {n.left.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={finishing !== null}
+                      onClick={() => finishRename(n)}
+                      className="-ml-1 mt-0.5 max-md:h-11 px-1 rounded font-medium text-text-secondary hover:text-text-primary cursor-pointer disabled:cursor-default disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+                    >
+                      Retry in {inProfiles(n.left)}
+                    </button>
+                  )}
+                </div>
                 <button
                   ref={noticeDismissRef}
                   type="button"
-                  onClick={() => setRenameNotice(null)}
+                  onClick={() => setRenameNotices((was) => was.filter((m) => m.id !== n.id))}
                   aria-label="Dismiss"
                   className="-my-1 size-7 max-md:size-11 shrink-0 inline-flex items-center justify-center rounded-md text-base leading-none text-text-subtle hover:text-text-primary cursor-pointer"
                 >
                   &times;
                 </button>
               </div>
-            )}
+            ))}
             {isNested ? (
               <NestedGroupList
                 ctx={ctx}
