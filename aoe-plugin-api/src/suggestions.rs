@@ -25,7 +25,7 @@ pub struct Suggestion {
     pub id: String,
     /// IDs this item had before, in the same provider and profile. The host
     /// moves persisted state from each old ID that is no longer published to
-    /// this item's ID. Requires `api_version >= 74`.
+    /// this item's ID. Requires `api_version >= 75`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_ids: Vec<String>,
     pub title: String,
