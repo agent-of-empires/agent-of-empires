@@ -4812,7 +4812,9 @@ api_version = 36
         let declared = vec!["^1.0".to_string()];
         warn_unsupported_provider(tool, version, &declared);
         warn_unsupported_provider(tool, version, &declared);
-        let warned = UNSUPPORTED_WARNED.lock().unwrap_or_else(|error| error.into_inner());
+        let warned = UNSUPPORTED_WARNED
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let versions = warned.get(tool).expect("the tool must be remembered");
         assert_eq!(
             versions.iter().filter(|entry| *entry == version).count(),
