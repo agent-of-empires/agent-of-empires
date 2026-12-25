@@ -18,7 +18,7 @@ import {
   type SetStateAction,
 } from "react";
 
-import { type PromptSendOutcome, useAcpSession } from "../../hooks/useAcpSession";
+import { type PromptSendOutcome, reserveSendPlace, type SendPlace, useAcpSession } from "../../hooks/useAcpSession";
 import type { SessionStopAttempt } from "../../hooks/useSessions";
 import type { RuntimeCursor } from "../../lib/api";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
@@ -50,7 +50,7 @@ import type {
 import { useAcpPrefs } from "../../lib/acpPrefs";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
-import { loadStoredAttachment } from "../../lib/api";
+import { loadStoredAttachment, WRITE_RECEIPT_DEADLINE_MS } from "../../lib/api";
 import { reportError, reportInfo } from "../../lib/toastBus";
 import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
 import { withOptimisticRows, withoutDismissedLabels, withoutPutBack } from "./optimisticRows";
@@ -93,6 +93,8 @@ export interface AcpContext {
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
   sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<PromptSendOutcome>;
+  /** A send from the composer, which cancels an Edit still reading its files. */
+  sendFromComposer: (text: string, attachments?: PromptAttachmentInput[]) => Promise<PromptSendOutcome>;
   /** This Session's composer field, so a send that comes back unsent refills only its own Session's field. */
   composerFieldRef: RefObject<ComposerField | null>;
   queueClearState: Session["queueClearState"];
@@ -149,18 +151,6 @@ export interface AcpContext {
 const identityMessage: ExternalStoreAdapter<ThreadMessageLike>["convertMessage"] = (m) => m;
 
 const NOT_LOADED = "Not loaded: the message box was used meanwhile. Edit again once it's empty.";
-
-// Per Session, the sends taken in order at a click that are still reading their files; a later send waits for them.
-const heldSends = new Map<string, Promise<void>>();
-function holdSendPlace(sessionId: string) {
-  const ahead = heldSends.get(sessionId);
-  let free!: () => void;
-  const mine = new Promise<void>((resolve) => (free = resolve));
-  const place = ahead ? ahead.then(() => mine) : mine;
-  heldSends.set(sessionId, place);
-  void place.then(() => heldSends.get(sessionId) === place && heldSends.delete(sessionId));
-  return { ahead, free };
-}
 
 /** Owns the external store so a new `key` builds a fresh runtime. A `/clear`
  *  shortens a kept message's parts, and assistant-ui's store would otherwise read
@@ -322,10 +312,10 @@ export function AcpRuntime({
     [sessionId, pendingAttachmentsRef, hydratedRef, setPendingAttachments],
   );
   const sendNow = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[]) => {
+    async (text: string, attachments?: PromptAttachmentInput[], place?: SendPlace) => {
       const settle = composerFieldRef.current?.sending?.(text);
       const sentAt = nextRevision();
-      const outcome = await send(text, attachments);
+      const outcome = await (place ? send(text, attachments, place) : send(text, attachments));
       if (outcome.kind === "unsent" && outcome.attachments?.length) await attachmentWritesSettled(sessionId);
       // Not before the text is back in the field, so nothing may wait between here and `load`.
       queueMicrotask(() => settle?.(outcome.kind === "accepted" ? (outcome.edited ?? text) : null));
@@ -345,25 +335,38 @@ export function AcpRuntime({
     [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
   );
   const sendPrompt = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[]) => {
-      await heldSends.get(sessionId);
-      return sendNow(text, attachments);
-    },
-    [sendNow, sessionId],
+    (text: string, attachments?: PromptAttachmentInput[]) => sendNow(text, attachments),
+    [sendNow],
   );
   // One per message: a later press replaces it.
   const freeWatches = useRef(new Map<string, { check: () => void; stop: () => void }>());
   // Each Edit's file read; only the latest, in a runtime still mounted, fills the box. A send meanwhile cancels it.
   const editSeq = useRef(0);
   const editPending = useRef(false);
+  const stopEditWatch = useRef<(() => void) | null>(null);
   useEffect(() => {
     const watches = freeWatches.current;
     return () => {
       for (const { stop } of watches.values()) stop();
       watches.clear();
       editSeq.current++;
+      stopEditWatch.current?.();
     };
   }, [sessionId]);
+  // Any send cancels an Edit still reading its files, saying so once.
+  const cancelPendingEdit = useCallback(() => {
+    if (!editPending.current) return;
+    editPending.current = false;
+    editSeq.current++;
+    reportInfo(NOT_LOADED);
+  }, []);
+  const sendFromComposer = useCallback(
+    (text: string, attachments?: PromptAttachmentInput[]) => {
+      cancelPendingEdit();
+      return sendPrompt(text, attachments);
+    },
+    [cancelPendingEdit, sendPrompt],
+  );
   // Loading the stored files can free the box without a draft change.
   useEffect(() => {
     for (const { check } of [...freeWatches.current.values()]) check();
@@ -436,10 +439,12 @@ export function AcpRuntime({
       editPending.current = true;
       // Text or files put in the box meanwhile turn the Edit away, even once the box is empty again.
       let used = false;
+      stopEditWatch.current?.();
       const stopWatch = subscribeDrafts(
         () => (used ||= getDraft(sessionId) !== "" || hasDraftAttachments(sessionId)),
         new Set([sessionId]),
       );
+      stopEditWatch.current = stopWatch;
       // Text and files go in together once the files are read, so Send never goes out without them.
       void Promise.all(stored.map(loadStoredAttachment)).then((loaded) => {
         stopWatch();
@@ -468,23 +473,23 @@ export function AcpRuntime({
       const row = displayActivity.find((r) => r.id === id && r.kind === "user_prompt");
       if (!row) return;
       const stored = row.attachments ?? [];
-      // Its place in the send order is taken at the click, ahead of anything sent while its files are read.
-      const { ahead, free } = holdSendPlace(sessionId);
-      void Promise.all([Promise.all(stored.map(loadStoredAttachment)), ahead]).then(([loaded]) => {
+      cancelPendingEdit();
+      // Its place in the send order is taken at the click: a send made while its files are read waits behind it as a
+      // waiting row, and the place is given up if they aren't read in time.
+      const place = reserveSendPlace(sessionId, WRITE_RECEIPT_DEADLINE_MS);
+      void Promise.all(stored.map(loadStoredAttachment)).then((loaded) => {
         const files = loaded.filter((a): a is PromptAttachmentInput => a !== null);
         // A partial resend would differ from what was sent, as Retry says.
-        if (files.length < stored.length || row.attachmentsNotKept) {
-          free();
+        if (files.length < stored.length || row.attachmentsNotKept || !place.claim()) {
+          place.release();
           return reportError(
             "Could not reload this prompt's attachments, so it was not resent. Copy its text to send it without them.",
           );
         }
-        // The Session's order is taken as the send starts, so the next send can go once it has.
-        void sendNow(row.text, files.length > 0 ? files : undefined);
-        free();
+        void sendNow(row.text, files.length > 0 ? files : undefined, place);
       });
     },
-    [displayActivity, sendNow, sessionId],
+    [displayActivity, sendNow, sessionId, cancelPendingEdit],
   );
 
   const visiblyBusy = isVisiblyBusy(acp.state);
@@ -529,15 +534,10 @@ export function AcpRuntime({
         composerFieldRef.current?.load(scheduled.text);
         return;
       }
-      if (editPending.current) {
-        editPending.current = false;
-        editSeq.current++;
-        reportInfo(NOT_LOADED);
-      }
       // Clear drafts before awaiting: an unmount mid-send must not rehydrate what was sent.
       clearSentDraft(sessionId);
       clearSentAttachments();
-      await sendPrompt(text, attachments);
+      await sendFromComposer(text, attachments);
     },
     onCancel,
   };
@@ -557,6 +557,7 @@ export function AcpRuntime({
         resolveApproval: acp.resolveApproval,
         resolveElicitation: acp.resolveElicitation,
         sendPrompt,
+        sendFromComposer,
         composerFieldRef,
         queueClearState: acp.queueClearState,
         resumeAfterClear: acp.resumeAfterClear,

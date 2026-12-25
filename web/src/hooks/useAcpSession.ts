@@ -321,24 +321,78 @@ const REPLAY_BYTES_PER_MS = 125;
 // Ids of the rows this page held back and sends itself. A view can still show one as pending after it was sent.
 const heldBackIds = new Set<string>();
 
-/** Starts `send` once the session's earlier composer message is answered or out of time, showing a waiting row meanwhile. */
+/** A place in a Session's send order, taken for a send whose body isn't ready yet. */
+export interface SendPlace {
+  /** True once, if the place is still held: the send then goes in it. */
+  claim(): boolean;
+  /** Gives the place up, so the sends waiting behind it go. */
+  release(): void;
+}
+const placesInOrder = new WeakMap<SendPlace, { ahead: Promise<void> | undefined; done: () => void }>();
+
+/** Takes the next place in `sessionId`'s send order now. Sends made meanwhile wait behind it with their waiting
+ *  rows, as behind any earlier send; it is given up after `deadlineMs`, and `claim` then refuses. */
+export function reserveSendPlace(sessionId: string, deadlineMs: number): SendPlace {
+  const order = admissionOrder(sessionId);
+  const ahead = order.lastSend;
+  let finish!: () => void;
+  const mine = new Promise<void>((resolve) => (finish = resolve));
+  order.lastSend = mine;
+  // Keeps the order, and its last send, from being forgotten while the place is held.
+  const key = newRandomId();
+  order.pending.add(key);
+  const done = () => {
+    finish();
+    if (order.lastSend === mine) order.lastSend = undefined;
+    if (order.pending.delete(key)) forgetSettledOrder(sessionId, order);
+  };
+  let state: "held" | "claimed" | "released" = "held";
+  const timer = setTimeout(() => place.release(), deadlineMs);
+  const place: SendPlace = {
+    claim: () => {
+      if (state !== "held") return false;
+      state = "claimed";
+      clearTimeout(timer);
+      return true;
+    },
+    release: () => {
+      if (state !== "held") return;
+      state = "released";
+      clearTimeout(timer);
+      done();
+    },
+  };
+  placesInOrder.set(place, { ahead, done });
+  return place;
+}
+
+/** Starts `send` once the session's earlier composer message is answered or out of time, showing a waiting row
+ *  meanwhile. With a claimed `place`, the send goes in that place instead of at the end. */
 function orderPromptSend(
   sessionId: string,
   text: string,
   attachments: PromptAttachmentInput[] | undefined,
   send: (id: string, text: string, afterEarlier: boolean) => Promise<void>,
+  place?: SendPlace,
 ): Promise<boolean> {
   const order = admissionOrder(sessionId);
-  const earlier = order.lastSend;
+  const reserved = place && placesInOrder.get(place);
+  let earlier: Promise<void> | undefined;
+  let done: () => void;
+  if (reserved) {
+    ({ ahead: earlier, done } = reserved);
+  } else {
+    earlier = order.lastSend;
+    let finish!: () => void;
+    const mine = new Promise<void>((resolve) => (finish = resolve));
+    order.lastSend = mine;
+    done = () => {
+      finish();
+      if (order.lastSend === mine) order.lastSend = undefined;
+    };
+  }
   let mustWait = earlier !== undefined;
   void earlier?.then(() => (mustWait = false));
-  let finish!: () => void;
-  const mine = new Promise<void>((resolve) => (finish = resolve));
-  order.lastSend = mine;
-  const done = () => {
-    finish();
-    if (order.lastSend === mine) order.lastSend = undefined;
-  };
   const uploadBytes = (attachments ?? []).reduce((sum, a) => sum + a.dataB64.length, 0);
   const limitMs = WRITE_RECEIPT_DEADLINE_MS + Math.ceil(uploadBytes / UPLOAD_BYTES_PER_MS);
   const run = orderQueueAdmission(sessionId, async (id) => {
@@ -1233,7 +1287,7 @@ export function useAcpSession(
   // AcpRuntime can restore or label an unsent prompt's row; refused when nothing was submitted,
   // with the sender's reason when there is one.
   const sendPrompt = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[]): Promise<PromptSendOutcome> => {
+    async (text: string, attachments?: PromptAttachmentInput[], place?: SendPlace): Promise<PromptSendOutcome> => {
       if (!sessionId) return { kind: "refused", message: null };
       // An archived session never starts on a prompt; the daemon refuses it too.
       if (archivedAtRef.current) {
@@ -1252,7 +1306,7 @@ export function useAcpSession(
       }
       // Set by the callback below, so a send that never reaches it stays refused.
       let outcome: PromptSendOutcome = { kind: "refused", message: null };
-      const admitted = await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
+      const deliver = async (promptId: string, sent: string, afterEarlier: boolean) => {
         const edited = sent === text ? undefined : sent;
         const authorizedSnoozeWake = !!snoozedUntilRef.current && inputStateRef.current.promptWakeEligible;
         if (snoozedUntilRef.current && !requireNativeInput(undefined, "prompt_intent")) {
@@ -1352,7 +1406,8 @@ export function useAcpSession(
           return;
         }
         outcome = { kind: "accepted", promptId, queued: false, edited };
-      });
+      };
+      const admitted = await orderPromptSend(sessionId, text, attachments, deliver, place);
       if (!admitted) {
         return {
           kind: "unsent",

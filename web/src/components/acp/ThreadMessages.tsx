@@ -39,7 +39,7 @@ import { Markdown } from "./Markdown";
 import { MessageCopyMenu } from "./MessageCopyMenu";
 import { messageActionRows, PromptActionsContext, type MessageAction } from "./messageActions";
 import { messageToMarkdown, type MessagePart } from "./messageMarkdown";
-import { messageBodyText, selectMessageText, useMessageMenu } from "./useMessageMenu";
+import { messageBodyText, selectMessageText, useMessageMenu, type MessagePress } from "./useMessageMenu";
 import { useCopy } from "./useCopy";
 import { MessageTime } from "./MessageTime";
 import { AsyncSubagentCard, SubagentCard, ToolGroupCard } from "./GroupToolCards";
@@ -216,7 +216,7 @@ export function UserMessage() {
     label: notSent === true ? "notSent" : labelled ? "unconfirmed" : null,
     canSend: !!promptActions && (notSent !== true || !!putBack),
   });
-  const act = (action: MessageAction, root: HTMLElement, at: Element | null) => {
+  const act = (action: MessageAction, root: HTMLElement, at: MessagePress | null) => {
     if (action === "copy") void copy(copyText);
     else if (action === "putBack" && putBack)
       setPutBackBusy(putBack(messageId, attempt, browserLabel, () => setPutBackBusy(false)) === "busy");
@@ -443,7 +443,7 @@ function UserText({ text }: { text: string }) {
 export function AssistantMessage() {
   const parts = useAuiState((s) => s.message.content) as readonly MessagePart[];
   const [, copy] = useCopy();
-  const act = (action: MessageAction, root: HTMLElement, at: Element | null) => {
+  const act = (action: MessageAction, root: HTMLElement, at: MessagePress | null) => {
     // What the reader sees: the rendered text parts, without tool calls or thinking.
     if (action === "copy") void copy(messageBodyText(root));
     else if (action === "copyMarkdown") void copy(messageToMarkdown(parts, { includeTools: false }));

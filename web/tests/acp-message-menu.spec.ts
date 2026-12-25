@@ -142,18 +142,28 @@ test.describe("desktop", () => {
     expect(selected).toContain("Done: the flaky test");
   });
 
-  test("Select text off a text part selects the nearest part, without the tool card between", async ({ page }) => {
+  test("Select text off a text part takes the part nearest the press, not the tool card", async ({ page }) => {
     await open(page, false, [
       agentMessageChunk("First part of the reply."),
       toolCallStarted({ id: "t1", name: "Read", kind: "read", args_preview: "src/ready.ts" }),
       agentMessageChunk("Second part of the reply."),
       stopped(),
     ]);
-    // A press on the tool card between the parts: one range over both would take the card in.
-    await page.getByText("read", { exact: true }).click({ button: "right" });
+    const body = (text: string) => page.locator("[data-message-body]", { hasText: text });
+    // The composer takes focus back from the page 250 and 700 ms after it mounts, which would clear the selection.
+    await expect(page.locator("textarea").first()).toBeFocused();
+    await page.clock.runFor(1000);
+    // Hovering waits for each to stop moving, as a locator click would; the press below is by coordinates.
+    await page.getByText("read", { exact: true }).hover();
+    await body("Second part").hover();
+    const [first, second] = [(await body("First part").boundingBox())!, (await body("Second part").boundingBox())!];
+    // A press low between the parts, nearer the second: one range over both would take the tool card in.
+    expect(second.y - first.y - first.height).toBeGreaterThan(16);
+    await page.mouse.click(second.x + 20, second.y - 4, { button: "right" });
     await page.getByTestId("message-menu-select").click();
     const selected = await page.evaluate(() => window.getSelection()!.toString());
-    expect(selected.includes("First part") !== selected.includes("Second part")).toBe(true);
+    expect(selected).toContain("Second part");
+    expect(selected).not.toContain("First part");
     expect(selected).not.toMatch(/\bread\b/i);
   });
 });

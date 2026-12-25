@@ -957,7 +957,7 @@ function ComposerDock({
           stopTurn={ctx.stopTurn}
           canSubmit={canSubmit}
           turnActive={state.turnActive}
-          enqueuePrompt={ctx.sendPrompt}
+          enqueuePrompt={ctx.sendFromComposer}
           queueClearState={ctx.queueClearState}
           resumeAfterClear={ctx.resumeAfterClear}
           promptCapabilities={state.promptCapabilities}

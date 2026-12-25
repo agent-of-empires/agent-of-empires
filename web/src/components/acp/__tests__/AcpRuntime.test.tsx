@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setDraft, setDraftAttachments, getDraftAttachments } from "../../../lib/acpDrafts";
 import { nextRevision } from "../../../lib/attachmentStore";
 import { toastBus } from "../../../lib/toastBus";
+import { WRITE_RECEIPT_DEADLINE_MS } from "../../../lib/api";
 import { emptyAcpState, type ActivityRow, type PromptAttachmentInput } from "../../../lib/acpTypes";
 
 const session = vi.hoisted(() => ({
@@ -22,6 +23,20 @@ const sendPrompt = vi.hoisted(() =>
       }),
   ),
 );
+// The places Send again takes in the send order; `claimable` says whether a claim still succeeds.
+const places = vi.hoisted(() => {
+  const made: { claim: () => boolean; release: () => void }[] = [];
+  const state = {
+    made,
+    claimable: true,
+    reserve: vi.fn((_sessionId: string, _deadlineMs: number) => {
+      const place = { claim: vi.fn(() => state.claimable), release: vi.fn() };
+      made.push(place);
+      return place;
+    }),
+  };
+  return state;
+});
 const unsentRows = vi.hoisted(() => ({
   restoreUnsentPrompt: vi.fn(),
   markPromptNotSent: vi.fn(),
@@ -30,6 +45,20 @@ const unsentRows = vi.hoisted(() => ({
   dismissLabelledPrompt: vi.fn(),
   removeLabelledPrompt: vi.fn(),
 }));
+
+// Each stored-attachment read, so a test can wait until every one has finished.
+const loads = vi.hoisted(() => [] as Promise<unknown>[]);
+vi.mock("../../../lib/api", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../../lib/api")>();
+  return {
+    ...real,
+    loadStoredAttachment: (a: Parameters<typeof real.loadStoredAttachment>[0]) => {
+      const read = real.loadStoredAttachment(a);
+      loads.push(read);
+      return read;
+    },
+  };
+});
 
 // Gates and counts the restore read/save so ordering is controlled, never slept on.
 const store = vi.hoisted(() => ({
@@ -71,6 +100,7 @@ vi.mock("../../../lib/attachmentStore", async (importOriginal) => {
 });
 
 vi.mock("../../../hooks/useAcpSession", () => ({
+  reserveSendPlace: places.reserve,
   useAcpSession: () => ({
     state: { ...emptyAcpState(), activity: session.activity, optimisticRows: session.optimistic },
     sendPrompt,
@@ -142,6 +172,7 @@ describe("AcpRuntime", () => {
     ) => "put" | "busy";
     editPrompt: (id: string, onFree: () => void) => "put" | "busy";
     resendPrompt: (id: string) => void;
+    sendFromComposer: (text: string, attachments?: PromptAttachmentInput[]) => Promise<unknown>;
   };
   function Panel({ ctx, field }: { ctx: Ctx; field?: ComposerField }) {
     const thread = useAui().thread;
@@ -187,6 +218,9 @@ describe("AcpRuntime", () => {
         </button>
         <button type="button" onClick={() => ctx.resendPrompt("row-1")}>
           resend
+        </button>
+        <button type="button" onClick={() => void ctx.sendFromComposer("go", [])}>
+          enqueue
         </button>
       </>
     );
@@ -671,6 +705,10 @@ describe("AcpRuntime", () => {
     let reads: (() => void)[] = [];
     const serve = (...urls: string[]) => {
       reads = [];
+      loads.length = 0;
+      places.made.length = 0;
+      places.claimable = true;
+      places.reserve.mockClear();
       session.activity = sent(...urls);
       session.optimistic = [];
       notes.info = [];
@@ -727,16 +765,22 @@ describe("AcpRuntime", () => {
       expect(notes.info).toEqual([]);
     });
 
-    it("a send while an Edit reads its files cancels the Edit, and says so once", async () => {
+    it.each([
+      ["a send from the idle composer", "append", "go", []],
+      ["a send while a turn runs", "enqueue", "go", []],
+      ["Send again", "resend", "go", [expect.objectContaining({ name: "f0.png" })]],
+    ] as const)("%s cancels an Edit still reading its files, and says so once", async (_n, send, text, files) => {
       serve("/api/slow");
       const field = { occupied: () => false, load: vi.fn() };
-      const view = mount("sess-edit-sent", field);
+      const view = mount(`sess-edit-sent-${send}`, field);
       await flush();
       await click(view, "edit");
       await vi.waitFor(() => expect(reads).toHaveLength(1));
-      await click(view, "append");
-      await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalledWith("go", []));
-      reads[0]();
+      await click(view, send);
+      for (const done of reads) done();
+      await vi.waitFor(() => expect(sendPrompt.mock.calls.at(-1)?.slice(0, 2)).toEqual([text, files]));
+      // Every file read has finished, and with it the Edit's own.
+      await act(() => Promise.all(loads));
       await flush();
       expect(field.load).not.toHaveBeenCalled();
       expect(names(view)).toBe("");
@@ -744,23 +788,31 @@ describe("AcpRuntime", () => {
     });
 
     it.each([
-      ["goes out before a send made while its files are read", "/api/slow", 2],
-      ["lets that send go when a file can't be reloaded", "/api/slow-gone", 1],
-    ] as const)("Send again %s", async (_label, url, sends) => {
+      ["sends in the place it took at the click, once its files are read", "/api/slow", true],
+      ["gives its place up and isn't sent when a file can't be reloaded", "/api/slow-gone", true],
+      ["isn't sent when its place was given up before its files were read", "/api/slow", false],
+    ] as const)("Send again %s", async (_label, url, claimable) => {
       serve(url);
-      const view = mount(`sess-resend-order-${sends}`);
+      places.claimable = claimable;
+      const id = `sess-resend-place-${url.slice(5)}-${claimable}`;
+      const view = mount(id);
       await flush();
       await click(view, "resend");
-      await vi.waitFor(() => expect(reads).toHaveLength(1));
-      await click(view, "append");
-      await flush();
-      // The later send waits for the resend's place.
-      expect(sendPrompt).not.toHaveBeenCalled();
+      // The place is taken before its file is read.
+      expect(places.reserve).toHaveBeenCalledWith(id, WRITE_RECEIPT_DEADLINE_MS);
+      expect(reads).toHaveLength(1);
       reads[0]();
-      await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalledTimes(sends));
-      const first = sends === 2 ? ["go", [expect.objectContaining({ name: "f0.png" })]] : ["go", []];
-      expect(sendPrompt.mock.calls[0]).toEqual(first);
-      expect(sendPrompt.mock.calls.at(-1)).toEqual(["go", []]);
+      await act(() => Promise.all(loads));
+      await flush();
+      const [place] = places.made;
+      if (claimable && !url.includes("gone")) {
+        expect(sendPrompt).toHaveBeenCalledWith("go", [expect.objectContaining({ name: "f0.png" })], place);
+        expect(place!.release).not.toHaveBeenCalled();
+      } else {
+        expect(sendPrompt).not.toHaveBeenCalled();
+        expect(place!.release).toHaveBeenCalled();
+        expect(notes.error).toEqual([expect.stringContaining("was not resent")]);
+      }
     });
 
     it.each([
@@ -773,7 +825,7 @@ describe("AcpRuntime", () => {
       await click(view, "resend");
       if (sentFiles) {
         const files = sentFiles.map((name) => expect.objectContaining({ name }));
-        await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalledWith("go", files));
+        await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalledWith("go", files, places.made[0]));
       } else {
         await vi.waitFor(() => expect(notes.error).toEqual([expect.stringContaining("was not resent")]));
         expect(sendPrompt).not.toHaveBeenCalled();

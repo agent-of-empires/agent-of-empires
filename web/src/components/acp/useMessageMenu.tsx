@@ -5,14 +5,20 @@ import { useLongPress } from "../sidebar/useLongPress";
 import { useContextMenu } from "../useContextMenu";
 import { MESSAGE_ACTION_LABELS, type MessageAction } from "./messageActions";
 
-/** Selects the `[data-message-body]` part under `at`, else the part nearest it, or the whole message for a card, so the
- *  browser's own handles adjust it. */
-export function selectMessageText(root: HTMLElement, at: Element | null) {
+/** Where a press or right-click landed: the element under it and its height in the viewport. */
+export interface MessagePress {
+  target: Element | null;
+  y: number;
+}
+
+/** Selects the `[data-message-body]` part under the press, else the part nearest it, or the whole message for a card,
+ *  so the browser's own handles adjust it. */
+export function selectMessageText(root: HTMLElement, at: MessagePress | null) {
   const bodies = root.querySelectorAll("[data-message-body]");
   const selection = window.getSelection();
   if (!selection) return;
   const range = document.createRange();
-  const under = at?.closest("[data-message-body]");
+  const under = at?.target?.closest("[data-message-body]");
   // One range can't skip the tool cards between text parts, so off a part it takes the one nearest the press.
   const part = under && root.contains(under) ? under : nearest(bodies, at);
   if (part) range.selectNodeContents(part);
@@ -21,9 +27,9 @@ export function selectMessageText(root: HTMLElement, at: Element | null) {
   selection.addRange(range);
 }
 
-function nearest(bodies: NodeListOf<Element>, at: Element | null) {
+function nearest(bodies: NodeListOf<Element>, at: MessagePress | null) {
   if (bodies.length < 2 || !at) return bodies[0];
-  const y = at.getBoundingClientRect().top;
+  const { y } = at;
   const away = (el: Element) => {
     const { top, bottom } = el.getBoundingClientRect();
     return y < top ? top - y : y > bottom ? y - bottom : 0;
@@ -57,12 +63,12 @@ export function messageBodyText(root: HTMLElement) {
  */
 export function useMessageMenu(
   rows: readonly MessageAction[],
-  act: (action: MessageAction, root: HTMLElement, at: Element | null) => void,
+  act: (action: MessageAction, root: HTMLElement, at: MessagePress | null) => void,
 ) {
   const rootRef = useRef<HTMLDivElement>(null);
   const openedAtRef = useRef(0);
   // What the press or right-click landed on, for Select text.
-  const atRef = useRef<Element | null>(null);
+  const atRef = useRef<MessagePress | null>(null);
   // Focus goes back to the message's first control when the sheet closes.
   const [focusBack] = useState(() => ({
     get current() {
@@ -74,7 +80,7 @@ export function useMessageMenu(
   const [pressing, setPressing] = useState(false);
   const longPress = useLongPress(rows.length > 0, (x, y) => {
     openedAtRef.current = Date.now();
-    atRef.current = document.elementFromPoint(x, y);
+    atRef.current = { target: document.elementFromPoint(x, y), y };
     openMenu({ x, y });
   });
   // The menu is a portal: its events reach the root through React, not through the page.
@@ -91,7 +97,7 @@ export function useMessageMenu(
   const onContextMenu = (e: MouseEvent) => {
     if (!inMessage(e) || rows.length === 0 || browsers(e.target)) return;
     e.preventDefault();
-    atRef.current = e.target as Element;
+    atRef.current = { target: e.target as Element, y: e.clientY };
     openMenu({ x: e.clientX, y: e.clientY });
   };
   const end = (handler: (e: TouchEvent) => void) => (e: TouchEvent) => {

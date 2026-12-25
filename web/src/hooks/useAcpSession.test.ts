@@ -47,6 +47,7 @@ import {
   clearAcpCache,
   pendingRowIds,
   pendingRowsChanged,
+  reserveSendPlace,
   useAcpSession,
   type PromptSendOutcome,
 } from "./useAcpSession";
@@ -2649,6 +2650,86 @@ describe("server queue", () => {
       closeReloaded();
       await finish();
     }
+  });
+
+  // Send again takes its place at the click and reads its files; "second" is sent meanwhile.
+  async function secondWaitsBehindPlace(hook: Awaited<ReturnType<typeof openSession>>, id: string) {
+    const place = reserveSendPlace(id, 60_000);
+    const { send, settled } = sendingFrom(hook);
+    send("second");
+    await act(() => flushAsync());
+    expect(promptTexts()).toEqual([]);
+    expect(waitingTexts(hook)).toEqual(["second"]);
+    return { place, send, settled: () => act(async () => void (await settled())) };
+  }
+
+  it("holds a prompt sent while Send again reads its files as waiting, and sends it after the resend", async () => {
+    const id = "sess-place-order";
+    const hook = await openSession(id);
+    const { place, settled } = await secondWaitsBehindPlace(hook, id);
+    expect(place.claim()).toBe(true);
+    act(() => void hook.result.current.sendPrompt("resent", undefined, place).catch(() => {}));
+    await waitFor(() => expect(promptTexts()).toEqual(["resent", "second"]));
+    expect(waitingTexts(hook)).toEqual([]);
+    await settled();
+  });
+
+  it.each(["Clear all", "Remove"])("never sends a prompt waiting behind Send again after %s", async (how) => {
+    const id = `sess-place-${how.replace(" ", "-")}`;
+    const hook = await openSession(id);
+    const { place, settled } = await secondWaitsBehindPlace(hook, id);
+    const [waiting] = hook.result.current.state.queuedPrompts.map((q) => q.id);
+    act(() =>
+      how === "Remove" ? hook.result.current.removeQueuedPrompt(waiting!) : hook.result.current.clearQueue([waiting!]),
+    );
+    await waitFor(() => expect(waitingTexts(hook)).toEqual([]));
+    act(() => place.release());
+    await settled();
+    await act(() => flushAsync());
+    expect(timesPosted("second")).toBe(0);
+  });
+
+  it("keeps a text-only prompt waiting behind Send again across a page reload, and sends it once", async () => {
+    serverBusy = true;
+    const id = "sess-place-reload";
+    const hook = await openSession(id);
+    const { place, settled } = await secondWaitsBehindPlace(hook, id);
+    let closeReloaded = () => {};
+    try {
+      hook.unmount();
+      vi.resetModules();
+      const reloadedPage = await import("./useAcpSession");
+      const reloaded = renderHook(() => reloadedPage.useAcpSession(id), { wrapper: profileWrapper });
+      closeReloaded = reloaded.unmount;
+      await flushAsync();
+      expect(reloaded.result.current.state.queuedPrompts).toMatchObject([{ text: "second", pending: true }]);
+      lastSocket().open();
+      await waitFor(() => expect(textsOnServer()).toEqual(["second"]));
+      expect(timesPosted("second")).toBe(1);
+    } finally {
+      closeReloaded();
+      place.release();
+      await settled();
+    }
+  });
+
+  it("gives a Send again place up at its deadline, sending the waiting prompt once; a late claim fails", async () => {
+    const id = "sess-place-deadline";
+    const hook = await openSession(id);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const place = reserveSendPlace(id, 1_000);
+    const { send, settled } = sendingFrom(hook);
+    send("second");
+    await act(() => vi.advanceTimersByTimeAsync(999));
+    expect(waitingTexts(hook)).toEqual(["second"]);
+    expect(promptTexts()).toEqual([]);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    vi.useRealTimers();
+    await waitFor(() => expect(promptTexts()).toEqual(["second"]));
+    expect(place.claim()).toBe(false);
+    await act(async () => void (await settled()));
+    expect(timesPosted("second")).toBe(1);
   });
 
   it.each(["page reload", "leave and reopen"])(
