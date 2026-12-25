@@ -273,6 +273,34 @@ describe("useSessions polling", () => {
     expect(ids(result)).toEqual(["fresh"]);
   });
 
+  it("keeps the first down-state recovery probe when a resume burst follows (visibilitychange then pageshow)", async () => {
+    const probe = Promise.withResolvers<SessionsEnvelope | null>();
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockImplementationOnce(() => probe.promise)
+      .mockResolvedValue(null);
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    expect(isServerDown()).toBe(true);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+
+    // The following pageshow must not abort the probe that is still pending.
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[2]![0]!.aborted).toBe(false);
+
+    await act(async () => probe.resolve(envelope(["fresh"], 2n)));
+    await settle();
+    expect(isServerDown()).toBe(false);
+    expect(result.current.error).toBe(false);
+    expect(ids(result)).toEqual(["fresh"]);
+  });
+
   it("an online event within RESUME_DIAL_GRACE_MS of a read starting drops it and reads now", async () => {
     vi.mocked(fetchSessions)
       .mockResolvedValueOnce(envelope(["initial"], 1n))
