@@ -596,6 +596,9 @@ pub struct HomeView {
     namespace_unknown_message: Option<String>,
     runtime_outcome_messages: Vec<String>,
     pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
+    /// Pending approvals for pane runtimes, which answer through the integration
+    /// dialog and need its `accepted_decision`/`retry` metadata.
+    pub(super) integration_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
     /// Display-only child rows under a structured session's row, with the
     /// session's total subagent count, by session id.
     pub(super) structured_subagents: HashMap<String, (Vec<crate::daemon::SubagentSummary>, usize)>,

@@ -1229,6 +1229,9 @@ pub struct AgentIntegrationReply<'a> {
     pub writer_pid: u32,
     pub revision: u64,
     pub prompt_id: &'a str,
+    /// The full prompt identity the reply answers, so recovery cannot bind an
+    /// older decision to a replacement prompt that reuses `prompt_id`.
+    pub nonce: &'a str,
     pub response_id: String,
     pub response: AgentIntegrationResponse,
 }
