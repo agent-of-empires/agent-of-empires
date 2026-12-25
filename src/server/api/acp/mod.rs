@@ -685,6 +685,49 @@ mod tests {
         assert_eq!(got, [("spawn", 500, kind.clone()), ("restart", 500, kind)]);
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unreadable_config_error_never_lands_on_the_launch_that_replaced_it() {
+        use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
+        fn unreadable() -> anyhow::Error {
+            crate::session::SandboxConfigUnreadable {
+                path: "/blocked".into(),
+                repair: None,
+            }
+            .into()
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "sess-stale-unreadable";
+        let launcher = crate::server::test_support::succeeding_launcher();
+        let state = errored_retry_state_with(project.path(), id, launcher, None).await;
+        let spawn = || {
+            let state = State(state.clone());
+            async move {
+                spawn_acp(state, Path(id.into()), retry_request())
+                    .await
+                    .into_response()
+                    .status()
+            }
+        };
+        fail_next_preparation(id, unreadable);
+        let (gate, parked) = RevertGate::arm(&format!("{id}#unreadable"));
+        let failing = tokio::spawn(spawn());
+        let limit = std::time::Duration::from_secs(10);
+        (tokio::time::timeout(limit, parked).await)
+            .expect("the failed launch parks")
+            .unwrap();
+        assert!(spawn().await.is_success(), "the replacement launches");
+        gate.release();
+        let failed = tokio::time::timeout(limit, failing).await.unwrap().unwrap();
+        assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
+        state.acp_supervisor.flush_events();
+        let events = state.acp_event_store.replay_from(id, 0);
+        let error =
+            |(_, event): &(_, _)| matches!(event, crate::acp::Event::AgentStartupError { .. });
+        assert!(!events.iter().any(error), "{events:?}");
+    }
+
     /// A Retry from a Stopped row shows `Starting` through either handler, and its failed
     /// launch lands in the log as the Agent's startup error: the row ends `Error`, boot's fold
     /// says so, and it notifies once. A dormant `Idle` row's Retry shows no `Starting`.

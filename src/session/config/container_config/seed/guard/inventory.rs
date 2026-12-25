@@ -82,20 +82,6 @@ impl<'a> Inventory<'a> {
                         .is_some_and(|original| physical == original)))
     }
 
-    fn unreadable(&self, path: PathBuf) -> SandboxConfigUnreadable {
-        let store = &self.boundary.own_store;
-        // A recursive chown outside the Session's own store could hit the user's own files.
-        let repair = path.starts_with(store).then(|| {
-            format!(
-                "sudo chown -R {}:{} {}",
-                nix::unistd::geteuid(),
-                nix::unistd::getegid(),
-                shell_words::quote(&store.to_string_lossy())
-            )
-        });
-        SandboxConfigUnreadable { path, repair }
-    }
-
     fn resolve(&mut self, lookup: &Path, origin: StateOrigin, linked: bool) -> Result<()> {
         let canonical = match canonical_expected_path(lookup) {
             Ok(canonical) => canonical,
@@ -170,8 +156,9 @@ impl<'a> Inventory<'a> {
                     ))
                     .into()
                 } else if error.downcast_ref() == Some(&nix::errno::Errno::EACCES) {
-                    let unreadable = self.unreadable(directory.path().join(leaf));
-                    error.context(unreadable)
+                    let path = directory.path().join(leaf);
+                    let repair = chown_repair(&self.boundary.own_store, &path, stat.st_uid);
+                    error.context(SandboxConfigUnreadable { path, repair })
                 } else {
                     error
                 }
@@ -242,6 +229,24 @@ fn identity(stat: &nix::sys::stat::FileStat) -> (u64, u64) {
     (device, stat.st_ino)
 }
 
+/// The command that gives `store` back to the Daemon's user, when it is sure to name the store
+/// and to help: a folder that user already owns is closed by its mode, and a recursive chown
+/// outside the Session's own store could hit the user's own files.
+fn chown_repair(store: &Path, denied: &Path, owner: libc::uid_t) -> Option<String> {
+    let user = nix::unistd::geteuid();
+    if owner == user.as_raw()
+        || !denied.starts_with(store)
+        || !std::fs::symlink_metadata(store).is_ok_and(|store| store.is_dir())
+    {
+        return None;
+    }
+    Some(format!(
+        "sudo chown -R {user}:{} {}",
+        nix::unistd::getegid(),
+        shell_words::quote(store.to_str()?)
+    ))
+}
+
 fn missing(error: &anyhow::Error) -> bool {
     error.downcast_ref::<std::io::Error>().is_some_and(|error| {
         matches!(
@@ -256,4 +261,42 @@ fn missing(error: &anyhow::Error) -> bool {
                 nix::errno::Errno::ENOENT | nix::errno::Errno::ENOTDIR
             )
         })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn chown_is_offered_only_for_the_inspected_store_and_another_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let store = home.join("my store");
+        let unnameable = home.join(std::ffi::OsStr::from_bytes(b"store-\xff"));
+        let linked = home.join("linked");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::create_dir(&unnameable).unwrap();
+        std::os::unix::fs::symlink(&store, &linked).unwrap();
+        let user = nix::unistd::geteuid();
+        let other = user.as_raw() + 1;
+
+        let offered = chown_repair(&store, &store.join("sessions"), other);
+        let group = nix::unistd::getegid();
+        let expected = format!("sudo chown -R {user}:{group} '{}'", store.display());
+        assert_eq!(offered, Some(expected));
+        for (case, store, denied, owner) in [
+            (
+                "already owned",
+                &store,
+                store.join("sessions"),
+                user.as_raw(),
+            ),
+            ("outside the store", &store, home.join("other"), other),
+            ("not UTF-8", &unnameable, unnameable.join("sessions"), other),
+            ("a symlink", &linked, linked.join("sessions"), other),
+        ] {
+            assert_eq!(chown_repair(store, &denied, owner), None, "{case}");
+        }
+    }
 }

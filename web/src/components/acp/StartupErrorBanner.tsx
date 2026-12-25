@@ -74,7 +74,7 @@ function unreadableConfigRemediation(path: string, repair?: string) {
       <Code>{path}</Code>
     </p>
   );
-  // No repair line means the folder is outside this Session's Sandbox config.
+  // No repair line means a chown of this Session's Sandbox config wouldn't fix it, or isn't safe.
   if (!repair) {
     return (
       <>

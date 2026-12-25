@@ -801,6 +801,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.lifecycle).phase(session_id).into()
     }
 
+    /// Whether no launch was admitted since `generation` was read, and none is up.
+    pub fn no_launch_since(&self, session_id: &str, generation: u64) -> bool {
+        let lifecycle = lock_recover(&self.lifecycle);
+        lifecycle.last_generation(session_id) == generation
+            && AcpWorkerState::from(lifecycle.phase(session_id)) == AcpWorkerState::Absent
+    }
+
+    pub fn last_generation(&self, session_id: &str) -> u64 {
+        lock_recover(&self.lifecycle).last_generation(session_id)
+    }
+
     /// Drop bookkeeping only after the matching runner retirement is proven.
     pub fn forget_session(&self, session_id: &str) -> Result<(), SupervisorError> {
         let mut lifecycle = lock_recover(&self.lifecycle);

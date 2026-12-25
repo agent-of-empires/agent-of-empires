@@ -2480,10 +2480,29 @@ pub(crate) async fn publish_startup_error_with_cause_if_current(
     cause: Option<StartupCause>,
     scheduled_wake: bool,
 ) -> bool {
-    let _namespace = state.profile_namespace.read().await;
-    let _instance = state.instance_lock(session_id).await.lock_owned().await;
+    let admission = admit_startup_error(state, session_id, profile, generation).await;
+    if admission.is_some() {
+        state
+            .acp_supervisor
+            .publish_launch_error(session_id, message, cause, scheduled_wake);
+    }
+    admission.is_some()
+}
+
+/// The guards to publish a startup error under, while the row is still the one that launched.
+pub(super) async fn admit_startup_error<'a>(
+    state: &'a Arc<AppState>,
+    session_id: &str,
+    profile: &str,
+    generation: u64,
+) -> Option<(
+    tokio::sync::RwLockReadGuard<'a, ()>,
+    tokio::sync::OwnedMutexGuard<()>,
+)> {
+    let namespace = state.profile_namespace.read().await;
+    let instance = state.instance_lock(session_id).await.lock_owned().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
-        return false;
+        return None;
     }
     let current = state.instances.read().await.iter().any(|row| {
         row.id == session_id
@@ -2492,12 +2511,7 @@ pub(crate) async fn publish_startup_error_with_cause_if_current(
             && row.is_structured()
             && row.terminal_handoff.is_none()
     });
-    if current {
-        state
-            .acp_supervisor
-            .publish_launch_error(session_id, message, cause, scheduled_wake);
-    }
-    current
+    current.then_some((namespace, instance))
 }
 
 /// The startup error of a launch held for the sandbox login, published only while that

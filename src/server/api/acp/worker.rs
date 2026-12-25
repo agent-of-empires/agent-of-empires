@@ -188,10 +188,14 @@ pub async fn spawn_acp(
         .iter()
         .map(|p| (p.key.clone(), p.value.clone()))
         .collect();
+    let launched = state.acp_supervisor.last_generation(&id);
     #[cfg(test)]
     crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#prepare")).await;
     let ensured = match preparation_fault(&id) {
-        Some(fault) => Err(fault),
+        Some(fault) => {
+            drop(exclusion);
+            Err(fault)
+        }
         None => {
             crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
                 native.clone(),
@@ -215,7 +219,7 @@ pub async fn spawn_acp(
         Err(e) => {
             match prepared {
                 Some(prepared) => prepared.fail_preparation(&agent, &e),
-                None => publish_unreadable_config(&state, &instance, &e).await,
+                None => publish_unreadable_config(&state, &instance, launched, &e).await,
             }
             return launch_error_response("sandbox container ensure", &e);
         }
@@ -671,10 +675,14 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         Ok(store) => store,
         Err(response) => return response,
     };
+    let launched = state.acp_supervisor.last_generation(&id);
     #[cfg(test)]
     crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#prepare")).await;
     let ensured = match preparation_fault(&id) {
-        Some(fault) => Err(fault),
+        Some(fault) => {
+            drop(exclusion);
+            Err(fault)
+        }
         None => {
             crate::server::acp_sandbox::ensure_container_for_session(
                 native.clone(),
@@ -696,7 +704,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         Err(error) => {
             match prepared {
                 Some(prepared) => prepared.fail_preparation(&agent, &error),
-                None => publish_unreadable_config(&state, &instance, &error).await,
+                None => publish_unreadable_config(&state, &instance, launched, &error).await,
             }
             return launch_error_response("sandbox container ensure", &error);
         }
@@ -855,10 +863,12 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     }
 }
 
-/// Takes the session's instance lock.
+/// Takes the session's instance lock. `launched` is the last launch generation the failed
+/// attempt saw, so its error can't land on a newer launch.
 async fn publish_unreadable_config(
     state: &Arc<AppState>,
     instance: &crate::session::Instance,
+    launched: u64,
     error: &anyhow::Error,
 ) {
     let Some(cause @ StartupCause::SandboxConfigUnreadable { .. }) =
@@ -868,24 +878,28 @@ async fn publish_unreadable_config(
     };
     tracing::warn!(target: "http.api.acp", session = %instance.id,
         "sandbox container ensure failed: {error:#}");
-    if state.acp_supervisor.worker_state(&instance.id).await
-        != crate::daemon::AcpWorkerState::Absent
-    {
-        return;
-    }
-    publish_startup_error_with_cause_if_current(
+    #[cfg(test)]
+    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+        "{}#unreadable",
+        instance.id
+    ))
+    .await;
+    let message = format!(
+        "sandbox container ensure failed: {}",
+        crate::server::acp_sandbox::launch_error_text(error)
+    );
+    let admission = super::view::admit_startup_error(
         state,
         &instance.id,
         &instance.source_profile,
         instance.lifecycle_generation,
-        format!(
-            "sandbox container ensure failed: {}",
-            crate::server::acp_sandbox::launch_error_text(error)
-        ),
-        Some(cause),
-        false,
     )
     .await;
+    if admission.is_some() && state.acp_supervisor.no_launch_since(&instance.id, launched) {
+        state
+            .acp_supervisor
+            .publish_launch_error(&instance.id, message, Some(cause), false);
+    }
 }
 
 /// A sandbox preparation failure a test injected; never one outside tests.

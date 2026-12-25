@@ -1842,8 +1842,7 @@ mod tests {
             return;
         }
         let id = "s-unreadable-config";
-        let store = format!(".claude/sandbox-v2/{id}");
-        let inside = format!("{store}/sessions");
+        let inside = format!(".claude/sandbox-v2/{id}/sessions");
         let mut failures = Vec::new();
         for (folder, in_store) in [(&*inside, true), (".claude/projects/blocked", false)] {
             let home = crate::session::test_support::isolate_app_dir();
@@ -1856,17 +1855,7 @@ mod tests {
                 crate::session::test_support::block_config_folder(home.path(), &inst, folder);
             let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
             let path = blocked.0.to_str().unwrap();
-            let mut cause = serde_json::json!({"kind": "sandbox_config_unreadable", "path": path});
-            if in_store {
-                let store = home.path().join(&store).canonicalize().unwrap();
-                cause["repair"] = format!(
-                    "sudo chown -R {}:{} {}",
-                    nix::unistd::geteuid(),
-                    nix::unistd::getegid(),
-                    shell_words::quote(store.to_str().unwrap())
-                )
-                .into();
-            }
+            let cause = serde_json::json!({"kind": "sandbox_config_unreadable", "path": path});
             let newest = || {
                 let (message, _, got) =
                     (state.acp_event_store.unassigned_startup_error(id)).unwrap_or_default();
