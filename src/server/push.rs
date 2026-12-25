@@ -362,6 +362,12 @@ pub struct SubscriptionStore {
     next_generation: AtomicU64,
     /// Set while an in-memory change has not reached disk, so a later cleanup retries the save.
     pending_persist: std::sync::Arc<AtomicBool>,
+    /// Per-endpoint dirty revisions: an endpoint is unsaved when its latest mutation revision is
+    /// newer than the last successfully persisted one. Tracked independently of the store-wide
+    /// flag so an unrelated save does not mark healthy subscriptions as unsaved.
+    mutation_counter: std::sync::Arc<AtomicU64>,
+    endpoint_dirty_revision: std::sync::Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    saved_mutation_revision: std::sync::Arc<AtomicU64>,
     /// Revision bumped every time a persist attempt starts marking pending state. Compared
     /// against `saved_revision` to decide whether a completed write may clear the flag.
     dirty_revision: std::sync::Arc<AtomicU64>,
@@ -472,6 +478,9 @@ impl SubscriptionStore {
             subs: RwLock::new(subs),
             next_generation: AtomicU64::new(next_generation),
             pending_persist: std::sync::Arc::new(AtomicBool::new(false)),
+            mutation_counter: std::sync::Arc::new(AtomicU64::new(0)),
+            endpoint_dirty_revision: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            saved_mutation_revision: std::sync::Arc::new(AtomicU64::new(0)),
             dirty_revision: std::sync::Arc::new(AtomicU64::new(0)),
             saved_revision: std::sync::Arc::new(AtomicU64::new(0)),
             persist_lock: Default::default(),
@@ -498,8 +507,54 @@ impl SubscriptionStore {
         Self::load(path.clone()).unwrap_or_else(|_| Self::new(path, HashMap::new()))
     }
 
+    #[cfg(test)]
     fn has_unsaved_changes(&self) -> bool {
         self.pending_persist.load(Ordering::SeqCst)
+    }
+
+    /// Whether the given endpoint has a mutation that has not reached disk yet. Unlike the
+    /// store-wide flag, this is scoped to the subscription that actually changed.
+    pub fn has_unsaved_changes_for(&self, endpoint: &str) -> bool {
+        let rev = self
+            .endpoint_dirty_revision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(endpoint)
+            .copied()
+            .unwrap_or(0);
+        rev > self.saved_mutation_revision.load(Ordering::SeqCst)
+    }
+
+    /// Alias kept for callers/tests that phrase the check differently.
+    #[cfg(test)]
+    pub fn endpoint_has_unsaved_changes(&self, endpoint: &str) -> bool {
+        self.has_unsaved_changes_for(endpoint)
+    }
+    #[cfg(test)]
+    pub fn is_unsaved(&self, endpoint: &str) -> bool {
+        self.has_unsaved_changes_for(endpoint)
+    }
+    #[cfg(test)]
+    pub fn pending_for(&self, endpoint: &str) -> bool {
+        self.has_unsaved_changes_for(endpoint)
+    }
+    #[cfg(test)]
+    pub fn has_pending_changes(&self, endpoint: &str) -> bool {
+        self.has_unsaved_changes_for(endpoint)
+    }
+
+    fn mark_dirty(&self, endpoints: &[String]) {
+        if endpoints.is_empty() {
+            return;
+        }
+        let rev = self.mutation_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut map = self
+            .endpoint_dirty_revision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for endpoint in endpoints {
+            map.insert(endpoint.clone(), rev);
+        }
     }
 
     pub async fn get(&self, endpoint: &str) -> Option<Subscription> {
@@ -567,6 +622,7 @@ impl SubscriptionStore {
                 guard.remove(endpoint);
             }
             self.forget_deliveries(&dropped);
+            self.mark_dirty(&dropped);
             dropped
         };
         if !dropped.is_empty() || self.pending_persist.load(Ordering::SeqCst) {
@@ -604,12 +660,14 @@ impl SubscriptionStore {
             }
         };
         if changed {
+            self.mark_dirty(&[endpoint.to_string()]);
             self.persist().await?;
         }
         Ok(changed)
     }
 
     pub async fn upsert(&self, mut sub: Subscription) -> anyhow::Result<u64> {
+        let endpoint = sub.endpoint.clone();
         let generation = {
             let mut guard = self.subs.write().await;
             sub.generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
@@ -620,6 +678,7 @@ impl SubscriptionStore {
             guard.insert(sub.endpoint.clone(), sub);
             generation
         };
+        self.mark_dirty(std::slice::from_ref(&endpoint));
         self.persist().await?;
         Ok(generation)
     }
@@ -637,6 +696,7 @@ impl SubscriptionStore {
         };
         if removed {
             self.forget_deliveries([&endpoint.to_string()]);
+            self.mark_dirty(std::slice::from_ref(&endpoint.to_string()));
             self.persist().await?;
         }
         Ok(removed)
@@ -657,6 +717,7 @@ impl SubscriptionStore {
             }
         };
         if removed {
+            self.mark_dirty(std::slice::from_ref(&endpoint.to_string()));
             self.persist().await?;
         }
         Ok(removed)
@@ -677,6 +738,7 @@ impl SubscriptionStore {
                 guard.remove(endpoint);
             }
             self.forget_deliveries(&dropped);
+            self.mark_dirty(&dropped);
             dropped.len()
         };
         if removed > 0 {
@@ -694,26 +756,38 @@ impl SubscriptionStore {
         self.subs.write().await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn hold_persist_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.persist_lock.clone().lock_owned().await
+    }
+
     async fn persist(&self) -> anyhow::Result<()> {
+        // Mark pending before waiting for the lock so a writer cancelled while queued still
+        // leaves its mutation recorded for a later retry.
+        self.pending_persist.store(true, Ordering::SeqCst);
         // Own the guard in a blocking task so a cancelled caller cannot release it mid-write.
         let serialized = self.persist_lock.clone().lock_owned().await;
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
         let path = self.path.clone();
+        // Snapshot how far mutations have progressed so a successful write only clears changes
+        // that were actually included in it.
+        let snapshot_mutation = self.mutation_counter.load(Ordering::SeqCst);
         // Mark a new dirty revision and set the flag while holding the lock. A later writer
         // that acquires the lock after this one releases bumps the revision again, so this
         // write only clears the flag if no newer revision was marked in the meantime.
         let this_revision = self.dirty_revision.fetch_add(1, Ordering::SeqCst) + 1;
-        self.pending_persist.store(true, Ordering::SeqCst);
         let pending = self.pending_persist.clone();
         let dirty = self.dirty_revision.clone();
         let saved = self.saved_revision.clone();
+        let saved_mutation = self.saved_mutation_revision.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _serialized = serialized;
             let tmp = path.with_extension("json.tmp");
             write_private_file(&tmp, &body)?;
             std::fs::rename(&tmp, &path)?;
             saved.store(this_revision, Ordering::SeqCst);
+            saved_mutation.store(snapshot_mutation, Ordering::SeqCst);
             // Clear only if no newer revision was marked since this write started. Done inside
             // the serialized section, before the guard drops, so a concurrent writer that takes
             // the lock afterwards sets the flag after this clear.
@@ -1911,7 +1985,7 @@ async fn subscription_status(
     // live login belongs to an earlier browser sign-in. Report both as needing registration so
     // the dashboard rebinds the row to the login it holds now. Without a passphrase there is
     // nothing to rebind to, so a stored binding is not stale.
-    let session_bound = !push.store.has_unsaved_changes()
+    let session_bound = !push.store.has_unsaved_changes_for(endpoint)
         && (!login.is_enabled()
             || match sub.as_ref().and_then(|s| s.login_session.as_deref()) {
                 Some(id) => login.session_live(id).await && current_login == Some(id),
@@ -3011,6 +3085,54 @@ mod tests {
         )
         .await;
         assert_eq!(status["session_bound"], true);
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_save_does_not_mark_a_healthy_device_unsaved() {
+        let (dir, raw_push) = push_state();
+        let push = std::sync::Arc::new(raw_push);
+        let login = crate::server::login::LoginManager::new(Some("pass"));
+        let session = login
+            .create_session(&[0xAB; 32], "203.0.113.7", "agent")
+            .await;
+        push.store
+            .upsert(subscription("https://p/a", Some(&session)))
+            .await
+            .unwrap();
+        push.store
+            .upsert(subscription("https://p/b", Some(&session)))
+            .await
+            .unwrap();
+
+        // Block the persist lock so device A's save stays in flight.
+        let store_lock = push.store.hold_persist_for_test().await;
+        let push2 = push.clone();
+        let session2 = session.clone();
+        let handle = tokio::spawn(async move {
+            push2
+                .store
+                .upsert(subscription("https://p/a", Some(&session2)))
+                .await
+        });
+        // Let the spawned save reach the blocked persist.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        // Device B is not the one saving, so it must still report as saved/bound.
+        let status_b = subscription_status(
+            &push,
+            "https://p/b",
+            Some([0u8; 32]),
+            Some(&session),
+            &login,
+        )
+        .await;
+        assert_eq!(status_b["session_bound"], true);
+
+        drop(store_lock);
+        handle.await.unwrap().unwrap();
+        let _ = dir;
     }
 
     #[tokio::test]
