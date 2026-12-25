@@ -174,14 +174,14 @@ describe("FilesPane", () => {
   });
 
   it("drops an index match that a folder listed after the index no longer has", async () => {
-    indexed = ["src/old.rs", "docs/guide.md"];
+    indexed = ["src/old.rs", "src/gone/old.rs", "docs/guide.md"];
     render(<FilesPane sessionId="s15" onOpenFile={vi.fn()} />);
     const filter = await screen.findByRole("textbox", { name: "Filter files" });
     fireEvent.change(filter, { target: { value: "old" } });
     // Before `src` is listed, only the index knows it.
     await screen.findByRole("button", { name: "src/old.rs" });
 
-    // The agent deleted it since: the newer listing of `src` answers for that folder.
+    // The agent deleted them since: the newer listing of `src` answers for it and for the `gone` it lacks.
     fireEvent.change(filter, { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "src" }));
     await screen.findByRole("button", { name: "main.rs" });

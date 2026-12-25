@@ -134,11 +134,17 @@ function ProjectTree({
   const matches: TreeRow[] = useMemo(() => {
     if (!query) return [];
     const known = new Set(loaded.map((entry) => entry.path));
+    // A folder listed in full since the index answers for what is below it: the agent may have moved it away.
+    const gone = (path: string) => {
+      const parts = path.split("/");
+      return parts.some(
+        (_, i) => listedSince(parts.slice(0, i).join("/"), index.at) && !known.has(parts.slice(0, i + 1).join("/")),
+      );
+    };
     return [
       ...loaded,
       ...index.files
-        // A folder listed in full since the index answers for it: the agent may have moved a file out.
-        .filter((path) => !known.has(path) && !listedSince(parentOf(path), index.at))
+        .filter((path) => !known.has(path) && !gone(path))
         .map((path) => ({ path, kind: "file" as const, unlisted: true })),
     ]
       .filter((entry) => entry.path.toLowerCase().includes(query))
