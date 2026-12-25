@@ -2887,6 +2887,12 @@ pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, S
     {
         return ("fork_unsupported", mismatch.to_string());
     }
+    if let Some(refused) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::session::fork::ForkIntoSandboxUnsupported>())
+    {
+        return ("fork_unsupported", refused.to_string());
+    }
     use crate::containers::error::DockerError;
     use crate::session::builder::BuildRefusal;
     use crate::session::config::repo_config::HookFailed;

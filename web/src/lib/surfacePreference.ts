@@ -13,8 +13,14 @@ export const SURFACE_PREFERENCE_KEY = "aoe-web-surface-preference";
 
 const PREFERENCES: readonly SurfacePreference[] = ["auto", "terminal", "structured"];
 
+const listeners = new Set<() => void>();
+
+/** Keeps a refused write usable for this tab until storage accepts a write or another tab changes it. */
+let pendingPreference: SurfacePreference | null = null;
+
 /** Storage that is denied outright reads as no choice, which is the default. */
 export function readSurfacePreference(): SurfacePreference {
+  if (pendingPreference !== null) return pendingPreference;
   const raw = safeGetItem(SURFACE_PREFERENCE_KEY);
   return PREFERENCES.find((value) => value === raw) ?? "auto";
 }
@@ -27,7 +33,23 @@ export function preferenceFor(surface: Surface, view: "terminal" | "structured")
   return surface === defaultSurface(view) ? "auto" : surface;
 }
 
-/** A denied write leaves the choice standing until the page reloads. */
+/** Listen for this browser's surface choice changing, in this tab or another. */
+export function subscribeSurfacePreference(listener: () => void): () => void {
+  listeners.add(listener);
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== null && event.key !== SURFACE_PREFERENCE_KEY) return;
+    pendingPreference = null;
+    listener();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    listeners.delete(listener);
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
+/** A denied write keeps the choice for this tab instead of failing the switch. */
 export function writeSurfacePreference(preference: SurfacePreference): void {
-  safeSetItem(SURFACE_PREFERENCE_KEY, preference);
+  pendingPreference = safeSetItem(SURFACE_PREFERENCE_KEY, preference) ? null : preference;
+  for (const listener of listeners) listener();
 }

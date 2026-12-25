@@ -771,6 +771,12 @@ pub async fn update_session_archive(
     }
     if archived {
         tracing::info!(target: "session.lifecycle", session = %id, kill_pane, "session archived");
+        let state = state.clone();
+        let id = id.clone();
+        let work = state.runtime.work.clone();
+        work.spawn("server.push_clear_session", async move {
+            crate::server::push::fire_clear_push(state, &format!("session-{}", id), &id).await;
+        });
     } else {
         tracing::info!(target: "session.lifecycle", session = %id, kill_pane, "session unarchived");
     }

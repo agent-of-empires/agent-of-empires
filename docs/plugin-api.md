@@ -1486,6 +1486,8 @@ The reply is `{ "seq", "push" }`, without `seq` for `"toast": false`, with `push
 
 A host before API 51 ignores `push` and only shows the message, so a plugin that can live with that does not have to raise its `api_version`. The same goes for `toast`, which a host before API 56 ignores.
 
+`ui.notify.clear` retracts a notification that an earlier `ui.notify` with the same `push.tag` showed on the user's devices, once the underlying item was handled. It takes a required `push: { "tag" }` (the same tag, 1 to 128 characters of `A-Z a-z 0-9 - _ . ~`) and an optional `session_id`; without `session_id` the clear targets every subscribed device, otherwise it still reaches all subscribers. The reply is `{ "push" }` with `"queued"` or `"rate_limited"`, sharing the same 10-in-10-minutes quota as `ui.notify` but counted on its own. It needs the `notifications` capability, is gated by CityHall mode, and is not sent to Apple endpoints, whose push service revokes subscriptions after silent deliveries. A host before API 75 does not implement `ui.notify.clear`.
+
 ### Opening a URL
 
 A worker with `browser_open` can call `ui.open_url` with `{ "url", "title"?, "session_id"? }`. The web dashboard shows a click-to-open toast titled `title` (default "Open link"), because a browser blocks a tab opened from an async push; clicking the toast opens `url`. The TUI's structured view opens it in the system browser at once, with no click. `url` is an `http`/`https` URL or a path on the dashboard's own origin; anything else is `invalid_params`. The reply is `{ "seq" }`. A page opens a link on the first click with the bridge method [`openUrl`](#page-bridge) instead.
