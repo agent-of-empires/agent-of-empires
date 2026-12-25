@@ -1294,7 +1294,7 @@ impl SessionService {
         };
         // An unreadable global config also fails the runtime reload, so the store below can't
         // open: refuse a prompt that would start a host worker before trying.
-        if !sandboxed && (needs_resume || !state.acp_supervisor.has_unstopped_worker(&worker_id)) {
+        if !sandboxed && (needs_resume || !state.acp_supervisor.has_reachable_worker(&worker_id)) {
             if let Some(refused @ PromptTouch::SandboxConfigUnreadable) =
                 sandbox_prompt_refusal(false)
             {
@@ -1434,7 +1434,7 @@ impl SessionService {
                     refused = Some(outcome);
                     anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
                 }
-                if check_launch && !supervisor.has_unstopped_worker(&row.id) {
+                if check_launch && !supervisor.has_reachable_worker(&row.id) {
                     refused = sandbox_prompt_refusal(row.is_sandboxed());
                     if refused.is_some() {
                         anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
@@ -8702,12 +8702,13 @@ blocked_markers = ["reached the concurrent session limit"]
             "superseded",
             "sandbox_required",
             "sandbox_required_idle",
+            "sandbox_required_socketless_idle",
             "sandbox_unreadable",
             "sandbox_unreadable_idle",
         ] {
-            let config = match reason.trim_end_matches("_idle") {
-                "sandbox_required" => "[sandbox]\nrequired = true\n",
-                "sandbox_unreadable" => "not toml",
+            let config = match reason {
+                r if r.starts_with("sandbox_required") => "[sandbox]\nrequired = true\n",
+                r if r.starts_with("sandbox_unreadable") => "not toml",
                 _ => "",
             };
             let mut visible = Instance::new("prompt-wake", "/tmp/aoe-prompt-wake");
@@ -8718,6 +8719,14 @@ blocked_markers = ["reached the concurrent session limit"]
                 // Not stopped, but no worker runs, so a prompt would start one.
                 visible.idle_dormant_since = None;
                 visible.status = crate::session::Status::Idle;
+            }
+            if reason == "sandbox_required_socketless_idle" {
+                // Its process runs on, but without a socket nothing can take the prompt.
+                crate::acp::supervisor::test_support::save_agent_record(
+                    &visible.id,
+                    "claude",
+                    false,
+                );
             }
             let mut persisted = visible.clone();
             match reason {
@@ -8772,7 +8781,7 @@ blocked_markers = ["reached the concurrent session limit"]
                 )),
                 "ignored" => assert!(matches!(outcome, PromptTouch::Ignored)),
                 "no_revive" => assert!(matches!(outcome, PromptTouch::RevivalRefused)),
-                "sandbox_required" | "sandbox_required_idle" => {
+                r if r.starts_with("sandbox_required") => {
                     assert!(matches!(outcome, PromptTouch::SandboxRequired), "{reason}")
                 }
                 "sandbox_unreadable" | "sandbox_unreadable_idle" => {

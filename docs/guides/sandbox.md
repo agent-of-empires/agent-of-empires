@@ -79,7 +79,7 @@ With `required` on in the global `config.toml`, the Daemon refuses to create or 
 
 Only `required` itself is read for this, so a mistake elsewhere in `config.toml` does not block host sessions. A `config.toml` that cannot be parsed, or a `required` that is not `true` or `false`, refuses them, since it may hold the requirement.
 
-An existing host session can still be read and deleted, but not started or restarted, and edits that restart it are refused: attaching a project that moves it, or a rename or profile move of one in Structured view. One that is already running keeps running until it stops, including across a Daemon restart, unless an AoE update can no longer connect to its worker. CityHall mode only creates host sessions, so it cannot create any while `required` is on.
+An existing host session can still be read and deleted, but not started or restarted, and edits that restart it are refused: attaching a project that moves it, or a rename or profile move of one in Structured view. One that is already running keeps running until it stops, including across a Daemon restart, unless the Daemon can no longer reach its worker: its socket is gone, or an AoE update changed how they connect. CityHall mode only creates host sessions, so it cannot create any while `required` is on.
 
 This covers sessions started through AoE. It does not restrict someone who can edit the config or run an agent directly, and host hooks and host terminals still run on the host.
 

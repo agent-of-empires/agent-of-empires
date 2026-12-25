@@ -806,6 +806,26 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Whether the session's worker runs and no stop of it has begun. Covers a runner that a
     /// previous Daemon left, or one still starting or being attached, even with its socket gone.
     pub fn has_unstopped_worker(&self, session_id: &str) -> bool {
+        self.worker_not_stopping(
+            session_id,
+            crate::process::worker_registry::is_record_executing,
+        )
+    }
+
+    /// Whether a prompt reaches the session's worker without launching another: one this
+    /// Daemon runs, or a runner it can attach to, which needs its socket and current protocol.
+    pub fn has_reachable_worker(&self, session_id: &str) -> bool {
+        use crate::process::worker_registry;
+        self.worker_not_stopping(session_id, |record| {
+            worker_registry::is_record_live(record) && worker_registry::is_runner_current(record)
+        })
+    }
+
+    fn worker_not_stopping(
+        &self,
+        session_id: &str,
+        recorded: impl FnOnce(&crate::process::worker_registry::WorkerRecord) -> bool,
+    ) -> bool {
         use crate::process::worker_registry;
         if worker_registry::stop_requested(session_id) {
             return false;
@@ -816,7 +836,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             WorkerPhase::Absent | WorkerPhase::Resuming => worker_registry::load(session_id)
                 .ok()
                 .flatten()
-                .is_some_and(|record| worker_registry::is_record_executing(&record)),
+                .is_some_and(|record| recorded(&record)),
             WorkerPhase::Stopping => false,
         }
     }
