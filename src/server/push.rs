@@ -525,24 +525,6 @@ impl SubscriptionStore {
         rev > self.saved_mutation_revision.load(Ordering::SeqCst)
     }
 
-    /// Alias kept for callers/tests that phrase the check differently.
-    #[cfg(test)]
-    pub fn endpoint_has_unsaved_changes(&self, endpoint: &str) -> bool {
-        self.has_unsaved_changes_for(endpoint)
-    }
-    #[cfg(test)]
-    pub fn is_unsaved(&self, endpoint: &str) -> bool {
-        self.has_unsaved_changes_for(endpoint)
-    }
-    #[cfg(test)]
-    pub fn pending_for(&self, endpoint: &str) -> bool {
-        self.has_unsaved_changes_for(endpoint)
-    }
-    #[cfg(test)]
-    pub fn has_pending_changes(&self, endpoint: &str) -> bool {
-        self.has_unsaved_changes_for(endpoint)
-    }
-
     fn mark_dirty(&self, endpoints: &[String]) {
         if endpoints.is_empty() {
             return;
