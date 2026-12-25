@@ -15,10 +15,23 @@ impl HomeView {
 
     pub fn apply_plugin_ui_updates(&mut self) -> bool {
         let changed = self.plugin_ui.apply_pending();
+        let mut invoke_changed = false;
+        if let Some(result) = self.plugin_ui.poll_invoke() {
+            invoke_changed = true;
+            match result {
+                Ok(()) => {}
+                Err(crate::acp::client::HttpError::Transport) => {
+                    self.flash_status("The plugin command could not be run");
+                }
+                Err(error) => {
+                    self.flash_status(format!("command failed: {error}"));
+                }
+            }
+        }
         if changed {
             self.refresh_projection_presentation();
         }
-        changed
+        changed || invoke_changed
     }
 
     /// Request a system-health sample in the background while either health

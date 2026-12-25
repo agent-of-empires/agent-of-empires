@@ -4869,6 +4869,9 @@ impl HomeView {
         crate::tui::telemetry::report_feature_use(
             crate::telemetry::feature_use::FeatureUse::CommandPalette,
         );
+        // Preserve the session selected when the palette opened so a later feed
+        // update cannot retarget a plugin command.
+        self.command_palette_target_session = self.selected_session.clone();
         let mut entries: Vec<PaletteCommand> = builtin_commands(self.strict_hotkeys);
 
         // Quit lives in the registry but is excluded from `builtin_commands` (no palette
@@ -5006,10 +5009,11 @@ impl HomeView {
                 title,
                 group: PaletteGroup::Actions,
                 keywords: vec!["plugin"],
-                hotkey: command.keybinds.first().cloned().unwrap_or_default(),
+                // Home cannot execute plugin keybinds yet, so do not advertise
+                // them as TUI hotkeys.
+                hotkey: String::new(),
                 payload: PaletteAction::PluginCommand {
                     fqid: command.fqid.clone(),
-                    title: command.title.clone(),
                 },
             });
         }
@@ -5097,26 +5101,36 @@ impl HomeView {
                 None
             }
             PaletteAction::PluginCommand { fqid, .. } => {
-                self.run_plugin_command(&fqid, update_info)
+                self.run_plugin_command(&fqid)
             }
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
         }
     }
 
-    fn run_plugin_command(
-        &mut self,
-        fqid: &str,
-        _update_info: Option<&crate::update::UpdateInfo>,
-    ) -> Option<Action> {
-        let Some(session_id) = self.selected_session.clone() else {
+    fn run_plugin_command(&mut self, fqid: &str) -> Option<Action> {
+        let session_id = self
+            .command_palette_target_session
+            .clone()
+            .or_else(|| self.selected_session.clone());
+        let Some(session_id) = session_id else {
             self.info_dialog = Some(InfoDialog::new(
                 "Select a session first",
                 "Plugin commands run in the selected session. Select a session, then run the command again.",
             ));
             return None;
         };
-        if !self.plugin_ui.invoke_command(fqid, &session_id) {
-            self.flash_status("The plugin command could not be run");
+        if self.get_instance(&session_id).is_some_and(|inst| inst.is_trashed()) {
+            self.flash_status("Plugin commands cannot run in a trashed session");
+            return None;
+        }
+        match self.plugin_ui.invoke_command(fqid, &session_id) {
+            Ok(()) => {}
+            Err(crate::acp::client::HttpError::Transport) => {
+                self.flash_status("The plugin command could not be run");
+            }
+            Err(error) => {
+                self.flash_status(format!("command failed: {error}"));
+            }
         }
         None
     }

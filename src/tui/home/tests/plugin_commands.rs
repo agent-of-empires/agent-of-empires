@@ -44,7 +44,6 @@ fn the_palette_lists_actionless_plugin_commands() {
     }
     let screen = render_home_to_string(&mut env.view, 120, 30);
     assert!(screen.contains("Open desks"), "{screen}");
-    assert!(screen.contains("Ctrl+G"), "{screen}");
 }
 
 #[test]
