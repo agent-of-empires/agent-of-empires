@@ -749,12 +749,12 @@ impl SubscriptionStore {
         self.pending_persist.store(true, Ordering::SeqCst);
         // Own the guard in a blocking task so a cancelled caller cannot release it mid-write.
         let serialized = self.persist_lock.clone().lock_owned().await;
+        // Snapshot how far mutations have progressed before reading the rows, so a mutation that
+        // lands after this point is never counted as saved by this write.
+        let snapshot_mutation = self.mutation_counter.load(Ordering::SeqCst);
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
         let path = self.path.clone();
-        // Snapshot how far mutations have progressed so a successful write only clears changes
-        // that were actually included in it.
-        let snapshot_mutation = self.mutation_counter.load(Ordering::SeqCst);
         // Mark a new dirty revision and set the flag while holding the lock. A later writer
         // that acquires the lock after this one releases bumps the revision again, so this
         // write only clears the flag if no newer revision was marked in the meantime.
@@ -2072,6 +2072,20 @@ pub async fn subscribe(
             return Err(StatusCode::UNAUTHORIZED.into_response());
         }
     }
+    // Preserve the registration id of an unchanged retry so re-registering a durable binding
+    // does not mint a new identity and invalidate notification action buttons already sent.
+    let registration = match push.store.get(&body.endpoint).await {
+        Some(existing)
+            if existing.owner_token_hash == auth.0
+                && existing.login_session == login_session
+                && existing.p256dh == body.keys.p256dh
+                && existing.auth == body.keys.auth
+                && !existing.registration.is_empty() =>
+        {
+            existing.registration
+        }
+        _ => new_registration_id(),
+    };
     let sub = Subscription {
         endpoint: body.endpoint,
         p256dh: body.keys.p256dh,
@@ -2082,7 +2096,7 @@ pub async fn subscribe(
         generation: 0,
         origin,
         login_session,
-        registration: new_registration_id(),
+        registration,
         client: Some(client),
     };
     push.store
@@ -3086,8 +3100,10 @@ mod tests {
             .await
             .unwrap();
 
-        // Block the persist lock so device A's save stays in flight.
-        let store_lock = push.store.hold_persist_for_test().await;
+        // Fail device A's write so it is the one saving (and ends unsaved) while device B is
+        // not involved. A directory at the temp path makes the write fail after A's mutation is
+        // installed in memory.
+        std::fs::create_dir(dir.path().join("push.subscriptions.json.tmp")).unwrap();
         let push2 = push.clone();
         let session2 = session.clone();
         let handle = tokio::spawn(async move {
@@ -3096,10 +3112,23 @@ mod tests {
                 .upsert(subscription("https://p/a", Some(&session2)))
                 .await
         });
-        // Let the spawned save reach the blocked persist.
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("A's save should finish")
+            .expect("A's save task should not panic");
+        assert!(result.is_err(), "A's save should fail");
+        let _ = std::fs::remove_dir(dir.path().join("push.subscriptions.json.tmp"));
+
+        // Device A is unsaved because its write failed.
+        let status_a = subscription_status(
+            &push,
+            "https://p/a",
+            Some([0u8; 32]),
+            Some(&session),
+            &login,
+        )
+        .await;
+        assert_eq!(status_a["session_bound"], false);
 
         // Device B is not the one saving, so it must still report as saved/bound.
         let status_b = subscription_status(
@@ -3112,8 +3141,6 @@ mod tests {
         .await;
         assert_eq!(status_b["session_bound"], true);
 
-        drop(store_lock);
-        handle.await.unwrap().unwrap();
         let _ = dir;
     }
 
