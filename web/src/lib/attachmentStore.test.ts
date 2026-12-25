@@ -19,9 +19,9 @@ describe("attachmentStore", () => {
     await saveAttachments("s-rev", att("OLD"), [100, "a"]);
     await saveAttachments("s-rev", att("NEWER"), [200, "a"]);
     await clearAttachments("s-rev", [150, "a"]);
-    expect(await loadAttachments("s-rev")).toEqual(att("NEWER"));
+    expect((await loadAttachments("s-rev"))?.attachments).toEqual(att("NEWER"));
     await clearAttachments("s-rev", [250, "a"]);
-    expect(await loadAttachments("s-rev")).toEqual([]);
+    expect((await loadAttachments("s-rev"))?.attachments).toEqual([]);
     expect(await loadState("s-rev")).toEqual({ rev: [250, "a"], saved: false });
     // A save issued before the clear arrives late: its own transaction sees the tombstone.
     await saveAttachments("s-rev", att("LATE"), [220, "b"]);
@@ -29,7 +29,7 @@ describe("attachmentStore", () => {
     await saveAttachments("s-rev", att("AFTER"), [300, "a"]);
     expect(await loadState("s-rev")).toEqual({ rev: [300, "a"], saved: true });
     await deleteAttachmentsUpTo("s-rev", [300, "a"]);
-    expect(await loadAttachments("s-rev")).toBeUndefined();
+    expect((await loadAttachments("s-rev"))?.attachments).toBeUndefined();
   });
 
   it("issues revisions from the shared wall clock, not a clock that stops during sleep", () => {
@@ -46,22 +46,22 @@ describe("attachmentStore", () => {
   it("a bounded delete frees a record unless a newer revision replaced it", async () => {
     await saveAttachments("s-up", att("OLD"), [100, "a"]);
     await deleteAttachmentsUpTo("s-up", [150, "a"]);
-    expect(await loadAttachments("s-up")).toBeUndefined();
+    expect((await loadAttachments("s-up"))?.attachments).toBeUndefined();
     await saveAttachments("s-up", att("NEWER"), [300, "b"]);
     await deleteAttachmentsUpTo("s-up", [150, "a"]);
-    expect(await loadAttachments("s-up")).toEqual(att("NEWER"));
+    expect((await loadAttachments("s-up"))?.attachments).toEqual(att("NEWER"));
   });
 
   it("breaks equal clocks by tab id, so exactly one side is newer", async () => {
     await saveAttachments("s-tie", att("FROM-B"), [100, "b"]);
     await clearAttachments("s-tie", [100, "a"]);
-    expect(await loadAttachments("s-tie")).toEqual(att("FROM-B"));
+    expect((await loadAttachments("s-tie"))?.attachments).toEqual(att("FROM-B"));
     await clearAttachments("s-tie", [100, "b"]);
     expect(await loadState("s-tie")).toEqual({ rev: [100, "b"], saved: false });
     await saveAttachments("s-tie", att("FROM-A"), [100, "a"]);
     expect(await loadState("s-tie")).toEqual({ rev: [100, "b"], saved: false });
     await saveAttachments("s-tie", att("FROM-B2"), [100, "c"]);
     await saveAttachments("s-tie", att("LATE-B"), [100, "b"]);
-    expect(await loadAttachments("s-tie")).toEqual(att("FROM-B2"));
+    expect((await loadAttachments("s-tie"))?.attachments).toEqual(att("FROM-B2"));
   });
 });

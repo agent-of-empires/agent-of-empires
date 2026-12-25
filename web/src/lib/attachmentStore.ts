@@ -81,9 +81,9 @@ interface StoredDraft {
   attachments: readonly PromptAttachmentInput[];
 }
 
-export async function loadAttachments(sessionId: string): Promise<unknown> {
-  const record = await run<StoredDraft | undefined>("readonly", (s) => s.get(sessionId));
-  return record?.attachments;
+/** The stored files with the revision they were read at, from one snapshot. */
+export async function loadAttachments(sessionId: string): Promise<{ rev: Revision; attachments: unknown } | undefined> {
+  return run<StoredDraft | undefined>("readonly", (s) => s.get(sessionId));
 }
 
 /** The newest state in the store: its revision, and whether it is a draft or a clear (tombstone). */
@@ -145,13 +145,19 @@ export async function saveAttachments(
   });
 }
 
+/** Files stored at a revision other than `onlyAt`, which a clear limited to `onlyAt` must leave. */
+function heldElsewhere(current: StoredDraft | undefined, onlyAt: Revision | undefined): boolean {
+  return !!onlyAt && !!current && current.attachments.length > 0 && compareRevisions(current.rev, onlyAt) !== 0;
+}
+
 /** Records a clear as a tombstone with its revision, unless a newer revision is already there. The
  *  revision is what lets a late older save from any tab see, inside its own transaction, that the
  *  draft was cleared after it was issued. */
-export async function clearAttachments(sessionId: string, rev: Revision): Promise<void> {
+export async function clearAttachments(sessionId: string, rev: Revision, onlyAt?: Revision): Promise<boolean> {
   const tombstone: StoredDraft = { rev, attachments: [] };
-  await mutate(sessionId, (store, current) => {
+  return mutate(sessionId, (store, current) => {
     if (current && compareRevisions(current.rev, rev) > 0) return false;
+    if (heldElsewhere(current, onlyAt)) return false;
     store.put(tombstone, sessionId);
     return true;
   });
@@ -163,9 +169,10 @@ export async function deleteAttachmentsUpTo(
   sessionId: string,
   upTo: Revision,
   keep: () => boolean = () => false,
-): Promise<void> {
-  await mutate(sessionId, (store, current) => {
-    if ((current && compareRevisions(current.rev, upTo) > 0) || keep()) return false;
+  onlyAt?: Revision,
+): Promise<boolean> {
+  return mutate(sessionId, (store, current) => {
+    if ((current && compareRevisions(current.rev, upTo) > 0) || keep() || heldElsewhere(current, onlyAt)) return false;
     store.delete(sessionId);
     return true;
   });

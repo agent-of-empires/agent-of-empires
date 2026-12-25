@@ -22,6 +22,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
     retryRejectedPrompt: async () => {},
     pendingAttachments: [],
     setPendingAttachments: () => {},
+    clearSentAttachments: () => Promise.resolve(false),
     forceEndTurn: async () => {},
     cancelSubagent: () => {},
     lastActivityRef: { current: 0 },

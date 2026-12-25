@@ -21,6 +21,7 @@ import {
 import { type PromptSendOutcome, useAcpSession } from "../../hooks/useAcpSession";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
+  clearSentAttachments as clearStoredSentAttachments,
   clearSentDraft,
   exclusiveRestore,
   getDraftAttachments,
@@ -90,6 +91,7 @@ export interface AcpContext {
   /** Staged for the next send; owned here so assistant-ui's `onNew` can send them. */
   pendingAttachments: PromptAttachmentInput[];
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
+  clearSentAttachments: () => Promise<boolean>;
   forceEndTurn: () => Promise<void>;
   cancelSubagent: (childId: string) => Promise<void>;
   lastActivityRef: Session["lastActivityRef"];
@@ -154,6 +156,12 @@ function usePendingAttachments(sessionId: string) {
     },
     [sessionId],
   );
+  // Resets this tab's box; storage only loses the files if they are still this tab's.
+  const clearSentAttachments = useCallback(() => {
+    pendingAttachmentsRef.current = [];
+    setState([]);
+    return hydratedRef.current ? clearStoredSentAttachments(sessionId) : Promise.resolve(false);
+  }, [sessionId]);
   useEffect(() => {
     let cancelled = false;
     void exclusiveRestore(sessionId, async () => {
@@ -184,7 +192,7 @@ function usePendingAttachments(sessionId: string) {
       cancelled = true;
     };
   }, [sessionId]);
-  return { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, hydratedRef };
+  return { pendingAttachments, setPendingAttachments, clearSentAttachments, pendingAttachmentsRef, hydratedRef };
 }
 
 export function AcpRuntime({
@@ -198,7 +206,7 @@ export function AcpRuntime({
 }: Props) {
   const acp = useAcpSession(sessionId, acpWorkerState, archivedAt, snoozedUntil, queuedCount);
   const agentProfile = useAgentProfile();
-  const { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, hydratedRef } =
+  const { pendingAttachments, setPendingAttachments, clearSentAttachments, pendingAttachmentsRef, hydratedRef } =
     usePendingAttachments(sessionId);
   const onCancel = useCancelEscalation(
     sessionId,
@@ -383,7 +391,7 @@ export function AcpRuntime({
       }
       // Clear drafts before awaiting: an unmount mid-send must not rehydrate what was sent.
       clearSentDraft(sessionId);
-      setPendingAttachments([]);
+      void clearSentAttachments();
       await sendPrompt(text, attachments);
     },
     onCancel,
@@ -411,6 +419,7 @@ export function AcpRuntime({
         stopTurn: () => void onCancel(),
         pendingAttachments,
         setPendingAttachments,
+        clearSentAttachments,
         forceEndTurn: acp.forceEndTurn,
         cancelSubagent: acp.cancelSubagent,
         lastActivityRef: acp.lastActivityRef,
