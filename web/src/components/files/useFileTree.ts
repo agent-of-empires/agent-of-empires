@@ -54,7 +54,17 @@ export function useFileTree(sessionId: string) {
       const at = Date.now();
       void listSessionDir(sessionId, path).then((listing) => {
         if (requests.current.get(path) !== seq) return;
-        setFolders((prev) => new Map(prev).set(path, listing ? { ...listing, at } : "error"));
+        // A full listing proves which subfolders are gone, so their cached listings must not feed the filter.
+        const gone = (dir: string) =>
+          !!listing &&
+          !listing.truncated &&
+          (path === "" ? dir !== "" : dir.startsWith(`${path}/`)) &&
+          !listing.entries.some((e) => e.kind === "dir" && isWithin(joinPath(path, e.name), dir));
+        for (const dir of [...requests.current.keys()]) if (gone(dir)) requests.current.delete(dir);
+        setFolders((prev) => {
+          const next = new Map([...prev].filter(([dir]) => !gone(dir)));
+          return next.set(path, listing ? { ...listing, at } : "error");
+        });
       });
     },
     [sessionId],
@@ -141,7 +151,10 @@ export function useFileTree(sessionId: string) {
   useEffect(() => {
     const trees = mountedTrees.get(sessionId) ?? new Set();
     mountedTrees.set(sessionId, trees.add(updates));
-    return () => void trees.delete(updates);
+    return () => {
+      trees.delete(updates);
+      if (!trees.size) mountedTrees.delete(sessionId);
+    };
   }, [sessionId]);
   const everywhere = useCallback(
     (apply: (tree: TreeUpdates) => void) => {

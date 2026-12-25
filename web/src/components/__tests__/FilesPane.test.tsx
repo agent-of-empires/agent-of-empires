@@ -259,6 +259,27 @@ describe("FilesPane", () => {
     expect(screen.getByText("No matching files")).toBeTruthy();
   });
 
+  it("drops a closed subfolder's cached files once its parent lists it gone", async () => {
+    const tree: Record<string, api.DirEntry[]> = {
+      "": [{ name: "src", kind: "dir" }],
+      src: [{ name: "lib", kind: "dir" }],
+      "src/lib": [{ name: "x.ts", kind: "file" }],
+    };
+    vi.mocked(api.listSessionDir).mockImplementation(async (_id, path) => listing(tree[path] ?? []));
+    render(<FilesPane sessionId="s17" onOpenFile={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    fireEvent.click(await screen.findByRole("button", { name: "lib" }));
+    await screen.findByRole("button", { name: "x.ts" });
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+
+    // The agent moves `src/lib` away; reopening `src` lists it without `lib`.
+    tree.src = [];
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "lib" })).toBeNull());
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "x.ts" } });
+    expect(await screen.findByText("No matching files")).toBeTruthy();
+  });
+
   it("focuses the row App names once it is listed, or the filter when it is gone", async () => {
     const onFocused = vi.fn();
     const { rerender } = render(
