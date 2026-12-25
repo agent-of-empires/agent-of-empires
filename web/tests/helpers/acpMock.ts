@@ -153,7 +153,6 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   const sessionId = opts.sessionId ?? "sess-1";
   const title = opts.title ?? "acp-mock";
   const agent = opts.agent ?? "fake-agent";
-  const sessionFields: Record<string, unknown> = { ...opts.sessionFields };
   const sessionFieldPatch: Record<string, unknown> = {};
 
   let seq = 0;
@@ -289,7 +288,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
         : {}),
       ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
       agent_profile: profileFor(agent),
-      ...sessionFields,
+      ...opts.sessionFields,
       ...sessionFieldPatch,
     };
     return r.fulfill({
