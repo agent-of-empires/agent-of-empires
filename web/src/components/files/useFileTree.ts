@@ -46,6 +46,14 @@ export function useFileTree(sessionId: string) {
   const requests = useRef(new Map<string, number>());
   const lastRequest = useRef(0);
 
+  const saveExpanded = useCallback(
+    (next: Set<string>) => {
+      expandedBySession.set(sessionId, next);
+      setExpanded(next);
+    },
+    [sessionId],
+  );
+
   // Sets state only once the listing arrives; a folder with no entry yet reads as loading.
   const fetchFolder = useCallback(
     (path: string) => {
@@ -61,13 +69,16 @@ export function useFileTree(sessionId: string) {
           (path === "" ? dir !== "" : dir.startsWith(`${path}/`)) &&
           !listing.entries.some((e) => e.kind === "dir" && isWithin(joinPath(path, e.name), dir));
         for (const dir of [...requests.current.keys()]) if (gone(dir)) requests.current.delete(dir);
+        // Like a delete through the tree: a folder recreated later comes back closed.
+        const open = openNow();
+        if ([...open].some(gone)) saveExpanded(new Set([...open].filter((dir) => !gone(dir))));
         setFolders((prev) => {
           const next = new Map([...prev].filter(([dir]) => !gone(dir)));
           return next.set(path, listing ? { ...listing, at } : "error");
         });
       });
     },
-    [sessionId],
+    [sessionId, openNow, saveExpanded],
   );
 
   const load = useCallback(
@@ -93,14 +104,6 @@ export function useFileTree(sessionId: string) {
   useEffect(() => {
     for (const path of ["", ...(expandedBySession.get(sessionId) ?? [])]) fetchFolder(path);
   }, [fetchFolder, sessionId]);
-
-  const saveExpanded = useCallback(
-    (next: Set<string>) => {
-      expandedBySession.set(sessionId, next);
-      setExpanded(next);
-    },
-    [sessionId],
-  );
 
   // Opening reloads, so a folder the agent changed while it was closed is current; old rows stay until then.
   const setOpen = useCallback(

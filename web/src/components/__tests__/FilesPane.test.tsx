@@ -278,6 +278,13 @@ describe("FilesPane", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "lib" })).toBeNull());
     fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "x.ts" } });
     expect(await screen.findByText("No matching files")).toBeTruthy();
+
+    // Recreated later, it comes back closed rather than open on a listing nobody requests.
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "" } });
+    tree.src = [{ name: "lib", kind: "dir" }];
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    expect((await screen.findByRole("button", { name: "lib" })).getAttribute("aria-expanded")).toBe("false");
   });
 
   it("focuses the row App names once it is listed, or the filter when it is gone", async () => {
