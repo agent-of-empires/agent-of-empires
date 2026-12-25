@@ -1012,6 +1012,13 @@
       "components": ["web/src/components/TokenEntryPage.tsx", "web/src/lib/token.ts"]
     },
     {
+      "id": "auth.lock-screen-keyboard",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/lock-screen-keyboard.spec.ts"],
+      "components": ["web/src/components/LockScreen.tsx", "web/src/components/Dialog.tsx"]
+    },
+    {
       "id": "auth.token-stale-401",
       "kind": "vitest",
       "risk": "medium",
