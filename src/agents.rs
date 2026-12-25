@@ -426,9 +426,6 @@ pub enum PaneDetection {
     HookOnly,
     /// `detect_status` reads no pane; a plugin report alone owns status.
     NativeOnly,
-    /// A bundled pane detector left core; a plugin report or a matching rule must
-    /// decide the screen, since an undecided screen cannot rule out a dialog.
-    Retired,
 }
 
 /// The native argv a managed conversation may carry. Backend rules in
@@ -1098,18 +1095,6 @@ static AGENTS: &[AgentDef<'static>] = &[
         ),
         display_name: "Qwen Code",
         ..agent("qwen", "qwen", "npm install -g @qwen-code/qwen-code")
-    },
-    AgentDef {
-        aliases: &["agy"],
-        yolo: Some(YoloMode::CliFlag("--dangerously-skip-permissions")),
-        detect_status: status_detection::detect_antigravity_status,
-        pane_detection: PaneDetection::Manifest,
-        display_name: "Antigravity CLI",
-        ..agent(
-            "antigravity",
-            "agy",
-            "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        )
     },
     AgentDef {
         oneshot_flag: Some("-p"),
