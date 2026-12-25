@@ -5,13 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use super::{is_resumable, query_flushed, AppState, ResumeOutcome};
 use crate::acp::supervisor::{
-    command_override_for_spawn, BroadcastSink, ResumeKind, ResumeReservationOutcome, SpawnRequest,
-    Supervisor, SupervisorError,
+    command_override_for_spawn, BroadcastSink, ResumeKind, ResumeReservation,
+    ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError,
 };
 use crate::process::worker_registry;
+use crate::server::acp_sandbox::LaunchExclusion;
 use crate::server::sandbox_login::LaunchOrigin;
 use crate::server::session_service::SessionService;
 use crate::session::Instance;
@@ -353,11 +355,16 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         in_flight_turn || target.agent_turn_open,
     );
     requeue_interrupted_monitor(&state, &id).await;
-    let req = match build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
-        .await
+    let req = match prepare_launch(
+        &state.session_service,
+        &target,
+        LaunchOrigin::Unattended,
+        &reservation,
+    )
+    .await
     {
         Ok(req) => req,
-        Err(PrepFailure::Reported) => return ResumeOutcome::SpawnFinished,
+        Err(PrepFailure::Reported | PrepFailure::Cancelled) => return ResumeOutcome::SpawnFinished,
         Err(PrepFailure::Raced) => return ResumeOutcome::Retry,
     };
     let agent = req.agent.clone();
@@ -455,6 +462,26 @@ enum PrepFailure {
     Reported,
     /// The row changed under the tick; the next tick re-evaluates it.
     Raced,
+    /// A stop cancelled the launch.
+    Cancelled,
+}
+
+/// Builds the request of an admitted launch. A failed or cancelled one settles its lease at
+/// once, because a purge waits for that while it holds the launch guards.
+async fn prepare_launch(
+    service: &Arc<SessionService>,
+    target: &ResumeTarget,
+    origin: LaunchOrigin,
+    reservation: &ResumeReservation,
+) -> Result<SpawnRequest, PrepFailure> {
+    let prepared = build_spawn_request(service, target, origin, reservation.cancellation()).await;
+    if prepared.is_err() {
+        service
+            .acp_supervisor
+            .reap_failed_launch(reservation.lease())
+            .await;
+    }
+    prepared
 }
 
 /// Builds a fresh-spawn request; on sandbox failure publishes a startup error and returns `Err`.
@@ -463,12 +490,16 @@ async fn build_spawn_request(
     service: &Arc<SessionService>,
     target: &ResumeTarget,
     origin: LaunchOrigin,
+    cancelled: &CancellationToken,
 ) -> Result<SpawnRequest, PrepFailure> {
     let state = service.native_state().map_err(|_| PrepFailure::Raced)?;
-    let exclusion =
-        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &target.id, false)
-            .await
-            .map_err(|_| PrepFailure::Raced)?;
+    let exclusion = tokio::select! {
+        biased;
+        () = cancelled.cancelled() => return Err(PrepFailure::Cancelled),
+        exclusion = LaunchExclusion::acquire(state.clone(), &target.id, false) => {
+            exclusion.map_err(|_| PrepFailure::Raced)?
+        }
+    };
     let supervisor = &service.acp_supervisor;
 
     // Re-read under the session lock, for two reasons. A worktree rename holds
@@ -710,7 +741,7 @@ pub(crate) async fn trigger_resume_observing(
                     .acp_supervisor
                     .synthesize_stopped_for_orphan(&target.id, "orphaned_at_restart");
             }
-            let Ok(req) = build_spawn_request(&service, &target, origin).await else {
+            let Ok(req) = prepare_launch(&service, &target, origin, &reservation).await else {
                 return;
             };
             let agent = req.agent.clone();
@@ -806,9 +837,14 @@ mod tests {
         // The snapshot predates a worktree rename (#2260).
         let mut target = ResumeTarget::from_instance(&moved);
         target.project_path = "/tmp/aoe-2260-before-rename".to_string();
-        let req = build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
-            .await
-            .unwrap();
+        let req = build_spawn_request(
+            &state.session_service,
+            &target,
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(req.cwd, PathBuf::from("/tmp/aoe-2260-after-rename"));
         assert_eq!(req.effort.as_deref(), Some("high"));
 
@@ -816,6 +852,7 @@ mod tests {
             &state.session_service,
             &ResumeTarget::from_instance(&unpinned),
             LaunchOrigin::Unattended,
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -833,9 +870,14 @@ mod tests {
             .find(|i| i.id == "sess-moved")
             .expect("fixture")
             .agent_model = Some("claude-opus-5".to_string());
-        let req = build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
-            .await
-            .unwrap();
+        let req = build_spawn_request(
+            &state.session_service,
+            &target,
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(req.model.as_deref(), Some("claude-opus-5"));
     }
 
@@ -864,6 +906,7 @@ mod tests {
                 &state.session_service,
                 &ResumeTarget::from_instance(&inst),
                 LaunchOrigin::Unattended,
+                &CancellationToken::new(),
             )
             .await
             .unwrap();
@@ -888,9 +931,14 @@ mod tests {
         // The target snapshot carries no workspace; the request must read the live row.
         let mut target = ResumeTarget::from_instance(&ws);
         target.project_path = "/tmp/aoe-ws-resume-stale".to_string();
-        let req = build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
-            .await
-            .unwrap();
+        let req = build_spawn_request(
+            &state.session_service,
+            &target,
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         crate::server::test_support::assert_carries_workspace(
             req.workspace_info.as_ref(),
             &ws,
@@ -941,10 +989,14 @@ mod tests {
             let instances = state.instances.read().await;
             ResumeTarget::from_instance(&instances[0])
         };
-        let request =
-            build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
-                .await
-                .unwrap();
+        let request = build_spawn_request(
+            &state.session_service,
+            &target,
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             request
