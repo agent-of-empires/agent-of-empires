@@ -493,11 +493,11 @@ async fn build_spawn_request(
     cancelled: &CancellationToken,
 ) -> Result<SpawnRequest, PrepFailure> {
     let state = service.native_state().map_err(|_| PrepFailure::Raced)?;
-    let exclusion = cancelled
-        .run_until_cancelled(LaunchExclusion::acquire(state.clone(), &target.id, false))
-        .await
-        .ok_or(PrepFailure::Cancelled)?
-        .map_err(|_| PrepFailure::Raced)?;
+    let exclusion =
+        LaunchExclusion::acquire_cancellable(state.clone(), &target.id, false, cancelled)
+            .await
+            .ok_or(PrepFailure::Cancelled)?
+            .map_err(|_| PrepFailure::Raced)?;
     let supervisor = &service.acp_supervisor;
 
     // Re-read under the session lock, for two reasons. A worktree rename holds
@@ -574,6 +574,8 @@ async fn build_spawn_request(
     .await
     {
         Ok(info) => info,
+        // A stop that won during preparation is a cancellation, whatever the preparation returned.
+        Err(_) if cancelled.is_cancelled() => return Err(PrepFailure::Cancelled),
         Err(e) => {
             if let Some(blocked) = e.downcast_ref::<crate::session::SandboxLoginRequired>() {
                 tracing::warn!(target: "acp.supervisor", session = %target.id, "resume launch held: {blocked}");
