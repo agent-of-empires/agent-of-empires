@@ -399,6 +399,16 @@ fn required_version(row: &ResolvedAcpAgent) -> Option<(semver::Version, Option<&
     }
 }
 
+/// Whether the plugin's declared minimum may be for a program its arguments pick, as in
+/// `npx <package>`, and not for the command itself.
+fn args_may_pick_adapter(row: &ResolvedAcpAgent) -> bool {
+    !row.spec.args.is_empty()
+        && row.proxy.as_ref().is_some_and(|proxy| {
+            let bundled_args = proxy.bundled.as_ref().map(|bundled| &bundled.args);
+            proxy.adapter.is_some() && bundled_args != Some(&row.spec.args)
+        })
+}
+
 /// The version aoe installs for `adapter`, unknown for a `prebuilt` copy of aoe's.
 fn pinned_version(
     adapter: &crate::acp::adapters::AdapterRef,
@@ -470,6 +480,16 @@ fn version_verdict(
             install_command: None,
         });
         return (issue, notes);
+    }
+
+    if args_may_pick_adapter(row) {
+        if command_present {
+            notes.push(format!(
+                "`{} --version` may not be the adapter's version, because the plugin passes it arguments; only a session's handshake checks >={min}",
+                row.spec.command
+            ));
+        }
+        return (None, notes);
     }
 
     let reason = match probe {
@@ -683,12 +703,15 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
         let command_present = command_present(spec);
-        let probe =
-            if command_present && spec.adapter_ref().is_none() && required_version(row).is_some() {
-                Some(crate::acp::version_probe::probe_binary_version(&spec.command).await)
-            } else {
-                None
-            };
+        let probed = command_present
+            && spec.adapter_ref().is_none()
+            && required_version(row).is_some()
+            && !args_may_pick_adapter(row);
+        let probe = if probed {
+            Some(crate::acp::version_probe::probe_binary_version(&spec.command).await)
+        } else {
+            None
+        };
         let (version_issue, notes) =
             version_verdict(row, command_present, prebuilt, probe.as_ref());
         agent_entries.push(AgentDoctorEntry {
@@ -1591,6 +1614,17 @@ mod tests {
         assert!(!refused.reason.contains("fall back"), "{refused:?}");
         let unknown = version_verdict(&tool("wraptool", min("2.0.0")), true, false, weird.as_ref());
         assert!(unknown.0.is_none() && unknown.1.len() == 1, "{unknown:?}");
+        let mut launcher = tool("npx", min("2.0.0"));
+        launcher.spec.args = vec!["@acme/acme-acp".into()];
+        for version in ["1.0.0", "9.0.0"] {
+            let (issue, notes) = version_verdict(&launcher, true, false, ver(version).as_ref());
+            assert!(issue.is_none() && notes.len() == 1, "{issue:?} {notes:?}");
+        }
+        let mut takeover = tool("opencode", min("2.0.0"));
+        takeover.spec.args = opencode.spec.args.clone();
+        takeover.proxy.as_mut().unwrap().bundled = Some(opencode.spec.clone());
+        let judged = version_verdict(&takeover, true, false, ver("1.0.0").as_ref());
+        assert!(judged.0.is_some() && judged.1.is_empty(), "{judged:?}");
         for row in [&tool("claude-agent-acp", min("99.0.0")), base] {
             let (issue, notes) = version_verdict(row, true, true, None);
             assert!(issue.is_none() && notes.len() == 1, "{issue:?} {notes:?}");
