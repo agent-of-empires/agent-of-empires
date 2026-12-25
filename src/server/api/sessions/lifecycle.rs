@@ -769,7 +769,7 @@ pub async fn update_session_archive(
         tracing::warn!(target: "http.api.sessions", session = %id, %error, "archive commit failed");
         return persist_failed_response();
     }
-        if archived {
+    if archived {
         tracing::info!(target: "session.lifecycle", session = %id, kill_pane, "session archived");
         let state = state.clone();
         let id = id.clone();

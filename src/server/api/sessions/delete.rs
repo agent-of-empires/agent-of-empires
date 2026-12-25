@@ -1027,7 +1027,7 @@ pub async fn delete_session(
                 .into_response();
             }
         };
-                if matches!(outcome, PurgeOutcome::Deleted { .. }) {
+        if matches!(outcome, PurgeOutcome::Deleted { .. }) {
             let state = state.clone();
             let id = id.clone();
             let work = state.runtime.work.clone();
