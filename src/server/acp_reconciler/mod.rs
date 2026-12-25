@@ -1559,6 +1559,7 @@ mod tests {
     #[serial_test::serial]
     async fn a_purge_cancels_a_resume_that_waits_for_its_guards() {
         use crate::daemon::{DeleteSessionBody, PurgeOutcome};
+        use crate::server::api::sessions::purge_session_artifacts;
 
         let id = "s-purge-guards";
         let (_home, state, _project) = test_state(id);
@@ -1567,6 +1568,9 @@ mod tests {
         crate::tmux::tool_retirement::initialize(&app_dir).unwrap();
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         let row = state.instances.read().await[0].clone();
+        let _diag = crate::test_diag::on_panic("a purge that meets a waiting resume", || {
+            format!("events: {:?}", state.acp_event_store.replay_from(id, 0))
+        });
         let _guard = state.instance_lock(id).await.lock_owned().await;
         let tick = tokio::spawn({
             let state = Arc::clone(&state);
@@ -1578,17 +1582,10 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        let outcome = crate::server::api::sessions::purge_session_artifacts(
-            &state,
-            id,
-            row,
-            &DeleteSessionBody::default(),
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let body = DeleteSessionBody::default();
+        let outcome = purge_session_artifacts(&state, id, row, &body, None, None, None)
+            .await
+            .unwrap();
 
         let PurgeOutcome::Deleted { cleanup_errors, .. } = outcome else {
             panic!("the purge kept the session");

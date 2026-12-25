@@ -493,20 +493,17 @@ async fn build_spawn_request(
     cancelled: &CancellationToken,
 ) -> Result<SpawnRequest, PrepFailure> {
     let state = service.native_state().map_err(|_| PrepFailure::Raced)?;
-    let exclusion = tokio::select! {
-        biased;
-        () = cancelled.cancelled() => return Err(PrepFailure::Cancelled),
-        exclusion = LaunchExclusion::acquire(state.clone(), &target.id, false) => {
-            exclusion.map_err(|_| PrepFailure::Raced)?
-        }
-    };
+    let exclusion = cancelled
+        .run_until_cancelled(LaunchExclusion::acquire(state.clone(), &target.id, false))
+        .await
+        .ok_or(PrepFailure::Cancelled)?
+        .map_err(|_| PrepFailure::Raced)?;
     let supervisor = &service.acp_supervisor;
 
     // Re-read under the session lock, for two reasons. A worktree rename holds
     // it across the move, so a snapshotted path could be stale (#2260); and the
     // persisted selectors can be re-picked after the tick snapshotted
-    // this target, which the handshake then re-asserts at the agent. Released
-    // before ensure_container, which takes the same lock.
+    // this target, which the handshake then re-asserts at the agent.
     let (
         cwd,
         seed_history_replay,
@@ -593,7 +590,8 @@ async fn build_spawn_request(
             }
             let message = format!("sandbox container ensure failed: {e}");
             tracing::warn!(target: "acp.supervisor", session = %target.id, "reconciler container ensure failed: {message}");
-            let published = crate::server::api::publish_startup_error_with_cause_if_current(
+            // The failed start gave the guards up, so this waits for them again.
+            let publish = crate::server::api::publish_startup_error_with_cause_if_current(
                 &state,
                 &target.id,
                 &target.source_profile,
@@ -601,8 +599,11 @@ async fn build_spawn_request(
                 message,
                 crate::session::SandboxLoginUnsupported::cause_of(&e),
                 target.scheduled_wake,
-            )
-            .await;
+            );
+            let published = cancelled
+                .run_until_cancelled(publish)
+                .await
+                .ok_or(PrepFailure::Cancelled)?;
             return Err(if published {
                 PrepFailure::Reported
             } else {
