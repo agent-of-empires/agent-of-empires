@@ -1535,6 +1535,91 @@ source = "gh:acme/widget"
         assert!(report.failures.is_empty(), "{:?}", report.failures);
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_second_plugin_from_a_seen_repo_is_fetched_not_refused() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        // A local bare repo stands in for gh:acme/widget, so the test never touches the network.
+        let base = tempfile::tempdir().unwrap();
+        let work = base.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let run_git = crate::git::test_support::run_git;
+        run_git(&work, &["init", "-q", "-b", "main"]);
+        run_git(&work, &["config", "user.email", "t@t.test"]);
+        run_git(&work, &["config", "user.name", "Test"]);
+        std::fs::write(
+            work.join("aoe-plugin.toml"),
+            "id = \"acme.one\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
+        )
+        .unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-q", "-m", "first"]);
+        let sha1 = run_git(&work, &["rev-parse", "HEAD"]).trim().to_string();
+        let bare = base.path().join("acme").join("widget.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        run_git(
+            base.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                work.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(
+            work.join("aoe-plugin.toml"),
+            "id = \"acme.two\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
+        )
+        .unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-q", "-m", "second"]);
+        let sha2 = run_git(&work, &["rev-parse", "HEAD"]).trim().to_string();
+        run_git(&work, &["push", "-q", bare.to_str().unwrap(), "main"]);
+
+        let clone_base = format!("file://{}", base.path().display());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("AOE_GITHUB_CLONE_BASE", clone_base.as_str()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ])
+        .and_unset(&["AOE_FEATURED_INDEX_PATH"]);
+
+        let first_source = format!("gh:acme/widget@{}", sha1);
+        let second_source = format!("gh:acme/widget@{}", sha2);
+        let bundle = CityHallBundle {
+            schema_version: PLUGINS_SCHEMA_VERSION,
+            plugins: vec![
+                BundlePlugin {
+                    source: first_source.clone(),
+                },
+                BundlePlugin {
+                    source: second_source.clone(),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut report = ApplyReport::default();
+        apply_plugins(
+            &bundle.plugins,
+            PluginApproval::Publisher,
+            &mut report,
+            &crate::plugin::install::OperationLog::Inherit,
+        )
+        .await;
+        assert!(
+            report.plugins_installed.contains(&"acme.one".to_string()),
+            "{:?}",
+            report
+        );
+        assert!(
+            report.plugins_installed.contains(&"acme.two".to_string()),
+            "{:?}",
+            report
+        );
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+    }
+
     #[test]
     #[serial_test::serial]
     fn an_exact_eligible_installation_wins_over_a_different_pin() {
