@@ -466,8 +466,8 @@ enum PrepFailure {
     Cancelled,
 }
 
-/// Builds the request of an admitted launch. A failed or cancelled one settles its lease at
-/// once, because a purge waits for that while it holds the launch guards.
+/// Builds the request of an admitted launch. A failed or cancelled one starts to settle its
+/// lease right away, because a purge waits for that while it holds the launch guards.
 async fn prepare_launch(
     service: &Arc<SessionService>,
     target: &ResumeTarget,
