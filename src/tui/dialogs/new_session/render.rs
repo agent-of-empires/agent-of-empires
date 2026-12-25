@@ -543,8 +543,15 @@ impl NewSessionDialog {
 
         // Hints/errors (last chunk)
         let hint_chunk = ci;
-        if self.confirm_create_dir.is_some() {
-            let selected = self.confirm_create_dir.unwrap_or(false);
+        let confirm = match (self.confirm_create_dir, self.confirm_host_fork) {
+            (Some(selected), _) => Some(("⚠ Path does not exist. Create? ", selected)),
+            (None, Some(selected)) => Some((
+                "⚠ Your default is a sandbox. Run this fork on the host? ",
+                selected,
+            )),
+            (None, None) => None,
+        };
+        if let Some((question, selected)) = confirm {
             let yes_style = if selected {
                 Style::default().fg(theme.accent).bold()
             } else {
@@ -555,10 +562,7 @@ impl NewSessionDialog {
             } else {
                 Style::default().fg(theme.dimmed)
             };
-            let prompt = Span::styled(
-                "⚠ Path does not exist. Create? ",
-                Style::default().fg(theme.error),
-            );
+            let prompt = Span::styled(question, Style::default().fg(theme.error));
             let yes = Span::styled("[y]es", yes_style);
             let no = Span::styled("[N]o", no_style);
             let row = chunks[hint_chunk];

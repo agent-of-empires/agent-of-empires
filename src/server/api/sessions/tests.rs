@@ -5075,7 +5075,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::CONFLICT);
     assert_refusal_body(refusal, "fork_unsupported").await;
-    let seed = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
+    let (seed, _) = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
         .await
         .unwrap();
     assert_eq!(

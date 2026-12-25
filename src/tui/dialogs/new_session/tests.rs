@@ -1208,7 +1208,7 @@ fn structured_fork_stays_structured_despite_terminal_default() {
 
 #[test]
 #[serial_test::serial]
-fn structured_fork_keeps_the_sandbox_off_across_path_edits() {
+fn structured_fork_asks_before_it_leaves_a_default_sandbox() {
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());
     config_with_sandbox_env(None);
@@ -1227,6 +1227,25 @@ fn structured_fork_keeps_the_sandbox_off_across_path_edits() {
     dialog.path = Input::new(repo.path().to_string_lossy().to_string());
     dialog.handle_key(key(KeyCode::Tab));
     assert!(!dialog.sandbox_enabled, "after a path edit");
+    dialog.more_options = true;
+    assert_eq!(dialog.field_indices().sandbox, FieldIndices::ABSENT);
+
+    dialog.set_structured_capable(true);
+    for answer in [KeyCode::Esc, KeyCode::Char('n'), KeyCode::Enter] {
+        dialog.handle_key(key(KeyCode::Enter));
+        assert_eq!(dialog.confirm_host_fork, Some(false), "{answer:?}");
+        assert!(matches!(
+            dialog.handle_key(key(answer)),
+            DialogResult::Continue
+        ));
+        assert_eq!(dialog.confirm_host_fork, None, "{answer:?}");
+    }
+    dialog.handle_key(key(KeyCode::Enter));
+    let data = submitted(dialog.handle_key(key(KeyCode::Char('y'))));
+    assert!(!data.sandbox);
+
+    dialog.fork_leaves_sandbox = false;
+    submitted(dialog.handle_key(key(KeyCode::Enter)));
 }
 
 /// A structured fork whose agent cannot run structured here is refused, not sent
