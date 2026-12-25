@@ -3341,6 +3341,25 @@ mod tests {
         assert!(crate::session::Config::load().unwrap().plugins.is_empty());
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cityhall_cached_plugins_are_returned_when_the_refresh_fails() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let cache = crate::session::cityhall_bundle::cache_path().unwrap();
+        let source = "gh:acme/widget@0123456789abcdef0123456789abcdef01234567";
+        let body = format!("schema_version = 3\n[[plugins]]\nsource = \"{source}\"\n");
+        crate::session::cityhall_bundle::write_owner_only(&cache, &body).unwrap();
+
+        // Service is down, so the fetch fails and the cached bundle's plugins are returned.
+        let down = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let down_url = format!("http://{}/bundle", down.local_addr().unwrap());
+        drop(down);
+        let _env = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, down_url)]);
+        let plugins = apply_cityhall_bundle(None).await.unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].source, source);
+    }
+
     #[test]
     fn daemon_probe_only_marks_missing_process_as_stale() {
         let cases = [

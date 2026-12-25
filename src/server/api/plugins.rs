@@ -2702,7 +2702,6 @@ mod tests {
             schema_version: 3,
             plugins: vec![crate::session::cityhall_bundle::BundlePlugin {
                 source: source.clone(),
-                fingerprint: None,
             }],
             ..Default::default()
         };

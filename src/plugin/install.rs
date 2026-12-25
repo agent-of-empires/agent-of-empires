@@ -1257,8 +1257,6 @@ pub enum BundleInstallApproval {
     /// The configured publisher path: approve without a prompt, but only a candidate the featured
     /// index verifies or that is pinned to a full commit sha.
     Publisher,
-    /// Candidate-bound consent from a preview, identified by its fingerprint.
-    Fingerprint(String),
     /// Interactive import without a preview: approve only a candidate that needs no approval.
     Interactive,
 }
@@ -1268,15 +1266,6 @@ fn approve_bundle_candidate(
     approval: &BundleInstallApproval,
 ) -> Result<()> {
     match approval {
-        BundleInstallApproval::Fingerprint(expected) => {
-            if &prepared.fingerprint != expected {
-                bail!(
-                    "the plugin at {} changed since it was shown; review it again before installing",
-                    prepared.persisted_source
-                );
-            }
-            Ok(())
-        }
         BundleInstallApproval::Publisher => {
             if prepared.featured_verified || pinned_to_commit(&prepared.fetched) {
                 Ok(())
@@ -3573,28 +3562,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("needs approval"), "{error:#}");
-
-        let consent = preview_install(&input, false).await.unwrap();
-        let error = install_bundle_plugin(
-            &input,
-            BundleInstallApproval::Fingerprint("sha256:wrong".into()),
-            false,
-            OperationLog::Inherit,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("changed since it was shown"),
-            "{error:#}"
-        );
-        install_bundle_plugin(
-            &input,
-            BundleInstallApproval::Fingerprint(consent.fingerprint),
-            false,
-            OperationLog::Inherit,
-        )
-        .await
-        .unwrap();
     }
 
     #[test]

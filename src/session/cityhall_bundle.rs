@@ -114,12 +114,6 @@ impl std::fmt::Debug for BundleMcpServer {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BundlePlugin {
     pub source: String,
-    /// Fingerprint from `POST /api/plugins/install/preview`, bound to this exact candidate.
-    /// Interactive import needs it when the candidate requires approval; the publisher path
-    /// ignores it. To approve without a fingerprint, run `aoe plugin install <source>` first:
-    /// it asks for consent, and the bundle then reports the plugin as preserved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fingerprint: Option<String>,
 }
 
 /// Who approves a bundle's plugin candidates.
@@ -128,9 +122,8 @@ pub enum PluginApproval {
     /// The configured publisher path (`AOE_CITYHALL_BUNDLE_URL` at startup): the installer
     /// approves unattended only a featured-verified or full-commit-pinned candidate.
     Publisher,
-    /// Interactive import: no automatic approval. A candidate that needs approval must carry
-    /// the fingerprint from a preview in its bundle entry, or be installed first with
-    /// `aoe plugin install <source>`.
+    /// Interactive import: no automatic approval. A candidate that needs approval must be
+    /// installed first with `aoe plugin install <source>`.
     Interactive,
 }
 
@@ -397,7 +390,7 @@ pub async fn apply_plugins(
             continue;
         }
         // A candidate decision is obtained through the standard operator approval flow, not from the
-        // imported document: an interactive import never auto-approves from a carried fingerprint.
+        // imported document.
         let install_approval = match approval {
             PluginApproval::Publisher => crate::plugin::install::BundleInstallApproval::Publisher,
             PluginApproval::Interactive => {
@@ -660,7 +653,6 @@ fn export_plugins() -> Result<Vec<BundlePlugin>> {
             }
             Some(BundlePlugin {
                 source: source.to_string(),
-                fingerprint: None,
             })
         })
         .collect())
@@ -1345,7 +1337,6 @@ source = "gh:acme/widget"
             bundle.plugins,
             vec![BundlePlugin {
                 source: "gh:acme/widget".into(),
-                fingerprint: None,
             }]
         );
         assert!(bundle.check_version().is_ok());
@@ -1380,13 +1371,9 @@ source = "gh:acme/widget"
         let bundle = CityHallBundle {
             schema_version: PLUGINS_SCHEMA_VERSION,
             plugins: vec![
-                BundlePlugin {
-                    source: "".into(),
-                    fingerprint: None,
-                },
+                BundlePlugin { source: "".into() },
                 BundlePlugin {
                     source: "/some/local/path".into(),
-                    fingerprint: None,
                 },
             ],
             settings: json!({"acp": {"max_concurrent_workers": 7}}),
@@ -1454,7 +1441,6 @@ source = "gh:acme/widget"
             bundle.plugins,
             vec![BundlePlugin {
                 source: pinned.into(),
-                fingerprint: None,
             }],
             "only an enabled, granted, eligible gh: source round-trips"
         );
@@ -1519,6 +1505,36 @@ source = "gh:acme/widget"
         assert!(report.failures.is_empty(), "{:?}", report.failures);
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_exported_bundle_with_two_ids_from_one_repo_preserves_both() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let first = "gh:acme/widget@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let second = "gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        fixture_plugin("acme.one", &widget_manifest("acme.one"), first, true, true);
+        fixture_plugin("acme.two", &widget_manifest("acme.two"), second, true, true);
+
+        let bundle = export().unwrap();
+        assert_eq!(bundle.plugins.len(), 2, "{:?}", bundle.plugins);
+
+        let parsed = CityHallBundle::from_toml(&bundle.to_toml().unwrap()).unwrap();
+        let mut report = apply_base(&parsed).unwrap();
+        apply_plugins(
+            &parsed.plugins,
+            PluginApproval::Publisher,
+            &mut report,
+            &crate::plugin::install::OperationLog::Inherit,
+        )
+        .await;
+        assert!(
+            report.plugins_installed.is_empty(),
+            "{:?}",
+            report.plugins_installed
+        );
+        assert_eq!(report.preserved.len(), 2, "{:?}", report.preserved);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+    }
+
     #[test]
     #[serial_test::serial]
     fn an_exact_eligible_installation_wins_over_a_different_pin() {
@@ -1545,6 +1561,40 @@ source = "gh:acme/widget"
     }
 
     #[test]
+    fn same_source_and_same_reference_cover_their_cases() {
+        let cases = [
+            (
+                "gh:Acme/Widget@0123456789ABCDEF0123456789ABCDEF01234567",
+                "gh:acme/widget@0123456789abcdef0123456789abcdef01234567",
+                true,
+            ),
+            ("gh:acme/widget@v1.0.0", "gh:acme/widget@v1.0.0", true),
+            ("gh:acme/widget@v1.0.0", "gh:acme/widget@V1.0.0", false),
+            ("gh:acme/widget", "gh:acme/widget@abc", false),
+            ("gh:acme/widget@abc", "gh:acme/widget", false),
+            ("gh:acme/a", "gh:acme/b", false),
+            ("not-a-source", "not-a-source", true),
+            ("not-a-source", "other", false),
+        ];
+        for (a, b, expected) in cases {
+            assert_eq!(same_source(a, b), expected, "{a} vs {b}");
+        }
+        // same_reference directly
+        assert!(same_reference(None, None));
+        assert!(!same_reference(Some("abc"), None));
+        assert!(same_reference(
+            Some("0123456789abcdef0123456789abcdef01234567"),
+            Some("0123456789ABCDEF0123456789ABCDEF01234567")
+        ));
+        assert!(!same_reference(
+            Some("0123456789abcdef0123456789abcdef01234567"),
+            Some("0123456789abcdef0123456789abcdef01234568")
+        ));
+        assert!(same_reference(Some("v1.0.0"), Some("v1.0.0")));
+        assert!(!same_reference(Some("v1.0.0"), Some("v1.0.1")));
+    }
+
+    #[test]
     #[serial_test::serial]
     fn an_ineligible_installation_is_not_preserved() {
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1562,55 +1612,72 @@ source = "gh:acme/widget"
     #[tokio::test]
     #[serial_test::serial]
     async fn a_changed_pin_reports_an_update_failure_without_fetching() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let installed = "gh:acme/widget@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let wanted = "gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let path = super::super::config::config_path().unwrap();
-        let config = format!("[plugins.\"acme.widget\"]\nsource = \"{installed}\"\n");
-        std::fs::write(&path, &config).unwrap();
-        let dir = crate::plugin::plugins_dir().unwrap().join("acme.widget");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("aoe-plugin.toml"),
-            "id = \"acme.widget\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
-        )
-        .unwrap();
+        let cases = [
+            (PluginApproval::Publisher, "apply the bundle again", false),
+            (
+                PluginApproval::Interactive,
+                "aoe plugin install gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                true,
+            ),
+        ];
+        for (approval, expected, interactive) in cases {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let installed = "gh:acme/widget@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let wanted = "gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let path = super::super::config::config_path().unwrap();
+            let config = format!("[plugins.\"acme.widget\"]\nsource = \"{installed}\"\n");
+            std::fs::write(&path, &config).unwrap();
+            let dir = crate::plugin::plugins_dir().unwrap().join("acme.widget");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("aoe-plugin.toml"),
+                "id = \"acme.widget\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
+            )
+            .unwrap();
 
-        let bundle = CityHallBundle {
-            schema_version: PLUGINS_SCHEMA_VERSION,
-            plugins: vec![BundlePlugin {
-                source: wanted.into(),
-                fingerprint: None,
-            }],
-            ..Default::default()
-        };
-        let mut report = apply_base(&bundle).unwrap();
-        apply_plugins(
-            &bundle.plugins,
-            PluginApproval::Publisher,
-            &mut report,
-            &crate::plugin::install::OperationLog::Inherit,
-        )
-        .await;
-        assert!(report.preserved.is_empty(), "{:?}", report.preserved);
-        assert!(report.plugins_installed.is_empty());
-        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
-        assert!(
-            report.failures[0].contains("aoe plugin uninstall acme.widget")
-                && report.failures[0].contains("apply the bundle again"),
-            "{:?}",
-            report.failures
-        );
-        assert!(
-            !report.failures[0].contains("aoe plugin update"),
-            "{:?}",
-            report.failures
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            config,
-            "the installed plugin stays unchanged"
-        );
+            let bundle = CityHallBundle {
+                schema_version: PLUGINS_SCHEMA_VERSION,
+                plugins: vec![BundlePlugin {
+                    source: wanted.into(),
+                }],
+                ..Default::default()
+            };
+            let mut report = apply_base(&bundle).unwrap();
+            apply_plugins(
+                &bundle.plugins,
+                approval,
+                &mut report,
+                &crate::plugin::install::OperationLog::Inherit,
+            )
+            .await;
+            assert!(report.preserved.is_empty(), "{:?}", report.preserved);
+            assert!(report.plugins_installed.is_empty());
+            assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+            assert!(
+                report.failures[0].contains("aoe plugin uninstall acme.widget")
+                    && report.failures[0].contains(expected),
+                "{:?}",
+                report.failures
+            );
+            if interactive {
+                assert!(
+                    report.failures[0].contains("aoe plugin install"),
+                    "{:?}",
+                    report.failures
+                );
+            } else {
+                assert!(
+                    !report.failures[0].contains("aoe plugin update"),
+                    "{:?}",
+                    report.failures
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                config,
+                "the installed plugin stays unchanged"
+            );
+        }
     }
 
     #[test]
