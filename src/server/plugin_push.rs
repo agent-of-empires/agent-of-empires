@@ -78,6 +78,9 @@ fn tap_url(url: &str, seq: i64) -> String {
 /// The push body for one device. Apple opens a plugin link itself; every other case keeps the worker's path.
 fn body(sub: &Subscription, message: &Message) -> serde_json::Value {
     let payload = &message.payload;
+    if payload.kind.as_deref() == Some("clear") {
+        return serde_json::to_value(message).expect("a message serializes");
+    }
     let declarative =
         crate::server::push::is_apple_endpoint(&sub.endpoint) && payload.url.contains("?link=");
     if !declarative {
@@ -181,6 +184,50 @@ async fn messages(
     request: &PhonePush,
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
+    if request.clear {
+        return clear_messages(push, request, seq).await;
+    }
+    notify_messages(state, push, request, seq).await
+}
+
+/// Build the retraction messages for a clear request: all subscribers, Apple excluded.
+async fn clear_messages(
+    push: &PushState,
+    request: &PhonePush,
+    seq: i64,
+) -> Vec<(Subscription, Message)> {
+    let session_id = request.session_id.clone().unwrap_or_default();
+    let subs = push.store.snapshot().await;
+    subs.into_iter()
+        .filter(crate::server::push::accepts_silent_push)
+        .map(|sub| {
+            let payload = PushPayload {
+                kind: Some("clear".to_string()),
+                title: String::new(),
+                body: String::new(),
+                url: String::new(),
+                tag: request.tag.clone(),
+                session_id: session_id.clone(),
+            };
+            (
+                sub,
+                Message {
+                    payload,
+                    seq,
+                    toast: request.toast,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Build the notification messages for an ordinary push request.
+async fn notify_messages(
+    state: &AppState,
+    push: &PushState,
+    request: &PhonePush,
+    seq: i64,
+) -> Vec<(Subscription, Message)> {
     let dashboard = ("/".to_string(), String::new());
     let (path, session_id) = match &request.target {
         PushTarget::Page(path) => (path.clone(), String::new()),
@@ -207,10 +254,12 @@ async fn messages(
     };
     subs.into_iter()
         .filter_map(|sub| {
+            let url = build_push_url(&sub, &path)?;
             let payload = PushPayload {
+                kind: None,
                 title: title.clone(),
                 body: request.body.clone(),
-                url: build_push_url(&sub, &path)?,
+                url,
                 tag: request.tag.clone(),
                 session_id: session_id.clone(),
             };
@@ -232,6 +281,12 @@ async fn held_back(state: &AppState, request: &PhonePush) -> Option<&'static str
     // Every plugin view is refused here, also to a device that subscribed before the mode was on.
     if state.cityhall_mode {
         return Some("CityHall mode shows no plugins");
+    }
+    // Retractions of a previously shown alert must still go through, even when
+    // notifications are off, the session is hidden, or the plugin is muted, so
+    // the alert does not stay on the device.
+    if request.clear {
+        return None;
     }
     if !state.web_config.notifications_enabled {
         return Some("notifications are off");
@@ -434,6 +489,28 @@ mod tests {
         assert!(body(&sub("https://web.push.apple.com/Q"), &dashboard)
             .get("web_push")
             .is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_clear_reaches_every_non_apple_subscriber() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_guard, state, push, _) = daemon().await;
+        push.store
+            .upsert(sub("https://web.push.apple.com/Q"))
+            .await
+            .unwrap();
+        install(r#"["notifications"]"#);
+        let clear = PhonePush {
+            clear: true,
+            toast: false,
+            ..page()
+        };
+        let sent = messages(&state, &push, &clear, 7).await;
+        // The Apple endpoint is excluded from silent retracts.
+        assert_eq!(sent.len(), 1);
+        assert_ne!(sent[0].0.endpoint, "https://web.push.apple.com/Q");
+        assert_eq!(sent[0].1.payload.kind.as_deref(), Some("clear"));
     }
 
     #[test]

@@ -1158,7 +1158,17 @@ pub async fn spawn_consumer(state: std::sync::Arc<super::AppState>) {
                 _ = state.shutdown.cancelled() => return,
                 recv = rx.recv() => {
                     match recv {
-                        Ok(change) => handle_status_change(&mut dwell, change),
+                        Ok(change) => {
+                            if matches!(change.new, Status::Stopped | Status::Deleting) {
+                                let state = state.clone();
+                                let id = change.instance_id.clone();
+                                let work = state.runtime.work.clone();
+                                work.spawn("server.push_clear_session", async move {
+                                    fire_clear_push(state, &format!("session-{}", id), &id).await;
+                                });
+                            }
+                            handle_status_change(&mut dwell, change)
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!(target: "push", lagged = n, "push: consumer lagged, skipped events");
                             continue;
@@ -1421,6 +1431,10 @@ async fn fire_due_pushes(
             dwell.remove(&instance_id);
             continue;
         };
+        if instance.is_archived() {
+            dwell.remove(&instance_id);
+            continue;
+        }
         if !notification_matches_live_instance(event, instance) {
             // The row moved on before its change reached this consumer, such as a Retry's
             // Starting over an Error: the candidate stays pending so that change decides it.
@@ -1459,6 +1473,9 @@ async fn fire_due_pushes(
         };
         let path = format!("/session/{}", instance_id);
         let tag = format!("session-{}", instance_id);
+        // Comparable with clear seqs so a delayed clear cannot close a newer alert
+        // and a delayed status push cannot resurrect a cleared one.
+        let seq = crate::time::Timestamp::now().as_millis();
         let work = app_state.runtime.work.clone();
         let inner_work = work.clone();
         let app_state = app_state.clone();
@@ -1484,13 +1501,14 @@ async fn fire_due_pushes(
                 let permit_sem = semaphore.clone();
                 let client = client.clone();
                 let push = push.clone();
-                let payload_clone = super::push_send::PushPayload {
-                    title: title.clone(),
-                    body: body.clone(),
-                    url,
-                    tag: tag.clone(),
-                    session_id: instance_id.clone(),
-                };
+                let payload_clone = serde_json::json!({
+                    "title": title.clone(),
+                    "body": body.clone(),
+                    "url": url,
+                    "tag": tag.clone(),
+                    "session_id": instance_id.clone(),
+                    "seq": seq,
+                });
                 let login = app_state.login_manager.clone();
                 inner_work.spawn("server.push_send", async move {
                     let Ok(_permit) = permit_sem.acquire_owned().await else {
@@ -1588,6 +1606,7 @@ pub async fn fire_wake_fired_push(
         let push = push.clone();
         let permit_sem = push.send_semaphore.clone();
         let payload_clone = super::push_send::PushPayload {
+            kind: None,
             title: "Scheduled wakeup fired".to_string(),
             body: body.clone(),
             url,
@@ -1633,7 +1652,7 @@ struct SandboxLoginPush {
     title: &'static str,
     body: String,
     path: String,
-    tag: &'static str,
+    tag: String,
 }
 
 impl SandboxLoginPush {
@@ -1647,7 +1666,7 @@ impl SandboxLoginPush {
             title: "Sandbox login required",
             body: format!("Log in {tool} to continue: {name}"),
             path: format!("/session/{session_id}"),
-            tag: "sandbox-login",
+            tag: format!("session-{session_id}"),
         }
     }
 }
@@ -1703,10 +1722,11 @@ pub async fn fire_sandbox_login_push(
         let push = push.clone();
         let permit_sem = push.send_semaphore.clone();
         let payload = super::push_send::PushPayload {
+            kind: None,
             title: content.title.to_string(),
             body: content.body.clone(),
             url,
-            tag: content.tag.to_string(),
+            tag: content.tag.clone(),
             session_id: session_id.to_string(),
         };
         let login = state.login_manager.clone();
@@ -1799,6 +1819,49 @@ pub fn build_push_url(sub: &Subscription, path: &str) -> Option<String> {
         format!("/{}", path)
     };
     Some(format!("{origin}{path}"))
+}
+
+/// Send a clear (retract) push for `tag` to every non-Apple subscriber. `session_id`
+/// names the session the tag is about; an empty string targets every subscriber.
+/// Retractions reach every subscriber, not just the foreground device, so an alert
+/// shown on a phone while no dashboard was open is still withdrawn.
+pub async fn fire_clear_push(state: std::sync::Arc<super::AppState>, tag: &str, session_id: &str) {
+    let Some(push) = state.push.as_ref().cloned() else {
+        return;
+    };
+    if !state.push_enabled {
+        return;
+    }
+    // Retractions reach every subscriber, regardless of which device is foregrounded.
+    let subs = push.store.snapshot().await;
+    if subs.is_empty() {
+        return;
+    }
+    let client = match super::push_send::build_client() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let seq = crate::time::Timestamp::now().as_millis();
+    let tag = tag.to_string();
+    let session_id = session_id.to_string();
+    for sub in subs {
+        if !accepts_silent_push(&sub) {
+            continue;
+        }
+        let permit = push.send_semaphore.clone().acquire_owned().await;
+        let Ok(permit) = permit else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "kind": "clear",
+            "tag": tag,
+            "seq": seq,
+            "session_id": session_id,
+            "toast": false,
+        });
+        deliver(&push, &client, &sub, &payload, PUSH_TTL_SECS).await;
+        drop(permit);
+    }
 }
 
 /// Apple's push service (Safari and iOS home screen apps). WebKit revokes a subscription
@@ -2236,6 +2299,7 @@ pub async fn test(
         return Err(StatusCode::CONFLICT.into_response());
     };
     let payload = super::push_send::PushPayload {
+        kind: None,
         title: "Agent of Empires".to_string(),
         body: "Test notification. If you see this on your lock screen, push is working."
             .to_string(),
