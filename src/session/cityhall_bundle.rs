@@ -337,6 +337,17 @@ pub async fn apply_plugins(
     report: &mut ApplyReport,
     log: &crate::plugin::install::OperationLog,
 ) {
+    // Repositories that appear more than once in this bundle: a second plugin from the same
+    // repository may be a distinct plugin id installed from a different pin, so do not treat it
+    // as a changed pin of the first before its manifest id is known. Decide this from the whole
+    // bundle up front so the result does not depend on bundle order.
+    let mut repo_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for plugin in wanted {
+        if let Some(key) = repo_key_of(plugin.source.trim()) {
+            *repo_counts.entry(key).or_insert(0) += 1;
+        }
+    }
     // Repositories handled earlier in this run: a second plugin from the same repository may be
     // a distinct plugin id installed from a different pin, so do not treat it as a changed pin
     // of the first before its manifest id is known.
@@ -365,13 +376,12 @@ pub async fn apply_plugins(
                 continue;
             }
             InstalledPlugin::DifferentPin { id, installed } => {
-                // A plugin from the same repository handled earlier in this run may be a
-                // distinct id installed from a different pin; fetch to learn its id instead of
-                // refusing before it is known.
-                if repo_key
-                    .as_ref()
-                    .is_some_and(|key| seen_repos.contains(key))
-                {
+                // A bundle may carry two plugins from one repository at different pins, possibly
+                // in either order, or a repository already handled earlier in this run may be a
+                // distinct id; fetch to learn its id instead of refusing before it is known.
+                if repo_key.as_ref().is_some_and(|key| {
+                    seen_repos.contains(key) || repo_counts.get(key).copied().unwrap_or(0) > 1
+                }) {
                     false
                 } else {
                     report
@@ -1537,7 +1547,7 @@ source = "gh:acme/widget"
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_second_plugin_from_a_seen_repo_is_fetched_not_refused() {
+    async fn plugins_from_one_repo_install_in_either_bundle_order() {
         let _home = crate::session::test_support::isolate_app_dir();
         // A local bare repo stands in for gh:acme/widget, so the test never touches the network.
         let base = tempfile::tempdir().unwrap();
@@ -1587,37 +1597,39 @@ source = "gh:acme/widget"
 
         let first_source = format!("gh:acme/widget@{}", sha1);
         let second_source = format!("gh:acme/widget@{}", sha2);
-        let bundle = CityHallBundle {
-            schema_version: PLUGINS_SCHEMA_VERSION,
-            plugins: vec![
-                BundlePlugin {
-                    source: first_source.clone(),
-                },
-                BundlePlugin {
-                    source: second_source.clone(),
-                },
-            ],
-            ..Default::default()
-        };
-        let mut report = ApplyReport::default();
-        apply_plugins(
-            &bundle.plugins,
-            PluginApproval::Publisher,
-            &mut report,
-            &crate::plugin::install::OperationLog::Inherit,
-        )
-        .await;
-        assert!(
-            report.plugins_installed.contains(&"acme.one".to_string()),
-            "{:?}",
-            report
-        );
-        assert!(
-            report.plugins_installed.contains(&"acme.two".to_string()),
-            "{:?}",
-            report
-        );
-        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        for sources in [
+            vec![first_source.clone(), second_source.clone()],
+            vec![second_source.clone(), first_source.clone()],
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let bundle = CityHallBundle {
+                schema_version: PLUGINS_SCHEMA_VERSION,
+                plugins: sources
+                    .into_iter()
+                    .map(|source| BundlePlugin { source })
+                    .collect(),
+                ..Default::default()
+            };
+            let mut report = ApplyReport::default();
+            apply_plugins(
+                &bundle.plugins,
+                PluginApproval::Publisher,
+                &mut report,
+                &crate::plugin::install::OperationLog::Inherit,
+            )
+            .await;
+            assert!(
+                report.plugins_installed.contains(&"acme.one".to_string()),
+                "{:?}",
+                report
+            );
+            assert!(
+                report.plugins_installed.contains(&"acme.two".to_string()),
+                "{:?}",
+                report
+            );
+            assert!(report.failures.is_empty(), "{:?}", report.failures);
+        }
     }
 
     #[test]
