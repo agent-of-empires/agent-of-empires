@@ -259,14 +259,14 @@ pub enum AcpCommands {
 }
 
 #[tracing::instrument(target = "cli.acp", skip_all)]
-pub async fn run(command: AcpCommands) -> Result<()> {
+pub async fn run(profile: &str, command: AcpCommands) -> Result<()> {
     match command {
         AcpCommands::Doctor {
             json,
             fix,
             adapter,
             all_adapters,
-        } => doctor(json, fix, adapter, all_adapters).await,
+        } => doctor(profile, json, fix, adapter, all_adapters).await,
         AcpCommands::Agents => agents(),
         AcpCommands::LintStream {
             path,
@@ -425,11 +425,13 @@ fn pinned_version(
 }
 
 /// The version issue and handshake-only notes for `row`. `probe` is for a tool the user
-/// installs; a pinned copy is judged by its pin.
+/// installs; a pinned copy is judged by its pin. `configured_env` means a session gets
+/// variables from the config that the probe doesn't.
 fn version_verdict(
     row: &ResolvedAcpAgent,
     command_present: bool,
     prebuilt: bool,
+    configured_env: bool,
     probe: Option<&crate::acp::version_probe::ProbeStatus>,
 ) -> (Option<AgentVersionIssue>, Vec<String>) {
     use crate::acp::acp_client::ProxyFailurePolicy;
@@ -505,7 +507,12 @@ fn version_verdict(
                 ProbeStatus::Failed { message } => format!("version probe failed: {message}"),
                 _ => "version probe timed out".to_string(),
             };
-            if plugin.is_some() {
+            if configured_env {
+                notes.push(format!(
+                    "{why}, without the variables your config adds; only a session's handshake checks >={min}"
+                ));
+                None
+            } else if plugin.is_some() {
                 notes.push(format!("{why}; only a session's handshake checks >={min}"));
                 None
             } else {
@@ -681,7 +688,13 @@ pub(crate) async fn install_adapters(
     all_installed
 }
 
-async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool) -> Result<()> {
+async fn doctor(
+    profile: &str,
+    json: bool,
+    fix: bool,
+    adapter: Vec<String>,
+    all_adapters: bool,
+) -> Result<()> {
     let mut install_failed = false;
     let registry = AgentRegistry::with_defaults();
     let mut rows: Vec<&ResolvedAcpAgent> = registry.agents.values().collect();
@@ -699,6 +712,10 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
 
     let node_status = check_node();
     let prebuilt = crate::acp::adapters::prebuilt_dir().is_some();
+    let config = crate::session::config::profile_config::resolve_config_or_warn(
+        &crate::session::config::effective_profile(profile),
+    );
+    let configured_env = config.session.inherit_host_environment || !config.environment.is_empty();
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
@@ -712,8 +729,13 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
         } else {
             None
         };
-        let (version_issue, notes) =
-            version_verdict(row, command_present, prebuilt, probe.as_ref());
+        let (version_issue, notes) = version_verdict(
+            row,
+            command_present,
+            prebuilt,
+            configured_env,
+            probe.as_ref(),
+        );
         agent_entries.push(AgentDoctorEntry {
             lifecycle: registry_lifecycle(name),
             name: name.clone(),
@@ -1593,7 +1615,7 @@ mod tests {
             (opencode.clone(), weird.clone(), true),
         ];
         for (row, probe, has_issue) in cases {
-            let (issue, notes) = version_verdict(&row, true, false, probe.as_ref());
+            let (issue, notes) = version_verdict(&row, true, false, false, probe.as_ref());
             let label = format!("{} {:?} {probe:?}", row.spec.command, row.proxy);
             assert_eq!(issue.is_some(), has_issue, "{label}: {issue:?}");
             assert!(notes.is_empty(), "{label}: {notes:?}");
@@ -1602,22 +1624,37 @@ mod tests {
         let proxy = pinned.proxy.as_mut().unwrap();
         proxy.failure_policy = ProxyFailurePolicy::NeutralBoot;
         proxy.bundled = Some(base.spec.clone());
-        let issue = version_verdict(&pinned, true, false, ver("9.0.0").as_ref()).0;
+        let issue = version_verdict(&pinned, true, false, false, ver("9.0.0").as_ref()).0;
         let issue = issue.unwrap();
         for part in ["1.2.3", ">=2.0.0", "fall back to aoe's `claude-agent-acp`"] {
             assert!(issue.reason.contains(part), "{issue:?}");
         }
         assert!(issue.install_command.is_none());
-        let refused = version_verdict(&pinned, false, false, None).0.unwrap();
+        let refused = version_verdict(&pinned, false, false, false, None)
+            .0
+            .unwrap();
         assert!(!refused.reason.contains("fall back"), "{refused:?}");
         pinned.proxy.as_mut().unwrap().failure_policy = ProxyFailurePolicy::Refuse;
-        let refused = version_verdict(&pinned, true, false, None).0.unwrap();
+        let refused = version_verdict(&pinned, true, false, false, None)
+            .0
+            .unwrap();
         assert!(!refused.reason.contains("fall back"), "{refused:?}");
-        let unknown = version_verdict(&tool("wraptool", min("2.0.0")), true, false, weird.as_ref());
+        let unknown = version_verdict(
+            &tool("wraptool", min("2.0.0")),
+            true,
+            false,
+            false,
+            weird.as_ref(),
+        );
         assert!(unknown.0.is_none() && unknown.1.len() == 1, "{unknown:?}");
+        for (probe, has_issue) in [(weird.clone(), false), (ver("1.15.0"), true)] {
+            let (issue, notes) = version_verdict(opencode, true, false, true, probe.as_ref());
+            assert_eq!(issue.is_some(), has_issue, "{issue:?}");
+            assert_eq!(notes.is_empty(), has_issue, "{notes:?}");
+        }
         let mut launcher = tool("npx", min("2.0.0"));
         launcher.spec.args = vec!["@acme/acme-acp".into()];
-        let deferred = version_verdict(&launcher, true, false, ver("1.0.0").as_ref());
+        let deferred = version_verdict(&launcher, true, false, false, ver("1.0.0").as_ref());
         assert!(
             deferred.0.is_none() && deferred.1.len() == 1,
             "{deferred:?}"
@@ -1625,13 +1662,13 @@ mod tests {
         let mut takeover = tool("opencode", min("2.0.0"));
         takeover.spec.args = opencode.spec.args.clone();
         takeover.proxy.as_mut().unwrap().bundled = Some(opencode.spec.clone());
-        let judged = version_verdict(&takeover, true, false, ver("1.0.0").as_ref());
+        let judged = version_verdict(&takeover, true, false, false, ver("1.0.0").as_ref());
         assert!(judged.0.is_some() && judged.1.is_empty(), "{judged:?}");
         for row in [&tool("claude-agent-acp", min("99.0.0")), base] {
-            let (issue, notes) = version_verdict(row, true, true, None);
+            let (issue, notes) = version_verdict(row, true, true, false, None);
             assert!(issue.is_none() && notes.len() == 1, "{issue:?} {notes:?}");
         }
-        assert!(version_verdict(base, false, true, None).1.is_empty());
+        assert!(version_verdict(base, false, true, false, None).1.is_empty());
     }
 
     #[test]
