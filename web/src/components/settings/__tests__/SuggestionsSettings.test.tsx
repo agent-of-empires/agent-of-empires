@@ -109,13 +109,14 @@ function Harness({
   onOpenSuggestions: (dismissed: boolean) => void;
   presetFocus?: PresetFocus;
 }) {
-  const { snapshot, failed, reload } = useSuggestionsSnapshot();
+  const { snapshot, failed, reload, patchAutoStart } = useSuggestionsSnapshot();
   return (
     <SettingsFolds>
       <SuggestionsSettings
         snapshot={snapshot}
         failed={failed}
         reload={reload}
+        patchAutoStart={patchAutoStart}
         readOnly={readOnly}
         onOpenSuggestions={onOpenSuggestions}
         presetFocus={presetFocus}
@@ -393,11 +394,19 @@ describe("SuggestionsSettings", () => {
     const inFlight = screen.getByLabelText("Auto start in-flight limit per Project") as HTMLSelectElement;
     await waitFor(() => expect(inFlight.disabled).toBe(false));
     expect(retained.checked).toBe(true);
-    fireEvent.change(inFlight, { target: { value: "2" } });
+    // Back and reopen after the failed refresh keeps the saved retained value.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
+    const reopened = (await screen.findByLabelText(
+      "Count finished Sessions until archived or trashed",
+    )) as HTMLInputElement;
+    expect(reopened.checked).toBe(true);
+    fireEvent.change(screen.getByLabelText("Auto start in-flight limit per Project"), { target: { value: "2" } });
     await waitFor(() =>
       expect(api.putSuggestionAutoStart).toHaveBeenLastCalledWith("gh", "review-requested", true, 3, 2, true),
     );
   });
+
 
   it("a preset with no prompt uses the plugin's, and typing one replaces it", async () => {
     open({ presets: [{ ...PRESETS[0]!, preset: { ...PRESET, prompt: null } }, PRESETS[1]!] });

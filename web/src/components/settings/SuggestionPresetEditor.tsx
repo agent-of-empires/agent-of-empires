@@ -53,10 +53,24 @@ interface Props {
   onBack: () => void;
   /** The preset changed on the server; reload the snapshot. */
   onSaved: () => Promise<void>;
+  patchAutoStart?: (
+    providerId: string,
+    criterion: string,
+    autoStart: { cap: number; in_flight: number; retained: boolean } | null,
+  ) => void;
 }
 
 /** What Start uses for every suggestion of one kind: the New session dialog's rows, in its order. */
-export function SuggestionPresetEditor({ provider, source, entry, item, disabled, onBack, onSaved }: Props) {
+export function SuggestionPresetEditor({
+  provider,
+  source,
+  entry,
+  item,
+  disabled,
+  onBack,
+  onSaved,
+  patchAutoStart,
+}: Props) {
   const stored = entry?.preset;
   const [draft, setDraft] = useState<SuggestionPreset | null>(stored ?? null);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
@@ -232,6 +246,7 @@ export function SuggestionPresetEditor({ provider, source, entry, item, disabled
           yolo={stored?.yolo ?? draft.yolo}
           disabled={disabled}
           onChanged={onSaved}
+          patchAutoStart={patchAutoStart}
         />
       )}
       <div className="flex items-center gap-2">

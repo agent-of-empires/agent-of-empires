@@ -1048,6 +1048,7 @@ export function SettingsView({
             snapshot={suggestions.snapshot}
             failed={suggestions.failed}
             reload={suggestions.reload}
+            patchAutoStart={suggestions.patchAutoStart}
             readOnly={readOnly ?? false}
             onOpenSuggestions={onOpenSuggestions}
             presetFocus={presetFocus}

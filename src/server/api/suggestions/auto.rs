@@ -217,7 +217,7 @@ fn holds_slot(
     else {
         return false;
     };
-    if retained {
+    if retained && start.project_path.is_some() {
         return !instance.is_trashed() && !instance.is_archived();
     }
     if instance.is_trashed() || instance.is_archived() || instance.is_snoozed() {
@@ -968,9 +968,9 @@ mod tests {
     #[test]
     fn retained_counts_finished_sessions_until_archived_or_trashed() {
         let started = [
-            running("idle", None),
-            running("archived", None),
-            running("trashed", None),
+            running("idle", Some("/tmp/aoe-worktree/live")),
+            running("archived", Some("/tmp/aoe-worktree/live")),
+            running("trashed", Some("/tmp/aoe-worktree/live")),
         ];
         let mut idle = running_instance("idle", None);
         idle.status = crate::session::Status::Idle;
@@ -987,6 +987,22 @@ mod tests {
             in_flight_per_project(&started, &instances, false, &|_, _| true),
             HashMap::new(),
             "live counting still frees an idle Session"
+        );
+    }
+
+    /// An ambiguous adopted row (no recorded Project path) keeps live counting
+    /// even under `retained`, so a finished Session it may have mis-attributed
+    /// does not exhaust the Project's limit.
+    #[test]
+    fn an_ambiguous_adopted_row_uses_live_counting_even_when_retained() {
+        let started = [running("idle", None)];
+        let mut idle = running_instance("idle", None);
+        idle.status = crate::session::Status::Idle;
+        let instances = [idle];
+        assert_eq!(
+            in_flight_per_project(&started, &instances, true, &|_, _| true),
+            HashMap::new(),
+            "an ambiguous adopted row frees its slot once the Session idles"
         );
     }
 }

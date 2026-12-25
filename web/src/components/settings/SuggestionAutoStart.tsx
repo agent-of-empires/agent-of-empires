@@ -20,6 +20,12 @@ interface Props {
   disabled: boolean;
   /** The setting changed on the server; reload the snapshot. */
   onChanged: () => Promise<void>;
+  /** Keep the saved value in the shared snapshot, so it survives a failed reload. */
+  patchAutoStart?: (
+    providerId: string,
+    criterion: string,
+    autoStart: { cap: number; in_flight: number; retained: boolean } | null,
+  ) => void;
 }
 
 interface Acknowledged {
@@ -30,7 +36,7 @@ interface Acknowledged {
 }
 
 /** The auto start switch of one kind. Turning it on asks first: nobody reads what it starts. */
-export function SuggestionAutoStart({ provider, source, yolo, disabled, onChanged }: Props) {
+export function SuggestionAutoStart({ provider, source, yolo, disabled, onChanged, patchAutoStart }: Props) {
   const server = source.auto_start;
   const [ack, setAck] = useState<(Acknowledged & { server: typeof server }) | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -62,6 +68,11 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
     if (!result.ok) setError(result.error);
     else {
       setAck({ server, enabled, cap: nextCap, inFlight: nextInFlight, retained: nextRetained });
+      patchAutoStart?.(
+        provider.id,
+        source.criterion,
+        enabled ? { cap: nextCap, in_flight: nextInFlight, retained: nextRetained } : null,
+      );
       setConfirming(false);
       await onChanged();
     }
