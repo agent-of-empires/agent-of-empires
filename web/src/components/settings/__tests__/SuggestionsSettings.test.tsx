@@ -407,7 +407,6 @@ describe("SuggestionsSettings", () => {
     );
   });
 
-
   it("a preset with no prompt uses the plugin's, and typing one replaces it", async () => {
     open({ presets: [{ ...PRESETS[0]!, preset: { ...PRESET, prompt: null } }, PRESETS[1]!] });
     fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));

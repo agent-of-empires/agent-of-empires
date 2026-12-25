@@ -33,9 +33,7 @@ export function useSuggestionsSnapshot() {
               : {
                   ...provider,
                   sources: provider.sources.map((source) =>
-                    source.criterion !== criterion
-                      ? source
-                      : { ...source, auto_start: autoStart },
+                    source.criterion !== criterion ? source : { ...source, auto_start: autoStart },
                   ),
                 },
           ),
