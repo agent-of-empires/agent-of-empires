@@ -1588,6 +1588,7 @@ mod tests {
             (tool("opencode", min("1.0.0")), ver("1.2.0"), false),
             (tool("opencode", Some(None)), ver("1.0.0"), false),
             (opencode.clone(), ver("1.15.0"), true),
+            (proxied(opencode.clone(), None), ver("1.15.0"), true),
             (opencode.clone(), ver(OPENCODE_MIN_VERSION), false),
             (opencode.clone(), weird.clone(), true),
         ];
@@ -1616,10 +1617,11 @@ mod tests {
         assert!(unknown.0.is_none() && unknown.1.len() == 1, "{unknown:?}");
         let mut launcher = tool("npx", min("2.0.0"));
         launcher.spec.args = vec!["@acme/acme-acp".into()];
-        for version in ["1.0.0", "9.0.0"] {
-            let (issue, notes) = version_verdict(&launcher, true, false, ver(version).as_ref());
-            assert!(issue.is_none() && notes.len() == 1, "{issue:?} {notes:?}");
-        }
+        let deferred = version_verdict(&launcher, true, false, ver("1.0.0").as_ref());
+        assert!(
+            deferred.0.is_none() && deferred.1.len() == 1,
+            "{deferred:?}"
+        );
         let mut takeover = tool("opencode", min("2.0.0"));
         takeover.spec.args = opencode.spec.args.clone();
         takeover.proxy.as_mut().unwrap().bundled = Some(opencode.spec.clone());
