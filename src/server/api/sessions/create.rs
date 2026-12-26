@@ -87,7 +87,7 @@ pub(super) fn resolve_create_fork_seed(
     crate::session::fork::terminal_fork_seed(
         Some(parent),
         crate::session::capture::generate_session_uuid(),
-        parents[index].is_sandboxed(),
+        &parents[index],
     )
     .map_err(|denied| (denied, Some(index)))
 }
@@ -288,7 +288,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         return crate::session::fork::terminal_fork_seed(
             source.fork_parent_ref().ok().flatten(),
             crate::session::capture::generate_session_uuid(),
-            source.is_sandboxed(),
+            &source,
         )
         .map(|seed| (seed, source.is_sandboxed()))
         .map_err(|denied| {

@@ -1864,7 +1864,11 @@ sandbox = "unsupported"
         parent.agent_session_binding.as_mut().unwrap().provenance =
             ConversationProvenance::Observed;
 
-        let seed = terminal_fork_seed(parent.fork_parent_ref().unwrap(), "branch-1".into(), false);
+        let seed = terminal_fork_seed(
+            parent.fork_parent_ref().unwrap(),
+            "branch-1".into(),
+            &parent,
+        );
         let Ok(ForkSeed::Terminal {
             parent: binding,
             child_session_id,

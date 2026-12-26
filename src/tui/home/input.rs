@@ -4123,19 +4123,7 @@ impl HomeView {
                     inst.agent_name.as_deref(),
                 )
         } else {
-            let sandboxed = inst.is_sandboxed();
-            inst.fork_parent_ref().ok().flatten().is_some_and(|parent| {
-                let agent = match parent {
-                    crate::session::fork::ForkParentRef::Unattributed { agent, .. } => Some(agent),
-                    _ => parent
-                        .binding()
-                        .and_then(|binding| binding.execution.as_ref())
-                        .map(|execution| execution.agent.as_str()),
-                };
-                agent.is_some_and(|agent| {
-                    crate::session::fork::terminal_agent_can_fork_in(agent, sandboxed)
-                })
-            })
+            crate::session::fork::terminal_session_can_fork(inst)
         }
     }
 
@@ -4374,7 +4362,7 @@ impl HomeView {
             let child_id = crate::session::capture::generate_session_uuid();
             let seed = match parent_ref {
                 Ok(parent_ref) => {
-                    crate::session::fork::terminal_fork_seed(parent_ref, child_id, parent_sandboxed)
+                    crate::session::fork::terminal_fork_seed(parent_ref, child_id, parent)
                 }
                 Err(error) => {
                     self.info_dialog = Some(InfoDialog::new("Fork not supported", &error));

@@ -2944,7 +2944,7 @@ method = "{tool}.session_id"
             crate::session::fork::terminal_fork_seed(
                 inst.fork_parent_ref().unwrap(),
                 "child".into(),
-                false,
+                inst,
             )
             .unwrap_err()
         };

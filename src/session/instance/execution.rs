@@ -2071,13 +2071,9 @@ impl Instance {
     /// an explicit use or fork would otherwise fail the binding check and a
     /// default restart would lose the recorded store. A store-backed declaration
     /// resolves that same route itself, so it still answers the launch.
-    fn retains_bundled_execution(
-        &self,
-        target: Option<(&str, Option<&ConversationBinding>, bool)>,
-    ) -> bool {
+    pub(crate) fn retains_bundled_execution(&self, binding: Option<&ConversationBinding>) -> bool {
         crate::plugin::bundled_agents::definition(&self.tool).is_some()
-            && target
-                .and_then(|(_, binding, _)| binding)
+            && binding
                 .filter(|binding| binding.is_known())
                 .and_then(|binding| binding.execution.as_ref())
                 .is_some_and(|execution| !execution.stores.is_empty())
@@ -2171,7 +2167,9 @@ impl Instance {
                     &resolved,
                     Some(Ok(execution)) if !execution.binding.stores.is_empty()
                 );
-                if records_a_store || !self.retains_bundled_execution(target) {
+                if records_a_store
+                    || !self.retains_bundled_execution(target.and_then(|(_, binding, _)| binding))
+                {
                     return resolved.context("invalid agent declaration")?;
                 }
             }
@@ -5594,7 +5592,7 @@ sandbox = "unsupported"
             crate::session::fork::terminal_fork_seed(
                 instance.fork_parent_ref().unwrap(),
                 "child-uuid".into(),
-                false
+                &instance
             ),
             Ok(crate::session::ForkSeed::Terminal { .. })
         ));
@@ -5604,7 +5602,7 @@ sandbox = "unsupported"
             crate::session::fork::terminal_fork_seed(
                 instance.fork_parent_ref().unwrap(),
                 "child-uuid".into(),
-                false
+                &instance
             ),
             Err(crate::session::ForkDenied::UnqualifiedParent {
                 preallocated: false,
