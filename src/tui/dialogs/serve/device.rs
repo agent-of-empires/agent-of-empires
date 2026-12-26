@@ -195,16 +195,13 @@ async fn run(
             address: made.address,
         });
         let mut device = String::new();
-        // Closing the view must not end a code whose device may be signing in.
-        let mut allowed = false;
         let pause = loop {
             tokio::select! {
                 () = tokio::time::sleep(POLL_EVERY) => {}
                 answer = answers.recv() => match answer {
-                    None if allowed => return,
+                    // Once a device is allowed, the Daemon lets it finish.
                     None => return daemon.close(&id).await,
                     Some(Answer::Allow(asked)) if asked == id => {
-                        allowed = true;
                         // Without an answer, the status below tells how it ended.
                         let _ = daemon.allow(&id).await;
                     }
@@ -419,7 +416,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn only_an_answer_to_the_shown_device_counts_and_closing_after_allow_lets_it_finish() {
+    async fn only_an_answer_to_the_shown_device_counts() {
         let view = View::open();
         view.asks("1").await;
         view.answers.send(Answer::Allow("0".to_owned())).unwrap();
@@ -434,12 +431,9 @@ mod tests {
         view.asks("2").await;
         view.answers.send(Answer::Refuse("2".to_owned())).unwrap();
         view.asks("3").await;
-        view.answers.send(Answer::Allow("3".to_owned())).unwrap();
-        view.until(|step| matches!(step, DeviceStep::SigningIn { .. }))
-            .await;
         assert_eq!(
             view.close().await,
-            ["make", "allow 1", "make", "close 2", "make", "allow 3"]
+            ["make", "allow 1", "make", "close 2", "make", "close 3"]
         );
     }
 

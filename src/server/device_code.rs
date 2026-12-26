@@ -22,7 +22,7 @@ use super::access::{authority_from_url, norm_host, norm_origin};
 use super::api::api_error_with_code_header;
 use super::auth::{rate_limited_response, AuthenticatedBrowserSession, CredentialFreeCaller};
 use super::ip_discovery::{classify_host, IpKind};
-use super::login::{decode_binding_secret, signed_in_response, user_agent};
+use super::login::{announce_login, decode_binding_secret, login_response, user_agent};
 use super::rate_limit::AuthBudget;
 use super::AppState;
 use crate::daemon::{ApiErrorCode, DeviceCodeStatus, NewDeviceCode};
@@ -89,8 +89,8 @@ pub(super) enum Collect {
     Ended,
 }
 
-/// The live codes. A session has one: its new code replaces its last, unless that one has signed its
-/// device in. The local owner has one for each open TUI view, and each view closes its own.
+/// The live codes. A session has one: its new code replaces its last, unless that one is allowed.
+/// The local owner has one for each open TUI view, and each view closes its own.
 #[derive(Default)]
 pub(super) struct DeviceCodes {
     codes: Mutex<Vec<DeviceCode>>,
@@ -116,9 +116,7 @@ impl DeviceCodes {
         let id = super::generate_token();
         let mut codes = self.live(now);
         codes.retain(|code| {
-            code.owner.is_none()
-                || code.owner.as_deref() != owner
-                || matches!(code.stage, Stage::SignedIn { .. })
+            code.owner.is_none() || code.owner.as_deref() != owner || code.is_allowed()
         });
         codes.push(DeviceCode {
             id: id.clone(),
@@ -212,9 +210,11 @@ impl DeviceCodes {
         }
     }
 
-    /// Ends the code: closed on the device that made it, or its claim refused there.
+    /// Ends the code: closed on the device that made it, or its claim refused there. An allowed one
+    /// goes on, as that device may not know yet that its Allow arrived.
     pub fn close(&self, id: &str, owner: Option<&str>, now: Instant) {
-        self.live(now).retain(|code| !code.is(id, owner));
+        self.live(now)
+            .retain(|code| !code.is(id, owner) || code.is_allowed());
     }
 
     /// Ends the code made by `session`, and the one that signed it in, now that it has signed out.
@@ -270,6 +270,10 @@ impl DeviceCodes {
 impl DeviceCode {
     fn is(&self, id: &str, owner: Option<&str>) -> bool {
         self.id == id && self.owner.as_deref() == owner
+    }
+
+    fn is_allowed(&self) -> bool {
+        matches!(self.stage, Stage::Allowed(_) | Stage::SignedIn { .. })
     }
 }
 
@@ -519,9 +523,13 @@ pub async fn collect_handler(
             Json(serde_json::json!({ "ok": false })),
         )
             .into_response(),
-        Collect::SignedIn { login, .. } => {
-            tracing::info!(target: "auth.device_code", %ip, "new device signed in");
-            signed_in_response(&state, &login, device)
+        Collect::SignedIn { login, first } => {
+            if first {
+                tracing::info!(target: "auth.device_code", %ip, "new device signed in");
+                announce_login(&state, device);
+                state.login_manager.persist().await;
+            }
+            login_response(&state, &login)
         }
         Collect::Ended => ended(),
     }
@@ -592,6 +600,9 @@ mod tests {
         assert_eq!(codes.collect(&typed, &PHONE, now), Collect::Waiting);
         assert!(!codes.allow(&new.id, Some("another session"), now));
         assert!(codes.allow(&new.id, OWNER, now));
+        // Closed, and a new code made, before its maker heard that Allow arrived.
+        codes.close(&new.id, OWNER, now);
+        codes.start(OWNER, now);
         assert_eq!(codes.collect(&unseen.code, &PHONE, now), Collect::Waiting);
         assert_eq!(codes.collect(&new.code, &OTHER, now), Collect::Ended);
         assert_eq!(
@@ -835,7 +846,7 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "revoked, so not again");
 
         let logged = String::from_utf8(logged.lock().unwrap().clone()).unwrap();
-        assert!(logged.contains("new device signed in"));
+        assert_eq!(logged.matches("new device signed in").count(), 1);
         for secret in [code, &code.replace('-', ""), &URL_SAFE_NO_PAD.encode(PHONE)] {
             assert!(!logged.contains(secret), "a secret reached the log");
         }
