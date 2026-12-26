@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from "react";
+import { flushSync } from "react-dom";
 import { saveToken } from "../lib/token";
 import { resetTokenExpired } from "../lib/fetchInterceptor";
 import { verifyToken } from "../lib/api";
@@ -61,7 +62,8 @@ export function TokenEntryPage({ onSuccess, onCode }: Props) {
       // dedup flags so the next submission attempt can be detected too.
       resetTokenExpired();
       setError("Invalid token. Copy the token from your `aoe serve` output and try again.");
-      setLoading(false);
+      // The box can't take focus until it is enabled again.
+      flushSync(() => setLoading(false));
       inputRef.current?.focus();
     }
   };

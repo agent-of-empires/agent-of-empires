@@ -81,9 +81,10 @@ pub(super) struct NewCode {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Collect {
     Waiting,
-    /// `replaces` is the login whose answer was lost.
+    /// `login` is new only the `first` time.
     SignedIn {
-        replaces: Option<String>,
+        login: String,
+        first: bool,
     },
     Ended,
 }
@@ -231,9 +232,10 @@ impl DeviceCodes {
         self.live(Instant::now()).clear();
     }
 
-    /// Records `login` as the sign-in of the browser that claimed `code` with `binding`, once it is
-    /// allowed. The same browser may ask again for a while, in case the answer was lost.
-    pub fn collect(&self, code: &str, binding: &[u8], login: &str, now: Instant) -> Collect {
+    /// The login of the browser that claimed `code` with `binding`, once it is allowed. The same
+    /// browser may ask again for a while, as when the answer was lost or two tabs ask, and gets the
+    /// same login.
+    pub fn collect(&self, code: &str, binding: &[u8], now: Instant) -> Collect {
         let (code, binding) = (hash(normalize(code).as_bytes()), hash(binding));
         let mut codes = self.live(now);
         let Some(live) = codes.iter_mut().find(|live| same(&live.code_hash, &code)) else {
@@ -242,21 +244,23 @@ impl DeviceCodes {
         match &mut live.stage {
             Stage::Claimed(claim) if same(&claim.binding_hash, &binding) => Collect::Waiting,
             Stage::Allowed(claim) if same(&claim.binding_hash, &binding) => {
+                let login = super::generate_token();
                 live.stage = Stage::SignedIn {
                     binding_hash: binding,
                     again_until: now + COLLECT_GRACE,
-                    login: login.to_string(),
+                    login: login.clone(),
                 };
                 // The device that chose Allow still has to see how it ended.
                 live.expires_at = now + CODE_LIFETIME;
-                Collect::SignedIn { replaces: None }
+                Collect::SignedIn { login, first: true }
             }
             Stage::SignedIn {
                 binding_hash,
                 again_until,
-                login: last,
+                login,
             } if same(binding_hash, &binding) && now < *again_until => Collect::SignedIn {
-                replaces: Some(std::mem::replace(last, login.to_string())),
+                login: login.clone(),
+                first: false,
             },
             _ => Collect::Ended,
         }
@@ -504,11 +508,10 @@ pub async fn collect_handler(
     let Some(binding) = decode_binding_secret(&request.device_binding_secret) else {
         return bad_request();
     };
-    let login = super::generate_token();
     let device = user_agent(&headers);
     match state
         .login_manager
-        .sign_in_device(&request.code, &binding, &login, ip, device)
+        .sign_in_device(&request.code, &binding, ip, device)
         .await
     {
         Collect::Waiting => (
@@ -516,7 +519,7 @@ pub async fn collect_handler(
             Json(serde_json::json!({ "ok": false })),
         )
             .into_response(),
-        Collect::SignedIn { .. } => {
+        Collect::SignedIn { login, .. } => {
             tracing::info!(target: "auth.device_code", %ip, "new device signed in");
             signed_in_response(&state, &login, device)
         }
@@ -557,7 +560,6 @@ mod tests {
     const PHONE: [u8; 32] = [1; 32];
     const OTHER: [u8; 32] = [2; 32];
     const ORIGIN: &str = "https://aoe.example.com";
-    const FIRST: Collect = Collect::SignedIn { replaces: None };
 
     fn ip() -> IpAddr {
         "203.0.113.7".parse().unwrap()
@@ -587,19 +589,19 @@ mod tests {
             .claim(&unseen.code, &PHONE, "phone", ip(), now)
             .unwrap();
 
-        assert_eq!(codes.collect(&typed, &PHONE, "a", now), Collect::Waiting);
+        assert_eq!(codes.collect(&typed, &PHONE, now), Collect::Waiting);
         assert!(!codes.allow(&new.id, Some("another session"), now));
         assert!(codes.allow(&new.id, OWNER, now));
-        assert_eq!(
-            codes.collect(&unseen.code, &PHONE, "a", now),
-            Collect::Waiting
-        );
-        assert_eq!(codes.collect(&new.code, &OTHER, "a", now), Collect::Ended);
+        assert_eq!(codes.collect(&unseen.code, &PHONE, now), Collect::Waiting);
+        assert_eq!(codes.collect(&new.code, &OTHER, now), Collect::Ended);
         assert_eq!(
             codes.status(&new.id, OWNER, now),
             Some(DeviceCodeStatus::Allowed)
         );
-        assert_eq!(codes.collect(&typed, &PHONE, "a", now), FIRST);
+        assert!(matches!(
+            codes.collect(&typed, &PHONE, now),
+            Collect::SignedIn { first: true, .. }
+        ));
         assert_eq!(codes.claim(&new.code, &PHONE, "phone", ip(), now), None);
         assert_eq!(
             codes.status(&new.id, OWNER, now),
@@ -613,20 +615,21 @@ mod tests {
         let (codes, new) = started(now);
         codes.claim(&new.code, &PHONE, "phone", ip(), now).unwrap();
         assert!(codes.allow(&new.id, OWNER, now));
-        let collect = |browser, login, now| codes.collect(&new.code, browser, login, now);
-        assert_eq!(collect(&PHONE, "first", now), FIRST);
+        let collect = |browser, now| codes.collect(&new.code, browser, now);
+        let Collect::SignedIn { login, first: true } = collect(&PHONE, now) else {
+            panic!("allowed");
+        };
 
         let late = now + COLLECT_GRACE - Duration::from_secs(1);
-        assert_eq!(collect(&OTHER, "second", late), Collect::Ended);
+        assert_eq!(collect(&OTHER, late), Collect::Ended);
         let again = Collect::SignedIn {
-            replaces: Some("first".to_string()),
+            login: login.clone(),
+            first: false,
         };
-        assert_eq!(collect(&PHONE, "second", late), again);
-        codes.close_for_session("first");
-        let ended = now + COLLECT_GRACE;
-        assert_eq!(collect(&PHONE, "third", ended), Collect::Ended);
-        codes.close_for_session("second");
-        assert_eq!(collect(&PHONE, "third", late), Collect::Ended, "revoked");
+        assert_eq!(collect(&PHONE, late), again);
+        assert_eq!(collect(&PHONE, now + COLLECT_GRACE), Collect::Ended);
+        codes.close_for_session(&login);
+        assert_eq!(collect(&PHONE, late), Collect::Ended, "revoked");
     }
 
     #[test]
@@ -679,7 +682,7 @@ mod tests {
         codes.claim(&new.code, &PHONE, "", ip(), now).unwrap();
         let after = now + CODE_LIFETIME;
         assert!(!codes.allow(&new.id, OWNER, after));
-        assert_eq!(codes.collect(&new.code, &PHONE, "a", after), Collect::Ended);
+        assert_eq!(codes.collect(&new.code, &PHONE, after), Collect::Ended);
     }
 
     #[test]
@@ -691,7 +694,10 @@ mod tests {
         codes.claim(&first.code, &PHONE, "", ip(), now).unwrap();
         codes.start(None, now);
         assert!(codes.allow(&first.id, None, now));
-        assert_eq!(codes.collect(&first.code, &PHONE, "a", now), FIRST);
+        assert!(matches!(
+            codes.collect(&first.code, &PHONE, now),
+            Collect::SignedIn { .. }
+        ));
         assert!(codes.claim(&second.code, &OTHER, "", ip(), now).is_some());
     }
 
@@ -816,10 +822,10 @@ mod tests {
             let login = cookie.strip_prefix("aoe_session=").unwrap();
             logins.push(login.split(';').next().unwrap().to_string());
         }
-        let [first, session] = [&logins[0], &logins[1]];
+        let session = &logins[0];
+        assert_eq!(session, &logins[1], "whichever answer comes last");
 
         let manager = &dash.state.login_manager;
-        assert!(!manager.session_live(first).await);
         assert!(manager.validate_session(session, &PHONE).await);
         assert!(!manager.is_elevated(session).await);
         assert!(manager.revoke_session(session).await);

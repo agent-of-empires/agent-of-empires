@@ -86,20 +86,6 @@ impl LoginSession {
     }
 }
 
-/// Adds a session; at capacity, the oldest makes room.
-fn add_session(sessions: &mut HashMap<String, LoginSession>, id: &str, session: LoginSession) {
-    if sessions.len() >= MAX_SESSIONS {
-        if let Some(oldest_id) = sessions
-            .iter()
-            .min_by_key(|(_, s)| s.expires_at)
-            .map(|(id, _)| id.clone())
-        {
-            sessions.remove(&oldest_id);
-        }
-    }
-    sessions.insert(id.to_string(), session);
-}
-
 /// A frame load cannot send the device-binding header or the token, so a signed-in request
 /// mints this to stand in for it on one plugin page route.
 struct PageTicket {
@@ -159,9 +145,13 @@ impl LoginManager {
 
     /// Create a login manager that persists sessions under `app_dir`, rehydrating any
     /// previously stored sessions whose passphrase still matches and whose sliding window
-    /// has not lapsed.
+    /// has not lapsed. Without a passphrase the store is neither read nor written, so a
+    /// passphrase-less Daemon run in between does not sign every device out.
     pub fn with_persistence(passphrase: Option<&str>, app_dir: &Path) -> Self {
-        let passphrase_hash = passphrase.map(hash_passphrase);
+        let Some(passphrase) = passphrase else {
+            return Self::new(None);
+        };
+        let passphrase_hash = Some(hash_passphrase(passphrase));
         let sessions_path = app_dir.join(SESSIONS_FILE);
 
         let sessions = match load_sessions(&sessions_path, passphrase) {
@@ -212,9 +202,29 @@ impl LoginManager {
     ) -> String {
         let session_id = super::generate_token();
         let session = LoginSession::new(binding_secret_bytes, created_ip, user_agent);
-        add_session(&mut self.sessions.write().await, &session_id, session);
+        self.add_session(&mut self.sessions.write().await, &session_id, session);
         self.persist().await;
         session_id
+    }
+
+    /// Adds a session; at capacity, the oldest makes room and its one-time codes end.
+    fn add_session(
+        &self,
+        sessions: &mut HashMap<String, LoginSession>,
+        id: &str,
+        session: LoginSession,
+    ) {
+        if sessions.len() >= MAX_SESSIONS {
+            if let Some(oldest_id) = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.expires_at)
+                .map(|(id, _)| id.clone())
+            {
+                sessions.remove(&oldest_id);
+                self.device_codes.close_for_session(&oldest_id);
+            }
+        }
+        sessions.insert(id.to_string(), session);
     }
 
     /// Makes a one-time code, unless `owner` has signed out since its request was let in.
@@ -225,30 +235,27 @@ impl LoginManager {
         (!signed_out).then(|| self.device_codes.start(owner, Instant::now()))
     }
 
-    /// Signs the browser that claimed `code` in as `session_id`, once it is allowed. The code and
-    /// the session change under one lock, so neither knows of a login that the other does not.
+    /// Signs in the browser that claimed `code`, once it is allowed. The code and the session change
+    /// under one lock, so neither knows of a login that the other does not.
     pub(super) async fn sign_in_device(
         &self,
         code: &str,
         binding_secret_bytes: &[u8],
-        session_id: &str,
         ip: std::net::IpAddr,
         user_agent: &str,
     ) -> Collect {
         let answer = {
             let mut sessions = self.sessions.write().await;
-            let answer =
-                self.device_codes
-                    .collect(code, binding_secret_bytes, session_id, Instant::now());
-            let Collect::SignedIn { replaces } = &answer else {
+            let answer = self
+                .device_codes
+                .collect(code, binding_secret_bytes, Instant::now());
+            let Collect::SignedIn { login, first } = &answer else {
                 return answer;
             };
-            // First, so that at the limit it makes the room and no other device is signed out.
-            if let Some(last) = replaces {
-                sessions.remove(last);
+            if *first {
+                let session = LoginSession::new(binding_secret_bytes, &ip.to_string(), user_agent);
+                self.add_session(&mut sessions, login, session);
             }
-            let session = LoginSession::new(binding_secret_bytes, &ip.to_string(), user_agent);
-            add_session(&mut sessions, session_id, session);
             answer
         };
         self.persist().await;
@@ -697,10 +704,7 @@ fn write_sessions(path: &Path, file: &PersistedFile) -> bool {
 }
 
 /// Load and rehydrate persisted sessions.
-fn load_sessions(
-    path: &Path,
-    passphrase: Option<&str>,
-) -> anyhow::Result<HashMap<String, LoginSession>> {
+fn load_sessions(path: &Path, passphrase: &str) -> anyhow::Result<HashMap<String, LoginSession>> {
     use anyhow::Context;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -724,11 +728,6 @@ fn load_sessions(
         return Ok(HashMap::new());
     }
 
-    // Without a configured passphrase there is no login gate, so any
-    // persisted sessions are meaningless; start clean.
-    let Some(passphrase) = passphrase else {
-        return Ok(HashMap::new());
-    };
     // Drop everything if the passphrase changed since the file was
     // written (or the file carries no hash to verify against).
     match file.passphrase_hash.as_deref() {
@@ -1442,7 +1441,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lost_answer_at_the_session_limit_signs_no_other_device_out() {
+    async fn a_repeated_answer_evicts_nobody_and_an_evicted_owner_has_no_codes() {
         let mgr = LoginManager::new(Some("example passphrase"));
         let owner = session(&mgr, &binding(1)).await;
         let new = mgr.start_device_code(Some(&owner)).await.unwrap();
@@ -1454,17 +1453,20 @@ mod tests {
         for _ in 0..MAX_SESSIONS - 2 {
             session(&mgr, &binding(3)).await;
         }
-        for login in ["first", "second"] {
-            let answer = mgr
-                .sign_in_device(&new.code, &phone, login, ip, "phone")
-                .await;
-            assert!(matches!(answer, Collect::SignedIn { .. }));
-            assert!(mgr.session_live(login).await);
+        for _ in 0..2 {
+            let answer = mgr.sign_in_device(&new.code, &phone, ip, "phone").await;
+            let Collect::SignedIn { login, .. } = answer else {
+                panic!("allowed");
+            };
+            assert!(mgr.session_live(&login).await);
             assert!(mgr.session_live(&owner).await, "the oldest");
         }
-        assert!(!mgr.session_live("first").await);
 
-        assert!(mgr.revoke_session(&owner).await);
+        let open = mgr.start_device_code(Some(&owner)).await.unwrap();
+        session(&mgr, &binding(4)).await;
+        assert!(!mgr.session_live(&owner).await);
+        let claimed = mgr.device_codes.claim(&open.code, &phone, "", ip, now);
+        assert_eq!(claimed, None);
         assert!(mgr.start_device_code(Some(&owner)).await.is_none());
     }
 
@@ -1819,6 +1821,13 @@ mod tests {
             "an armed lockout must survive a restart"
         );
 
+        LoginManager::with_persistence(None, dir.path());
+        let back = LoginManager::with_persistence(Some("hunter2"), dir.path());
+        assert!(
+            back.validate_session(&id, &secret).await,
+            "a passphrase-less run must leave the store alone"
+        );
+
         let rekeyed = LoginManager::with_persistence(Some("second-pass"), dir.path());
         assert!(
             !rekeyed.validate_session(&id, &secret).await,
@@ -1847,7 +1856,7 @@ mod tests {
         };
         write_sessions(&path, &file);
 
-        let loaded = load_sessions(&path, Some("pass")).unwrap();
+        let loaded = load_sessions(&path, "pass").unwrap();
         assert!(loaded.is_empty(), "expired entry must be dropped on load");
     }
 
