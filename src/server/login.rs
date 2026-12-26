@@ -142,6 +142,8 @@ pub struct LoginManager {
     /// Path to the on-disk session store, when persistence is enabled and an app dir is
     /// available.
     sessions_path: Option<PathBuf>,
+    /// The session store could not be read, so what it held is unknown.
+    store_unread: bool,
 }
 
 /// Argon2 hash of a passphrase with a fresh random salt.
@@ -171,6 +173,7 @@ impl LoginManager {
             sessions: RwLock::new(HashMap::new()),
             page_tickets: RwLock::new(HashMap::new()),
             sessions_path: None,
+            store_unread: false,
         }
     }
 
@@ -185,15 +188,15 @@ impl LoginManager {
         let passphrase_hash = Some(hash_passphrase(passphrase));
         let sessions_path = app_dir.join(SESSIONS_FILE);
 
-        let sessions = match load_sessions(&sessions_path, passphrase) {
-            Ok(map) => map,
+        let (sessions, store_unread) = match load_sessions(&sessions_path, passphrase) {
+            Ok(map) => (map, false),
             Err(e) => {
                 tracing::warn!(
                     target: "auth.passphrase",
                     error = %e,
                     "could not load persisted login sessions; starting empty"
                 );
-                HashMap::new()
+                (HashMap::new(), true)
             }
         };
 
@@ -207,6 +210,7 @@ impl LoginManager {
             sessions: RwLock::new(sessions),
             page_tickets: RwLock::new(HashMap::new()),
             sessions_path: Some(sessions_path),
+            store_unread,
         }
     }
 
@@ -375,6 +379,11 @@ impl LoginManager {
             .await
             .get(session_id)
             .is_some_and(|s| Instant::now() < s.expires_at)
+    }
+
+    /// Whether a session missing here has ended for certain.
+    pub(super) fn knows_every_login(&self) -> bool {
+        !self.store_unread
     }
 
     /// Cancelled with `shutdown` and when `session_id` ends, so at once if it already has.
@@ -1420,9 +1429,6 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
         let Some(url) = super::push::build_push_url(&sub, "/") else {
             continue;
         };
-        if !super::push::subscription_is_current(push, &state.login_manager, &sub).await {
-            continue;
-        }
         let payload = super::push_send::PushPayload {
             kind: None,
             title: title.clone(),
@@ -1431,49 +1437,7 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
             tag: "aoe-new-login".to_string(),
             session_id: String::new(),
         };
-        let body_bytes = match serde_json::to_vec(&payload) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "serialise payload: {e}");
-                continue;
-            }
-        };
-        let auth_header = match super::push_send::vapid_auth_header(push, &sub.endpoint) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "vapid header: {e}");
-                continue;
-            }
-        };
-        let cipher = match super::push_send::encrypt_aes128gcm(&sub, &body_bytes) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "encrypt: {e}");
-                continue;
-            }
-        };
-        let host = reqwest::Url::parse(&sub.endpoint)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_default();
-        match client
-            .post(&sub.endpoint)
-            .header("Authorization", &auth_header)
-            .header("Content-Encoding", "aes128gcm")
-            .header("Content-Type", "application/octet-stream")
-            .header("TTL", "60")
-            .body(cipher)
-            .send()
-            .await
-        {
-            Ok(response) if !response.status().is_success() => {
-                tracing::warn!(target: "auth.passphrase", %host, status = %response.status(), "login push failed");
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(target: "auth.passphrase", %host, error = %error.without_url(), "login push failed");
-            }
-        }
+        super::push::deliver(push, &state.login_manager, &client, &sub, &payload, 60).await;
     }
 }
 

@@ -1793,10 +1793,8 @@ where
         let Some(url) = super::push::build_push_url(&sub, &path) else {
             continue;
         };
-        if !super::push::subscription_is_current(push, &state.login_manager, &sub).await {
-            continue;
-        }
-        super::push::deliver(push, &client, &sub, &make_payload(&sub, url), 60).await;
+        let payload = make_payload(&sub, url);
+        super::push::deliver(push, &state.login_manager, &client, &sub, &payload, 60).await;
     }
 }
 

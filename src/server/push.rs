@@ -1537,10 +1537,7 @@ async fn fire_due_pushes(
                     let Ok(_permit) = permit_sem.acquire_owned().await else {
                         return;
                     };
-                    if !subscription_is_current(&push, &login, &sub).await {
-                        return;
-                    }
-                    deliver(&push, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
+                    deliver(&push, &login, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
                 });
             }
         });
@@ -1641,10 +1638,7 @@ pub async fn fire_wake_fired_push(
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return;
             };
-            if !subscription_is_current(&push, &login, &sub).await {
-                return;
-            }
-            deliver(&push, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
+            deliver(&push, &login, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
         });
     }
 }
@@ -1760,17 +1754,15 @@ pub async fn fire_sandbox_login_push(
                 let Ok(_permit) = permit_sem.acquire_owned().await else {
                     return;
                 };
-                if !subscription_is_current(&push, &login, &sub).await {
-                    return;
-                }
-                deliver(&push, &client, &sub, &payload, PUSH_TTL_SECS).await;
+                deliver(&push, &login, &client, &sub, &payload, PUSH_TTL_SECS).await;
             });
     }
 }
 
 /// Drop subscriptions whose login is gone before any sender can use them. An unbound row is
 /// stale on a passphrase daemon, and a binding is stale when its session is no longer live.
-/// Without a passphrase no login sessions are loaded, so bindings are ignored.
+/// Without a passphrase no login sessions are loaded, so bindings are ignored. While the login
+/// store could not be read, a bound row is skipped but kept.
 pub(crate) async fn live_subscriptions(
     push: &PushState,
     login: &super::login::LoginManager,
@@ -1781,16 +1773,19 @@ pub(crate) async fn live_subscriptions(
     }
     let mut live = Vec::with_capacity(subs.len());
     for sub in subs {
-        let stale = match sub.login_session.as_deref() {
-            Some(session) => !login.session_live(session).await,
-            None => true,
+        let (is_live, stale) = match sub.login_session.as_deref() {
+            Some(session) => {
+                let is_live = login.session_live(session).await;
+                (is_live, !is_live && login.knows_every_login())
+            }
+            None => (false, true),
         };
-        if stale {
+        if is_live {
+            live.push(sub);
+        } else if stale {
             if let Err(error) = push.store.gc_stale(&sub.endpoint, sub.generation).await {
                 tracing::warn!(target: "push", error = %error, "prune stale subscription");
             }
-        } else {
-            live.push(sub);
         }
     }
     live
@@ -1856,7 +1851,7 @@ pub async fn fire_clear_push(state: std::sync::Arc<super::AppState>, tag: &str, 
         return;
     }
     // Retractions reach every subscriber, regardless of which device is foregrounded.
-    let subs = push.store.snapshot().await;
+    let subs = live_subscriptions(&push, &state.login_manager, push.store.snapshot().await).await;
     if subs.is_empty() {
         return;
     }
@@ -1882,7 +1877,15 @@ pub async fn fire_clear_push(state: std::sync::Arc<super::AppState>, tag: &str, 
             "session_id": session_id,
             "toast": false,
         });
-        deliver(&push, &client, &sub, &payload, PUSH_TTL_SECS).await;
+        deliver(
+            &push,
+            &state.login_manager,
+            &client,
+            &sub,
+            &payload,
+            PUSH_TTL_SECS,
+        )
+        .await;
         drop(permit);
     }
 }
@@ -1906,15 +1909,17 @@ pub fn accepts_silent_push(sub: &Subscription) -> bool {
 }
 
 /// Send one push, record its outcome, and drop the subscription when the push service
-/// says it can never be delivered. Skips a device removed since the caller read the list.
+/// says it can never be delivered. Skips a device removed or signed out since the caller read
+/// the list.
 pub async fn deliver<T: Serialize>(
     push: &PushState,
+    login: &super::login::LoginManager,
     client: &reqwest::Client,
     sub: &Subscription,
     payload: &T,
     ttl_secs: u32,
 ) -> super::push_send::SendOutcome {
-    if push.store.get(&sub.endpoint).await.is_none() {
+    if !subscription_is_current(push, login, sub).await {
         return super::push_send::SendOutcome::Gone;
     }
     let outcome = super::push_send::send_one(client, push, sub, payload, ttl_secs).await;
@@ -2330,7 +2335,15 @@ pub async fn test(
         }));
     }
 
-    let outcome = deliver(push, &client, &subscription, &payload, PUSH_TTL_SECS).await;
+    let outcome = deliver(
+        push,
+        &state.login_manager,
+        &client,
+        &subscription,
+        &payload,
+        PUSH_TTL_SECS,
+    )
+    .await;
     use super::push_send::SendOutcome;
     let delivered = outcome == SendOutcome::Delivered;
     Ok(Json(TestResult {
@@ -3077,6 +3090,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_login_store_mutes_a_subscription_but_keeps_it() {
+        let (dir, push) = push_state();
+        push.store
+            .upsert(subscription("https://p/a", Some("login")))
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("login_sessions.toml"), "not a store").unwrap();
+        let login =
+            crate::server::login::LoginManager::with_persistence(Some("example"), dir.path());
+        let subs = push.store.snapshot().await;
+        assert!(live_subscriptions(&push, &login, subs).await.is_empty());
+        assert_eq!(push.store.snapshot().await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_binding_whose_login_is_gone_is_only_stale_where_logins_gate_push() {
         let (_dir, push) = push_state();
         push.store
@@ -3655,7 +3683,8 @@ mod tests {
 
         // A send that waited while its device was removed; the key is no key, so it can't go out.
         let client = super::super::push_send::build_client().unwrap();
-        let late = deliver(&push, &client, &sub("https://p/unsub", 1), &"x", 60).await;
+        let login = crate::server::login::LoginManager::new(None);
+        let late = deliver(&push, &login, &client, &sub("https://p/unsub", 1), &"x", 60).await;
         assert_eq!(late, SendOutcome::Gone);
 
         assert_eq!(store.delivery("https://p/unsub"), None);
