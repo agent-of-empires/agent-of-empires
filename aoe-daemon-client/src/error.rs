@@ -894,10 +894,12 @@ pub enum TerminalSwitchReason {
     /// With `starts_fresh`: the Session stores a conversation that Terminal view would resume,
     /// but its launch cannot attest it, so only a `fresh` switch replaces it.
     ResumeUnverifiable,
+    /// Refusal only: the agent is still starting and its sandbox container is not running.
+    AgentStarting,
 }
 
 impl TerminalSwitchReason {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::AgentNotResumable,
         Self::NoConversationYet,
         Self::EarlierConversation,
@@ -913,6 +915,7 @@ impl TerminalSwitchReason {
         Self::CommandSelectorConflict,
         Self::SandboxStartFailed,
         Self::ResumeUnverifiable,
+        Self::AgentStarting,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -932,6 +935,7 @@ impl TerminalSwitchReason {
             Self::CommandSelectorConflict => "command_selector_conflict",
             Self::SandboxStartFailed => "sandbox_start_failed",
             Self::ResumeUnverifiable => "resume_unverifiable",
+            Self::AgentStarting => "agent_starting",
         }
     }
 }

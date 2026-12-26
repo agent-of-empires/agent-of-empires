@@ -515,7 +515,7 @@ async fn deferred_enable_request(
     };
     if exclusion.occupied() {
         return Some(Err(EnableFailure::Other {
-            message: super::CONTAINER_OCCUPIED.to_owned(),
+            message: super::START_OCCUPIED.to_owned(),
             cause: None,
         }));
     }
@@ -721,6 +721,7 @@ fn terminal_refusal(reason: TerminalSwitchReason, agent: &str) -> Response {
         }
         CommandSelectorConflict => COMMAND_SELECTOR_CONFLICT.into(),
         SandboxStartFailed => "This Session's sandbox container did not start".into(),
+        AgentStarting => "The agent is still starting, so this Session stays in Structured view. Switch again once the agent has started or stopped.".into(),
         ResumeUnverifiable => "Terminal view cannot verify this Session's earlier conversation; restore its agent store, or clear it with `aoe session set-session-id <session> \"\"`".into(),
     };
     crate::server::api::text_error_with_code_header(
@@ -736,6 +737,9 @@ fn sandbox_preflight_refusal(error: &anyhow::Error) -> Response {
         BeforeStartHookError, LifecycleReservationError, NativeStoreUnavailable,
         SandboxLoginRequired, SandboxLoginUnsupported, SessionGone,
     };
+    if error.is::<crate::server::acp_sandbox::AgentStarting>() {
+        return terminal_refusal(TerminalSwitchReason::AgentStarting, "");
+    }
     if error.is::<SandboxLoginRequired>()
         || error.is::<SandboxLoginUnsupported>()
         || error.is::<BeforeStartHookError>()

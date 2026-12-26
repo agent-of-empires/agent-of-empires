@@ -327,13 +327,17 @@ async fn launch_store_for(
     .map_err(|error| launch_error_response("session launch preflight", &error))
 }
 
-const CONTAINER_OCCUPIED: &str =
-    "the session's worker changed while this launch was prepared; restart the session";
+const START_OCCUPIED: &str =
+    "The agent did not start because another start of this Session ended at the same time. Try again.";
+const SWITCH_OCCUPIED: &str =
+    "The agent was not switched because another start of this Session ended at the same time. Switch again.";
+const PROVIDER_OCCUPIED: &str =
+    "The provider was saved, but the agent did not start. Restart the Session to use it.";
 
 /// A reservation that succeeded after the container was left to another worker: that worker
 /// ended meanwhile, so nothing prepared the container for this launch.
-fn container_occupied_response() -> Response {
-    (StatusCode::CONFLICT, CONTAINER_OCCUPIED).into_response()
+fn container_occupied_response(message: &'static str) -> Response {
+    (StatusCode::CONFLICT, message).into_response()
 }
 
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {

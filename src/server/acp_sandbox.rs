@@ -285,6 +285,11 @@ pub(crate) async fn ensure_container_holding_exclusion(
     }
 }
 
+/// A switch to Terminal view found a worker still coming up and no running container.
+#[derive(Debug, thiserror::Error)]
+#[error("the agent is still starting")]
+pub(crate) struct AgentStarting;
+
 fn ensure_container_blocking(
     store: &Arc<NativeSessionStore>,
     instance: &mut Instance,
@@ -321,7 +326,7 @@ fn ensure_container_blocking(
     if coming_up
         && !crate::containers::DockerContainer::from_session_id(&instance.id).is_running()?
     {
-        return Err(crate::session::LifecycleReservationError::Superseded.into());
+        return Err(AgentStarting.into());
     }
     if worker_up && provider_swap {
         // The Terminal launch after retirement plans its container from the recorded pick.
@@ -1536,7 +1541,7 @@ mod tests {
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn a_terminal_preflight_leaves_another_workers_container() {
-        use crate::session::{DestinationContainerDeferred, LifecycleReservationError};
+        use crate::session::DestinationContainerDeferred;
         // (the worker is Running, else Starting; the pick changed)
         for (running, swap) in [(true, true), (false, true), (false, false)] {
             let case = format!("running={running} swap={swap}");
@@ -1597,7 +1602,7 @@ mod tests {
                 let provider = row.sandbox_info.unwrap().provider;
                 assert_eq!(provider.as_deref(), Some("bedrock"), "{case}");
             } else {
-                assert!(error.is::<LifecycleReservationError>(), "{case}: {error:#}");
+                assert!(error.is::<AgentStarting>(), "{case}: {error:#}");
             }
         }
     }
