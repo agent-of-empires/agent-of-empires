@@ -70,15 +70,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         switch: &super::SwitchRequestGuard,
     ) -> Result<ResumeReservation, SupervisorError> {
         let outcome = self
-            .begin_resume_with_restart_claim(
-                session_id,
-                kind,
-                authority,
-                None,
-                Some(switch),
-                None,
-                None,
-            )
+            .begin_resume_with_restart_claim(session_id, kind, authority, None, Some(switch), None)
             .await?;
         Self::reserved(session_id, outcome)
     }
@@ -93,15 +85,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         restart: &RestartRequestGuard,
     ) -> Result<ResumeReservation, SupervisorError> {
         let outcome = self
-            .begin_resume_with_restart_claim(
-                session_id,
-                kind,
-                authority,
-                Some(restart),
-                None,
-                None,
-                None,
-            )
+            .begin_resume_with_restart_claim(session_id, kind, authority, Some(restart), None, None)
             .await?;
         let reservation = Self::reserved(session_id, outcome)?;
         reservation
@@ -143,16 +127,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         authority: crate::process::worker_registry::ResumeAuthority,
         observed_stop: Option<Option<worker_registry::StopIntent>>,
     ) -> Result<ResumeReservationOutcome, SupervisorError> {
-        self.begin_resume_with_restart_claim(
-            session_id,
-            kind,
-            authority,
-            None,
-            None,
-            None,
-            observed_stop,
-        )
-        .await
+        self.begin_resume_with_restart_claim(session_id, kind, authority, None, None, observed_stop)
+            .await
     }
 
     async fn begin_resume_with_restart_claim(
@@ -162,7 +138,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         authority: crate::process::worker_registry::ResumeAuthority,
         restart: Option<&RestartRequestGuard>,
         switch: Option<&super::SwitchRequestGuard>,
-        cancellation: Option<CancellationToken>,
         observed_stop: Option<Option<worker_registry::StopIntent>>,
     ) -> Result<ResumeReservationOutcome, SupervisorError> {
         let caller_observed = observed_stop.is_some();
@@ -174,12 +149,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         // Hold the worker gate while claiming the matching durable stop token.
         let _workers = self.workers.lock().await;
         let request_state = lock_recover(&self.spawn_requests);
-        if cancellation
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(SupervisorError::spawn_cancelled(session_id));
-        }
         let admission_error = request_state.admission_error(session_id, restart.is_some());
         if let Some(error) = admission_error {
             return Err(stop_refusal(error, caller_observed, authority));
@@ -249,20 +218,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         // A stop may have installed its fence while durable admission was
         // being prepared. Abandon this exact Lease before any launch work.
         let request_state = lock_recover(&self.spawn_requests);
-        let admission_error = if cancellation
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            Some(SupervisorError::spawn_cancelled(session_id))
-        } else {
-            request_state
-                .admission_error(session_id, restart.is_some())
-                .or_else(|| {
-                    request_state
-                        .switching_agent(session_id, switch)
-                        .then(|| SupervisorError::SwitchInProgress(session_id.to_string()))
-                })
-        };
+        let admission_error = request_state
+            .admission_error(session_id, restart.is_some())
+            .or_else(|| {
+                request_state
+                    .switching_agent(session_id, switch)
+                    .then(|| SupervisorError::SwitchInProgress(session_id.to_string()))
+            });
         if let Some(error) = admission_error {
             table.abandon(&lease);
             return Err(stop_refusal(error, caller_observed, authority));
@@ -3081,7 +3043,6 @@ time.sleep(60)
                     ResumeKind::SpawnFirst,
                     crate::process::worker_registry::ResumeAuthority::Explicit,
                     Some(&restart),
-                    None,
                     None,
                     None,
                 )
