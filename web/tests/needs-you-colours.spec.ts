@@ -193,6 +193,7 @@ test.describe("a grey custom palette", () => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await serve(page);
     await page.goto("/");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "grey");
     await page.getByRole("button", { name: "Toggle sidebar" }).click();
     const { color, contrast } = await ink(page.getByTestId("topbar-needs-you-badge"));
     expect([color, contrast >= 4.5]).toEqual([rgb("#0f0f0f"), true]);
@@ -204,6 +205,7 @@ test.describe("a grey custom palette", () => {
     test("☰'s count reads on its fill", async ({ page }) => {
       await serve(page);
       await page.goto("/");
+      await expect(page.locator("html")).toHaveAttribute("data-theme", "grey");
       const badge = page.getByTestId("topbar-menu").locator("span[aria-hidden]").filter({ hasText: "4" });
       const { color, contrast } = await ink(badge);
       expect([color, contrast >= 4.5]).toEqual([rgb("#0f0f0f"), true]);
