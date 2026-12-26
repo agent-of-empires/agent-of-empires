@@ -1,3 +1,4 @@
+import { Component, createRef, type ReactNode } from "react";
 import { useLazyPane } from "../../hooks/useLazyPane";
 import type { PluginUiEntry } from "../../lib/api";
 import { usePluginUiRefreshing } from "../../lib/pluginUiContext";
@@ -11,6 +12,39 @@ function stubPresentation(payload: Obj): Obj {
   return Object.fromEntries(
     ["title", "icon", "default_location"].filter((key) => payload[key] !== undefined).map((key) => [key, payload[key]]),
   );
+}
+
+/** When an update removes the focused control, the scroller takes the focus in the same step: the keyboard keeps its
+ *  place, and no button gets the focus later, under a key meant for something else. */
+class PaneScroller extends Component<{ children: ReactNode }> {
+  private readonly scroller = createRef<HTMLDivElement>();
+
+  getSnapshotBeforeUpdate(): boolean {
+    return !!this.scroller.current?.contains(document.activeElement);
+  }
+
+  componentDidUpdate(_props: unknown, _state: unknown, hadFocus: boolean) {
+    const scroller = this.scroller.current;
+    if (!hadFocus || !scroller || document.activeElement !== document.body) return;
+    // Only while it holds this focus: a lasting tabindex takes a pane without controls out of the browser's Tab order.
+    scroller.tabIndex = -1;
+    scroller.focus({ preventScroll: true });
+  }
+
+  render() {
+    return (
+      <div
+        ref={this.scroller}
+        onBlur={({ currentTarget }) => {
+          // The window losing the focus blurs it too, but it stays the active element.
+          if (document.activeElement !== currentTarget) currentTarget.removeAttribute("tabindex");
+        }}
+        className="min-h-0 flex-1 overflow-auto p-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500"
+      >
+        {this.props.children}
+      </div>
+    );
+  }
 }
 
 /** The scrollable body of one plugin pane: a `blocks` list or the simple
@@ -48,7 +82,7 @@ export function PluginPaneBody({
           <Spinner className="size-3" />
         </div>
       )}
-      <div className="min-h-0 flex-1 overflow-auto p-3">
+      <PaneScroller>
         {lazy?.status === "failed" ? (
           <div className="text-meta text-text-secondary" data-testid="plugin-pane-failed">
             Could not load this pane.
@@ -69,7 +103,7 @@ export function PluginPaneBody({
             )}
           </>
         )}
-      </div>
+      </PaneScroller>
       {footer && <PaneFooter footer={footer} />}
     </div>
   );

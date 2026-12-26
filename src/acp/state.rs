@@ -406,6 +406,12 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
+    /// The Daemon's user can't open `path`, a folder of the sandbox's config.
+    SandboxConfigUnreadable {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<String>,
+    },
     /// aoe could not install its pinned copy of the adapter. `repair` is the Daemon's
     /// `doctor --fix` line for it; a cause stored before it existed has none.
     AdapterSetupFailed {
@@ -457,6 +463,19 @@ fn repair_command(adapter: &str, repair: Option<&str>) -> String {
 }
 
 impl StartupCause {
+    /// The cause a launch error carries to clients that act on it, if it has one.
+    pub fn of_launch_error(error: &anyhow::Error) -> Option<Self> {
+        if error.is::<crate::session::SandboxLoginUnsupported>() {
+            return Some(Self::SandboxLoginUnsupported);
+        }
+        error
+            .downcast_ref::<crate::session::SandboxConfigUnreadable>()
+            .map(|unreadable| Self::SandboxConfigUnreadable {
+                path: unreadable.path.to_string_lossy().into_owned(),
+                repair: unreadable.repair.clone(),
+            })
+    }
+
     /// How to fix this cause, usually a command, if aoe knows one.
     pub fn hint(&self) -> Option<String> {
         match self {
@@ -493,6 +512,13 @@ impl StartupCause {
                 }
                 AdapterUnavailable::Unknown => None,
             },
+            Self::SandboxConfigUnreadable {
+                repair: Some(repair),
+                ..
+            } => Some(format!("Run `{repair}` where the Daemon runs, then Retry")),
+            Self::SandboxConfigUnreadable { path, repair: None } => Some(format!(
+                "Give the Daemon's user access to {path}, then Retry"
+            )),
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported
