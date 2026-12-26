@@ -864,7 +864,7 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_config_mounts_project(&config)?;
                 }
-                replacement = Some(ready_image.take().map_or_else(&ensure_image, Ok)?);
+                replacement = Some(ready_image.take().map_or_else(ensure_image, Ok)?);
                 // Read again: the hook ran unlocked, and only a container of
                 // another tool may be running here.
                 let force = wrong_tool
