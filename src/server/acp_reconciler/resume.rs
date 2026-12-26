@@ -289,8 +289,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                         let config_path = i.repo_config_path().to_path_buf();
                         i.sandbox_info.clone().map(|info| (info, config_path))
                     });
-                    let through_store =
-                        row.is_some_and(|i| i.fork_pending.is_some() || i.owes_log_match());
+                    let through_store = row.is_some_and(|i| {
+                        i.fork_pending.is_some() || state.unstored_session_changes.owes_log_match(i)
+                    });
                     (sandbox, through_store)
                 };
                 // The launch records the fork's roster on disk, which the cache may not hold yet,
@@ -1106,7 +1107,7 @@ mod tests {
                 crate::server::acp_events::retry_unstored_session_changes(&state).await;
                 // A later reload does not read the log again.
                 accept_runtime_read_cache_for_test(&state).await;
-                assert!(state.instances.read().await[0].acp_log_matched);
+                assert!(state.instances.read().await[0].acp_log_matched.is_some());
             }
             std::fs::write(storage.sessions_path(), b"{").unwrap();
             accept_runtime_read_cache_for_test(&state).await;

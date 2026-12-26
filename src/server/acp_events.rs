@@ -432,6 +432,9 @@ async fn session_still_answerable(state: &AppState, session_id: &str) -> bool {
 /// Seed deferred sessions whose logs moved, then replay turn ends the dropped
 /// frames carried.
 async fn recover_after_lag(state: &Arc<AppState>, skipped: u64) {
+    // Any identity change may be among the skipped frames. Before the first await, so a launch
+    // of any row reads the event log however long the recovery of another one takes.
+    state.unstored_session_changes.note_lag();
     tracing::warn!(
         target: "acp.event_listener",
         skipped,
@@ -460,16 +463,6 @@ async fn recover_after_lag(state: &Arc<AppState>, skipped: u64) {
     for id in retry_ids {
         recover_missed_retry_assignment(state, &id).await;
     }
-    // Any identity change may be among the skipped frames, so every row is matched again.
-    let mut rows = state.instances.write().await;
-    state
-        .unstored_session_changes
-        .lags
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    for row in rows.iter_mut() {
-        row.acp_log_matched = false;
-    }
-    drop(rows);
     reassert_held_waiting(state).await;
     if recovered > 0 {
         tracing::info!(
@@ -1199,7 +1192,7 @@ pub(crate) struct UnstoredSessionChanges {
     unreadable: std::sync::atomic::AtomicBool,
     /// The unreadable journal could not be moved aside, so it is never overwritten.
     unreadable_in_place: bool,
-    /// Counts listener lags, so a log read that began before one does not mark its row matched.
+    /// Counts listener lags; a row matched to the event log before the last one is stale.
     lags: std::sync::atomic::AtomicU64,
 }
 
@@ -1365,6 +1358,19 @@ impl UnstoredSessionChanges {
         }
     }
 
+    fn lags(&self) -> u64 {
+        self.lags.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn note_lag(&self) {
+        self.lags.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the Daemon must still match `row` to the event log.
+    pub(crate) fn owes_log_match(&self, row: &Instance) -> bool {
+        row.is_structured() && row.acp_log_matched != Some(self.lags())
+    }
+
     /// Whether `row` may not resume yet: an unreadable journal may hold a clear for it.
     fn holds_back(&self, row: &Instance) -> bool {
         self.unreadable.load(std::sync::atomic::Ordering::Acquire)
@@ -1382,27 +1388,21 @@ static JOURNAL_WRITES_FAIL: std::sync::atomic::AtomicBool =
 /// read and the row still owes the check. The caller holds the session's instance lock.
 async fn keep_logged_changes(state: &Arc<AppState>, id: &str) -> anyhow::Result<()> {
     let row = match state.instances.read().await.iter().find(|row| row.id == id) {
-        Some(row) if row.owes_log_match() => row.clone(),
+        Some(row) if state.unstored_session_changes.owes_log_match(row) => row.clone(),
         _ => return Ok(()),
     };
     let owner = state.clone();
     tokio::task::spawn_blocking(move || {
-        let lags = || {
-            let lags = &owner.unstored_session_changes.lags;
-            lags.load(std::sync::atomic::Ordering::SeqCst)
-        };
-        let before = lags();
+        // Before the read, so a lag during it leaves the row stale.
+        let lags = owner.unstored_session_changes.lags();
         keep_logged_changes_of(&owner, &row)?;
         let mut rows = owner.instances.blocking_write();
-        if lags() != before {
-            return Ok(());
-        }
         // A reload may have replaced the row since; that one is still unmatched.
         if let Some(current) = rows
             .iter_mut()
             .find(|current| current.id == row.id && current.acp_change_seq == row.acp_change_seq)
         {
-            current.acp_log_matched = true;
+            current.acp_log_matched = Some(lags);
         }
         Ok(())
     })
@@ -1553,9 +1553,13 @@ pub(crate) async fn store_unstored_session_changes(state: &Arc<AppState>) {
 /// Whether `id` may not resume yet: its row is not matched to the event log, or an unreadable
 /// journal may hold a clear for it.
 async fn held_back(state: &AppState, id: &str) -> bool {
-    state.instances.read().await.iter().any(|row| {
-        row.id == id && (row.owes_log_match() || state.unstored_session_changes.holds_back(row))
-    })
+    let unstored = &state.unstored_session_changes;
+    state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|row| row.id == id && (unstored.owes_log_match(row) || unstored.holds_back(row)))
 }
 
 pub(crate) struct UnstoredSessionChange {
@@ -1813,7 +1817,7 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
         .read()
         .await
         .iter()
-        .filter(|row| row.owes_log_match())
+        .filter(|row| changes.owes_log_match(row))
         .map(|row| row.id.clone())
         .collect();
     ids.extend(
@@ -2305,6 +2309,17 @@ async fn persist_assignment(
     if !save {
         return None;
     }
+    // Until the write lands only the event log is sure to hold it, so the next launch or tick
+    // reads that. Before the write, which can be refused after its caller was cancelled.
+    if let Some(row) = state
+        .instances
+        .write()
+        .await
+        .iter_mut()
+        .find(|row| row.id == frame.session_id)
+    {
+        row.acp_log_matched = None;
+    }
     match save_assignment(state, frame, assigned_id, from_replay).await {
         Ok(idle) => {
             settle_assignment(state, frame, from_replay).await;
@@ -2313,11 +2328,6 @@ async fn persist_assignment(
         Err(error) => {
             tracing::warn!(target: "acp.event_listener", session = %frame.session_id,
                 "save after acp_session_id update: {error:#}");
-            // Only the event log is sure to hold it now, so the next launch or tick reads that.
-            let mut rows = state.instances.write().await;
-            if let Some(row) = rows.iter_mut().find(|row| row.id == frame.session_id) {
-                row.acp_log_matched = false;
-            }
             None
         }
     }
@@ -5539,7 +5549,7 @@ mod tests {
             row.acp_session_id = held.map(Into::into);
             row.fork_pending = (saved == Some(0) && held.is_none()).then(|| "parent".into());
             row.acp_change_seq = saved;
-            row.acp_log_matched = false;
+            row.acp_log_matched = None;
             let id = row.id.clone();
             let state = test_support::build_native_test_app_state(vec![row]).await;
             let store = &state.acp_event_store;
@@ -5568,7 +5578,7 @@ mod tests {
         let mut row = Instance::new("fork", "/tmp");
         row.view = crate::session::View::Structured;
         row.fork_pending = Some("parent".into());
-        row.acp_log_matched = false;
+        row.acp_log_matched = None;
         let id = row.id.clone();
         let state = test_support::build_native_test_app_state(vec![row]).await;
         let store = &state.acp_event_store;
@@ -5609,7 +5619,7 @@ mod tests {
             row.view = crate::session::View::Structured;
             row.acp_session_id = held.map(Into::into);
             row.fork_pending = forking.then(|| "parent".into());
-            row.acp_log_matched = false;
+            row.acp_log_matched = None;
             let id = row.id.clone();
             let state = test_support::build_native_test_app_state(vec![row]).await;
             let store = &state.acp_event_store;
@@ -5702,6 +5712,51 @@ mod tests {
         }
     }
 
+    /// A launch reads what a lagged listener skipped while the lag recovery still waits on
+    /// another Session.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_launch_during_lag_recovery_of_another_session_reads_the_log() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::set_unread_enabled(true);
+        let row = |title: &str| {
+            let mut row = Instance::new(title, "/tmp");
+            row.view = crate::session::View::Structured;
+            row
+        };
+        let (mut busy, mut cleared) = (row("busy"), row("cleared"));
+        busy.status = Status::Running;
+        cleared.acp_session_id = Some("old".into());
+        let (busy_id, id) = (busy.id.clone(), cleared.id.clone());
+        let state = test_support::build_native_test_app_state(vec![busy, cleared]).await;
+        let stopped = crate::acp::Event::Stopped {
+            reason: "prompt_complete".into(),
+            initiator: None,
+        };
+        let store = &state.acp_event_store;
+        store.record(&busy_id, 1, &stopped).unwrap();
+        store
+            .record(&id, 1, &crate::acp::Event::SessionCleared)
+            .unwrap();
+
+        // The recovery applies the missed turn end, then waits here to mark it unread.
+        let held = state.instance_lock(&busy_id).await.lock_owned().await;
+        let owner = state.clone();
+        let recovery = tokio::spawn(async move { recover_after_lag(&owner, 1).await });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.instances.read().await[0].status != Status::Idle {
+            assert!(tokio::time::Instant::now() < deadline, "never recovered");
+            tokio::task::yield_now().await;
+        }
+        let launch =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
+        assert!(launch.await.is_ok());
+        assert!(!recovery.is_finished());
+        assert_eq!(state.instances.read().await[1].acp_session_id, None);
+        drop(held);
+        recovery.await.unwrap();
+    }
+
     /// A clear among the frames a lagged listener skipped lands from the event log.
     #[tokio::test]
     #[serial_test::serial]
@@ -5721,30 +5776,53 @@ mod tests {
     }
 
     /// A fork's first assignment whose save is refused lands from the event log although its row
-    /// never leaves memory.
+    /// never leaves memory, also when its caller was cancelled before the refusal.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_refused_first_assignment_completes_the_fork_from_the_log() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut row = Instance::new("fork", "/tmp");
-        row.view = crate::session::View::Structured;
-        row.fork_pending = Some("parent".into());
-        let id = row.id.clone();
-        let state = test_support::build_native_test_app_state(vec![row]).await;
-        let frame = assigned(&id, 1, "child", 1);
-        state.acp_event_store.record(&id, 1, &frame.event).unwrap();
-        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
-            code: crate::daemon::ReloadFailureCode::ProfileData,
-            profiles: vec!["default".into()],
-        };
-        persist_assigned_observation(&state, &frame, "child".into(), false).await;
-        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
-        let launch =
-            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
-        assert!(launch.await.is_ok());
-        let disk = test_support::load_instances_from_disk_for_test("default");
-        assert_eq!(disk[0].acp_session_id.as_deref(), Some("child"));
-        assert!(disk[0].fork_pending.is_none());
+        for cancelled in [false, true] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let mut row = Instance::new("fork", "/tmp");
+            row.view = crate::session::View::Structured;
+            row.fork_pending = Some("parent".into());
+            let id = row.id.clone();
+            let state = test_support::build_native_test_app_state(vec![row]).await;
+            let frame = assigned(&id, 1, "child", 1);
+            state.acp_event_store.record(&id, 1, &frame.event).unwrap();
+            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+                code: crate::daemon::ReloadFailureCode::ProfileData,
+                profiles: vec!["default".into()],
+            };
+            let gate = cancelled.then(|| kept_write_gate_for_test(&id));
+            let owner = state.clone();
+            let save = tokio::spawn(async move {
+                persist_assigned_observation(&owner, &frame, "child".into(), false).await;
+            });
+            let paused = match gate {
+                Some(gate) => {
+                    gate.entered.await.unwrap();
+                    save.abort();
+                    assert!(save.await.unwrap_err().is_cancelled());
+                    Some(gate.resume)
+                }
+                None => {
+                    save.await.unwrap();
+                    None
+                }
+            };
+            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+            let launch =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
+            assert!(launch.await.is_ok(), "{cancelled}");
+            let disk = test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(
+                disk[0].acp_session_id.as_deref(),
+                Some("child"),
+                "{cancelled}"
+            );
+            assert!(disk[0].fork_pending.is_none(), "{cancelled}");
+            drop(paused);
+        }
     }
 
     /// Changes dropped with the launch they were kept for do not return to an empty row from the
@@ -5774,7 +5852,7 @@ mod tests {
 
         let store = &state.acp_event_store;
         store.record(&id, 3, &frame.event).unwrap();
-        state.instances.write().await[0].acp_log_matched = false;
+        state.instances.write().await[0].acp_log_matched = None;
         retry_unstored_session_changes(&state).await;
         let disk = test_support::load_instances_from_disk_for_test("default");
         assert_eq!(disk[0].acp_session_id, None);

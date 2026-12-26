@@ -1280,9 +1280,10 @@ pub struct Instance {
 
     // Live process state and durable capture-generation guards.
     /// The Daemon matched this row to the event log, so it keeps every logged identity change
-    /// the row does not reflect. A row read from disk starts unmatched, however it arrived.
+    /// the row does not reflect. Holds the count of listener lags it was matched at; a later lag
+    /// makes it stale. A row read from disk starts unmatched, however it arrived.
     #[serde(skip)]
-    pub acp_log_matched: bool,
+    pub acp_log_matched: Option<u64>,
     /// Latest ACP initialize result for session/load. A daemon restart returns
     /// this to unknown until the worker reconnects.
     #[serde(skip)]

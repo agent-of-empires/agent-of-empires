@@ -113,13 +113,9 @@ impl Instance {
 
     /// A row another process put back to an earlier change is matched again.
     fn inherit_log_match(&mut self, previous: &Self) {
-        self.acp_log_matched |=
-            previous.acp_log_matched && self.acp_change_seq >= previous.acp_change_seq;
-    }
-
-    /// Whether the Daemon must still match this row to the event log.
-    pub fn owes_log_match(&self) -> bool {
-        self.is_structured() && !self.acp_log_matched
+        if self.acp_change_seq >= previous.acp_change_seq {
+            self.acp_log_matched = self.acp_log_matched.max(previous.acp_log_matched);
+        }
     }
 
     /// Mutates launch-owned state. A strictly newer lifecycle generation also
