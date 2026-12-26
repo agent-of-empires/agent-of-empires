@@ -1066,6 +1066,23 @@ it("callPluginWorker gives up on a reply whose body stalls, later than any decla
   expect(deadlineMs).toBeGreaterThan(60_000);
 });
 
+it("invokePluginAction gives up on a Daemon that never answers", async () => {
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  fetchSpy.mockImplementationOnce(
+    (_url, { signal } = {}) =>
+      new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason))),
+  );
+  try {
+    const call = api.invokePluginAction("p", "m", "s1");
+    expect(timeout).toHaveBeenCalledWith(api.WRITE_RECEIPT_DEADLINE_MS);
+    deadline.abort();
+    expect(await call).toBeNull();
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
 describe("queue answers that are not the Daemon's", () => {
   const page = (status: number) =>
     new Response("<!doctype html>", { status, headers: { "Content-Type": "text/html" } });
