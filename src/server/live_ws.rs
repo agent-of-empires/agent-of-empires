@@ -1263,14 +1263,19 @@ async fn handle_live_ws_inner(
             return;
         }
     }
-    match wait_for_tmux_ready(&tmux_name).await {
-        PaneReadiness::Ready => {}
-        PaneReadiness::Dead => {
+    let ready = shutdown.run_until_cancelled(wait_for_tmux_ready(&tmux_name));
+    match ready.await {
+        Some(PaneReadiness::Ready) => {}
+        None => {
+            close_early(&mut socket, CLOSE_CODE_GOING_AWAY, "connection closed").await;
+            return;
+        }
+        Some(PaneReadiness::Dead) => {
             warn!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "pane dead, closing 4001");
             close_early(&mut socket, CLOSE_CODE_PTY_DEAD, "pty_dead").await;
             return;
         }
-        PaneReadiness::NotReady => {
+        Some(PaneReadiness::NotReady) => {
             warn!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "tmux not ready, closing 1013");
             close_early(&mut socket, CLOSE_CODE_TRY_AGAIN_LATER, "tmux_not_ready").await;
             return;
@@ -4292,6 +4297,34 @@ mod tests {
                 .await;
             },
         ));
+    }
+
+    /// The session has no tmux session, so the terminal would wait for one and close with 1013.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_login_that_ended_does_not_wait_for_tmux() {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = crate::session::Instance::new("no tmux", "/tmp");
+        let id = row.id.clone();
+        let ended = crate::server::auth::AuthenticatedBrowserSession("ended".into());
+        let router = axum::Router::new()
+            .route("/{id}", axum::routing::get(live_terminal_ws))
+            .layer(axum::Extension(ended))
+            .with_state(crate::server::test_support::build_test_app_state(vec![row]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let url = format!("ws://{address}/{id}");
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let limit = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+        let first = tokio::time::timeout(limit, socket.next()).await.unwrap();
+        let Some(Ok(Ws::Close(Some(frame)))) = first else {
+            panic!("expected a close, got {first:?}");
+        };
+        assert_eq!(u16::from(frame.code), CLOSE_CODE_GOING_AWAY);
+        server.abort();
     }
 
     /// The agent terminal, the structured view, and the status and runtime streams, through the real
