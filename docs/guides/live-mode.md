@@ -105,7 +105,9 @@ This restriction applies to Live Send and new native attaches. If you already
 attached with `Tab`, the native tmux client stays attached and can still send
 input when the Daemon stops or loses its connection to the TUI. A read-only
 Daemon can refuse a new attach, but it does not revoke an existing one.
-Detach from tmux to return to the TUI and reconnect there.
+To return to the TUI, use the tmux prefix followed by `L` if you switched
+sessions inside tmux, or the prefix followed by `d` if you attached from
+outside tmux. Reconnect in the TUI with `r`.
 
 ## Configuration
 
