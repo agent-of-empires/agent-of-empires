@@ -60,13 +60,16 @@ function keysWithPrefix(prefix: string): string[] {
 
 const persistedKeys = () => keysWithPrefix(STORAGE_KEY_PREFIX);
 
-/** Whether a transcript has the only copy of a pending row or a dismissed label, which the Daemon can't give back. */
+/** Whether a transcript has the only copy of a pending row, a dismissed label or a rejected prompt. */
 function holdsOnlyCopy(key: string, { state }: PersistedEntry): boolean {
   const sessionId = key.slice(STORAGE_KEY_PREFIX.length);
   try {
     return (
       state.queuedPrompts.some((q) => q.pending && !isDurable(sessionId, q.id)) ||
-      (state.dismissedLabels ?? []).some((id) => !isDismissal(labelledKey(sessionId, id)))
+      // An expired marker goes with the next sweep.
+      (state.dismissedLabels ?? []).some((id) => !isDismissal(labelledKey(sessionId, id), Date.now() - STATE_TTL_MS)) ||
+      // A replay reads only the latest events, which may no longer hold the rejection.
+      state.rejectedPrompts.length > 0
     );
   } catch {
     // Malformed, so it doesn't load either.
@@ -94,8 +97,9 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
     }
     const [victim, raw] = firstCorrupt ?? oldest ?? [];
     if (!victim) return false;
-    // Another tab saved or removed it since: choose again.
-    if (window.localStorage.getItem(victim) !== raw) return evictOldestPersistedAcpState(currentKey);
+    const now = window.localStorage.getItem(victim);
+    // Another tab saved it since: choose again. One it removed has made room already.
+    if (now !== null && now !== raw) return evictOldestPersistedAcpState(currentKey);
     window.localStorage.removeItem(victim);
     return true;
   } catch {
@@ -359,8 +363,10 @@ const labelledKey = (sessionId: string, id: string) => labelledPrefix(sessionId)
 // Not those of a Session whose id continues this one after a colon.
 const labelledKeys = (sessionId: string) =>
   keysWithPrefix(labelledPrefix(sessionId)).filter((k) => !k.slice(labelledPrefix(sessionId).length).includes(":"));
-const isDismissal = (key: string) =>
-  parseEntry<{ savedAt: number; dismissed?: true }>(window.localStorage.getItem(key))?.dismissed === true;
+const isDismissal = (key: string, since = 0) => {
+  const entry = parseEntry<{ savedAt: number; dismissed?: true }>(window.localStorage.getItem(key));
+  return entry?.dismissed === true && entry.savedAt >= since;
+};
 const LABELLED_ROWS_CAP = 20;
 // Per session, the label and attempt this tab has stored for each row, so it removes only entries it wrote or read.
 const storedLabels = new Map<string, Map<string, string>>();
@@ -467,7 +473,7 @@ function syncDismissedLabels(sessionId: string, labels: readonly string[]): void
 
 /** Reading renews the entries, so they expire only with a Session nobody opens. */
 function readDismissedLabels(sessionId: string): string[] {
-  const keys = labelledKeys(sessionId).filter(isDismissal);
+  const keys = labelledKeys(sessionId).filter((k) => isDismissal(k));
   keys.forEach(storeDismissal);
   const labels = keys.map((k) => decodeURIComponent(k.slice(labelledPrefix(sessionId).length)));
   storedDismissals.set(sessionId, labels);

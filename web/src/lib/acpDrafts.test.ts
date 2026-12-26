@@ -568,6 +568,20 @@ describe("drafts in full storage (#7961)", () => {
     expect(errors).toEqual([]);
   });
 
+  it("keeps the draft another tab saves while this one makes room for late dictation", () => {
+    saveState(1);
+    loadDraft("s-1");
+    const { setItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(function (this: Storage, key) {
+      setItem.call(this, key, "theirs");
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    });
+    saveOwnDraft("s-1", "dictated", true);
+    expect(getDraft("s-1")).toBe("theirs");
+    expect(loadDraft("s-1")).toBe("dictated");
+    clearSentDraft("s-1");
+  });
+
   it("says storage is full, removing no other key, once no saved state is left to evict", () => {
     const errors = toastErrors();
     setDraft("s-2", "another draft");

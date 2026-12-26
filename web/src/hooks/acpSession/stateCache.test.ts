@@ -410,7 +410,7 @@ describe("pending queued rows", () => {
     spy.mockRestore();
   });
 
-  it("never evicts a transcript with the only copy of a pending row or a dismissed label", () => {
+  it("never evicts a transcript with the only copy of a pending row, a dismissed label or a rejected prompt", () => {
     const state = { ...withRows(row("a"), row("b")), dismissedLabels: ["d"] };
     // Leaves "a" and "d" an entry of their own, and "b" a terminal mark.
     cacheSet("pr-copies", state);
@@ -418,10 +418,11 @@ describe("pending queued rows", () => {
     writeEntry("pr-copies", state);
     writeEntry("pr-row", { ...withRows(row("a")) });
     writeEntry("pr-label", { ...withRows(), dismissedLabels: ["d"] });
+    writeEntry("pr-rejected", { ...withRows(), rejectedPrompts: [{ id: "r", text: "again" }] });
     writeEntry("pr-malformed", { queuedPrompts: [null] });
     while (evictOldestPersistedAcpState(""));
     const left = Object.keys(localStorage).filter((k) => k.startsWith(STORAGE_KEY_PREFIX));
-    expect(left.sort()).toEqual([key("pr-label"), key("pr-row")]);
+    expect(left.sort()).toEqual([key("pr-label"), key("pr-rejected"), key("pr-row")]);
   });
 
   it("never stores attachment rows, and clearAcpCache removes the entries", () => {
@@ -459,18 +460,20 @@ describe("eviction on quota (#1345)", () => {
     expect(localStorage.getItem(CURRENT)).not.toBeNull();
   });
 
-  it("chooses again when another tab saves the oldest entry meanwhile", () => {
+  it.each([
+    ["saves", "chooses again", () => writeEntry("sess-old", undefined, Date.now() + 1), "sess-old"],
+    ["removes", "removes no other", () => localStorage.removeItem(key("sess-old")), "sess-new"],
+  ])("when another tab %s the oldest entry meanwhile, %s", (_does, _then, otherTab, left) => {
     writeEntry("sess-old", undefined, Date.now() - DAY_MS);
     writeEntry("sess-new");
     const { getItem } = Storage.prototype;
     vi.spyOn(Storage.prototype, "getItem").mockImplementationOnce(function (this: Storage, k) {
       const raw = getItem.call(this, k);
-      writeEntry("sess-old", undefined, Date.now() + 1);
+      otherTab();
       return raw;
     });
     expect(evictOldestPersistedAcpState(CURRENT)).toBe(true);
-    expect(localStorage.getItem(key("sess-old"))).not.toBeNull();
-    expect(localStorage.getItem(key("sess-new"))).toBeNull();
+    expect(Object.keys(localStorage)).toEqual([key(left)]);
   });
 });
 
@@ -773,6 +776,7 @@ describe("Not sent and Not confirmed rows", () => {
       vi.advanceTimersByTime(8 * DAY_MS);
       cacheSet("dismissed-used", { ...dismissed, lastSeq: 5 });
       flushPersist();
+      expect(evictOldestPersistedAcpState("")).toBe(false);
       const reloaded = await reload();
       reloaded.sweepExpiredStorage();
       expect(localStorage.getItem("aoe:acp-unsent:v1:dismissed-used:p1%404")).toBeNull();

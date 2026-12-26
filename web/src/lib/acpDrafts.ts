@@ -47,7 +47,7 @@ function readMarker(sessionId: string): AttachmentMarker | null {
   return parseMarker(safeGetItem(attachmentKey(sessionId)));
 }
 
-/** Evicts saved transcripts, oldest first, until the write fits: the Daemon can rebuild those, but not a draft. */
+/** Evicts saved transcripts, oldest first, until the write fits: the Daemon has those conversations, but no draft. */
 function storeDraftItem(key: string, value: string): boolean {
   while (!safeSetItem(key, value)) {
     if (!evictOldestPersistedAcpState(key)) return false;
@@ -167,6 +167,11 @@ export function saveOwnDraft(sessionId: string, text: string, late = false): voi
     if (text) yielded.set(sessionId, text);
     else yielded.delete(sessionId);
     return notify(sessionId);
+  }
+  // Another tab can save while this one makes room, so late text checks again before each try.
+  const key = draftKey(sessionId);
+  if (late && text && !safeSetItem(key, text) && evictOldestPersistedAcpState(key)) {
+    return saveOwnDraft(sessionId, text, late);
   }
   setDraft(sessionId, text);
 }
