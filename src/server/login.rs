@@ -202,7 +202,10 @@ impl LoginManager {
     ) -> String {
         let session_id = super::generate_token();
         let session = LoginSession::new(binding_secret_bytes, created_ip, user_agent);
-        self.add_session(&mut self.sessions.write().await, &session_id, session);
+        {
+            let mut sessions = self.sessions.write().await;
+            self.add_session(&mut sessions, &session_id, session);
+        }
         self.persist().await;
         session_id
     }
