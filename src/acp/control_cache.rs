@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::event_store::{last_replay_gap_end, CheckpointWrite, EventStore, StoredCheckpoint};
+use super::event_store::{
+    last_replay_gap_end, CheckpointWrite, ControlReplay, EventStore, StoredCheckpoint,
+};
 use super::state::{AcpSessionId, AcpState, AgentName, Event, FOLD_VERSION};
 use crate::session::Status;
 
@@ -470,6 +472,7 @@ pub fn hydrate(
 struct ColdFold {
     state: AcpState,
     last_seq: u64,
+    stale: Option<StoredCheckpoint>,
     /// Seq of the checkpoint it restored (0 for none).
     since: u64,
     replay_boundary: Option<u64>,
@@ -493,6 +496,7 @@ fn fold_cold(
         ColdFold {
             state: AcpState::new(AcpSessionId(session_id.to_string()), agent, model),
             last_seq: 0,
+            stale: None,
             since: 0,
             replay_boundary: None,
             at_mark: None,
@@ -509,56 +513,34 @@ fn try_fold_cold(
     model: Option<String>,
     mark: Option<u64>,
 ) -> rusqlite::Result<ColdFold> {
-    let restored = store.load_checkpoint(session_id).and_then(|stored| {
-        let state = parse_checkpoint(&stored);
-        if state.is_none() {
-            tracing::debug!(target: "acp.control_fold", session = %session_id, version = stored.fold_version, "dropped an unusable control checkpoint");
-            store.delete_checkpoint(session_id);
+    store.with_control_replay(session_id, |replay| {
+        if let Some(stored) = &replay.checkpoint {
+            if let Some(mut state) = parse_checkpoint(stored) {
+                let since = stored.last_seq;
+                let final_agent = replay.switched_to.as_deref().unwrap_or(&state.agent.0);
+                if since <= replay.head && !replay.pruned && (since == 0 || final_agent == agent.0) {
+                    state.model = model;
+                    return fold_pages(&replay, state, since, mark);
+                }
+            }
+            tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = stored.last_seq, head = replay.head, "unusable control checkpoint");
         }
-        // No event sets the model, so a full replay would carry the Instance's.
-        state.map(|state| (AcpState { model: model.clone(), ..state }, stored.last_seq))
-    });
-    let fresh = || {
-        AcpState::new(
-            AcpSessionId(session_id.to_string()),
-            agent.clone(),
-            model.clone(),
-        )
-    };
-    let since = restored.as_ref().map_or(0, |(_, seq)| *seq);
-    let (head, switched_to) = store.try_head_and_last_switch(session_id, since)?;
-    let Some((state, since)) = restored else {
-        return fold_pages(store, session_id, fresh(), 0, head, mark);
-    };
-    // Agent switches are logged, so a fold whose tail does not end on the
-    // Instance's agent disagrees with it: replay in full.
-    let agent_disagrees = since > 0 && switched_to.as_deref().unwrap_or(&state.agent.0) != agent.0;
-    // After a prune only pinned rows survive at or below the checkpoint.
-    let pruned = || since > 0 && store.pruned_past(session_id, since);
-    if !(since > head || agent_disagrees || since < head && pruned()) {
-        let cold = fold_pages(store, session_id, state, since, head, mark)?;
-        // Checked after the tail read, so a prune racing it is caught.
-        if !(cold.last_seq > since && pruned()) {
-            return Ok(cold);
-        }
-    }
-    tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = since, head, agent_disagrees, "dropped a control checkpoint the log does not continue");
-    // A partial read neither replaces nor trusts the checkpoint.
-    let cold = fold_pages(store, session_id, fresh(), 0, head, mark)?;
-    store.delete_checkpoint(session_id);
-    Ok(cold)
+        let fresh = AcpState::new(AcpSessionId(session_id.to_string()), agent, model);
+        let mut cold = fold_pages(&replay, fresh, 0, mark)?;
+        cold.stale = replay.checkpoint;
+        Ok(cold)
+    })
 }
 
 /// Fold the events in `(since, head]` onto `state`, reading at most
 /// [`CHECKPOINT_INTERVAL`] seqs at a time.
 fn fold_pages(
-    store: &EventStore,
-    session_id: &str,
+    replay: &ControlReplay<'_>,
     mut state: AcpState,
     since: u64,
-    head: u64,
     mark: Option<u64>,
 ) -> rusqlite::Result<ColdFold> {
+    let head = replay.head;
     let from_checkpoint = since > 0;
     // A checkpoint may itself summarize a replay with a gap.
     let mut replay_boundary = from_checkpoint.then(|| since.saturating_add(1));
@@ -573,7 +555,7 @@ fn fold_pages(
         let through = head.min(after + CHECKPOINT_INTERVAL);
         // Like a live fold, an event that does not apply is skipped, and gaps
         // left by retention or undecodable rows are expected.
-        let events = store.try_replay_through(session_id, after, through)?;
+        let events = replay.page(after, through)?;
         replay_boundary = last_replay_gap_end(last_seq, &events).or(replay_boundary);
         for (seq, event) in events {
             match mark {
@@ -594,7 +576,7 @@ fn fold_pages(
     }
     tracing::debug!(
         target: "acp.control_fold",
-        session = %session_id,
+        session = %replay.session_id,
         from_checkpoint,
         replayed,
         last_seq,
@@ -608,6 +590,7 @@ fn fold_pages(
     Ok(ColdFold {
         state,
         last_seq,
+        stale: None,
         since,
         replay_boundary,
         at_mark,
@@ -625,6 +608,7 @@ fn checkpoint_cold(
     let ColdFold {
         state,
         last_seq,
+        stale,
         since,
         at_mark,
         write,
@@ -632,6 +616,9 @@ fn checkpoint_cold(
         read_ok,
     } = cold;
     let mut checkpointed = since;
+    if let Some(stale) = stale {
+        gate.write(|| store.discard_checkpoint(session_id, &stale));
+    }
     if write {
         match state.to_checkpoint() {
             Ok(json) => {
@@ -879,6 +866,29 @@ mod tests {
         );
         assert_eq!(fold.checkpointed_seq, 0);
         assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 2);
+    }
+
+    #[test]
+    fn a_failed_second_page_preserves_the_unusable_checkpoint_and_leaves_no_cache() {
+        let store = EventStore::temporary_for_test(2).unwrap();
+        store.record("s-1", 1, &approval()).unwrap();
+        store
+            .record("s-1", CHECKPOINT_INTERVAL + 1, &chunk("x"))
+            .unwrap();
+        store.write_checkpoint("s-1", 1, Status::Waiting, "{");
+        store
+            .hold_writer()
+            .execute_batch("UPDATE acp_events SET event_json = x'ff' WHERE seq > 1")
+            .unwrap();
+
+        let cache = ControlStateCache::new();
+        let (_, _, read_ok) = cache.get_or_hydrate_checked("s-1", |gate| {
+            hydrate(&store, "s-1", AgentName("claude".into()), None, None, gate).0
+        });
+        assert_eq!(store.rows_read(), 1);
+        assert!(!read_ok);
+        assert!(!cache.is_hydrated("s-1"));
+        assert_eq!(store.load_checkpoint("s-1").unwrap().state_json, "{");
     }
 
     /// A fold read before `clear_session_events` replaced the log must not be
