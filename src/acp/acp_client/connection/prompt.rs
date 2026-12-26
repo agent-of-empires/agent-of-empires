@@ -760,7 +760,7 @@ impl Session {
                     "_session/steering raced the turn's end; re-dispatching as a normal prompt"
                 );
                 self.pending_prompts.push_back(prompt);
-                self.pending_prompts.extend(turn.steer_backlog.drain(..));
+                self.pending_prompts.append(&mut turn.steer_backlog);
             }
             Ok(outcome @ (SteerOutcome::StartedNewTurn | SteerOutcome::Unknown)) => {
                 // Consumed into a detached turn: resending would duplicate it.
