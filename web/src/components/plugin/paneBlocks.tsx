@@ -11,7 +11,18 @@ import { lazyView } from "../../lib/lazyView";
 const BlockMarkdown = lazyView(() => import("./BlockMarkdown").then((m) => m.BlockMarkdown), null);
 import { BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM, CAPTION_INLINE, NOTE_TEXT } from "../../lib/surfaces";
 import { BadgeChip, Spinner } from "./SlotChrome";
-import { isObject, objectList, pluginLinkProps, renderIcon, safeHref, str, type Obj } from "./slotPayload";
+import {
+  actionParams,
+  blockAction,
+  isObject,
+  keyedBlocks,
+  objectList,
+  pluginLinkProps,
+  renderIcon,
+  safeHref,
+  str,
+  type Obj,
+} from "./slotPayload";
 
 interface BlockProps {
   block: Obj;
@@ -19,11 +30,6 @@ interface BlockProps {
   sessionId?: string;
   /** Set by `BlockColumns`: a narrow column breaks long row text instead of ellipsizing it. */
   wrap?: boolean;
-}
-
-// Forwarded verbatim with the action; the host injects the authoritative session_id.
-function actionParams(block: Obj): Obj | undefined {
-  return isObject(block.params) ? block.params : undefined;
 }
 
 function children(block: Obj): Obj[] {
@@ -185,6 +191,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
       <div className={`flex items-stretch text-meta md:text-body ${shell}`} data-testid="plugin-row-selectable">
         <button
           type="button"
+          data-pane-action={blockAction(block)}
           onClick={() => run(method, actionParams(block))}
           disabled={busy}
           aria-busy={busy || undefined}
@@ -214,6 +221,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
     <a
       className="block rounded px-1 py-0.5 text-meta md:text-body hover:bg-surface-700/40"
       {...pluginLinkProps(safe)}
+      data-pane-action={blockAction(block)}
       title={tooltip}
       aria-label={ariaLabel}
     >
@@ -244,7 +252,13 @@ function BlockAction({ block, pluginId, sessionId, stretch = false }: BlockProps
   // A disabled action must not stay clickable through its href.
   if (safe && !method && !disabled) {
     return (
-      <a {...pluginLinkProps(safe)} title={tooltip} data-testid="plugin-pane-action" className={className}>
+      <a
+        {...pluginLinkProps(safe)}
+        data-pane-action={blockAction(block)}
+        title={tooltip}
+        data-testid="plugin-pane-action"
+        className={className}
+      >
         {leading}
         {label}
         <ArrowUpRight className="size-3" aria-hidden />
@@ -254,6 +268,7 @@ function BlockAction({ block, pluginId, sessionId, stretch = false }: BlockProps
   return (
     <button
       type="button"
+      data-pane-action={blockAction(block)}
       onClick={method ? () => run(method, actionParams(block)) : undefined}
       disabled={busy || disabled || !method}
       aria-busy={busy || undefined}
@@ -306,8 +321,8 @@ function BlockCallout({ block, pluginId, sessionId }: BlockProps) {
           {detail && <div className={`leading-snug ${NOTE_TEXT}`}>{detail}</div>}
         </div>
       </div>
-      {actions.map((a, i) => (
-        <BlockAction key={i} block={a} pluginId={pluginId} sessionId={sessionId} stretch />
+      {keyedBlocks(actions).map(([key, a]) => (
+        <BlockAction key={key} block={a} pluginId={pluginId} sessionId={sessionId} stretch />
       ))}
     </div>
   );
@@ -466,8 +481,8 @@ function BlockColumns({ block, pluginId, sessionId, wrap }: BlockProps) {
       className={`grid gap-1.5 ${kids.length > 1 ? "grid-cols-2" : "grid-cols-1"}`}
       data-testid="plugin-pane-columns"
     >
-      {kids.map((c, i) => (
-        <DetailBlock key={i} block={c} pluginId={pluginId} sessionId={sessionId} wrap={childWrap} />
+      {keyedBlocks(kids).map(([key, c]) => (
+        <DetailBlock key={key} block={c} pluginId={pluginId} sessionId={sessionId} wrap={childWrap} />
       ))}
     </div>
   );
@@ -476,8 +491,8 @@ function BlockColumns({ block, pluginId, sessionId, wrap }: BlockProps) {
 /** A titled group; `boxed` draws a card, `scroll` caps height, `collapsible` folds it. */
 function BlockSection({ block, pluginId, sessionId, wrap }: BlockProps) {
   const title = str(block, "title");
-  const body = children(block).map((c, i) => (
-    <DetailBlock key={i} block={c} pluginId={pluginId} sessionId={sessionId} wrap={wrap} />
+  const body = keyedBlocks(children(block)).map(([key, c]) => (
+    <DetailBlock key={key} block={c} pluginId={pluginId} sessionId={sessionId} wrap={wrap} />
   ));
   const tone = validTone(block.tone);
   const icon = lucideIcon(str(block, "icon"));

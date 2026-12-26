@@ -1,11 +1,11 @@
-import { Component, createRef, type ReactNode } from "react";
+import { Component, createRef, Fragment, type ReactNode } from "react";
 import { useLazyPane } from "../../hooks/useLazyPane";
 import type { PluginUiEntry } from "../../lib/api";
 import { usePluginUiRefreshing } from "../../lib/pluginUiContext";
 import { lucideIcon, payloadStr, toneTextClass, validTone } from "../../lib/pluginUi";
 import { DetailBlock } from "./paneBlocks";
 import { Spinner } from "./SlotChrome";
-import { isObject, objectList, renderIcon, str, type Obj } from "./slotPayload";
+import { isObject, keyedBlocks, objectList, renderIcon, str, type Obj } from "./slotPayload";
 
 /** Only these stub keys carry into a rendered pane; any other stub key could suppress the rendered content form. */
 function stubPresentation(payload: Obj): Obj {
@@ -14,17 +14,32 @@ function stubPresentation(payload: Obj): Obj {
   );
 }
 
-/** When an update removes the focused control, the scroller takes the focus in the same step: the keyboard keeps its
- *  place, and no button gets the focus later, under a key meant for something else. */
-class PaneScroller extends Component<{ children: ReactNode }> {
+interface ScrollerProps {
+  /** The pane and session shown. A change replaces the content, so no control carries over. */
+  scope: string;
+  children: ReactNode;
+}
+
+/** When an update removes the focused control, the focus moves in the same step: to the one control that does the same,
+ *  if the update put it elsewhere in the pane, else to the scroller. The keyboard keeps its place, and no button gets
+ *  the focus later, under a key meant for something else. */
+class PaneScroller extends Component<ScrollerProps> {
   private readonly scroller = createRef<HTMLDivElement>();
 
-  getSnapshotBeforeUpdate(): boolean {
-    return !!this.scroller.current?.contains(document.activeElement);
+  getSnapshotBeforeUpdate(): Element | null {
+    const focused = document.activeElement;
+    return this.scroller.current?.contains(focused) ? focused : null;
   }
 
-  componentDidUpdate(_props: unknown, _state: unknown, hadFocus: boolean) {
-    if (hadFocus && document.activeElement === document.body) this.scroller.current?.focus({ preventScroll: true });
+  componentDidUpdate(prev: ScrollerProps, _state: unknown, focused: HTMLElement | null) {
+    const scroller = this.scroller.current;
+    if (!focused || !scroller || document.activeElement !== document.body) return;
+    const action = prev.scope === this.props.scope && focused.dataset.paneAction;
+    if (action) {
+      const same = scroller.querySelectorAll<HTMLElement>(`[data-pane-action="${CSS.escape(action)}"]`);
+      if (same.length === 1) same[0]!.focus({ preventScroll: true });
+    }
+    if (document.activeElement === document.body) scroller.focus({ preventScroll: true });
   }
 
   render() {
@@ -34,7 +49,7 @@ class PaneScroller extends Component<{ children: ReactNode }> {
         tabIndex={-1}
         className="min-h-0 flex-1 overflow-auto p-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500"
       >
-        {this.props.children}
+        <Fragment key={this.props.scope}>{this.props.children}</Fragment>
       </div>
     );
   }
@@ -75,15 +90,15 @@ export function PluginPaneBody({
           <Spinner className="size-3" />
         </div>
       )}
-      <PaneScroller>
+      <PaneScroller scope={JSON.stringify([entry.plugin_id, entry.id, entry.session_id])}>
         {lazy?.status === "failed" ? (
           <div className="text-meta text-text-secondary" data-testid="plugin-pane-failed">
             Could not load this pane.
           </div>
         ) : blocks ? (
           <div className="flex flex-col gap-1.5">
-            {blocks.map((b, i) => (
-              <DetailBlock key={i} block={b} pluginId={entry.plugin_id} sessionId={entry.session_id} />
+            {keyedBlocks(blocks).map(([key, b]) => (
+              <DetailBlock key={key} block={b} pluginId={entry.plugin_id} sessionId={entry.session_id} />
             ))}
           </div>
         ) : (

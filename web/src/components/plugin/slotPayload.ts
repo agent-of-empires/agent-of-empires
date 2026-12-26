@@ -46,3 +46,26 @@ export function objectList(obj: Obj, key: string): Obj[] | undefined {
 export function renderIcon(icon: LucideIcon | undefined, className: string, style?: CSSProperties) {
   return icon && createElement(icon, { className, style, "aria-hidden": true });
 }
+
+// Forwarded verbatim with the action; the host injects the authoritative session_id.
+export function actionParams(block: Obj): Obj | undefined {
+  return isObject(block.params) ? block.params : undefined;
+}
+
+/** What pressing a block does; undefined when it is no control. */
+export function blockAction(block: Obj): string | undefined {
+  const method = str(block, "method");
+  return method ? JSON.stringify([method, actionParams(block)]) : str(block, "href");
+}
+
+/** Keys siblings by what they do, so a control never turns into another item's, and the rest by their order within
+ *  their kind, so a section keeps its fold when its title changes. Equal ones are counted. */
+export function keyedBlocks(blocks: Obj[]): [string, Obj][] {
+  const seen = new Map<string, number>();
+  return blocks.map((block) => {
+    const id = JSON.stringify([str(block, "kind"), blockAction(block)]);
+    const nth = seen.get(id) ?? 0;
+    seen.set(id, nth + 1);
+    return [`${id}#${nth}`, block];
+  });
+}

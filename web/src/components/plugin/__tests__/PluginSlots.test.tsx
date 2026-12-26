@@ -51,6 +51,8 @@ const rowBadge = (payload: Record<string, unknown>, session_id = "s1"): PluginUi
   payload,
 });
 const REFRESH = { kind: "action", label: "Refresh", method: "github.refresh" };
+const action = (id: number) => ({ kind: "action", label: `Merge ${id}`, method: "demo.merge", params: { id } });
+const section = (title: string, ...children: object[]) => ({ kind: "section", collapsible: true, title, children });
 const renderStatusBar = () =>
   render(
     <MemoryRouter>
@@ -332,6 +334,30 @@ describe("pane actions", () => {
     expect(btn.textContent).toContain("Refresh");
     fireEvent.click(btn);
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("acme.kit", "github.refresh", "s1", {}));
+  });
+
+  it.each<[string, Record<string, unknown>[], "Merge" | "pane"]>([
+    ["its place and text change", [{ ...action(13) }, { ...action(12), label: "Merge now" }], "Merge"],
+    ["it moves to another section", [section("Ready", action(12)), section("Rest", action(13))], "Merge"],
+    ["one of two equal ones goes", [action(12)], "Merge"],
+    ["it moves and has a twin", [section("Ready", action(12), action(12))], "pane"],
+  ])("a refresh keeps the focus on the action, never on another one, when %s", (_, after, expected) => {
+    const entry = (blocks: Record<string, unknown>[]) => <PluginPaneBody entry={pane({ blocks })} />;
+    const { rerender } = render(entry([action(12), action(12), action(13)]));
+    screen.getAllByText("Merge 12")[1]!.focus();
+    rerender(entry(after));
+    const focused = document.activeElement as HTMLElement;
+    if (expected === "pane") expect(focused.tabIndex).toBe(-1);
+    else expect(focused.dataset.paneAction).toContain('"id":12');
+  });
+
+  it("a refresh keeps a folded section folded when a block above it goes and its title changes", () => {
+    const { container, rerender } = renderBlocks(action(12), section("Checks (2)", REFRESH));
+    const fold = container.querySelector("details")!;
+    fold.open = false;
+    rerender(<PluginPaneBody entry={pane({ blocks: [section("Checks (1)", REFRESH)] })} />);
+    expect(container.querySelector("details")).toBe(fold);
+    expect(fold.open).toBe(false);
   });
 
   it("holds the spinner until the plugin revision advances, not just until the POST resolves", async () => {

@@ -4,6 +4,7 @@ import { test, expect } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
 import { openPanelsByDefault } from "./helpers/apiMocks";
+import { clickSidebarSession } from "./helpers/sidebar";
 
 const SESSION = "pinch-test";
 const PANE_TOGGLE = '[data-testid="pane-toggle-plugin:acme.lazy:lazy_pane"]';
@@ -104,5 +105,73 @@ test.describe("Lazy plugin panes", () => {
     answer();
     await expect(button).toBeVisible();
     expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+  });
+});
+
+test.describe("Plugin pane buttons", () => {
+  const OTHER = "other-test";
+  const merge = (id: number) => ({ kind: "action", label: `Merge ${id}`, method: "demo.merge", params: { id } });
+
+  async function togglePane(page: Page) {
+    await page.getByTestId("pane-menu-toggle").click();
+    await page.locator('[data-testid="pane-toggle-plugin:acme.demo:demo_pane"]').click();
+  }
+
+  /** Opens an eager pane in a session. `blocks` is what each session's pane shows from the next poll on. */
+  async function openPane(page: Page, session: string, blocks: Record<string, object[]>) {
+    await mockTerminalApis(page, { extraSessions: [{ id: OTHER, title: "Other" }] });
+    await openPanelsByDefault(page);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.route("**/api/plugins/ui-state", (route) => {
+      const entries = Object.entries(blocks).map(([session_id, list]) => ({
+        plugin_id: "acme.demo",
+        slot: "pane",
+        id: "demo_pane",
+        session_id,
+        payload: { title: "Demo", default_location: "right", blocks: list },
+      }));
+      return route.fulfill({ json: { entries, notifications: [] } });
+    });
+    const actions: unknown[] = [];
+    await page.route("**/api/plugins/acme.demo/action", (route) => {
+      const { params, session_id } = route.request().postDataJSON();
+      actions.push([session_id, params.id]);
+      return route.fulfill({ status: 202, json: { ok: true } });
+    });
+    await page.goto(`/session/${session}`);
+    await togglePane(page);
+    return { actions, pane: page.getByTestId("plugin-pane-body").locator('[tabindex="-1"]') };
+  }
+
+  test("Enter does not act on the next item when a refresh removes the focused one", async ({ page }) => {
+    const blocks = { [SESSION]: [merge(12), merge(13)] };
+    const { actions, pane } = await openPane(page, SESSION, blocks);
+    await page.getByRole("button", { name: "Merge 12" }).focus();
+
+    blocks[SESSION] = [merge(13)];
+    await expect(page.getByRole("button", { name: "Merge 12" })).toHaveCount(0);
+    await expect(pane).toBeFocused();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("button", { name: "Merge 13" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => actions).toEqual([[SESSION, 13]]);
+  });
+
+  test("Enter does not act in the other session when the session changes under the focus", async ({ page }) => {
+    const { actions, pane } = await openPane(page, OTHER, { [SESSION]: [merge(12)], [OTHER]: [merge(12)] });
+    const button = page.getByRole("button", { name: "Merge 12" });
+    await clickSidebarSession(page, "pinch-test");
+    await expect(page).toHaveURL(new RegExp(`/session/${SESSION}`));
+    await togglePane(page);
+    await button.focus();
+    await page.goBack();
+    await expect(page).toHaveURL(new RegExp(`/session/${OTHER}`));
+    await expect(pane).toBeFocused();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Tab");
+    await expect(button).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => actions).toEqual([[OTHER, 12]]);
   });
 });
