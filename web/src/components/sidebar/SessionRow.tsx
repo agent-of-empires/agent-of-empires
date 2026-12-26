@@ -218,6 +218,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
       : attention
         ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
         : model.status,
+    model.unusedDays != null ? `unused for ${model.unusedDays} days` : null,
     model.branchLabel,
   ]
     .filter(Boolean)

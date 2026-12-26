@@ -1082,6 +1082,7 @@ async fn save_settings_patch(
         let recorded = machine.clone();
         let stamp = stamp.clone();
         let host = state.plugin_host.clone();
+        let saved_state = state.clone();
         // Its own task, so a write that lands after its handler is cancelled still applies the
         // logging filter and notifies plugins: a retry of its stamp is refused as stale.
         let landed = tokio::spawn(async move {
@@ -1100,6 +1101,8 @@ async fn save_settings_patch(
                 })
                 .await;
             if let Ok((Ok((config, changed)), _)) = &ran {
+                let unused_sessions = config.session.unused_sessions;
+                crate::server::unused::setting_saved(&saved_state, unused_sessions).await;
                 // No-op and restart-only edits preserve temporary runtime filters.
                 if *changed {
                     if let Ok(app_dir) = crate::session::get_app_dir() {

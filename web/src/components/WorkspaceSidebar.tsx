@@ -52,6 +52,7 @@ import { SidebarNav } from "./sidebar/SidebarNav";
 import { PluginPageDrawerRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
 import { TrashMenu } from "./sidebar/TrashMenu";
+import { UnusedLine } from "./sidebar/UnusedLine";
 import { useFacetFilter } from "./sidebar/useFacetFilter";
 import { useSidebarSelection } from "./sidebar/useSidebarSelection";
 import { useSidebarWidth } from "./sidebar/useSidebarWidth";
@@ -96,8 +97,8 @@ interface Props {
   onSelect: (workspaceId: string, sessionId: string | null) => void;
   onToggleGroup: (groupId: string) => void;
   onNew: (prefill?: { group?: string; scratch?: boolean }) => void;
-  /** Reloads the list once New group has moved its Sessions. */
-  onGroupCreated?: () => void;
+  /** Reads the list now, after New group or the unused line has changed several Sessions. */
+  onRefresh?: () => void;
   /** Opens the command palette from the sidebar's Search row. */
   onOpenPalette?: () => void;
   /** Phone: the list is a drawer from the left, opened and closed through `open`. */
@@ -281,6 +282,12 @@ export function WorkspaceSidebar(props: Props) {
     onSelect: props.onSelect,
   });
   const { onBulkArchive } = selection;
+  const unusedIds = useMemo(() => {
+    const unused = rows.flatMap((v) => v.workspace.sessions).filter((s) => s.unused_since);
+    return [...new Set(unused.map((s) => s.id))];
+  }, [rows]);
+  // CityHall, which decides the view, also refuses archiving them in one go.
+  const showUnused = unusedIds.length > 0 && !compact && !hasFilter && !readOnly && props.canArrangeView !== false;
 
   // Archiving a whole group is a bigger hammer than one row, so it confirms first, like the TUI.
   const onArchiveGroup = useCallback(
@@ -561,6 +568,7 @@ export function WorkspaceSidebar(props: Props) {
             )}
           </div>
           <div className="px-2 pt-1">
+            {showUnused && <UnusedLine ids={unusedIds} offline={offline} onRefresh={props.onRefresh} />}
             {isNested ? (
               <NestedGroupList
                 ctx={ctx}
@@ -759,7 +767,7 @@ export function WorkspaceSidebar(props: Props) {
           onCancel={() => setNewGroupOpen(false)}
           onCreated={() => {
             setNewGroupOpen(false);
-            props.onGroupCreated?.();
+            props.onRefresh?.();
           }}
         />
       )}

@@ -767,6 +767,15 @@ async fn run_namespace(
                     outcome: O::Committed,
                 })
         }
+        N::ArchiveUnused(body) => {
+            client
+                .archive_unused(&body, epoch)
+                .await
+                .map(|r| MutationReceipt {
+                    cursor: r.cursor,
+                    outcome: O::ArchivedUnused(r.outcome),
+                })
+        }
     }
 }
 

@@ -79,6 +79,10 @@ _Avoid_: dismissed, ignored
 **Unread**:
 A Session with output the user has not looked at since it last changed.
 
+**Unused**:
+A Session that for 3 days nobody opened and whose Agent did nothing. The Daemon decides it, the same for every Client. A Session never counts while it is pinned, hidden, dismissed or needs the user, while it is open in a Client, while work runs or a message waits in it, or while it manages a Session that is in use. Unarchive, Restore and the end of a Snooze start its days over.
+_Avoid_: idle (a Status), inactive, stale
+
 ### Where sessions run
 
 **Project**:

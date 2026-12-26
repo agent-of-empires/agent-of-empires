@@ -94,12 +94,12 @@ pub use sandbox_login::{
     start_sandbox_login, submit_sandbox_login_code,
 };
 pub use sessions::{
-    abandon_purge, attach_session_project, cancel_creation, create_session, create_session_entry,
-    create_session_progress, creation_outcome, delete_session, delete_session_entry,
-    delete_workspace, empty_trash, ensure_container_terminal, ensure_session, ensure_terminal,
-    ensure_tool, force_smart_rename, get_recent_projects, kill_terminal, list_session_dir,
-    list_sessions, move_session_entry, paste_image, preview_volume_ignores_globs, read_output,
-    reclaim_session_ownership, recreate_container, remove_session_link, rename_session,
+    abandon_purge, archive_unused_sessions, attach_session_project, cancel_creation, create_session,
+    create_session_entry, create_session_progress, creation_outcome, delete_session,
+    delete_session_entry, delete_workspace, empty_trash, ensure_container_terminal, ensure_session,
+    ensure_terminal, ensure_tool, force_smart_rename, get_recent_projects, kill_terminal,
+    list_session_dir, list_sessions, move_session_entry, paste_image, preview_volume_ignores_globs,
+    read_output, reclaim_session_ownership, recreate_container, remove_session_link, rename_session,
     resolve_access_request, resolve_plugin_prompt, restart_all_sessions, restart_session,
     restore_session, review_creation_trust, save_session_file, search_sessions,
     select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
@@ -547,6 +547,11 @@ mod tests {
                 "delete_workspace",
                 "empty_trash",
             ],
+        ),
+        (
+            "sessions/archive_unused.rs",
+            include_str!("sessions/archive_unused.rs"),
+            &["archive_unused_sessions"],
         ),
         (
             "sessions/restart_all.rs",
@@ -2150,6 +2155,7 @@ mod tests {
             (Method::POST, "/api/sessions/missing/trash"),
             (Method::POST, "/api/plugins/commands/missing/invoke"),
             (Method::POST, "/api/sessions/empty-trash"),
+            (Method::POST, "/api/sessions/archive-unused"),
             (Method::POST, "/api/sessions/orphan-cleanup/apply"),
             (Method::POST, "/api/sessions/restart-all"),
             (Method::POST, "/api/groups"),

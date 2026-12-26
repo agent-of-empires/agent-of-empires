@@ -20,6 +20,7 @@ const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 use super::pane::CLOSE_CODE_TRY_AGAIN_LATER;
 use super::session_service::SessionService;
 use super::{AcpBroadcastFrame, AppState};
+use crate::acp::client::OPENED_FRAME;
 use crate::acp::event_store::last_replay_gap_end;
 use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName, Event};
 use crate::acp::transcript::TranscriptModel;
@@ -206,6 +207,9 @@ async fn handle(
 
     let mut shutting_down = false;
     let mut replay_incomplete = false;
+    // Set once the user opens the session: the terminal app also streams a preview of the row
+    // under its cursor.
+    let mut _view = None;
     loop {
         select! {
             _ = shutdown.cancelled() => {
@@ -221,7 +225,9 @@ async fn handle(
                         last_pong_at = Instant::now();
                         continue;
                     }
-                    // Inbound messages from the client are not used today.
+                    Some(Ok(Message::Text(text))) if text.as_str() == OPENED_FRAME => {
+                        _view = Some(crate::server::unused::open_view(&state, &session_id));
+                    }
                     Some(Ok(_)) => continue,
                     Some(Err(e)) => {
                         warn!(target: "acp.ws", "client recv error: {e}");

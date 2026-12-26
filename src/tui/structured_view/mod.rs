@@ -377,6 +377,7 @@ pub async fn run_for_endpoint(
         mut plugin_rx,
         mut session_info_rx,
     } = setup_view(endpoint, session_id).await?;
+    state.mark_opened();
 
     let mut toast_deadline: Option<Instant> = None;
     if let Some(text) = startup_toast {
@@ -630,6 +631,9 @@ async fn apply_ws_message(
             match reconnect_with_backoff(&state.endpoint, &state.session_id, since).await {
                 Ok(handle) => {
                     state.ws = Some(handle);
+                    if state.opened {
+                        state.mark_opened();
+                    }
                     set_toast(
                         state,
                         toast_deadline,

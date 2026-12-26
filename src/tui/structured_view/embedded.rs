@@ -598,6 +598,7 @@ impl EmbeddedView {
     /// shows. A pending approval re-grabs focus on the next reconcile.
     pub fn activate(&mut self) {
         self.active = true;
+        self.state.mark_opened();
         if matches!(self.state.focus, super::input::Focus::Transcript) {
             self.state.focus = super::input::Focus::Composer;
         }

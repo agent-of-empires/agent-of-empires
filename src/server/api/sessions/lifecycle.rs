@@ -600,10 +600,19 @@ pub async fn update_session_archive(
     if state.read_only {
         return crate::server::api::read_only_response();
     }
-    let Json(body) = match body {
-        Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
-    };
+    match body {
+        Ok(Json(body)) => set_archived(state, id, body, false).await,
+        Err(rejection) => rejection.into_response(),
+    }
+}
+
+/// With `if_unused`, a Session in use again is refused as `StaleTarget`.
+pub(super) async fn set_archived(
+    state: Arc<AppState>,
+    id: String,
+    body: UpdateArchiveBody,
+    if_unused: bool,
+) -> axum::response::Response {
     let namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -653,6 +662,13 @@ pub async fn update_session_archive(
             if matches!(row.status, Status::Creating | Status::Deleting)
                 || row.has_fresh_lifecycle_reservation(now) {
                 return Err(LifecycleTargetError::Busy.into());
+            }
+            if if_unused {
+                let live = worker_state.instances.blocking_read();
+                let live = live.iter().find(|live| live.id == worker_id);
+                if live.and_then(|live| worker_state.unused.since(live)).is_none() {
+                    return Err(LifecycleTargetError::NoLongerUnused.into());
+                }
             }
             if !body.archived {
                 row.unarchive();
@@ -1495,6 +1511,8 @@ pub(super) enum LifecycleTargetError {
     NotStructured,
     #[error("the selected Terminal session changed")]
     TerminalTargetStale,
+    #[error("the session is in use again")]
+    NoLongerUnused,
     /// A requested account swap that would not keep the conversation.
     #[error("{0}")]
     AccountSwapRefused(String),
@@ -1543,6 +1561,12 @@ pub(crate) fn lifecycle_rejection(
             return Some(crate::server::api::api_error_with_code_header(
                 ApiErrorCode::StaleTarget,
                 "The selected Terminal session changed",
+            ))
+        }
+        Some(LifecycleTargetError::NoLongerUnused) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                ApiErrorCode::StaleTarget,
+                "The Session is in use again",
             ))
         }
         Some(LifecycleTargetError::AccountSwapRefused(message)) => {

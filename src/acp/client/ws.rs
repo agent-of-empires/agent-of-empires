@@ -100,6 +100,9 @@ pub enum WsMessage {
     },
 }
 
+/// The one message a client sends: its user has the session open, not only a preview of it.
+pub const OPENED_FRAME: &str = r#"{"kind":"opened"}"#;
+
 /// Handle to a running WebSocket reader task. Drop or call
 /// [`Self::shutdown`] to close the connection.
 pub struct WsHandle {
@@ -111,6 +114,7 @@ pub struct WsHandle {
     /// codebase (`state.shutdown`, tunnel watchdog) and avoids the
     /// `Option<Sender>` dance because cancellation is idempotent.
     shutdown: tokio_util::sync::CancellationToken,
+    opened: Arc<tokio::sync::Notify>,
     /// Drop-cancel: restores the prior `mpsc::Sender`-drop semantics
     /// from before #1295. Without this, dropping a `WsHandle` without
     /// an explicit `shutdown().await` would leave `reader_loop` parked
@@ -137,6 +141,7 @@ impl WsHandle {
             task: tokio::spawn(async {}),
             _drop_guard: shutdown.clone().drop_guard(),
             shutdown,
+            opened: Arc::default(),
         }
     }
 
@@ -148,6 +153,11 @@ impl WsHandle {
     /// "empty" for a queued frame because tokio's cooperative budget ran out.
     pub fn try_recv(&mut self) -> Result<Result<WsMessage, WsError>, mpsc::error::TryRecvError> {
         self.rx.try_recv()
+    }
+
+    /// Send [`OPENED_FRAME`].
+    pub fn mark_opened(&self) {
+        self.opened.notify_one();
     }
 
     /// Ask the reader task to send a Close frame and finish cleanly.
@@ -277,11 +287,18 @@ where
     let (frame_tx, frame_rx) = mpsc::channel(64);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let _drop_guard = shutdown.clone().drop_guard();
-    let task = tokio::spawn(reader_loop(stream, frame_tx, shutdown.clone()));
+    let opened = Arc::<tokio::sync::Notify>::default();
+    let task = tokio::spawn(reader_loop(
+        stream,
+        frame_tx,
+        shutdown.clone(),
+        opened.clone(),
+    ));
     Ok(WsHandle {
         rx: frame_rx,
         task,
         shutdown,
+        opened,
         _drop_guard,
     })
 }
@@ -352,6 +369,7 @@ async fn reader_loop<S>(
     mut stream: WebSocketStream<S>,
     tx: mpsc::Sender<Result<WsMessage, WsError>>,
     shutdown: tokio_util::sync::CancellationToken,
+    opened: Arc<tokio::sync::Notify>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -366,6 +384,9 @@ async fn reader_loop<S>(
                     })))
                     .await;
                 return;
+            }
+            _ = opened.notified() => {
+                let _ = stream.send(Message::text(OPENED_FRAME)).await;
             }
             next = stream.next() => {
                 match next {

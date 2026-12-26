@@ -459,7 +459,7 @@ fn telemetry_ask_leaves_home_keys_alone_and_only_plus_or_minus_answer_it() {
         assert!(shown.contains("Share anonymous usage counts?"));
         let labels: Vec<(bool, String)> = env
             .view
-            .telemetry_ask_targets
+            .home_ask_targets
             .iter()
             .map(|&(opt_in, rect)| {
                 let row = shown.lines().nth(rect.y as usize).unwrap();
@@ -480,18 +480,16 @@ fn telemetry_ask_leaves_home_keys_alone_and_only_plus_or_minus_answer_it() {
         assert!(env.view.telemetry_ask, "a chord with Ctrl is not an answer");
 
         if click {
-            let (_, rect) = env.view.telemetry_ask_targets[usize::from(answer == '-')];
-            assert!(!env.view.handle_telemetry_ask_click(rect.x, rect.y + 1));
-            assert!(env
-                .view
-                .handle_telemetry_ask_click(rect.right() - 1, rect.y));
+            let (_, rect) = env.view.home_ask_targets[usize::from(answer == '-')];
+            assert!(!env.view.handle_home_ask_click(rect.x, rect.y + 1));
+            assert!(env.view.handle_home_ask_click(rect.right() - 1, rect.y));
         } else {
             env.view.handle_key(key(KeyCode::Char(answer)), None);
         }
         assert!(!env.view.telemetry_ask, "{answer} answers the question");
         let hidden = render_home_to_string(&mut env.view, 120, 24);
         assert!(!hidden.contains("Share anonymous usage counts?"));
-        assert!(env.view.telemetry_ask_targets.is_empty());
+        assert!(env.view.home_ask_targets.is_empty());
     }
 }
 
@@ -505,7 +503,7 @@ fn telemetry_ask_hides_while_live_send_captures_and_off_screen_keys_do_not_answe
     env.view.live_send = Some(live_send_state("s1", "one", "aoe_one"));
     let live = render_home_to_string(&mut env.view, 120, 24);
     assert!(!live.contains("Share anonymous usage counts?"));
-    assert!(env.view.telemetry_ask_targets.is_empty());
+    assert!(env.view.home_ask_targets.is_empty());
 
     env.view.live_send = None;
     env.view.handle_key(key(KeyCode::Char('+')), None);
@@ -529,7 +527,7 @@ async fn telemetry_ask_defers_to_an_answer_given_elsewhere() {
         let mut env = create_test_env_with_sessions(1);
         env.view.ask_telemetry();
         render_home_to_string(&mut env.view, 120, 24);
-        let (_, share) = env.view.telemetry_ask_targets[0];
+        let (_, share) = env.view.home_ask_targets[0];
         crate::session::update_app_state(|state| state.has_responded_to_telemetry = true).unwrap();
 
         match via {
@@ -537,7 +535,7 @@ async fn telemetry_ask_defers_to_an_answer_given_elsewhere() {
             "key" => {
                 env.view.handle_key(key(KeyCode::Char('+')), None);
             }
-            _ => assert!(env.view.handle_telemetry_ask_click(share.x, share.y)),
+            _ => assert!(env.view.handle_home_ask_click(share.x, share.y)),
         }
         assert!(!env.view.telemetry_ask, "{via}");
         assert!(
@@ -545,6 +543,43 @@ async fn telemetry_ask_defers_to_an_answer_given_elsewhere() {
             "{via}: the earlier answer stands"
         );
     }
+}
+
+#[tokio::test]
+#[serial]
+async fn one_key_archives_the_unused_sessions_and_offers_to_do_it_automatically() {
+    use crate::daemon::{ArchiveUnusedBody, NamespaceMutation};
+    let mut unused = Instance::new("forgotten", "/tmp/forgotten");
+    unused.created_at = crate::time::Timestamp::now() - crate::time::Duration::days(4);
+    let used = Instance::new("current", "/tmp/current");
+    let id = unused.id.clone();
+    let mut env = seeded_env(test_home(), &[unused, used], false);
+    let state = native_state(&["test"]).await;
+    crate::server::unused::look(&state).await.unwrap();
+    apply_published(&mut env.view, &state).await;
+
+    let shown = render_home_to_string(&mut env.view, 140, 24);
+    assert!(shown.contains(" 1 unused Session: + archive · - don't mark these "));
+    // The repository's header comes first and has the same name.
+    let row = |title: &str| shown.lines().rfind(|line| line.contains(title)).unwrap();
+    assert!(row("forgotten").contains(" unused "));
+    assert!(!row("current").contains(" unused "));
+
+    let archive = NamespaceMutation::ArchiveUnused(ArchiveUnusedBody {
+        ids: vec![id.clone()],
+    });
+    super::pickers_groups_sort::settle_namespace(&state, &mut env.view, archive, |view| {
+        view.handle_key(key(KeyCode::Char('+')), None);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(env.view.get_instance(&id).unwrap().is_archived());
+
+    let offer = "Archived 1 Session. + archive automatically · - no ";
+    assert!(render_home_to_string(&mut env.view, 140, 24).contains(offer));
+    env.view.handle_key(key(KeyCode::Char('-')), None);
+    assert!(!render_home_to_string(&mut env.view, 140, 24).contains(offer));
 }
 
 fn setting_notice(key: &str, from: &str, to: &str) -> crate::session::config::SettingNotice {

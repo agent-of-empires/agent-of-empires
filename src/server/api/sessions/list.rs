@@ -103,6 +103,7 @@ pub(crate) async fn project_sessions(
                 active_monitor,
             );
             session.acp_worker_start = acp_worker_start;
+            session.unused_since = state.unused.since(inst).map(|at| at.to_rfc3339());
             session.access_request = state.access_requests.get(&inst.id).map(Box::new);
             session.plugin_prompts = state.plugin_prompts.for_session(&inst.id);
             // Archived and trashed rows render stopped; skip the resume check.
@@ -1632,6 +1633,7 @@ mod workspace_ordering_tests {
             hidden: false,
             hidden_group: None,
             snoozed_until: None,
+            unused_since: None,
             unread: false,
         }
     }

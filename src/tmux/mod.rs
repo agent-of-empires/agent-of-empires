@@ -772,7 +772,7 @@ pub(crate) fn scan_live_sessions() -> LiveScan {
 /// Whether any live pane belongs to `session_id`: the agent, paired and
 /// container terminals including `_t<N>` extras, and tool sub-sessions.
 /// Matches on the `_<id8>` tail alone so an unverifiable tool still counts.
-pub(crate) fn any_owned_live_pane<'a>(
+pub fn any_owned_live_pane<'a>(
     live: impl IntoIterator<Item = &'a str>,
     session_id: &str,
     pane_dead: impl Fn(&str) -> bool,

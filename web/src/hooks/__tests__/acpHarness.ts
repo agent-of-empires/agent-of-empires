@@ -24,6 +24,7 @@ export class FakeWebSocket {
 
   url: string;
   protocols?: string | string[];
+  sent: string[] = [];
 
   constructor(url: string, protocols?: string | string[]) {
     this.url = url;
@@ -36,7 +37,9 @@ export class FakeWebSocket {
     if (FakeWebSocket.closeFiresOnClose) this.onclose?.({ code: 1000, reason: "test", wasClean: true } as CloseEvent);
   }
 
-  send(): void {}
+  send(data: string): void {
+    this.sent.push(data);
+  }
 
   /** Transport open without the daemon hello. */
   openRaw(): void {

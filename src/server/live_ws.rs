@@ -843,6 +843,7 @@ pub async fn live_terminal_ws(
         Some((tmux_name, instance, enter_delay_ms)) => ws
             .protocols(["aoe-auth"])
             .on_upgrade(move |socket| async move {
+                let _view = super::unused::open_view(&state, &id);
                 let read_only =
                     daemon_read_only || (instance.is_archived() && !instance.is_trashed());
                 let wake = (!read_only).then_some((state, id));
@@ -1018,6 +1019,7 @@ async fn live_shell_ws(
     let wake = Some((state.clone(), id.clone()));
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| async move {
+            let _view = super::unused::open_view(&state, &id);
             let _ = work
                 .run(
                     "server.live_shell",

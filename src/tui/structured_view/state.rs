@@ -52,6 +52,8 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
+    /// The user opened this view, which began as the preview of a row.
+    pub opened: bool,
     /// True once a reduced state has arrived since the socket last dropped or
     /// lagged. Gates actions with side effects the Daemon may have outdated.
     pub snapshot_fresh: bool,
@@ -493,6 +495,7 @@ impl StructuredViewState {
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
+            opened: false,
             snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),
@@ -532,6 +535,13 @@ impl StructuredViewState {
             show_full_thinking: false,
             transcript_cache: RefCell::new(None),
             tool_diffs: RefCell::default(),
+        }
+    }
+
+    pub fn mark_opened(&mut self) {
+        self.opened = true;
+        if let Some(ws) = &self.ws {
+            ws.mark_opened();
         }
     }
 

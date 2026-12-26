@@ -1277,6 +1277,7 @@ pub(crate) async fn start_server(
         web_config: config.web.clone(),
         mcp_config: config.mcp.clone(),
         web_presence: std::sync::Mutex::new(std::collections::HashMap::new()),
+        unused: Default::default(),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
         telemetry_web_clients: FormFactorCounters::default(),
@@ -1367,6 +1368,11 @@ pub(crate) async fn start_server(
                     }
                 }
             });
+    }
+
+    if !state.read_only {
+        let work = &state.runtime.work;
+        work.spawn("server.unused", super::unused::watch(state.clone()));
     }
 
     // Trash retention sweep.

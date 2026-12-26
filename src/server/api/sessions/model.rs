@@ -177,6 +177,8 @@ pub(super) fn session_response_from_instance_with_plan(
         ),
         hidden_group: None,
         snoozed_until: timestamp(row.active_snoozed_until),
+        // Overlaid in list_sessions; single-session responses leave it out.
+        unused_since: None,
         trashed_at: timestamp(row.trashed_at),
         trash_lifecycle_id: inst.trash_lifecycle_id.clone(),
         failed_purge_forced: inst.failed_purge_forced(),
