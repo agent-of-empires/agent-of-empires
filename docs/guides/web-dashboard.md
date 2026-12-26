@@ -59,7 +59,9 @@ Run only the private local API, without TCP or a dashboard, with:
 aoe serve --core-only
 ```
 
-Fresh CLI and TUI acquisitions, including explicit reconnects, resolve global service opt-ins through the same launch preparation as explicit serving. With no inbound service enabled, or with the registered `aoe.web` plugin disabled, they stay private. Enabling the [MCP server](mcp-control.md) otherwise requests the existing loopback TCP API. A fresh autostart stays loopback-only unless `[serve] remote` is on; then it opens the configured tunnel and needs `AOE_SERVE_PASSPHRASE` (see the [`[serve]` settings](configuration.md#serve)). Builds with the `web` Cargo feature also serve the dashboard. Profile overrides cannot change this global policy. Explicit `--core-only` still suppresses TCP.
+The bundled [`aoe.web` plugin](../plugins.md#bundled-plugins) is enabled by default in builds with the `web` Cargo feature. Enabling the plugin makes dashboard serving available but does not start it. With default settings, a fresh CLI or TUI autostart listens only on the owner-verified Unix socket. It starts no TCP listener or tunnel and opens no browser.
+
+When a CLI or TUI acquisition needs to start a Daemon, including on explicit reconnect, it reads the global service settings. Enabling the [MCP server](mcp-control.md) requests the loopback TCP API unless the registered `aoe.web` plugin is disabled. Builds with the `web` Cargo feature also serve the dashboard on that listener. For autostart, `[serve] remote` does not opt into TCP on its own. If autostart would already serve TCP, this setting opens the configured tunnel and requires `AOE_SERVE_PASSPHRASE` (see the [`[serve]` settings](configuration.md#serve)). Profile overrides cannot change this global policy. Explicit `--core-only` still suppresses TCP.
 
 Configured TCP startup failures are reported without automatically starting core-only. See [configured startup recovery](mcp-control.md#when-configured-tcp-cannot-start).
 

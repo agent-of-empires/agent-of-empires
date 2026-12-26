@@ -101,6 +101,12 @@ tmux 3.4 through 3.7. After a disconnect, press `r` to reconnect. If the Daemon
 grants native access again, the TUI can arm a fresh channel. It never resumes
 a pending arm from the old connection.
 
+This restriction applies to Live Send and new native attaches. If you already
+attached with `Tab`, the native tmux client stays attached and can still send
+input when the Daemon stops or loses its connection to the TUI. A read-only
+Daemon can refuse a new attach, but it does not revoke an existing one.
+Detach from tmux to return to the TUI and reconnect there.
+
 ## Configuration
 
 Both chords are editable under Settings > Global > Defaults and in `config.toml`:
