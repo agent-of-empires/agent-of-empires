@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aoe_plugin_api::agent_integration::TranscriptLayout;
 
-use crate::agents::{native_definition, AgentDef, SessionCaptureBackend};
+use crate::agents::{native_definition, AgentDef, SessionCaptureBackend, SessionSupport};
 use crate::session::capture::is_valid_session_id;
 use crate::session::capture::store::{host_store, transcript_layout, transcripts_by_id};
 use crate::session::config::container_config;
@@ -42,8 +42,12 @@ pub struct ConversationCarry {
     required: bool,
 }
 
-/// A launch declared to capture through its extension records no store to carry from.
-fn declares_extension_sidecar(profile: &str, tool: &str) -> bool {
+/// What `test` says of the declaration `tool` launches through; false with none.
+fn declaration_is(
+    profile: &str,
+    tool: &str,
+    test: impl FnOnce(Option<SessionSupport>) -> bool,
+) -> bool {
     let session = resolve_config_or_warn(profile).session;
     crate::plugin::agent_integration::declared_agent(
         crate::plugin::registry(),
@@ -54,15 +58,17 @@ fn declares_extension_sidecar(profile: &str, tool: &str) -> bool {
             .filter(|(_, command)| !command.trim().is_empty())
             .map(|(name, _)| name.as_str()),
     )
-    .and_then(|declared| {
-        declared.with_definition(|agent| {
-            agent
-                .session_support
-                .and_then(|support| support.capture)
-                .is_some_and(|capture| capture.backend == SessionCaptureBackend::ExtensionSidecar)
-        })
-    })
+    .and_then(|declared| declared.with_definition(|agent| test(agent.session_support)))
     .unwrap_or(false)
+}
+
+/// A launch declared to capture through its extension records no store to carry from.
+fn declares_extension_sidecar(profile: &str, tool: &str) -> bool {
+    declaration_is(profile, tool, |support| {
+        support
+            .and_then(|support| support.capture)
+            .is_some_and(|capture| capture.backend == SessionCaptureBackend::ExtensionSidecar)
+    })
 }
 
 /// The agent whose conversation `tool` holds. A plugin takeover hides the built-in from
@@ -172,6 +178,9 @@ pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolS
             new_tool,
         ))
         || !is_carry_eligible(instance)
+        // Only ACP resumes under a launch that declares no `resume`.
+        || (!instance.is_structured()
+            && declaration_is(new_profile, new_tool, |support| support.is_none()))
     {
         return ToolSwap::Park;
     }
@@ -360,6 +369,73 @@ fn a_sidecar_takeover_of_claude_parks_account_swaps() {
         );
     }
     assert_eq!(host_account_root(&instance, &profile, "claude"), None);
+}
+
+/// A launch with no `resume` reopens nothing in a terminal; ACP still resumes a structured row.
+#[cfg(test)]
+#[test]
+#[serial_test::serial]
+fn a_resume_less_takeover_carries_only_a_structured_row_onto_claude() {
+    let (_guards, home, profile) = takeover_accounts("");
+    let sid = "11111111-2222-3333-4444-555555555555";
+    let mut instance = Instance::new("resume-less", home.to_str().unwrap());
+    instance.source_profile = profile.clone();
+    instance.agent_session_id = Some(sid.into());
+    // A swap, then the repair of a row whose worker still runs as `b`.
+    for (tool, detect_as, agent_name) in [("b", "claude", None), ("claude", "", Some("b"))] {
+        instance.tool = tool.into();
+        instance.detect_as = detect_as.into();
+        instance.agent_name = agent_name.map(Into::into);
+        assert_eq!(
+            classify(&instance, &profile, "claude"),
+            ToolSwap::Park,
+            "{tool}"
+        );
+    }
+    instance.view = crate::session::View::Structured;
+    instance.acp_session_id = Some(sid.into());
+    let swap = classify(&instance, &profile, "claude");
+    assert!(
+        matches!(swap, ToolSwap::KeepConversation(Some(_))),
+        "{swap:?}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[serial_test::serial]
+fn a_takeover_of_claude_hands_a_structured_row_back_to_its_store() {
+    let (_guards, home, profile) = takeover_accounts("");
+    let sid = "11111111-2222-3333-4444-555555555555";
+    let source = home.join("source");
+    let project = home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let layout = transcript_layout("claude").unwrap();
+    let cwd = crate::session::capture::canonicalize_or_raw(&project);
+    let path = crate::session::capture::store::transcript_path(
+        layout,
+        &source,
+        &cwd.to_string_lossy(),
+        sid,
+    );
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "conversation\n").unwrap();
+    let mut instance = Instance::new("handoff", project.to_str().unwrap());
+    instance.source_profile = profile;
+    instance.tool = "claude".into();
+    instance.command = "claude".into();
+    let observed = instance
+        .asserted_resume_binding(sid, Some(&source))
+        .unwrap()
+        .execution;
+    instance.view = crate::session::View::Structured;
+    instance.acp_session_id = Some(sid.into());
+    assert!(instance.record_observed_acp_store(sid, observed.as_ref()));
+    let state = instance.terminal_keep_context_state(None).unwrap();
+    assert_eq!(
+        state.binding.unwrap().execution.unwrap().stores,
+        [source.canonicalize().unwrap()]
+    );
 }
 
 /// A plugin takeover of `claude` that declares its store hides the built-in from listings.
@@ -837,10 +913,10 @@ impl ConversationCarry {
 }
 
 /// Copy each known binding's transcript into `destination`'s store and repoint
-/// the binding at it. The caller attests `destination` first, so a Claude-labeled
-/// alias resolving to a codex or opaque wrapper never receives a Claude
-/// transcript. Resolving it without the source binding keeps the recorded store
-/// from masking the configured destination.
+/// the binding at it. The caller attests `destination` first, so an alias that
+/// runs another agent or an opaque wrapper never receives the transcript.
+/// Resolving it without the source binding keeps the recorded store from
+/// masking the configured destination.
 fn relocate_known_bindings(
     destination: &ExecutionBinding,
     bindings: &mut [Option<ConversationBinding>],
