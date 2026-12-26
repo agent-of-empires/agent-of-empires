@@ -544,9 +544,9 @@ impl NewSessionDialog {
         // Hints/errors (last chunk)
         let hint_chunk = ci;
         let confirm = match (self.confirm_create_dir, self.confirm_host_fork) {
-            (Some(selected), _) => Some(("⚠ Path does not exist. Create? ", selected)),
+            (Some(selected), _) => Some(("⚠ Path does not exist. Create?", selected)),
             (None, Some(selected)) => {
-                Some(("⚠ Sandbox is your default. Fork on the host? ", selected))
+                Some(("⚠ Sandbox is your default. Fork on the host?", selected))
             }
             (None, None) => None,
         };
@@ -561,24 +561,29 @@ impl NewSessionDialog {
             } else {
                 Style::default().fg(theme.dimmed)
             };
-            let prompt = Span::styled(question, Style::default().fg(theme.error));
             let yes = Span::styled("[y]es", yes_style);
             let no = Span::styled("[N]o", no_style);
             let row = chunks[hint_chunk];
-            let [prompt_width, yes_width, no_width] =
-                [&prompt, &yes, &no].map(|span| span.width() as u16);
-            let one_line = prompt_width + yes_width + 1 + no_width <= row.width;
-            let (yes_x, y) = if one_line || row.height < 2 {
-                (row.x + prompt_width, row.y)
-            } else {
-                (row.x, row.y + 1)
+            let [yes_width, no_width] = [&yes, &no].map(|span| span.width() as u16);
+            let mut lines: Vec<Line> = wrap_prompt(question, row.width as usize)
+                .into_iter()
+                .map(|(_, text)| Line::styled(text, Style::default().fg(theme.error)))
+                .collect();
+            let mut yes_x = match lines.last().map_or(0, Line::width) as u16 {
+                0 => 0,
+                question_width => question_width + 1,
             };
+            if yes_x > 0 && yes_x + yes_width + 1 + no_width > row.width {
+                lines.push(Line::default());
+                yes_x = 0;
+            }
+            let y = row.y + lines.len() as u16 - 1;
             let no_x = yes_x + yes_width + 1;
-            frame.render_widget(Paragraph::new(prompt), row);
+            frame.render_widget(Paragraph::new(lines), row);
             for (choice, answer, x, width) in
                 [(true, yes, yes_x, yes_width), (false, no, no_x, no_width)]
             {
-                let area = Rect::new(x, y, width, 1).intersection(row);
+                let area = Rect::new(row.x + x, y, width, 1).intersection(row);
                 self.confirm_create_rects.push((choice, area));
                 frame.render_widget(Paragraph::new(answer), area);
             }
