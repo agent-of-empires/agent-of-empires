@@ -424,7 +424,13 @@ export function useTranscriptScroll({
       if (performance.now() - start < 500) raf = requestAnimationFrame(pin);
     };
     raf = requestAnimationFrame(pin);
-    return () => cancelAnimationFrame(raf);
+    // Until a touch, whose scroll or jump it would undo.
+    const stop = () => cancelAnimationFrame(raf);
+    vp.addEventListener("pointerdown", stop, { passive: true });
+    return () => {
+      stop();
+      vp.removeEventListener("pointerdown", stop);
+    };
   }, [keyboardOpen, composerCollapsed, pinToBottom]);
 
   return {

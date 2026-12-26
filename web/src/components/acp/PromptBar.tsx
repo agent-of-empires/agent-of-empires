@@ -5,19 +5,22 @@ import { ArrowUp, ChevronDown } from "lucide-react";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 
-/** The bar's height as scroll padding of the viewport: paging and keyboard focus leave out what the bar covers. */
-export const PROMPT_BAR_CLEARANCE = "scroll-pt-8 pointer-coarse:scroll-pt-11";
-/** For the bar's own controls, which lie in that padding: focus would scroll the conversation to get them out of it. */
-const STAYS_ON_FOCUS = "-scroll-mt-8 pointer-coarse:-scroll-mt-11";
+// Heights, set on the conversation: --acp-prompt-line of the closed bar, --acp-prompt-bar of the bar while one shows.
+/** Paging and keyboard focus leave out what the bar covers, or will cover. */
+export const PROMPT_BAR_CLEARANCE =
+  "[--acp-prompt-line:2rem] pointer-coarse:[--acp-prompt-line:2.75rem] scroll-pt-[max(var(--acp-prompt-bar,0px),var(--acp-prompt-line))]";
+/** For a heading that sticks to the same edge: right below the closed bar. */
+export const BELOW_PROMPT_BAR = "top-[min(var(--acp-prompt-bar,0px),var(--acp-prompt-line,0px))]";
+/** For the bar's buttons, which lie in that clearance: focus would scroll the conversation to get them out of it. */
+const STAYS_ON_FOCUS = "-scroll-mt-(--acp-prompt-bar) scroll-mb-(--acp-prompt-bar)";
 
-/** The message at the top edge, and whether all of it is above. */
+/** The message at an edge, and whether all of it is above. */
 interface TopMessage {
   id: string;
   passed: boolean;
 }
 
-function messageAtTop(viewport: HTMLElement): TopMessage | null {
-  const edge = viewport.getBoundingClientRect().top + parseFloat(getComputedStyle(viewport).scrollPaddingTop);
+function messageAt(edge: number, viewport: HTMLElement): TopMessage | null {
   const messages = viewport.querySelectorAll<HTMLElement>("[data-message-id]");
   let low = 0;
   let high = messages.length;
@@ -44,7 +47,7 @@ function promptText({ content, metadata }: ThreadMessage): string {
     return [review.intro, ...comments, review.outro].filter(Boolean).join("\n\n");
   }
   if (text.trim()) return text.trim();
-  return content.flatMap((part) => ("filename" in part && part.filename ? [part.filename] : [])).join(", ");
+  return content.flatMap((part) => ("filename" in part ? [part.filename ?? "attachment"] : [])).join(", ");
 }
 
 /**
@@ -58,15 +61,19 @@ export function PromptBar({
   viewportRef: RefObject<HTMLElement | null>;
   contentRef: RefObject<HTMLElement | null>;
 }) {
+  const stripRef = useRef<HTMLDivElement>(null);
   const [top, setTop] = useState<TopMessage | null>(null);
+  const [room, setRoom] = useState(0);
   useEffect(() => {
     const viewport = viewportRef.current;
     const content = contentRef.current;
-    if (!viewport || !content) return;
+    const strip = stripRef.current;
+    if (!viewport || !content || !strip) return;
     const update = () => {
       // Under an open file nothing has a size.
       if (viewport.clientHeight === 0) return;
-      const next = messageAtTop(viewport);
+      setRoom(viewport.clientHeight);
+      const next = messageAt(strip.getBoundingClientRect().bottom, viewport);
       setTop((now) => (now?.id === next?.id && now?.passed === next?.passed ? now : next));
     };
     viewport.addEventListener("scroll", update, { passive: true });
@@ -86,42 +93,58 @@ export function PromptBar({
     return messages[i] ?? null;
   });
   const text = prompt ? promptText(prompt) : "";
-  if (!prompt || !text) return null;
   const goToPrompt = () => {
     const viewport = viewportRef.current;
-    const message = viewport?.querySelector(`[data-message-id="${CSS.escape(prompt.id)}"]`);
+    const message = prompt && viewport?.querySelector(`[data-message-id="${CSS.escape(prompt.id)}"]`);
     if (!viewport || !message) return;
     // Not scrollIntoView, which moves the page around the viewport as well.
     viewport.scrollTop += message.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 8;
   };
   return (
-    <div className="sticky top-0 z-[5] h-0">
-      <PromptLine key={prompt.id} text={text} viewportRef={viewportRef} onGo={goToPrompt} />
+    // What the closed bar covers, also while no bar shows. Its margin takes the height back. Cards that stack their own
+    // parts higher isolate them, or those would lie over the bar.
+    <div
+      ref={stripRef}
+      className="pointer-events-none sticky top-0 z-[5] -mb-(--acp-prompt-line) h-(--acp-prompt-line)"
+    >
+      {prompt && text && (
+        <PromptLine key={prompt.id} text={text} room={room} viewportRef={viewportRef} onGo={goToPrompt} />
+      )}
     </div>
   );
 }
 
 // The area to press is wider than the icon, so that on a phone it is 44px both ways.
-const ICON = `${STAYS_ON_FOCUS} flex h-8 pointer-coarse:h-11 w-6 shrink-0 cursor-pointer items-center justify-center text-text-dim hover:text-text-primary before:absolute before:top-0 before:h-8 pointer-coarse:before:h-11`;
+const ICON = `${STAYS_ON_FOCUS} flex h-(--acp-prompt-line) w-6 shrink-0 cursor-pointer items-center justify-center text-text-dim hover:text-text-primary before:absolute before:top-0 before:h-(--acp-prompt-line)`;
 
 function PromptLine({
   text,
+  room,
   viewportRef,
   onGo,
 }: {
   text: string;
+  /** The conversation's height; an opened prompt takes at most half. */
+  room: number;
   viewportRef: RefObject<HTMLElement | null>;
   onGo: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const barRef = useRef<HTMLElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
-  // Going to the prompt, or scrolling there, takes the bar away with the focus it holds.
   useLayoutEffect(() => {
     const bar = barRef.current;
     const viewport = viewportRef.current;
+    if (!bar || !viewport) return;
+    const resized = new ResizeObserver(([entry]) =>
+      viewport.style.setProperty("--acp-prompt-bar", `${entry!.contentRect.height}px`),
+    );
+    resized.observe(bar);
     return () => {
-      if (bar?.contains(document.activeElement)) queueMicrotask(() => viewport?.focus({ preventScroll: true }));
+      resized.disconnect();
+      viewport.style.removeProperty("--acp-prompt-bar");
+      // Going to the prompt, or scrolling there, takes the bar away with the focus it holds.
+      if (bar.contains(document.activeElement)) queueMicrotask(() => viewport.focus({ preventScroll: true }));
     };
   }, [viewportRef]);
   const onKeyDown = (e: KeyboardEvent) => {
@@ -137,7 +160,7 @@ function PromptLine({
       data-owns-escape={open ? "open" : undefined}
       onKeyDown={onKeyDown}
       // Out of the way of a text selection: dragged onto the bar, it would take in all text from there on.
-      className={`group-active/pane:not-active:pointer-events-none border-b border-surface-700/45 bg-surface-900 ${open ? "shadow-md" : ""}`}
+      className={`pointer-events-auto group-active/pane:not-active:pointer-events-none border-b border-surface-700/45 bg-surface-900 ${open ? "shadow-md" : ""}`}
     >
       <div className={`${TRANSCRIPT_COLUMN} relative flex gap-2 px-4 text-meta`}>
         <button
@@ -154,14 +177,16 @@ function PromptLine({
         </button>
         <p
           tabIndex={open ? 0 : undefined}
-          className={`${STAYS_ON_FOCUS} min-w-0 flex-1 py-1.5 pointer-coarse:py-3 ${
+          // Not STAYS_ON_FOCUS: with a margin below too, focus would scroll the text to its end.
+          className={`min-w-0 flex-1 py-1.5 pointer-coarse:py-3 ${
             open
-              ? "max-h-[40dvh] overflow-y-auto whitespace-pre-wrap break-words text-text-primary"
+              ? "-scroll-mt-(--acp-prompt-bar) overflow-y-auto whitespace-pre-wrap break-words text-(length:--acp-conversation-font-size) leading-normal text-text-primary"
               : "truncate text-text-secondary"
           }`}
+          style={open ? { maxHeight: room / 2 } : undefined}
         >
-          {/* As much as one line can show: a prompt may hold a whole file. */}
-          {open ? text : text.slice(0, 400)}
+          {/* No more than one line can show: a prompt may hold a whole file. */}
+          {open ? text : text.slice(0, 400).split("\n", 1)[0]}
         </p>
         <button
           type="button"

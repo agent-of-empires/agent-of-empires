@@ -33,15 +33,14 @@ test.describe("on a computer", () => {
     const { viewport, bar, prompt } = await openTwoTurns(page);
     const read = page.getByText("Second answer 50", { exact: true });
     const place = (await read.boundingBox())!;
-    const whole = bar.getByRole("button", { name: "Show the whole prompt" });
     await expect(bar).toContainText("Second question");
     await viewport.focus();
     await page.keyboard.press("Tab");
-    await expect(whole).toBeFocused();
     await page.keyboard.press("Enter");
-    await expect(whole).toHaveAttribute("aria-expanded", "true");
+    await expect(bar).toContainText("with a second paragraph");
+    expect(await read.boundingBox()).toEqual(place);
     await page.keyboard.press("Escape");
-    await expect(whole).toHaveAttribute("aria-expanded", "false");
+    await expect(bar).not.toContainText("with a second paragraph");
     expect(await read.boundingBox()).toEqual(place);
 
     const composer = (await page.locator("[data-session-composer]").boundingBox())!;
@@ -60,10 +59,18 @@ test.describe("on a computer", () => {
   });
 });
 
+async function setKeyboard(page: Page, height: number) {
+  await page.evaluate((h) => {
+    const visual = window.visualViewport!;
+    Object.defineProperty(visual, "height", { get: () => window.innerHeight - h, configurable: true });
+    visual.dispatchEvent(new Event("resize"));
+  }, height);
+}
+
 test.describe("on a phone", () => {
   test.use(iPhone13);
 
-  test("new text never pulls the reader back from the prompt, and the bar goes while the keyboard is open", async ({
+  test("the bar goes while the keyboard is open, and nothing pulls the reader back from the prompt", async ({
     page,
   }) => {
     const { mock, viewport, bar, prompt } = await openTwoTurns(page);
@@ -76,11 +83,11 @@ test.describe("on a phone", () => {
     await page.getByRole("button", { name: "Jump to latest" }).tap();
     await expect(bar).toContainText("Second question");
     await page.locator("[data-session-composer] textarea").focus();
-    await page.evaluate(() => {
-      const visual = window.visualViewport!;
-      Object.defineProperty(visual, "height", { get: () => window.innerHeight - 336, configurable: true });
-      visual.dispatchEvent(new Event("resize"));
-    });
+    await setKeyboard(page, 336);
     await expect(bar).toBeHidden();
+    // The conversation is still being held at its end when the keyboard has just closed.
+    await setKeyboard(page, 0);
+    await bar.getByRole("button", { name: "Go to this prompt" }).tap();
+    await expect(prompt).toBeInViewport({ ratio: 1 });
   });
 });
