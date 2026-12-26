@@ -112,6 +112,47 @@ it("leaves what the user moved on to alone when a late answer comes, and reports
   expect(heard().value).toBe("engine");
 });
 
+it("keeps what is typed in a reopened row when its rename is answered late", async () => {
+  const words = ["merge", "nginx"].map((word) => ({ word, heard: [] as string[] }));
+  const waiting: ((answer: Response) => void)[] = [];
+  const sent: unknown[] = [];
+  server.use(
+    listed(...words),
+    http.put("*/api/speech/words", async ({ request }) => {
+      sent.push(await request.json());
+      return new Promise<Response>((resolve) => waiting.push(resolve));
+    }),
+  );
+  render(<MyWords />);
+  const field = (label: string) => screen.getByLabelText<HTMLInputElement>(label);
+  const rename = async (from: string, to: string, meanwhile: () => Promise<void>) => {
+    fireEvent.click(await screen.findByRole("button", { name: `Edit ${from}` }));
+    fireEvent.change(field("Word"), { target: { value: to } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await meanwhile();
+    await waitFor(() => expect(waiting).toHaveLength(1));
+    waiting.pop()!(HttpResponse.json({ words: [{ word: to, heard: [] }, words[1]], hinted: 2 }));
+  };
+  await rename("merge", "rebase", async () => {
+    fireEvent.change(await search(), { target: { value: "mer" } });
+    fireEvent.click(screen.getByRole("button", { name: "Edit merge" }));
+    fireEvent.change(field("Always write it for"), { target: { value: "re base" } });
+    field("Always write it for").focus();
+  });
+  await waitFor(() => expect(rows()).toEqual([]));
+  expect(document.activeElement).toBe(field("Always write it for"));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(sent.at(-1)).toEqual({ word: "rebase", heard: ["re base"], replaces: "rebase" }));
+  waiting.pop()!(HttpResponse.json({ words: [{ word: "rebase", heard: [] }, words[1]], hinted: 2 }));
+
+  await rename("rebase", "squash", async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Edit nginx" }));
+    fireEvent.change(field("Always write it for"), { target: { value: "engine" } });
+  });
+  await screen.findByRole("button", { name: "Edit squash" });
+  expect([field("Word").value, field("Always write it for").value]).toEqual(["nginx", "engine"]);
+});
+
 it("sends a change once the one before it is answered, so the newest list stays", async () => {
   const [merge, nginx] = ["merge", "nginx"].map((word) => ({ word, heard: [] as string[] }));
   const waiting: ((answer: Response) => void)[] = [];

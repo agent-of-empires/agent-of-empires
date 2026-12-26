@@ -251,6 +251,8 @@ impl MyWords {
         let mut out = String::with_capacity(text.len());
         let mut used = Vec::new();
         let mut rest = text;
+        let mut graphemes = text.graphemes(true);
+        let mut passed = 0;
         let mut before = None;
         while let Some(next) = rest.chars().next() {
             let found = wanted.iter().find_map(|(looked_for, index, replaced)| {
@@ -271,7 +273,14 @@ impl MyWords {
             };
             out.push_str(written);
             rest = &rest[len..];
-            before = last_letter(&text[..text.len() - rest.len()]);
+            // As in `last_letter`, but reading a long run of marks only once.
+            while passed < text.len() - rest.len() {
+                let Some(grapheme) = graphemes.next() else {
+                    break;
+                };
+                passed += grapheme.len();
+                before = grapheme.chars().next();
+            }
         }
         (out, used)
     }
@@ -411,6 +420,11 @@ mod tests {
         ] {
             assert_eq!(list.replace(said).0, wanted);
         }
+        let marked = format!("a{}", "\u{301}".repeat(10_000));
+        assert_eq!(
+            list.replace(&format!("{marked}clippie clippie")).0,
+            format!("{marked}clippie Clippy")
+        );
     }
 
     #[test]

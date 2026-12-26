@@ -220,7 +220,8 @@ pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
         );
     }
     // Without a list that can be read, dictation still works.
-    let my_words = if connection.strategy().my_words() {
+    let use_my_words = connection.strategy().my_words();
+    let my_words = if use_my_words {
         stored_words(words::load).await.unwrap_or_default().hints()
     } else {
         Vec::new()
@@ -230,13 +231,13 @@ pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
         Ok(text) => text,
         Err(e) => return e.into_response(),
     };
-    let text = if my_words.is_empty() {
-        text
-    } else {
+    let text = if use_my_words {
         let heard = text.clone();
         stored_words(move || words::apply(&heard))
             .await
             .unwrap_or(text)
+    } else {
+        text
     };
     Json(json!({ "text": text })).into_response()
 }

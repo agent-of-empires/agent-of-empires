@@ -163,8 +163,8 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
   const [onlyReplacing, setOnlyReplacing] = useState(false);
   const [byName, setByName] = useState(false);
   const [all, setAll] = useState(false);
-  /** The word being edited, or `{ adding: true }` for the one typed in the search field. */
-  const [open, setOpen] = useState<{ word: string } | { adding: true } | null>(null);
+  /** The word being edited, with its name when opened, or `{ adding: true }` for the one typed in the search field. */
+  const [open, setOpen] = useState<{ word: string; opened: string } | { adding: true } | null>(null);
   /** The row that gets the keyboard focus back. */
   const [closed, setClosed] = useState<string | null>(null);
   /** Kept while another row is open or the search changes. */
@@ -177,8 +177,8 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
   const adding = !!open && "adding" in open;
   const known = words.find((entry) => entry.word.toLowerCase() === typed.toLowerCase());
   const replacing = words.filter((entry) => entry.heard.length > 0);
-  const found = (onlyReplacing ? replacing : words).filter((entry) =>
-    [entry.word, ...entry.heard].some((text) => contains(text, typed)),
+  const found = (onlyReplacing ? replacing : words).filter(
+    (entry) => entry.word === editing || [entry.word, ...entry.heard].some((text) => contains(text, typed)),
   );
   const sorted = byName
     ? found.toSorted((a, b) => a.word.localeCompare(b.word, undefined, { sensitivity: "base" }))
@@ -188,7 +188,7 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
   const key = adding ? `add ${typed}` : `edit ${editing}`;
 
   const edit = (word: string) => {
-    setOpen({ word });
+    setOpen({ word, opened: word });
     setClosed(null);
   };
   /** Not what was typed after it was sent. */
@@ -199,9 +199,18 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
     setClosed(word);
     if (word === null) search.current?.focus();
   };
+  /** Takes what was typed since a rename was sent to the row's new name. */
+  const followRename = (word: string) => {
+    setDrafts(({ [key]: draft, ...rest }) => ({ ...rest, [`edit ${word}`]: draft }));
+    setOpen((now) => (now && "word" in now && now.word === editing ? { ...now, word } : now));
+  };
   const saved = (next: SpeechWords, open: boolean, word: string) => {
     onChange(next);
-    if (!open) return dropDraft();
+    if (!open) {
+      dropDraft();
+      if (editing !== null) followRename(word);
+      return;
+    }
     close(word);
     setQuery("");
     if (!next.words.some((entry) => entry.word === word && entry.heard.length > 0)) setOnlyReplacing(false);
@@ -301,7 +310,7 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
         )}
         <ul className="divide-y divide-surface-700/30">
           {shown.map((entry) => (
-            <li key={entry.word}>
+            <li key={open && "word" in open && editing === entry.word ? `open ${open.opened}` : `row ${entry.word}`}>
               {editing === entry.word ? (
                 <Edit entry={entry} isNew={false} {...form} />
               ) : (

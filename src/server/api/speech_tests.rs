@@ -479,6 +479,35 @@ async fn a_provider_switch_applies_to_the_next_recording_and_my_words_stay_home(
 }
 
 #[tokio::test]
+async fn a_replacement_saved_during_a_recording_counts_for_its_text() {
+    let fixture = fixture();
+    let app = axum::Router::new().route(
+        "/v1/audio/transcriptions",
+        post(|_: Bytes| async {
+            let word = SaveWord {
+                word: "kubectl".into(),
+                heard: vec!["cube control".into()],
+                replaces: None,
+            };
+            assert!(words::change(|list| list.set(word)).unwrap().is_ok());
+            Json(json!({ "text": "cube control" }))
+        }),
+    );
+    let own = Connection {
+        provider: Provider::Own,
+        address: format!("http://{}", serve(app).await),
+        model: "asr".into(),
+        sign_in: SignIn::None,
+    };
+    assert!(speech::save(&own, speech::changes()).unwrap());
+    let path = "/api/speech/transcriptions";
+    let (_, body) = fixture
+        .call(Method::POST, path, "", "RIFF\0\0\0\0WAVEsound")
+        .await;
+    assert_eq!(body, r#"{"text":"kubectl"}"#);
+}
+
+#[tokio::test]
 async fn my_words_are_not_shown_by_a_read_only_or_a_cityhall_daemon() {
     let mut fixture = fixture();
     let modes: [fn(&mut AppState); 2] = [|s| s.read_only = true, |s| s.cityhall_mode = true];
