@@ -1418,6 +1418,7 @@ mod tests {
     fn swap_tool_stops_the_poller_of_the_execution_it_drops() {
         let mut inst = tool_instance("claude", "/home/user/project");
         let execution = ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-1".into(),
             binding: crate::session::instance::ExecutionBinding {
                 agent: "claude".into(),
@@ -1465,6 +1466,7 @@ mod tests {
     #[test]
     fn a_relaunch_snapshot_for_another_agent_is_refused() {
         let execution = ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-1".into(),
             binding: crate::session::instance::ExecutionBinding {
                 agent: "claude".into(),

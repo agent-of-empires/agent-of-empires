@@ -880,6 +880,7 @@ mod tests {
             (inst.active_execution, inst.sandbox_launch) = match record {
                 "execution" => (
                     Some(ActiveExecution {
+                        capture_plugin: None,
                         launch_id: "launch-2".into(),
                         binding: crate::session::ExecutionBinding {
                             agent: "claude".into(),
@@ -1063,6 +1064,7 @@ mod tests {
             .unwrap();
             runtime.prepare().unwrap();
             inst.active_execution = Some(super::super::execution::ActiveExecution {
+                capture_plugin: None,
                 launch_id: "failed-cleanup".into(),
                 binding: super::super::execution::ExecutionBinding {
                     agent: "prime-agent".into(),
@@ -1286,6 +1288,7 @@ mod tests {
                 );
             }
             instance.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
                 launch_id: uuid::Uuid::new_v4().to_string(),
                 binding,
                 capture: Some(CaptureContext::Prime {
@@ -1470,6 +1473,7 @@ mod tests {
             None,
         );
         inst.active_execution = Some(ActiveExecution {
+            capture_plugin: None,
             launch_id: launch.clone(),
             binding: execution,
             capture: Some(CaptureContext::Hooks(sidecar.clone())),

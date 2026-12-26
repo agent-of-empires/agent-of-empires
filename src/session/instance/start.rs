@@ -1251,7 +1251,16 @@ impl Instance {
                 .is_some()
                 .then(|| execution.inputs.cwd.to_string_lossy().into_owned());
             let launch_id = execution.inputs.launch_id.clone();
+            let capture_plugin = match &execution.agent {
+                super::execution::NativeAgent::Declared(declared)
+                    if declared.contribution().session_id.is_some() =>
+                {
+                    Some(declared.plugin_id().to_string())
+                }
+                _ => None,
+            };
             self.active_execution = Some(ActiveExecution {
+                capture_plugin,
                 launch_id: execution.inputs.launch_id,
                 binding: execution.binding.clone(),
                 capture: execution
@@ -2038,10 +2047,54 @@ mod tests {
                 .clone();
             inst.apply_prepared_launch_state(&mut prepared, None);
             assert!(inst.launch_declaration.is_some());
+            assert_eq!(
+                inst.active_execution
+                    .as_ref()
+                    .unwrap()
+                    .capture_plugin
+                    .as_deref(),
+                Some("aoe.capture")
+            );
             let minted = inst.minted_launch.as_ref().unwrap();
             assert_eq!(minted.session_id, sid);
             assert_eq!(minted.launch_id == launch_id, !resumes);
         }
+    }
+
+    /// Launches recorded before the takeover's store was routed carry none. An accepted
+    /// absence report and an explicit rebind still apply to them.
+    #[test]
+    #[serial_test::serial]
+    fn a_binding_recorded_without_a_store_matches_the_routed_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().canonicalize().unwrap();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let (_reload, _home, _path, _env, mut inst) = sidecar_takeover(tmp.path(), &store, sid);
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        let active = inst.active_execution.as_mut().unwrap();
+        active.binding.stores.clear();
+        let launch_id = active.launch_id.clone();
+        let binding = inst.agent_session_binding.as_mut().unwrap();
+        binding.execution.as_mut().unwrap().stores.clear();
+        let binding = binding.clone();
+
+        let mut reported = inst.clone();
+        reported.unwritten_pin = Some(crate::session::UnwrittenPin {
+            session_id: sid.into(),
+            launch_id,
+        });
+        let prepared = reported
+            .prepare_launch_command(reported.conversation_state())
+            .unwrap();
+        assert!(!prepared.is_existing);
+
+        inst.resume_intent = ResumeIntent::Use(sid.into());
+        inst.resume_binding = Some(binding);
+        inst.prepare_launch_command(inst.conversation_state())
+            .unwrap();
     }
 
     /// A launch-only takeover captures nothing, so core still confirms the reserved id and takes
@@ -2071,6 +2124,7 @@ mod tests {
         ));
         inst.apply_prepared_launch_state(&mut prepared, None);
         assert!(inst.launch_declaration.is_some());
+        assert_eq!(inst.active_execution.as_ref().unwrap().capture_plugin, None);
         assert_eq!(
             inst.agent_session_binding.as_ref().unwrap().provenance,
             ConversationProvenance::Observed

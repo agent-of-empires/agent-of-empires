@@ -415,6 +415,9 @@ pub struct ActiveExecution {
     /// before it was kept have none and fall back to the configured workdir.
     #[serde(default)]
     pub container_cwd: Option<String>,
+    /// The plugin whose declared capture this launch ran under.
+    #[serde(default)]
+    pub capture_plugin: Option<String>,
 }
 
 /// A plugin's report that the conversation a launch minted was never written, so
@@ -3093,14 +3096,17 @@ impl Instance {
             && left.cwd_filesystem == right.cwd_filesystem
             && paths_match(&left.cwd, &right.cwd, &left.cwd_filesystem)
             && locations_match(&left.configuration, &right.configuration)
-            && left.stores.len() == right.stores.len()
-            && left
-                .stores
-                .iter()
-                .zip(&right.stores)
-                .all(|(left_store, right_store)| {
-                    paths_match(left_store, right_store, &left.filesystem)
-                })
+            // `left` is the recorded side. A sidecar launch recorded before its store was
+            // routed has none to compare.
+            && (left.stores.is_empty()
+                || (left.stores.len() == right.stores.len()
+                    && left
+                        .stores
+                        .iter()
+                        .zip(&right.stores)
+                        .all(|(left_store, right_store)| {
+                            paths_match(left_store, right_store, &left.filesystem)
+                        })))
     }
 
     pub(super) fn validate_conversation_target(
@@ -3447,6 +3453,7 @@ impl ConversationState {
     pub(super) fn matches_launch_observation(&self, instance: &Instance) -> bool {
         let confirmed = match self.active.as_ref() {
             Some(ActiveExecution {
+                capture_plugin: None,
                 binding,
                 capture: Some(CaptureContext::Omp(metadata)),
                 ..
@@ -4488,6 +4495,7 @@ preassign = true
             (None, &execution.binding, false),
         ] {
             inst.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
                 launch_id: "last".into(),
                 binding: reported.clone(),
                 capture: None,

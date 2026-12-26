@@ -802,6 +802,15 @@ fn session_capture_exists(
             if super::agent_integration::active_launch(row) != Some(launch_id.as_str()) {
                 return Ok(Some("stale"));
             }
+            // Only the plugin whose capture ran that launch knows what it wrote.
+            if row
+                .active_execution
+                .as_ref()
+                .and_then(|execution| execution.capture_plugin.as_deref())
+                != Some(ctx.plugin_id.as_str())
+            {
+                return Ok(Some("unbound"));
+            }
             if matches!(row.status, Status::Starting)
                 || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
             {
@@ -2751,6 +2760,7 @@ method = "{tool}.session_id"
                 transcript_path: None,
             });
             inst.active_execution = Some(crate::session::ActiveExecution {
+                capture_plugin: Some("acme.capture".into()),
                 launch_id: "launch-1".into(),
                 binding,
                 capture: None,
@@ -2980,6 +2990,40 @@ method = "{tool}.session_id"
             refusal(&row(&id)),
             crate::session::fork::ForkDenied::AgentCannotFork { .. }
         ));
+    }
+
+    /// A launch the plugin's capture did not run, such as the fallback's, is not its to report on.
+    #[test]
+    #[serial_test::serial]
+    fn capture_exists_refuses_a_launch_the_plugin_did_not_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
+        let state = state(tmp.path());
+        let id = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|instances, _groups| {
+                instances[0]
+                    .active_execution
+                    .as_mut()
+                    .unwrap()
+                    .capture_plugin = None;
+                Ok(())
+            })
+            .unwrap();
+        for exists in [true, false] {
+            assert_eq!(
+                report(&state, &id, "launch-1", exists).unwrap(),
+                json!({ "applied": false, "reason": "unbound" })
+            );
+        }
+        assert!(row(&id).unwritten_pin.is_none());
     }
 
     #[test]
