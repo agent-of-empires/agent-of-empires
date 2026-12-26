@@ -756,9 +756,8 @@ pub async fn reconcile_acp_workers(
             }
             None => continue,
         }
-        if target.historical_control_known
-            && record_and_check_respawn_budget(respawn_history, &id, Instant::now())
-        {
+        let charge_budget = target.historical_control_known;
+        if charge_budget && record_and_check_respawn_budget(respawn_history, &id, Instant::now()) {
             tracing::warn!(
                 target: "acp.supervisor",
                 session = %id,
@@ -780,7 +779,7 @@ pub async fn reconcile_acp_workers(
             continue;
         }
         attempted.insert(id);
-        tasks.push(target);
+        tasks.push((target, charge_budget));
     }
     if tasks.is_empty() {
         return;
@@ -790,7 +789,7 @@ pub async fn reconcile_acp_workers(
         .min(state.acp_supervisor.max_concurrent_workers())
         .max(1);
     let semaphore = Arc::new(Semaphore::new(resume_limit as usize));
-    let mut set: JoinSet<(String, ResumeOutcome)> = JoinSet::new();
+    let mut set = JoinSet::new();
     #[cfg(test)]
     let gate = { RESUME_DISPATCH_GATE.lock().unwrap().take() };
     #[cfg(test)]
@@ -798,25 +797,42 @@ pub async fn reconcile_acp_workers(
         let _ = entered.send(());
         let _ = release.await;
     }
-    for target in tasks {
+    for (target, charged) in tasks {
         let state = Arc::clone(state);
         let sem = Arc::clone(&semaphore);
         set.spawn(async move {
             let Ok(_permit) = sem.acquire().await else {
-                return (target.id, ResumeOutcome::SpawnFinished);
+                return (target.id, charged, ResumeOutcome::SpawnFinished);
             };
             let id = target.id.clone();
-            (id, resume_one(state, target).await)
+            (id, charged, resume_one(state, target).await)
         });
     }
 
     while let Some(result) = set.join_next().await {
-        match result {
-            Ok((id, ResumeOutcome::RegistryBusy)) => {
-                refund_respawn_attempt(respawn_history, &id);
+        let (id, charged, outcome) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::error!(target: "acp.supervisor", "resume task panicked: {error}");
+                continue;
+            }
+        };
+        if charged
+            && matches!(
+                &outcome,
+                ResumeOutcome::RegistryBusy
+                    | ResumeOutcome::AdmissionDeferred
+                    | ResumeOutcome::CapacityDeferred { .. }
+                    | ResumeOutcome::Unavailable { .. }
+            )
+        {
+            refund_respawn_attempt(respawn_history, &id);
+        }
+        match outcome {
+            ResumeOutcome::RegistryBusy => {
                 attempted.remove(&id);
             }
-            Ok((id, ResumeOutcome::Retry)) => {
+            ResumeOutcome::Retry => {
                 if !parked.contains(&id) {
                     attempted.remove(&id);
                     if restart_requested.contains(&id) {
@@ -824,22 +840,17 @@ pub async fn reconcile_acp_workers(
                     }
                 }
             }
-            Ok((id, ResumeOutcome::AdmissionDeferred)) => {
-                refund_respawn_attempt(respawn_history, &id);
+            ResumeOutcome::AdmissionDeferred => {
                 attempted.remove(&id);
                 if restart_requested.contains(&id) {
                     supervisor.note_explicit_retry(&id);
                 }
             }
-            Ok((
-                id,
-                ResumeOutcome::CapacityDeferred {
-                    message,
-                    source_profile,
-                    lifecycle_generation,
-                },
-            )) => {
-                refund_respawn_attempt(respawn_history, &id);
+            ResumeOutcome::CapacityDeferred {
+                message,
+                source_profile,
+                lifecycle_generation,
+            } => {
                 // Never pin: `attempted` would skip the session forever.
                 attempted.remove(&id);
                 // `publish_startup_error` does not dedup, so publish once per transition.
@@ -858,15 +869,11 @@ pub async fn reconcile_acp_workers(
                     .await;
                 }
             }
-            Ok((
-                id,
-                ResumeOutcome::Unavailable {
-                    scope,
-                    refusal,
-                    originating_epoch,
-                },
-            )) => {
-                refund_respawn_attempt(respawn_history, &id);
+            ResumeOutcome::Unavailable {
+                scope,
+                refusal,
+                originating_epoch,
+            } => {
                 attempted.remove(&id);
                 if let Some(scope) = scope {
                     defer_control_refusal(
@@ -880,11 +887,8 @@ pub async fn reconcile_acp_workers(
                     .await;
                 }
             }
-            Ok((id, ResumeOutcome::Attached | ResumeOutcome::SpawnFinished)) => {
+            ResumeOutcome::Attached | ResumeOutcome::SpawnFinished => {
                 resume_deferred.remove(&id);
-            }
-            Err(e) => {
-                tracing::error!(target: "acp.supervisor", "resume task panicked: {e}");
             }
         }
     }
