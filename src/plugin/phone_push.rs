@@ -9,6 +9,7 @@ use tokio::sync::broadcast;
 
 /// Requests one plugin may make in [`CAP_WINDOW`].
 const CAP: usize = 10;
+const CLEAR_CAP: usize = 10;
 const CAP_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// A push service refuses a payload over 4 KB, and a lock screen shows a few lines.
@@ -33,6 +34,8 @@ pub struct PhonePush {
     pub session_id: Option<String>,
     /// Whether aoe's own screens show the message too; only then does their use hold the push back.
     pub toast: bool,
+    /// Whether this push retracts a previous notification instead of showing one.
+    pub clear: bool,
 }
 
 /// What a tap opens.
@@ -65,6 +68,7 @@ impl PhonePush {
             },
             target,
             toast: true,
+            clear: false,
         }
     }
 
@@ -95,6 +99,8 @@ struct Recent {
 pub(crate) struct PhonePushes {
     /// By plugin. Outlives a worker, so a restart does not reset the cap.
     recent: Mutex<HashMap<String, Recent>>,
+    /// Separate, smaller cap for retract (clear) pushes.
+    recent_clears: Mutex<HashMap<String, Recent>>,
     queue: broadcast::Sender<PhonePush>,
 }
 
@@ -102,6 +108,7 @@ impl PhonePushes {
     pub(crate) fn new() -> Self {
         Self {
             recent: Mutex::new(HashMap::new()),
+            recent_clears: Mutex::new(HashMap::new()),
             queue: broadcast::channel(QUEUE).0,
         }
     }
@@ -112,12 +119,17 @@ impl PhonePushes {
     }
 
     fn request_at(&self, push: PhonePush, now: Instant) -> bool {
+        let (cap, store) = if push.clear {
+            (CLEAR_CAP, &self.recent_clears)
+        } else {
+            (CAP, &self.recent)
+        };
         let over_cap = {
-            let mut recent = self.recent.lock().unwrap_or_else(|p| p.into_inner());
+            let mut recent = store.lock().unwrap_or_else(|p| p.into_inner());
             let recent = recent.entry(push.plugin_id.clone()).or_default();
             let in_window = |at: &Instant| now.saturating_duration_since(*at) < CAP_WINDOW;
             recent.times.retain(in_window);
-            if recent.times.len() < CAP {
+            if recent.times.len() < cap {
                 recent.times.push_back(now);
                 None
             } else {
