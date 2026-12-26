@@ -1314,15 +1314,9 @@ impl Instance {
                 // stamped, and the save below carries whichever persists.
                 super::execution::attest_observed_default_store(&mut binding, attested.as_ref());
                 self.attest_launch_default_store(attested.as_ref());
-                // A launch that resumes the id leaves the minting launch's record alone.
-                // A reported-absent id is minted again by the launch that restarts it.
-                let restarts_reported_absent = self
-                    .unwritten_pin
-                    .as_ref()
-                    .is_some_and(|pin| pin.session_id == sid);
-                if (binding.provenance == ConversationProvenance::Preallocated
-                    || restarts_reported_absent)
-                    && !prepared.is_existing
+                // A launch that resumes the id leaves the minting launch's record alone; one that
+                // starts it fresh mints it again, whatever its provenance.
+                if !prepared.is_existing
                     && !matches!(prepared.expected_conversation.intent, ResumeIntent::Use(_))
                 {
                     self.minted_launch = Some(super::MintedLaunch {
@@ -1953,35 +1947,49 @@ mod tests {
         );
     }
 
+    /// A `claude` conversation recorded in `store` by the fallback, then a sidecar takeover.
+    fn sidecar_takeover(
+        root: &std::path::Path,
+        store: &std::path::Path,
+        sid: &str,
+    ) -> (impl Sized, impl Sized, impl Sized, impl Sized, Instance) {
+        use crate::session::test_support::{
+            install_login_shell_path_command, isolate_app_dir_at, EnvGuard,
+        };
+        let reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = isolate_app_dir_at(root);
+        let path = install_login_shell_path_command(root, "claude", "#!/bin/sh\nexit 1\n");
+        let env = EnvGuard::set(&[("CLAUDE_CONFIG_DIR", store)]);
+        let mut inst = Instance::new("takeover", root.to_str().unwrap());
+        inst.tool = "claude".into();
+        super::super::test_helpers::seed_claude_transcript(&mut inst, sid);
+        inst.agent_session_binding.as_mut().unwrap().provenance = ConversationProvenance::Observed;
+        crate::plugin::host_api::tests::install_capture_plugin_at("aoe.capture", "claude", 75);
+        (reload, home, path, env, inst)
+    }
+
     /// A takeover with sidecar capture launches a conversation the fallback recorded on its
     /// recorded store, and leaves confirming the id to the plugin although a transcript exists.
     #[test]
     #[serial_test::serial]
-    fn a_sidecar_takeover_keeps_the_recorded_store_and_reads_no_transcript() {
-        use crate::session::test_support::{
-            install_login_shell_path_command, isolate_app_dir_at, EnvGuard,
-        };
+    fn a_sidecar_takeover_keeps_the_recorded_store_and_confirms_no_transcript() {
         let tmp = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _home = isolate_app_dir_at(tmp.path());
-        let _path = install_login_shell_path_command(tmp.path(), "claude", "#!/bin/sh\nexit 1\n");
         let [recorded, ambient] = ["recorded", "ambient"].map(|name| {
             let store = tmp.path().join(name);
             std::fs::create_dir(&store).unwrap();
             store.canonicalize().unwrap()
         });
         let sid = "11111111-2222-3333-4444-555555555555";
-        let _store = EnvGuard::set(&[("CLAUDE_CONFIG_DIR", recorded.clone())]);
-        let mut inst = Instance::new("takeover", tmp.path().to_str().unwrap());
-        inst.tool = "claude".into();
-        super::super::test_helpers::seed_claude_transcript(&mut inst, sid);
-        crate::plugin::host_api::tests::install_capture_plugin_at("aoe.capture", "claude", 75);
+        let (_reload, _home, _path, _env, inst) = sidecar_takeover(tmp.path(), &recorded, sid);
 
-        for (provenance, configured, store) in [
-            (ConversationProvenance::Observed, &ambient, &recorded),
-            (ConversationProvenance::Preallocated, &recorded, &recorded),
+        for (provenance, configured) in [
+            (ConversationProvenance::Observed, &ambient),
+            (ConversationProvenance::Preallocated, &recorded),
         ] {
-            let _store = EnvGuard::set(&[("CLAUDE_CONFIG_DIR", configured.clone())]);
+            let _store = crate::session::test_support::EnvGuard::set(&[(
+                "CLAUDE_CONFIG_DIR",
+                configured.clone(),
+            )]);
             let mut inst = inst.clone();
             inst.agent_session_binding.as_mut().unwrap().provenance = provenance.clone();
             let mut prepared = inst
@@ -1989,28 +1997,44 @@ mod tests {
                 .unwrap();
             let execution = prepared.execution.as_ref().unwrap();
             assert!(matches!(execution.agent, NativeAgent::Declared(_)));
-            assert_eq!(&execution.binding.stores, std::slice::from_ref(store));
+            assert_eq!(&execution.binding.stores, std::slice::from_ref(&recorded));
             assert!(execution.routing.contains(&(
                 "CLAUDE_CONFIG_DIR".into(),
-                Some(store.to_str().unwrap().into())
+                Some(recorded.to_str().unwrap().into())
             )));
             inst.apply_prepared_launch_state(&mut prepared, None);
             assert_eq!(inst.agent_session_binding.unwrap().provenance, provenance);
         }
+    }
 
-        // Core still sees that an id its own launch recorded was never written, not the plugin's.
-        std::fs::remove_dir_all(recorded.join("projects")).unwrap();
-        let prepared = inst
-            .prepare_launch_command(inst.conversation_state())
-            .unwrap();
-        let owner = prepared.launch_declaration.clone();
-        assert!(owner.is_some());
-        for (launched_by, resumes) in [(None, false), (owner, true)] {
-            inst.launch_declaration = launched_by;
-            assert_eq!(
-                inst.acquire_session_id_with(prepared.execution.as_ref(), &|_| None),
-                (Some(sid.into()), resumes)
-            );
+    /// Core sees that an id the fallback's launch published was never written, so the takeover
+    /// starts it fresh and records the mint the plugin's own absence report needs from then on.
+    #[test]
+    #[serial_test::serial]
+    fn a_sidecar_takeover_mints_an_unwritten_fallback_conversation_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().canonicalize().unwrap();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let (_reload, _home, _path, _env, mut inst) = sidecar_takeover(tmp.path(), &store, sid);
+        std::fs::remove_dir_all(store.join("projects")).unwrap();
+
+        for resumes in [false, true] {
+            let mut prepared = inst
+                .prepare_launch_command(inst.conversation_state())
+                .unwrap();
+            assert_eq!(prepared.is_existing, resumes);
+            let launch_id = prepared
+                .execution
+                .as_ref()
+                .unwrap()
+                .inputs
+                .launch_id
+                .clone();
+            inst.apply_prepared_launch_state(&mut prepared, None);
+            assert!(inst.launch_declaration.is_some());
+            let minted = inst.minted_launch.as_ref().unwrap();
+            assert_eq!(minted.session_id, sid);
+            assert_eq!(minted.launch_id == launch_id, !resumes);
         }
     }
 
