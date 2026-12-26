@@ -285,7 +285,8 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
         anyhow::bail!("stdin is not a terminal; aoe requires an interactive TTY");
     }
 
-    let startup_runtime = match crate::cli::daemon_start::ensure_native_daemon(profile).await {
+    let startup_runtime = match crate::cli::daemon_start::ensure_native_daemon(profile, true).await
+    {
         Ok(endpoint) => Ok(session_feed::prepare(endpoint, profile).await.ok()),
         Err(error) if error.is::<crate::cli::serve::LocalAutostartDisabled>() => {
             Err(crate::cli::serve::LocalAutostartDisabled)

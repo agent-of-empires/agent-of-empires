@@ -18,25 +18,27 @@ pub(crate) fn autostart_disabled() -> bool {
 }
 
 /// Start a local daemon if needed; only its spawning caller receives the PID.
-pub async fn ensure_daemon() -> Result<(DaemonEndpoint, Option<u32>), ManagerError> {
+pub async fn ensure_daemon(
+    announce_wait: bool,
+) -> Result<(DaemonEndpoint, Option<u32>), ManagerError> {
     if discover_env().is_some() || autostart_disabled() {
         return locate_daemon().await.map(|endpoint| (endpoint, None));
     }
-    super::serve::ensure_local_daemon(Some(""), true)
+    super::serve::ensure_local_daemon(Some(""), true, announce_wait)
         .await
         .map_err(|error| ManagerError::AutostartFailed(error.to_string()))
 }
 
 /// Announce CLI autostart on stderr, also under `--json`.
 pub async fn require_daemon() -> Result<DaemonEndpoint, ManagerError> {
-    let (endpoint, started) = ensure_daemon().await?;
+    let (endpoint, started) = ensure_daemon(true).await?;
     announce_start(started);
     Ok(endpoint)
 }
 
 /// Read scope is resolved from the snapshot, not the Daemon's startup profile.
 pub(crate) async fn require_local_read_daemon() -> Result<DaemonEndpoint, ManagerError> {
-    let (endpoint, started) = super::serve::ensure_local_daemon(None, !autostart_disabled())
+    let (endpoint, started) = super::serve::ensure_local_daemon(None, !autostart_disabled(), true)
         .await
         .map_err(|error| ManagerError::AutostartFailed(error.to_string()))?;
     announce_start(started);
@@ -58,11 +60,14 @@ fn announce_start(started: Option<u32>) {
 }
 
 /// Initial native bootstrap and explicit reconnect may start the local Daemon.
-pub async fn ensure_native_daemon(profile: &str) -> anyhow::Result<DaemonEndpoint> {
+pub async fn ensure_native_daemon(
+    profile: &str,
+    announce_wait: bool,
+) -> anyhow::Result<DaemonEndpoint> {
     if discover_env().is_some() {
         return locate_daemon().await.map_err(Into::into);
     }
-    super::serve::ensure_local_daemon(Some(profile), !autostart_disabled())
+    super::serve::ensure_local_daemon(Some(profile), !autostart_disabled(), announce_wait)
         .await
         .map(|(endpoint, _)| endpoint)
 }

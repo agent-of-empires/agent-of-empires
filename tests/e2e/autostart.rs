@@ -385,9 +385,8 @@ impl Supervised {
             .unwrap()
     }
 
-    /// Starts a Daemon, waits until it is ready, and stops it as systemd does.
-    async fn run_once(&self) {
-        let mut daemon = self.start();
+    async fn start_ready(&self) -> tokio::process::Child {
+        let daemon = self.start();
         tokio::time::timeout(Duration::from_secs(60), async {
             let mut buf = [0; 1024];
             loop {
@@ -399,8 +398,7 @@ impl Supervised {
         })
         .await
         .expect("the supervised daemon never became ready");
-        terminate(&daemon);
-        assert!(daemon.wait().await.unwrap().success());
+        daemon
     }
 
     fn wait_for_log(&self, line: &str) {
@@ -417,12 +415,24 @@ fn terminate(daemon: &tokio::process::Child) {
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
 }
 
+async fn stop(mut daemon: tokio::process::Child) {
+    terminate(&daemon);
+    assert!(daemon.wait().await.unwrap().success());
+}
+
 /// Under a service manager, a Client leaves the restart to that manager.
 #[tokio::test]
 #[parallel]
 async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
     let service = Supervised::new("autostart_supervised");
-    service.run_once().await;
+    let app = app_dir_in(service.h.home_path());
+    let first = service.start_ready().await;
+
+    // A stopping Daemon refuses connections before its process is gone.
+    fs::remove_file(app.join("daemon/api.sock")).unwrap();
+    let client = service.h.spawn_cli(&["acp", "status", "no-such-session"]);
+    service.wait_for_log("waiting for the service manager");
+    stop(first).await;
 
     // Agents run the command an error names, so it must not name one that starts a daemon.
     for args in [
@@ -436,48 +446,58 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
         assert!(!advice.contains("`aoe serve"), "{advice}");
     }
 
-    let client = service.h.spawn_cli(&["acp", "status", "no-such-session"]);
-    service.wait_for_log("waiting for the service manager");
     let second = service.start();
     let output = tokio::task::spawn_blocking(move || client.wait_with_output())
         .await
         .unwrap()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Waiting up to 30s for systemd"), "{stderr}");
     assert!(!stderr.contains(STARTED), "{stderr}");
     assert!(!stderr.contains("could not start"), "{stderr}");
-    let pid = fs::read_to_string(app_dir_in(service.h.home_path()).join("serve.pid"))
-        .expect("replacement pid");
+    let pid = fs::read_to_string(app.join("serve.pid")).expect("replacement pid");
     assert_eq!(pid.trim(), second.id().unwrap().to_string(), "{stderr}");
 }
 
-/// A stop must not wait until a slow start has finished.
+/// A stop must not wait until a slow start has finished, or for a step that never ends.
 #[tokio::test]
 #[parallel]
 async fn a_signal_ends_a_daemon_that_is_still_starting() {
     let service = Supervised::new("autostart_signal");
-    service.run_once().await;
+    stop(service.start_ready().await).await;
     let app = app_dir_in(service.h.home_path());
-
-    let identity = fs::File::create(app.join(".title-mutation.lock")).unwrap();
-    fs2::FileExt::lock_exclusive(&identity).unwrap();
-    let mut daemon = service.start();
-    // The second step follows the signal handlers; the lock holds the start after it.
-    let installed = format!("{} 2", daemon.id().unwrap());
-    wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
-        let progress = fs::read_to_string(app.join("daemon/startup.progress")).unwrap_or_default();
-        (progress == installed).then_some(()).ok_or(progress)
-    });
-    let signals = |log: &str| log.matches("received signal, shutting down").count();
     let log = app.join("client.log");
-    let before = signals(&fs::read_to_string(&log).unwrap());
-    terminate(&daemon);
-    wait_until(Duration::from_secs(20), Duration::from_millis(20), || {
+    let signals = || {
         let log = fs::read_to_string(&log).unwrap();
-        (signals(&log) > before).then_some(()).ok_or(log)
-    });
-    drop(identity);
-    let status = tokio::time::timeout(Duration::from_secs(60), daemon.wait()).await;
-    assert!(status.unwrap().unwrap().success());
-    service.wait_for_log("stopped by a signal before startup finished");
+        log.matches("received signal, shutting down").count()
+    };
+
+    for (unblock, end) in [
+        (true, "stopped by a signal before startup finished"),
+        (false, "startup did not stop within the grace window"),
+    ] {
+        let identity = fs::File::create(app.join(".title-mutation.lock")).unwrap();
+        fs2::FileExt::lock_exclusive(&identity).unwrap();
+        let mut daemon = service.start();
+        // The second step follows the signal handlers; the lock holds the start after it.
+        let installed = format!("{} 2", daemon.id().unwrap());
+        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+            let progress =
+                fs::read_to_string(app.join("daemon/startup.progress")).unwrap_or_default();
+            (progress == installed).then_some(()).ok_or(progress)
+        });
+        let before = signals();
+        terminate(&daemon);
+        wait_until(Duration::from_secs(20), Duration::from_millis(20), || {
+            (signals() > before)
+                .then_some(())
+                .ok_or_else(|| "the daemon logged no signal".to_string())
+        });
+        if unblock {
+            fs2::FileExt::unlock(&identity).unwrap();
+        }
+        let status = tokio::time::timeout(Duration::from_secs(60), daemon.wait()).await;
+        assert!(status.unwrap().unwrap().success());
+        service.wait_for_log(end);
+    }
 }

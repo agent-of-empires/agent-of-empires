@@ -141,7 +141,7 @@ pub async fn run(
     theme: &Theme,
     session_id: &str,
 ) -> Result<()> {
-    let endpoint = match ensure_daemon().await {
+    let endpoint = match ensure_daemon(false).await {
         Ok((e, _)) => e,
         Err(ManagerError::EnvOverrideUnreachable) => {
             render_error_screen(

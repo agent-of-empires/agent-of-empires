@@ -1695,22 +1695,41 @@ pub(crate) struct LocalAutostartDisabled;
 const SUPERVISED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Takes the lifecycle lock, first giving a service manager the time to replace its Daemon.
-async fn acquire_for_autostart() -> Result<crate::daemon::lifecycle::Transaction> {
+/// The caller must use the returned status: a stopping Daemon can drop its pid file at any time.
+async fn acquire_for_autostart(
+    announce_wait: bool,
+) -> Result<(crate::daemon::lifecycle::Transaction, DaemonStatus)> {
     use crate::daemon::serve_files::{manager_name, recorded_service_manager, start_advice};
     let deadline = tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT;
     let mut announced = false;
     loop {
         let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-        if daemon_status() != DaemonStatus::Absent {
-            return Ok(transaction);
-        }
+        let status = daemon_status();
         let Some(manager) = recorded_service_manager() else {
-            return Ok(transaction);
+            return Ok((transaction, status));
         };
+        let waiting = match status {
+            DaemonStatus::Absent => true,
+            // It accepts connections before it releases the lock, so a refusal means it is stopping.
+            DaemonStatus::Verified(_) => {
+                transaction.try_lifetime()?.is_none() && !accepts_connections()?
+            }
+            DaemonStatus::Unverified => false,
+        };
+        if !waiting {
+            return Ok((transaction, status));
+        }
         // The replacement needs the lock to start.
         drop(transaction);
         if !std::mem::replace(&mut announced, true) {
             tracing::info!(target: "serve.lifecycle", ?manager, "waiting for the service manager to replace its Daemon");
+            if announce_wait {
+                eprintln!(
+                    "Waiting up to {}s for {} to restart the aoe daemon",
+                    SUPERVISED_RESTART_WAIT.as_secs(),
+                    manager_name(manager)
+                );
+            }
         }
         anyhow::ensure!(
             tokio::time::Instant::now() < deadline,
@@ -1723,18 +1742,32 @@ async fn acquire_for_autostart() -> Result<crate::daemon::lifecycle::Transaction
     }
 }
 
+fn accepts_connections() -> Result<bool> {
+    let socket = crate::daemon::host_transport::local_socket_path()?;
+    match std::os::unix::net::UnixStream::connect(socket) {
+        Err(error) => Ok(!matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+        )),
+        Ok(_) => Ok(true),
+    }
+}
+
 /// `None` selects read acquisition; `Some` preserves native profile admission.
+/// `announce_wait` prints on stderr, so a drawn TUI must not set it.
 pub(crate) async fn ensure_local_daemon(
     native_profile: Option<&str>,
     allow_start: bool,
+    announce_wait: bool,
 ) -> Result<(crate::daemon::DaemonEndpoint, Option<u32>)> {
     use clap::Parser;
-    let transaction = if allow_start {
-        acquire_for_autostart().await?
+    let (transaction, status) = if allow_start {
+        acquire_for_autostart(announce_wait).await?
     } else {
-        crate::daemon::lifecycle::Transaction::acquire().await?
+        let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+        (transaction, daemon_status())
     };
-    let existing = match daemon_status() {
+    let existing = match status {
         DaemonStatus::Verified(pid) => {
             if transaction.try_lifetime()?.is_some() {
                 return Err(pin_protocol_skew(
