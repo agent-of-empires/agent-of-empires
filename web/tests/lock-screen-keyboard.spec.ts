@@ -65,7 +65,9 @@ for (const screen of SCREENS) {
       await button.click();
       const error = page.getByText(screen.error);
       await expect(error).toBeVisible();
-      await box.focus();
+      if (screen.name === "step-up") await box.focus();
+      // A refused entry leaves the box ready for the next try.
+      else await expect(box).toBeFocused();
       const before = await box.boundingBox();
 
       await openKeyboard(page, size.keyboard);
