@@ -3896,6 +3896,35 @@ mod tests {
         assert!(body.starts_with("switch_in_progress"), "{body}");
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_session_restart_is_refused_while_an_agent_switch_is_in_progress() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (_project, state, id) =
+            switch_fixture(crate::server::test_support::succeeding_launcher()).await;
+        let _switch = state
+            .acp_supervisor
+            .begin_agent_switch_request(&id)
+            .unwrap();
+        let body = crate::daemon::RestartSessionBody {
+            tool: Some("codex".into()),
+            ..Default::default()
+        };
+        let resp = crate::server::api::sessions::restart_session(
+            State(state),
+            Path(id),
+            Default::default(),
+            Ok(Some(Json(body))),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+        let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(rows[0].tool, "claude");
+    }
+
     /// The stored write fails on a valid row: the caller gets the 500, no target
     /// launches, nothing announces a switch, and neither store moves. Once
     /// storage recovers the retry lands.
