@@ -2168,7 +2168,7 @@ Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `lint-stream` — Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per line) against the `_meta.aoe` primitive contract. Exits 1 on any finding, so a plugin can run it in CI
 * `stop` — Stop an agent worker and settle its owned native processes. Unlike `aoe serve --stop`, this ends the worker rather than detaching
 * `recover` — Retire unprovable worker ownership after external shutdown confirmation
-* `kill` — SIGKILL the runner, then settle its native workers
+* `kill` — Stop a Worker without a grace period through the selected Daemon
 * `logs` — Tail the runner's log file for an agent session
 * `restart` — Restart a worker, or start a stopped one through `aoe serve`
 * `history` — Print the persisted transcript for an agent session
@@ -2263,13 +2263,13 @@ Retire unprovable worker ownership after external shutdown confirmation
 
 ## `aoe acp kill`
 
-SIGKILL the runner, then settle its native workers
+Stop a Worker without a grace period through the selected Daemon
 
 **Usage:** `aoe acp kill <SESSION>`
 
 ###### **Arguments:**
 
-* `<SESSION>` — Session id to kill
+* `<SESSION>` — Exact Session ID. Marks the Session Stopped and drops prompts still queued in the Worker
 
 
 

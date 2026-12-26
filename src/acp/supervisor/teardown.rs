@@ -704,6 +704,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Fence admission during retirement without cancelling pending Session requests.
+    /// `keeps_carried` protects a Restart carrier not yet installed on a replacement lease.
     pub async fn retire_captured_and_wait(
         &self,
         session_id: &str,

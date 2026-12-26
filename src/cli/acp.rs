@@ -97,9 +97,9 @@ pub enum AcpCommands {
         )]
         confirm_worker_stopped: bool,
     },
-    /// SIGKILL the runner, then settle its native workers.
+    /// Stop a Worker without a grace period through the selected Daemon.
     Kill {
-        /// Session id to kill.
+        /// Exact Session ID. Marks the Session Stopped and drops prompts still queued in the Worker.
         session: String,
     },
     /// Tail the runner's log file for an agent session.
