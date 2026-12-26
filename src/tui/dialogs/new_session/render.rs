@@ -565,15 +565,23 @@ impl NewSessionDialog {
             let yes = Span::styled("[y]es", yes_style);
             let no = Span::styled("[N]o", no_style);
             let row = chunks[hint_chunk];
-            let yes_x = row.x + prompt.width() as u16;
-            let no_x = yes_x + yes.width() as u16 + 1;
-            for (choice, x, width) in [(true, yes_x, yes.width()), (false, no_x, no.width())] {
-                let width = (width as u16).min(row.right().saturating_sub(x));
-                self.confirm_create_rects
-                    .push((choice, Rect::new(x, row.y, width, 1)));
+            let [prompt_width, yes_width, no_width] =
+                [&prompt, &yes, &no].map(|span| span.width() as u16);
+            let one_line = prompt_width + yes_width + 1 + no_width <= row.width;
+            let (yes_x, y) = if one_line || row.height < 2 {
+                (row.x + prompt_width, row.y)
+            } else {
+                (row.x, row.y + 1)
+            };
+            let no_x = yes_x + yes_width + 1;
+            frame.render_widget(Paragraph::new(prompt), row);
+            for (choice, answer, x, width) in
+                [(true, yes, yes_x, yes_width), (false, no, no_x, no_width)]
+            {
+                let area = Rect::new(x, y, width, 1).intersection(row);
+                self.confirm_create_rects.push((choice, area));
+                frame.render_widget(Paragraph::new(answer), area);
             }
-            let line = Line::from(vec![prompt, yes, Span::raw(" "), no]);
-            frame.render_widget(Paragraph::new(line), row);
         } else if let Some(waiting) = &self.waiting_message {
             frame.render_widget(
                 Paragraph::new(waiting.as_str())

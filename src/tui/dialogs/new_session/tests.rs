@@ -202,6 +202,29 @@ fn an_open_confirm_ignores_a_paste_into_the_path_it_asks_about() {
 }
 
 #[test]
+fn a_narrow_terminal_shows_both_confirm_answers_where_they_are_clicked() {
+    for (create_dir, host_fork) in [(Some(false), None), (None, Some(false))] {
+        for (label, submits) in [("[N]o", false), ("[y]es", true)] {
+            let mut dialog = single_tool_dialog();
+            dialog.confirm_create_dir = create_dir;
+            dialog.confirm_host_fork = host_fork;
+            let cells: Vec<char> = screen_of(&mut dialog, 48, 40).chars().collect();
+            let label: Vec<char> = label.chars().collect();
+            let at = cells
+                .windows(label.len())
+                .position(|w| w == label)
+                .unwrap_or_else(|| panic!("{label:?} is clipped"));
+            let result = dialog.handle_click((at % 48) as u16, (at / 48) as u16);
+            assert_eq!(matches!(result, Some(DialogResult::Submit(_))), submits);
+            assert_eq!(
+                (dialog.confirm_create_dir, dialog.confirm_host_fork),
+                (None, None)
+            );
+        }
+    }
+}
+
+#[test]
 fn hostile_suggestion_text_is_neutralised_and_a_blank_one_is_omitted() {
     let mut dialog = single_tool_dialog();
     dialog.set_suggestion("run \u{1b}[31mnow\nthen stop".to_string(), github_origin());
