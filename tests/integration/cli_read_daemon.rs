@@ -314,11 +314,11 @@ async fn acp_stop_and_kill_worker_never_replay_or_use_local_store() {
             post({
                 let seen = seen.clone();
                 move |Path(id): Path<String>, Json(body): Json<Value>| {
-                    let preserve_container = body["preserve_container"].as_bool();
+                    let worker_only = body["worker_only"].as_bool();
                     seen.lock().unwrap().push((
                         id.clone(),
                         body["timeout_secs"].as_u64(),
-                        preserve_container,
+                        worker_only,
                     ));
                     async move {
                         match id.as_str() {
@@ -343,7 +343,7 @@ async fn acp_stop_and_kill_worker_never_replay_or_use_local_store() {
                                 json!({"outcome": "stopped", "session_id": "neighbor", "pid": 42}),
                             )
                             .into_response(),
-                            "legacy" if preserve_container == Some(true) => {
+                            "legacy" if worker_only == Some(true) => {
                                 StatusCode::UNPROCESSABLE_ENTITY.into_response()
                             }
                             _ => StatusCode::NOT_FOUND.into_response(),

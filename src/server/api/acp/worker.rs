@@ -1163,7 +1163,7 @@ async fn stop_acp_worker_inner(
     let selected = StructuredStopTarget::Worker {
         runner,
         term_grace: Duration::from_secs(body.timeout_secs),
-        preserve_container: body.preserve_container,
+        worker_only: body.worker_only,
         storage: bound.storage,
         profile_retention,
     };
@@ -1934,7 +1934,7 @@ mod tests {
         let selected = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&original),
             term_grace: std::time::Duration::ZERO,
-            preserve_container: false,
+            worker_only: false,
             storage: bound.storage,
             profile_retention,
         };

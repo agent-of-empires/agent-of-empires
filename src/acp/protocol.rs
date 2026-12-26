@@ -19,21 +19,21 @@ pub const ACP_RESTART_CONTENT_TYPE: &str = "application/vnd.aoe.acp-restart";
 pub struct StopAcpWorkerBody {
     pub timeout_secs: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub preserve_container: bool,
+    pub worker_only: bool,
 }
 
 impl StopAcpWorkerBody {
     pub fn stop(timeout_secs: u64) -> Self {
         Self {
             timeout_secs,
-            preserve_container: false,
+            worker_only: false,
         }
     }
 
     pub fn kill() -> Self {
         Self {
             timeout_secs: 0,
-            preserve_container: true,
+            worker_only: true,
         }
     }
 }

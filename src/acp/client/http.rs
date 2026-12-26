@@ -138,7 +138,7 @@ pub enum HttpError {
     )]
     AcpWorkerStopUnsupported,
     #[error(
-        "the selected Daemon does not support ACP kill without stopping the Session container; upgrade and restart it on its host"
+        "the selected Daemon does not support Worker-only ACP kill; upgrade and restart it on its host"
     )]
     AcpWorkerKillUnsupported,
     #[error("ACP stop committed; Worker retirement is pending")]
@@ -942,7 +942,7 @@ impl HttpClient {
             StatusCode::NOT_FOUND
             | StatusCode::METHOD_NOT_ALLOWED
             | StatusCode::UNPROCESSABLE_ENTITY
-                if body.preserve_container =>
+                if body.worker_only =>
             {
                 return Err(HttpError::AcpWorkerKillUnsupported);
             }

@@ -1948,7 +1948,10 @@ If a write commits but canonical publication fails, the stop remains durable and
 `POST /api/sessions/{id}/acp/stop-worker` selects the exact Worker. The request
 requires JSON with `timeout_secs`, a nonnegative integer. It sets the grace
 period after SIGTERM before escalation to SIGKILL, not the HTTP timeout. Set
-it to `0` to skip the grace period.
+it to `0` to skip the grace period. Set `worker_only: true` to preserve the
+Session's pinned sandbox container and any staged ACP restart continuation.
+The Session still enters Stopped state. `worker_only` defaults to `false`.
+Older Daemons reject requests that include this field before changing state.
 
 Success returns `200` with one of these JSON receipts:
 
