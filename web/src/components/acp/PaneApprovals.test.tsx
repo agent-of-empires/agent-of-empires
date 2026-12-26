@@ -229,7 +229,7 @@ describe("PaneApprovals", () => {
     expect(container.firstChild).toBeNull();
   });
 
-  it("keeps focus off Allow when the same card is rerendered after its button was blurred", () => {
+  it("does not refocus Allow on the same card after its focus was blurred", () => {
     const { rerender } = render(
       <PaneApprovals sessionId="s-1" approvals={[makeApproval({ nonce: "a", tool_name: "Prompt A" })]} />,
     );
@@ -238,24 +238,21 @@ describe("PaneApprovals", () => {
     allowA.focus();
     expect(document.activeElement).toBe(allowA);
 
-    // The row republishes the same nonce with a new title: the card element stays and
-    // keeps its focused button.
-    rerender(
-      <PaneApprovals sessionId="s-1" approvals={[makeApproval({ nonce: "a", tool_name: "Prompt B changed title" })]} />,
-    );
-    const allowB = screen.getByRole("button", { name: /Allow/ });
-    expect(screen.getByText("Prompt B changed title")).toBeTruthy();
-    expect(document.activeElement).toBe(allowB);
+    // The row swaps in a different prompt: its card, not Allow, takes focus.
+    rerender(<PaneApprovals sessionId="s-1" approvals={[makeApproval({ nonce: "b", tool_name: "Prompt B" })]} />);
+    const cardB = screen.getByTestId("pane-approval");
+    expect(document.activeElement).toBe(cardB);
 
-    // The user moves focus off the card (to the body); the still-mounted button must
-    // not pull focus back on the next poll.
-    allowB.blur();
+    // The user moves focus off the still-mounted card.
+    (document.activeElement as HTMLElement).blur();
     expect(document.activeElement).toBe(document.body);
 
+    // The same nonce is republished with a new title: the mounted card must not pull
+    // focus back onto Allow.
     rerender(
-      <PaneApprovals sessionId="s-1" approvals={[makeApproval({ nonce: "a", tool_name: "Prompt C changed title" })]} />,
+      <PaneApprovals sessionId="s-1" approvals={[makeApproval({ nonce: "b", tool_name: "Prompt B changed title" })]} />,
     );
-    expect(screen.getByText("Prompt C changed title")).toBeTruthy();
+    expect(screen.getByText("Prompt B changed title")).toBeTruthy();
     expect(document.activeElement).not.toBe(screen.getByRole("button", { name: /Allow/ }));
   });
 
