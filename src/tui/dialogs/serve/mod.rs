@@ -21,7 +21,7 @@ use crate::tui::components::hover::HoverState;
 use crate::tui::dialogs::{contains, hit, target_rects};
 use crate::tui::styles::Theme;
 use daemon::*;
-use device::{Answer, DeviceCodes, DeviceStep};
+use device::{DeviceCodes, DeviceStep};
 pub(crate) use jobs::ServeJobs;
 use jobs::{Submitter, Ticket};
 use work::{run_job, Job, JobResult, StartingObservation};
@@ -1539,14 +1539,15 @@ impl ServeView {
             .filter(|(_, when)| now.saturating_duration_since(*when) <= CONFIRM_TTL)
             .map(|(action, _)| action);
         if let (DeviceStep::Asking { id, .. }, Some(codes)) = (&self.device, &self.device_codes) {
-            let answer = match code {
+            let allow = match code {
                 _ if armed.is_some() => None,
-                KeyCode::Char('a' | 'A') => Some(Answer::Allow(id.clone())),
-                KeyCode::Char('n' | 'N') => Some(Answer::Refuse(id.clone())),
+                KeyCode::Char('a' | 'A') => Some(true),
+                KeyCode::Char('n' | 'N') => Some(false),
                 _ => None,
             };
-            if let Some(answer) = answer {
-                codes.answer(answer);
+            if let Some(allow) = allow {
+                codes.answer(id, allow);
+                self.device = codes.step();
                 return ServeAction::Continue;
             }
         }
