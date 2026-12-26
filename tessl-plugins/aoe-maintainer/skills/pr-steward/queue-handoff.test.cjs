@@ -151,7 +151,7 @@ else if (args[1].startsWith(repo + '/issues/') && args[1].endsWith('/comments') 
 else if (args[1] === repo + '/collaborators/visitor/permission') { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
 else if (args[1] === repo + '/collaborators/jerome-benoit/permission') data = {user: ${JSON.stringify(primary)}, permission: 'write'};
 else if (args[1] === issue + '/comments' && args.includes('POST')) {
-  if (opts.denied) { console.error('gh: Forbidden (HTTP 403)'); process.exit(1); }
+  if (opts.postError) { console.error('gh: ' + opts.postError); process.exit(1); }
   fs.appendFileSync(process.env.WRITE_LOG, JSON.stringify(args) + '\\n');
   data = {id: 1};
 } else throw new Error('Unexpected forge operation: ' + args.join(' '));
@@ -237,7 +237,9 @@ process.stdout.write(JSON.stringify(data));
     assert.match(freshReport, /`bbbbbbbbbbbb`.*Review not approved/);
     assert.doesNotMatch(freshReport, /queue manually/);
     assert.match(command(pr(), {}, '', { closed: true }, ...notify), /queue manually/);
-    assert.match(command(pr(), {}, '', { denied: true }, ...notify), /Handoff write denied/);
+    for (const [postError, note] of [['Forbidden (HTTP 403)', 'write denied'], ['Server Error (HTTP 500)', 'not confirmed']]) {
+      assert.match(command(pr(), {}, '', { postError }, ...notify), new RegExp(`Handoff ${note}[^|]+\\| PR \\|[^]+queue manually`));
+    }
 
     const comments = [
       { id: 1, user: actor, body: `<!-- pr-steward-handoff 6243:${head}:ready initial jerome-benoit -->`, created_at: exit.createdAt },
@@ -313,11 +315,11 @@ process.stdout.write(JSON.stringify(data));
     const publish = skill.match(/```sh\n(if \[ -n "\$COMMENT_ID" \][\s\S]+?)\n```/)[1];
     const row = `| #6243 | \`${head.slice(0, 12)}\` | unassigned | none | In queue (QUEUED) <!-- queue-history --> |`;
     const table = `| PR | Status |\n| --- | --- |\n${row}`;
-    writeFileSync(join(temp, 'digest-header.md'), '<!-- pr-steward -->\n## Today\n\n');
     writeFileSync(join(temp, 'digest-rest.md'), '\n### Conflicted\n\nNone.\n');
-    let body = `<!-- pr-steward -->\n## Yesterday\n\n### Queue follow-up\n\n${table}\n\n\n### Conflicted\n\n| #1 | old |\n`;
-    for (let sweep = 0; sweep < 2; sweep++) {
+    let body = `<!-- pr-steward -->\n## PR steward report, 2026-12-03\n\n### Queue follow-up\n\n${table}\n\n\n### Conflicted\n\n| #1 | old |\n`;
+    for (const today of ['2026-12-04', '2026-12-05']) {
       writeFileSync(log, '');
+      writeFileSync(join(temp, 'digest-header.md'), `<!-- pr-steward -->\n## PR steward report, ${today}\n\n`);
       execFileSync('bash', ['-s'], { cwd: temp, input: `set -eo pipefail\n${script}\n${assemble}\n${publish}\n`, env: {
         ...env(pr({ queueEvents: null }), {}, '', { reports: { 6000: [{ id: 300, body }] } }),
         REPO: repo.slice('repos/'.length), ME: actor.login,
@@ -326,8 +328,8 @@ process.stdout.write(JSON.stringify(data));
       const writes = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
       assert.deepEqual(writes, [['api', '-X', 'PATCH', `${repo}/issues/comments/300`, '-F', 'body=@digest.md']]);
       body = readFileSync(join(temp, 'digest.md'), 'utf8');
-      assert.match(body, /^<!-- pr-steward -->\n## Today\n\n### Queue follow-up\n\nUnavailable in this sweep/);
-      assert.ok(body.includes(`\n\n${table}\n\n\n### Conflicted\n\nNone.\n`));
+      assert.ok(body.includes(`${today}\n\n### Queue follow-up\n\nUnavailable in this sweep`));
+      assert.ok(body.includes(`read on 2026-12-03:\n\n${table}\n\n\n### Conflicted\n\nNone.\n`));
       assert.equal(body.split('Unavailable').length, 2);
     }
   } finally {

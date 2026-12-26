@@ -409,14 +409,19 @@ function buildReport({ base, pulls, tracked }, result) {
   const table = rows.length
     ? ['| PR | Current head | Assignees | Accepted handoff | Status and next action |', '| --- | --- | --- | --- | --- |', ...rows].join('\n')
     : 'None.';
-  const note = result?.denied ? 'Handoff write denied. Unsent requests remain pending.\n\n' : '';
+  const note = result?.denied ? 'Handoff write denied. Unsent requests remain pending.\n\n'
+    : result?.unconfirmed ? 'Handoff not confirmed. The next sweep checks if it was sent.\n\n' : '';
   return `${heading}\n\n${note}${table}\n\n`;
 }
 
 /** The next sweep reads its tracked rows from the report, so an unavailable queue keeps the last ones. */
 function unavailable(previous) {
-  const rows = previousSection(previous).match(/^\|.*$/gm);
-  const saved = rows ? ` Last known state, from an earlier sweep:\n\n${rows.join('\n')}` : '';
+  const section = previousSection(previous);
+  const rows = section.match(/^\|.*$/gm);
+  // While reads keep failing, the report's own date is not the one of its rows.
+  const [, date = 'an unknown date'] = (/^Unavailable/m.test(section) ? section : previous)
+    .match(/(?:^## PR steward report, |, read on )(\d{4}-\d\d-\d\d)/m) ?? [];
+  const saved = rows ? ` Last known state, read on ${date}:\n\n${rows.join('\n')}` : '';
   return `${heading}\n\nUnavailable in this sweep: the queue data could not be read in full.${saved}\n\n`;
 }
 
