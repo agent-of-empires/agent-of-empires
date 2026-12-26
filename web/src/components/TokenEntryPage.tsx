@@ -2,10 +2,13 @@ import { useState, useRef, useEffect } from "react";
 import { saveToken } from "../lib/token";
 import { resetTokenExpired } from "../lib/fetchInterceptor";
 import { verifyToken } from "../lib/api";
+import { parseDeviceCode } from "../lib/deviceCode";
 import { LOCK_INPUT, LockScreen } from "./LockScreen";
 
 interface Props {
   onSuccess: () => void;
+  /** A one-time code from another device was entered instead of a token. */
+  onCode: (code: string) => void;
 }
 
 /** Extract a token from user input. Accepts either a raw 64-char hex token
@@ -22,7 +25,7 @@ function extractToken(input: string): string {
   return trimmed;
 }
 
-export function TokenEntryPage({ onSuccess }: Props) {
+export function TokenEntryPage({ onSuccess, onCode }: Props) {
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -34,6 +37,8 @@ export function TokenEntryPage({ onSuccess }: Props) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const code = parseDeviceCode(value);
+    if (code) return onCode(code);
     const token = extractToken(value);
     if (loading || !token) return;
 
@@ -65,11 +70,12 @@ export function TokenEntryPage({ onSuccess }: Props) {
       note={
         <>
           Your session token has expired or is missing. Paste the dashboard URL or token from{" "}
-          <code className="text-brand-500 font-mono">aoe serve</code> to reconnect.
+          <code className="text-brand-500 font-mono">aoe serve</code> to reconnect. Or type a code: on a device that is
+          signed in, open the menu at the top right and choose Add a device.
         </>
       }
       htmlFor="token"
-      label="Token or URL"
+      label="Code, token or URL"
       field={
         <input
           ref={inputRef}

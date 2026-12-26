@@ -1,0 +1,113 @@
+// @vitest-environment jsdom
+
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { AddDeviceDialog } from "../AddDeviceDialog";
+import { ELEVATION_CONFIRMED_EVENT } from "../../lib/fetchInterceptor";
+import { allowDevice, closeDeviceCode, createDeviceCode, fetchDeviceCodeStatus } from "../../lib/api";
+
+vi.mock("../../lib/api", () => ({
+  allowDevice: vi.fn(),
+  closeDeviceCode: vi.fn(),
+  createDeviceCode: vi.fn(),
+  fetchDeviceCodeStatus: vi.fn(),
+}));
+
+const MADE = {
+  id: "one",
+  code: "BCDF-GHJK",
+  address: "https://aoe.example.com",
+  qr_svg: "<svg xmlns='http://www.w3.org/2000/svg'/>",
+  expires_in_secs: 120,
+};
+const NEEDS_PASSPHRASE = {
+  ok: false as const,
+  code: "elevation_required",
+  error: "",
+};
+const CLAIMED = {
+  state: "claimed" as const,
+  number: 47,
+  user_agent: "Mozilla/5.0 (iPhone) Safari/604.1",
+  ip: "203.0.113.7",
+  expires_in_secs: 120,
+};
+
+const tick = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
+const confirmPassphrase = async () => {
+  act(() => void window.dispatchEvent(new Event(ELEVATION_CONFIRMED_EVENT)));
+  await tick();
+};
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.mocked(createDeviceCode).mockResolvedValue({ ok: true, value: MADE });
+  vi.mocked(fetchDeviceCodeStatus).mockResolvedValue({
+    ok: true,
+    value: CLAIMED,
+  });
+  vi.mocked(allowDevice).mockResolvedValue({ ok: true, value: {} });
+});
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+  vi.useRealTimers();
+});
+
+it("goes from the passphrase to a code, the number, Allow and signed in", async () => {
+  vi.mocked(createDeviceCode).mockResolvedValueOnce(NEEDS_PASSPHRASE);
+  vi.mocked(allowDevice).mockResolvedValueOnce(NEEDS_PASSPHRASE);
+  const { unmount } = render(<AddDeviceDialog onClose={() => {}} />);
+  await tick();
+  expect(screen.queryByText(MADE.code)).toBeNull();
+  await confirmPassphrase();
+  screen.getByText(MADE.code);
+
+  await tick(1000);
+  expect(screen.getByTestId("add-device-number").textContent).toBe("47");
+  expect(allowDevice).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await tick();
+  await confirmPassphrase();
+  expect(allowDevice).toHaveBeenCalledTimes(2);
+
+  vi.mocked(fetchDeviceCodeStatus).mockResolvedValue({
+    ok: true,
+    value: { state: "signed_in" },
+  });
+  await tick(1000);
+  screen.getByRole("button", { name: "Done" });
+  unmount();
+  expect(closeDeviceCode).not.toHaveBeenCalled();
+});
+
+it("ends the code when the dialog closes before Allow, also while the code is still on its way", async () => {
+  const shown = render(<AddDeviceDialog onClose={() => {}} />);
+  await tick();
+  shown.unmount();
+  expect(closeDeviceCode).toHaveBeenCalledExactlyOnceWith("one");
+
+  let answer = (_: Awaited<ReturnType<typeof createDeviceCode>>) => {};
+  vi.mocked(createDeviceCode).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  const waiting = render(<AddDeviceDialog onClose={() => {}} />);
+  await tick();
+  waiting.unmount();
+  answer({ ok: true, value: { ...MADE, id: "two" } });
+  await tick();
+  expect(closeDeviceCode).toHaveBeenLastCalledWith("two");
+});
+
+it("offers a new code when one has ended", async () => {
+  render(<AddDeviceDialog onClose={() => {}} />);
+  await tick();
+  vi.mocked(fetchDeviceCodeStatus).mockResolvedValue({
+    ok: false,
+    code: "device_code_ended",
+    error: "",
+  });
+  await tick(1000);
+  expect(screen.queryByText(MADE.code)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Get a new code" }));
+  await tick();
+  screen.getByText(MADE.code);
+});

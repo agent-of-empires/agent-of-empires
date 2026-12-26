@@ -3344,6 +3344,89 @@ export function removePasskey(credentialId: string): Promise<boolean> {
   return fetchOk(`/api/passkeys/${encodeURIComponent(credentialId)}`, { method: "DELETE" });
 }
 
+export interface NewDeviceCode {
+  id: string;
+  code: string;
+  address: string;
+  /** Null from a Daemon built without the dashboard. */
+  qr_svg: string | null;
+  expires_in_secs: number;
+}
+
+export type DeviceCodeStatus =
+  | { state: "open"; expires_in_secs: number }
+  | {
+      state: "claimed";
+      number: number;
+      user_agent: string;
+      ip: string;
+      expires_in_secs: number;
+    }
+  | { state: "allowed" }
+  | { state: "signed_in" };
+
+type DeviceCodeRefusal = { ok: false; code: string | null; error: string };
+
+async function deviceCodeCall<T>(
+  path: string,
+  method: string,
+  body?: unknown,
+): Promise<{ ok: true; value: T } | DeviceCodeRefusal> {
+  try {
+    const { ok, status, payload } = await send(path, method === "GET" ? undefined : jsonInit(method, body));
+    if (ok) return { ok: true, value: payload as T };
+    const code = typeof payload?.error === "string" ? payload.error : null;
+    return {
+      ok: false,
+      code,
+      error: rawMessage(payload) ?? `The Daemon answered ${status}`,
+    };
+  } catch {
+    return { ok: false, code: null, error: "Network error" };
+  }
+}
+
+/** Make a one-time code for a new device. Elevation-gated; a 403 pops the passphrase prompt (fetch interceptor). */
+export const createDeviceCode = () => deviceCodeCall<NewDeviceCode>("/api/login/device-codes", "POST");
+
+export const fetchDeviceCodeStatus = (id: string) =>
+  deviceCodeCall<DeviceCodeStatus>(`/api/login/device-codes/${encodeURIComponent(id)}`, "GET");
+
+/** Sign in the device that used the code. Elevation-gated, like making the code. */
+export const allowDevice = (id: string) =>
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}/allow`, "POST");
+
+export const closeDeviceCode = (id: string) =>
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}`, "DELETE");
+
+/** Use a code on the new device. The number shows on both devices, for the person to compare. */
+export function claimDeviceCode(code: string): Promise<{ ok: true; number: number } | { ok: false; error: string }> {
+  return withBindingSecret("Could not create device binding for this browser", async (secret) => {
+    const claimed = await deviceCodeCall<{ number: number }>("/api/login/device/claim", "POST", {
+      code,
+      device_binding_secret: secret,
+    });
+    return claimed.ok
+      ? { ok: true as const, number: claimed.value.number }
+      : { ok: false as const, error: claimed.error };
+  });
+}
+
+/** Ask, on the new device, whether it was allowed; the answer that says so signs it in. A failure to reach the Daemon,
+ *  as when a phone sleeps, keeps it waiting: only the Daemon's own refusal ends the wait. */
+export function collectDeviceSignIn(): Promise<{ ok: boolean; waiting?: boolean; error?: string }> {
+  return withBindingSecret("Could not access device binding for this browser", async (secret) => {
+    const reply = await send("/api/login/device/collect", jsonInit("POST", { device_binding_secret: secret })).catch(
+      () => null,
+    );
+    if (!reply) return { ok: false, waiting: true };
+    const { ok, status, payload } = reply;
+    if (status === 202) return { ok: false, waiting: true };
+    if (ok) return { ok: true };
+    return { ok: false, waiting: status >= 500, error: rawMessage(payload) ?? "The sign-in ended" };
+  });
+}
+
 /**
  * Re-verify the passphrase to open a fresh 15-minute elevation
  * window. Required before the acp/terminal can perform

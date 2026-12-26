@@ -28,7 +28,7 @@ describe("TokenEntryPage", () => {
   it("saves a raw token and calls onSuccess when verified", async () => {
     verifyToken.mockResolvedValue(true);
     const onSuccess = vi.fn();
-    render(<TokenEntryPage onSuccess={onSuccess} />);
+    render(<TokenEntryPage onSuccess={onSuccess} onCode={() => {}} />);
     fireEvent.change(input(), { target: { value: "deadbeef" } });
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
@@ -37,7 +37,7 @@ describe("TokenEntryPage", () => {
 
   it("extracts the token query param from a full URL", async () => {
     verifyToken.mockResolvedValue(true);
-    render(<TokenEntryPage onSuccess={() => {}} />);
+    render(<TokenEntryPage onSuccess={() => {}} onCode={() => {}} />);
     fireEvent.change(input(), { target: { value: "https://host:8080/?token=fromurl" } });
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     await waitFor(() => expect(saveToken).toHaveBeenCalledWith("fromurl"));
@@ -45,7 +45,7 @@ describe("TokenEntryPage", () => {
 
   it("shows an error and stays interactive when the token is rejected", async () => {
     verifyToken.mockResolvedValue(false);
-    render(<TokenEntryPage onSuccess={() => {}} />);
+    render(<TokenEntryPage onSuccess={() => {}} onCode={() => {}} />);
     fireEvent.change(input(), { target: { value: "bad" } });
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     expect(await screen.findByText(/Invalid token/)).toBeTruthy();
