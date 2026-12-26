@@ -78,14 +78,23 @@ function BlockHeader({ label, children }: { label: string; children?: ReactNode 
 /** Opens the enclosing folds, so showing all of an inner block never leaves an outer one clipping it. */
 const FoldContext = createContext<(() => void) | null>(null);
 
-/** Takes the links and buttons that a closed fold cuts off out of the Tab order. Folds nest, so any one around counts. */
+/** Shiki's `<pre>` is a Tab stop, and so is a block that scrolls. */
+const TAB_STOPS = "a, button, pre, .overflow-x-auto, .acp-table-wrap";
+
+/** Takes what a closed fold cuts off out of the Tab order. Folds nest, so any one around counts. */
 function updateTabOrder(body: HTMLElement) {
-  for (const control of body.querySelectorAll<HTMLElement>("a, button")) {
-    const { top } = control.getBoundingClientRect();
-    let fold = control.closest("[data-folded]");
+  for (const stop of body.querySelectorAll<HTMLElement>(TAB_STOPS)) {
+    const { top } = stop.getBoundingClientRect();
+    let fold = stop.closest("[data-folded]");
     while (fold && top < fold.getBoundingClientRect().bottom) fold = fold.parentElement!.closest("[data-folded]");
-    if (fold) control.tabIndex = -1;
-    else control.removeAttribute("tabindex");
+    if (fold) {
+      stop.dataset.tabindex ??= stop.getAttribute("tabindex") ?? "";
+      stop.tabIndex = -1;
+    } else if (stop.dataset.tabindex !== undefined) {
+      if (stop.dataset.tabindex) stop.setAttribute("tabindex", stop.dataset.tabindex);
+      else stop.removeAttribute("tabindex");
+      delete stop.dataset.tabindex;
+    }
   }
 }
 
@@ -112,7 +121,13 @@ function Fold({ rows, maxRows, children }: { rows: number; maxRows: number; chil
         updateTabOrder(el);
       });
       observer.observe(content);
-      return () => observer.disconnect();
+      // An update or late highlighting can move or swap a Tab stop at the same height.
+      const changes = new MutationObserver(() => updateTabOrder(el));
+      changes.observe(content, { childList: true, characterData: true, subtree: true });
+      return () => {
+        observer.disconnect();
+        changes.disconnect();
+      };
     },
     [maxRows, showAll],
   );
@@ -124,6 +139,8 @@ function Fold({ rows, maxRows, children }: { rows: number; maxRows: number; chil
         ref={measure}
         tabIndex={-1}
         data-folded={folds || undefined}
+        // A table scrolls inside a fold.
+        onScrollCapture={folds ? (e) => updateTabOrder(e.currentTarget) : undefined}
         className={folds ? "overflow-hidden outline-none" : "outline-none"}
         style={folds ? { maxHeight } : undefined}
       >
