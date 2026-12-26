@@ -103,6 +103,37 @@ fn a_refused_invoke_shows_a_transient_status() {
 
     assert_eq!(
         env.view.status_flash_text(),
-        Some("The plugin command could not be run")
+        Some("Plugin command outcome unknown")
+    );
+}
+
+#[test]
+#[serial]
+fn a_plugin_command_refuses_when_the_selection_changes_while_the_palette_is_open() {
+    let mut env = create_test_env_with_sessions(2);
+    env.view
+        .plugin_ui
+        .commands
+        .push(command("plugin.acme.desks.open", "Open desks", None));
+    let seam = std::sync::Arc::new(InvokeSeam::new(true));
+    env.view.plugin_ui.invoke_seam = Some(seam.clone());
+
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        None,
+    );
+    assert!(env.view.command_palette.is_some());
+    for c in "open desks".chars() {
+        env.view.handle_key(key(KeyCode::Char(c)), None);
+    }
+    // A feed update moves the selection to the other session while the palette stays open.
+    env.view.selected_session = Some("session1".to_string());
+
+    env.view.handle_key(key(KeyCode::Enter), None);
+
+    assert!(seam.calls().is_empty());
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|dialog| dialog.title()),
+        Some("Session Changed")
     );
 }

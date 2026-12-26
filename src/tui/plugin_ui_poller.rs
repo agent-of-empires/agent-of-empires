@@ -136,6 +136,10 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
 async fn invoke_plugin_command(fqid: &str, session_id: &str) -> Result<(), HttpError> {
     let endpoint = match crate::acp::client::locate_daemon().await {
         Ok(endpoint) => endpoint,
+        Err(crate::acp::client::ManagerError::EnvOverrideUnauthorized) => {
+            tracing::debug!(target: "tui.plugin_ui", "daemon auth rejected");
+            return Err(HttpError::Unauthorized);
+        }
         Err(error) => {
             tracing::debug!(target: "tui.plugin_ui", error = %error, "daemon lookup failed");
             return Err(HttpError::Transport);
@@ -323,6 +327,9 @@ impl PluginUiState {
                 .unwrap()
                 .push((fqid.to_string(), session_id.to_string()));
             return seam.result.lock().unwrap().take().unwrap_or(Ok(()));
+        }
+        if self.pending_invoke.is_some() {
+            return Err(HttpError::PluginJobActive);
         }
         let fqid = fqid.to_string();
         let session_id = session_id.to_string();

@@ -21,7 +21,7 @@ impl HomeView {
             match result {
                 Ok(()) => {}
                 Err(crate::acp::client::HttpError::Transport) => {
-                    self.flash_status("The plugin command could not be run");
+                    self.flash_status("Plugin command outcome unknown");
                 }
                 Err(error) => {
                     self.flash_status(format!("command failed: {error}"));

@@ -5106,17 +5106,35 @@ impl HomeView {
     }
 
     fn run_plugin_command(&mut self, fqid: &str) -> Option<Action> {
-        let session_id = self
-            .command_palette_target_session
-            .clone()
-            .or_else(|| self.selected_session.clone());
-        let Some(session_id) = session_id else {
+        // Preserve the session captured when the palette opened. A later feed
+        // update may have moved the selection, in which case running against the
+        // new row would retarget the command; refuse instead.
+        if self.selected_session != self.command_palette_target_session {
+            self.info_dialog = Some(InfoDialog::new(
+                "Session Changed",
+                "The selected session changed while the command palette was open. Reopen the palette and run the command again.",
+            ));
+            return None;
+        }
+        let Some(session_id) = self.command_palette_target_session.clone() else {
             self.info_dialog = Some(InfoDialog::new(
                 "Select a session first",
                 "Plugin commands run in the selected session. Select a session, then run the command again.",
             ));
             return None;
         };
+        // Reject an ambiguous or stale command id: the command must still be
+        // owned by exactly one active plugin contribution.
+        let owners = self
+            .plugin_ui
+            .commands
+            .iter()
+            .filter(|command| command.fqid == fqid)
+            .count();
+        if owners != 1 {
+            self.flash_status("That plugin command is no longer available");
+            return None;
+        }
         if self
             .get_instance(&session_id)
             .is_some_and(|inst| inst.is_trashed())
@@ -5127,7 +5145,7 @@ impl HomeView {
         match self.plugin_ui.invoke_command(fqid, &session_id) {
             Ok(()) => {}
             Err(crate::acp::client::HttpError::Transport) => {
-                self.flash_status("The plugin command could not be run");
+                self.flash_status("Plugin command outcome unknown");
             }
             Err(error) => {
                 self.flash_status(format!("command failed: {error}"));
