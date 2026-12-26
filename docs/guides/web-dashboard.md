@@ -246,6 +246,8 @@ WantedBy=default.target
 
 Control a manager-owned daemon with `systemctl --user` or `launchctl`, not `aoe daemon`: with `Restart=on-failure` and `SuccessfulExit=false` a stop through aoe leaves the unit inactive, and `aoe daemon start` would run a second, unmanaged daemon. The daemon inherits the service manager's `PATH`, so set it to include `tmux` and your agents. Give a debug build its own unit name or label so it does not replace the release one.
 
+While a manager owns the daemon, a CLI command or the TUI that finds none running waits up to 30 seconds for the manager to bring it back, then fails; it never starts one of its own. aoe records the manager when the daemon starts, from `NOTIFY_SOCKET` (so a systemd unit needs `Type=notify`) or the launchd job name, and only when the manager started aoe directly: a wrapper script must `exec aoe`. After you remove the service, run `aoe serve` once from a terminal to make aoe start the daemon itself again.
+
 `aoe serve` supports `Type=notify` when `NOTIFY_SOCKET` is set, using pathname or Linux abstract (`@name`) sockets. It sends `READY=1` after binding the required TCP and owner-verified Unix listeners, publishing the first canonical snapshot, and starting workers/tasks; it sends `STOPPING=1` when shutdown starts. A quarantined component does not stop healthy CLI reads, but native health and mutation admission remain fail-closed. Writes run outside async workers and each has a one-second timeout; a receiver that remains full can still cause `READY=1` to be lost. Wrappers such as `cargo run` require `NotifyAccess=all`.
 
 ## Security
