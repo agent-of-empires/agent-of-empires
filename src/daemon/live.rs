@@ -126,6 +126,8 @@ pub enum LiveServerMessage {
         #[cfg_attr(debug_assertions, ts(optional))]
         owner: Option<LiveOwnerKind>,
     },
+    #[serde(rename = "released")]
+    Released,
     /// The Daemon could not confirm delivery of all bytes in an input frame.
     #[serde(rename = "input_unconfirmed")]
     InputUnconfirmed,

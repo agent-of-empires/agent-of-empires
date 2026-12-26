@@ -9,6 +9,7 @@ import { installResizeObserver } from "./liveTerminalHarness";
 import { clearMobileKeyboardProxyInput, deliverMobileKeyboardProxyInput } from "../../lib/mobileKeyboardProxy";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
+import * as toastBus from "../../lib/toastBus";
 
 const { ensureSession, ensureTerminal, pasteImage, reportTelemetrySeen } = vi.hoisted(() => ({
   ensureSession: vi.fn<(...args: unknown[]) => Promise<{ ok: boolean; message?: string | null }>>(async () => ({
@@ -99,6 +100,35 @@ afterEach(() => {
 });
 
 describe("LiveTerminalView Restart with the real hook", () => {
+  it("keeps the draft when an old grant arrives before the recovery claim is refused", async () => {
+    const session = makeSession({ status: "Running" });
+    const view = render(<TerminalView session={session} readOnly={false} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    const socket = FakeWS.sockets[0]!;
+    socket.open();
+    socket.deliver({ type: "size_owner", is_owner: true });
+    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
+    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "unsent draft" } });
+    view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
+    view.rerender(<TerminalView session={session} readOnly={false} />);
+    expect(mutationControls(socket).slice(-2)).toEqual([{ type: "release" }, { type: "claim_if_vacant" }]);
+
+    socket.deliver({ type: "size_owner", is_owner: false });
+    socket.deliver({ type: "size_owner", is_owner: true });
+    const send = () => fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    send();
+    socket.deliver({ type: "released" });
+    socket.deliver({ type: "size_owner", is_owner: false, owner: "web" });
+    expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([]);
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("unsent draft");
+
+    socket.deliver({ type: "size_owner", is_owner: true });
+    send();
+    expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([
+      { type: "paste", text: "unsent draft", submit: true },
+    ]);
+  });
+
   it("restores clipboard after a transient Error but rejects the outgoing agent's late writes", async () => {
     const writeText = vi.fn();
     Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
@@ -574,9 +604,14 @@ describe("read-only live consumers with the real socket and terminal", () => {
     );
   });
 
-  it.each(["revoked clipboard", ""])(
-    "drops delayed clipboard result %j across a read-only round trip",
-    async (oldText) => {
+  it.each([
+    ["read-only", "revoked clipboard"],
+    ["read-only", ""],
+    ["reconnect", "old clipboard"],
+  ])(
+    "reports the cancelled toolbar paste across a %s round trip and never replays %j on the next gesture",
+    async (change, oldText) => {
+      using notice = vi.spyOn(toastBus, "reportInfo");
       Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
       let finish!: (text: string) => void;
       let started!: () => void;
@@ -598,21 +633,22 @@ describe("read-only live consumers with the real socket and terminal", () => {
       socket.deliver({ type: "size_owner", is_owner: true });
       fireEvent.click(screen.getByRole("button", { name: "Paste from clipboard" }));
       await clipboardStarted;
-      view.rerender(<TerminalView session={session} readOnly />);
-      view.rerender(<TerminalView session={session} readOnly={false} />);
+      if (change === "reconnect") await retrySocket();
+      else {
+        view.rerender(<TerminalView session={session} readOnly />);
+        view.rerender(<TerminalView session={session} readOnly={false} />);
+      }
       await act(async () => {
         finish(oldText);
       });
-      expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([]);
+      expect(notice).toHaveBeenCalledTimes(1);
+      expect(FakeWS.sockets).toHaveLength(change === "reconnect" ? 2 : 1);
+      const pastes = () => FakeWS.sockets.flatMap((ws) => ws.controls()).filter(({ type }) => type === "paste");
+      expect(pastes()).toEqual([]);
       expect(screen.queryByRole("dialog", { name: /^Compose a message/ })).toBeNull();
-      expect(FakeWS.sockets).toHaveLength(1);
       readText.mockResolvedValueOnce("fresh clipboard");
       fireEvent.click(screen.getByRole("button", { name: "Paste from clipboard" }));
-      await waitFor(() =>
-        expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([
-          { type: "paste", text: "fresh clipboard", submit: false },
-        ]),
-      );
+      await waitFor(() => expect(pastes()).toEqual([{ type: "paste", text: "fresh clipboard", submit: false }]));
     },
   );
 

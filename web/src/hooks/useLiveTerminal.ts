@@ -117,6 +117,7 @@ export function useLiveTerminal(
   const firstSocketRef = useRef<WebSocket | null>(null);
   // Hold input until the server confirms this connection owns the pane.
   const ownerKnownRef = useRef(false);
+  const pendingReleasesRef = useRef(0);
   const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pendingClaimRef = useRef<(() => void) | null>(null);
   const cancelDeferredClaim = useCallback(() => {
@@ -154,6 +155,7 @@ export function useLiveTerminal(
     const ws = wsRef.current;
     if (ws?.readyState !== WebSocket.OPEN) return;
     if (agent.errorHeld) {
+      pendingReleasesRef.current++;
       ownerKnownRef.current = true;
       setState((prev) => ({ ...prev, isOwner: false, ownerKnown: true, ownerKind: null }));
     }
@@ -302,6 +304,7 @@ export function useLiveTerminal(
       ws.binaryType = "arraybuffer";
       firstSocketRef.current ??= ws;
       wsRef.current = ws;
+      pendingReleasesRef.current = 0;
       outgoingAgentRef.current = undefined;
       const launchAtDial = agentRef.current?.launchAt;
 
@@ -351,8 +354,13 @@ export function useLiveTerminal(
         } catch {
           return;
         }
+        if (msg.type === "released") {
+          pendingReleasesRef.current--;
+          return;
+        }
         if (msg.type === "size_owner") {
-          const owner = msg.is_owner && !agentRef.current?.errorHeld;
+          if (pendingReleasesRef.current > 0 || agentRef.current?.errorHeld) return;
+          const owner = msg.is_owner;
           const ownerKind = owner ? null : ownerKindOf(msg);
           ownerKnownRef.current = true;
           setState((prev) =>
