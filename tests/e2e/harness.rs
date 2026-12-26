@@ -744,9 +744,6 @@ last_seen_version = "{}"
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod path command");
         }
-        if agent_of_empires::acp::adapters::is_bundled(name) {
-            self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
-        }
         self.extra_path_dirs.push(bin.clone());
         bin
     }
