@@ -63,7 +63,7 @@ export function blockAction(block: Obj): string | undefined {
 export function keyedBlocks(blocks: Obj[]): [string, Obj][] {
   const seen = new Map<string, number>();
   return blocks.map((block) => {
-    const id = JSON.stringify([str(block, "kind"), blockAction(block), str(block, "href")]);
+    const id = JSON.stringify([str(block, "kind"), blockAction(block)]);
     const nth = seen.get(id) ?? 0;
     seen.set(id, nth + 1);
     return [`${id}#${nth}`, block];

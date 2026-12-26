@@ -351,17 +351,27 @@ describe("pane actions", () => {
     else expect(focused.dataset.paneAction).toContain('"id":12');
   });
 
-  it("a refresh that removes a row does not give its focused link to a row with the same action", () => {
-    const row = (name: string) => ({
-      kind: "row",
-      label: name,
-      method: "demo.select",
-      href: `https://${name}.example`,
-    });
-    const { rerender } = renderBlocks(row("a"), row("b"));
+  it.each([
+    ["its address changes", [1]],
+    ["its row goes and one with the same action stays", [1, 2]],
+  ])("a row's focused link does not become another link when %s", (_, before) => {
+    const row = (pr: number) => ({ ...action(12), kind: "row", href: `https://example.com/${pr}` });
+    const { rerender } = renderBlocks(...before.map(row));
     screen.getAllByRole("link")[0]!.focus();
-    rerender(<PluginPaneBody entry={pane({ blocks: [row("b")] })} />);
+    rerender(<PluginPaneBody entry={pane({ blocks: [row(2)] })} />);
     expect(document.activeElement!.getAttribute("tabindex")).toBe("-1");
+  });
+
+  it.each(["row", "action"])("a %s whose link changes while its action is sent cannot send it twice", (kind) => {
+    invokeMock.mockReturnValue(new Promise(() => {}));
+    const block = (pr: number) => ({ ...action(12), kind, href: `https://example.com/${pr}` });
+    const { rerender } = renderBlocks(block(1));
+    fireEvent.click(screen.getByRole("button"));
+    rerender(<PluginPaneBody entry={pane({ blocks: [block(2)] })} />);
+    const button = screen.getByRole<HTMLButtonElement>("button");
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
   });
 
   it("a refresh keeps a folded section folded when a block above it goes and its title changes", () => {

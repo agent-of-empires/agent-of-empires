@@ -205,6 +205,8 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
         </button>
         {safe && (
           <a
+            // A new address is another link: it must not keep the focus.
+            key={safe}
             className="flex w-7 shrink-0 items-center justify-center border-l border-surface-700/50 text-text-dim hover:bg-surface-700/40 hover:text-brand-500"
             {...pluginLinkProps(safe)}
             title={linkSuffix(safe, "Open")}
