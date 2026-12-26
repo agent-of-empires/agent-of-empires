@@ -139,6 +139,9 @@ pub fn claude_transcript_lookup_in_store(
     session_id: &str,
 ) -> Option<bool> {
     use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    if claude_transcript_lookup_in(store, agent_cwd, session_id) == Some(true) {
+        return Some(true);
+    }
     let projects = match std::fs::read_dir(store.join("projects")) {
         Ok(projects) => projects,
         Err(error) => return (error.kind() == NotFound).then_some(false),

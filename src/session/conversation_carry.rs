@@ -613,6 +613,13 @@ impl ConversationCarry {
                 if let Some(store) = destination.stores.first() {
                     carry.target_root.clone_from(store);
                 }
+                let launched = instance
+                    .agent_session_binding
+                    .as_ref()
+                    .and_then(|child| child.execution.as_ref()?.stores.first());
+                if let Some(store) = launched {
+                    carry.source_root.clone_from(store);
+                }
                 anyhow::ensure!(
                     carry.execute()?.contains(&parent.session_id),
                     "could not carry the fork's parent conversation {} to the new account",
