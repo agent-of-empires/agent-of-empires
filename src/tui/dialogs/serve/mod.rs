@@ -1540,6 +1540,7 @@ impl ServeView {
             .map(|(action, _)| action);
         if let (DeviceStep::Asking { id, .. }, Some(codes)) = (&self.device, &self.device_codes) {
             let answer = match code {
+                _ if armed.is_some() => None,
                 KeyCode::Char('a' | 'A') => Some(Answer::Allow(id.clone())),
                 KeyCode::Char('n' | 'N') => Some(Answer::Refuse(id.clone())),
                 _ => None,

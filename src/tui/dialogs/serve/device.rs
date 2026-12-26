@@ -24,6 +24,8 @@ pub(super) enum DeviceStep {
     /// The Daemon makes no code here, so the view shows its own link.
     #[default]
     Unavailable,
+    /// The first code is still being made.
+    Starting,
     Code {
         code: String,
         link: String,
@@ -35,8 +37,8 @@ pub(super) enum DeviceStep {
         device: String,
         ip: String,
     },
-    /// Too many wrong codes ended the last code.
-    TooManyGuesses,
+    /// Why the last code ended without a sign-in.
+    Ended(&'static str),
     SigningIn {
         device: String,
     },
@@ -64,7 +66,7 @@ impl DeviceCodes {
     }
 
     fn spawn(daemon: impl Daemon + Send + 'static) -> Self {
-        let step = Arc::new(Mutex::new(DeviceStep::default()));
+        let step = Arc::new(Mutex::new(DeviceStep::Starting));
         let (answers, receiver) = mpsc::unbounded_channel();
         let shown = Arc::clone(&step);
         let run = move || {
@@ -187,12 +189,11 @@ async fn run(
             continue;
         };
         let id = made.id;
-        let code = DeviceStep::Code {
+        show(DeviceStep::Code {
             code: made.code,
             link: made.link,
             address: made.address,
-        };
-        show(code.clone());
+        });
         let mut device = String::new();
         // Closing the view must not end a code whose device may be signing in.
         let mut allowed = false;
@@ -215,7 +216,8 @@ async fn run(
                 },
             }
             match daemon.status(&id).await {
-                Ok(DeviceCodeStatus::Open { .. }) => show(code.clone()),
+                // Without an answer, what is shown stays and the next question tells.
+                Ok(DeviceCodeStatus::Open { .. }) | Err(Failure::Other) => {}
                 Ok(DeviceCodeStatus::Claimed {
                     number,
                     user_agent,
@@ -238,11 +240,18 @@ async fn run(
                     break ANNOUNCED_FOR;
                 }
                 Ok(DeviceCodeStatus::TooManyGuesses) => {
-                    show(DeviceStep::TooManyGuesses);
+                    show(DeviceStep::Ended(
+                        "Too many wrong codes were tried, so that code ended. A new code follows.",
+                    ));
                     break ANNOUNCED_FOR;
                 }
-                Err(Failure::Ended) => break Duration::ZERO,
-                Err(Failure::Other) => show(DeviceStep::Unavailable),
+                Err(Failure::Ended) if device.is_empty() => break Duration::ZERO,
+                Err(Failure::Ended) => {
+                    show(DeviceStep::Ended(
+                        "That device did not sign in. A new code follows.",
+                    ));
+                    break ANNOUNCED_FOR;
+                }
             }
         };
         if !open_for(pause, &mut answers).await {
@@ -300,7 +309,7 @@ mod tests {
     /// Codes "1", "2" and so on, all in the state a test sets.
     #[derive(Clone)]
     struct FakeDaemon {
-        status: Arc<Mutex<DeviceCodeStatus>>,
+        status: Arc<Mutex<Result<DeviceCodeStatus, Failure>>>,
         calls: Arc<Mutex<Vec<String>>>,
     }
 
@@ -318,9 +327,9 @@ mod tests {
         async fn make(&self) -> Result<NewDeviceCode, Failure> {
             let id = (self.calls().iter().filter(|call| *call == "make").count() + 1).to_string();
             self.log("make".to_owned());
-            *self.status.lock().unwrap() = DeviceCodeStatus::Open {
+            *self.status.lock().unwrap() = Ok(DeviceCodeStatus::Open {
                 expires_in_secs: 120,
-            };
+            });
             Ok(NewDeviceCode {
                 code: format!("code {id}"),
                 id,
@@ -332,12 +341,12 @@ mod tests {
         }
 
         async fn status(&self, _id: &str) -> Result<DeviceCodeStatus, Failure> {
-            Ok(self.status.lock().unwrap().clone())
+            self.status.lock().unwrap().clone()
         }
 
         async fn allow(&self, id: &str) -> Result<(), Failure> {
             self.log(format!("allow {id}"));
-            *self.status.lock().unwrap() = DeviceCodeStatus::Allowed;
+            *self.status.lock().unwrap() = Ok(DeviceCodeStatus::Allowed);
             Err(Failure::Other)
         }
 
@@ -346,72 +355,111 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_device_is_allowed_by_its_own_answer_and_closing_the_view_ends_only_an_unanswered_code(
-    ) {
-        let daemon = FakeDaemon {
-            status: Arc::new(Mutex::new(DeviceCodeStatus::Allowed)),
-            calls: Arc::default(),
-        };
-        let shown = Arc::new(Mutex::new(DeviceStep::default()));
-        let (answers, receiver) = mpsc::unbounded_channel();
-        let worker = {
-            let (daemon, shown) = (daemon.clone(), Arc::clone(&shown));
-            tokio::spawn(async move { run(daemon, &shown, receiver).await })
-        };
-        let until = |wanted: fn(&DeviceStep) -> bool| {
-            let shown = Arc::clone(&shown);
-            tokio::time::timeout(Duration::from_secs(60), async move {
-                while !wanted(&shown.lock().unwrap()) {
+    struct View {
+        daemon: FakeDaemon,
+        shown: Arc<Mutex<DeviceStep>>,
+        answers: mpsc::UnboundedSender<Answer>,
+        worker: tokio::task::JoinHandle<()>,
+    }
+
+    impl View {
+        fn open() -> Self {
+            let daemon = FakeDaemon {
+                status: Arc::new(Mutex::new(Err(Failure::Other))),
+                calls: Arc::default(),
+            };
+            let shown = Arc::new(Mutex::new(DeviceStep::Starting));
+            let (answers, receiver) = mpsc::unbounded_channel();
+            let (theirs, step) = (daemon.clone(), Arc::clone(&shown));
+            let worker = tokio::spawn(async move { run(theirs, &step, receiver).await });
+            Self {
+                daemon,
+                shown,
+                answers,
+                worker,
+            }
+        }
+
+        fn set(&self, status: Result<DeviceCodeStatus, Failure>) {
+            *self.daemon.status.lock().unwrap() = status;
+        }
+
+        async fn until(&self, wanted: impl Fn(&DeviceStep) -> bool) {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !wanted(&self.shown.lock().unwrap()) {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             })
-        };
+            .await
+            .unwrap();
+        }
 
-        until(|step| matches!(step, DeviceStep::Code { code, .. } if code == "code 1"))
-            .await
-            .unwrap();
-        *daemon.status.lock().unwrap() = DeviceCodeStatus::Claimed {
-            number: 47,
-            user_agent: "\u{1b}[31m (iPhone) Safari/604.1".to_owned(),
-            ip: "203.0.113.7".to_owned(),
-            expires_in_secs: 120,
-        };
-        until(|step| matches!(step, DeviceStep::Asking { id, number: 47, device, .. } if id == "1" && device == "Safari · iOS"))
-            .await
-            .unwrap();
-        answers.send(Answer::Allow("0".to_owned())).unwrap();
+        /// Waits for the code numbered `id`, has a phone use it, and waits for the question.
+        async fn asks(&self, id: &str) {
+            let made = format!("code {id}");
+            self.until(|step| matches!(step, DeviceStep::Code { code, .. } if *code == made))
+                .await;
+            self.set(Ok(DeviceCodeStatus::Claimed {
+                number: 47,
+                user_agent: "\u{1b}[31m (iPhone) Safari/604.1".to_owned(),
+                ip: "203.0.113.7".to_owned(),
+                expires_in_secs: 120,
+            }));
+            self.until(|step| {
+                matches!(step, DeviceStep::Asking { number: 47, device, .. } if device == "Safari · iOS")
+            })
+            .await;
+        }
+
+        async fn close(self) -> Vec<String> {
+            drop(self.answers);
+            self.worker.await.unwrap();
+            self.daemon.calls()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_answer_to_the_shown_device_counts_and_closing_after_allow_lets_it_finish() {
+        let view = View::open();
+        view.asks("1").await;
+        view.answers.send(Answer::Allow("0".to_owned())).unwrap();
         tokio::time::sleep(POLL_EVERY * 3).await;
-        assert_eq!(daemon.calls(), ["make"]);
+        assert_eq!(view.daemon.calls(), ["make"]);
 
         // The answer to Allow is lost, but the status tells.
-        answers.send(Answer::Allow("1".to_owned())).unwrap();
-        until(|step| matches!(step, DeviceStep::SigningIn { .. }))
-            .await
-            .unwrap();
-        *daemon.status.lock().unwrap() = DeviceCodeStatus::SignedIn;
-        until(|step| matches!(step, DeviceStep::Code { code, .. } if code == "code 2"))
-            .await
-            .unwrap();
-        answers.send(Answer::Refuse("2".to_owned())).unwrap();
-        until(|step| matches!(step, DeviceStep::Code { code, .. } if code == "code 3"))
-            .await
-            .unwrap();
-        // Closing the view leaves an allowed device to finish.
-        answers.send(Answer::Allow("3".to_owned())).unwrap();
-        until(|step| matches!(step, DeviceStep::SigningIn { .. }))
-            .await
-            .unwrap();
-        drop(answers);
-        worker.await.unwrap();
+        view.answers.send(Answer::Allow("1".to_owned())).unwrap();
+        view.until(|step| matches!(step, DeviceStep::SigningIn { .. }))
+            .await;
+        view.set(Ok(DeviceCodeStatus::SignedIn));
+        view.asks("2").await;
+        view.answers.send(Answer::Refuse("2".to_owned())).unwrap();
+        view.asks("3").await;
+        view.answers.send(Answer::Allow("3".to_owned())).unwrap();
+        view.until(|step| matches!(step, DeviceStep::SigningIn { .. }))
+            .await;
         assert_eq!(
-            daemon.calls(),
+            view.close().await,
             ["make", "allow 1", "make", "close 2", "make", "allow 3"]
         );
+    }
 
-        let (answers, receiver) = mpsc::unbounded_channel();
-        drop(answers);
-        run(daemon.clone(), &shown, receiver).await;
-        assert_eq!(daemon.calls()[6..], ["make", "close 4"]);
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_answer_changes_nothing_and_a_device_that_ran_out_of_time_is_named() {
+        let view = View::open();
+        view.asks("1").await;
+        view.set(Err(Failure::Other));
+        tokio::time::sleep(POLL_EVERY * 3).await;
+        assert!(matches!(
+            *view.shown.lock().unwrap(),
+            DeviceStep::Asking { .. }
+        ));
+        view.set(Err(Failure::Ended));
+        view.until(
+            |step| matches!(step, DeviceStep::Ended(why) if why.contains("did not sign in")),
+        )
+        .await;
+        view.until(|step| matches!(step, DeviceStep::Code { .. }))
+            .await;
+        assert_eq!(view.close().await, ["make", "make", "close 2"]);
     }
 }

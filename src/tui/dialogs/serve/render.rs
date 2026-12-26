@@ -598,6 +598,7 @@ fn device_lines(step: &DeviceStep, theme: &Theme) -> Option<Vec<Line<'static>>> 
     let strong = Style::default().fg(theme.accent).bold();
     Some(match step {
         DeviceStep::Unavailable | DeviceStep::Code { .. } => return None,
+        DeviceStep::Starting => vec![Line::styled("Getting a code...", text)],
         DeviceStep::Asking {
             number, device, ip, ..
         } => vec![
@@ -612,10 +613,7 @@ fn device_lines(step: &DeviceStep, theme: &Theme) -> Option<Vec<Line<'static>>> 
                 text,
             ),
         ],
-        DeviceStep::TooManyGuesses => vec![Line::styled(
-            "Too many wrong codes were tried, so that code ended. A new one follows.",
-            text,
-        )],
+        DeviceStep::Ended(why) => vec![Line::styled(*why, text)],
         DeviceStep::SigningIn { device } => {
             vec![Line::styled(format!("Signing in {device}..."), text)]
         }
@@ -762,6 +760,9 @@ fn render_active(
         _ => None,
     };
     let scannable = !withdrawn && device_lines.is_none();
+    let (base_url, token) = split_url_and_token(url);
+    // Beside a one-time code, the address to open must not carry the token.
+    let hide_token = !withdrawn && (one_time.is_some() || device_lines.is_some());
     if let Some(lines) = device_lines {
         let width = content.width.saturating_sub(2);
         let height: usize = lines
@@ -776,6 +777,14 @@ fn render_active(
             None,
         ));
     }
+    if let Some((code, _)) = one_time {
+        // Above the QR code, so that a short terminal cuts that one off first.
+        rows.push((
+            1,
+            labeled("Code: ", code.clone(), accent.bold()),
+            Some(("Code: ", code.chars().count() as u16, code.clone())),
+        ));
+    }
     if scannable {
         let qr_lines: Vec<Line> = render_qr(one_time.map_or(url, |(_, link)| link))
             .lines()
@@ -787,20 +796,15 @@ fn render_active(
             None,
         ));
     }
-    if let Some((code, _)) = one_time {
-        rows.push((
-            1,
-            labeled("Code: ", code.clone(), accent.bold()),
-            Some(("Code: ", code.chars().count() as u16, code.clone())),
-        ));
-        rows.push((
-            1,
-            center(Line::styled(
-                "Works once, for two minutes. A new one follows.",
-                dimmed,
-            )),
-            None,
-        ));
+    let about_qr = if one_time.is_some() {
+        Some("Works once, for two minutes. A new one follows.")
+    } else if is_tunnel && scannable && token.is_some() {
+        Some("This QR code holds your access token. It is not a one-time code.")
+    } else {
+        None
+    };
+    if let Some(text) = about_qr.filter(|_| cfg!(feature = "web")) {
+        rows.push((1, center(Line::styled(text, dimmed)), None));
     }
     if !cfg!(feature = "web") {
         rows.push((
@@ -824,16 +828,20 @@ fn render_active(
             None,
         ));
     }
+    let (url, token) = if hide_token {
+        (base_url.as_str(), None)
+    } else {
+        (url, token)
+    };
     let url_fits =
         "URL: ".len() + url.chars().count() <= content.width.saturating_sub(2).max(1) as usize;
-    let (base_url, token) = split_url_and_token(url);
     let width = |s: &str| s.chars().count() as u16;
     // The full URL is copied even when it wraps onto a token row.
-    let shown_url = if url_fits { url.to_string() } else { base_url };
+    let shown_url = if url_fits { url } else { base_url.as_str() };
     rows.push((
         1,
-        labeled("URL: ", shown_url.clone(), accent),
-        Some(("URL: ", width(&shown_url), url.to_string())),
+        labeled("URL: ", shown_url.to_string(), accent),
+        Some(("URL: ", width(shown_url), url.to_string())),
     ));
     if let Some(token) = token.filter(|_| !url_fits) {
         rows.push((
@@ -1352,8 +1360,14 @@ mod tests {
             address: "https://host.tailnet.ts.net".to_owned(),
         };
         let buf = draw(&view);
+        let screen = text_in(&buf, buf.area);
         assert!(draws_qr(&buf));
-        assert!(text_in(&buf, buf.area).contains("Code: BCDF-GHJK"));
+        assert!(!screen.contains("token"), "{screen}");
+        assert!(screen.contains("URL: https://host.tailnet.ts.net/ "));
+        let short = crate::tui::dialogs::test_render::draw(100, 24, |f, _| {
+            render(&view, f, f.area(), &Theme::default())
+        });
+        assert!(text_in(&short, short.area).contains("Code: BCDF-GHJK"));
         view.handle_key(KeyEvent::from(KeyCode::Char('a')));
         assert!(answers.try_recv().is_err(), "nothing asked yet");
 
@@ -1377,6 +1391,15 @@ mod tests {
         view.handle_key(KeyEvent::from(KeyCode::Char('n')));
         assert_eq!(answers.try_recv(), Ok(Answer::Allow("one".to_owned())));
         assert_eq!(answers.try_recv(), Ok(Answer::Refuse("one".to_owned())));
+
+        view.pending_confirm = Some((PendingConfirm::Restart, Instant::now()));
+        view.handle_key(KeyEvent::from(KeyCode::Char('n')));
+        assert!(answers.try_recv().is_err(), "it only cancels the restart");
+
+        view.device = DeviceStep::Unavailable;
+        let buf = draw(&view);
+        assert!(draws_qr(&buf));
+        assert!(text_in(&buf, buf.area).contains("This QR code holds your access token."));
     }
 
     #[test]
