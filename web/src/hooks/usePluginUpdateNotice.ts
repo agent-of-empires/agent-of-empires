@@ -13,13 +13,16 @@ export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismis
 
   // Moved on by each read and by a dismissal, so an older answer is dropped.
   const latest = useRef(0);
+  // Hidden for this page even when the Daemon refuses to save the dismissal.
+  const dismissed = useRef(new Set<string>());
 
   useEffect(() => {
     let cancelled = false;
     const read = async () => {
       const seq = ++latest.current;
       const res = await fetchCachedPluginUpdates();
-      if (!cancelled && seq === latest.current && res) setUpdates(res.pending);
+      if (cancelled || seq !== latest.current || !res) return;
+      setUpdates(res.pending.filter((u) => !dismissed.current.has(`${u.id}@${u.version}`)));
     };
     const onVisibility = () => {
       if (document.visibilityState === "visible") void read();
@@ -39,6 +42,7 @@ export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismis
 
   const dismiss = useCallback(() => {
     latest.current += 1;
+    for (const u of updates) dismissed.current.add(`${u.id}@${u.version}`);
     void dismissPluginUpdateNotice(updates);
     setUpdates([]);
   }, [updates]);

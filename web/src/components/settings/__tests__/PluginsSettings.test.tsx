@@ -405,7 +405,9 @@ describe("updates", () => {
     api.dismissPluginUpdate.mockResolvedValue(result);
     await openReview(consentPreview());
     await click("plugin-update-decline");
-    await waitFor(() => expect(api.dismissPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community"));
+    await waitFor(() =>
+      expect(api.dismissPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community", "0.2.0"),
+    );
     expect(api.applyPluginUpdate).not.toHaveBeenCalled();
     if (failed) {
       expect((await screen.findByTestId("plugin-update-consent-error")).textContent).toContain("read-only");
