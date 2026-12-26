@@ -58,6 +58,17 @@ it("links a URL Claude Code broke in its prompt, the cursor's row included", () 
   ]);
 });
 
+it("joins a broken URL at the screen's width in a view that does not size the pane", () => {
+  const lines = ["see https://example.com/abcd", "  end", "$ "];
+  width = 480;
+  const view = renderLiveTerminal({ frame: linesFrame(lines, { rows: 3 }), isOwner: false });
+  observers.settle();
+  width = 240;
+  observers.settle();
+  const anchors = [...view.container.querySelectorAll("a")];
+  expect(anchors.map((a) => a.getAttribute("href"))).toEqual(Array(2).fill("https://example.com/abcdend"));
+});
+
 it("keeps the target of a URL while a narrower screen still shows the wider frame's rows", () => {
   const lines = ["see https://example.com/abcd", "  run the tests next", "$ "];
   width = 480;

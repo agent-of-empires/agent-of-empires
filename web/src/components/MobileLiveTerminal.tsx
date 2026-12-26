@@ -65,6 +65,8 @@ export interface MobileLiveTerminalProps {
   /** Arms the parent's gesture-bound clipboard write before an agent selection release crosses the socket. */
   armAgentClipboard?: () => void;
   connected: boolean;
+  /** This view sizes the pane; in any other the pane's width is unknown. */
+  isOwner: boolean;
   active: boolean;
   /** Off the live edge: the capture window is widened and the jump-to-latest button shows. */
   reading: boolean;
@@ -141,6 +143,7 @@ export function MobileLiveTerminal({
   transport,
   armAgentClipboard,
   connected,
+  isOwner,
   active,
   reading,
   sendResize,
@@ -184,7 +187,7 @@ export function MobileLiveTerminal({
   // The pane width last sent when each frame came: a resize shows only in a later frame.
   const [paneCols, setPaneCols] = useState(0);
   const [frameCols] = useState(() => new WeakMap<LiveFrame, number>());
-  if (streamFrame && paneCols > 0 && !frameCols.has(streamFrame)) frameCols.set(streamFrame, paneCols);
+  if (isOwner && streamFrame && paneCols > 0 && !frameCols.has(streamFrame)) frameCols.set(streamFrame, paneCols);
   // A selection holds the painted frame.
   const absorbExposedHistory = useCallback(
     (held: LiveFrame | null, next: LiveFrame | null) => {
