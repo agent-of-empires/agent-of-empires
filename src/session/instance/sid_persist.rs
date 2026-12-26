@@ -138,13 +138,9 @@ impl Instance {
         {
             return SidPersistOutcome::Skip;
         }
-        // Cleared is a one-shot launch directive; so is Fork, unless its agent
-        // mints the child and none is captured yet. Use stays durable only when
-        // no pane-scoped capture backend can observe a later `/new`;
-        // capture-backed agents hand ownership back to their poller.
-        let promote_one_shot = self
-            .conversation_state()
-            .promotes_on_launch(self.launch_has_session_publisher());
+        // Use stays durable only when no pane-scoped capture backend can observe a later `/new`.
+        let mut committed = self.conversation_state();
+        let promote_one_shot = committed.promote_on_launch(self.launch_has_session_publisher());
 
         let instance_id = self.id.clone();
         let new_sid_for_closure = new_sid.clone();
@@ -267,13 +263,10 @@ impl Instance {
             instance.resume_probe_failed_sid = None;
             instance.minted_launch.clone_from(&self.minted_launch);
             instance.unwritten_pin = None;
-            if promote_one_shot {
-                instance.resume_intent = ResumeIntent::Default;
-                instance.resume_binding = None;
-            } else {
-                instance.resume_intent = self.resume_intent.clone();
-                instance.resume_binding = self.resume_binding.clone();
-            }
+            instance.resume_intent.clone_from(&committed.intent);
+            instance
+                .resume_binding
+                .clone_from(&committed.resume_binding);
             Ok(SidWrite::Applied)
         });
 

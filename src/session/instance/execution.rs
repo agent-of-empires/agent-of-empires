@@ -3426,6 +3426,35 @@ impl ConversationState {
             || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher)
     }
 
+    pub(crate) fn promote_on_launch(&mut self, has_publisher: bool) -> bool {
+        let promotes = self.promotes_on_launch(has_publisher);
+        if promotes {
+            // Claude writes a fork's child only on its first prompt, so the parent outlives the launch.
+            let keeps_parent = matches!(self.intent, ResumeIntent::Fork { .. })
+                && self.pending_fork_parent().is_some();
+            if !keeps_parent {
+                self.resume_binding = None;
+            }
+            self.intent = ResumeIntent::Default;
+        }
+        promotes
+    }
+
+    pub(crate) fn pending_fork_parent(&self) -> Option<&ConversationBinding> {
+        let child = self.session_id.as_deref()?;
+        let execution = self.binding.as_ref()?.execution.as_ref()?;
+        let seeded = self
+            .minted_launch
+            .as_ref()
+            .is_some_and(|minted| minted.session_id == child)
+            && execution.agent == "claude"
+            && execution.filesystem == "host"
+            && execution.cwd_filesystem == "host";
+        self.resume_binding
+            .as_ref()
+            .filter(|parent| seeded && parent.session_id != child)
+    }
+
     pub fn matches(&self, instance: &Instance) -> bool {
         self.intent == instance.resume_intent && self.matches_context(instance)
     }

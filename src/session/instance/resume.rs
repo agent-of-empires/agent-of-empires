@@ -919,17 +919,77 @@ impl Instance {
         std::mem::take(&mut self.force_fresh_next_launch) && self.resume_intent.is_default()
     }
 
+    fn fork_child_on_disk(&self) -> Option<bool> {
+        let execution = self.agent_session_binding.as_ref()?.execution.as_ref()?;
+        crate::session::capture::claude_transcript_lookup_in(
+            execution.stores.first()?,
+            &execution.cwd.to_string_lossy(),
+            self.agent_session_id.as_deref()?,
+        )
+    }
+
+    pub(crate) fn drop_spent_fork_parent(&mut self) {
+        if !matches!(self.resume_intent, ResumeIntent::Default) || self.resume_binding.is_none() {
+            return;
+        }
+        if self.conversation_state().pending_fork_parent().is_none()
+            || self
+                .minted_launch
+                .as_ref()
+                .is_some_and(|minted| minted.confirmed)
+            || self.fork_child_on_disk() == Some(true)
+        {
+            self.resume_binding = None;
+        }
+    }
+
+    pub(super) fn restore_unwritten_fork(&mut self) -> Result<()> {
+        self.drop_spent_fork_parent();
+        let (ResumeIntent::Default, Some(parent)) = (&self.resume_intent, &self.resume_binding)
+        else {
+            return Ok(());
+        };
+        let reported_unwritten = self.unwritten_pin.as_ref().is_some_and(|pin| {
+            self.agent_session_id.as_ref() == Some(&pin.session_id)
+                && self
+                    .active_execution
+                    .as_ref()
+                    .is_some_and(|active| active.launch_id == pin.launch_id)
+        });
+        if !reported_unwritten && self.fork_child_on_disk() != Some(false) {
+            return Ok(());
+        }
+        let from = parent.session_id.clone();
+        if let Some(store) = parent
+            .execution
+            .as_ref()
+            .filter(|execution| execution.agent == "claude" && execution.filesystem == "host")
+            .and_then(|execution| execution.stores.first())
+        {
+            anyhow::ensure!(
+                !crate::session::conversation_carry::claude_transcript_missing_from(store, &from),
+                "this fork was never written and its parent conversation {from} is missing from {}; launch refused without replacing it; restore the parent, or start fresh with aoe session set-session-id {} \"\"",
+                store.display(),
+                self.id
+            );
+        }
+        self.resume_intent = ResumeIntent::Fork { from };
+        Ok(())
+    }
+
     /// Validate a requested resume independently of the cascade's retry policy.
     pub(super) fn preflight_resume_launch(&self) -> Result<()> {
-        if self.conversation_target().is_some() {
-            if let Some(execution) = self.resolve_launch_execution()? {
-                let validate_target = !matches!(self.resume_intent, ResumeIntent::Default)
-                    || self
+        let mut row = self.clone();
+        row.restore_unwritten_fork()?;
+        if row.conversation_target().is_some() {
+            if let Some(execution) = row.resolve_launch_execution()? {
+                let validate_target = !matches!(row.resume_intent, ResumeIntent::Default)
+                    || row
                         .conversation_target()
                         .and_then(|(_, binding, _)| binding)
                         .is_some_and(ConversationBinding::is_known);
-                if validate_target && !self.validate_prime_fork_handoff(&execution)? {
-                    self.validate_conversation_target(
+                if validate_target && !row.validate_prime_fork_handoff(&execution)? {
+                    row.validate_conversation_target(
                         &execution.binding,
                         execution.target_session_id.as_deref(),
                     )?;

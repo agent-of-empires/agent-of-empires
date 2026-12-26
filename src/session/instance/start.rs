@@ -393,10 +393,7 @@ impl Instance {
 
     fn normalized_handoff_launch_state(&self, launch: &TerminalHandoffLaunch) -> ConversationState {
         let mut desired = launch.launched.clone();
-        if desired.promotes_on_launch(self.launch_has_session_publisher()) {
-            desired.intent = ResumeIntent::Default;
-            desired.resume_binding = None;
-        }
+        desired.promote_on_launch(self.launch_has_session_publisher());
         desired
     }
 
@@ -1218,10 +1215,7 @@ impl Instance {
 
     fn published_launch_conversation(&self) -> ConversationState {
         let mut desired = self.conversation_state();
-        if desired.promotes_on_launch(self.launch_has_session_publisher()) {
-            desired.intent = ResumeIntent::Default;
-            desired.resume_binding = None;
-        }
+        desired.promote_on_launch(self.launch_has_session_publisher());
         desired
     }
 

@@ -590,6 +590,8 @@ impl ConversationCarry {
 
     pub fn run_for(&self, instance: &mut Instance) -> Result<bool> {
         let destination = instance.attested_carry_destination()?;
+        // A spent fork parent must neither refuse the carry nor stand in for the child.
+        instance.drop_spent_fork_parent();
         let mut bindings = [
             instance.agent_session_binding.clone(),
             instance.resume_binding.clone(),
@@ -888,6 +890,12 @@ fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<(Vec<P
         }
     }
     Ok((found, capped))
+}
+
+pub(crate) fn claude_transcript_missing_from(store: &Path, session_id: &str) -> bool {
+    AnchoredDir::open(store)
+        .and_then(|root| claude_transcripts_for(&root, session_id))
+        .is_ok_and(|(found, capped)| found.is_empty() && !capped)
 }
 
 /// Copy `relative` from `source` to `target`.

@@ -1226,6 +1226,7 @@ impl Instance {
                     self.apply_conversation_observation(&observation);
                 }
             }
+            self.restore_unwritten_fork()?;
             let validate_target = self.launch_validates_target();
             let managed = !matches!(self.resume_intent, ResumeIntent::Cleared)
                 && (self.agent_session_id.is_some()
