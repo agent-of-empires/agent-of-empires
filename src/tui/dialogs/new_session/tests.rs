@@ -1228,19 +1228,24 @@ fn structured_fork_asks_before_it_leaves_a_default_sandbox() {
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     let repo = tempfile::tempdir().expect("repo dir");
     let mut dialog = single_tool_dialog();
-    dialog.docker_available = true;
-    dialog.reload_config_defaults();
-    assert!(dialog.sandbox_enabled, "the config turns the sandbox on");
-    dialog.sandbox_enabled = false; // As after opening on a host-only agent.
+    for opened_on_host_only_agent in [true, false] {
+        dialog = single_tool_dialog();
+        dialog.docker_available = true;
+        dialog.reload_config_defaults();
+        assert!(dialog.sandbox_enabled, "the config turns the sandbox on");
+        if opened_on_host_only_agent {
+            dialog.sandbox_enabled = false;
+        }
 
-    dialog.set_fork_from(crate::session::ForkSeed::Structured {
-        parent_acp_session_id: "acp-parent".into(),
-    });
-    dialog.focus_title();
-    assert!(!dialog.sandbox_enabled, "after the seed");
-    dialog.handle_key(key(KeyCode::Enter));
-    assert_eq!(dialog.confirm_host_fork, Some(false), "as opened");
-    dialog.handle_key(key(KeyCode::Esc));
+        dialog.set_fork_from(crate::session::ForkSeed::Structured {
+            parent_acp_session_id: "acp-parent".into(),
+        });
+        dialog.focus_title();
+        assert!(!dialog.sandbox_enabled, "after the seed");
+        dialog.handle_key(key(KeyCode::Enter));
+        assert_eq!(dialog.confirm_host_fork, Some(false), "as opened");
+        dialog.handle_key(key(KeyCode::Esc));
+    }
 
     focus(&mut dialog, |f| f.path);
     dialog.path = Input::new(repo.path().to_string_lossy().to_string());
