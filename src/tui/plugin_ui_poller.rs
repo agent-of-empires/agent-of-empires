@@ -314,7 +314,7 @@ mod tests {
                 let mut state = state(shown.clone(), update);
                 assert!(state.apply_pending());
                 assert_eq!(state.snapshot.entries, plugins.entries);
-                assert_eq!(state.snapshot.terminal_pages, [row.clone()]);
+                assert_eq!(state.snapshot.terminal_pages, std::slice::from_ref(&row));
             }
         }
     }
