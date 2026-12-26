@@ -267,10 +267,10 @@ pub(super) fn session_response_from_instance_with_plan(
         acp_provider: inst.agent_provider.clone(),
         // Needs the session's config; callers that hold it apply `acp_providers`.
         acp_providers: Vec::new(),
-        // The create-time guard calls the same classifiers, so the web
-        // "Fork" affordance and server-side acceptance cannot drift. Custom
-        // agents are overlaid in list_sessions, like `acp_capable`.
+        // Same rules as the create guard, so the web "Fork" action and server
+        // acceptance cannot drift. list_sessions overlays custom agents.
         acp_can_fork: inst.is_structured()
+            && !inst.is_sandboxed()
             && crate::session::fork::structured_fork_capable(
                 &inst.tool,
                 inst.agent_name.as_deref(),

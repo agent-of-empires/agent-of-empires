@@ -5117,7 +5117,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::CONFLICT);
     assert_refusal_body(refusal, "fork_unsupported").await;
-    let seed = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
+    let (seed, _) = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
         .await
         .unwrap();
     assert_eq!(
@@ -5126,6 +5126,63 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
             parent_acp_session_id: acp_id.into(),
         }
     );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn create_refuses_a_structured_fork_across_a_sandbox() {
+    use crate::session::fork::{
+        SANDBOXED_CHILD_STRUCTURED_FORK as CHILD, SANDBOXED_SOURCE_STRUCTURED_FORK as SOURCE,
+    };
+    let home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let (_runtime, _) = crate::session::test_support::failing_container_runtime(home.path());
+    let project = tempfile::tempdir().unwrap();
+    let [boxed, host, shared] =
+        ["1", "2", "3"].map(|n| format!("{n}1111111-1111-4111-8111-111111111111"));
+    let row = |id: &str, acp: &str, sandboxed: bool| {
+        let mut inst = make_test_instance();
+        inst.id = id.into();
+        inst.source_profile = "test".into();
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Structured;
+        inst.acp_session_id = Some(acp.into());
+        inst.sandbox_info = sandboxed.then(crate::session::test_support::sandbox_fixture);
+        inst
+    };
+    let rows = vec![
+        row("boxed", &boxed, true),
+        row("host", &host, false),
+        row("shared-boxed", &shared, true),
+        row("shared-host", &shared, false),
+    ];
+    crate::server::test_support::seed_instances_on_disk_for_test("test", rows.clone());
+    let (launcher, _) = crate::server::test_support::counting_failing_launcher();
+    let state = crate::server::test_support::build_test_app_state_with_launcher(rows, launcher);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let unrecorded = "41111111-1111-4111-8111-111111111111";
+    for (field, source, sandbox, refusal) in [
+        ("fork_from", boxed.as_str(), false, SOURCE),
+        ("fork_from", boxed.as_str(), true, SOURCE),
+        ("fork_session_id", "boxed", false, SOURCE),
+        ("fork_session_id", "shared-boxed", false, SOURCE),
+        ("fork_from", host.as_str(), true, CHILD),
+        ("fork_session_id", "host", true, CHILD),
+        ("fork_from", shared.as_str(), true, CHILD),
+        ("fork_from", unrecorded, true, CHILD),
+    ] {
+        let mut request = serde_json::json!({
+            "path": project.path(), "tool": "claude", "view": "structured", "sandbox": sandbox,
+        });
+        request[field] = source.into();
+        let (status, _, body) = post_create_raw(&state, request).await;
+        let case = format!("{field} {source}, sandbox {sandbox}: {body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+        assert_eq!(body["error"], "fork_unsupported", "{case}");
+        assert_eq!(body["message"], refusal, "{case}");
+        assert_eq!(state.instances.read().await.len(), 4, "{case}");
+    }
 }
 
 #[tokio::test]
@@ -5160,11 +5217,21 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
     };
     let mut terminal_wrapper = mk("claude-wrapper-terminal", Some("claude-acct"));
     terminal_wrapper.view = crate::session::View::Terminal;
+    let mut builtin = mk("claude-builtin", None);
+    builtin.tool = "claude".into();
+    let mut boxed_wrapper = mk("claude-wrapper-sandboxed", Some("claude-acct"));
+    boxed_wrapper.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+    let mut boxed_builtin = mk("claude-builtin-sandboxed", None);
+    boxed_builtin.tool = "claude".into();
+    boxed_builtin.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
     let state = crate::server::test_support::build_test_app_state(vec![
         mk("named-agent", Some("acp-helper")),
         mk("tool-only", None),
         mk("claude-wrapper", Some("claude-acct")),
         terminal_wrapper,
+        builtin,
+        boxed_wrapper,
+        boxed_builtin,
     ]);
 
     let response = list_sessions(
@@ -5190,6 +5257,9 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
             ("tool-only", false, false),
             ("claude-wrapper", true, true),
             ("claude-wrapper-terminal", true, false),
+            ("claude-builtin", true, true),
+            ("claude-wrapper-sandboxed", true, false),
+            ("claude-builtin-sandboxed", true, false),
         ]
     );
 }

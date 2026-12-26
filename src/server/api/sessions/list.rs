@@ -204,6 +204,7 @@ pub(crate) async fn project_sessions(
             if !resp.acp_capable {
                 resp.acp_capable = custom_agent_acp_capable(&acp_registry, cfg, agent_key);
                 resp.acp_can_fork = inst.is_structured()
+                    && !inst.is_sandboxed()
                     && crate::session::fork::custom_structured_fork_capable(agent_key, None, cfg);
             }
             resp.keeps_context =
