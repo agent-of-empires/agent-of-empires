@@ -505,7 +505,7 @@ Detection for the per-option modes (`mouse`, `clipboard`) reads `~/.tmux.conf`, 
 
 Use absolute paths for `AOE_TMUX_SOCKET` and `TMUX_TMPDIR` (tmux's own folder for its sockets). AoE runs tmux from its [app directory](#file-locations), so a relative path starts there. If a relative `TMUX_TMPDIR` folder doesn't exist there, tmux uses `/tmp` instead.
 
-Before v1.31.0 a relative path started from the folder you launched AoE in, so after an upgrade AoE can miss sessions that are still running. From a terminal outside that server, for one started from `/srv/aoe`:
+Before v1.31.0 a relative path started from the folder you launched AoE in, so after an upgrade AoE can miss sessions that are still running. Recover them from a shell outside tmux, because inside tmux AoE can use the server it's in instead of the one in `TMUX_TMPDIR`. For an AoE that was started from `/srv/aoe`:
 
 - `TMUX_TMPDIR=sockets`: quit the TUI, run `aoe serve --stop`, then start AoE with `TMUX_TMPDIR=/srv/aoe/sockets`.
 - `AOE_TMUX_SOCKET=aoe.sock`: the absolute path finds the sessions, but AoE can't start or stop them, because that server reports its socket as `aoe.sock`.
