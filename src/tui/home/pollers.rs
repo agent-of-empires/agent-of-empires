@@ -56,6 +56,7 @@ impl HomeView {
         const RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
         if self.agent_plugin_notices_rx.is_none()
             && self.session_feed.latest_snapshot().is_some()
+            && self.sidebar_view_lock().is_none()
             && self
                 .agent_plugin_notices_asked_at
                 .is_none_or(|at| at.elapsed() >= RECHECK)

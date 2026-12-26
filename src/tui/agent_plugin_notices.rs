@@ -45,3 +45,35 @@ pub(crate) fn dismiss(plugin_id: String) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::routing::{get, post};
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_dismissal_reaches_the_daemon() {
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new()
+            .route("/api/sessions", get(|| async { "[]" }))
+            .route(
+                "/api/app-state/dismiss-agent-plugin-notice",
+                post(
+                    |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        sent.send(body).unwrap();
+                        axum::Json(serde_json::json!({ "ok": true }))
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", &url)]);
+
+        super::dismiss("acme.zz".into());
+        let wait = std::time::Duration::from_secs(10);
+        let body = tokio::time::timeout(wait, received.recv()).await.unwrap();
+        assert_eq!(body, Some(serde_json::json!({ "plugin_id": "acme.zz" })));
+        server.abort();
+    }
+}
