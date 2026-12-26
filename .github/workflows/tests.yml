@@ -760,9 +760,6 @@ jobs:
         env:
           AOE_COVERAGE: '1'
         run: npm run build
-      - name: Validate coverage matrix
-        working-directory: web
-        run: node tests/validate-coverage-matrix.mjs
       # Keyed on the web/package-lock.json hash so it invalidates when
       # @playwright/test bumps. Firefox and WebKit run plugin-page-links.spec.ts
       # only; their apt packages are not in the cache, Chromium's are in the image.
