@@ -290,6 +290,10 @@ pub(crate) async fn recover_pending_moves(state: &Arc<AppState>) {
         })
         .collect::<Vec<_>>();
     for (id, profile) in pending {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        crate::daemon::lifecycle::startup_row();
         let lock = state.instance_lock(&id).await;
         let Ok(_guard) = lock.try_lock() else {
             continue;

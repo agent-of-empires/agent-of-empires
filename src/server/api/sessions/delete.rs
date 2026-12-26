@@ -531,6 +531,10 @@ pub(crate) async fn recover_pending_purges(state: &Arc<AppState>) {
     let _namespace = state.profile_namespace.read().await;
     let mut attempted: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        crate::daemon::lifecycle::startup_row();
         let selection = match tokio::task::spawn_blocking(move || {
             let mut attempted = attempted;
             let committed = crate::session::deletion::recover_committed_purge(&mut attempted);
@@ -626,19 +630,34 @@ pub(crate) async fn reconcile_worktree_paths(
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return failed;
     }
-    let candidates: Vec<String> = state
+    let managed: Vec<(String, String)> = state
         .instances
         .read()
         .await
         .iter()
         .filter(|row| {
-            row.worktree_info
-                .as_ref()
-                .is_some_and(|info| info.managed_by_aoe)
+            !row.is_trashed()
+                && row
+                    .worktree_info
+                    .as_ref()
+                    .is_some_and(|info| info.managed_by_aoe)
         })
-        .map(|row| row.id.clone())
+        .map(|row| (row.id.clone(), row.project_path.clone()))
         .collect();
-    for id in candidates {
+    let missing = tokio::task::spawn_blocking(move || {
+        managed
+            .into_iter()
+            .filter(|(_, path)| !std::path::Path::new(path).exists())
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    for id in missing {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        crate::daemon::lifecycle::startup_row();
         let lock = state.instance_lock(&id).await;
         let _guard = lock.lock().await;
         let profile = {
@@ -691,7 +710,7 @@ pub(crate) async fn reconcile_worktree_paths(
 /// Relocate any trashed managed worktree still sitting in the active dir into
 /// the holding area, and heal a pointer left stale by a crash between the move
 /// and its persist. Backfills rows trashed before relocation existed. Runs
-/// once on daemon startup, best-effort and per-session locked; a failure on one
+/// once per daemon, in the background, best-effort and per-session locked; a failure on one
 /// session logs and moves on. The git move is blocking, so it runs off the
 /// async runtime.
 pub(crate) async fn reconcile_trashed_worktrees(
@@ -702,19 +721,28 @@ pub(crate) async fn reconcile_trashed_worktrees(
     if state.read_only {
         return failed;
     }
-    let _namespace = state.profile_namespace.read().await;
-    if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
-        return failed;
-    }
-    let candidates: Vec<String> = state
+    let trashed: Vec<crate::session::Instance> = state
         .instances
         .read()
         .await
         .iter()
         .filter(|row| row.is_trashed())
-        .map(|row| row.id.clone())
+        .cloned()
         .collect();
+    let candidates = tokio::task::spawn_blocking(move || {
+        crate::session::trash::rows_needing_reconcile(&trashed)
+    })
+    .await
+    .unwrap_or_default();
     for id in candidates {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        // Per row: a queued profile change waits for one move at most.
+        let _namespace = state.profile_namespace.read().await;
+        if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
+            break;
+        }
         let lock = state.instance_lock(&id).await;
         let _guard = lock.lock().await;
         let profile = {
@@ -750,11 +778,11 @@ pub(crate) async fn reconcile_trashed_worktrees(
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 failed.insert(id.clone());
-                tracing::warn!(target: "http.api.sessions", session = %id, %error, "trash reconcile failed; recovery excluded");
+                tracing::warn!(target: "http.api.sessions", session = %id, %error, "trash reconcile failed");
             }
             Err(error) => {
                 failed.insert(id.clone());
-                tracing::warn!(target: "http.api.sessions", session = %id, %error, "trash reconcile join failed; recovery excluded");
+                tracing::warn!(target: "http.api.sessions", session = %id, %error, "trash reconcile join failed");
             }
         }
     }

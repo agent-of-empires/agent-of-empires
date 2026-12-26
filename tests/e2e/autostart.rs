@@ -2,11 +2,12 @@
 //! and `--no-autostart` / `AOE_NO_AUTOSTART` opt out.
 
 use std::fs;
+use std::time::Duration;
 
 use agent_of_empires::session::Instance;
 use serial_test::parallel;
 
-use crate::harness::{app_dir_in, require_tmux, TuiTestHarness};
+use crate::harness::{app_dir_in, require_tmux, wait_until, TuiTestHarness};
 
 const STARTED: &str = "Started aoe daemon (pid ";
 
@@ -45,11 +46,11 @@ fn racing_clients_start_exactly_one_daemon() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cold_profiles {
     use super::*;
-    use crate::harness::{pid_alive, wait_until};
+    use crate::harness::pid_alive;
     use agent_of_empires::session::Status;
     use fs2::FileExt;
     use std::path::Path;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     #[cfg(target_os = "linux")]
     fn has_open_lock(pid: i32, path: &Path) -> bool {
@@ -348,4 +349,135 @@ fn autostart_with_remote_in_config_requires_a_passphrase() {
         !app.join("serve.pid").exists(),
         "an empty passphrase started a daemon"
     );
+}
+
+/// A home whose Daemon runs under a stand-in for systemd: this process.
+struct Supervised {
+    h: TuiTestHarness,
+    notify_path: std::path::PathBuf,
+    notify: tokio::net::UnixDatagram,
+}
+
+impl Supervised {
+    fn new(name: &str) -> Self {
+        let mut h = TuiTestHarness::new_in_tmp(name);
+        h.stop_daemon_on_drop();
+        h.append_config("[logging]\nfile_path = \"client.log\"\nrotation = \"never\"");
+        h.set_env("AOE_LOG_LEVEL", "info");
+        let notify_path = h.home_path().join("ready.sock");
+        let notify = tokio::net::UnixDatagram::bind(&notify_path).unwrap();
+        Self {
+            h,
+            notify_path,
+            notify,
+        }
+    }
+
+    fn start(&self) -> tokio::process::Child {
+        let command = self
+            .h
+            .cli_command(&["serve", "--foreground", "--core-only"]);
+        tokio::process::Command::from(command)
+            .env("NOTIFY_SOCKET", &self.notify_path)
+            .env("MANAGERPID", std::process::id().to_string())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    /// Starts a Daemon, waits until it is ready, and stops it as systemd does.
+    async fn run_once(&self) {
+        let mut daemon = self.start();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut buf = [0; 1024];
+            loop {
+                let len = self.notify.recv(&mut buf).await.unwrap();
+                if buf[..len].starts_with(b"READY=1") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the supervised daemon never became ready");
+        terminate(&daemon);
+        assert!(daemon.wait().await.unwrap().success());
+    }
+
+    fn wait_for_log(&self, line: &str) {
+        let log = app_dir_in(self.h.home_path()).join("client.log");
+        wait_until(Duration::from_secs(20), Duration::from_millis(20), || {
+            let log = fs::read_to_string(&log).unwrap_or_default();
+            log.contains(line).then_some(()).ok_or(log)
+        });
+    }
+}
+
+fn terminate(daemon: &tokio::process::Child) {
+    let pid = nix::unistd::Pid::from_raw(daemon.id().unwrap() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+}
+
+/// Under a service manager, a Client leaves the restart to that manager.
+#[tokio::test]
+#[parallel]
+async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
+    let service = Supervised::new("autostart_supervised");
+    service.run_once().await;
+
+    // Agents run the command an error names, so it must not name one that starts a daemon.
+    for args in [
+        &["--no-autostart", "acp", "status", "no-such-session"][..],
+        &["serve", "--status"],
+        &["url"],
+    ] {
+        let advice = service.h.run_cli_err(args);
+        assert!(advice.contains("systemd runs this Daemon"), "{advice}");
+        assert!(!advice.contains("with: aoe serve"), "{advice}");
+        assert!(!advice.contains("`aoe serve"), "{advice}");
+    }
+
+    let client = service.h.spawn_cli(&["acp", "status", "no-such-session"]);
+    service.wait_for_log("waiting for the service manager");
+    let second = service.start();
+    let output = tokio::task::spawn_blocking(move || client.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(STARTED), "{stderr}");
+    assert!(!stderr.contains("could not start"), "{stderr}");
+    let pid = fs::read_to_string(app_dir_in(service.h.home_path()).join("serve.pid"))
+        .expect("replacement pid");
+    assert_eq!(pid.trim(), second.id().unwrap().to_string(), "{stderr}");
+}
+
+/// A stop must not wait until a slow start has finished.
+#[tokio::test]
+#[parallel]
+async fn a_signal_ends_a_daemon_that_is_still_starting() {
+    let service = Supervised::new("autostart_signal");
+    service.run_once().await;
+    let app = app_dir_in(service.h.home_path());
+
+    let identity = fs::File::create(app.join(".title-mutation.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&identity).unwrap();
+    let mut daemon = service.start();
+    // The second step follows the signal handlers; the lock holds the start after it.
+    let installed = format!("{} 2", daemon.id().unwrap());
+    wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+        let progress = fs::read_to_string(app.join("daemon/startup.progress")).unwrap_or_default();
+        (progress == installed).then_some(()).ok_or(progress)
+    });
+    let signals = |log: &str| log.matches("received signal, shutting down").count();
+    let log = app.join("client.log");
+    let before = signals(&fs::read_to_string(&log).unwrap());
+    terminate(&daemon);
+    wait_until(Duration::from_secs(20), Duration::from_millis(20), || {
+        let log = fs::read_to_string(&log).unwrap();
+        (signals(&log) > before).then_some(()).ok_or(log)
+    });
+    drop(identity);
+    let status = tokio::time::timeout(Duration::from_secs(60), daemon.wait()).await;
+    assert!(status.unwrap().unwrap().success());
+    service.wait_for_log("stopped by a signal before startup finished");
 }

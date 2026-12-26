@@ -1,6 +1,8 @@
 use std::fs::File;
+use std::future::Future;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -14,6 +16,86 @@ pub struct TransactionBusy;
 
 pub struct Lifetime {
     _file: File,
+}
+
+const PROGRESS_FILE: &str = "startup.progress";
+
+/// Whether [`startup_row`] reports. Off outside the startup repair, because the maintenance
+/// loop runs the same per-row work and would hide a stuck start.
+static REPORT_ROWS: AtomicBool = AtomicBool::new(false);
+
+/// Reports startup progress until dropped, so that whoever waits for this Daemon can tell a
+/// slow start from a stuck one.
+pub struct StartupProgress(());
+
+impl StartupProgress {
+    pub fn begin() -> Self {
+        report_progress();
+        Self(())
+    }
+
+    /// Call between startup steps.
+    pub fn step(&self) {
+        report_progress();
+    }
+
+    /// Runs `repair` with [`startup_row`] reporting.
+    pub async fn rows<T>(&self, repair: impl Future<Output = T>) -> T {
+        REPORT_ROWS.store(true, Ordering::Relaxed);
+        let repaired = repair.await;
+        REPORT_ROWS.store(false, Ordering::Relaxed);
+        repaired
+    }
+}
+
+impl Drop for StartupProgress {
+    fn drop(&mut self) {
+        if let Ok(path) = lock_path(PROGRESS_FILE) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Call once per row of a repair loop that startup runs.
+pub fn startup_row() {
+    if REPORT_ROWS.load(Ordering::Relaxed) {
+        report_progress();
+    }
+}
+
+fn report_progress() {
+    static STEP: AtomicU64 = AtomicU64::new(1);
+    let step = STEP.fetch_add(1, Ordering::Relaxed);
+    let written = lock_path(PROGRESS_FILE).and_then(|path| {
+        Ok(std::fs::write(
+            path,
+            format!("{} {step}", std::process::id()),
+        )?)
+    });
+    if let Err(error) = written {
+        tracing::debug!(target: "serve.lifecycle", %error, "could not report startup progress");
+    }
+}
+
+pub fn startup_progress() -> Option<String> {
+    std::fs::read_to_string(lock_path(PROGRESS_FILE).ok()?).ok()
+}
+
+/// Resolves once `progress` has not changed for `limit`.
+pub async fn stalled(limit: Duration, mut progress: impl FnMut() -> Option<String>) {
+    let mut seen = progress();
+    let mut deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let recheck = tokio::time::Instant::now() + Duration::from_secs(1);
+        tokio::time::sleep_until(deadline.min(recheck)).await;
+        let current = progress();
+        if current != seen {
+            seen = current;
+            deadline = tokio::time::Instant::now() + limit;
+        } else if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+    }
 }
 
 fn lock_path(name: &str) -> Result<std::path::PathBuf> {
@@ -79,20 +161,25 @@ impl Transaction {
 
     pub async fn acquire() -> Result<Self> {
         let file = open_lock("transaction.lock")?;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            match file.try_lock_exclusive() {
-                Ok(()) => return Ok(Self(file)),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    anyhow::ensure!(
-                        Instant::now() < deadline,
-                        "Daemon lifecycle transaction timed out"
-                    );
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+        let locked = async {
+            loop {
+                match file.try_lock_exclusive() {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => return Err(anyhow::Error::from(error)),
                 }
-                Err(error) => return Err(error.into()),
+            }
+        };
+        tokio::select! {
+            biased;
+            locked = locked => locked?,
+            () = stalled(Duration::from_secs(60), startup_progress) => {
+                anyhow::bail!("Daemon lifecycle transaction timed out")
             }
         }
+        Ok(Self(file))
     }
 
     pub fn receive() -> Result<Self> {

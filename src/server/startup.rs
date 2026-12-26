@@ -563,13 +563,72 @@ fn watch_termination_signals() -> CancellationToken {
     token
 }
 
+type RecoveryInputs = (
+    crate::session::recovery::RecoveryLock,
+    Vec<crate::session::Instance>,
+);
+
+/// Repairs the stored sessions that serving depends on. `None` once a signal ends the start.
+async fn prepare_sessions(
+    state: &Arc<AppState>,
+) -> Option<(Option<Vec<(String, String)>>, Option<RecoveryInputs>)> {
+    let next = || {
+        crate::daemon::lifecycle::startup_row();
+        (!state.shutdown.is_cancelled()).then_some(())
+    };
+    next()?;
+    // Seed structured sessions' status before workers start; quiet sessions
+    // without a usable checkpoint finish in the background, then the connect
+    // seeds warm, so the boot fold of a session is not repeated.
+    let boot_seed = seed_acp_statuses(state.clone()).await;
+    next()?;
+    crate::task_util::spawn_supervised(
+        "acp.warm_connect_seeds",
+        crate::task_util::PanicPolicy::Log,
+        {
+            let state = state.clone();
+            async move {
+                let _ = boot_seed.await;
+                super::acp_ws::warm_connect_seeds(state).await;
+            }
+        },
+    );
+    let mut pending_tool_retirements = super::pane::initial_tool_retirement_inventory(state).await;
+    let mut failed_repairs = std::collections::HashSet::new();
+    if !state.read_only {
+        if pending_tool_retirements.is_some() {
+            crate::server::api::sessions::recover_pending_purges(state).await;
+            next()?;
+            super::attach_project::recover_pending_moves(state).await;
+            next()?;
+            failed_repairs = crate::server::api::reconcile_worktree_paths(state).await;
+            next()?;
+            crate::server::api::recover_pending_terminal_handoffs(
+                state,
+                crate::server::api::HandoffRecovery::Startup,
+            )
+            .await;
+            next()?;
+            pending_tool_retirements = super::pane::initial_tool_retirement_inventory(state).await;
+        }
+        super::startup_recovery::publish_startup_identity(state).await;
+    }
+    next()?;
+    // Mark recovery before status polling can observe missing recovering panes.
+    let recovery_inputs = daemon_startup_recovery_mark(state.clone(), &failed_repairs).await;
+    next()?;
+    Some((pending_tool_retirements, recovery_inputs))
+}
+
 /// Retain lifecycle ownership until runtime publication, then release it before
 /// processing configuration mutations that need the same transaction.
 pub(crate) async fn start_server(
     config: ServerConfig<'_>,
     transaction: crate::daemon::lifecycle::Transaction,
+    progress: crate::daemon::lifecycle::StartupProgress,
 ) -> anyhow::Result<()> {
     let terminated = watch_termination_signals();
+    progress.step();
     let tunnel_deadline = tokio::time::Instant::now() + TUNNEL_STARTUP_DEADLINE;
     let ServerConfig {
         profile,
@@ -608,7 +667,8 @@ pub(crate) async fn start_server(
     // Single live `FileWatchService` per daemon. The token is the one
     // `state.shutdown.cancel()` fires, created here so the dispatcher can
     // watch it before `SessionService` exists.
-    let shutdown = CancellationToken::new();
+    // A termination signal cancels it too, so a startup loop needs only this token.
+    let shutdown = terminated.child_token();
     let file_watch = FileWatchService::new_with_shutdown(shutdown.clone()).unwrap_or_else(|e| {
         tracing::warn!(
             target: "server.file_watch",
@@ -634,7 +694,9 @@ pub(crate) async fn start_server(
     } else {
         Ok(())
     };
+    progress.step();
     let (loaded, metadata) = super::reload::load_profiles_for_reload(&file_watch);
+    progress.step();
     let metadata = metadata.and_then(|metadata| {
         ownership_repair
             .map(|()| metadata)
@@ -880,6 +942,7 @@ pub(crate) async fn start_server(
     };
 
     install_mcp_rewriter(plugin_host.clone());
+    progress.step();
 
     // Telemetry (opt-in, no-op otherwise).
     crate::telemetry::spawn_process_start(crate::telemetry::Surface::Serve);
@@ -1300,41 +1363,20 @@ pub(crate) async fn start_server(
 
     // Maintenance starts persisted ACP workers, including later CLI additions.
 
-    // Seed structured sessions' status before workers start; quiet sessions
-    // without a usable checkpoint finish in the background, then the connect
-    // seeds warm, so the boot fold of a session is not repeated.
-    let boot_seed = seed_acp_statuses(state.clone()).await;
-    crate::task_util::spawn_supervised(
-        "acp.warm_connect_seeds",
-        crate::task_util::PanicPolicy::Log,
-        {
-            let state = state.clone();
-            async move {
-                let _ = boot_seed.await;
-                super::acp_ws::warm_connect_seeds(state).await;
-            }
-        },
-    );
-    let mut pending_tool_retirements = super::pane::initial_tool_retirement_inventory(&state).await;
-    let mut failed_repairs = std::collections::HashSet::new();
-    if !state.read_only {
-        if pending_tool_retirements.is_some() {
-            crate::server::api::sessions::recover_pending_purges(&state).await;
-            failed_repairs.extend(crate::server::api::reconcile_trashed_worktrees(&state).await);
-            super::attach_project::recover_pending_moves(&state).await;
-            failed_repairs.extend(crate::server::api::reconcile_worktree_paths(&state).await);
-            crate::server::api::recover_pending_terminal_handoffs(
-                &state,
-                crate::server::api::HandoffRecovery::Startup,
-            )
-            .await;
-            pending_tool_retirements = super::pane::initial_tool_retirement_inventory(&state).await;
+    let Some((pending_tool_retirements, recovery_inputs)) =
+        progress.rows(prepare_sessions(&state)).await
+    else {
+        // No worker or listener runs yet; the tunnel and the passphrase are all there is to undo.
+        if let Some(handle) = tunnel_handle {
+            handle.shutdown().await;
         }
-        super::startup_recovery::publish_startup_identity(&state).await;
-    }
-
-    // Mark recovery before status polling can observe missing recovering panes.
-    let recovery_inputs = daemon_startup_recovery_mark(state.clone(), &failed_repairs).await;
+        state.runtime.work.drain().await;
+        if let Ok(app_dir) = crate::session::get_app_dir() {
+            remove_passphrase_file(&app_dir.join("serve.passphrase")).await;
+        }
+        tracing::info!(target: "serve.shutdown", "stopped by a signal before startup finished");
+        return Ok(());
+    };
     super::pane::seed_initial_observations(&state, pending_tool_retirements.as_deref()).await?;
     state.runtime.publish(&state).await?;
     {
@@ -1347,6 +1389,7 @@ pub(crate) async fn start_server(
             });
     }
 
+    progress.step();
     spawn_serve_snapshot_loop(state.clone()).await;
     let plugin_socket = serve_plugin_socket(&state, plugin_socket);
 
@@ -1378,6 +1421,8 @@ pub(crate) async fn start_server(
         let sweep_state = state.clone();
         let shutdown = state.shutdown.clone();
         state.runtime.work.spawn("server.trash_retention_sweep", async move {
+            // Before the first purge, which needs to know where each checkout is.
+            crate::server::api::reconcile_trashed_worktrees(&sweep_state).await;
             loop {
                 let swept_at = tokio::time::Instant::now();
                 crate::server::api::purge_expired_trash(&sweep_state).await;
@@ -1489,6 +1534,7 @@ pub(crate) async fn start_server(
     // rely solely on the 2s polling fallback. Per-profile subscribe errors
     // are still logged and skipped; polling stays canonical when a watch
     // cannot be installed.
+    progress.step();
     init_disk_watch_subscriptions(state.clone()).await;
     if let Ok(app_dir) = crate::session::get_app_dir() {
         let file_watch = state.file_watch.clone();
@@ -1562,6 +1608,7 @@ pub(crate) async fn start_server(
         // Subscribe before any worker can register, or a transition published meanwhile has no
         // forwarder to carry it.
         plugin_status::spawn_forwarder(state.clone(), host.clone());
+        progress.step();
         host.start(&crate::plugin::registry()).await;
         api::spawn_auto_start(&state);
     }
@@ -1617,10 +1664,7 @@ pub(crate) async fn start_server(
     // Both listeners drain on the same cancellation signal and deadline.
     let shutdown_state = state.clone();
     let shutdown_signal = async move {
-        tokio::select! {
-            _ = shutdown_state.shutdown.cancelled() => {}
-            _ = terminated.cancelled() => {}
-        }
+        shutdown_state.shutdown.cancelled().await;
         notify_stopping().await;
         let plugin_host = shutdown_state.plugin_host.clone();
         let sandbox_login = shutdown_state.session_service.sandbox_login.clone();
@@ -1660,6 +1704,7 @@ pub(crate) async fn start_server(
         core_only,
         "daemon ready"
     );
+    drop(progress);
     notify_ready("daemon ready").await;
     // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
     // slow first install never holds the readiness deadline. The job waits out the auto-update
@@ -2003,6 +2048,37 @@ fn record_daemon_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_does_not_wait_for_trash_maintenance() -> anyhow::Result<()> {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir()?;
+        crate::tmux::tool_retirement::initialize(&app_dir)?;
+        crate::session::purge_owners::initialize(&app_dir)?;
+        let checkout = app_dir.join("checkout");
+        std::fs::create_dir_all(checkout.join(".git"))?;
+        let mut row = crate::session::Instance::new("trashed", &checkout.to_string_lossy());
+        row.source_profile = "default".into();
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "trashed".into(),
+            main_repo_path: "/nonexistent/main".into(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        row.trash();
+        let id = row.id.clone();
+        let due = crate::session::trash::rows_needing_reconcile(std::slice::from_ref(&row));
+        assert_eq!(due, std::slice::from_ref(&id));
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let lock = state.instance_lock(&id).await;
+        let _busy = lock.lock().await;
+
+        let prepared = tokio::time::timeout(Duration::from_secs(30), prepare_sessions(&state));
+        assert!(prepared.await?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn dashboard_url_brackets_ipv6_hosts() {

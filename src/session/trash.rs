@@ -552,6 +552,17 @@ fn plan_trashed_reconcile(inst: &Instance) -> ReconcilePlan {
     plan_trashed_reconcile_cached(inst, &mut ProtectedBranchCache::default())
 }
 
+/// Ids of the trashed rows that a reconcile would change. Opens each main repo once.
+///
+/// BLOCKING: stats every row's checkout.
+pub fn rows_needing_reconcile(rows: &[Instance]) -> Vec<String> {
+    let mut cache = ProtectedBranchCache::default();
+    rows.iter()
+        .filter(|row| plan_trashed_reconcile_cached(row, &mut cache) != ReconcilePlan::Nothing)
+        .map(|row| row.id.clone())
+        .collect()
+}
+
 fn plan_trashed_reconcile_cached(
     inst: &Instance,
     cache: &mut ProtectedBranchCache,

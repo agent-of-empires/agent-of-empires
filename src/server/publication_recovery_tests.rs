@@ -58,6 +58,7 @@ async fn publication_restart_child() {
             cityhall_plugins: Vec::new(),
         },
         transaction,
+        crate::daemon::lifecycle::StartupProgress::begin(),
     )
     .await
     .unwrap();

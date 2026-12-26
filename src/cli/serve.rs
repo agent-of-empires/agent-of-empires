@@ -1483,6 +1483,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     let _serve_lock = serve_lock;
 
     let _lifetime = transaction.lifetime()?;
+    let progress = crate::daemon::lifecycle::StartupProgress::begin();
     let cityhall_plugins = apply_cityhall_bundle(args.bundle_token.take()).await?;
     // After the bundle, which can name the tmux server: the first tmux command settles it.
     clear_tmux_secrets().await;
@@ -1507,6 +1508,13 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     if let Ok(path) = pid_file_path() {
         publish_serve_pid(&path)?;
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
+    }
+    // A child that aoe detached is reparented to the manager once its launcher exits.
+    let manager = (!args.daemon_child)
+        .then(crate::process::service_manager)
+        .flatten();
+    if let Err(error) = crate::daemon::serve_files::record_service_manager(manager) {
+        tracing::warn!(target: "serve.lifecycle", %error, "could not record the service manager");
     }
 
     let result = crate::server::start_server(
@@ -1534,6 +1542,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
             cityhall_plugins,
         },
         transaction,
+        progress,
     )
     .await;
 
@@ -1675,8 +1684,44 @@ async fn fetch_cityhall_bundle(url: &str, token: &str) -> Result<String> {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Local daemon autostart is disabled; start one with `aoe serve --core-only`")]
+#[error(
+    "Local daemon autostart is disabled; {}",
+    crate::daemon::serve_files::start_advice()
+)]
 pub(crate) struct LocalAutostartDisabled;
+
+/// How long auto-start leaves a service manager to bring its Daemon back. launchd waits 10 s
+/// between two starts of a job.
+const SUPERVISED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Takes the lifecycle lock, first giving a service manager the time to replace its Daemon.
+async fn acquire_for_autostart() -> Result<crate::daemon::lifecycle::Transaction> {
+    use crate::daemon::serve_files::{manager_name, recorded_service_manager, start_advice};
+    let deadline = tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT;
+    let mut announced = false;
+    loop {
+        let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+        if daemon_status() != DaemonStatus::Absent {
+            return Ok(transaction);
+        }
+        let Some(manager) = recorded_service_manager() else {
+            return Ok(transaction);
+        };
+        // The replacement needs the lock to start.
+        drop(transaction);
+        if !std::mem::replace(&mut announced, true) {
+            tracing::info!(target: "serve.lifecycle", ?manager, "waiting for the service manager to replace its Daemon");
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the {} Daemon did not come back within {}s; {}",
+            manager_name(manager),
+            SUPERVISED_RESTART_WAIT.as_secs(),
+            start_advice()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
 
 /// `None` selects read acquisition; `Some` preserves native profile admission.
 pub(crate) async fn ensure_local_daemon(
@@ -1684,7 +1729,11 @@ pub(crate) async fn ensure_local_daemon(
     allow_start: bool,
 ) -> Result<(crate::daemon::DaemonEndpoint, Option<u32>)> {
     use clap::Parser;
-    let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+    let transaction = if allow_start {
+        acquire_for_autostart().await?
+    } else {
+        crate::daemon::lifecycle::Transaction::acquire().await?
+    };
     let existing = match daemon_status() {
         DaemonStatus::Verified(pid) => {
             if transaction.try_lifetime()?.is_some() {
@@ -2082,7 +2131,8 @@ async fn start_daemon(
     let ready = await_daemon_ready(
         pid,
         &log,
-        tokio::time::Instant::now() + readiness,
+        readiness,
+        crate::daemon::lifecycle::startup_progress,
         || Ok(child.try_wait()?),
         || {
             let owner = std::sync::Arc::clone(&owner);
@@ -2136,16 +2186,16 @@ async fn start_daemon(
     Ok(())
 }
 
-/// Propagates probe failures; deadline expiry alone leaves startup unconfirmed.
+/// Propagates probe failures; gives up only once startup makes no progress for `limit`.
 async fn await_daemon_ready<'a>(
     pid: u32,
     log: &str,
-    deadline: tokio::time::Instant,
+    limit: std::time::Duration,
+    progress: impl FnMut() -> Option<String>,
     mut exited: impl FnMut() -> Result<Option<std::process::ExitStatus>>,
     mut ready: impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>>,
 ) -> Result<()> {
-    let started = tokio::time::Instant::now();
-    let wait = tokio::time::timeout_at(deadline, async {
+    let wait = async {
         loop {
             if let Some(status) = exited()? {
                 anyhow::bail!("Daemon exited before readiness ({status}).{log}");
@@ -2158,14 +2208,15 @@ async fn await_daemon_ready<'a>(
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-    })
-    .await;
-    wait.unwrap_or_else(|_| {
-        Err(anyhow::anyhow!(
-            "Daemon startup remains unconfirmed after {}s (PID {pid}); stopping it.{log}",
-            started.elapsed().as_secs()
-        ))
-    })
+    };
+    tokio::select! {
+        biased;
+        ready = wait => ready,
+        () = crate::daemon::lifecycle::stalled(limit, progress) => Err(anyhow::anyhow!(
+            "Daemon startup made no progress for {}s (PID {pid}); stopping it.{log}",
+            limit.as_secs()
+        )),
+    }
 }
 
 /// Covers the Funnel guard's two sequential cleanup commands, each bounded by
@@ -2306,8 +2357,8 @@ async fn replay_managed_launch(
     };
     let Some(pid) = tokio::task::spawn_blocking(daemon_pid).await? else {
         bail!(
-            "No running aoe serve daemon to restart.\n\
-             Start one with: aoe serve"
+            "No running aoe serve daemon to restart.\n{}",
+            crate::daemon::serve_files::dashboard_start_advice()
         );
     };
     let transaction = migrate_managed_launch(transaction, false).await?;
@@ -2889,7 +2940,10 @@ async fn print_status() -> Result<()> {
 
 fn print_local_status() -> Result<()> {
     let Some(pid) = daemon_pid() else {
-        bail!("Daemon: not running\nStart one with: aoe serve");
+        bail!(
+            "Daemon: not running\n{}",
+            crate::daemon::serve_files::dashboard_start_advice()
+        );
     };
 
     let mode = read_serve_mode_label().unwrap_or("unknown");
@@ -3137,13 +3191,15 @@ mod tests {
         let pid = 42_424_242;
         let log_path = "/private/readiness-fixture-e7f9.log";
         let log = format!("\nLog: {log_path}");
-        let far = tokio::time::Instant::now() + std::time::Duration::from_secs(105);
+        let limit = std::time::Duration::from_secs(105);
+        let far = tokio::time::Instant::now() + limit;
         let mut polls = 0;
         let mut observed_ready = false;
         await_daemon_ready(
             pid,
             &log,
-            far,
+            limit,
+            || None,
             || Ok(None),
             || {
                 polls += 1;
@@ -3160,7 +3216,8 @@ mod tests {
         let err = await_daemon_ready(
             pid,
             &log,
-            far,
+            limit,
+            || None,
             || Ok(Some(std::process::ExitStatus::from_raw(1 << 8))),
             || panic!("readiness must not be probed after child exit"),
         )
@@ -3169,11 +3226,12 @@ mod tests {
         assert!(err.to_string().contains(log_path), "{err:#}");
         assert_eq!(tokio::time::Instant::now(), started);
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(105);
+        let deadline = tokio::time::Instant::now() + limit;
         let err = await_daemon_ready(
             pid,
             &log,
-            deadline,
+            limit,
+            || None,
             || Ok(None),
             || Box::pin(async { Ok(false) }),
         )
@@ -3183,15 +3241,30 @@ mod tests {
         assert!(err.to_string().contains(&pid.to_string()), "{err:#}");
         assert_eq!(tokio::time::Instant::now(), deadline);
 
+        // Reports that stop after 200 s move the deadline to 105 s past the last one.
+        let started = tokio::time::Instant::now();
+        await_daemon_ready(
+            pid,
+            &log,
+            limit,
+            || Some(started.elapsed().as_secs().min(200).to_string()),
+            || Ok(None),
+            || Box::pin(async { Ok(false) }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(started.elapsed().as_secs(), 305);
+
         const PROBE_FAILURE: &str = "readiness fixture failure";
         let mut probe = Some(tokio::task::spawn_blocking(|| -> bool {
             panic!("{PROBE_FAILURE}");
         }));
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(105);
+        let deadline = tokio::time::Instant::now() + limit;
         let err = await_daemon_ready(
             pid,
             &log,
-            deadline,
+            limit,
+            || None,
             || Ok(None),
             || {
                 let probe = probe.take();
