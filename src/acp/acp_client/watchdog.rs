@@ -229,8 +229,7 @@ fn debug_ms_override(var: &str) -> Option<u64> {
     }
 }
 
-/// `0` disables the watchdog; other configured values clamp up to 120s.
-pub(super) fn silent_orphan_grace(profile: Option<&str>) -> Duration {
+pub(super) fn silent_orphan_grace(profile: Option<&str>, agent_floor: Duration) -> Duration {
     if let Some(ms) = debug_ms_override("AOE_SILENT_ORPHAN_GRACE_MS") {
         return Duration::from_millis(ms);
     }
@@ -238,10 +237,15 @@ pub(super) fn silent_orphan_grace(profile: Option<&str>) -> Duration {
         Some(p) => Some(crate::session::config::profile_config::resolve_config_or_warn(p).acp),
         None => crate::session::load_config().ok().flatten().map(|c| c.acp),
     };
-    match acp.map(|acp| acp.silent_orphan_grace_secs) {
+    floored_grace(acp.map(|acp| acp.silent_orphan_grace_secs), agent_floor)
+}
+
+/// `0` disables the watchdog; other configured values clamp up to 120s and to the agent's floor.
+fn floored_grace(configured_secs: Option<u32>, floor: Duration) -> Duration {
+    match configured_secs {
         Some(0) => Duration::ZERO,
-        Some(secs) => Duration::from_secs(u64::from(secs).max(120)),
-        None => SILENT_ORPHAN_GRACE_DEFAULT,
+        Some(secs) => Duration::from_secs(u64::from(secs).max(120)).max(floor),
+        None => SILENT_ORPHAN_GRACE_DEFAULT.max(floor),
     }
 }
 
@@ -282,6 +286,7 @@ pub(super) fn classify_watchdog_notification_signals(
 mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::text_chunk;
+    use crate::acp::agent_profiles::{CLAUDE, CODEX};
     use LifecycleSignal as L;
     use OffProtocolWorkKind as K;
 
@@ -319,6 +324,8 @@ mod tests {
         Cost(bool),
         /// Whether a subagent is running from here on.
         Child(bool),
+        /// The base grace from here on.
+        Grace(Duration),
     }
     use Step::*;
 
@@ -599,31 +606,49 @@ mod tests {
                     Off(Some(K::BackgroundCommand)),
                 ],
             ),
+            // #7378
+            (
+                "agent floor holds after a tool call and yields to the fast grace",
+                vec![
+                    Grace(floored_grace(None, CODEX.silent_orphan_grace_floor)),
+                    At(0, L::Progress),
+                    Fires(194 * S, false),
+                    At(200 * S, done("edit", true, None)),
+                    Fires(394 * S, false),
+                    Fires(700 * S, true),
+                    At(800 * S, L::Progress),
+                    At(801 * S, L::TerminalUsage),
+                    Fires(819 * S, false),
+                    Fires(820 * S, true),
+                ],
+            ),
         ];
         let t0 = Instant::now();
         let wall = crate::time::Timestamp::now();
         for (name, steps) in cases {
             let mut w = SilentOrphanWatchdog::default();
             let mut child = false;
+            let mut cfg = CFG;
             for step in steps {
                 match step {
-                    At(ms, sig) => w.apply_signal(sig, t0 + Duration::from_millis(ms), wall, CFG),
+                    At(ms, sig) => w.apply_signal(sig, t0 + Duration::from_millis(ms), wall, cfg),
                     Wake(ms, secs) => w.apply_signal(
                         L::WakeupPending {
                             at: wall + crate::time::Duration::seconds(secs),
                         },
                         t0 + Duration::from_millis(ms),
                         wall,
-                        CFG,
+                        cfg,
                     ),
                     Fires(ms, want) => assert_eq!(
-                        w.should_fire(t0 + Duration::from_millis(ms), CFG, child),
+                        w.should_fire(t0 + Duration::from_millis(ms), cfg, child),
                         want,
                         "{name}: should_fire at {ms}ms"
                     ),
                     Off(want) => assert_eq!(w.off_protocol_work_seen(), want, "{name}"),
                     Cost(want) => assert_eq!(w.cost_seen(), want, "{name}"),
                     Child(active) => child = active,
+                    Grace(base_grace) => cfg.base_grace = base_grace,
                 }
             }
         }
@@ -634,6 +659,16 @@ mod tests {
             let sig = classify_lifecycle_signal(&text_chunk("Compacting...", Some("m1"))).unwrap();
             w.apply_signal(sig, t0, crate::time::Timestamp::now(), CFG);
             assert!(!w.should_fire(t0 + Duration::from_millis(120_400), CFG, false));
+        }
+    }
+
+    #[test]
+    fn agent_floor_outlasts_measured_silence_and_respects_the_setting() {
+        for (profile, silence) in [(&CLAUDE, 444), (&CODEX, 194)] {
+            let grace = |secs| floored_grace(Some(secs), profile.silent_orphan_grace_floor);
+            assert!(grace(120) > Duration::from_secs(silence));
+            assert_eq!(grace(900), Duration::from_secs(900));
+            assert_eq!(grace(0), Duration::ZERO);
         }
     }
 
