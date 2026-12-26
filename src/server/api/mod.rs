@@ -15,6 +15,7 @@ mod log_level;
 mod logs;
 mod mcp;
 mod mcp_auth;
+mod mcp_tools;
 mod mutation_guard;
 pub(crate) mod plugin_files;
 pub(crate) mod plugin_settings;
@@ -66,6 +67,7 @@ pub use mcp_auth::{
     cancel_mcp_login_attempt, complete_mcp_login, delete_mcp_login, list_mcp_logins,
     mcp_login_attempt, mcp_login_callback, start_mcp_login,
 };
+pub use mcp_tools::post_mcp_tools;
 pub use plugin_files::serve_plugin_page_file;
 pub use plugin_settings::resolve_options;
 pub use plugins::{
@@ -645,6 +647,11 @@ mod tests {
                 "put_mcp_toggle",
                 "resolve_mcp_conflict",
             ],
+        ),
+        (
+            "mcp_tools.rs",
+            include_str!("mcp_tools.rs"),
+            &["post_mcp_tools"],
         ),
         (
             "mcp_auth.rs",

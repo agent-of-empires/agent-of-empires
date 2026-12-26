@@ -68,6 +68,7 @@ impl std::fmt::Debug for LoginStarted {
 
 #[derive(Debug, Clone)]
 pub struct ProxyTarget {
+    pub server: String,
     pub login_command: String,
     pub resource: String,
 }
@@ -435,6 +436,7 @@ impl LoginManager {
             .map_err(|error| TokenError::Store(Arc::new(error)))?
             .ok_or(TokenError::NotLoggedIn)?;
         let target = ProxyTarget {
+            server: login.key.name().to_string(),
             login_command: login.key.login_command(),
             resource: login.resource.clone(),
         };

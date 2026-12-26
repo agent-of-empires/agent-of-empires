@@ -929,6 +929,44 @@ pub struct McpToggleQuery {
     pub session: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpToolQuery {
+    /// A server's toggle key, or empty for the groups of all servers.
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpSwitchState {
+    pub enabled: bool,
+    pub decided_by: McpToggleLayer,
+    /// What the queried layer itself stores.
+    pub own: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolRow {
+    pub name: String,
+    /// `None` for a stored switch of a tool the server did not list.
+    pub read_only: Option<bool>,
+    #[serde(flatten)]
+    pub state: McpSwitchState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolList {
+    pub read: McpSwitchState,
+    pub write: McpSwitchState,
+    pub tools: Vec<McpToolRow>,
+    /// Why the server's own tools are missing.
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToggleWrite {
     pub key: String,
@@ -941,6 +979,12 @@ pub struct McpToggleWrite {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Switches this tool of `key` instead of the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// Switches a tool group of `key`, or of all servers when `key` is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<crate::McpToolGroup>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

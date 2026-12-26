@@ -90,6 +90,19 @@ fn load_profile_config_via(profile: &str, read: super::ReadFile) -> Result<Profi
 pub fn load_profile_mcp_toggles(
     profile: &str,
 ) -> Result<crate::session::mcp::mcp_toggle::McpToggles> {
+    load_profile_mcp_table(profile, "toggles")
+}
+
+pub fn load_profile_mcp_tool_toggles(
+    profile: &str,
+) -> Result<crate::session::mcp::tool_policy::McpToolToggles> {
+    load_profile_mcp_table(profile, "tool_toggles")
+}
+
+fn load_profile_mcp_table<T: serde::de::DeserializeOwned + Default>(
+    profile: &str,
+    name: &str,
+) -> Result<T> {
     let path = crate::session::get_profile_dir_path(profile)?.join("config.toml");
     let result = (|| {
         let Some(content) = super::read_optional_config(&path, &super::read_file)? else {
@@ -105,7 +118,7 @@ pub fn load_profile_mcp_toggles(
         let Some(mcp) = mcp.as_table() else {
             anyhow::bail!("[mcp] in the profile config is not a table");
         };
-        match mcp.get("toggles") {
+        match mcp.get(name) {
             None => Ok(Default::default()),
             Some(toggles) => Ok(toggles.clone().try_into()?),
         }

@@ -31,6 +31,7 @@ use crate::session::mcp::mcp_overrides::{self, McpServerInput, McpWriteError};
 use crate::session::mcp::mcp_state::{self, ConflictWinner};
 use crate::session::mcp::mcp_toggle::{self, McpToggles, ToggleLayer};
 use crate::session::mcp::project_mcp::ProjectMcpServer;
+use crate::session::mcp::tool_policy::{McpToolTarget, McpToolToggles};
 
 #[derive(Debug, Deserialize)]
 pub struct AgentQuery {
@@ -498,7 +499,7 @@ pub(super) fn non_empty(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-async fn toggle_scope(
+pub(super) async fn toggle_scope(
     state: &AppState,
     query: McpToggleQuery,
 ) -> Result<ToggleScope, axum::response::Response> {
@@ -510,6 +511,7 @@ async fn toggle_scope(
             launch_cwd,
             repo_config,
             session_toggles,
+            session_tools,
             sandbox_info,
             workspace_info,
             launch_dir,
@@ -526,6 +528,7 @@ async fn toggle_scope(
                 (!inst.scratch).then(|| std::path::PathBuf::from(&inst.project_path)),
                 (!inst.scratch).then(|| inst.repo_config_path().to_path_buf()),
                 inst.mcp_toggles.clone(),
+                inst.mcp_tool_toggles.clone(),
                 inst.sandbox_info.clone().filter(|info| info.enabled),
                 inst.workspace_info.clone(),
                 std::path::PathBuf::from(&inst.project_path),
@@ -537,7 +540,8 @@ async fn toggle_scope(
                 &session_toggles,
                 profile.as_deref(),
                 project_path.as_deref(),
-            ),
+            )
+            .with_session_tools(&session_tools),
             sandbox: sandbox_info.map(|info| {
                 crate::acp::mcp_rewrite::McpSandbox::resolve(
                     &info,
@@ -597,7 +601,7 @@ async fn toggle_scope(
         .map_err(|_| internal_error())?
 }
 
-fn wire_layer(layer: ToggleLayer) -> McpToggleLayer {
+pub(super) fn wire_layer(layer: ToggleLayer) -> McpToggleLayer {
     match layer {
         ToggleLayer::Session => McpToggleLayer::Session,
         ToggleLayer::Project => McpToggleLayer::Project,
@@ -667,20 +671,10 @@ pub async fn get_mcp_toggles(
     .into_response()
 }
 
-fn set_toggle(toggles: &mut McpToggles, key: String, enabled: Option<bool>) {
-    match enabled {
-        Some(enabled) => {
-            toggles.insert(key, enabled);
-        }
-        None => {
-            toggles.remove(&key);
-        }
-    }
-}
-
 fn set_profile_toggle(
     overrides: &mut serde_json::Map<String, serde_json::Value>,
     key: String,
+    switch: Option<McpToolTarget>,
     enabled: Option<bool>,
 ) -> anyhow::Result<()> {
     let mcp = overrides
@@ -693,11 +687,20 @@ fn set_profile_toggle(
         Some(value) => serde_json::from_value(value.clone())?,
         None => McpToggles::new(),
     };
-    set_toggle(&mut toggles, key, enabled);
+    let mut tools: McpToolToggles = match section.get("tool_toggles") {
+        Some(value) => serde_json::from_value(value.clone())?,
+        None => McpToolToggles::default(),
+    };
+    mcp_toggle::set_switch(&mut toggles, &mut tools, &key, switch.as_ref(), enabled);
     if toggles.is_empty() {
         section.remove("toggles");
     } else {
         section.insert("toggles".into(), serde_json::to_value(toggles)?);
+    }
+    if tools.is_empty() {
+        section.remove("tool_toggles");
+    } else {
+        section.insert("tool_toggles".into(), serde_json::to_value(tools)?);
     }
     if section.is_empty() {
         overrides.remove("mcp");
@@ -709,6 +712,7 @@ async fn write_profile_toggle(
     state: &AppState,
     profile: String,
     key: String,
+    switch: Option<McpToolTarget>,
     enabled: Option<bool>,
 ) -> axum::response::Response {
     let namespace = state.profile_namespace.clone().read_owned().await;
@@ -716,7 +720,7 @@ async fn write_profile_toggle(
         let _namespace = namespace;
         require_listed_profile(&profile)?;
         crate::session::update_profile_config(&profile, |config| {
-            set_profile_toggle(&mut config.overrides, key, enabled)
+            set_profile_toggle(&mut config.overrides, key, switch, enabled)
         })
         .map_err(|e| {
             tracing::warn!(target: "http.api", %profile, error = %e, "profile MCP toggle write failed");
@@ -731,9 +735,21 @@ async fn write_profile_toggle(
     }
 }
 
-async fn write_global_toggle(key: String, enabled: Option<bool>) -> axum::response::Response {
+async fn write_global_toggle(
+    key: String,
+    switch: Option<McpToolTarget>,
+    enabled: Option<bool>,
+) -> axum::response::Response {
     let result = tokio::task::spawn_blocking(move || {
-        crate::session::update_config(|config| set_toggle(&mut config.mcp.toggles, key, enabled))
+        crate::session::update_config(|config| {
+            mcp_toggle::set_switch(
+                &mut config.mcp.toggles,
+                &mut config.mcp.tool_toggles,
+                &key,
+                switch.as_ref(),
+                enabled,
+            )
+        })
     })
     .await;
     match result {
@@ -789,18 +805,36 @@ pub async fn put_mcp_toggle(
         profile,
         project,
         session,
+        tool,
+        group,
     } = body;
-    if enabled.is_some() && !mcp_toggle::is_valid_key(&key) {
+    let all_servers = key.is_empty() && group.is_some();
+    if enabled.is_some() && !all_servers && !mcp_toggle::is_valid_key(&key) {
         return invalid_toggle_key(&key);
     }
+    let switch = match (tool, group) {
+        (None, None) => None,
+        (None, Some(group)) => Some(McpToolTarget::Group(group)),
+        (Some(tool), None) if mcp_toggle::is_valid_tool_name(&tool) => {
+            Some(McpToolTarget::Tool(tool))
+        }
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "give \"tool\" (a printable name) or \"group\", not both",
+            )
+        }
+    };
     let logged_key = key.clone();
+    let logged_switch = switch.clone();
     let response = match target {
-        McpToggleTarget::Global => write_global_toggle(key, enabled).await,
+        McpToggleTarget::Global => write_global_toggle(key, switch, enabled).await,
         McpToggleTarget::Profile => {
             let Some(profile) = profile else {
                 return scope_required("profile");
             };
-            write_profile_toggle(&state, profile, key, enabled).await
+            write_profile_toggle(&state, profile, key, switch, enabled).await
         }
         McpToggleTarget::Project => {
             let Some(path) = project else {
@@ -815,17 +849,18 @@ pub async fn put_mcp_toggle(
                 }
             }
             let profile = profile.unwrap_or_else(|| state.served_profile().clone());
-            super::projects::set_mcp_toggle(state.clone(), profile, path, key, enabled).await
+            super::projects::set_mcp_toggle(state.clone(), profile, path, key, switch, enabled)
+                .await
         }
         McpToggleTarget::Session => {
             let Some(id) = session else {
                 return scope_required("session");
             };
-            super::sessions::set_session_mcp_toggle(&state, id, key, enabled).await
+            super::sessions::set_session_mcp_toggle(&state, id, key, switch, enabled).await
         }
     };
     if response.status().is_success() {
-        tracing::info!(target: "http.api", key = %logged_key, layer = target.as_str(), ?enabled, "mcp toggle written");
+        tracing::info!(target: "http.api", key = %logged_key, switch = ?logged_switch, layer = target.as_str(), ?enabled, "mcp toggle written");
     }
     no_content(response)
 }
@@ -1004,6 +1039,41 @@ mod tests {
             .mcp
             .toggles
             .is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn tool_and_group_writes_reach_the_session_policy() {
+        let f = fixture().await;
+        let off = json!({"key": "", "group": "write", "enabled": false});
+        assert_eq!(
+            put(&f.app, "global", off).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let on = json!({"key": "docs", "tool": "t", "enabled": true, "session": f.session});
+        assert_eq!(
+            put(&f.app, "session", on).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let policy = crate::session::mcp::mcp_toggle::session_toggle_layers(
+            Some("default"),
+            &f.session,
+            &f.repo,
+        )
+        .layers
+        .tool_policy("docs");
+        assert!(policy.allows("t", None));
+        assert!(!policy.allows("other", None));
+        assert!(policy.allows("other", Some(true)));
+
+        for body in [
+            json!({"key": "docs", "tool": "t", "group": "read", "enabled": false}),
+            json!({"key": "", "tool": "t", "enabled": false}),
+            json!({"key": "", "enabled": false}),
+        ] {
+            let status = put(&f.app, "global", body.clone()).await.status;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
     }
 
     #[tokio::test]

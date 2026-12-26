@@ -164,6 +164,19 @@
         "enabled": "boolean",
         "toggles": {
           "docs": "boolean"
+        },
+        "tool_toggles": {
+          "all": {
+            "write": "boolean"
+          },
+          "servers": {
+            "docs": {
+              "read": "boolean",
+              "tools": {
+                "t": "boolean"
+              }
+            }
+          }
         }
       },
       "plugins": {
@@ -561,6 +574,19 @@
       ],
       "mcp_toggles": {
         "docs": "boolean"
+      },
+      "mcp_tool_toggles": {
+        "all": {
+          "write": "boolean"
+        },
+        "servers": {
+          "docs": {
+            "read": "boolean",
+            "tools": {
+              "t": "boolean"
+            }
+          }
+        }
       },
       "minted_launch": {
         "confirmed": "boolean",

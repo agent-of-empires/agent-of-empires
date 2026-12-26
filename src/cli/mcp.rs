@@ -168,11 +168,35 @@ pub struct McpRemoveArgs {
     pub name: String,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolGroupArg {
+    Read,
+    Write,
+}
+
+impl From<ToolGroupArg> for crate::daemon::McpToolGroup {
+    fn from(group: ToolGroupArg) -> Self {
+        match group {
+            ToolGroupArg::Read => Self::Read,
+            ToolGroupArg::Write => Self::Write,
+        }
+    }
+}
+
 #[derive(clap::Args, Debug)]
 pub struct McpToggleArgs {
     /// Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a
-    /// plugin-served server.
-    pub key: String,
+    /// plugin-served server. Leave out with `--group` to switch that group on all servers.
+    #[arg(required_unless_present = "group")]
+    pub key: Option<String>,
+
+    /// Switch this one tool of the server instead of the server.
+    #[arg(long, value_name = "NAME", requires = "key", conflicts_with = "group")]
+    pub tool: Option<String>,
+
+    /// Switch the server's read-only tools, or all its other tools.
+    #[arg(long, value_enum)]
+    pub group: Option<ToolGroupArg>,
 
     /// Write the layer of this registered project, given by path or name.
     #[arg(long, value_name = "PATH_OR_NAME", conflicts_with = "session")]
@@ -817,7 +841,9 @@ fn toggle_request(
     Ok((
         target,
         McpToggleWrite {
-            key: args.key,
+            key: args.key.unwrap_or_default(),
+            tool: args.tool,
+            group: args.group.map(Into::into),
             enabled,
             profile,
             project: args.project,
@@ -965,12 +991,16 @@ async fn toggle(
             Some(serde_json::to_value(&write)?),
         )
         .await
-        .map_err(|e| anyhow!("could not {verb} {} {scope}: {e}", write.key))?;
+        .map_err(|e| anyhow!("could not {verb} {} {scope}: {e}", switch_name(&write)))?;
     match enabled {
-        Some(on) => println!("{} is now {} {scope}", write.key, on_off(on)),
-        None => println!("{} now inherits {scope}", write.key),
+        Some(on) => println!("{} is now {} {scope}", switch_name(&write), on_off(on)),
+        None => println!("{} now inherits {scope}", switch_name(&write)),
     }
-    if enabled.is_some() && write.key != "aoe" && !names_a_server(&client, &write).await {
+    if enabled.is_some()
+        && !write.key.is_empty()
+        && write.key != "aoe"
+        && !names_a_server(&client, &write).await
+    {
         eprintln!(
             "warning: no switchable MCP server named \"{}\" in {}; the setting stays stored and applies if one appears",
             printable(&write.key),
@@ -978,6 +1008,19 @@ async fn toggle(
         );
     }
     Ok(())
+}
+
+fn switch_name(write: &McpToggleWrite) -> String {
+    let group = write.group.map(|group| match group {
+        crate::daemon::McpToolGroup::Read => "read",
+        crate::daemon::McpToolGroup::Write => "write",
+    });
+    match (&write.tool, group) {
+        (Some(tool), _) => format!("tool {} of {}", printable(tool), write.key),
+        (None, Some(group)) if write.key.is_empty() => format!("{group} tools of all servers"),
+        (None, Some(group)) => format!("{group} tools of {}", write.key),
+        (None, None) => write.key.clone(),
+    }
 }
 
 fn lookup_scope(write: &McpToggleWrite) -> String {
@@ -1876,6 +1919,29 @@ mod tests {
             serde_json::json!({ "key": "docs", "enabled": null, "session": "s1" })
         );
 
+        for (argv, body) in [
+            (
+                &["aoe", "mcp", "disable", "docs", "--tool", "search"][..],
+                serde_json::json!({ "key": "docs", "enabled": false, "tool": "search" }),
+            ),
+            (
+                &["aoe", "mcp", "enable", "--group", "write"],
+                serde_json::json!({ "key": "", "enabled": true, "group": "write" }),
+            ),
+        ] {
+            let (_, write) = toggle_request_from(argv).unwrap();
+            assert_eq!(serde_json::to_value(&write).unwrap(), body, "{argv:?}");
+        }
+        for argv in [
+            &["aoe", "mcp", "disable"][..],
+            &["aoe", "mcp", "disable", "--tool", "search"],
+            &[
+                "aoe", "mcp", "disable", "docs", "--tool", "a", "--group", "read",
+            ],
+        ] {
+            assert!(toggle_request_from(argv).is_err(), "{argv:?}");
+        }
+
         let (target, write) =
             toggle_request_from(&["aoe", "mcp", "enable", "plugin:acme.a/x", "-p", "work"])
                 .unwrap();
@@ -1914,7 +1980,9 @@ mod tests {
     #[test]
     fn an_environment_profile_never_selects_the_layer() {
         let args = |project: Option<&str>, session: Option<&str>| McpToggleArgs {
-            key: "docs".into(),
+            key: Some("docs".into()),
+            tool: None,
+            group: None,
             project: project.map(Into::into),
             session: session.map(Into::into),
         };

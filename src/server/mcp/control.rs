@@ -522,6 +522,7 @@ impl McpServer {
     }
 
     #[rmcp::tool(
+        annotations(read_only_hint = true),
         description = "Read a session's output. A structured session returns its transcript \
             since an event seq as text, or the raw events, with `next_since` to read on from \
             without skipping anything. A text page holds whole events up to 48 KB; one event \

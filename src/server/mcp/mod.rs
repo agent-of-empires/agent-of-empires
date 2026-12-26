@@ -28,6 +28,9 @@ use super::api::sessions::{confined_row, list_sessions_envelope, SessionFilter, 
 use super::auth::{AuthenticatedCallerSession, ScopedMcpCaller};
 use super::state::AppState;
 use crate::daemon::SessionResponse;
+use crate::plugin::mcp_serve::AOE_SERVER_KEY;
+use crate::session::mcp::mcp_toggle;
+use crate::session::mcp::tool_policy::ServerToolPolicy;
 use crate::session::SessionScope;
 
 mod control;
@@ -87,6 +90,7 @@ impl McpServer {
     }
 
     #[rmcp::tool(
+        annotations(read_only_hint = true),
         description = "List sessions, in the same shape as `GET /api/sessions`. A session \
             credential lists the sessions its `mcp.access` level reaches: at `tree` itself, its \
             descendants and its siblings (`children_of` set to its own id lists only its direct \
@@ -133,6 +137,7 @@ impl McpServer {
     }
 
     #[rmcp::tool(
+        annotations(read_only_hint = true),
         description = "`{session}`: the calling session, or null when the caller is not a session AoE launched."
     )]
     async fn whoami(
@@ -196,6 +201,10 @@ impl ServerHandler for McpServer {
         if scoped_caller_id(&context).is_some() {
             tools.retain(|tool| scope::tool_listed_to_scoped(&tool.name));
         }
+        if let Some(caller) = scoped_caller_id(&context) {
+            let policy = tool_policy(&self.state, Some(&caller), AOE_SERVER_KEY).await;
+            tools.retain(|tool| policy.allows(&tool.name, read_only_hint(tool)));
+        }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -225,6 +234,11 @@ impl ServerHandler for McpServer {
             if let Some(refusal) = self.scope_refusal(&caller, &mut request).await {
                 return Ok(refusal.into());
             }
+            let policy = tool_policy(&self.state, Some(&caller), AOE_SERVER_KEY).await;
+            let read_only = self.tool_router.get(&request.name).and_then(read_only_hint);
+            if !policy.allows(&request.name, read_only) {
+                return Ok(tool_error("tool_off", TOOL_OFF).into());
+            }
         }
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(call).await
@@ -235,6 +249,58 @@ impl ServerHandler for McpServer {
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(&[ProtocolVersion::LATEST])
     }
+}
+
+/// The `aoe` tools a Session's credential can use.
+pub(super) fn session_tools(state: Arc<AppState>) -> Vec<rmcp::model::Tool> {
+    let mut tools = McpServer::new(state).tool_router.list_all();
+    tools.retain(|tool| scope::tool_listed_to_scoped(&tool.name));
+    tools
+}
+
+pub(super) const TOOL_OFF: &str = "This tool is switched off by an MCP tool setting.";
+
+pub(super) fn read_only_hint(tool: &rmcp::model::Tool) -> Option<bool> {
+    tool.annotations.as_ref()?.read_only_hint
+}
+
+/// The tool switches in effect for server `key` in `session`, or the global ones without a
+/// session. Read per request, so a change applies to a running Session.
+pub(super) async fn tool_policy(
+    state: &AppState,
+    session: Option<&str>,
+    key: &str,
+) -> ServerToolPolicy {
+    let row = match session {
+        Some(id) => state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|inst| inst.id == id)
+            .map(|inst| {
+                (
+                    inst.source_profile.clone(),
+                    std::path::PathBuf::from(&inst.project_path),
+                )
+            }),
+        None => None,
+    };
+    let (session, key) = (session.map(str::to_string), key.to_string());
+    tokio::task::spawn_blocking(move || match (session, row) {
+        (Some(id), Some((profile, path))) => {
+            mcp_toggle::session_toggle_layers(Some(&profile), &id, &path)
+                .layers
+                .tool_policy(&key)
+        }
+        _ => mcp_toggle::global_toggle_layers().tool_policy(&key),
+    })
+    .await
+    .unwrap_or_else(|_| ServerToolPolicy {
+        read: false,
+        write: false,
+        tools: Default::default(),
+    })
 }
 
 /// The session that made this request with its session credential, if any.

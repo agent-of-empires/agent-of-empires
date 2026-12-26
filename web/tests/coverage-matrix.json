@@ -321,6 +321,7 @@
       "specs": ["tests/live/mcp-toggles.spec.ts"],
       "components": [
         "web/src/components/McpToggles.tsx",
+        "web/src/components/McpToolSwitches.tsx",
         "web/src/components/McpServers.tsx",
         "web/src/hooks/useMcpToggles.ts",
         "web/src/components/SettingsView.tsx",
@@ -328,7 +329,7 @@
         "web/src/components/sidebar/SessionActions.tsx",
         "web/src/components/sidebar/SessionRowMenu.tsx"
       ],
-      "notes": "A global server switched off with the control on its own row in the MCP servers list and switched back on for one Session persists across a reload, the row keeps its Off state, and the Session's dialog names the Session as the deciding layer."
+      "notes": "A global server switched off with the control on its own row in the MCP servers list and switched back on for one Session persists across a reload, the row keeps its Off state, and the Session's dialog names the Session as the deciding layer. Tool and group switches set in the Session dialog for a listed server persist across a reload."
     },
     {
       "id": "settings.mcp-toggles.handlers",

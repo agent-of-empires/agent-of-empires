@@ -910,6 +910,7 @@ pub(crate) async fn set_session_mcp_toggle(
     state: &Arc<AppState>,
     id: String,
     key: String,
+    switch: Option<crate::session::mcp::tool_policy::McpToolTarget>,
     enabled: Option<bool>,
 ) -> axum::response::Response {
     let unknown = || {
@@ -938,14 +939,13 @@ pub(crate) async fn set_session_mcp_toggle(
                 .iter_mut()
                 .find(|i| i.id == persist_id)
                 .ok_or_else(unknown)?;
-            match enabled {
-                Some(enabled) => {
-                    inst.mcp_toggles.insert(key, enabled);
-                }
-                None => {
-                    inst.mcp_toggles.remove(&key);
-                }
-            }
+            crate::session::mcp::mcp_toggle::set_switch(
+                &mut inst.mcp_toggles,
+                &mut inst.mcp_tool_toggles,
+                &key,
+                switch.as_ref(),
+                enabled,
+            );
             Ok(())
         },
         None,

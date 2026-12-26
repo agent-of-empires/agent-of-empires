@@ -103,6 +103,114 @@ impl OperationErrorEvidence {
 
 pub type McpToggles = BTreeMap<String, bool>;
 
+/// A tool's class, from the MCP annotation `readOnlyHint`; anything but `true` is write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum McpToolGroup {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpToolTarget {
+    Tool(String),
+    Group(McpToolGroup),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpGroupToggles {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<bool>,
+}
+
+impl McpGroupToggles {
+    pub fn get(&self, group: McpToolGroup) -> Option<bool> {
+        match group {
+            McpToolGroup::Read => self.read,
+            McpToolGroup::Write => self.write,
+        }
+    }
+
+    fn set(&mut self, group: McpToolGroup, enabled: Option<bool>) {
+        match group {
+            McpToolGroup::Read => self.read = enabled,
+            McpToolGroup::Write => self.write = enabled,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.read.is_none() && self.write.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerToolToggles {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, bool>,
+}
+
+impl McpServerToolToggles {
+    pub fn group(&self, group: McpToolGroup) -> Option<bool> {
+        match group {
+            McpToolGroup::Read => self.read,
+            McpToolGroup::Write => self.write,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.read.is_none() && self.write.is_none() && self.tools.is_empty()
+    }
+}
+
+/// One layer's tool and tool group switches; absent means inherit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolToggles {
+    /// Group switches for every server.
+    #[serde(default, skip_serializing_if = "McpGroupToggles::is_empty")]
+    pub all: McpGroupToggles,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub servers: BTreeMap<String, McpServerToolToggles>,
+}
+
+impl McpToolToggles {
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty() && self.servers.is_empty()
+    }
+
+    /// Set or clear one switch, dropping emptied entries. An empty `key` names all servers,
+    /// which have no single tools.
+    pub fn set(&mut self, key: &str, target: &McpToolTarget, enabled: Option<bool>) {
+        if key.is_empty() {
+            if let McpToolTarget::Group(group) = target {
+                self.all.set(*group, enabled);
+            }
+            return;
+        }
+        let server = self.servers.entry(key.to_string()).or_default();
+        match target {
+            McpToolTarget::Group(McpToolGroup::Read) => server.read = enabled,
+            McpToolTarget::Group(McpToolGroup::Write) => server.write = enabled,
+            McpToolTarget::Tool(name) => match enabled {
+                Some(enabled) => {
+                    server.tools.insert(name.clone(), enabled);
+                }
+                None => {
+                    server.tools.remove(name);
+                }
+            },
+        }
+        if server.is_empty() {
+            self.servers.remove(key);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuxiliaryTarget {
@@ -364,6 +472,8 @@ pub struct ProjectOverrides {
     pub plugin_settings: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_toggles: McpToggles,
+    #[serde(default, skip_serializing_if = "McpToolToggles::is_empty")]
+    pub mcp_tool_toggles: McpToolToggles,
 }
 
 impl ProjectOverrides {
@@ -375,6 +485,7 @@ impl ProjectOverrides {
             && self.mcp_access.is_inherit()
             && self.plugin_settings.is_empty()
             && self.mcp_toggles.is_empty()
+            && self.mcp_tool_toggles.is_empty()
     }
 
     /// Set (`Some`) or clear (`None`) one plugin setting, dropping emptied plugin entries.

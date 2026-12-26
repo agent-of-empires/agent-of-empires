@@ -155,6 +155,7 @@ const SUMMARY_CHARS: usize = 200;
 #[rmcp::tool_router(router = wait_router, vis = "pub(super)")]
 impl McpServer {
     #[rmcp::tool(
+        annotations(read_only_hint = true),
         description = "Block until a session's status is one of `states` or `timeout_s` passes \
             (a timeout is a normal result). Returns at once when the status already matches. \
             With `after_seq` from `send`, also returns the transcript since that prompt, and waits \
@@ -225,6 +226,7 @@ impl McpServer {
     }
 
     #[rmcp::tool(
+        annotations(read_only_hint = true),
         description = "A structured session's pending approvals, to settle with `approve`. \
             Always empty for a terminal session."
     )]

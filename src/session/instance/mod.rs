@@ -1158,6 +1158,11 @@ pub struct Instance {
 
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::session::mcp::tool_policy::McpToolToggles::is_empty"
+    )]
+    pub mcp_tool_toggles: crate::session::mcp::tool_policy::McpToolToggles,
 
     /// External work-queue dispatcher completion callback: an HTTP POST
     /// fires here when this session transitions to Idle, Waiting, or Error.

@@ -7,8 +7,10 @@ use axum::http::header::{ACCEPT, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use reqwest::Url;
+use serde_json::{json, Value};
 
 use super::auth::AuthenticatedOauthCaller;
+use super::mcp::{tool_policy, TOOL_OFF};
 use super::mcp_auth::TokenError;
 use super::state::AppState;
 use crate::acp::mcp_oauth_inject::forwards_server_header;
@@ -64,7 +66,7 @@ pub(super) async fn proxy_endpoint(
             "The MCP request is too large for the aoe proxy.",
         );
     };
-    let upstream = Upstream {
+    let mut upstream = Upstream {
         id,
         url,
         method: parts.method,
@@ -77,6 +79,17 @@ pub(super) async fn proxy_endpoint(
         Ok(token) => token,
         Err(error) => return token_refusal(&error, command),
     };
+    if let Some(refused) = switched_off(
+        &state,
+        &caller.session,
+        &target.server,
+        &mut upstream,
+        &token,
+    )
+    .await
+    {
+        return refused;
+    }
     let response = match upstream.send(&token).await {
         Ok(response) => response,
         Err(refused) => return refused,
@@ -100,6 +113,155 @@ pub(super) async fn proxy_endpoint(
         Err(refused) => return refused,
     };
     relay(response)
+}
+
+/// Pages searched for a tool's read-only hint before giving up and refusing the call.
+const LIST_PAGES: usize = 20;
+const LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
+const UNCLASSIFIED: &str = "A read or write tool switch applies, and the server's tool list could not be read to tell which this tool is.";
+
+/// The answer to a `tools/call` of a switched-off tool. `tools/list` is filtered in front of the
+/// agent, this holds the call itself back.
+async fn switched_off(
+    state: &AppState,
+    session: &str,
+    server: &str,
+    upstream: &mut Upstream<'_>,
+    token: &str,
+) -> Option<Response> {
+    if upstream.method != Method::POST {
+        return None;
+    }
+    let policy = tool_policy(state, Some(session), server).await;
+    if policy.unrestricted() || !has_switches(state, session, server).await {
+        return None;
+    }
+    let Ok(message @ Value::Object(_)) = serde_json::from_slice(&upstream.body) else {
+        return Some(refusal(
+            StatusCode::BAD_REQUEST,
+            "The aoe proxy takes one JSON-RPC message per request while tools are switched off.",
+        ));
+    };
+    // The upstream gets what was checked, not bytes it could read differently.
+    upstream.body = serde_json::to_vec(&message).ok()?.into();
+    if message["method"] != "tools/call" {
+        return None;
+    }
+    let tool = message["params"]["name"].as_str().unwrap_or_default();
+    let (allowed, why) = match policy.settled(tool) {
+        Some(settled) => (settled, TOOL_OFF),
+        None => match listed_hint(upstream, token, tool, &message["params"]["_meta"]).await {
+            Some(read_only) => (policy.allows(tool, read_only), TOOL_OFF),
+            None => (false, UNCLASSIFIED),
+        },
+    };
+    (!allowed).then(|| {
+        axum::Json(json!({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": {
+                "resultType": "complete",
+                "isError": true,
+                "content": [{"type": "text", "text": why}],
+            },
+        }))
+        .into_response()
+    })
+}
+
+/// Only `mcp.json` servers have switches, as at launch.
+async fn has_switches(state: &AppState, session: &str, server: &str) -> bool {
+    let profile = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|inst| inst.id == session)
+        .map(|inst| inst.source_profile.clone());
+    let server = server.to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::session::mcp::mcp_model::owned_server_names(profile.as_deref()).contains(&server)
+    })
+    .await
+    .unwrap_or(true)
+}
+
+/// The upstream server's read-only hint for `tool`: `None` when it cannot be found.
+async fn listed_hint(
+    upstream: &Upstream<'_>,
+    token: &str,
+    tool: &str,
+    meta: &Value,
+) -> Option<Option<bool>> {
+    let mut headers = upstream.headers.clone();
+    headers.remove("mcp-name");
+    if headers.contains_key("mcp-method") {
+        headers.insert("mcp-method", HeaderValue::from_static("tools/list"));
+    }
+    let mut cursor = Value::Null;
+    for _ in 0..LIST_PAGES {
+        let mut params = serde_json::Map::new();
+        if !meta.is_null() {
+            params.insert("_meta".into(), meta.clone());
+        }
+        if !cursor.is_null() {
+            params.insert("cursor".into(), cursor);
+        }
+        let list = Upstream {
+            id: upstream.id,
+            url: upstream.url.clone(),
+            method: Method::POST,
+            headers: headers.clone(),
+            body: serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": "aoe-tool-filter",
+                "method": "tools/list",
+                "params": params,
+            }))
+            .ok()?
+            .into(),
+        };
+        let response = list.send(token).await.ok()?;
+        let text = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, capped_text(response))
+            .await
+            .ok()??;
+        let result = list_result(&text)?;
+        if let Some(found) = result["tools"]
+            .as_array()?
+            .iter()
+            .find(|t| t["name"] == tool)
+        {
+            return Some(found["annotations"]["readOnlyHint"].as_bool());
+        }
+        cursor = result["nextCursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    None
+}
+
+async fn capped_text(mut response: reqwest::Response) -> Option<String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > LIST_MAX_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).ok()
+}
+
+/// The `result` of a `tools/list` answer, sent as plain JSON or as an event stream.
+fn list_result(text: &str) -> Option<Value> {
+    std::iter::once(text)
+        .chain(text.lines().filter_map(|line| line.strip_prefix("data:")))
+        .filter_map(|body| serde_json::from_str::<Value>(body.trim()).ok())
+        .find(|message| message["id"] == "aoe-tool-filter")
+        .and_then(|mut message| match message["result"].take() {
+            Value::Null => None,
+            result => Some(result),
+        })
 }
 
 const SAFE_TO_REPLAY: &[&str] = &[
@@ -278,6 +440,18 @@ fn token_refusal(error: &TokenError, command: Option<&str>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_list_is_read_from_json_and_from_an_event_stream() {
+        let answer = r#"{"jsonrpc":"2.0","id":"aoe-tool-filter","result":{"tools":[]}}"#;
+        let stream = format!("event: message\ndata: {answer}\n\n");
+        for text in [answer, &stream] {
+            assert_eq!(
+                super::list_result(text),
+                Some(serde_json::json!({"tools": []}))
+            );
+        }
+    }
 
     #[test]
     fn only_a_401_that_cannot_have_run_the_call_is_replayed() {

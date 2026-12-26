@@ -67,7 +67,7 @@ impl OAuthLogins {
         self.keyed_as.insert(name.to_string(), provenance);
     }
 
-    fn login_for(
+    pub(crate) fn login_for(
         &self,
         server: &ResolvedMcpServer,
         provenance: &McpProvenance,
