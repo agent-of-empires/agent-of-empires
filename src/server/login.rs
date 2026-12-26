@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{ConnectInfo, FromRequest, State};
@@ -103,13 +103,13 @@ const ELEVATION_LOCKOUT: Duration = Duration::from_secs(15 * 60);
 /// Manages passphrase verification and login session lifecycle.
 pub struct LoginManager {
     passphrase_hash: Option<String>,
-    sessions: RwLock<HashMap<String, LoginSession>>,
+    sessions: Arc<RwLock<HashMap<String, LoginSession>>>,
     /// Keyed by the SHA-256 of the ticket value; never persisted.
     page_tickets: RwLock<HashMap<[u8; 32], PageTicket>>,
     pub(super) device_codes: DeviceCodes,
     /// Path to the on-disk session store, when persistence is enabled and an app dir is
     /// available.
-    sessions_path: Option<PathBuf>,
+    sessions_path: Option<Arc<Mutex<PathBuf>>>,
 }
 
 /// Argon2 hash of a passphrase with a fresh random salt.
@@ -136,7 +136,7 @@ impl LoginManager {
     pub fn new(passphrase: Option<&str>) -> Self {
         Self {
             passphrase_hash: passphrase.map(hash_passphrase),
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Arc::default(),
             page_tickets: RwLock::new(HashMap::new()),
             device_codes: DeviceCodes::default(),
             sessions_path: None,
@@ -173,10 +173,10 @@ impl LoginManager {
 
         Self {
             passphrase_hash,
-            sessions: RwLock::new(sessions),
+            sessions: Arc::new(RwLock::new(sessions)),
             page_tickets: RwLock::new(HashMap::new()),
             device_codes: DeviceCodes::default(),
-            sessions_path: Some(sessions_path),
+            sessions_path: Some(Arc::new(Mutex::new(sessions_path))),
         }
     }
 
@@ -239,7 +239,8 @@ impl LoginManager {
     }
 
     /// Signs in the browser that claimed `code`, once it is allowed. The code and the session change
-    /// under one lock, so neither knows of a login that the other does not.
+    /// under one lock, so neither knows of a login that the other does not. The caller announces and
+    /// persists a first one; nothing here awaits after the change, so a dropped request can't skip it.
     pub(super) async fn sign_in_device(
         &self,
         code: &str,
@@ -247,21 +248,14 @@ impl LoginManager {
         ip: std::net::IpAddr,
         user_agent: &str,
     ) -> Collect {
-        let answer = {
-            let mut sessions = self.sessions.write().await;
-            let answer = self
-                .device_codes
-                .collect(code, binding_secret_bytes, Instant::now());
-            let Collect::SignedIn { login, first } = &answer else {
-                return answer;
-            };
-            if *first {
-                let session = LoginSession::new(binding_secret_bytes, &ip.to_string(), user_agent);
-                self.add_session(&mut sessions, login, session);
-            }
-            answer
-        };
-        self.persist().await;
+        let mut sessions = self.sessions.write().await;
+        let answer = self
+            .device_codes
+            .collect(code, binding_secret_bytes, Instant::now());
+        if let Collect::SignedIn { login, first: true } = &answer {
+            let session = LoginSession::new(binding_secret_bytes, &ip.to_string(), user_agent);
+            self.add_session(&mut sessions, login, session);
+        }
         answer
     }
 
@@ -563,17 +557,22 @@ impl LoginManager {
     }
 
     /// Persist the current sessions to disk when persistence is enabled.
-    async fn persist(&self) -> bool {
+    pub(super) async fn persist(&self) -> bool {
         let Some(path) = self.sessions_path.clone() else {
             return true;
         };
-        let snapshot = {
-            let sessions = self.sessions.read().await;
-            build_persisted(&self.passphrase_hash, &sessions)
-        };
-        tokio::task::spawn_blocking(move || write_sessions(&path, &snapshot))
-            .await
-            .unwrap_or(false)
+        let (passphrase_hash, sessions) = (self.passphrase_hash.clone(), self.sessions.clone());
+        tokio::task::spawn_blocking(move || {
+            // Before the sessions are read, so an older list never lands on a newer one.
+            let path = path.lock().unwrap_or_else(PoisonError::into_inner);
+            let snapshot = {
+                let sessions = sessions.blocking_read();
+                build_persisted(&passphrase_hash, &sessions)
+            };
+            write_sessions(&path, &snapshot)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Spawn periodic cleanup (piggybacks on the rate limiter's interval).
@@ -837,7 +836,8 @@ pub(super) async fn issue_session(
         .login_manager
         .create_session(binding_bytes, &client_ip.to_string(), user_agent)
         .await;
-    signed_in_response(state, &session_id, user_agent)
+    announce_login(state, user_agent);
+    login_response(state, &session_id)
 }
 
 /// Display-only, for the connected-devices label and the new-login push.
@@ -848,18 +848,16 @@ pub(super) fn user_agent(headers: &axum::http::HeaderMap) -> &str {
         .unwrap_or("unknown")
 }
 
-/// The answer that signs a browser in as `session_id`, and the push that tells the others.
-pub(super) fn signed_in_response(
-    state: &Arc<AppState>,
-    session_id: &str,
-    user_agent: &str,
-) -> axum::response::Response {
-    // Fire-and-forget push to every existing subscriber.
-    let (state_for_push, user_agent) = (state.clone(), user_agent.to_string());
+/// Fire-and-forget push to every existing subscriber.
+pub(super) fn announce_login(state: &Arc<AppState>, user_agent: &str) {
+    let (state, user_agent) = (state.clone(), user_agent.to_string());
     tokio::spawn(async move {
-        trigger_new_login_push(&state_for_push, &user_agent).await;
+        trigger_new_login_push(&state, &user_agent).await;
     });
+}
 
+/// The answer that signs a browser in as `session_id`.
+pub(super) fn login_response(state: &AppState, session_id: &str) -> axum::response::Response {
     let cookie = build_login_cookie(session_id, state.behind_tunnel);
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
     response.headers_mut().insert(
@@ -1433,6 +1431,7 @@ mod tests {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
+    use futures_util::FutureExt as _;
     use std::net::IpAddr;
 
     fn binding(byte: u8) -> Vec<u8> {
@@ -1793,6 +1792,22 @@ mod tests {
         }
         assert!(!insecure.contains("Secure"));
         assert!(build_login_cookie("abc123", true).contains("Secure"));
+    }
+
+    #[tokio::test]
+    async fn a_write_that_waited_saves_the_sessions_as_they_are_by_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = LoginManager::with_persistence(Some("example passphrase"), dir.path());
+        let id = session(&mgr, &binding(1)).await;
+        let mut write = Box::pin(mgr.elevate_session(&id));
+        {
+            let _file = mgr.sessions_path.as_ref().unwrap().lock().unwrap();
+            assert!(write.as_mut().now_or_never().is_none(), "waits its turn");
+            mgr.sessions.try_write().unwrap().remove(&id);
+        }
+        assert!(write.await);
+        let restarted = LoginManager::with_persistence(Some("example passphrase"), dir.path());
+        assert!(!restarted.session_live(&id).await);
     }
 
     /// #1235: a session survives a restart, but only while the passphrase that minted
