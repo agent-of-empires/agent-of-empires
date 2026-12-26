@@ -132,6 +132,52 @@ pub(super) fn load_items(
     Ok(items)
 }
 
+pub(crate) fn table_has_state(
+    conn: &Connection,
+    table: &str,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {table}
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3)"
+        ),
+        params![profile, provider_id, item_id],
+        |row| row.get(0),
+    )
+}
+
+/// The live occurrence of `id`: its criterion and trigger hash, when the
+/// stored item is still published under the provider's current spec.
+pub fn live_occurrence(
+    conn: &Connection,
+    profile: &str,
+    provider: &Provider,
+    id: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT item_json FROM suggestion_items
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND spec_hash = ?4",
+            params![profile, provider.id, id, spec_hash(&provider.spec)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    let Ok(item) = serde_json::from_str::<Suggestion>(&stored) else {
+        return Ok(None);
+    };
+    let overrides = overrides(conn, profile, &provider.id)?;
+    if item.stale || !effective_enabled(&provider.spec, &overrides, &item.criterion) {
+        return Ok(None);
+    }
+    Ok(Some((item.criterion.clone(), trigger_hash(&item))))
+}
+
 pub(crate) fn find_item(
     conn: &Connection,
     profile: &str,
