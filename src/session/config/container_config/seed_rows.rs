@@ -187,10 +187,18 @@ impl Claims {
         self.paths.contains_key(path) || self.directory_over(path).is_some()
     }
 
+    /// The declared rewrites of files these claims copy, spelled as copied. No
+    /// other declaration changes the store.
+    fn applied_rewrites(&self) -> impl Iterator<Item = (&PathBuf, &BTreeSet<String>)> {
+        self.rewrites.iter().filter(|(file, _)| {
+            let mut copied = self.paths.values();
+            copied.any(|(name, _)| file.starts_with(name))
+        })
+    }
+
     fn rewrites_within(&self, path: &Path) -> bool {
-        self.rewrites
-            .keys()
-            .any(|file| fold(&file.to_string_lossy()).starts_with(path))
+        self.applied_rewrites()
+            .any(|(file, _)| fold(&file.to_string_lossy()).starts_with(path))
     }
 
     fn difference(&self, other: &Self) -> Option<Difference> {
@@ -229,7 +237,7 @@ impl Claims {
                 theirs,
             });
         }
-        self.rewrites.iter().find_map(|(path, keys)| {
+        self.applied_rewrites().find_map(|(path, keys)| {
             let theirs = match other.rewrites.get(path) {
                 Some(theirs) if theirs == keys => return None,
                 Some(_) => "rewrites home paths under other keys",
@@ -600,14 +608,12 @@ mod tests {
     #[serial_test::serial]
     fn a_path_two_roles_seed_differently_is_refused_before_any_copy() {
         const ANTIGRAVITY: &str = ".gemini/antigravity-cli";
+        const HOME_SEED: &str =
+            "home_seed_files = [{ name = \".claude.json\", seed = \"claude_onboarding\" }]";
         let claude = |lists: &str| ("claude", ".claude", format!("{lists}\n{NO_REWRITE}"));
-        let rewrite = |file: &str| {
-            let lists =
-                format!("rewrite_home_paths = {{ files = [\"{file}\"], keys = [\"p\"] }}\n");
-            ("antigravity", ANTIGRAVITY, lists)
-        };
         let plugins = "copy_dirs = [\"plugins\"]\n";
-        let (tool, dir, rewritten) = rewrite("plugins/known.json");
+        let rewritten =
+            "rewrite_home_paths = { files = [\"plugins/known.json\"], keys = [\"p\"] }\n";
         for ((tool, dir, lists), other, path) in [
             // preserve_files, copy_dirs, a file inside a copied directory
             (
@@ -627,7 +633,7 @@ mod tests {
             ),
             // rewrite_home_paths inside a directory the other role copies
             (
-                (tool, dir, format!("{plugins}{rewritten}")),
+                ("antigravity", ANTIGRAVITY, format!("{plugins}{rewritten}")),
                 "antigravity",
                 "plugins/known.json",
             ),
@@ -653,13 +659,9 @@ mod tests {
                 "plugins/a.json",
             ),
             (claude("copy_dirs = [\"skills\"]"), "hermes", "skills"),
-            // the shared credential and home seeds
-            (
-                rewrite(".credentials.json"),
-                "antigravity",
-                ".credentials.json",
-            ),
-            (rewrite(".claude.json"), "antigravity", ".claude.json"),
+            // Claude's credential and home seed, which Qwen's configuration names
+            (claude(HOME_SEED), "qwen", ".credentials.json"),
+            (claude(HOME_SEED), "qwen", ".claude.json"),
             // a file only the configuration names
             (
                 claude("copy_files = [\"CLAUDE.md\"]\nfollow_imports_in = [\"CLAUDE.md\"]"),
@@ -674,14 +676,16 @@ mod tests {
             take_over(tool, dir, &lists);
             if tool == "antigravity" {
                 // Leaves Claude's rows agreeing with every other list.
-                let home_seed = "{ name = \".claude.json\", seed = \"claude_onboarding\" }";
-                let (tool, dir, lists) =
-                    claude(&format!("{plugins}home_seed_files = [{home_seed}]"));
+                let (tool, dir, lists) = claude(plugins);
                 take_over(tool, dir, &lists);
             }
+            let settings = format!(r#"{{"context":{{"fileName":"{path}"}}}}"#);
             let files = [
                 ("CLAUDE.md", "@antigravity-oauth-token"),
                 ("antigravity-oauth-token", "secret"),
+                (".credentials.json", "secret"),
+                (".claude.json", "{}"),
+                ("settings.json", settings.as_str()),
             ];
             let (host, mut config) = share(&home, other, &files);
             let error = launch(&home, other, &config).expect_err(path);
@@ -739,6 +743,61 @@ mod tests {
         take_over("claude", ".claude", &preserved);
         refresh("v3");
         assert_eq!(read("settings.json"), "v2");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_rewrite_is_compared_only_where_its_role_copies_the_file() {
+        const KNOWN: &str = "plugins/known_marketplaces.json";
+        // Claude's lists, which inherit the bundled rewrite of files under
+        // `plugins`; bundled Antigravity copies that directory.
+        for (lists, refused) in [
+            ("", false),
+            ("copy_dirs = [\"Plugins\"]\n", false),
+            ("copy_dirs = [\"plugins\"]\n", true),
+        ] {
+            for tool in ["claude", "antigravity"] {
+                let temporary = tempfile::tempdir().unwrap();
+                let _reload = crate::plugin::ReloadRegistryOnDrop;
+                let _environment =
+                    crate::session::test_support::isolate_app_dir_at(temporary.path());
+                let home = dirs::home_dir().unwrap();
+                take_over("claude", ".claude", lists);
+                let known = format!(r#"{{"installLocation":"{}/x"}}"#, home.display());
+                let (_, config) = share(&home, "antigravity", &[(KNOWN, known.as_str())]);
+                let launched = launch(&home, tool, &config);
+                assert_eq!(launched.is_err(), refused, "{lists}{tool}: {launched:?}");
+                match launched {
+                    Ok(store) => {
+                        let kept = std::fs::read_to_string(store.join(KNOWN)).unwrap();
+                        assert_eq!(kept, known);
+                    }
+                    Err(error) => assert!(error.is::<SeedConflict>(), "{error:#}"),
+                }
+            }
+        }
+    }
+
+    /// Only the check of configured resources sees that Claude copies the file.
+    #[test]
+    fn a_rewrite_of_a_file_only_its_configuration_names_is_compared() {
+        let row = |tool: &str| {
+            let mut rows = agent_config_mounts().iter();
+            rows.find(|row| row.tool_name == tool).unwrap().clone()
+        };
+        let mut antigravity = row("antigravity");
+        antigravity.preserve_files.push("hooks.json".into());
+        for (file, refused) in [("hooks.json", true), ("other.json", false)] {
+            let mut claude = row("claude");
+            claude.rewrite_home_paths.as_mut().unwrap().files = vec![file.into()];
+            let seeds = SeedRows {
+                rows: vec![claude.clone(), antigravity.clone()],
+                ..SeedRows::default()
+            };
+            let admitted =
+                seeds.admit_resource(&claude, Path::new("hooks.json"), SeedKind::Resource);
+            assert_eq!(admitted.is_err(), refused, "{admitted:?}");
+        }
     }
 
     #[test]
