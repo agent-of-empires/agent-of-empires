@@ -1120,7 +1120,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
         );
     }
     if view.effective.is_empty() {
-        out.push_str("  (no servers forwarded)\n");
+        out.push_str("  (no servers found)\n");
     }
     for s in &view.effective {
         let r = s.redacted();
