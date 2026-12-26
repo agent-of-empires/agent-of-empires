@@ -2478,6 +2478,13 @@ async function queueWrite<T>(
   return "unconfirmed";
 }
 
+/** Every answer the Daemon gives to an enqueue has an id; any other body says nothing about the queue. */
+async function enqueueReceipt<T extends { id: string }>(response: Response): Promise<T> {
+  const receipt = (await response.json()) as T | null;
+  if (typeof receipt?.id !== "string") throw new TypeError("not an enqueue receipt");
+  return receipt;
+}
+
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
  *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
@@ -2509,7 +2516,7 @@ export async function enqueueServerPrompt(
   return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
     sessionId,
     request,
-    (response) => (response.status === 200 ? response.json() : undefined),
+    (response) => (response.status === 200 ? enqueueReceipt(response) : undefined),
   );
 }
 
@@ -2523,7 +2530,11 @@ export async function listServerQueue(sessionId: string): Promise<ServerQueuedPr
   return Array.isArray(rows) ? rows : null;
 }
 
-/** Replace a queued prompt's text (PATCH /queue/{id}). */
+const isQueuedPromptGone = async (response: Response) =>
+  response.status === 404 && (await response.text()) === "queued prompt not found";
+
+/** Replace a queued prompt's text (PATCH /queue/{id}). "saved" and "gone" are the Daemon's own answers; a proxy can
+ *  give the same status class. */
 export async function editServerQueuedPrompt(
   sessionId: string,
   promptId: string,
@@ -2531,9 +2542,11 @@ export async function editServerQueuedPrompt(
 ): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
   try {
     const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
-    if (response.ok) return "saved";
-    if (response.status === 409) return { conflict: (await response.text()).slice(0, 200) };
-    return response.status === 404 ? "gone" : "failed";
+    if (response.status === 204) return "saved";
+    // The Daemon's reason is plain text; a proxy's page is not one to show.
+    if (response.status === 409 && response.headers.get("Content-Type")?.startsWith("text/plain"))
+      return { conflict: (await response.text()).slice(0, 200) };
+    return (await isQueuedPromptGone(response)) ? "gone" : "failed";
   } catch {
     return "failed";
   }
@@ -2560,7 +2573,7 @@ export async function removeServerQueuedPrompt(
   try {
     const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE", signal });
     if (response.status === 204) return "removed";
-    if (response.status === 404 && (await response.text()) === "queued prompt not found") return "gone";
+    if (await isQueuedPromptGone(response)) return "gone";
     if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
       return "withdrawn";
     }

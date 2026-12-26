@@ -303,7 +303,7 @@ const requestCases: RequestCase[] = [
   [
     "PATCH /api/sessions/s1/queue/q1",
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
-    { body: { text: "edited" }, result: "saved" },
+    { body: { text: "edited" }, respond: new Response(null, { status: 204 }), result: "saved" },
   ],
   [
     "DELETE /api/sessions/a%2Fb/queue/c%20d",
@@ -1058,6 +1058,30 @@ it("callPluginWorker gives up on a reply whose body stalls, later than any decla
   } finally {
     timeout.mockRestore();
   }
+});
+
+describe("queue answers that are not the Daemon's", () => {
+  const page = (status: number) =>
+    new Response("<!doctype html>", { status, headers: { "Content-Type": "text/html" } });
+
+  it.each([
+    ["the Daemon's 404", new Response("queued prompt not found", { status: 404 }), "gone"],
+    ["a bare 404", new Response(null, { status: 404 }), "failed"],
+    ["a proxy's 404", page(404), "failed"],
+    ["a proxy's 409", page(409), "failed"],
+    ["a sign-in page", page(200), "failed"],
+  ])("an edit answered by %s", async (_, response, answer) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.editServerQueuedPrompt("s1", "q1", "edited")).toBe(answer);
+  });
+
+  it.each([
+    ["null", json(null)],
+    ["an empty object", json({})],
+  ])("an enqueue answered by %s is unconfirmed", async (_, response) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.enqueueServerPrompt("s1", { id: "q1", text: "hi" })).toBe("unconfirmed");
+  });
 });
 
 describe("removeServerQueuedPrompt", () => {
