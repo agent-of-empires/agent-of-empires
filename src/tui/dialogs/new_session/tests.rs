@@ -203,13 +203,13 @@ fn an_open_confirm_ignores_a_paste_into_the_path_it_asks_about() {
 
 #[test]
 fn a_narrow_terminal_shows_the_whole_question_and_answers_where_they_are_clicked() {
-    for (create_dir, host_fork, question_end) in [
-        (Some(false), None, "Create?"),
-        (None, Some(false), "the host?"),
-    ] {
+    for (create_dir, host_fork, question_end) in
+        [(Some(false), None, "Create?"), (None, Some(false), "host?")]
+    {
         for (width, label, submits) in [
             (48, "[N]o", false),
             (48, "[y]es", true),
+            (44, "[N]o", false),
             (40, "[N]o", false),
             (40, "[y]es", true),
             (30, "[N]o", false),
