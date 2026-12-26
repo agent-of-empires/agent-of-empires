@@ -410,6 +410,9 @@ struct RootTransition {
     published: Option<Identity>,
     #[serde(default)]
     carried_tools: BTreeSet<String>,
+    /// What the stage's seeding copied, for the certificate.
+    #[serde(default)]
+    seeded: container_config::SeededFiles,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +447,7 @@ pub(crate) struct ContentSeed<'a> {
     stopped_original: bool,
     resumes: &'a [ResumeCandidate],
     container_workdir: &'a str,
+    seeded: container_config::SeedRecorder,
 }
 
 impl<'a> ContentSeed<'a> {
@@ -458,6 +462,9 @@ impl<'a> ContentSeed<'a> {
     }
     pub(crate) fn container_workdir(&self) -> &str {
         self.container_workdir
+    }
+    pub(crate) fn seeded(&self) -> &container_config::SeedRecorder {
+        &self.seeded
     }
 }
 
@@ -674,6 +681,10 @@ struct RootCertificate {
     root: ContentRoot,
     identity: Identity,
     transaction: String,
+    /// What seeding copied into the root. A certificate written before this was
+    /// recorded has none, and refuses nothing.
+    #[serde(default)]
+    seeded: container_config::SeededFiles,
 }
 
 fn certificate_path(app: &Path, instance: &str, root: &Path) -> Result<PathBuf> {
@@ -696,6 +707,27 @@ fn owned_root(app: &Path, instance: &str, path: &Path) -> Result<Option<RootCert
         return Ok(None);
     }
     Ok(Some(certificate))
+}
+
+/// Add what seeding copied into `store` to its certificate. The caller holds the
+/// transition lock.
+pub(crate) fn record_seeded(
+    app: &Path,
+    store: &Path,
+    copied: &container_config::SeededFiles,
+) -> Result<()> {
+    let instance = store.file_name().and_then(|name| name.to_str());
+    let instance = instance.context("sandbox path has no instance id")?;
+    let path = canonical_expected_path(store)?;
+    let Some(mut certificate) = owned_root(app, instance, &path)? else {
+        return Ok(());
+    };
+    let known = |(file, by): (&PathBuf, _)| certificate.seeded.get(file) == Some(by);
+    if copied.iter().all(known) {
+        return Ok(());
+    }
+    certificate.seeded.extend(copied.clone());
+    write_receipt(&certificate_path(app, instance, &path)?, &certificate)
 }
 
 /// Prove ownership of the pinned directory, independently of role readiness.
@@ -761,6 +793,7 @@ pub(crate) fn certify_test_content(
         },
         identity: identity(&path)?.context("test fixture has no directory")?,
         transaction: uuid::Uuid::new_v4().to_string(),
+        seeded: BTreeMap::new(),
     };
     write_receipt(&certificate_path(app, instance, &path)?, &certificate)
 }
@@ -793,7 +826,10 @@ fn certify_receipt(app: &Path, receipt: &Receipt) -> Result<()> {
     }
     for part in &receipt.roots {
         let mut root = part.root.clone();
+        let mut seeded = part.seeded.clone();
         if let Some(previous) = owned_root(app, &receipt.instance, &root.path)? {
+            // A refresh since the stage was published copied later.
+            seeded.extend(previous.seeded);
             root.roles.extend(previous.root.roles);
             root.roles.sort();
             root.roles.dedup();
@@ -809,6 +845,7 @@ fn certify_receipt(app: &Path, receipt: &Receipt) -> Result<()> {
                     .clone()
                     .context("committed root has no identity")?,
                 transaction: receipt.transaction.clone(),
+                seeded,
             },
         )?;
     }
@@ -1469,6 +1506,7 @@ fn new_receipt(app: &Path, row: &Value, tool: &str, roots: &[ContentRoot]) -> Re
             staged: owned.clone(),
             published: owned,
             carried_tools: BTreeSet::new(),
+            seeded: BTreeMap::new(),
         });
     }
     Ok(Receipt {
@@ -1617,12 +1655,14 @@ fn stage_parts(
             seeds.push(None);
             continue;
         }
-        let certified = owned_root(app, &receipt.instance, &part.root.path)?
-            .map(|certificate| certificate.root.roles);
+        let certificate = owned_root(app, &receipt.instance, &part.root.path)?;
+        let certified = certificate
+            .as_ref()
+            .map(|certificate| (&certificate.root.roles[..], &certificate.seeded));
         seeds.push(Some(container_config::SeedRows::resolve(
             &part.root,
             &declarations,
-            certified.as_deref(),
+            certified,
             home,
             &config.session,
         )?));
@@ -1651,13 +1691,21 @@ fn stage_parts(
                 .roles
                 .retain(|role| !certificate.root.roles.contains(role));
             if !missing.roles.is_empty() {
-                container_config::extend_owned_content(
+                let seeded = container_config::SeedRecorder::default();
+                let extended = container_config::extend_owned_content(
                     seeds.as_ref(),
                     &missing,
                     home,
                     &config.session,
                     workspace,
-                )?;
+                    &seeded,
+                );
+                {
+                    // Also after a failure, which may have copied some files.
+                    let _transition = crate::session::acquire_storage_flock(app, layout::LOCK)?;
+                    record_seeded(app, &part.root.path, &seeded.borrow())?;
+                }
+                extended?;
                 if identity(&part.root.path)?.as_ref() != Some(published) {
                     bail!("owned native content changed during role preparation");
                 }
@@ -1685,10 +1733,12 @@ fn stage_parts(
             stopped_original: part.original.is_some(),
             resumes: &resumes,
             container_workdir: &container_workdir,
+            seeded: container_config::SeedRecorder::default(),
         };
         let (staged, carried_tools) = container_config::retry_source_change(|| {
             // Only this transaction owns the stage. Never clear a published root.
             anchor.remove_staged_dir(leaf)?;
+            capability.seeded.borrow_mut().clear();
             let stage = anchor.create_child(leaf)?;
             let carried = container_config::seed_content_stage(
                 seeds.as_ref(),
@@ -1704,6 +1754,7 @@ fn stage_parts(
         })?;
         part.staged = staged;
         part.carried_tools = carried_tools;
+        part.seeded = capability.seeded.take();
     }
     Ok(())
 }
@@ -3652,6 +3703,7 @@ mod tests {
                     staged: None,
                     published: None,
                     carried_tools: BTreeSet::new(),
+                    seeded: BTreeMap::new(),
                 })
                 .collect(),
             phase: Phase::Committed,
@@ -6077,7 +6129,10 @@ mod tests {
         publish_receipt(&mut receipt, &path).unwrap();
         receipt.phase = Phase::Committed;
         write_receipt(&path, &receipt).unwrap();
-        certify_receipt(&app, &receipt).unwrap();
+        // A replay certifies from the journal.
+        certify_receipt(&app, &read_receipt(&path).unwrap().unwrap()).unwrap();
+        let certificate = owned_root(&app, &instance.id, root).unwrap().unwrap();
+        assert!(certificate.seeded.contains_key(Path::new("config.toml")));
         archive_receipt(&path, &receipt).unwrap();
         assert!(roots_ready(&app, &instance.id, "codex", &roots).unwrap());
         assert_eq!(identity(&recovery).unwrap(), original);
