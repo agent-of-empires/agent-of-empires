@@ -3,6 +3,9 @@
 use super::*;
 use crate::server::session_service::TerminalPromptBlocker;
 
+const AGENT_BLOCKED: &str = "The agent has a dialog open. Your message was kept as a draft. \
+    Dismiss the dialog in the terminal, then resend your message.";
+
 /// Why a send is refused when native interaction ends before delivery.
 pub(super) const NATIVE_UNAVAILABLE: &str = "Native interaction is unavailable.";
 /// Why a send is refused when its row is gone before delivery.
@@ -37,7 +40,7 @@ pub(super) fn permission_response_tokens<'a>(
     }
 }
 
-/// Resolve once so the input checks and keys address the same pane.
+/// Check the target pane once. Waiting for readiness would freeze the TUI.
 fn deliver_to_live_pane(
     inst: &crate::session::Instance,
     tmux: &crate::tmux::Session,
@@ -65,8 +68,8 @@ fn deliver_to_live_pane(
         } else {
             let capture = tmux.try_capture_pane_in(pane, 0).map_err(failed)?;
             let screen = crate::tmux::utils::strip_ansi(&capture);
-            if let Some(blocker) = TerminalPromptBlocker::declared(&markers, &screen) {
-                return Err(blocker.to_string());
+            if TerminalPromptBlocker::declared(&markers, &screen).is_some() {
+                return Err(AGENT_BLOCKED.to_string());
             }
             inst.input_line_of(&capture)
         };
@@ -615,7 +618,7 @@ mod deliver_to_live_pane_tests {
         let identity = crate::tmux::test_helpers::observe_test_agent(session.name(), &pane);
         let error =
             deliver_to_live_pane(&inst, &tmux, true, "tui-check", 0, Some(&identity)).unwrap_err();
-        assert_eq!(error, TerminalPromptBlocker::DeclaredBlock.to_string());
+        assert_eq!(error, AGENT_BLOCKED);
         let input = crate::tmux::InputPane::Resolved(&pane);
         input.send_literal("dismiss\n").unwrap();
         wait_for("blocked", "missing answer", || pane_shows(&pane, "dismiss"));
