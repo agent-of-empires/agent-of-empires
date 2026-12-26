@@ -7,8 +7,8 @@ use super::detect::{
 };
 use super::utils::strip_ansi;
 
-/// Whether a native definition actually reads the pane. Hook-only, native-only
-/// and retired definitions report no pane-derived status.
+/// Whether a native definition actually reads the pane. Hook-only and native-only
+/// definitions report no pane-derived status.
 pub(crate) fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool {
     agent.pane_detection == crate::agents::PaneDetection::Manifest
 }
@@ -3946,6 +3946,28 @@ esc to cancel                    Gemini 3.1 Pro \u{b7} low";
             ),
         ] {
             assert_eq!(detect_agy(&screen), want, "{screen}");
+        }
+    }
+
+    #[test]
+    fn antigravity_pane_with_no_plugin_launch_owner_keeps_its_native_detector() {
+        let mut instance = crate::session::Instance::new("antigravity-pane", "/tmp");
+        instance.tool = "antigravity".into();
+        assert!(instance.launch_declaration.is_none());
+        for (pane, expected) in [
+            ("run command? (y/n)", Status::Waiting),
+            ("processing request\nesc to interrupt", Status::Running),
+        ] {
+            assert_eq!(
+                detect_status_from_content_for(&instance, "", pane, "antigravity"),
+                expected,
+                "{pane}"
+            );
+            assert_eq!(
+                detect_status_from_content_in("", pane, "antigravity"),
+                expected,
+                "{pane}"
+            );
         }
     }
 }

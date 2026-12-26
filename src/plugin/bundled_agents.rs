@@ -3,8 +3,8 @@
 //! Only an active, approved declaration can supersede these defaults. Launch
 //! stays host-side so disabling a plugin leaves a launchable command; status
 //! does not. Without a declaration, the OMP fallback reads no pane-derived
-//! status, while the Claude fallback reads pane status through
-//! `detect_claude_status`.
+//! status, while the Claude and Antigravity fallbacks read pane status through
+//! their native detectors.
 
 use std::sync::LazyLock;
 
@@ -82,6 +82,7 @@ static ANTIGRAVITY: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .definition(&ANTIGRAVITY_MANIFEST.agent_integrations[0], false)
         .expect("bundled Antigravity fallback must declare a command");
     definition.detect_status = crate::tmux::status_detection::detect_antigravity_status;
+    definition.pane_detection = crate::agents::PaneDetection::Manifest;
     definition
 });
 
