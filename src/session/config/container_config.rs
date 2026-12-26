@@ -3940,8 +3940,21 @@ fn home_seed_mountable(
         .is_some_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_nlink == 1))
 }
 
-/// Build a sandboxed container config with the selected profile's overrides.
-/// An empty profile uses the configured default.
+/// What a config build may touch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigPass {
+    /// Refuse what no store decides, touching none: the store may still have to
+    /// move, which removes the container it is mounted in.
+    Check,
+    Build,
+}
+
+/// Build a sandboxed container config with the selected profile's overrides;
+/// `None` when `pass` only checks. An empty profile uses the configured default.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the check and the build take one set of inputs"
+)]
 pub(crate) fn build_container_config(
     project_path_str: &str,
     sandbox_info: &SandboxInfo,
@@ -3950,7 +3963,8 @@ pub(crate) fn build_container_config(
     instance_id: &str,
     workspace_info: Option<&crate::session::WorkspaceInfo>,
     launch_config: &crate::session::LaunchConfig,
-) -> Result<ContainerConfig> {
+    pass: ConfigPass,
+) -> Result<Option<ContainerConfig>> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?;
     crate::session::validate_instance_id(instance_id).map_err(|e| {
         anyhow::anyhow!("refusing to build sandbox config for unsafe AOE_INSTANCE_ID: {e}")
@@ -4018,6 +4032,39 @@ pub(crate) fn build_container_config(
 
     let sandbox_config = launch_config.sandbox();
 
+    // Resolve volume_ignores into concrete container mount paths. Literal entries
+    // mount unconditionally at every workspace base (the path need not exist yet,
+    // since the anonymous/named volume shadows it once created). Glob entries are
+    // expanded against the host filesystem now (#2045): a point-in-time snapshot,
+    // since Docker needs concrete mount paths when the container starts.
+    let mut resolved_ignore_paths: Vec<String> = Vec::new();
+    for ignore in &sandbox_config.volume_ignores {
+        // Repo TOML is only type-checked; an entry like `../..:/host` would
+        // otherwise become a host bind mount.
+        if let Err(reason) = crate::session::validate_volume_ignore_format(ignore) {
+            tracing::warn!(
+                target: "session.profile",
+                "Ignoring sandbox.volume_ignores entry {ignore:?}: {reason}"
+            );
+            continue;
+        }
+        if has_glob_metachars(ignore) {
+            resolved_ignore_paths.extend(expand_glob_ignore(ignore, &glob_roots));
+        } else {
+            for base_path in &volume_ignore_bases {
+                resolved_ignore_paths.push(format!("{}/{}", base_path, ignore));
+            }
+        }
+    }
+
+    // A ':' (from the project path) would make `-v` read the mask as a bind spec.
+    if let Some(path) = resolved_ignore_paths.iter().find(|p| p.contains(':')) {
+        anyhow::bail!(
+            "Cannot mask {path}: a ':' in the path would be read as a bind-mount spec. \
+             Rename the directory or remove the entry from sandbox.volume_ignores"
+        );
+    }
+
     let mut environment = collect_environment(sandbox_config, sandbox_info);
     // Pin the home used to place agent hooks. Container images may declare a
     // different ENV HOME, so absence is not proof that `/root` is effective.
@@ -4053,6 +4100,10 @@ pub(crate) fn build_container_config(
                 value: codex_home,
             });
         }
+    }
+
+    if pass == ConfigPass::Check {
+        return Ok(None);
     }
 
     // Bind-mount the session's managed artifact dir and point the agent at it
@@ -4566,39 +4617,6 @@ pub(crate) fn build_container_config(
         }
     }
 
-    // Resolve volume_ignores into concrete container mount paths. Literal entries
-    // mount unconditionally at every workspace base (the path need not exist yet,
-    // since the anonymous/named volume shadows it once created). Glob entries are
-    // expanded against the host filesystem now (#2045): a point-in-time snapshot,
-    // since Docker needs concrete mount paths when the container starts.
-    let mut resolved_ignore_paths: Vec<String> = Vec::new();
-    for ignore in &sandbox_config.volume_ignores {
-        // Repo TOML is only type-checked; an entry like `../..:/host` would
-        // otherwise become a host bind mount.
-        if let Err(reason) = crate::session::validate_volume_ignore_format(ignore) {
-            tracing::warn!(
-                target: "session.profile",
-                "Ignoring sandbox.volume_ignores entry {ignore:?}: {reason}"
-            );
-            continue;
-        }
-        if has_glob_metachars(ignore) {
-            resolved_ignore_paths.extend(expand_glob_ignore(ignore, &glob_roots));
-        } else {
-            for base_path in &volume_ignore_bases {
-                resolved_ignore_paths.push(format!("{}/{}", base_path, ignore));
-            }
-        }
-    }
-
-    // A ':' (from the project path) would make `-v` read the mask as a bind spec.
-    if let Some(path) = resolved_ignore_paths.iter().find(|p| p.contains(':')) {
-        anyhow::bail!(
-            "Cannot mask {path}: a ':' in the path would be read as a bind-mount spec. \
-             Rename the directory or remove the entry from sandbox.volume_ignores"
-        );
-    }
-
     // Drop duplicates (a glob can match the same dir under overlapping bases) and
     // filter conflicts with extra_volumes, which take precedence over
     // volume_ignores. Conflicts: exact match, ignore is a parent of an extra, or
@@ -4678,7 +4696,7 @@ pub(crate) fn build_container_config(
                 });
     }
 
-    Ok(ContainerConfig {
+    Ok(Some(ContainerConfig {
         working_dir: workspace_path,
         volumes: deduped,
         anonymous_volumes,
@@ -4718,7 +4736,7 @@ pub(crate) fn build_container_config(
             security_opt: sandbox_config.security_opt.clone(),
             extra_run_args: sandbox_config.extra_run_args.clone(),
         },
-    })
+    }))
 }
 
 /// Normalize the configured `sandbox.network` into the value passed to
@@ -4801,7 +4819,9 @@ mod tests {
             instance_id,
             workspace_info,
             &launch_config,
+            ConfigPass::Build,
         )
+        .map(Option::unwrap)
     }
 
     struct IsolatedHome {
