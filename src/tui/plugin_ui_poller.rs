@@ -4,7 +4,7 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use crate::acp::client::{DiscoveryError, HttpClient, HttpError, ManagerError};
-use crate::plugin::ui_state::UiSnapshot;
+use crate::plugin::ui_state::{TerminalPage, UiSnapshot};
 use crate::tui::worker::Worker;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
@@ -85,13 +85,7 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
             return PluginUiUpdate::failed();
         }
     };
-    let fetched = async {
-        let mut snapshot = client.plugin_ui_state().await?;
-        let terminal = client.home_terminal_page().await?;
-        snapshot.terminal_pages.extend(terminal);
-        Ok::<_, HttpError>(snapshot)
-    };
-    match fetched.await {
+    match fetch_snapshot(&client).await {
         Ok(snapshot) => PluginUiUpdate::snapshot(snapshot),
         Err(HttpError::Unauthorized) => {
             tracing::debug!(
@@ -105,6 +99,21 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
             PluginUiUpdate::failed()
         }
     }
+}
+
+/// The plugins' snapshot with the home terminal's row. A Daemon that can't list its shells still
+/// offers one, so that row stays and the plugins' answer counts.
+async fn fetch_snapshot(client: &HttpClient) -> Result<UiSnapshot, HttpError> {
+    let mut snapshot = client.plugin_ui_state().await?;
+    let terminal = match client.home_terminal_page().await {
+        Err(error) if !matches!(error, HttpError::Unauthorized) => {
+            tracing::debug!(target: "tui.plugin_ui", error = %error, "home terminal check failed");
+            Some(TerminalPage::home_terminal(None))
+        }
+        answer => answer?,
+    };
+    snapshot.terminal_pages.extend(terminal);
+    Ok(snapshot)
 }
 
 struct PluginUiPoller {
@@ -219,7 +228,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Instant;
 
-    use super::{PluginUiPoller, PluginUiState, PluginUiUpdate};
+    use super::{fetch_snapshot, HttpClient, PluginUiPoller, PluginUiState, PluginUiUpdate};
+    use crate::daemon::{DaemonEndpoint, Source};
     use crate::plugin::ui_state::{UiEntry, UiSnapshot};
     use crate::tui::worker::Worker;
     use aoe_plugin_api::UiSlot;
@@ -255,6 +265,35 @@ mod tests {
             pending: true,
             stopped: false,
             last_refresh: Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_terminal_check_keeps_the_plugin_answer_unless_the_login_was_refused() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        let plugins = snapshot("fresh", 1);
+        for (status, kept) in [
+            (StatusCode::INTERNAL_SERVER_ERROR, true),
+            (StatusCode::UNAUTHORIZED, false),
+        ] {
+            let answer = plugins.clone();
+            let app = Router::new()
+                .route("/api/plugins/ui-state", get(|| async move { Json(answer) }))
+                .route(
+                    "/api/home-terminal",
+                    get(move || async move { (status, Json(())) }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let client = HttpClient::new(DaemonEndpoint::new(base, None, Source::Env)).unwrap();
+            let fetched = fetch_snapshot(&client).await;
+            server.abort();
+            assert_eq!(fetched.is_ok(), kept);
+            if let Ok(fetched) = fetched {
+                assert_eq!(fetched.entries, plugins.entries);
+                assert!(fetched.terminal_pages[0].is_home_terminal());
+            }
         }
     }
 

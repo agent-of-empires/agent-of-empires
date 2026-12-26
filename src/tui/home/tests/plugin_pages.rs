@@ -110,7 +110,17 @@ async fn the_home_terminal_opens_above_the_plugin_rows() {
         matches!(&env.view.flat_items[0], Item::PluginPage { page, .. } if page.is_home_terminal())
     );
 
+    // The first session arrives while the shell opens, then while it takes keys.
+    let first_session_arrives = |view: &mut HomeView| {
+        view.flat_items = view.plugin_page_rows();
+        view.refresh_projection_presentation();
+        assert!(view.flat_items.len() > view.plugin_page_rows().len());
+        assert!(view
+            .plugin_page_at_cursor()
+            .is_some_and(|page| page.is_home_terminal()));
+    };
     env.view.open_home_terminal();
+    first_session_arrives(&mut env.view);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while env.view.take_plugin_page().is_none() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -118,6 +128,7 @@ async fn the_home_terminal_opens_above_the_plugin_rows() {
     })
     .await
     .unwrap();
+    first_session_arrives(&mut env.view);
     let live = env.view.live_send.as_ref().unwrap();
     assert_eq!((&live.session_id, &*live.tmux_name), (&None, pane.name()));
     server.abort();
