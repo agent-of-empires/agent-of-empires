@@ -73,6 +73,21 @@ describe("useLastSessionRestore", () => {
     await waitFor(() => expect(result.current.location.pathname).toBe(pathname));
   });
 
+  it.each([
+    ["nothing", null],
+    ["a deleted session", "gone"],
+  ])("a launch that stored %s stays on the dashboard when another window opens a session", async (_, saved) => {
+    stubStandalone(true);
+    if (saved) localStorage.setItem(LAST_SESSION_KEY, saved);
+    const { result, rerender } = setup("/");
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBeNull();
+
+    localStorage.setItem(LAST_SESSION_KEY, "s1");
+    rerender(params({ sessions: [{ id: "s1" }] }));
+    expect(result.current.location.pathname).toBe("/");
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBe("s1");
+  });
+
   it("resolves a stored id that is absent from the list through the trash before dropping it", async () => {
     stubStandalone(true);
     localStorage.setItem(LAST_SESSION_KEY, "trashed");

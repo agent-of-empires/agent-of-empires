@@ -56,14 +56,19 @@ export function useLastSessionRestore(params: {
   useEffect(() => {
     /* eslint-disable react-you-might-not-need-an-effect/no-event-handler */
     if (!launching.current || !isStandalone()) return;
+    // Nothing to restore ends the launch: a session another window stores later must not open here.
+    const settle = () => {
+      launching.current = false;
+      safeRemoveItem(LAST_SESSION_KEY);
+    };
     const saved = safeGetItem(LAST_SESSION_KEY);
-    if (!saved) return;
+    if (!saved) return settle();
     if (saved.startsWith(PLUGIN_PAGE_PREFIX)) {
       if (pluginPages === null) return;
       if (isListedPage(pluginPages, saved)) {
         navigate(saved, { replace: true });
       } else {
-        safeRemoveItem(LAST_SESSION_KEY);
+        settle();
       }
       return;
     }
@@ -76,7 +81,7 @@ export function useLastSessionRestore(params: {
       // Kept while the trash lookup is pending or failing; the rows landing re-run this effect.
       loadTrash();
     } else {
-      safeRemoveItem(LAST_SESSION_KEY);
+      settle();
     }
   }, [
     location.key,
