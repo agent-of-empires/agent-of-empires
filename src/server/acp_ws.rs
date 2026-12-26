@@ -261,7 +261,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
             changed = runtime_snapshots.changed() => {
                 if changed.is_err() { break; }
                 if !send_native_state(
-                    &state, &mut socket, &session_id, last_applied_seq, &reduced, &mut cold, true,
+                    &state, socket, &session_id, last_applied_seq, &reduced, &mut cold, true,
                 ).await {
                     break;
                 }
@@ -5586,9 +5586,10 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
         let text = "x".repeat(1 << 20);
+        let metadata = EventMetadata::history();
         for seq in 1..=EVENTS {
             let event = crate::acp::state::test_support::prompt(&text);
-            store.record("s-1", seq, &event).unwrap();
+            store.record("s-1", seq, &event, &metadata).unwrap();
         }
         let state = state_with_store(store);
         let logins = state.login_manager.clone();
