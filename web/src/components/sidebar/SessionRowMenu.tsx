@@ -34,6 +34,7 @@ import { MENU_ITEM } from "../../lib/surfaces";
 import type { BulkTriageBuckets } from "../../lib/sidebarBulk";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { sessionRecordLinks } from "../../lib/pluginUi";
+import type { Surface } from "../../lib/sessionSurface";
 import { pluginLinkProps } from "../plugin/slotPayload";
 import { MenuChoiceRow, MenuHeading, MenuItem, MenuSeparator } from "../ContextMenu";
 import { SNOOZE_PRESETS } from "./format";
@@ -198,6 +199,8 @@ export function SingleRowMenuItems({
   readOnly,
   unreadEnabled,
   actions: a,
+  offerFor,
+  deviceLocalFor,
   extraItems,
   onClose,
   menuRef,
@@ -206,6 +209,8 @@ export function SingleRowMenuItems({
   readOnly?: boolean;
   unreadEnabled: boolean;
   actions: SingleRowActions;
+  offerFor: (session: SessionResponse) => Surface;
+  deviceLocalFor: (session: SessionResponse) => boolean | undefined;
   /** Plugin-contributed items, placed above Move to Trash…. */
   extraItems?: React.ReactNode;
   /** Closes the menu after a link item is picked. */
@@ -242,13 +247,14 @@ export function SingleRowMenuItems({
     action: SessionAction,
     props: Omit<TargetedItemProps, "targets" | "open" | "onToggle" | "onRun">,
     run: ((sessionId: string) => void) | undefined = write ? a[action] : undefined,
+    targets: SessionResponse[] = t[action],
   ) =>
     run &&
-    t[action].length > 0 && (
+    targets.length > 0 && (
       <TargetedItem
         key={action}
         {...props}
-        targets={t[action]}
+        targets={targets}
         open={pickerOpen === action}
         onToggle={() => setPickerOpen((o) => (o === action ? null : action))}
         onRun={run}
@@ -457,13 +463,24 @@ export function SingleRowMenuItems({
         [
           item("stop", { label: "Stop", testId: "sidebar-context-menu-stop", glyph: icon(CircleStop) }),
           item("start", { label: "Start", testId: "sidebar-context-menu-start", glyph: icon(Play) }),
-          item("switchView", {
-            label: "Switch view",
-            singleLabel: (s) => (s.view === "structured" ? "Switch to terminal" : "Switch to structured view"),
-            targetDetail: (s) => `${s.status}, to ${s.view === "structured" ? "terminal" : "structured"}`,
-            testId: "sidebar-context-menu-switch-view",
-            glyph: icon(SquareTerminal),
-          }),
+          item(
+            "switchView",
+            {
+              label: "Switch view",
+              singleLabel: (s) => {
+                const structured = offerFor(s) === "structured";
+                if (deviceLocalFor(s)) {
+                  return structured ? "Show structured view on this device" : "Show terminal on this device";
+                }
+                return structured ? "Switch to structured view…" : "Switch to terminal…";
+              },
+              targetDetail: (s) => `${s.status}, ${deviceLocalFor(s) ? "on this device" : "for everyone"}`,
+              testId: "sidebar-context-menu-switch-view",
+              glyph: icon(SquareTerminal),
+            },
+            write ? a.switchView : undefined,
+            model.actionTargets.switchView,
+          ),
         ],
         [
           item("fork", { label: "Fork session", testId: "sidebar-context-menu-fork", glyph: icon(GitFork) }),

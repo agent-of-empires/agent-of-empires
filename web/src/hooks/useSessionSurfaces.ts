@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+
+import { useLatestReader } from "./useLatestRef";
 
 import { fetchSessionSurfaces, type SessionSurfaces } from "../lib/api";
 import {
@@ -18,9 +20,9 @@ import {
   type SurfaceRead,
 } from "../lib/sessionSurface";
 import {
-  SURFACE_PREFERENCE_KEY,
   preferenceFor,
   readSurfacePreference,
+  subscribeSurfacePreference,
   writeSurfacePreference,
 } from "../lib/surfacePreference";
 import type { SessionResponse } from "../lib/types";
@@ -64,6 +66,41 @@ function pluginKey(entries: readonly { plugin_id: string }[]): string {
   return [...new Set(entries.map((entry) => entry.plugin_id))].sort().join("\u0000");
 }
 
+type SurfaceRecoveryListener = (identity: string, document: SessionSurfaces, capability: string) => void;
+const surfaceRecoveryListeners = new Set<SurfaceRecoveryListener>();
+
+export function surfaceCapabilityRevision(
+  entries: readonly { plugin_id: string }[],
+  generation: number,
+  registryRevision: number,
+  configRevision: number,
+): string {
+  return `${pluginKey(entries)}\u0000${generation}\u0000${registryRevision}\u0000${configRevision}`;
+}
+
+/** Reads the current surface capability revision without re-rendering callers that only compare it later. */
+export function useSurfaceCapabilityReader(): () => string {
+  const entries = usePluginUiEntries();
+  const generation = usePluginUiGeneration();
+  const registryRevision = usePluginUiRegistryRevision();
+  const configRevision = usePluginUiConfigRevision();
+  const revision = surfaceCapabilityRevision(entries, generation, registryRevision, configRevision);
+  return useLatestReader(revision);
+}
+
+export function sessionSurfaceIdentity(session: SessionResponse | null): string | null {
+  return session === null
+    ? null
+    : [session.id, session.view ?? "", session.tool ?? "", session.agent_profile?.v ?? ""].join("\u0000");
+}
+
+/** Hands a switch read to any mounted renderer holding that Session at the same capabilities. */
+export function publishSessionSurfaces(session: SessionResponse, document: SessionSurfaces, capability: string): void {
+  const identity = sessionSurfaceIdentity(session);
+  if (identity === null) return;
+  for (const listener of surfaceRecoveryListeners) listener(identity, document, capability);
+}
+
 /**
  * One Session's surface document. The identity is the Session, its runtime and its agent, so
  * a poll that changes only the status cannot re-read and a read for another Session says
@@ -77,13 +114,10 @@ export function useSessionSurfaces(session: SessionResponse | null): SessionSurf
   const generation = usePluginUiGeneration();
   const registryRevision = usePluginUiRegistryRevision();
   const configRevision = usePluginUiConfigRevision();
-  const identity =
-    session === null
-      ? null
-      : [session.id, session.view ?? "", session.tool ?? "", session.agent_profile?.v ?? ""].join("\u0000");
+  const identity = sessionSurfaceIdentity(session);
   const expectedRuntime: SessionSurfaces["runtime"] =
     session !== null && sessionRuntime(session) === "structured" ? "worker" : "pane";
-  const trigger = `${pluginKey(plugins)}\u0000${generation}\u0000${registryRevision}\u0000${configRevision}`;
+  const trigger = surfaceCapabilityRevision(plugins, generation, registryRevision, configRevision);
   const id = session?.id ?? null;
   const [cursor, setCursor] = useState<ReadCursor>({
     identity,
@@ -125,6 +159,18 @@ export function useSessionSurfaces(session: SessionResponse | null): SessionSurf
       if (retry !== undefined) clearTimeout(retry);
     };
   }, [id, identity, expectedRuntime, trigger, cursor]);
+  useEffect(() => {
+    const listener: SurfaceRecoveryListener = (recoveredIdentity, document, capability) => {
+      if (recoveredIdentity !== identity || document.runtime !== expectedRuntime || capability !== trigger) {
+        return;
+      }
+      setState({ identity, capability: trigger, read: "ready", document });
+    };
+    surfaceRecoveryListeners.add(listener);
+    return () => {
+      surfaceRecoveryListeners.delete(listener);
+    };
+  }, [identity, expectedRuntime, trigger]);
   // A lost connection is the usual cause of a failed read, so ask again when it returns
   // rather than leaving the panel on the runtime's surface until the next navigation.
   useEffect(() => {
@@ -145,21 +191,8 @@ export function useSessionSurfaces(session: SessionResponse | null): SessionSurf
 
 /** This device's default surface and the setter that persists it for this device alone. */
 export function useSurfacePreference(): [SurfacePreference, (next: SurfacePreference) => void] {
-  const [preference, setPreference] = useState<SurfacePreference>(readSurfacePreference);
-  const update = useCallback((next: SurfacePreference) => {
-    writeSurfacePreference(next);
-    setPreference(next);
-  }, []);
-  // The default covers every Session in this browser, so another tab's choice reaches this
-  // one without a reload. Storage events fire only in the tabs that did not write.
-  useEffect(() => {
-    const sync = (event: StorageEvent) => {
-      if (event.key !== null && event.key !== SURFACE_PREFERENCE_KEY) return;
-      setPreference(readSurfacePreference());
-    };
-    window.addEventListener("storage", sync);
-    return () => window.removeEventListener("storage", sync);
-  }, []);
+  const preference = useSyncExternalStore(subscribeSurfacePreference, readSurfacePreference, readSurfacePreference);
+  const update = useCallback((next: SurfacePreference) => writeSurfacePreference(next), []);
   return [preference, update];
 }
 
@@ -172,11 +205,15 @@ export interface DeviceSurface {
   canChoose: boolean;
   /** Whether this Session's surface document has answered. */
   read: SurfaceRead;
+  /** The Session's surface document, when its runtime matches this row. */
+  document: SessionSurfaces | null;
   /** The pane Sessions this device has drawn as cards, for the stack's keep-alive. */
   cardSessions: ReadonlySet<string>;
   /** The remembered panes a tap can predict cards for: those confirmed at the current capability revision. */
   predictedCards: ReadonlySet<string>;
   choose: (surface: Surface) => void;
+  /** Persist this device's default surface, for any Session the dashboard switches. */
+  setPreference: (preference: SurfacePreference) => void;
 }
 
 /** The surface this device draws for a Session, and the way to choose another. */
@@ -262,8 +299,10 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
     preference,
     canChoose,
     read,
+    document,
     cardSessions: drawnAsCards,
     predictedCards,
     choose,
+    setPreference,
   };
 }

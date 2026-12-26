@@ -304,6 +304,15 @@ pub struct ForkAgentMismatch {
     pub launched: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Nothing to fork: the new session would run in a sandbox, and AoE can't copy a conversation \
+     from agent '{agent}' into one yet."
+)]
+pub struct ForkIntoSandboxUnsupported {
+    pub agent: String,
+}
+
 /// Hold a fork child to the parent's identity when the parent is an
 /// unattributed id, which the launch cannot identity-check. `launched` is the
 /// agent the child's own command and profile actually resolve to, not the
@@ -337,6 +346,26 @@ pub(crate) fn apply_terminal_fork_seed(
     child_session_id: String,
     unattributed_parent_agent: Option<&str>,
 ) -> anyhow::Result<()> {
+    if instance.is_sandboxed() {
+        let recorded = parent
+            .execution
+            .as_ref()
+            .map(|execution| execution.agent.as_str());
+        // Each sandbox has its own store, and only Prime's conversation is handed off into it.
+        let handed_off = recorded
+            .and_then(native_definition)
+            .and_then(|def| def.session_support?.capture)
+            .is_some_and(|capture| {
+                capture.backend == crate::agents::SessionCaptureBackend::PrimeAgent
+            });
+        if !handed_off {
+            let agent = unattributed_parent_agent.or(recorded).unwrap_or("unknown");
+            return Err(ForkIntoSandboxUnsupported {
+                agent: agent.to_owned(),
+            }
+            .into());
+        }
+    }
     // Only an unattributed parent needs this: the launch identity-checks a
     // qualified one itself. The parent's capability came from its own row's
     // agent, so the child must actually launch that same agent.
@@ -573,6 +602,52 @@ mod tests {
         );
         assert!(!terminal_agent_can_fork_in("omp", true));
         assert!(matches!(seed(false), Ok(ForkSeed::Terminal { .. })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_fork_into_a_sandbox_is_refused_unless_the_conversation_can_be_copied_there() {
+        use ConversationProvenance::{Observed, Unknown};
+        let home = crate::session::test_support::isolate_app_dir();
+        // Keeps a regression off the host's container runtime.
+        let _runtime = crate::session::test_support::failing_container_runtime(home.path());
+        let sandbox = serde_json::json!({"enabled": true, "image": "i", "container_name": "c"});
+        let unattributed = ConversationBinding::unknown("parent-uuid");
+        for (agent, sandboxed, mut parent, parent_agent, refused) in [
+            ("claude", true, bound(Observed), None, true),
+            ("codex", true, bound(Observed), None, true),
+            ("pi", true, bound(Observed), None, true),
+            ("opencode", true, bound(Observed), None, true),
+            ("omp", true, bound(Observed), None, true),
+            ("claude", true, unattributed.clone(), Some("claude"), true),
+            ("prime-agent", true, unattributed, Some("prime-agent"), true),
+            ("prime-agent", true, bound(Observed), None, false),
+            // Unqualified, so the carry leaves the host's Claude alone.
+            ("claude", false, bound(Unknown), None, false),
+        ] {
+            if let Some(execution) = parent.execution.as_mut() {
+                execution.agent = agent.into();
+            }
+            let mut child = crate::session::Instance::new("child", "/work");
+            child.tool = agent.into();
+            child.sandbox_info =
+                sandboxed.then(|| serde_json::from_value(sandbox.clone()).unwrap());
+            let session = Default::default();
+            let id = "child-uuid".into();
+            let result =
+                apply_terminal_fork_seed(&mut child, &session, "default", parent, id, parent_agent);
+            if refused {
+                let error = result.expect_err(agent).to_string();
+                assert!(
+                    error.contains("sandbox") && error.contains(agent),
+                    "{error}"
+                );
+                assert_eq!(child.resume_binding, None, "{agent}");
+            } else {
+                result.expect(agent);
+            }
+        }
     }
 
     /// A printed remedy has to reach the shell as one command line, so both
