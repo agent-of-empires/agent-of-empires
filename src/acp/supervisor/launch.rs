@@ -1079,11 +1079,32 @@ impl<S: BroadcastSink> Supervisor<S> {
         reservation: ResumeReservation,
     ) -> futures_util::future::BoxFuture<'_, Result<(), SupervisorError>> {
         Box::pin(async move {
-            let producer = reservation.lease().producer_id();
+            let lease = reservation.lease().clone();
+            let producer = lease.producer_id();
             let mut constructing = false;
             let result = Box::pin(self.poll_spawn(&mut req, reservation, &mut constructing)).await;
-            if let Some(admission) = req.launch_admission.filter(|_| !constructing) {
-                admission.release_unissued_selection(producer).await;
+            if let (Err(error), Some(admission)) = (&result, req.launch_admission) {
+                let unissued = !constructing
+                    || (lease.original_constructor_completed()
+                        && !lease.retirement().has_deferred()
+                        && !matches!(
+                            error,
+                            SupervisorError::RegistryBusy
+                                | SupervisorError::TeardownPending(_)
+                                | SupervisorError::Acp(AcpError::RetainedRuntimeUnavailable(_))
+                        )
+                        && admission.establishment.as_ref().is_some_and(|attempt| {
+                            match lease.retirement().establishment_projection() {
+                                Some(projection) => {
+                                    projection.seal_unissued_establishment(attempt, producer)
+                                }
+                                // The original constructor installs its projection before runner birth.
+                                None => lease.spawned_runner().is_none(),
+                            }
+                        }));
+                if unissued {
+                    admission.release_unissued_selection(producer).await;
+                }
             }
             result
         })
@@ -3457,7 +3478,7 @@ async fn prepare_establishment(
 }
 
 impl super::LaunchAdmission {
-    /// Caller proves its constructor has not run. The store compares the exact source on commit.
+    /// Caller proves no RPC was issued. The store compares the exact source on commit.
     pub async fn release_unissued_selection(&self, producer: uuid::Uuid) {
         use crate::acp::establishment::{CreationStage, EstablishmentOrigin};
         let Some(attempt) = self.establishment.as_ref().filter(|attempt| {

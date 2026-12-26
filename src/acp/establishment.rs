@@ -2702,27 +2702,47 @@ impl Instance {
         Ok(())
     }
 
-    /// Release the original selection before any Native constructor, even after Stop rebases it.
+    /// Release the original selection before any Native establishment RPC, even after Stop rebases it.
     pub(crate) fn release_unissued_acp_selection(
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,
     ) -> anyhow::Result<()> {
-        if !expected.matches_pending_source(self, storage)? {
+        let unissued = match self.acp_establishment.as_ref() {
+            Some(AcpEstablishment::Blocked {
+                attempt,
+                reason: EstablishmentBlockReason::NotIssued,
+            }) => {
+                expected.same_source(attempt)
+                    && expected.destination.same_selection(&attempt.destination)
+                    && expected.matches_physical_source(self, storage)?
+                    && attempt.destination.matches(self)
+            }
+            _ => expected.matches_pending_source(self, storage)?,
+        };
+        if !unissued {
             return Ok(());
         }
         if let EstablishmentOrigin::Creation {
             stage: CreationStage::Admitted,
         } = expected.origin
         {
-            let Some(AcpEstablishment::Pending { attempt }) = self.acp_establishment.as_mut()
-            else {
-                unreachable!("matched pending creation");
+            let mut attempt = match self.acp_establishment.take() {
+                Some(
+                    AcpEstablishment::Pending { attempt }
+                    | AcpEstablishment::Blocked { attempt, .. },
+                ) => attempt,
+                _ => unreachable!("matched unissued creation"),
             };
             attempt.origin = EstablishmentOrigin::Creation {
                 stage: CreationStage::Ready,
             };
             attempt.producer = None;
+            attempt.destination.authority = Some(AuthorityKey {
+                id: attempt.id,
+                phase: AuthorityPhase::Pending,
+            });
+            self.acp_establishment = Some(AcpEstablishment::Pending { attempt });
             return Ok(());
         }
         let previous = expected.preimage.authority;
@@ -3239,16 +3259,26 @@ mod tests {
             .unwrap();
         assert!(ambiguous.require_resolved_acp_selection().is_err());
 
-        row.release_unissued_acp_selection(&storage, &original)
+        let mut not_issued = row.clone();
+        not_issued
+            .block_acp_establishment(&storage, &rebased, EstablishmentBlockReason::NotIssued)
             .unwrap();
-        assert_eq!(
-            row.acp_establishment,
-            Some(AcpEstablishment::Applied {
-                attempt_id: previous
-            })
-        );
-        assert_eq!(row.status, Status::Stopped);
-        assert_eq!(row.resume_intent, ResumeIntent::Use("retained".into()));
+        for candidate in [&mut row, &mut not_issued] {
+            candidate
+                .release_unissued_acp_selection(&storage, &original)
+                .unwrap();
+            assert_eq!(
+                candidate.acp_establishment,
+                Some(AcpEstablishment::Applied {
+                    attempt_id: previous
+                })
+            );
+            assert_eq!(candidate.status, Status::Stopped);
+            assert_eq!(
+                candidate.resume_intent,
+                ResumeIntent::Use("retained".into())
+            );
+        }
         row.status = Status::Idle;
         let replacement = row.arm_acp_establishment(&storage, None).unwrap();
         row.release_unissued_acp_selection(&storage, &original)

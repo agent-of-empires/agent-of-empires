@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
+import { readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { appDirFor, resolveAoeBinary, seedSessionViaAoeAdd } from "../helpers/aoeServe";
@@ -15,6 +15,7 @@ import {
   releaseTurn,
   replayFrames,
   script,
+  seedAcpSession,
   sessionIdByTitle,
   startAcpSession,
   waitForAcpReady,
@@ -102,6 +103,33 @@ async function waitForIdle(serve: ServeHandle, sessionId: string, promptId: stri
     })
     .toBe(true);
 }
+
+test("restoring a missing project lets Start retry the same conversation choice", async ({ spawnServe }) => {
+  const { serve, sessionId } = await seedAcpSession(spawnServe, {
+    title: "Retry after missing project",
+    fakeAcpScript: script(endTurn(chunk("project restored"))),
+  });
+  const project = join(serve.home, "project");
+  const parked = `${project}-parked`;
+  renameSync(project, parked);
+  try {
+    const failed = await postAcp(serve.baseUrl, sessionId, "/spawn", {});
+    expect(failed.status).toBe(500);
+    expect(await failed.text()).toContain(project);
+  } finally {
+    renameSync(parked, project);
+  }
+
+  const retried = await postAcp(serve.baseUrl, sessionId, "/spawn", {});
+  expect(retried.status(), await retried.text()).toBe(200);
+  await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
+  const api = driver(serve, sessionId);
+  expect((await api.prompt({ prompt_id: "after-restore", text: "start after restoring the project" })).status).toBe(
+    202,
+  );
+  await waitForReplayContains(serve.baseUrl, sessionId, "project restored");
+  expect(agentPrompts(serve)).toEqual(["start after restoring the project"]);
+});
 
 test("a lost prompt reply leaves one busy queue row and the drained ID cannot come back", async ({ spawnServe }) => {
   const { serve, sessionId } = await startAcpSession(spawnServe, {

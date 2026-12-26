@@ -2131,7 +2131,7 @@ async fn switch_acp_agent_inner(
             && !retirement.has_deferred()
             && retirement
                 .establishment_projection()
-                .is_none_or(|projection| projection.seal_unissued_agent_switch(&attempt, producer))
+                .is_none_or(|projection| projection.seal_unissued_establishment(&attempt, producer))
         {
             return restore_unissued_agent_switch(native, attempt, producer, response).await;
         }

@@ -789,7 +789,7 @@ impl ProjectionState {
     }
 
     /// Initialize may close the window with NotIssued before sending any establishment RPC.
-    pub fn seal_unissued_agent_switch(
+    pub fn seal_unissued_establishment(
         &self,
         attempt: &EstablishmentAttempt,
         producer: uuid::Uuid,
@@ -2198,13 +2198,13 @@ mod metadata_tests {
         let possibly_issued = ProjectionState::new(Some(Arc::clone(&attempt)));
         assert!(possibly_issued.rpc_may_be_issued(attempt.id));
         assert!(!possibly_issued.seal_unissued_proxy_failure());
-        assert!(!possibly_issued.seal_unissued_agent_switch(&attempt, producer));
+        assert!(!possibly_issued.seal_unissued_establishment(&attempt, producer));
 
         let verified = ProjectionState::new(Some(Arc::clone(&attempt)));
         verified.observe_verified_proxy();
         assert!(!verified.seal_unissued_proxy_failure());
-        assert!(!verified.seal_unissued_agent_switch(&attempt, uuid::Uuid::nil()));
-        assert!(verified.seal_unissued_agent_switch(&attempt, producer));
+        assert!(!verified.seal_unissued_establishment(&attempt, uuid::Uuid::nil()));
+        assert!(verified.seal_unissued_establishment(&attempt, producer));
 
         for issued in [false, true] {
             let projection = Arc::new(ProjectionState::new(Some(Arc::clone(&attempt))));
