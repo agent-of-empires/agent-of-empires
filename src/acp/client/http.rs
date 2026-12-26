@@ -137,6 +137,10 @@ pub enum HttpError {
         "the selected Daemon does not support stopping an exact ACP worker; upgrade and restart it on its host"
     )]
     AcpWorkerStopUnsupported,
+    #[error(
+        "the selected Daemon does not support Worker-only ACP kill; upgrade and restart it on its host"
+    )]
+    AcpWorkerKillUnsupported,
     #[error("ACP stop committed; Worker retirement is pending")]
     AcpWorkerRetirementPending,
     #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
@@ -925,21 +929,23 @@ impl HttpClient {
     pub async fn stop_acp_worker(
         &self,
         session_id: &str,
-        timeout_secs: u64,
+        body: StopAcpWorkerBody,
     ) -> Result<Option<u32>, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/stop-worker",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
-        let res = self
-            .execute(
-                self.http
-                    .post(url)
-                    .json(&StopAcpWorkerBody { timeout_secs }),
-            )
-            .await?;
+        let res = self.execute(self.http.post(url).json(&body)).await?;
         match res.status() {
+            // Older Daemons deny unknown fields before they can stop anything.
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::UNPROCESSABLE_ENTITY
+                if body.worker_only =>
+            {
+                return Err(HttpError::AcpWorkerKillUnsupported);
+            }
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
                 return Err(HttpError::AcpWorkerStopUnsupported);
             }
@@ -1932,7 +1938,11 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = HttpClient::new(endpoint(&url, None)).unwrap();
-        let stop = tokio::spawn(async move { client.stop_acp_worker("test", 120).await });
+        let stop = tokio::spawn(async move {
+            client
+                .stop_acp_worker("test", StopAcpWorkerBody::stop(120))
+                .await
+        });
         seen.acquire().await.unwrap().forget();
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(60)).await;
