@@ -1596,16 +1596,8 @@ fn stage_parts(
     }
     for (part, seeds) in receipt.roots.iter().zip(&seeds) {
         let Some(seeds) = seeds else { continue };
-        let mut roles = part.root.roles.clone();
-        if part.published.is_some() {
-            // Only the roles an owned store lacks are seeded below.
-            if let Some(certificate) = owned_root(app, &receipt.instance, &part.root.path)? {
-                roles.retain(|role| !certificate.root.roles.contains(role));
-            }
-        }
         container_config::check_configured_resources(
             seeds,
-            &roles,
             &part.root.host,
             &part.root.path,
             home,

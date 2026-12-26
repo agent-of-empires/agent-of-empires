@@ -1824,11 +1824,10 @@ fn seed_content_roles(
     Ok(carried)
 }
 
-/// Refuse a resource named by the configuration of `roles` that another role
-/// of the root seeds differently, before `store` is written.
+/// Refuse a resource the configuration of any role of the root names that
+/// another role seeds or rewrites differently, before `store` is written.
 pub(crate) fn check_configured_resources(
     seeds: &SeedRows,
-    roles: &[String],
     host: &Path,
     store: &Path,
     home: &Path,
@@ -1844,8 +1843,7 @@ pub(crate) fn check_configured_resources(
     let empty = scratch.path().join("store");
     std::fs::create_dir(&empty)?;
     let store = if store.is_dir() { store } else { &empty };
-    let rows = seeds.rows().iter();
-    for mount in rows.filter(|row| roles.contains(&row.container_suffix)) {
+    for mount in seeds.rows() {
         seed::retry_source_change(|| {
             let boundary =
                 NativeStateBoundary::new(host, mount, home, session, &empty)?.for_store(store)?;
@@ -1866,8 +1864,7 @@ fn check_mount(
     workspace: &Path,
 ) -> Result<SeedRows> {
     let seeds = SeedRows::for_mount(mount, host, store, home, session)?;
-    let roles = std::slice::from_ref(&mount.container_suffix);
-    check_configured_resources(&seeds, roles, host, store, home, session, workspace)?;
+    check_configured_resources(&seeds, host, store, home, session, workspace)?;
     Ok(seeds)
 }
 

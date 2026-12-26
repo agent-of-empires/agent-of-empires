@@ -356,7 +356,7 @@ fn conflict(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrations::v033_isolate_sandbox_content::ensure_fresh_content;
+    use crate::migrations::v033_isolate_sandbox_content::{ensure_fresh_content, roots_ready};
     use crate::session::config::container_config::{
         agent_config_mounts, check_configured_resources, check_sandbox_seeds,
         refresh_agent_configs_for_instance, sandbox_content_roots, ContainerAgentSelection,
@@ -615,6 +615,53 @@ mod tests {
         assert!(!store.join("notes.md").exists());
     }
 
+    /// Neither role lists the file: only their configuration names it.
+    #[test]
+    #[serial_test::serial]
+    fn a_file_two_roles_name_is_refused_when_one_rewrites_it() {
+        let rewrite = "rewrite_home_paths = { files = [\"notes.json\"], keys = [\"p\"] }\n";
+        // (role its store is certified for, role added, Claude's rewrite, refused)
+        for (certified, added, rewrites, refused) in [
+            (Some("qwen"), "claude", rewrite, true),
+            (Some("claude"), "qwen", rewrite, true),
+            (None, "claude", rewrite, true),
+            (Some("qwen"), "claude", NO_REWRITE, false),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let lists = "copy_files = [\"CLAUDE.md\"]\nfollow_imports_in = [\"CLAUDE.md\"]\n";
+            take_over("claude", ".claude", &format!("{lists}{rewrites}"));
+            let notes = format!(r#"{{"p":"{}/x"}}"#, home.display());
+            let files = [
+                ("CLAUDE.md", "@notes.json"),
+                ("settings.json", r#"{"context":{"fileName":"notes.json"}}"#),
+                ("notes.json", notes.as_str()),
+            ];
+            let (_, both) = share(&home, "qwen", &files);
+            let id = "00000000000000aa";
+            let roots = sandbox_content_roots(added, None, &both.session, &home, id).unwrap();
+            let read = || std::fs::read_to_string(roots[0].path.join("notes.json")).ok();
+            if let Some(certified) = certified {
+                let mut alone = both.clone();
+                alone.session.agent_config_dir.remove(added);
+                launch(&home, certified, &alone).unwrap();
+                assert_eq!(read().unwrap() == notes, certified == "qwen");
+            }
+            let before = read();
+            let launched = launch(&home, added, &both);
+            assert_eq!(launched.is_err(), refused, "{added}: {launched:?}");
+            assert_eq!(read(), before);
+            let app = crate::session::get_app_dir().unwrap();
+            assert_eq!(roots_ready(&app, id, added, &roots).unwrap(), !refused);
+            if let Err(error) = launched {
+                let found = error.downcast_ref::<SeedConflict>().unwrap();
+                assert_eq!(found.path, "notes.json", "{found}");
+            }
+        }
+    }
+
     #[test]
     #[serial_test::serial]
     fn an_import_only_the_stored_document_names_refuses_nothing() {
@@ -659,22 +706,14 @@ mod tests {
             let (mut omp, mut claude) = (row("omp"), row("claude"));
             omp.copy_files.retain(|_| copied);
             claude.copy_files = vec!["agent/ext/a.json".into()];
-            let roles = [omp.container_suffix.clone()];
             let rows = vec![omp, claude];
             let seeds = SeedRows {
                 host: host.clone(),
                 rows,
             };
             let store = home.join("absent");
-            let checked = check_configured_resources(
-                &seeds,
-                &roles,
-                &host,
-                &store,
-                &home,
-                &config.session,
-                &home,
-            );
+            let checked =
+                check_configured_resources(&seeds, &host, &store, &home, &config.session, &home);
             assert_eq!(checked.is_err(), copied, "{checked:?}");
         }
     }
@@ -720,15 +759,13 @@ mod tests {
                 claude.preserve_files.push("CLAUDE.md".into());
             }
             other.copy_files.push("notes".into());
-            let roles = [claude.container_suffix.clone()];
             let seeds = SeedRows {
                 host: host_dir.clone(),
                 rows: vec![claude, other],
             };
             let session = &config.session;
-            let checked = check_configured_resources(
-                &seeds, &roles, &host_dir, &store, &home, session, &home,
-            );
+            let checked =
+                check_configured_resources(&seeds, &host_dir, &store, &home, session, &home);
             assert_eq!(checked.is_err(), refused, "{case}: {checked:?}");
         }
     }
