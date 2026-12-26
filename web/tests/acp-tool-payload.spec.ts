@@ -265,10 +265,6 @@ test("long keys and deep nesting keep every value on screen on a phone", async (
   expect(pathBox.x + pathBox.width).toBeLessThanOrEqual(viewport.width);
   expect(await pathTitle.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("tool-payload-narrow.png"), fullPage: true });
-  // Tall enough that the floating title bar does not cover the cards in the element shot.
-  await page.setViewportSize({ width: viewport.width, height: 3000 });
-  await output.screenshot({ path: testInfo.outputPath("tool-payload-narrow-output.png") });
-  await page.setViewportSize(viewport);
 
   // A long text field starts wrapped like a paragraph. Its one line is a single row by count, but folds by
   // rendered height, and Show all keeps keyboard focus in the payload.
@@ -282,6 +278,13 @@ test("long keys and deep nesting keep every value on screen on a phone", async (
   const showAll = log.getByRole("button", { name: "Show all" });
   await expect(showAll).toBeVisible();
   expect((await showAll.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+
+  // Tall enough that the floating title bar does not cover the cards in the element shot. Taken after the scroll
+  // above: following the bottom, the page answers a resize by returning there, which can undo a scroll made meanwhile.
+  await page.setViewportSize({ width: viewport.width, height: 3000 });
+  await output.screenshot({ path: testInfo.outputPath("tool-payload-narrow-output.png") });
+  await page.setViewportSize(viewport);
+
   await showAll.focus();
   await page.keyboard.press("Enter");
   await expect(showAll).toHaveCount(0);

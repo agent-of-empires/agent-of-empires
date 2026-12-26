@@ -1206,6 +1206,57 @@ pub fn probe_pane(session_name: &str) -> PaneProbe {
     probe_pane_at(&first, &deadline)
 }
 
+/// The first `len` hex digits of the parts' SHA-256, for tmux names that must not collide.
+pub(crate) fn name_digest(parts: &[&str], len: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(parts.join("\0"));
+    let mut hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    hex.truncate(len);
+    hex
+}
+
+/// The identity of the session's first pane, while its program runs.
+pub fn input_pane(name: &str) -> Option<crate::session::LegacyToolObservation> {
+    let deadline = crate::tmux::TmuxCommandDeadline::new();
+    let (pane, state, _) = observe_pane(name, &deadline).ok()??;
+    (state == PaneProbe::Alive).then_some(pane)
+}
+
+/// The tmux sessions of `kind` whose name starts with `prefix`, each with whether its program
+/// ended. `None` when that can't be told: without tmux, or without a folder for its output.
+pub(crate) fn running_by_kind(
+    kind: crate::tmux::SessionKind,
+    prefix: &str,
+) -> Result<Option<std::collections::HashMap<String, bool>>> {
+    let output =
+        match crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{@aoe_kind}|#{pane_dead}|#{session_name}",
+        ])) {
+            Ok(output) if output.status.success() => output,
+            Ok(output) if crate::tmux::tmux_no_server_running(&output.stderr) => {
+                return Ok(Some(Default::default()))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Ok(output) => anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+            Err(error) => return Err(error.into()),
+        };
+    // An agent's title can give it a name with this prefix. The program has the first pane, as in
+    // `probe_pane`; reversed, so that it is the one kept.
+    let running = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .rev()
+        .filter_map(|line| line.split_once('|'))
+        .filter(|(marker, _)| crate::tmux::SessionKind::from_marker(marker) == Some(kind))
+        .filter_map(|(_, view)| view.split_once('|'))
+        .filter(|(_, name)| name.starts_with(prefix))
+        .map(|(dead, name)| (name.to_owned(), dead == "1"))
+        .collect();
+    Ok(Some(running))
+}
+
 /// Whether the session's program is known to have ended; false when tmux did not answer.
 pub fn pane_ended(session_name: &str) -> bool {
     matches!(

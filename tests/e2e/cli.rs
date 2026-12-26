@@ -1608,7 +1608,7 @@ fn cli_scratch_session_provisions_and_purges_its_dir() {
 fn cli_add_effort_is_stored_and_refusals_provision_nothing() {
     let mut h = TuiTestHarness::new("cli_add_effort");
     h.install_path_command("fake-agent");
-    h.install_path_command("claude-agent-acp");
+    h.install_path_command("fake-agent-acp");
 
     h.run_cli_ok(&[
         "add",
