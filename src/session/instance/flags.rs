@@ -131,14 +131,13 @@ pub struct SandboxLoginUnsupported;
 impl SandboxLoginUnsupported {
     /// Stable machine-readable code for API error bodies.
     pub const CODE: &'static str = "sandbox_login_unsupported";
+}
 
-    /// The cause a launch error carries to clients that act on it: this one's when `error`
-    /// is the refusal.
-    pub fn cause_of(error: &anyhow::Error) -> Option<crate::acp::state::StartupCause> {
-        error
-            .downcast_ref::<Self>()
-            .map(|_| crate::acp::state::StartupCause::SandboxLoginUnsupported)
-    }
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the Daemon's user can't open {}", .path.display())]
+pub struct SandboxConfigUnreadable {
+    pub path: std::path::PathBuf,
+    pub repair: Option<String>,
 }
 
 impl Instance {

@@ -464,7 +464,7 @@ async fn deferred_enable_request(
     {
         Ok(info) => info,
         Err(e) => {
-            tracing::warn!(target: "acp.switch", session = %session_id, "container ensure failed: {e}");
+            tracing::warn!(target: "acp.switch", session = %session_id, "container ensure failed: {e:#}");
             if let Some(login) = e.downcast_ref::<crate::session::SandboxLoginRequired>() {
                 // The user switched the view, so no push.
                 state.session_service.sandbox_login.hold(
@@ -475,8 +475,11 @@ async fn deferred_enable_request(
                 return Some(Err(EnableFailure::LoginRequired(login.clone())));
             }
             return Some(Err(EnableFailure::Other {
-                message: format!("container start failed: {e}"),
-                cause: crate::session::SandboxLoginUnsupported::cause_of(&e),
+                message: format!(
+                    "container start failed: {}",
+                    crate::server::acp_sandbox::launch_error_text(&e)
+                ),
+                cause: StartupCause::of_launch_error(&e),
             }));
         }
     };
@@ -2477,24 +2480,49 @@ pub(crate) async fn publish_startup_error_with_cause_if_current(
     cause: Option<StartupCause>,
     scheduled_wake: bool,
 ) -> bool {
-    let _namespace = state.profile_namespace.read().await;
-    let _instance = state.instance_lock(session_id).await.lock_owned().await;
+    let admission = admit_startup_error(state, session_id, profile, generation).await;
+    if admission.is_some() {
+        state
+            .acp_supervisor
+            .publish_launch_error(session_id, message, cause, scheduled_wake);
+    }
+    admission.is_some()
+}
+
+/// The guards to publish a startup error under, while the row is still the one that launched.
+pub(crate) async fn admit_startup_error<'a>(
+    state: &'a Arc<AppState>,
+    session_id: &str,
+    profile: &str,
+    generation: u64,
+) -> Option<(
+    tokio::sync::RwLockReadGuard<'a, ()>,
+    tokio::sync::OwnedMutexGuard<()>,
+)> {
+    let namespace = state.profile_namespace.read().await;
+    let instance = state.instance_lock(session_id).await.lock_owned().await;
+    launch_is_current(state, session_id, profile, generation)
+        .await
+        .then_some((namespace, instance))
+}
+
+/// Whether the row is still the one that launched. Callers hold the session's instance lock.
+pub(super) async fn launch_is_current(
+    state: &AppState,
+    session_id: &str,
+    profile: &str,
+    generation: u64,
+) -> bool {
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return false;
     }
-    let current = state.instances.read().await.iter().any(|row| {
+    state.instances.read().await.iter().any(|row| {
         row.id == session_id
             && row.source_profile == profile
             && row.lifecycle_generation == generation
             && row.is_structured()
             && row.terminal_handoff.is_none()
-    });
-    if current {
-        state
-            .acp_supervisor
-            .publish_launch_error(session_id, message, cause, scheduled_wake);
-    }
-    current
+    })
 }
 
 /// The startup error of a launch held for the sandbox login, published only while that

@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from "react";
+import { flushSync } from "react-dom";
 import { login, loginStatus, loginWithPasskey, passkeysSupported } from "../lib/api";
 import { StrokeIcon } from "./icons";
 import { LOCK_INPUT, LockScreen } from "./LockScreen";
@@ -54,7 +55,8 @@ export function LoginPage({ onSuccess }: Props) {
       onSuccess();
     } else {
       setError(result.error ?? "Login failed");
-      setLoading(false);
+      // The box can't take focus until it is enabled again.
+      flushSync(() => setLoading(false));
       inputRef.current?.focus();
     }
   };

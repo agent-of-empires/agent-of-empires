@@ -142,7 +142,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           Waiting for the session state before the link can open.
         </p>
       )}
-      {blocked && (
+      {blocked && !stale && (
         <p className="px-3 pb-1 text-meta text-text-secondary">
           Your browser blocked the popup. Open the link above, then confirm.
         </p>
