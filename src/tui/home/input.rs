@@ -4169,7 +4169,7 @@ impl HomeView {
 
     /// Confirm before flipping the selected session's view: enabling structured view
     /// destroys the tmux scrollback, and disabling destroys the ACP transcript unless the
-    /// pairing is CLI-resumable (claude), where the conversation continues via `--resume`
+    /// pairing is CLI-resumable, where the conversation continues via `--resume`
     /// and the copy says so (#2252). The id is stashed because `ConfirmDialog` carries
     /// only an action string.
     pub(super) fn prompt_switch_view_for_selected(&mut self) {
