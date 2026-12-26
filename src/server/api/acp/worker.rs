@@ -1712,9 +1712,9 @@ async fn persist_provider_switch(
 /// transcript: the worker stops between turns and the respawn resumes the
 /// stored ACP session.
 ///
-/// Unlike an agent switch the pick is persisted before the respawn, because
-/// both the sandbox container reconcile and the spawn request read it from the
-/// row. A failed spawn therefore leaves the pick in place, which is what lets
+/// The pick is persisted before the respawn, because both the sandbox container
+/// reconcile and the spawn request read it from the row. Unlike an agent switch,
+/// a failed spawn leaves the pick in place, which is what lets
 /// the user see the error and switch back rather than silently landing on the
 /// old provider.
 pub async fn switch_acp_provider(
@@ -3698,6 +3698,14 @@ mod tests {
                 if launch_fails {
                     Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
                 } else {
+                    // The new conversation's id, as the listener stores it.
+                    crate::session::Storage::new_unwatched("default")
+                        .unwrap()
+                        .update(|rows, _| {
+                            rows[0].acp_session_id = Some("acp-new".into());
+                            Ok(())
+                        })
+                        .unwrap();
                     succeed(config, id)
                 }
             });
@@ -3710,7 +3718,7 @@ mod tests {
             let after = if launch_fails {
                 pick("claude", Some("acp-old"))
             } else {
-                target
+                pick("codex", Some("acp-new"))
             };
             assert_eq!(stored_pick(), after);
         }
