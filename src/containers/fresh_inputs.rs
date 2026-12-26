@@ -310,6 +310,21 @@ impl Mounted {
         below.unwrap_or(Path::new(""))
     }
 
+    /// The source of a bind.
+    pub(super) fn host(&self) -> Option<&str> {
+        match &self.source {
+            MountSource::Host(path) | MountSource::Shallow(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Makes the source of a bind `path`.
+    pub(super) fn set_host(&mut self, path: &str) {
+        if let MountSource::Host(host) | MountSource::Shallow(host) = &mut self.source {
+            *host = path.to_string();
+        }
+    }
+
     /// Whether nothing from outside the container is here.
     pub(super) fn is_empty(&self) -> bool {
         self.source == MountSource::Empty
@@ -355,8 +370,45 @@ pub(super) enum HostFiles {
     /// The runtime runs in a VM that shares some of them: what is here is there, and what is
     /// not may still be.
     Shared,
+    /// As `Shared`, for a VM that shares only the home directory.
+    SharedHome,
     /// Another machine's, or not known.
     Unseen,
+}
+
+impl HostFiles {
+    /// Whether the bind source `root` names the same file for the runtime as here.
+    pub(super) fn include(self, root: &str) -> bool {
+        // Docker Desktop's VM names files this way, a Windows drive's too. It and Rancher Desktop
+        // stage each bind of a WSL distribution at a path of their own, which is not always
+        // mounted or readable, whatever the socket looks like.
+        let staged = root.starts_with("/run/desktop/mnt/host/")
+            || root.contains("/docker-desktop-bind-mounts/")
+            || root.contains("/rancher-desktop/run/docker-mounts/");
+        !staged
+            && match self {
+                Self::Same => true,
+                Self::Shared => Path::new(root).exists(),
+                Self::SharedHome => Path::new(root).exists() && in_home(root),
+                Self::Unseen => false,
+            }
+    }
+}
+
+/// Whether `path` is below the home directory, both as written and with links followed.
+fn in_home(path: &str) -> bool {
+    dirs::home_dir().is_some_and(|home| {
+        let file = canonical(Path::new(path));
+        Path::new(path).starts_with(&home) && Path::new(&file).starts_with(canonical(&home))
+    })
+}
+
+/// What a container's record keeps of the bind source AoE asked for.
+pub(super) fn source_digest(source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let path = lexical_normalize(Path::new(source));
+    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Whether the two hold the same file, one of them through a bind without the mounts below
@@ -439,12 +491,7 @@ pub(super) fn seen(
         return (named(), false);
     };
     let whole = mount.below(path).as_os_str().is_empty();
-    let here = match (files, &mount.source) {
-        (HostFiles::Same, _) => true,
-        (HostFiles::Shared, Host(root) | Shallow(root)) => Path::new(root).exists(),
-        _ => false,
-    };
-    if !here {
+    if !mount.host().is_some_and(|root| files.include(root)) {
         return (named(), !whole);
     }
     if !whole {
@@ -454,6 +501,9 @@ pub(super) fn seen(
             Ok(false) => return (None, false),
             Err(error) if error.kind() == NotADirectory => return (None, false),
             Err(_) => return (named(), true),
+        }
+        if files == HostFiles::SharedHome && !in_home(file) {
+            return (named(), true);
         }
     }
     let file = canonical(Path::new(file));

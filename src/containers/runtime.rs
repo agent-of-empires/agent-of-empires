@@ -1375,28 +1375,22 @@ impl ContainerState {
 
 /// What a Docker engine at `endpoint` reads of this machine's files. `local` is for a socket at
 /// one of Docker's own places. Docker Desktop, OrbStack, Rancher Desktop and Colima run it in a
-/// VM on this machine, each behind a socket of its own under `home`.
+/// VM on this machine, each behind a socket of its own under `home`; Colima's shares only the
+/// home directory unless configured otherwise.
 fn docker_host_files(endpoint: &str, home: &std::path::Path, local: bool) -> HostFiles {
     let socket = endpoint.strip_prefix("unix://").unwrap_or_default();
     let below = std::path::Path::new(socket).strip_prefix(home);
     let below = below.ok().and_then(|below| below.to_str());
-    let in_vm = below.is_some_and(|below| {
-        matches!(
-            below.split('/').collect::<Vec<_>>()[..],
-            [".docker", "run" | "desktop", "docker.sock"]
-                | [".orbstack", "run", "docker.sock"]
-                | [".rd", "docker.sock"]
-                | [".colima", "docker.sock"]
-                | [".colima", _, "docker.sock"]
-                | [".config", "colima", _, "docker.sock"]
-        )
-    });
-    if in_vm || local && cfg!(target_os = "macos") {
-        HostFiles::Shared
-    } else if local {
-        HostFiles::Same
-    } else {
-        HostFiles::Unseen
+    match below.unwrap_or_default().split('/').collect::<Vec<_>>()[..] {
+        [".colima", "docker.sock"]
+        | [".colima", _, "docker.sock"]
+        | [".config", "colima", _, "docker.sock"] => HostFiles::SharedHome,
+        [".docker", "run" | "desktop", "docker.sock"]
+        | [".orbstack", "run", "docker.sock"]
+        | [".rd", "docker.sock"] => HostFiles::Shared,
+        _ if local && cfg!(target_os = "macos") => HostFiles::Shared,
+        _ if local => HostFiles::Same,
+        _ => HostFiles::Unseen,
     }
 }
 
@@ -1600,6 +1594,8 @@ mod tests {
             ".docker/desktop/docker.sock",
             ".orbstack/run/docker.sock",
             ".rd/docker.sock",
+        ];
+        let home_only = [
             ".colima/docker.sock",
             ".colima/work/docker.sock",
             ".config/colima/default/docker.sock",
@@ -1612,7 +1608,9 @@ mod tests {
             "unix:///home/other/.rd/docker.sock",
         ];
         let unseen = unseen.map(|endpoint| (endpoint.to_string(), HostFiles::Unseen));
-        for (endpoint, files) in shared.into_iter().chain(unseen) {
+        let home_only =
+            home_only.map(|socket| (format!("unix:///home/me/{socket}"), HostFiles::SharedHome));
+        for (endpoint, files) in shared.into_iter().chain(home_only).chain(unseen) {
             let home = std::path::Path::new("/home/me");
             assert_eq!(
                 docker_host_files(&endpoint, home, false),
