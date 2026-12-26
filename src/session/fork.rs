@@ -725,19 +725,26 @@ mod tests {
             granted: true,
         });
         let _registry = crate::plugin::install_test_registry(plugins.into());
-        let refused = |tool, agent: &str, sandboxed| {
+        let refused_with = |tool, agent: &str, sandboxed, stored: bool| {
             let mut parent = bound(ConversationProvenance::Observed);
-            parent.execution.as_mut().unwrap().agent = agent.into();
+            let execution = parent.execution.as_mut().unwrap();
+            execution.agent = agent.into();
+            if !stored {
+                execution.stores.clear();
+            }
             let parent = Some(ForkParentRef::Bound(&parent));
             terminal_fork_seed(parent, "child-uuid".into(), &source(tool, sandboxed)).err()
         };
+        let refused = |tool, agent, sandboxed| refused_with(tool, agent, sandboxed, true);
         assert_eq!(refused("claude", "claude", false), None);
+        // A conversation with a recorded store keeps the bundled route, sandbox included.
+        assert_eq!(refused("claude", "claude", true), None);
         assert_eq!(refused("claude-acct", "claude", true), None);
         assert_eq!(refused("omp", "omp", false), None);
         assert_eq!(refused("prime-agent", "prime-agent", true), None);
         let agent = "claude".into();
         assert_eq!(
-            refused("claude", "claude", true),
+            refused_with("claude", "claude", true, false),
             Some(ForkDenied::SandboxedParent { agent })
         );
         let agent = "zeta".into();
