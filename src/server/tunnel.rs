@@ -1176,12 +1176,22 @@ async fn preflight_tailnet_port_with(
         return Ok(());
     };
     if let Some(port) = running {
-        let host = tokio::time::timeout(PROBE_TIMEOUT, tailscale_funnel_host(program)).await;
-        if let Ok(Ok(host)) = host {
-            let vhost = format!("{host}:{TAILNET_HTTPS_PORT}");
-            if tailnet_route_is_ours(status.as_ref(), port, &vhost) {
-                return Ok(());
-            }
+        // `--port 0` records no bound port, so the route's owner is unknown: don't refuse.
+        if port == 0 {
+            return Ok(());
+        }
+        let host = tokio::time::timeout(PROBE_TIMEOUT, tailscale_funnel_host(program))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|host| host)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "couldn't read this node's tailnet name ({e}). The running daemon was left untouched."
+                )
+            })?;
+        let vhost = format!("{host}:{TAILNET_HTTPS_PORT}");
+        if tailnet_route_is_ours(status.as_ref(), port, &vhost) {
+            return Ok(());
         }
     }
     anyhow::bail!("{why} The running daemon was left untouched.")
@@ -3412,6 +3422,7 @@ esac
             (Some(TAILNET_ROUTE), Some(8081), true),
             (Some(TAILNET_ROUTE), None, false),
             (Some(foreign.as_str()), Some(8081), false),
+            (Some(TAILNET_ROUTE), Some(0), true),
             (None, Some(8081), false),
         ] {
             let dir = tempfile::tempdir().unwrap();
