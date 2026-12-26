@@ -122,9 +122,9 @@ test("a prompt swapped in by one row update does not take a fresh Enter", async 
   mock.setSessionFields({ pending_approvals: [paneApproval("pane-b", "Run command?")] });
   await expect(card).toContainText("Run command?", { timeout: ROW_POLL_TIMEOUT });
   await expect(card.getByRole("button", { name: "Allow", exact: true })).not.toBeFocused();
+  await expect(card).toBeFocused();
 
   await page.keyboard.press("Enter");
-  await expect.poll(() => requests.length, { timeout: 1_000 }).toBe(0);
   expect(requests).toEqual([]);
 });
 

@@ -228,4 +228,26 @@ describe("PaneApprovals", () => {
     const { container } = render(<PaneApprovals sessionId="s-1" approvals={[]} />);
     expect(container.firstChild).toBeNull();
   });
+
+  it("does not focus Allow after prompt swap when focus was lost to body", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(204));
+    const { rerender } = render(
+      <PaneApprovals sessionId="s-1" approvals={[makeApproval({ nonce: "a", tool_name: "Prompt A" })]} />,
+    );
+
+    const allowA = screen.getByRole("button", { name: /Allow/ });
+    allowA.focus();
+    expect(document.activeElement).toBe(allowA);
+
+    allowA.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    rerender(
+      <PaneApprovals sessionId="s-1" approvals={[makeApproval({ nonce: "b", tool_name: "Prompt B changed title" })]} />,
+    );
+
+    const allowB = await screen.findByRole("button", { name: /Allow/ });
+    expect(screen.getByText("Prompt B changed title")).toBeTruthy();
+    expect(document.activeElement).not.toBe(allowB);
+  });
 });

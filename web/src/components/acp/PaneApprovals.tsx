@@ -46,7 +46,8 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
   const container = useRef<HTMLDivElement | null>(null);
   const cards = useRef(new Map<string, HTMLDivElement>());
   /** The card that last held focus, so its removal can pick the next one. */
-  const focused = useRef<string | null>(null);
+  const focusedCard = useRef<string | null>(null);
+  const focusedElement = useRef<HTMLElement | null>(null);
   const idPrefix = useId();
 
   // A choice's options are answers, not allow and deny, and the endpoint answers with
@@ -62,21 +63,23 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
   // publishing it. Its focused button also goes when the card turns into Retry.
   // Focus only continues from the body; a user who moved on keeps where they went.
   useEffect(() => {
-    const tracked = focused.current;
+    const tracked = focusedCard.current;
     if (!tracked) return;
     const active = document.activeElement;
     if (active && active !== document.body) return;
+    const el = focusedElement.current;
+    if (el && el.isConnected) return;
     const card = cards.current.get(tracked);
     if (card) {
       card.querySelector<HTMLElement>(ENABLED_BUTTON)?.focus();
       return;
     }
-    focused.current = null;
+    focusedCard.current = null;
+    focusedElement.current = null;
     // A prompt replaced by a different one must not hand focus to the new prompt's
     // Allow, or a stray Enter would answer it unread. Focus the card itself instead.
     const nextCard = container.current?.querySelector<HTMLElement>('[data-testid="pane-approval"]');
     if (nextCard) {
-      if (!nextCard.hasAttribute("tabindex")) nextCard.setAttribute("tabindex", "-1");
       nextCard.focus();
       return;
     }
@@ -129,16 +132,11 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
               else cards.current.delete(approval.nonce);
             }}
             tabIndex={-1}
+            role="group"
             aria-labelledby={titleId}
-            onFocus={() => {
-              focused.current = approval.nonce;
-            }}
-            onBlur={() => {
-              const card = cards.current.get(approval.nonce);
-              const active = document.activeElement;
-              if (active && active !== document.body && (!card || !card.contains(active))) {
-                if (focused.current === approval.nonce) focused.current = null;
-              }
+            onFocus={(e) => {
+              focusedCard.current = approval.nonce;
+              focusedElement.current = e.target;
             }}
             data-testid="pane-approval"
             className={`${PROMPT_CARD} border-surface-600 bg-surface-850 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500`}
@@ -218,7 +216,7 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
                     : "sr-only"
               }
             >
-              {failed?.nonce === approval.nonce ? failed.message : retry ? "Sent, waiting for the agent" : ""}
+              {failed?.nonce === approval.nonce ? failed.message : retry ? "Answer recorded. Retry if the agent does not continue." : ""}
             </p>
           </div>
         );
