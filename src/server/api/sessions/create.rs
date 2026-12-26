@@ -181,7 +181,7 @@ pub(super) async fn resolve_canonical_fork_seed(
     state: &Arc<AppState>,
     body: &CreateSessionBody,
     source_id: &str,
-) -> Result<crate::session::ForkSeed, axum::response::Response> {
+) -> Result<(crate::session::ForkSeed, bool), axum::response::Response> {
     let _namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return Err(api_error(
@@ -290,6 +290,7 @@ pub(super) async fn resolve_canonical_fork_seed(
             crate::session::capture::generate_session_uuid(),
             source.is_sandboxed(),
         )
+        .map(|seed| (seed, source.is_sandboxed()))
         .map_err(|denied| {
             api_error(
                 StatusCode::BAD_REQUEST,
@@ -365,6 +366,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         source.is_structured(),
         std::slice::from_ref(source),
     )
+    .map(|seed| (seed, source.is_sandboxed()))
     .map_err(|(denied, _)| {
         api_error(
             StatusCode::BAD_REQUEST,
@@ -2269,6 +2271,7 @@ pub(crate) async fn create_session_with(
     // markers; a terminal seed pre-pins the child id and the Fork intent.
     let mut fork_toggles = crate::session::mcp::mcp_toggle::McpToggles::new();
     let mut fork_workspace = None;
+    let mut source_sandboxed = false;
     let mut fork_seed = match body
         .fork_from
         .as_deref()
@@ -2323,6 +2326,12 @@ pub(crate) async fn create_session_with(
                     };
                     (fork_toggles, fork_workspace) = if structured {
                         let rows = state.instances.read().await;
+                        source_sandboxed = rows
+                            .iter()
+                            .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
+                            .map(|row| row.is_sandboxed())
+                            .reduce(|a, b| a && b)
+                            .unwrap_or_default();
                         fork_parent(parent_id, true, &rows).map(inherited)
                     } else {
                         fork_parent(parent_id, false, &parents).map(inherited)
@@ -2366,12 +2375,12 @@ pub(crate) async fn create_session_with(
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        fork_seed = Some(
-            match resolve_canonical_fork_seed(&state, &body, source_id).await {
-                Ok(seed) => seed,
-                Err(response) => return response,
-            },
-        );
+        let (seed, sandboxed) = match resolve_canonical_fork_seed(&state, &body, source_id).await {
+            Ok(source) => source,
+            Err(response) => return response,
+        };
+        fork_seed = Some(seed);
+        source_sandboxed = sandboxed;
         (fork_toggles, fork_workspace) = state
             .instances
             .read()
@@ -2380,6 +2389,17 @@ pub(crate) async fn create_session_with(
             .find(|row| row.id == source_id)
             .map(|row| (row.mcp_toggles.clone(), row.workspace_info.clone()))
             .unwrap_or_default();
+    }
+
+    if matches!(fork_seed, Some(crate::session::ForkSeed::Structured { .. })) {
+        let refusal = source_sandboxed
+            .then_some(crate::session::fork::SANDBOXED_SOURCE_STRUCTURED_FORK)
+            .or(body
+                .sandbox
+                .then_some(crate::session::fork::SANDBOXED_CHILD_STRUCTURED_FORK));
+        if let Some(message) = refusal {
+            return api_error(StatusCode::BAD_REQUEST, "fork_unsupported", message);
+        }
     }
 
     let initial_turn = initial_turn.or(body
