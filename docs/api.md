@@ -658,6 +658,8 @@ contain host paths, so only a Daemon-authorized local-owner stream receives this
 frame. TCP bearer clients, including loopback clients, and remote clients do not.
 Progress is not a canonical revision, completion receipt, or attachment grant.
 Display-update failures must not fail the migration.
+A retiring Daemon may close the transport without sending a WebSocket Close
+frame. Clients must treat EOF or a transport error as a disconnect.
 Use canonical snapshots and mutation receipts to settle the original operation;
 a disconnect does not cancel admitted work or authorize replay.
 
