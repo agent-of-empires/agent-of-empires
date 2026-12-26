@@ -185,6 +185,8 @@ recordedTest(
     await expect(page.getByText("The next task completed.", { exact: true })).toBeVisible();
     await expect.poll(api.queue).toEqual([]);
     expect(agentPrompts(serve)).toEqual([first, next]);
+    await page.reload();
+    await expect(reason).toBeVisible();
 
     const capture = testInfo.outputPath("expired-queue-attachment.png");
     await page.screenshot({ path: capture, animations: "disabled" });

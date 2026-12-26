@@ -1600,6 +1600,7 @@ function isSteeredContinuation(state: AcpState, precedingTurnActive: boolean): b
 }
 
 const PROXY_DEGRADED_NOTICE_ID = "notice-proxy-degraded";
+export const QUEUED_ATTACHMENTS_EXPIRED = "queued_attachments_expired";
 
 function applyNewTurnResets(next: AcpState): void {
   next.startupError = null;
@@ -1613,7 +1614,10 @@ function applyNewTurnResets(next: AcpState): void {
   next.workerStopped = false;
   next.workerRestarting = false;
   next.workerIdleStopped = false;
-  next.rejectedPrompts = [];
+  // A later queued prompt may start before the user sees the expired one.
+  if (next.rejectedPrompts.some((prompt) => prompt.reason !== QUEUED_ATTACHMENTS_EXPIRED)) {
+    next.rejectedPrompts = next.rejectedPrompts.filter((prompt) => prompt.reason === QUEUED_ATTACHMENTS_EXPIRED);
+  }
   next.agentUnresponsive = false;
   next.agentOrphaned = false;
   // A mid-wait user prompt is not the /loop wake; only clear once the wake time has passed.
@@ -2114,7 +2118,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     };
     const REJECTED_PROMPTS_CAP = 5;
     next.rejectedPrompts = [...next.rejectedPrompts, entry].slice(-REJECTED_PROMPTS_CAP);
-    closeTurn(next);
+    if (entry.reason !== QUEUED_ATTACHMENTS_EXPIRED) closeTurn(next);
     return next;
   }
   if ("BackgroundAgentLaunched" in event) {

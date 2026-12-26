@@ -13,6 +13,7 @@ import {
   mergeToolPresentation,
   patchServerRow,
   MAX_FINISHED_BACKGROUND_TASKS,
+  QUEUED_ATTACHMENTS_EXPIRED,
   shellTasks,
   transcriptRowToActivity,
   type AcpEvent,
@@ -150,6 +151,19 @@ describe("applyEvent / PromptRejected (#1196)", () => {
       expect.objectContaining({ id: "rejected-2", text: "do thing", reason: "another prompt in flight" }),
     ]);
     expect(state.turnActive).toBe(false);
+  });
+
+  it("keeps an expired-attachment rejection when the following queued prompt starts", () => {
+    let state = ev(emptyAcpState(), 1, rejected("old retryable prompt"));
+    state = ev(state, 2, {
+      PromptRejected: { reason: QUEUED_ATTACHMENTS_EXPIRED, text: "read the missing file" },
+    });
+    state = ev(state, 3, { UserPromptSent: { text: "continue without that prompt" } });
+
+    expect(state.rejectedPrompts).toEqual([
+      expect.objectContaining({ id: "rejected-2", text: "read the missing file" }),
+    ]);
+    expect(state.turnActive).toBe(true);
   });
 
   it("keeps the rejected prompt's stored attachments for Retry (#5662)", () => {

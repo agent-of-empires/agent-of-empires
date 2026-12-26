@@ -2,7 +2,12 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Clock, Info, Paperclip, RotateCcw, SendHorizontal, X } from "lucide-react";
 
 import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
-import type { QueuedPrompt, RejectedPrompt, SessionNotice } from "../../lib/acpTypes";
+import {
+  QUEUED_ATTACHMENTS_EXPIRED,
+  type QueuedPrompt,
+  type RejectedPrompt,
+  type SessionNotice,
+} from "../../lib/acpTypes";
 import { useAcpPrefs } from "../../lib/acpPrefs";
 import { isClearAlias } from "../../lib/agentProfile";
 import { isQueuedPromptLong, queuedStripLayout } from "./queuedPromptsLayout";
@@ -97,12 +102,12 @@ export function RejectedPromptsStrip({
                   ? "The agent rejected the prompt."
                   : r.reason === "mode_not_applied"
                     ? "The agent did not accept the session's mode; prompt was not sent."
-                    : r.reason === "queued_attachments_expired"
+                    : r.reason === QUEUED_ATTACHMENTS_EXPIRED
                       ? "Attachments expired. Attach the files again to resend this prompt."
                       : "Agent was busy; prompt was not sent."}
               </p>
             </div>
-            {r.reason !== "queued_attachments_expired" ? (
+            {r.reason !== QUEUED_ATTACHMENTS_EXPIRED ? (
               <button
                 type="button"
                 onClick={() => void retry(r)}
