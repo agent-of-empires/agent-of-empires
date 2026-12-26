@@ -309,7 +309,8 @@ impl ContainerConfig {
     /// other source sets and a path a mount of its parent feeds, which a volume of the image
     /// would cover. `mounts_of` reads the mounts of the container it names, or of the existing
     /// one for `None`. For `forwards_proxies` see [`FreshInputs::variable`]. `host_files` is
-    /// asked only for a bind over a path.
+    /// asked only for a bind over a path, and `made_up` whether the runtime named a volume
+    /// itself, only for one nothing else explains.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn provider_inputs_match(
         &self,
@@ -320,6 +321,7 @@ impl ContainerConfig {
         mounts_of: impl Fn(Option<&str>) -> Result<Vec<Mounted>>,
         forwards_proxies: impl Fn(bool) -> Option<bool>,
         host_files: impl Fn() -> HostFiles,
+        made_up: impl Fn(&str) -> bool,
     ) -> Result<bool> {
         let names: BTreeSet<_> = self.provider_inputs.union(created_for.names()).collect();
         let (paths, keys): (Vec<&String>, Vec<_>) =
@@ -434,8 +436,14 @@ impl ContainerConfig {
                     if sources.is_none() && planned.iter().any(still) {
                         return Ok(true);
                     }
-                    // Apple Container mounts no volume an image declares.
-                    Ok(!all_seen && declared(&mount.path)?)
+                    // Apple Container mounts only what it is asked for.
+                    if all_seen {
+                        return Ok(false);
+                    }
+                    // Podman's `containers.conf` can ask for an anonymous volume too.
+                    let named_by_runtime =
+                        matches!(&mount.source, MountSource::Named(name) if made_up(name));
+                    Ok(named_by_runtime || declared(&mount.path)?)
                 };
                 let mut new = at(&planned, path)?;
                 let mut old = at(&held, path)?;
@@ -572,6 +580,7 @@ impl ContainerConfig {
             },
             |_| Some(false),
             || HostFiles::Same,
+            |_| false,
         );
         matched.unwrap()
     }
@@ -797,6 +806,7 @@ mod tests {
                 },
                 |_| None,
                 || HostFiles::Same,
+                |_| false,
             );
             if let Err(error) = &matched {
                 assert!(!error.to_string().contains("s3cret"), "{error}");
@@ -817,6 +827,7 @@ mod tests {
                 |_| Err(DockerError::InspectFailed(String::new())),
                 |_| None,
                 || HostFiles::Same,
+                |_| false,
             );
             matched.ok()
         };
@@ -882,6 +893,10 @@ mod tests {
             (Podman, "", "b=/root/key", "", "", None),
             (Podman, "", "b=/root/key", parent, parent, None),
             (Podman, "", "tmpfs=/root/key", parent, parent, None),
+            // A volume `containers.conf` asks for without a name, and one it names so.
+            (Podman, "", "anonymous=/root/key", "", "", same),
+            (Podman, "", "anonymous=/root/key", parent, parent, None),
+            (Podman, "", "made-up=/root/key", "", "", None),
             (Podman, "", "b=/root/key", "", "-v @/b:/root/key", same),
             (Podman, "", "b=/root/key", "", "-v @/a:/root/key", replaced),
             (Podman, "", "", parent, "", replaced),
@@ -959,6 +974,8 @@ mod tests {
                 if let Some((source, path)) = mount {
                     let source = match source {
                         "tmpfs" => MountSource::Empty,
+                        "anonymous" => MountSource::Named("a".repeat(64)),
+                        "made-up" => MountSource::Named("b".repeat(64)),
                         file => MountSource::Host(host(file)),
                     };
                     mounts.push(Mounted::new(&format!("/{path}"), source, false));
@@ -998,6 +1015,7 @@ mod tests {
                     |_| Ok(mounts.clone()),
                     |_| None,
                     || HostFiles::Same,
+                    |name| name.starts_with('a'),
                 );
                 if let Err(error) = &matched {
                     assert!(matches!(error, DockerError::ProviderInputUnknown { .. }));
@@ -1038,6 +1056,7 @@ mod tests {
                 },
                 |_| None,
                 || HostFiles::Same,
+                |_| false,
             );
             let error = matched.unwrap_err().to_string();
             assert!(
@@ -1055,6 +1074,7 @@ mod tests {
                 |_| Ok(Vec::new()),
                 |_| None,
                 || HostFiles::Same,
+                |_| false,
             );
             assert_eq!(matched.ok(), reused, "{kind:?}");
         }
@@ -1155,6 +1175,7 @@ mod tests {
                     |of| of.map_or_else(|| Ok(held.clone()), other),
                     |_| None,
                     || files,
+                    |_| false,
                 );
                 matched.ok()
             };
