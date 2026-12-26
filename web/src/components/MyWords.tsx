@@ -77,16 +77,12 @@ function List({
   };
   const unsaved = ({ word, heard }: SpeechWord) => {
     const draft = drafts[`edit ${word}`];
-    return !!draft && (draft.word !== word || draft.heard !== heard.join(", "));
+    return !!draft && ((draft.word ?? word) !== word || (draft.heard ?? heard.join(", ")) !== heard.join(", "));
   };
   /** Takes what was typed since a word was sent to the name it was saved under. */
   const follow = (word: string) => {
     const from = added?.word ?? editing ?? typed;
-    setDrafts(({ [key]: draft, ...rest }) => ({
-      ...rest,
-      // A draft begun after Cancel still has the old name, and saving it would undo the rename.
-      [`edit ${word}`]: draft?.word === from ? { ...draft, word } : draft,
-    }));
+    setDrafts(({ [key]: draft, ...rest }) => ({ ...rest, [`edit ${word}`]: draft }));
     setOpen((now) => {
       if (now && "word" in now) return now.word === editing ? { ...now, word } : now;
       return now && (now.added ?? now.adding) === from ? { ...now, added: word } : now;

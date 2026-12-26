@@ -4985,7 +4985,13 @@ export const fetchSpeechWords = () => askWordsInTurn({});
 export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
   askWordsInTurn(jsonInit("PUT", { ...entry, replaces }));
 
-export const deleteSpeechWord = (word: string) => askWordsInTurn(jsonInit("DELETE", { word }));
+export async function deleteSpeechWord(word: string) {
+  const answer = await askWordsInTurn(jsonInit("DELETE", { word }));
+  if (answer.ok || answer.code !== null) return answer;
+  // Without an answer it may still be deleted, and then the user needs the Undo.
+  const now = await fetchSpeechWords();
+  return now.ok && !now.words.some((entry) => entry.word === word) ? now : answer;
+}
 
 /** What the server wrote, and what the user made of it. */
 export interface SpeechFix {
@@ -5042,7 +5048,12 @@ export function transcribeSpeech(wav: Blob, hints: string[], provider: string): 
 async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
   try {
     const reply = await fetch(url, init);
-    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    const body = await reply.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) return null;
+      // The deadline passed or the connection broke while the body was read.
+      throw error;
+    });
+    const payload = (body as Payload | null) ?? {};
     if (reply.ok) return { ok: true, ...(payload as unknown as T) };
     const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
     return { ok: false, code, message: stringField(payload, "message") ?? null };

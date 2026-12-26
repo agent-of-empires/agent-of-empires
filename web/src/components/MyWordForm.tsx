@@ -9,15 +9,15 @@ import { reportError, toastBus } from "../lib/toastBus";
 /** Where the user was when the answer came: `gone` once the form was closed, `elsewhere` with the focus outside it. */
 export type Left = "here" | "elsewhere" | "gone";
 
-/** What is typed in a row that is not saved yet. */
-export type WordDraft = { word: string; heard: string };
+/** What is typed in a row that is not saved yet: only the fields typed in, since a save can still change the others. */
+export type WordDraft = { word?: string; heard?: string };
 
 /** Adds or edits one of My words, in the place of its row. */
 export function MyWordForm({
   entry,
   isNew,
   replaces = isNew ? undefined : entry.word,
-  draft = { word: entry.word, heard: entry.heard.join(", ") },
+  draft,
   onType,
   onSaved,
   onDeleted,
@@ -36,7 +36,7 @@ export function MyWordForm({
   onRestored?: (list: SpeechWords) => void;
   onCancel: () => void;
 }) {
-  const { word, heard } = draft;
+  const { word = entry.word, heard = entry.heard.join(", ") } = draft ?? {};
   const [busy, setBusy] = useBusy();
   const [error, setError] = useState<string | null>(null);
   const first = useRef<HTMLInputElement>(null);
@@ -108,7 +108,7 @@ export function MyWordForm({
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
-              onChange={(e) => onType({ word: e.target.value, heard })}
+              onChange={(e) => onType({ ...draft, word: e.target.value })}
             />
           </label>
           <label>
@@ -120,7 +120,7 @@ export function MyWordForm({
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
-              onChange={(e) => onType({ word, heard: e.target.value })}
+              onChange={(e) => onType({ ...draft, heard: e.target.value })}
             />
           </label>
         </div>
