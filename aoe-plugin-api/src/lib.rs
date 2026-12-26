@@ -40,7 +40,7 @@ pub const API_VERSION: u32 = 75;
 /// Until v1.31.0 it is a baseline, not a shipped number: v1.30.0 shipped 53, and the unreleased
 /// keys since then are gated at up to 75.
 #[cfg(test)]
-const RELEASED_API_VERSION: u32 = 74;
+const RELEASED_API_VERSION: u32 = 75;
 
 #[cfg(test)]
 mod tests {
