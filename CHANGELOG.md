@@ -4,6 +4,61 @@ All notable changes to Agent of Empires will be documented in this file.
 
 The format follows [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [1.32.0](https://github.com/agent-of-empires/agent-of-empires/releases/tag/v1.32.0) - 2026-12-26
+
+
+### Bug Fixes
+
+- **deps:** Upgrade git2 to 0.22 in [#7807](https://github.com/agent-of-empires/agent-of-empires/pull/7807) by [@njbrake](https://github.com/njbrake) ([`4576f62`](https://github.com/agent-of-empires/agent-of-empires/commit/4576f62dec28ccfc4424c1e9bd572416a2176bd3))
+- **web:** Show the current model and effort when opening a long session in [#7905](https://github.com/agent-of-empires/agent-of-empires/pull/7905) by [@abdelrahmanwesamgad](https://github.com/abdelrahmanwesamgad) ([`865722a`](https://github.com/agent-of-empires/agent-of-empires/commit/865722a348b6dfa83437200197b7b43cb962a12d))
+- **theme:** Lift status text over session rows and group header counts in [#7906](https://github.com/agent-of-empires/agent-of-empires/pull/7906) by [@klubrake](https://github.com/klubrake) ([`1885ff5`](https://github.com/agent-of-empires/agent-of-empires/commit/1885ff5799d9fd389149b80d8f7ee50869315de2))
+- **plugins:** Restore effective argv grammar for bundled takeovers in [#7896](https://github.com/agent-of-empires/agent-of-empires/pull/7896) by [@jerome-benoit](https://github.com/jerome-benoit) ([`e4f38e9`](https://github.com/agent-of-empires/agent-of-empires/commit/e4f38e91326798b98c96c7c1f779220b00466d04))
+- **web:** Drop a plugin update that a reinstall already brought in in [#7916](https://github.com/agent-of-empires/agent-of-empires/pull/7916) by [@abdelrahmanwesamgad](https://github.com/abdelrahmanwesamgad) ([`7c906eb`](https://github.com/agent-of-empires/agent-of-empires/commit/7c906eb5dc2d1db2f60462d756d698c88c7ba10f))
+- **session:** Let opencode pick the port of its short-lived server in [#7920](https://github.com/agent-of-empires/agent-of-empires/pull/7920) by [@JoaoAnt42](https://github.com/JoaoAnt42) ([`b69a60a`](https://github.com/agent-of-empires/agent-of-empires/commit/b69a60a494a7d3de0755f7aea49300f1397de401))
+- **session:** Drop the unwritten pin on a tool switch in [#7928](https://github.com/agent-of-empires/agent-of-empires/pull/7928) by [@Seluj78](https://github.com/Seluj78) ([`9e57b22`](https://github.com/agent-of-empires/agent-of-empires/commit/9e57b2209705a6d51c623dac308e6c0fa813ddc6))
+- **acp:** Let an idle worker stop once its Monitor's script exits in [#7927](https://github.com/agent-of-empires/agent-of-empires/pull/7927) by [@JoaoAnt42](https://github.com/JoaoAnt42) ([`719246e`](https://github.com/agent-of-empires/agent-of-empires/commit/719246e6a8487931361dd1a3025fdb8f18ec750b))
+- **session:** Harden prime host terminal takeovers in [#7897](https://github.com/agent-of-empires/agent-of-empires/pull/7897) by [@jerome-benoit](https://github.com/jerome-benoit) ([`fc569da`](https://github.com/agent-of-empires/agent-of-empires/commit/fc569daff4b44935c1f8e1f2043dba6d19d6cd6d))
+- **acp:** Isolate exact worker retirement by profile in [#7895](https://github.com/agent-of-empires/agent-of-empires/pull/7895) by [@jerome-benoit](https://github.com/jerome-benoit) ([`e9685f5`](https://github.com/agent-of-empires/agent-of-empires/commit/e9685f56d0279662701054aeb73e4c46d2001799))
+- **process:** Fall back to proc identity when pidfd_open returns ENOSYS in [#7936](https://github.com/agent-of-empires/agent-of-empires/pull/7936) by [@d-laub](https://github.com/d-laub) ([`8fef785`](https://github.com/agent-of-empires/agent-of-empires/commit/8fef785f16858b5fef90ffbb3750b7420f2a7b32))
+- **config:** Pick the same default agent in MCP, presets and create in [#7743](https://github.com/agent-of-empires/agent-of-empires/pull/7743) by [@JoaoAnt42](https://github.com/JoaoAnt42) ([`226856b`](https://github.com/agent-of-empires/agent-of-empires/commit/226856b342c0de6329ad2f71e60ca0187de8e379))
+- **speech:** Drop an answer that is only the hint words in [#7919](https://github.com/agent-of-empires/agent-of-empires/pull/7919) by [@njbrake](https://github.com/njbrake) ([`4f3ca59`](https://github.com/agent-of-empires/agent-of-empires/commit/4f3ca59fa5ad3edd4b7276fec2fcff402cdde696))
+- **web:** Send a read whose connection was cut once more in [#7917](https://github.com/agent-of-empires/agent-of-empires/pull/7917) by [@njbrake](https://github.com/njbrake) ([`b5c0e30`](https://github.com/agent-of-empires/agent-of-empires/commit/b5c0e3042b854faa2f13735edba8105c8747b077))
+- **tui:** Open no dialog for a lost "last used" stamp in [#7911](https://github.com/agent-of-empires/agent-of-empires/pull/7911) by [@njbrake](https://github.com/njbrake) ([`db4068f`](https://github.com/agent-of-empires/agent-of-empires/commit/db4068fcf667adbb90e959f7232e6125efb77e09))
+- **git:** Remove a worktree at background priority only from the trash in [#7910](https://github.com/agent-of-empires/agent-of-empires/pull/7910) by [@njbrake](https://github.com/njbrake) ([`8490953`](https://github.com/agent-of-empires/agent-of-empires/commit/849095325f8b430c5ebcafd107ae74028df2d0f9))
+- **acp:** Require a version lease to lock the file at its path in [#7957](https://github.com/agent-of-empires/agent-of-empires/pull/7957) by [@cwrau](https://github.com/cwrau) ([`a0b0a51`](https://github.com/agent-of-empires/agent-of-empires/commit/a0b0a51b232567a09ac08e5f5cfc90a10ad57c6d))
+- **web:** Keep the sign-in box above the phone keyboard in [#7940](https://github.com/agent-of-empires/agent-of-empires/pull/7940) by [@njbrake](https://github.com/njbrake) ([`9eaca4e`](https://github.com/agent-of-empires/agent-of-empires/commit/9eaca4ed99e2141406eae2b24cc5ce51e33a6e6b))
+- **web:** Move the history window on every "Load earlier" click in [#7954](https://github.com/agent-of-empires/agent-of-empires/pull/7954) by [@Raj-Vaghela](https://github.com/Raj-Vaghela) ([`a9112c4`](https://github.com/agent-of-empires/agent-of-empires/commit/a9112c43efeacc16dd6c6ffa703a54f662bfe104))
+- **session:** Refuse a terminal fork that can't launch in its sandbox in [#7962](https://github.com/agent-of-empires/agent-of-empires/pull/7962) by [@JoaoAnt42](https://github.com/JoaoAnt42) ([`875f256`](https://github.com/agent-of-empires/agent-of-empires/commit/875f256453b03fa9df88a0825dbe4cea714c9d4c))
+- **tui:** Respect blocked markers in the send dialog in [#7992](https://github.com/agent-of-empires/agent-of-empires/pull/7992) by [@wufei-png](https://github.com/wufei-png) ([`4302f19`](https://github.com/agent-of-empires/agent-of-empires/commit/4302f1902f6799e1da57b70da8a52351e4396abe))
+- **session:** Align capture and polling for plugin status hooks in [#7990](https://github.com/agent-of-empires/agent-of-empires/pull/7990) by [@wufei-png](https://github.com/wufei-png) ([`328d76c`](https://github.com/agent-of-empires/agent-of-empires/commit/328d76c5fa6e9be5c98b08f1bad1e7aaf94a2628))
+- **session:** Refuse a Structured view fork that crosses a sandbox in [#7959](https://github.com/agent-of-empires/agent-of-empires/pull/7959) by [@JoaoAnt42](https://github.com/JoaoAnt42) ([`2f45cf5`](https://github.com/agent-of-empires/agent-of-empires/commit/2f45cf52079d5188392549d8c53c446b1fcc7f2e))
+- **web:** Redial on resume when Daemon is marked unreachable in [#7960](https://github.com/agent-of-empires/agent-of-empires/pull/7960) by [@athal7](https://github.com/athal7) ([`72bb642`](https://github.com/agent-of-empires/agent-of-empires/commit/72bb64284a2d13b6720698115ea7c844de948b13))
+- **acp:** Give Claude and Codex longer before a silent turn is cancelled in [#7972](https://github.com/agent-of-empires/agent-of-empires/pull/7972) by [@JfowlerSIAI](https://github.com/JfowlerSIAI) ([`f326706`](https://github.com/agent-of-empires/agent-of-empires/commit/f326706c3aaf92bb0c7bce1346a288fb10b12ff7))
+- **web:** Keep the reading position in a structured conversation in [#7986](https://github.com/agent-of-empires/agent-of-empires/pull/7986) by [@JfowlerSIAI](https://github.com/JfowlerSIAI) ([`9ff7b5a`](https://github.com/agent-of-empires/agent-of-empires/commit/9ff7b5a2385d438101b5c69ad9f6b14e5839edcb))
+- **web:** Return pasted image paths for the receiving terminal in [#7997](https://github.com/agent-of-empires/agent-of-empires/pull/7997) by [@wufei-png](https://github.com/wufei-png) ([`6c1a65c`](https://github.com/agent-of-empires/agent-of-empires/commit/6c1a65cdaf7fff5498b0a73204c890f13bc33801))
+- **acp:** Let a delete cancel a resume that waits for its locks in [#7979](https://github.com/agent-of-empires/agent-of-empires/pull/7979) by [@JfowlerSIAI](https://github.com/JfowlerSIAI) ([`807d5d0`](https://github.com/agent-of-empires/agent-of-empires/commit/807d5d0a965dfc59d1d08fb38ad03bd42149d9d1))
+- **acp:** Keep paged control replay consistent during retention in [#7989](https://github.com/agent-of-empires/agent-of-empires/pull/7989) by [@wufei-png](https://github.com/wufei-png) ([`8af5609`](https://github.com/agent-of-empires/agent-of-empires/commit/8af5609d7dfc4de208f1bc37186075184a015505))
+
+
+### Features
+
+- **serve:** Transcribe speech through a configured server in [#7558](https://github.com/agent-of-empires/agent-of-empires/pull/7558) by [@njbrake](https://github.com/njbrake) ([`6442b32`](https://github.com/agent-of-empires/agent-of-empires/commit/6442b32c1591e3efb36a38ae1ecd8ec2c5eb6783))
+- **plugin-api:** Report a preassigned conversation's existence with session.capture.exists in [#7641](https://github.com/agent-of-empires/agent-of-empires/pull/7641) by [@Seluj78](https://github.com/Seluj78) ([`c2b0be0`](https://github.com/agent-of-empires/agent-of-empires/commit/c2b0be08ec7a41284aa680fa7054330d5179cb5c))
+- **acp:** Install plugin-declared adapters from the plugin's own lock in [#7697](https://github.com/agent-of-empires/agent-of-empires/pull/7697) by [@Seluj78](https://github.com/Seluj78) ([`8a1203a`](https://github.com/agent-of-empires/agent-of-empires/commit/8a1203a62515a25c5c025183ec736c08bcde534c))
+- **plugin-api:** Check a session's reach with sessions.reach.check in [#7932](https://github.com/agent-of-empires/agent-of-empires/pull/7932) by [@cwrau](https://github.com/cwrau) ([`5561128`](https://github.com/agent-of-empires/agent-of-empires/commit/5561128bfc2a1b96090d4632e073ac0b39ee0af2))
+- **plugin-api:** Add a live session status snapshot in [#7931](https://github.com/agent-of-empires/agent-of-empires/pull/7931) by [@cwrau](https://github.com/cwrau) ([`df7bfa3`](https://github.com/agent-of-empires/agent-of-empires/commit/df7bfa3e4fe62bb89280a10a67637bbbcc03c859))
+- **web:** Preview toggle for approval options, plan from _meta in [#7849](https://github.com/agent-of-empires/agent-of-empires/pull/7849) by [@Seluj78](https://github.com/Seluj78) ([`5b965d1`](https://github.com/agent-of-empires/agent-of-empires/commit/5b965d11ea6fdbc2bb235db60897c9739e765cb4))
+- **web:** Make session surface switching per-device where supported in [#7767](https://github.com/agent-of-empires/agent-of-empires/pull/7767) by [@athal7](https://github.com/athal7) ([`92550d2`](https://github.com/agent-of-empires/agent-of-empires/commit/92550d2809156451e39c737b3b2c5aaa448ae3e7))
+- **push:** Revoke web push notifications when handled in [#7970](https://github.com/agent-of-empires/agent-of-empires/pull/7970) by [@athal7](https://github.com/athal7) ([`6ec7d0c`](https://github.com/agent-of-empires/agent-of-empires/commit/6ec7d0c5285883fde2825ebe43ab4855e17bedc7))
+
+
+### Other
+
+- Make disk_watch lifecycle test deterministic by simulating file-watch wake in [#7994](https://github.com/agent-of-empires/agent-of-empires/pull/7994) by [@athal7](https://github.com/athal7) ([`b3accb9`](https://github.com/agent-of-empires/agent-of-empires/commit/b3accb998fdfeee90bcee9d2cae2847f8567941f))
+
+
+**Full Changelog**: https://github.com/agent-of-empires/agent-of-empires/compare/v1.31.0...v1.32.0
+
 ## [1.31.0](https://github.com/agent-of-empires/agent-of-empires/releases/tag/v1.31.0) - 2026-12-23
 
 
