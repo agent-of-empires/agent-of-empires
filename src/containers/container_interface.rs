@@ -194,6 +194,51 @@ fn canonical_source(host_path: &str) -> String {
     )
 }
 
+/// The values `args` gives the flag `long`, or its one-letter form `short`.
+fn flag_values<'a>(
+    args: &'a [String],
+    short: &'a str,
+    long: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    args.iter().enumerate().filter_map(move |(i, arg)| {
+        if arg == short || arg == long {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if arg.starts_with("--") {
+            return arg.strip_prefix(long)?.strip_prefix('=');
+        }
+        let value = arg.strip_prefix(short)?;
+        Some(value.strip_prefix('=').unwrap_or(value))
+    })
+}
+
+/// Whether the raw run arguments `args` set the variable or mount the container path `name`.
+fn raw_args_set(args: &[String], name: &str) -> bool {
+    if !name.starts_with('/') {
+        return flag_values(args, "-e", "--env").any(|v| v.split('=').next() == Some(name));
+    }
+    flag_values(args, "-v", "--volume").any(|v| {
+        let mut parts = v.split(':');
+        let first = parts.next();
+        parts.next().or(first) == Some(name)
+    }) || flag_values(args, "--mount", "--mount")
+        .flat_map(|v| v.split(','))
+        .filter_map(|field| field.split_once('='))
+        .any(|(key, path)| matches!(key, "dst" | "destination" | "target") && path == name)
+        || flag_values(args, "--tmpfs", "--tmpfs").any(|v| v.split(':').next() == Some(name))
+}
+
+/// Whether `args` can set variables they do not name.
+fn raw_args_set_unnamed_env(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        matches!(
+            flag,
+            "--env-file" | "--env-host" | "--env-merge" | "--secret"
+        )
+    })
+}
+
 #[derive(Default)]
 pub struct ContainerConfig {
     pub working_dir: String,
@@ -242,36 +287,31 @@ impl ContainerConfig {
     /// provider input: the one decision on reusing a container for its providers.
     ///
     /// Compares, in memory, the names this build's providers can set and those the label
-    /// lists, absence included. Which entry supplies a value does not matter. A variable the
-    /// build leaves unset may still come from the container's image. A name
-    /// `extra_run_args` mentions is skipped: those arguments outrank the build's, and no
-    /// container is compared on them. Nothing is read when no name is left.
+    /// lists, absence included; a label that does not parse lists none. Which entry supplies
+    /// a value does not matter. A variable the build leaves unset may still come from the
+    /// container's image, or from an `extra_run_args` source that does not name it, such as
+    /// `--env-file`. A name `extra_run_args` sets itself is skipped: those arguments outrank
+    /// the build's, and no container is compared on them. Nothing is read when no name is
+    /// left.
     ///
-    /// `env` is the container's `KEY=value` list, `None` where the runtime does not report
-    /// it, which refuses the container; `image_env` is its image's.
+    /// `env` is the container's `KEY=value` list and `image_env` its image's.
     pub(crate) fn provider_inputs_match<E>(
         &self,
         label: Option<&str>,
-        env: impl FnOnce() -> Result<Option<Vec<String>>, E>,
+        env: impl FnOnce() -> Result<Vec<String>, E>,
         image_env: impl FnOnce() -> Result<Vec<String>, E>,
         binds: impl FnOnce() -> Result<Vec<VolumeMount>, E>,
     ) -> Result<bool, E> {
         let mut names = self.provider_inputs.clone();
-        if let Some(label) = label {
-            let Ok(created_for) = serde_json::from_str::<Vec<String>>(label) else {
-                return Ok(false);
-            };
-            names.extend(created_for);
-        }
+        let created_for = label.and_then(|label| serde_json::from_str::<Vec<String>>(label).ok());
+        names.extend(created_for.into_iter().flatten());
         let raw = &self.run_policy.extra_run_args;
-        names.retain(|name| !raw.iter().any(|arg| arg.contains(name.as_str())));
+        names.retain(|name| !raw_args_set(raw, name));
         let (paths, keys): (Vec<_>, Vec<_>) = names.iter().partition(|name| name.starts_with('/'));
         if names.is_empty() {
             return Ok(true);
         }
-        let Some(env) = env()? else {
-            return Ok(false);
-        };
+        let env = env()?;
         fn value<'a>(env: &'a [String], key: &str) -> Option<&'a str> {
             env.iter()
                 .find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
@@ -287,7 +327,7 @@ impl ContainerConfig {
                 _ => {}
             }
         }
-        if !unplanned.is_empty() {
+        if !unplanned.is_empty() && !raw_args_set_unnamed_env(raw) {
             let image = image_env()?;
             if (unplanned.iter()).any(|(key, held)| value(&image, key) != Some(*held)) {
                 return Ok(false);
@@ -316,7 +356,7 @@ impl ContainerConfig {
         }
         let matched = self.provider_inputs_match(
             Some(&label),
-            || Ok::<_, std::convert::Infallible>(Some(env)),
+            || Ok::<_, std::convert::Infallible>(env),
             || Ok(Vec::new()),
             || Ok(built.volumes.clone()),
         );
@@ -423,31 +463,17 @@ mod tests {
             (
                 "same",
                 Some(label),
-                Some("KEY=1 OTHER=x"),
+                "KEY=1 OTHER=x",
                 "",
                 bind("a", true),
                 true,
             ),
-            (
-                "unlabelled",
-                None,
-                Some("KEY=2"),
-                "",
-                bind("a", true),
-                false,
-            ),
-            (
-                "unset",
-                Some(label),
-                Some("OTHER=x"),
-                "",
-                bind("a", true),
-                false,
-            ),
+            ("unlabelled", None, "KEY=2", "", bind("a", true), false),
+            ("unset", Some(label), "OTHER=x", "", bind("a", true), false),
             (
                 "old key left",
                 Some(label),
-                Some("KEY=1 OLD=x"),
+                "KEY=1 OLD=x",
                 "",
                 bind("a", true),
                 false,
@@ -455,24 +481,24 @@ mod tests {
             (
                 "image key",
                 Some(label),
-                Some("KEY=1 OLD=x"),
+                "KEY=1 OLD=x",
                 "OLD=x",
                 bind("a", true),
                 true,
             ),
             (
-                "not reported",
-                Some(label),
-                None,
+                "unreadable label",
+                Some("{"),
+                "KEY=1 OLD=x",
                 "",
                 bind("a", true),
-                false,
+                true,
             ),
-            ("no bind", Some(label), Some("KEY=1"), "", Vec::new(), false),
+            ("no bind", Some(label), "KEY=1", "", Vec::new(), false),
             (
                 "other file",
                 Some(label),
-                Some("KEY=1"),
+                "KEY=1",
                 "",
                 bind("b", true),
                 false,
@@ -480,7 +506,7 @@ mod tests {
             (
                 "writable",
                 Some(label),
-                Some("KEY=1"),
+                "KEY=1",
                 "",
                 bind("a", false),
                 false,
@@ -489,7 +515,7 @@ mod tests {
             let list = |env: &str| env.split(' ').map(String::from).collect::<Vec<_>>();
             let matched = plan.provider_inputs_match(
                 label,
-                || Ok::<_, ()>(env.map(list)),
+                || Ok::<_, ()>(list(env)),
                 || Ok(list(image)),
                 || Ok(binds),
             );
@@ -503,12 +529,31 @@ mod tests {
             Err(()),
             "a failed inspect decides nothing"
         );
-        plan.run_policy.extra_run_args = vec!["-eKEY=2".into(), "-v=/x:/root/key".into()];
-        assert_eq!(
-            unread(&plan, None),
-            Ok(true),
-            "raw arguments outrank the plan"
-        );
+        for (args, skipped) in [
+            ("-eKEY=2 -v=/x:/root/key", true),
+            ("--env KEY --mount type=bind,src=/x,dst=/root/key", true),
+            ("--env=KEY=2 --volume /x:/root/key:ro", true),
+            ("-e KEY_2=x -v /x:/root/key", false),
+            ("--label KEY=2 -v /x:/root/key", false),
+            ("-e KEY=2 -v /root/key:/x", false),
+        ] {
+            plan.run_policy.extra_run_args = args.split(' ').map(String::from).collect();
+            let expected = if skipped { Ok(true) } else { Err(()) };
+            assert_eq!(unread(&plan, None), expected, "{args}");
+        }
+        plan.run_policy.extra_run_args = vec!["--env-file=/x".into()];
+        for (env, reused) in [("KEY=1 OLD=x", true), ("KEY=2 OLD=x", false)] {
+            let env = env.split(' ').map(String::from).collect();
+            let binds = bind("a", true);
+            let matched =
+                plan.provider_inputs_match(Some(label), || Ok(env), || Err(()), || Ok(binds));
+            assert_eq!(
+                matched,
+                Ok(reused),
+                "an env file may set what the plan does not"
+            );
+        }
+        plan.run_policy.extra_run_args.clear();
         plan.provider_inputs.clear();
         assert_eq!(unread(&plan, None), Ok(true), "no provider on either side");
         assert_eq!(

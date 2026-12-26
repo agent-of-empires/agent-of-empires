@@ -498,23 +498,11 @@ impl ContainerRuntime {
 
     /// Read actual runtime configuration, not desired create arguments.
     pub(crate) fn inspect_container(&self, name_or_id: &str) -> Result<Option<InspectedContainer>> {
-        let mut command = self.base.command();
-        match self.kind {
-            RuntimeKind::Docker | RuntimeKind::Podman => {
-                command.args(["container", "inspect", name_or_id]);
-            }
-            RuntimeKind::AppleContainer => {
-                command.args(["inspect", name_or_id]);
-            }
-        }
-        let output = self.base.probe_output(&mut command)?;
-        if !output.status.success() {
-            return Err(DockerError::InspectFailed(
-                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            ));
-        }
-        let value: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+        let args = ["container", "inspect", name_or_id];
+        let value = self.inspect_json(match self.kind {
+            RuntimeKind::Docker | RuntimeKind::Podman => &args,
+            RuntimeKind::AppleContainer => &args[1..],
+        })?;
         let mut inspected = match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => Self::parse_inspected_container(&value)?,
             RuntimeKind::AppleContainer => Self::parse_apple_inspected_container(&value)?,
@@ -534,6 +522,19 @@ impl ContainerRuntime {
             })?;
         }
         Ok(Some(inspected))
+    }
+
+    fn inspect_json(&self, args: &[&str]) -> Result<Value> {
+        let mut command = self.base.command();
+        command.args(args);
+        let output = self.base.probe_output(&mut command)?;
+        if !output.status.success() {
+            return Err(DockerError::InspectFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|error| DockerError::InspectFailed(error.to_string()))
     }
 
     fn parse_inspected_container(value: &Value) -> Result<InspectedContainer> {
@@ -759,6 +760,42 @@ impl ContainerRuntime {
         })
     }
 
+    /// The `KEY=value` environment `container inspect` reports, the image's included.
+    fn apple_container_env(container: &Value) -> Result<Vec<String>> {
+        Self::apple_env(container.pointer("/0/configuration/initProcess/environment"))
+    }
+
+    /// The environment `container image inspect` reports for the variant `container` runs.
+    /// An image that sets none leaves `Env` out.
+    fn apple_image_env(container: &Value, image: &Value) -> Result<Vec<String>> {
+        let platform = container.pointer("/0/configuration/platform");
+        let same = |variant: &&Value| {
+            ["os", "architecture"].iter().all(|field| {
+                let wanted = platform.and_then(|platform| platform.get(field));
+                wanted.is_some() && variant.pointer(&format!("/platform/{field}")) == wanted
+            })
+        };
+        let variants = image.pointer("/0/variants").and_then(Value::as_array);
+        let Some(variant) = variants.and_then(|variants| variants.iter().find(same)) else {
+            return Self::apple_env(None);
+        };
+        match variant.pointer("/config/config/Env") {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            env => Self::apple_env(env),
+        }
+    }
+
+    /// Never puts a value in the error.
+    fn apple_env(env: Option<&Value>) -> Result<Vec<String>> {
+        let entries = env.and_then(Value::as_array).and_then(|env| {
+            let entries = env.iter().map(|entry| entry.as_str().map(str::to_owned));
+            entries.collect()
+        });
+        entries.ok_or_else(|| {
+            DockerError::InspectFailed("Apple inspect returned a malformed environment".into())
+        })
+    }
+
     pub fn container_working_dir(&self, name: &str) -> Option<String> {
         if !matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
             return None;
@@ -819,7 +856,7 @@ impl ContainerRuntime {
         )
     }
 
-    /// [`ContainerConfig::provider_inputs_match`] for the container `name`. A container
+    /// `ContainerConfig::provider_inputs_match` for the container `name`. A container
     /// without the label is compared on the names of `config` alone.
     pub fn provider_inputs_match(&self, name: &str, config: &ContainerConfig) -> Result<bool> {
         let label = self.inspect_container_label(
@@ -828,19 +865,40 @@ impl ContainerRuntime {
         )?;
         config.provider_inputs_match(
             label.as_deref(),
-            || {
-                if !matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
-                    return Ok(None);
+            || match self.kind {
+                RuntimeKind::Docker | RuntimeKind::Podman => self.inspect_env("container", name),
+                RuntimeKind::AppleContainer => {
+                    Self::apple_container_env(&self.inspect_json(&["inspect", name])?)
                 }
-                self.inspect_env("container", name).map(Some)
             },
             || {
+                if self.kind == RuntimeKind::AppleContainer {
+                    let container = self.inspect_json(&["inspect", name])?;
+                    let image = container
+                        .pointer("/0/configuration/image/reference")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DockerError::InspectFailed("Apple inspect returned no image".into())
+                        })?;
+                    let image = self.inspect_json(&["image", "inspect", image])?;
+                    return Self::apple_image_env(&container, &image);
+                }
                 let image = self.inspect_format("container", "{{.Image}}", name)?;
                 self.inspect_env("image", String::from_utf8_lossy(&image).trim())
             },
             || {
                 let inspected = self.inspect_container(name)?;
-                Ok(inspected.map_or_else(Vec::new, |inspected| inspected.bind_mounts))
+                let mut binds = inspected.map_or_else(Vec::new, |inspected| inspected.bind_mounts);
+                if !self.supports_read_only_volumes() {
+                    // Created writable whatever the plan asks.
+                    for bind in &mut binds {
+                        let planned = config.volumes.iter();
+                        bind.read_only = planned
+                            .filter(|v| v.container_path == bind.container_path)
+                            .any(|v| v.read_only);
+                    }
+                }
+                Ok(binds)
             },
         )
     }
@@ -1357,6 +1415,46 @@ mod tests {
                 None
             );
         }
+        let container = json!([{"configuration": {
+            "platform": {"os": "linux", "architecture": "arm64"},
+            "initProcess": {"environment": ["KEY=a=b", "PATH=/bin"]},
+        }}]);
+        assert_eq!(
+            ContainerRuntime::apple_container_env(&container).unwrap(),
+            ["KEY=a=b", "PATH=/bin"]
+        );
+        let variant = |arch: &str, config: Value| {
+            json!({
+                "platform": {"os": "linux", "architecture": arch, "variant": "v8"},
+                "config": {"config": config},
+            })
+        };
+        let amd = variant("amd64", json!({"Env": ["KEY=amd"]}));
+        for (arm, expected) in [
+            (json!({"Env": ["KEY=arm"]}), vec!["KEY=arm"]),
+            (json!({}), vec![]),
+        ] {
+            let image = json!([{"variants": [amd, variant("arm64", arm)]}]);
+            assert_eq!(
+                ContainerRuntime::apple_image_env(&container, &image).unwrap(),
+                expected
+            );
+        }
+        assert!(
+            ContainerRuntime::apple_image_env(&container, &json!([{"variants": [amd]}])).is_err()
+        );
+        for init in [
+            json!({}),
+            json!({"environment": null}),
+            json!({"environment": ["s3cret", 3]}),
+        ] {
+            let error = ContainerRuntime::apple_container_env(
+                &json!([{"configuration": {"initProcess": init}}]),
+            )
+            .unwrap_err();
+            assert!(!error.to_string().contains("s3cret"));
+        }
+
         for payload in [
             json!([{"configuration": {"labels": []}}]),
             json!([{"configuration": {"labels": {(key): 3}}}]),

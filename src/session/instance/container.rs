@@ -620,7 +620,8 @@ impl Instance {
         }
         // After every reload above, which may have replaced the tool.
         let command = self.get_tool_command().into_owned();
-        // Fence native content around runtime effects, not reentrant hooks.
+        // Fence native content around runtime effects, not reentrant hooks. Refuses a row
+        // whose store move is pending, so no container is reused for one.
         let mut content_admission =
             Some(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(self)?);
         // Every lock is given up around the hook and taken back once the slot is free, after
@@ -696,11 +697,6 @@ impl Instance {
             // Already up: not a come-up, so don't re-mint. Fill lazily only if a
             // fresh process attached to a running container with no values yet.
             self.ensure_before_start_env(false, &launch_config, &mut scoped_hook)?;
-            if self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION {
-                self.refresh_container_id(&container)?;
-                self.reconcile_container_workdir(&container);
-                return Ok((container, false));
-            }
             // Still rotating the copy in its store.
             if self.predates_shared_credential(&container, &command, &profile_config.session)? {
                 anyhow::bail!(
