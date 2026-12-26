@@ -71,6 +71,7 @@ When the session's agent declares [model providers](../plugin-api.md#provider-ro
 - a Podman `--secret` or `--env-merge` that sets a provider variable: pass that variable with `-e` or `environment` instead;
 - a mount of a provider's credential path that AoE also mounts, or one the runtime does not report in a form AoE can compare, such as a Podman overlay (`:O`) or a `--mount` of type `image`: remove it;
 - a directory bind over that path that gains or loses `bind-nonrecursive`: undo that, or recreate the container;
+- a bind over a parent of that path that is added, changed or removed while AoE cannot see the files the runtime binds, as with a remote engine, a Podman machine, a Docker socket AoE does not recognize, or a source that exists only in Docker Desktop's VM: undo that, or recreate the container;
 - a provider variable nothing sets while the session's image is not present locally, so the image may set it: pull the image;
 - a proxy variable a provider declares that Docker's `config.json` sets for some daemons only, or that a remote Podman may forward: set it with `-e`;
 - a provider variable the container holds that no source AoE reads set when it was created, such as `[containers] env` or `env_host` in Podman's `containers.conf`: set it with `environment` or `-e`, or take it out of that file and recreate the container, which still holds it;

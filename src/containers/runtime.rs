@@ -9,7 +9,7 @@ use super::container_interface::{
     VolumeMount, RECREATE,
 };
 use super::error::{DockerError, Result};
-use super::fresh_inputs::{self, FreshImage, MountSource, Mounted};
+use super::fresh_inputs::{self, FreshImage, HostFiles, MountSource, Mounted};
 use super::image_pull;
 use super::image_update::LocalDigest;
 use super::runtime_base::RuntimeBase;
@@ -908,7 +908,21 @@ impl ContainerRuntime {
                 Some(other) => self.mounted(other, false),
             },
             |asked| self.podman_forwards_proxies(asked),
+            || self.host_files(),
         )
+    }
+
+    fn host_files(&self) -> HostFiles {
+        let Ok(engine) = super::execution::RuntimeExecutionSnapshot::capture(self) else {
+            return HostFiles::Unseen;
+        };
+        let desktop = engine.endpoint.ends_with("/.docker/desktop/docker.sock");
+        let in_vm = self.kind == RuntimeKind::Docker && (cfg!(target_os = "macos") || desktop);
+        match (engine.local_mounts, in_vm) {
+            (false, _) => HostFiles::Unseen,
+            (true, true) => HostFiles::Shared,
+            (true, false) => HostFiles::Same,
+        }
     }
 
     /// `ContainerConfig::sources_at_create` for this runtime.
@@ -1533,7 +1547,7 @@ mod tests {
     /// the same `--mount` is the same delivery, one from another `--mount` is not.
     #[test]
     fn an_unchanged_mount_matches_what_the_runtime_reports() {
-        use crate::containers::fresh_inputs::{delivered, same_delivery, FreshInputs};
+        use crate::containers::fresh_inputs::{delivered, FreshInputs};
         use serde_json::json;
         use RuntimeKind::{Docker, Podman};
         let dir = tempfile::tempdir().unwrap();
@@ -1626,11 +1640,8 @@ mod tests {
                 let mounts = fresh.mounts(&config, |_| Ok(Vec::new())).unwrap();
                 delivered(&mounts, "/root/key").unwrap()
             };
-            assert!(same_delivery(&planned(arg), &held), "{arg} {inspected}");
-            assert!(
-                !same_delivery(&planned(other), &held),
-                "{other} {inspected}"
-            );
+            assert_eq!(planned(arg), held, "{arg} {inspected}");
+            assert_ne!(planned(other), held, "{other} {inspected}");
         }
     }
 

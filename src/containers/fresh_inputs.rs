@@ -263,8 +263,8 @@ pub(super) enum MountSource {
     Shallow(String),
     /// A named volume, or another mount kind by what identifies it.
     Named(String),
-    /// Nothing from outside the container: a tmpfs, or an anonymous volume, which the
-    /// runtime reports under a name it made up (see [`same_delivery`]).
+    /// Nothing from outside the container: a tmpfs, or an anonymous volume. A runtime reports
+    /// that one as `Named`, under a name it made up (see [`Mounted::may_be_anonymous`]).
     Empty,
     Unknown(Unknown),
 }
@@ -304,13 +304,25 @@ impl Mounted {
         self.path.components().count()
     }
 
+    /// The rest of `path` under this mount.
+    fn below<'p>(&self, path: &'p str) -> &'p Path {
+        let below = Path::new(path).strip_prefix(&self.path);
+        below.unwrap_or(Path::new(""))
+    }
+
     /// Whether nothing from outside the container is here.
     pub(super) fn is_empty(&self) -> bool {
-        match &self.source {
-            MountSource::Empty => true,
-            MountSource::Named(name) => is_generated_volume_name(name),
-            _ => false,
-        }
+        self.source == MountSource::Empty
+    }
+
+    /// Whether a mount read from a container has a name like those the runtime makes up for an
+    /// anonymous volume: 64 hex digits on Docker and Podman, a UUID on Apple Container. A user
+    /// can give a volume such a name too, so this alone settles nothing.
+    pub(super) fn may_be_anonymous(&self) -> bool {
+        let MountSource::Named(name) = &self.source else {
+            return false;
+        };
+        matches!(name.len(), 64 | 36) && name.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
     }
 
     fn same_source(&self, other: &Self) -> bool {
@@ -333,13 +345,18 @@ fn canonical(path: &Path) -> String {
 
 /// What a path gets: the file or volume, the path inside the volume, and whether it is
 /// read-only.
-type Delivered = Option<(MountSource, PathBuf, bool)>;
+pub(super) type Delivered = Option<(MountSource, PathBuf, bool)>;
 
-/// Whether an existing container holds at a path what a new one would.
-pub(super) fn same_delivery(planned: &Delivered, held: &Delivered) -> bool {
-    let anonymous =
-        matches!(held, Some((MountSource::Named(name), ..)) if is_generated_volume_name(name));
-    planned == held || planned.is_none() && anonymous
+/// How far this machine's files are those a runtime binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostFiles {
+    /// The runtime reads the same files.
+    Same,
+    /// The runtime runs in a VM that shares some of them: what is here is there, and what is
+    /// not may still be.
+    Shared,
+    /// Another machine's, or not known.
+    Unseen,
 }
 
 /// Whether the two hold the same file, one of them through a bind without the mounts below
@@ -370,50 +387,93 @@ pub(super) fn driven_volume(
     (!empty).then(|| MountSource::Named(format!("driver {driver} {options:?}")))
 }
 
-/// Whether the runtime made up the volume name `name`, as it does for an anonymous volume:
-/// 64 hex digits on Docker and Podman, a UUID on Apple Container.
-fn is_generated_volume_name(name: &str) -> bool {
-    matches!(name.len(), 64 | 36) && name.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-}
-
 /// The deepest mount over `path`.
-fn covering<'m>(mounts: &'m [Mounted], path: &str) -> Option<&'m Mounted> {
+pub(super) fn covering<'m>(mounts: &'m [Mounted], path: &str) -> Option<&'m Mounted> {
     let over = mounts
         .iter()
         .filter(|m| Path::new(path).starts_with(&m.path));
     over.max_by_key(|mount| mount.depth())
 }
 
-/// What `mounts` deliver at `path`, through the deepest mount over it. A mount below `path`
-/// is not looked at.
+/// What `mounts` deliver at `path`, through the deepest mount over it, by the names the runtime
+/// knows sources by. A mount below `path` is not looked at.
 pub(super) fn delivered(mounts: &[Mounted], path: &str) -> std::result::Result<Delivered, Unknown> {
     let Some(mount) = covering(mounts, path) else {
         return Ok(None);
     };
-    let below = Path::new(path).strip_prefix(&mount.path);
-    let below = below.unwrap_or(Path::new(""));
+    let below = mount.below(path);
+    let on_host = |host: &str| {
+        let file = lexical_normalize(&Path::new(host).join(below));
+        file.to_string_lossy().into_owned()
+    };
     let source = match &mount.source {
         MountSource::Empty => return Ok(None),
         MountSource::Unknown(reason) => return Err(reason.clone()),
-        MountSource::Host(host) | MountSource::Shallow(host) if below.as_os_str().is_empty() => {
-            MountSource::Host(canonical(Path::new(host)))
+        MountSource::Shallow(host) if !below.as_os_str().is_empty() => {
+            MountSource::Shallow(on_host(host))
         }
-        MountSource::Host(host) | MountSource::Shallow(host) => {
-            let file = Path::new(host).join(below);
-            if !file.exists() {
-                return Ok(None);
-            }
-            match &mount.source {
-                MountSource::Shallow(_) => MountSource::Shallow(canonical(&file)),
-                _ => MountSource::Host(canonical(&file)),
-            }
-        }
+        MountSource::Host(host) | MountSource::Shallow(host) => MountSource::Host(on_host(host)),
         MountSource::Named(name) => {
             let source = MountSource::Named(name.clone());
             return Ok(Some((source, mount.within.join(below), mount.read_only)));
         }
     };
     Ok(Some((source, PathBuf::new(), mount.read_only)))
+}
+
+/// `delivered`, which `mounts` gave for `path`, as far as this machine's files tell: a file a
+/// bind of its parent does not hold is nothing, and links are followed. Also whether they
+/// leave open that there is such a file.
+pub(super) fn seen(
+    delivered: &Delivered,
+    mounts: &[Mounted],
+    path: &str,
+    files: HostFiles,
+) -> (Delivered, bool) {
+    use MountSource::{Host, Shallow};
+    let named = || delivered.clone();
+    let Some((source @ (Host(file) | Shallow(file)), within, read_only)) = delivered else {
+        return (named(), false);
+    };
+    let Some(mount) = covering(mounts, path) else {
+        return (named(), false);
+    };
+    let whole = mount.below(path).as_os_str().is_empty();
+    let here = match (files, &mount.source) {
+        (HostFiles::Same, _) => true,
+        (HostFiles::Shared, Host(root) | Shallow(root)) => Path::new(root).exists(),
+        _ => false,
+    };
+    if !here {
+        return (named(), !whole);
+    }
+    if !whole {
+        use std::io::ErrorKind::NotADirectory;
+        match Path::new(file).try_exists() {
+            Ok(true) => {}
+            Ok(false) => return (None, false),
+            Err(error) if error.kind() == NotADirectory => return (None, false),
+            Err(_) => return (named(), true),
+        }
+    }
+    let file = canonical(Path::new(file));
+    let source = match source {
+        Shallow(_) => Shallow(file),
+        _ => Host(file),
+    };
+    (Some((source, within.clone(), *read_only)), false)
+}
+
+/// Whether two binds that differ by name lead to the same file here, which says nothing about
+/// a runtime that reads other files.
+pub(super) fn same_file_here(planned: &Delivered, held: &Delivered) -> bool {
+    use MountSource::Host;
+    match (planned, held) {
+        (Some((Host(a), _, new)), Some((Host(b), _, old))) => {
+            new == old && canonical(Path::new(a)) == canonical(Path::new(b))
+        }
+        _ => false,
+    }
 }
 
 /// The source `-v`, a `--mount` bind or volume, or `extra_volumes` names.
@@ -874,8 +934,16 @@ impl<'a> FreshInputs<'a> {
             let read_only = volume.read_only && !apple;
             mounts.push(Mounted::new(&volume.container_path, source, read_only));
         }
+        // Docker makes no anonymous volume where `--volumes-from` already mounts one.
+        let taken_over: Vec<_> = mounts[..first_own].iter().map(|m| m.path.clone()).collect();
+        let yields = |anonymous: &Mounted| {
+            self.kind == RuntimeKind::Docker && taken_over.contains(&anonymous.path)
+        };
         for path in &config.anonymous_volumes {
-            mounts.push(Mounted::new(path, MountSource::Empty, false));
+            let anonymous = Mounted::new(path, MountSource::Empty, false);
+            if !yields(&anonymous) {
+                mounts.push(anonymous);
+            }
         }
         for volume in &config.named_ignore_volumes {
             let source = if apple {
@@ -909,6 +977,9 @@ impl<'a> FreshInputs<'a> {
                 }
                 _ => continue,
             };
+            if *flag == "volume" && mount.is_empty() && yields(&mount) {
+                continue;
+            }
             let earlier = mounts[first_own..].iter().find(|m| m.path == mount.path);
             if let Some(earlier) = earlier.filter(|earlier| !earlier.same_source(&mount)) {
                 // An anonymous volume gives way to any other mount of its path.
