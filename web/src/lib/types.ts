@@ -137,8 +137,6 @@ export interface SessionResponse {
   notify_on_idle: boolean | null;
   notify_on_error: boolean | null;
   view?: "structured" | "terminal";
-  /** Absent on older daemons. */
-  context_resume?: ContextResumeAvailability;
   acp_worker_state?: AcpWorkerState;
   /** How the worker is coming up; present only while `acp_worker_state` is `resuming`. */
   acp_worker_start?: { kind: "first_start" | "resume"; started_at: string };
@@ -231,23 +229,6 @@ export type SessionStatus =
   | "Unknown"
   | "Deleting"
   | "Creating";
-
-export type ContextResumeUnavailableReason =
-  | "agent_unsupported"
-  | "sandbox_unsupported"
-  | "command_unsupported"
-  | "forced_fresh"
-  | "invalid_target"
-  | "fork_pending"
-  | "previous_failure"
-  | "no_target";
-
-export type ContextResumeIndeterminateReason = "runtime_check_required" | "agent_handshake_required";
-
-export type ContextResumeAvailability =
-  | { state: "available" }
-  | { state: "indeterminate"; reason: ContextResumeIndeterminateReason }
-  | { state: "unavailable"; reason: ContextResumeUnavailableReason };
 
 export interface ResizeMessage {
   type: "resize";
