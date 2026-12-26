@@ -30,9 +30,23 @@ pub(super) fn session_selector(
     words: &[String],
 ) -> Option<String> {
     let strategy = agent.session_support.as_ref()?.resume;
+    // The word after a value option is its value, whatever it looks like.
+    let value_options = agent.managed_argv_table().value_options;
+    let mut is_value = false;
+    let options: Vec<&String> = words
+        .iter()
+        .skip(1)
+        .filter(|word| {
+            if std::mem::take(&mut is_value) {
+                return false;
+            }
+            is_value = value_options.contains(&word.as_str());
+            true
+        })
+        .collect();
     let flag_present = |flag: &str| {
-        words.iter().skip(1).any(|word| {
-            word == flag
+        options.iter().any(|word| {
+            word.as_str() == flag
                 || word
                     .strip_prefix(flag)
                     .is_some_and(|rest| rest.starts_with('='))
@@ -1650,6 +1664,24 @@ mod tests {
                 "{command}"
             );
             assert_eq!(bare_cmd, format!("{command} resume {sid}"));
+        }
+    }
+
+    #[test]
+    fn an_option_value_is_not_read_as_a_session_selector() {
+        let claude = crate::agents::native_definition("claude").unwrap();
+        for (args, selector) in [
+            ("--system-prompt --continue", None),
+            ("--append-system-prompt --resume", None),
+            ("--system-prompt x --continue", Some("--continue")),
+            ("--system-prompt=x --resume y", Some("--resume")),
+        ] {
+            let words = shell_words::split(&format!("claude {args}")).unwrap();
+            assert_eq!(
+                super::session_selector(claude, &words).as_deref(),
+                selector,
+                "{args}"
+            );
         }
     }
 
