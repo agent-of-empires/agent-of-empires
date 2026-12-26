@@ -11,6 +11,7 @@ test("a refused word keeps the focus in its form, and Escape closes only the for
       ? r.fulfill({ json: { words: [{ word: "merge", heard: [] }], hinted: 1 } })
       : r.fulfill({ status: 400, json: { error: "speech_word_refused", message } }),
   );
+  await page.route("**/api/speech/suggestions", (r) => r.fulfill({ json: { on: true, waiting: [], dismissed: [] } }));
   await page.goto("/settings/speech");
   const row = page.getByRole("button", { name: "Edit merge" });
   await row.press("Enter");
