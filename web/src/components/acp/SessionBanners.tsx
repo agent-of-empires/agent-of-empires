@@ -294,12 +294,11 @@ export function StartupWaitLine({
     }
   };
   const costId = useId();
-  const cost = [
-    sentPending && `Restarting stops the message you sent. Send it again once ${agent} is ready.`,
-    queuedPending && `Queued messages are sent once ${agent} is ready.`,
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const cost = sentPending
+    ? "Unsent messages stay queued. Messages already delivered are not sent again."
+    : queuedPending
+      ? "Unsent messages stay queued."
+      : "";
   const offerRestart =
     canRestart && (seconds >= RESTART_OFFERED_AFTER_S || restartState === "retrying" || restartState === "failed");
   return (
@@ -349,7 +348,7 @@ export function StartupWaitLine({
         </span>
       )}
       {canRestart && confirmation?.sessionId === sessionId && (
-        <StartupFreshDialog agent={agent} onConfirm={restart} onCancel={() => setConfirmation(null)} />
+        <StartupFreshDialog agent={agent} cost={cost} onConfirm={restart} onCancel={() => setConfirmation(null)} />
       )}
     </div>
   );
@@ -357,10 +356,12 @@ export function StartupWaitLine({
 
 function StartupFreshDialog({
   agent,
+  cost,
   onConfirm,
   onCancel,
 }: {
   agent: string;
+  cost: string;
   onConfirm: () => Promise<void>;
   onCancel: () => void;
 }) {
@@ -383,8 +384,8 @@ function StartupFreshDialog({
       }
     >
       <p className="text-meta text-text-secondary">
-        Start a fresh {agent} conversation? This stops the current start. Your message will not be resent; send it once
-        the agent is ready.
+        Start a fresh {agent} conversation? This stops the current start.
+        {cost && ` ${cost}`}
       </p>
     </Dialog>
   );

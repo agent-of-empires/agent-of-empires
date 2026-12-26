@@ -128,6 +128,7 @@ recordedTest(
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
     const restarted = page.waitForResponse((r) => r.url().endsWith("/acp/restart") && r.request().method() === "POST");
     await restart.click();
+    await expect(page.getByRole("dialog")).toContainText("Unsent messages stay queued.");
     await page.getByTestId("startup-fresh-confirm").click();
     const res = await restarted;
     const firstRecovery = res.request().postDataJSON();

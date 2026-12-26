@@ -629,25 +629,20 @@ describe("StartupWaitLine", () => {
 
   it.each([
     [
-      "warns that a sent prompt will be stopped",
+      "keeps a sent message that has not reached the agent",
       true,
       false,
-      "Restarting stops the message you sent. Send it again once Claude Code is ready.",
+      "Unsent messages stay queued. Messages already delivered are not sent again.",
     ],
+    ["keeps queued messages", false, true, "Unsent messages stay queued."],
     [
-      "says queued messages still go to the replacement",
-      false,
+      "distinguishes delivery when both kinds of message are pending",
       true,
-      "Queued messages are sent once Claude Code is ready.",
+      true,
+      "Unsent messages stay queued. Messages already delivered are not sent again.",
     ],
-    [
-      "says both when a sent and a queued prompt wait",
-      true,
-      true,
-      "Restarting stops the message you sent. Send it again once Claude Code is ready. Queued messages are sent once Claude Code is ready.",
-    ],
-    ["has no caption with nothing pending", false, false, ""],
-  ])("Restart %s", (_label, sentPending, queuedPending, description) => {
+    ["does not mention messages when none are pending", false, false, ""],
+  ])("Start fresh %s", (_label, sentPending, queuedPending, description) => {
     vi.useFakeTimers();
     reducedMotion(true);
     render(
@@ -658,14 +653,18 @@ describe("StartupWaitLine", () => {
         queuedPending={queuedPending}
         canRestart
         restartEpoch={0}
+        establishmentRevision={startupRevision()}
       />,
     );
     act(() => vi.advanceTimersByTime(30_000));
-    const describedBy = screen
-      .getByRole("button", { name: "Start fresh Claude Code" })
-      .getAttribute("aria-describedby");
+    const fresh = screen.getByRole("button", { name: "Start fresh Claude Code" });
+    const describedBy = fresh.getAttribute("aria-describedby");
     expect(describedBy ? document.getElementById(describedBy)?.textContent : "").toBe(description);
     expect(screen.queryByTestId("startup-wait-restart-cost")?.textContent ?? "").toBe(description);
+    fireEvent.click(fresh);
+    expect(screen.getByRole("dialog").querySelector("p")?.textContent?.trim()).toBe(
+      ["Start a fresh Claude Code conversation? This stops the current start.", description].filter(Boolean).join(" "),
+    );
   });
 });
 
