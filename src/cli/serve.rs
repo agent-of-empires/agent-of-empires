@@ -2464,9 +2464,49 @@ async fn replace_managed_launch(
 
 pub const APPLY_SERVE_SETTINGS_HELPER: &str = "__apply-serve-settings";
 const SERVE_SETTINGS_FD: std::os::fd::RawFd = 4;
+const SERVE_SETTINGS_RESULT_PREFIX: &str = "serve.settings-result.";
 
 fn serve_settings_result(id: uuid::Uuid) -> Result<crate::session::ResolvedDataFile> {
-    launch_file(&format!("serve.settings-result.{id}"))
+    launch_file(&format!("{SERVE_SETTINGS_RESULT_PREFIX}{id}"))
+}
+
+fn expire_serve_settings_results() {
+    use std::time::Duration;
+
+    let Ok(dir) = crate::session::get_app_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(SERVE_SETTINGS_RESULT_PREFIX))
+        else {
+            continue;
+        };
+        let Ok(id) = uuid::Uuid::parse_str(id) else {
+            continue;
+        };
+        if entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(3600))
+        {
+            let _ = serve_settings_result(id).and_then(|file| file.remove());
+        }
+    }
+}
+
+fn save_serve_settings_result(
+    id: uuid::Uuid,
+    result: std::result::Result<u32, String>,
+) -> Result<()> {
+    serve_settings_result(id)?.replace(&serde_json::to_vec(&result)?)
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -2634,10 +2674,11 @@ async fn apply_serve_settings(pid: u32, change: ServeSettingsChange) -> Result<(
 
 pub(crate) fn stage_serve_settings(
     change: ServeSettingsChange,
-) -> Result<(String, tokio::process::Child)> {
+) -> Result<(uuid::Uuid, tokio::process::Child)> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let transaction = crate::daemon::lifecycle::Transaction::try_acquire()?;
+    expire_serve_settings_results();
     let request = ServeSettingsRequest {
         id: uuid::Uuid::new_v4(),
         predecessor: std::process::id(),
@@ -2645,6 +2686,7 @@ pub(crate) fn stage_serve_settings(
     };
     let mut payload = tempfile::tempfile_in(crate::session::get_app_dir()?)?;
     payload.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    require_private_serve_payload(&payload)?;
     serde_json::to_writer(&mut payload, &request)?;
     let mut command = daemon_helper_command(&crate::process::executable_for_native_launch()?);
     command
@@ -2652,25 +2694,53 @@ pub(crate) fn stage_serve_settings(
         .stdin(transaction.handoff()?);
     crate::process::inherit_file_at_fd(&mut command, payload, SERVE_SETTINGS_FD)?;
     let child = tokio::process::Command::from(command).spawn()?;
-    Ok((request.id.to_string(), child))
+    Ok((request.id, child))
 }
 
-/// Complete a settings change admitted by the Daemon's Unix settings route.
-pub async fn finish_serve_settings() -> Result<()> {
+pub(crate) async fn reap_serve_settings_helper(id: uuid::Uuid, mut child: tokio::process::Child) {
+    let detail = match child.wait().await {
+        Ok(status) if status.success() => return,
+        Ok(status) => status.to_string(),
+        Err(error) => error.to_string(),
+    };
+    // This Daemon is still running, so the helper failed before taking it down.
+    let outcome = Err(format!(
+        "Web serving settings helper failed ({detail}); restart the Daemon before retrying"
+    ));
+    if let Err(error) = save_serve_settings_result(id, outcome) {
+        tracing::warn!(target: "serve.lifecycle", "Could not report Web settings helper failure: {error:#}");
+    }
+}
+
+fn require_private_serve_payload(file: &std::fs::File) -> Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let transaction = crate::daemon::lifecycle::Transaction::receive()?;
-    let payload = std::fs::File::open(format!("/dev/fd/{SERVE_SETTINGS_FD}"))
-        .context("Missing Web serving settings handoff")?;
-    nix::unistd::close(SERVE_SETTINGS_FD)?;
-    let meta = payload.metadata()?;
+    let meta = file.metadata()?;
     anyhow::ensure!(
         meta.is_file()
             && meta.nlink() == 0
             && meta.uid() == nix::unistd::geteuid().as_raw()
             && meta.mode() & 0o077 == 0,
-        "Invalid Web serving settings handoff"
+        "Web serving settings require a private, unlinked handoff file"
     );
+    Ok(())
+}
+
+/// Complete a settings change admitted by the Daemon's Unix settings route.
+pub async fn finish_serve_settings() -> Result<()> {
+    use std::os::fd::FromRawFd as _;
+
+    let transaction = crate::daemon::lifecycle::Transaction::receive()?;
+    // SAFETY: fcntl checks the inherited descriptor and returns a fresh descriptor on success.
+    let fd = unsafe { nix::libc::fcntl(SERVE_SETTINGS_FD, nix::libc::F_DUPFD_CLOEXEC, 3) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("Missing Web serving settings handoff");
+    }
+    // SAFETY: the successful duplication transferred ownership to this process.
+    let payload = unsafe { std::fs::File::from_raw_fd(fd) };
+    require_private_serve_payload(&payload)?;
+    nix::unistd::close(SERVE_SETTINGS_FD)?;
     let mut request: ServeSettingsRequest = serde_json::from_reader(payload)?;
     let profile = std::mem::take(&mut request.change.profile);
     let outcome = async {
@@ -2696,8 +2766,10 @@ pub async fn finish_serve_settings() -> Result<()> {
         .await?;
         Ok::<_, anyhow::Error>(successor.pid)
     };
-    let result = outcome.await.map_err(|error| format!("{error:#}"));
-    serve_settings_result(request.id)?.replace(&serde_json::to_vec(&result)?)
+    save_serve_settings_result(
+        request.id,
+        outcome.await.map_err(|error| format!("{error:#}")),
+    )
 }
 
 fn persist_serve_settings(args: &ServeArgs) -> Result<()> {

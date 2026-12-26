@@ -942,8 +942,8 @@ pub(crate) async fn update_serve_settings(
 
     match tokio::task::spawn_blocking(move || crate::cli::serve::stage_serve_settings(change)).await
     {
-        Ok(Ok((id, mut child))) => {
-            tokio::spawn(async move { child.wait().await });
+        Ok(Ok((id, child))) => {
+            tokio::spawn(crate::cli::serve::reap_serve_settings_helper(id, child));
             (StatusCode::ACCEPTED, Json(id)).into_response()
         }
         Ok(Err(error)) if error.is::<TransactionBusy>() => {
