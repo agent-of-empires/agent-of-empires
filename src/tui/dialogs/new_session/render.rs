@@ -261,12 +261,13 @@ impl NewSessionDialog {
             .missing_plugin_agents
             .iter()
             .filter(|offer| !self.available_tools.contains(&offer.agent))
-            .map(|offer| {
-                Line::styled(
-                    format!("  {}: needs {}", offer.agent, offer.install_command),
-                    Style::default().fg(theme.dimmed),
+            .flat_map(|offer| {
+                crate::tui::dialogs::info::wrap_to_width(
+                    &format!("  {}: needs {}", offer.agent, offer.install_command),
+                    dialog_width.min(area.width).saturating_sub(4) as usize,
                 )
             })
+            .map(|row| Line::styled(row, Style::default().fg(theme.dimmed)))
             .collect();
         constraints.push(Constraint::Length(missing.len() as u16));
         constraints.push(Constraint::Length(1));

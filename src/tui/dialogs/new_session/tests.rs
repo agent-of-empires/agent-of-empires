@@ -1749,6 +1749,8 @@ fn a_missing_plugin_agent_shows_its_install_command_and_cannot_be_picked() {
         !shown.contains("gh:acme/opencode"),
         "an available agent needs no plugin"
     );
+    let narrow = screen_of(&mut dialog, 40, 40);
+    assert!(narrow.contains("gh:acme/zzagent"), "{narrow}");
     dialog.set_tool("zzagent");
     assert_eq!(dialog.selected_tool(), "claude");
 }
