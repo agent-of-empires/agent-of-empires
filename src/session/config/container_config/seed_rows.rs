@@ -99,10 +99,11 @@ struct Difference {
 }
 
 /// The paths one row seeds. `paths` fold case, as a case-insensitive filesystem
-/// does, so no spelling reaches another role's credential. `rewrites` keep
-/// theirs, because the copy rewrites only a file spelled as declared.
+/// does, so no spelling reaches another role's credential, and hold every
+/// spelling listed. `rewrites` keep theirs, because the copy rewrites only a
+/// file spelled as declared.
 struct Claims {
-    paths: BTreeMap<PathBuf, (String, SeedKind)>,
+    paths: BTreeMap<PathBuf, BTreeMap<String, SeedKind>>,
     rewrites: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
@@ -112,8 +113,11 @@ fn fold(name: &str) -> PathBuf {
 
 impl Claims {
     fn of(row: &AgentConfigMount) -> Self {
-        let mut paths = BTreeMap::new();
-        let mut claim = |name: &str, kind| paths.insert(fold(name), (name.to_owned(), kind));
+        let mut paths = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut claim = |name: &str, kind| {
+            let spellings = paths.entry(fold(name)).or_default();
+            spellings.insert(name.to_owned(), kind);
+        };
         for name in &row.copy_files {
             let preserve = row.preserve_files.contains(name);
             let codex = name == "config.toml" && agent_format_is_codex_json(row.tool_name);
@@ -171,7 +175,7 @@ impl Claims {
         if own.covers(&fold(&name)) {
             return None;
         }
-        own.paths = BTreeMap::from([(fold(&name), (name, kind))]);
+        own.paths = BTreeMap::from([(fold(&name), BTreeMap::from([(name, kind)]))]);
         Some(own)
     }
 
@@ -179,8 +183,8 @@ impl Claims {
     fn directory_over(&self, path: &Path) -> Option<&str> {
         path.ancestors()
             .skip(1)
-            .find_map(|parent| self.paths.get(parent))
-            .map(|(name, _)| name.as_str())
+            .find_map(|parent| self.paths.get(parent)?.keys().next())
+            .map(String::as_str)
     }
 
     fn covers(&self, path: &Path) -> bool {
@@ -191,8 +195,8 @@ impl Claims {
     /// other declaration changes the store.
     fn applied_rewrites(&self) -> impl Iterator<Item = (&PathBuf, &BTreeSet<String>)> {
         self.rewrites.iter().filter(|(file, _)| {
-            let mut copied = self.paths.values();
-            copied.any(|(name, _)| file.starts_with(name))
+            let mut copied = self.paths.values().flat_map(BTreeMap::keys);
+            copied.any(|name| file.starts_with(name))
         })
     }
 
@@ -213,29 +217,34 @@ impl Claims {
     }
 
     fn one_way(&self, other: &Self) -> Option<Difference> {
-        for (path, (name, kind)) in &self.paths {
-            let theirs = match other.paths.get(path) {
-                Some((spelled, theirs)) if kind.agrees(*theirs) => {
-                    // One file to a case-insensitive filesystem, yet a rewrite
-                    // applies under one of the two spellings only.
-                    if Path::new(spelled) == Path::new(name)
-                        || !(self.rewrites_within(path) || other.rewrites_within(path))
-                    {
-                        continue;
-                    }
-                    format!("spells it {spelled}")
+        for (path, mine) in &self.paths {
+            let theirs = other.paths.get(path);
+            if theirs == Some(mine) {
+                continue;
+            }
+            // One file to a case-insensitive filesystem, yet a rewrite applies
+            // under one of two spellings only.
+            let rewritten = self.rewrites_within(path) || other.rewrites_within(path);
+            let directory = other.directory_over(path);
+            for (name, kind) in mine {
+                let found = match theirs {
+                    Some(theirs) => theirs.iter().find_map(|(spelled, theirs)| {
+                        if !kind.agrees(*theirs) {
+                            return Some(theirs.to_string());
+                        }
+                        (rewritten && spelled != name).then(|| format!("spells it {spelled}"))
+                    }),
+                    None => directory
+                        .map(|directory| format!("seeds the whole {directory} directory once")),
+                };
+                if let Some(theirs) = found {
+                    return Some(Difference {
+                        path: name.clone(),
+                        mine: kind.to_string(),
+                        theirs,
+                    });
                 }
-                Some((_, theirs)) => theirs.to_string(),
-                None => match other.directory_over(path) {
-                    Some(directory) => format!("seeds the whole {directory} directory once"),
-                    None => continue,
-                },
-            };
-            return Some(Difference {
-                path: name.clone(),
-                mine: kind.to_string(),
-                theirs,
-            });
+            }
         }
         self.applied_rewrites().find_map(|(path, keys)| {
             let theirs = match other.rewrites.get(path) {
@@ -408,7 +417,10 @@ impl SeedRows {
         let mut claims = Claims::of(row);
         if self.left(row) {
             let held = |name: &Path| self.store.join(name).symlink_metadata().is_ok();
-            claims.paths.retain(|_, (name, _)| held(Path::new(name)));
+            claims.paths.retain(|_, spellings| {
+                spellings.retain(|name, _| held(Path::new(name)));
+                !spellings.is_empty()
+            });
             claims.rewrites.retain(|name, _| held(name));
         }
         claims
@@ -755,6 +767,7 @@ mod tests {
             ("", false),
             ("copy_dirs = [\"Plugins\"]\n", false),
             ("copy_dirs = [\"plugins\"]\n", true),
+            ("copy_dirs = [\"plugins\", \"Plugins\"]\n", true),
         ] {
             for tool in ["claude", "antigravity"] {
                 let temporary = tempfile::tempdir().unwrap();
