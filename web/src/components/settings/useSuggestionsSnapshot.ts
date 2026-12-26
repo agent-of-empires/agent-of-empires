@@ -17,6 +17,32 @@ export function useSuggestionsSnapshot() {
     setFailed(!data);
   }, []);
 
+  const patchAutoStart = useCallback(
+    (
+      providerId: string,
+      criterion: string,
+      autoStart: { cap: number; in_flight: number; retained: boolean } | null,
+    ) => {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          providers: prev.providers.map((provider) =>
+            provider.id !== providerId
+              ? provider
+              : {
+                  ...provider,
+                  sources: provider.sources.map((source) =>
+                    source.criterion !== criterion ? source : { ...source, auto_start: autoStart },
+                  ),
+                },
+          ),
+        };
+      });
+    },
+    [],
+  );
+
   useEffect(() => {
     mounted.current = true;
     // Deferred so the first load does not set state inside the effect body.
@@ -27,5 +53,5 @@ export function useSuggestionsSnapshot() {
     };
   }, [reload]);
 
-  return { snapshot, failed, reload };
+  return { snapshot, failed, reload, patchAutoStart };
 }

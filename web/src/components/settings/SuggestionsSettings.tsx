@@ -130,6 +130,11 @@ interface Props {
   snapshot: SuggestionsSnapshot | null;
   failed: boolean;
   reload: () => Promise<void>;
+  patchAutoStart?: (
+    providerId: string,
+    criterion: string,
+    autoStart: { cap: number; in_flight: number; retained: boolean } | null,
+  ) => void;
   readOnly: boolean;
   onOpenSuggestions?: (dismissed: boolean) => void;
   presetFocus?: PresetFocus;
@@ -147,6 +152,7 @@ export function SuggestionsSettings({
   snapshot,
   failed,
   reload,
+  patchAutoStart,
   readOnly,
   onOpenSuggestions,
   presetFocus,
@@ -245,6 +251,7 @@ export function SuggestionsSettings({
           disabled={disabled}
           onBack={() => (presetFocus?.returnToSuggestions ? onOpenSuggestions?.(false) : setView(null))}
           onSaved={reload}
+          patchAutoStart={patchAutoStart}
         />
       );
     }
@@ -366,7 +373,7 @@ export function SuggestionsSettings({
                     <div className="truncate text-meta text-text-secondary">{summary}</div>
                     {source.auto_start && (
                       <div className="text-meta text-text-secondary">
-                        {`Auto start · up to ${source.auto_start.cap} per refresh, ${source.auto_start.in_flight} in flight per Project`}
+                        {`Auto start · up to ${source.auto_start.cap} per refresh, ${source.auto_start.in_flight} in flight per Project${source.auto_start.retained ? ", counting finished Sessions until archived or trashed" : ""}`}
                       </div>
                     )}
                     {fromOtherPeople(source.criterion) && (

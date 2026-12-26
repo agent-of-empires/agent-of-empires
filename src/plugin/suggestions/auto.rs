@@ -12,10 +12,13 @@ pub const MAX_IN_FLIGHT: u32 = 10;
 
 /// How far one criterion's auto start may go: `cap` items per refresh, and
 /// `in_flight` Sessions running at once in any one Project the kind resolves to.
+/// With `retained`, the kind's Sessions hold that limit until archived or
+/// trashed instead of only while they run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoStart {
     pub cap: u32,
     pub in_flight: u32,
+    pub retained: bool,
 }
 
 /// `Some(start)` turns auto start on for the criterion, `None` off. `true` only
@@ -39,11 +42,18 @@ pub fn set_auto_start(
         .is_some();
     match start {
         Some(start) => conn.execute(
-            "INSERT INTO suggestion_auto_start (profile, provider_id, criterion, cap, in_flight)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO suggestion_auto_start (profile, provider_id, criterion, cap, in_flight, retained)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (profile, provider_id, criterion)
-             DO UPDATE SET cap = ?4, in_flight = ?5",
-            params![profile, provider_id, criterion, start.cap, start.in_flight],
+             DO UPDATE SET cap = ?4, in_flight = ?5, retained = ?6",
+            params![
+                profile,
+                provider_id,
+                criterion,
+                start.cap,
+                start.in_flight,
+                start.retained
+            ],
         )?,
         None => conn.execute(
             "DELETE FROM suggestion_auto_start
@@ -61,7 +71,7 @@ pub fn auto_starts(
     profile: &str,
 ) -> rusqlite::Result<HashMap<(String, String), AutoStart>> {
     conn.prepare(
-        "SELECT provider_id, criterion, cap, in_flight
+        "SELECT provider_id, criterion, cap, in_flight, retained
          FROM suggestion_auto_start WHERE profile = ?1",
     )?
     .query_map([profile], |row| {
@@ -70,6 +80,7 @@ pub fn auto_starts(
             AutoStart {
                 cap: row.get(2)?,
                 in_flight: row.get(3)?,
+                retained: row.get(4)?,
             },
         ))
     })?
@@ -245,7 +256,11 @@ pub fn attach_auto(conn: &Connection, profile: &str, snapshot: &mut Value) -> ru
         for source in provider["sources"].as_array_mut().into_iter().flatten() {
             let criterion = source["criterion"].as_str().unwrap_or_default().to_string();
             source["auto_start"] = match starts.get(&(provider_id.clone(), criterion)) {
-                Some(start) => json!({ "cap": start.cap, "in_flight": start.in_flight }),
+                Some(start) => json!({
+                    "cap": start.cap,
+                    "in_flight": start.in_flight,
+                    "retained": start.retained
+                }),
                 None => Value::Null,
             };
         }
@@ -289,7 +304,11 @@ mod tests {
     const P: &str = "acme.github";
 
     fn on(cap: u32, in_flight: u32) -> Option<AutoStart> {
-        Some(AutoStart { cap, in_flight })
+        Some(AutoStart {
+            cap,
+            in_flight,
+            retained: false,
+        })
     }
 
     fn candidates(conn: &Connection) -> Vec<String> {
@@ -310,9 +329,26 @@ mod tests {
             auto_starts(&conn, "p").unwrap().get(&key),
             Some(&AutoStart {
                 cap: 5,
-                in_flight: 2
+                in_flight: 2,
+                retained: false,
             })
         );
+        set_auto_start(
+            &conn,
+            "p",
+            P,
+            "assigned",
+            Some(AutoStart {
+                cap: 5,
+                in_flight: 2,
+                retained: true,
+            }),
+        )
+        .unwrap();
+        assert!(auto_starts(&conn, "p")
+            .unwrap()
+            .get(&key)
+            .is_some_and(|start| start.retained));
         assert!(auto_starts(&conn, "other").unwrap().is_empty());
         set_auto_start(&conn, "p", P, "assigned", None).unwrap();
         assert!(auto_starts(&conn, "p").unwrap().is_empty());
