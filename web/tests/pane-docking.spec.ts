@@ -550,4 +550,58 @@ test.describe("Dockable pane system", () => {
     expect(await widths()).toEqual(before);
     await expect(() => expectWithinStrip(strip, diffClose)).toPass({ timeout: 5000 });
   });
+
+  test("a font change keeps a keyboard-focused close button in view when its tab fits the strip", async ({ page }) => {
+    const title = "very-long-session-title-that-overflows";
+    await page.addInitScript(() => localStorage.setItem("aoe-sidebar-width", "480"));
+    await openSession(page);
+    await mockSessionsList(page, () => [{ id: SESSION, title }]);
+    await page.goto(`/session/${SESSION}`);
+    await terminalBelowDiff(page);
+    await page.getByLabel(`Move ${title} · 1 to bottom dock`).click();
+    await page.getByLabel("Move diff to bottom dock").click();
+    await openFromPaneMenu(page, "files");
+    await dragTab(page, "files", await tabCenter(page, "diff"), async () => {
+      const zone = (await page.getByTestId("pane-split-bottom-0-after").boundingBox())!;
+      await page.mouse.move(zone.x + zone.width / 2, zone.y + zone.height / 2, { steps: 6 });
+    });
+    await expect.poll(() => dockTabOrder(page, "bottom")).toEqual(["terminal:pinch-test:0", "diff", "files"]);
+    const strip = page.locator('[data-pane-dock="bottom"][data-pane-group="0"] [role="tablist"] > div').first();
+    const active = page.getByTestId("pane-tab-terminal:pinch-test:0");
+    // The click right after a drag is swallowed.
+    await expect(async () => {
+      await active.click();
+      await expect(active).toHaveAttribute("aria-selected", "true", { timeout: 500 });
+    }).toPass({ timeout: 5000 });
+    const diffTab = page.getByTestId("pane-tab-diff").locator("..");
+    const diffClose = page.getByLabel("Close Diff");
+    await page.setViewportSize({ width: 860, height: 720 });
+    const slack = () => strip.evaluate((el) => [el.clientWidth, el.scrollWidth - el.clientWidth]);
+    await expect.poll(async () => (await slack())[1]).toBeGreaterThan(20);
+    await page.getByTestId("pane-tab-diff").focus();
+    await page.keyboard.press("Tab");
+    await expect(diffClose).toBeFocused();
+    const tabWidth = await diffTab.evaluate((el) => (el as HTMLElement).offsetWidth);
+    expect(tabWidth).toBeLessThanOrEqual((await slack())[0]);
+    // Scroll until the close button just fits, so that a small move takes it past the strip's edge.
+    await diffClose.evaluate((el) => {
+      const strip = el.closest("[role=tablist]")!.firstElementChild!;
+      strip.scrollLeft += el.getBoundingClientRect().right - strip.getBoundingClientRect().right + 1;
+    });
+    await expectWithinStrip(strip, diffClose);
+
+    const layout = () =>
+      Promise.all([strip, active, diffTab].map((l) => l.evaluate((el) => (el as HTMLElement).offsetWidth)));
+    const before = await layout();
+    const closeLeft = () => diffClose.evaluate((el) => (el as HTMLElement).offsetLeft);
+    const left = await closeLeft();
+    await page.evaluate(async () => {
+      await document.fonts.load('12px "JetBrains Mono"');
+      document.documentElement.style.setProperty("--aoe-app-font", '"JetBrains Mono"');
+    });
+    await expect.poll(closeLeft).toBeGreaterThan(left + 2);
+    // The tab and the strip keep their widths: only the close button moves inside the tab.
+    expect(await layout()).toEqual(before);
+    await expect(() => expectWithinStrip(strip, diffClose)).toPass({ timeout: 5000 });
+  });
 });

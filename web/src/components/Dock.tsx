@@ -212,8 +212,8 @@ export function Dock({
   const isDraggingRef = useRef(isDragging);
   /** The active tab last brought into view. */
   const alignedIdRef = useRef("");
-  /** The strip's width and each tab's ends, as last seen by an alignment. */
-  const layoutRef = useRef({ width: 0, ends: new Map<HTMLElement, string>() });
+  /** The strip's width and the ends of each tab and its buttons, as last seen by an alignment. */
+  const layoutRef = useRef({ width: 0, ends: new Map<Element, string>() });
   /** A key press turns a mouse-focused tab `:focus-visible`, so how it got focus is recorded on arrival. */
   const focusedByKeyboardRef = useRef(false);
   /** The button of the tab holding keyboard focus, watched like the active one. */
@@ -245,12 +245,18 @@ export function Dock({
       return leftOf(el) + (el.offsetWidth > width ? close.offsetLeft + close.offsetWidth : el.offsetWidth);
     };
     const last = layoutRef.current;
-    const ends = new Map<HTMLElement, string>(
-      [...tabElsRef.current.values()].map((el) => [el, `${leftOf(el)} ${rightOf(el)}`]),
-    );
+    const ends = new Map<Element, string>();
+    for (const el of tabElsRef.current.values()) {
+      ends.set(el, `${leftOf(el)} ${rightOf(el)}`);
+      for (const button of el.children as HTMLCollectionOf<HTMLElement>)
+        ends.set(button, `${button.offsetLeft} ${button.offsetWidth}`);
+    }
     layoutRef.current = { width, ends };
     // The user may have scrolled elsewhere, so an update that leaves this tab in place does not scroll.
-    if (alignedIdRef.current === activeId && last.width === width && last.ends.get(tab) === ends.get(tab)) return;
+    // Its focused button counts too: at its minimum width a tab keeps its ends while its close button moves.
+    const watched = focused?.parentElement === tab ? [tab, focused] : [tab];
+    const unmoved = watched.every((el) => last.ends.get(el) === ends.get(el));
+    if (alignedIdRef.current === activeId && last.width === width && unmoved) return;
     alignedIdRef.current = activeId;
     // A tab wider than the strip cannot show all its controls, so the focused one goes first.
     const control = tab.offsetWidth > width && focused?.parentElement === tab ? focused : null;
