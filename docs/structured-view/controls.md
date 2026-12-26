@@ -24,6 +24,10 @@ YOLO sessions are unaffected by Auto. To keep Manual, set `mode = "default"` und
 
 ## Approvals
 
+An approval card appears when an agent wants to run a tool that needs your consent. What the card shows and how it clears depend on whether the Session runs as a Worker or a pane.
+
+### Worker sessions
+
 When the agent wants to run a tool that needs approval, a card appears. **Benign** tools (read, search, list) take a single tap. **Destructive** ones (`rm -rf`, `git push --force`, writes to system paths) take an 800 ms long-press with a confirmation ring, so a single tap is reserved for deny. The web card shows a one-line preview of the call in its header (the command, or the path); a benign approval starts collapsed and a destructive one expanded.
 
 ```toml
@@ -38,6 +42,12 @@ On a phone, a pending approval, plan or question also shows in a bar just above 
 
 Some agents put a **question** in the permission options rather than an allow/deny vocabulary (pi's `ask_user_question` sends one `allow_once` option per answer). The daemon spots that (every option carries the same kind, so there is no allow/deny meaning to read) and renders the labels as one button each. **Dismiss** cancels the request rather than answering it, so the agent is never handed an answer you did not pick, and a destructive tool keeps its hold-to-confirm on every answer that would run it. Lists mixing kinds stay on the Allow / Always / Deny buttons.
 
+### Pane sessions
+
+A pane Session's structured surface shows an approval card when its agent plugin both feeds the transcript and declares a reply transport. The Daemon publishes the plugin's pending approval on the Session row, and the dashboard draws the card on the pane Session's own cards surface. The card shows the plugin's prompt title, and offers **Allow** and **Deny** only: there is no Always and no hold-to-confirm. A prompt whose options are answers rather than allow and deny leaves no card here.
+
+Answering the card writes the plugin's reply and sends its declared keys into the pane. A successful response confirms only that the Daemon delivered the reply; the card stays until the provider acknowledges the prompt by no longer reporting it. Until then the card offers **Retry Allow** or **Retry Deny** for the choice you already made, and each Retry sends a fresh reply with a new response id and wakes the pane again. The Daemon records one choice per prompt and refuses a different one, so a Retry always repeats that choice. If the pane could not be woken, the card shows the reason and offers the same Retry. If the reply could not be written, or for any other refusal or unconfirmed answer, the reason is shown on the card and it stays answerable. The card clears when the provider stops reporting the prompt. A pane plugin that declares no reply transport shows no approval card.
+
 ### Approving from the TUI home list
 
 Select a structured session and press `a` to answer its first pending approval without entering the transcript. The dialog shows the session, tool, target, and any destructive warning; long text is elided, so open the structured view when you need the full request. `a` allows, `A` allows always, `d` denies; arrows or Tab select a button, Enter submits, Escape closes without answering. Requests whose options are answers rather than allow/deny send you to the structured view, so the home action never picks an answer implicitly.
@@ -50,7 +60,7 @@ Some agents ask a structured question mid-turn rather than guessing. The daemon 
 - MCP forms can add **text** fields (typed by format, so email / URL / date get the matching control), **number** and **integer** fields, and yes/no checkboxes, pre-filled with any default the agent supplies.
 - **Submit** sends your answers and the turn continues. **Skip** answers nothing and leaves a short note; **Cancel** aborts the tool call.
 - Your answer is recorded in the transcript as your turn, so the history shows what you chose.
-- A URL-mode elicitation renders as an **Open link** card in the web dashboard, showing the link's host and full URL. Open link opens it in a new tab and confirms with an explicit `open` action: that means you opened the link (consent), not that the sign-in finished. A generic `accept` on a URL request is rejected. The card never opens the link by itself, and only `http` and `https` links open (`http` shows a warning). If the browser blocks the popup, the request stays pending and the card shows the link to open by hand, then an **I opened the link** button confirms. When the dashboard is not on a loopback host, the card warns that sign-in returning to localhost may not finish from another machine (#6656). **Decline** and **Cancel** behave as above.
+- A URL-mode elicitation renders as an **Open link** card in the web dashboard, showing the link's host and full URL. Open link opens it in a new tab and confirms with an explicit `open` action: that means you opened the link (consent), not that the sign-in finished. A generic `accept` on a URL request is rejected. The card never opens the link by itself, and only `http` and `https` links open (`http` shows a warning). If the browser blocks the popup, the request stays pending and the card shows the link to open by hand, then an **I opened the link** button confirms. When the dashboard is not on a loopback host, the card warns that sign-in returning to localhost may not finish from another machine. **Decline** and **Cancel** behave as above.
 - In the TUI a URL request never opens anything by itself. A toast and a status-line hint mark it pending. `a` in the transcript pane opens a picker with the full URL and the agent's message. Enter on **Open link** opens it in the browser and confirms with `open`, **Decline** declines, and Esc dismisses the picker and leaves the request pending. A failed open toasts and leaves the request pending. After a disconnect or lag, Open keeps the picker open until fresh session state arrives and asks you to try again.
 - Required fields and every schema constraint (selection min/max, text length, pattern, numeric range) are enforced before Submit, and the daemon re-validates, so a stale or malformed answer never reaches the agent.
 

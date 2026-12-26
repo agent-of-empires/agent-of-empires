@@ -2,6 +2,25 @@
   "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
+      "id": "acp.pane-approval",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/components/acp/PaneApprovals.test.tsx",
+        "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx"
+      ],
+      "components": ["web/src/components/acp/PaneApprovals.tsx", "web/src/components/acp/StructuredView.tsx"],
+      "notes": "A pane Session has no control stream, so the Daemon publishes its plugin approval on the row and answers POST /api/sessions/{id}/acp/approvals/{nonce} through the plugin. The card posts Allow or Deny with the row's nonce, keeps the accepted choice as Retry until the row stops publishing the nonce after the provider acknowledges it, keeps the other pending card, shows a refusal and re-enables, draws no card for a choice approval whose options are answers, and draws only on the pane's own fed surface: a worker row carries the same list, choices included, and its cards come from the control stream instead. Each card's controls are described by that prompt's title and optional target, and the Retry control keeps that description. A settled prompt (`pending_target_gone`) drops the card instead of offering a retry, a refusal shows the API's `message` rather than its JSON body, an unconfirmed answer re-enables the controls, focus moves to the card's Retry control after a 204, and when the row clears the nonce focus moves to the next card, or to this Session's own transcript when none survives rather than to a kept-but-hidden view of another Session, while a user who moved on elsewhere keeps their place. What it does not establish is a rendered round trip against a live pane or a real 20 s timeout: the fixtures answer fetch, not a plugin, and the timeout is only observed through a rejected fetch."
+    },
+    {
+      "id": "acp.pane-approval-focus",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/pane-approval-focus.spec.ts"],
+      "components": ["web/src/components/acp/PaneApprovals.tsx", "web/src/components/acp/StructuredView.tsx"],
+      "notes": "Browser focus recovery for a pane Session's card: a 204 keeps the card retryable and moves focus to its Retry control, a row that clears the nonce then moves focus to the next card, clearing the last card falls back to this Session's transcript, and focus the user moved elsewhere stays there when a held answer lands or the row clears."
+    },
+    {
       "id": "agent.per-device-surface",
       "kind": "vitest",
       "risk": "medium",
@@ -223,6 +242,25 @@
         "web/src/lib/panes.ts"
       ],
       "notes": "The right dock keeps Diff, Files, Background, plugins, then terminals in that order. A file picked in Diff or Files opens behind an Agent | file tab strip in the main area; Agent keeps the file open, the file tab returns to it, and its close button closes it. The right dock maximizes over the main area and restores. Between 768px and 1100px it is a modal sheet that takes focus, closes on Escape or a backdrop click, returns focus to its opener, and closes when a file is picked."
+    },
+    {
+      "id": "terminal.home-terminal",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": [
+        "tests/home-terminal.spec.ts",
+        "src/lib/__tests__/paneLayout.test.ts",
+        "src/hooks/__tests__/useOrphanSweep.test.tsx"
+      ],
+      "components": [
+        "web/src/components/HomeTerminalPage.tsx",
+        "web/src/hooks/useHomeTerminal.ts",
+        "web/src/lib/homeShells.ts",
+        "web/src/lib/paneLayout.ts",
+        "src/tmux/home_terminal.rs",
+        "src/server/api/home_terminal.rs"
+      ],
+      "notes": "Desktop opens the home terminal in a bottom panel on a page without a Session, by the top bar button or Cmd/Ctrl+`; + asks the Daemon for the running shells and takes a free index, and closing shell 0 or one that ended never sends a DELETE. A phone opens it full screen from the header's menu. Its tabs stay out of the Sessions' docks, while a Session's terminal tab opened or closed in either place follows in the other. The refusals (not signed in, plugin and Session credentials, read-only, CityHall) are Rust tests."
     },
     {
       "id": "terminal.paired-shell-switcher",
@@ -1550,6 +1588,14 @@
       "specs": ["src/components/__tests__/SpeechSetup.test.tsx"],
       "components": ["web/src/components/SpeechSetup.tsx"],
       "notes": "One question, then one field: the key is asked for only after the server refused, and a failed attempt keeps the form."
+    },
+    {
+      "id": "settings.speech.my-words",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/MyWords.test.tsx", "tests/my-words.spec.ts"],
+      "components": ["web/src/components/MyWords.tsx"],
+      "notes": "One field searches the words and what they replace, and adds what is not there. A row opens in place to edit or delete, with Undo, and a refusal keeps the form and its focus."
     },
     {
       "id": "settings.suggestions",

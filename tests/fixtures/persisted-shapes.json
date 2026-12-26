@@ -447,6 +447,7 @@
             "routing_fingerprint": "string"
           }
         },
+        "capture_plugin": "string",
         "container": {
           "id": "string",
           "mounts": [
@@ -613,6 +614,7 @@
                 "routing_fingerprint": "string"
               }
             },
+            "capture_plugin": "string",
             "container": {
               "id": "string",
               "mounts": [
@@ -746,6 +748,7 @@
                 "routing_fingerprint": "string"
               }
             },
+            "capture_plugin": "string",
             "container": {
               "id": "string",
               "mounts": [
@@ -1274,6 +1277,7 @@
                   "routing_fingerprint": "string"
                 }
               },
+              "capture_plugin": "string",
               "container": {
                 "id": "string",
                 "mounts": [
@@ -1407,6 +1411,7 @@
                   "routing_fingerprint": "string"
                 }
               },
+              "capture_plugin": "string",
               "container": {
                 "id": "string",
                 "mounts": [
@@ -1602,6 +1607,7 @@
                 "routing_fingerprint": "string"
               }
             },
+            "capture_plugin": "string",
             "container": {
               "id": "string",
               "mounts": [
@@ -1725,6 +1731,7 @@
                 "routing_fingerprint": "string"
               }
             },
+            "capture_plugin": "string",
             "container": {
               "id": "string",
               "mounts": [

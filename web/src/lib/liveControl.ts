@@ -3,7 +3,7 @@ import { useMemo, useSyncExternalStore } from "react";
 /** What a mounted live terminal pane tells the rest of the dashboard about control. */
 export interface LivePaneControl {
   sessionId: string;
-  surface: "agent" | "paired-host" | "paired-container";
+  surface: "agent" | "paired-host" | "paired-container" | "home";
   terminalIndex: number;
   /** Connected without control, so its keys aren't sent. */
   viewOnly: boolean;
