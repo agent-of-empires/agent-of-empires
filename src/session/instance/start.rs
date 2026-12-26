@@ -1321,6 +1321,13 @@ impl Instance {
                 // configuration as it stands the moment a launch settles it.
                 // Both the binding being adopted and the ones still held are
                 // stamped, and the save below carries whichever persists.
+                // Sync compares observations against this record, so it must not stay storeless.
+                if let Some(recorded) = binding.execution.as_mut().filter(|recorded| {
+                    recorded.stores.is_empty()
+                        && Self::execution_identity_matches(recorded, &execution.binding)
+                }) {
+                    recorded.stores.clone_from(&execution.binding.stores);
+                }
                 super::execution::attest_observed_default_store(&mut binding, attested.as_ref());
                 self.attest_launch_default_store(attested.as_ref());
                 // A launch that resumes the id leaves the minting launch's record alone; one that
@@ -2093,8 +2100,13 @@ mod tests {
 
         inst.resume_intent = ResumeIntent::Use(sid.into());
         inst.resume_binding = Some(binding);
-        inst.prepare_launch_command(inst.conversation_state())
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
             .unwrap();
+        // The launch records the store, so later observations compare it.
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        let recorded = inst.agent_session_binding.unwrap().execution.unwrap();
+        assert_eq!(recorded.stores, std::slice::from_ref(&store));
     }
 
     /// A launch-only takeover captures nothing, so core still confirms the reserved id and takes
