@@ -1370,12 +1370,11 @@ async fn persist_agent_switch(
 }
 
 /// Undo the switch commit after a failed launch, while the row is still as the
-/// commit left it and no other launch has taken the session.
+/// commit left it. The switch claim keeps other launches out.
 async fn restore_previous_agent(
     state: &Arc<AppState>,
     launched: &crate::session::Instance,
     target: &str,
-    launch_epoch: u64,
     previous: PreviousAgent,
 ) -> anyhow::Result<bool> {
     use crate::session::SessionStore;
@@ -1383,14 +1382,6 @@ async fn restore_previous_agent(
     let target = target.to_owned();
     let exclusion =
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await?;
-    // The failed launch's own lease stays while its teardown is unproven.
-    if state
-        .acp_supervisor
-        .current_lease(&id)
-        .is_some_and(|lease| lease.epoch() != launch_epoch)
-    {
-        return Ok(false);
-    }
     let profile = launched.source_profile.clone();
     let state = state.clone();
     tokio::task::spawn_blocking(move || {
@@ -1622,9 +1613,8 @@ async fn switch_acp_agent_inner(
             }
         };
     drop(exclusion);
-    let launch_epoch = reservation.lease().epoch();
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        match restore_previous_agent(&state, &instance, &target, launch_epoch, previous).await {
+        match restore_previous_agent(&state, &instance, &target, previous).await {
             Ok(true) => {}
             Ok(false) => tracing::warn!(target: "acp.switch", session = %id,
                 "previous agent not restored: the session changed during the launch"),
@@ -3805,37 +3795,6 @@ mod tests {
         within("switch returns", switch).await.unwrap();
 
         assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_restore_skips_only_a_launch_that_replaced_the_failed_one() {
-        for (replaced, expected) in [
-            (true, pick("codex", None)),
-            (false, pick("claude", Some("acp-old"))),
-        ] {
-            let _tmp = crate::session::test_support::isolate_app_dir();
-            let launcher = crate::server::test_support::succeeding_launcher();
-            let (_project, state, id) = switch_fixture(launcher).await;
-            let row = find_instance(&state, &id).await.unwrap();
-            let exclusion =
-                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
-                    .await
-                    .unwrap();
-            let (native, exclusion) = launch_store_for(&state, &row, exclusion).await.unwrap();
-            let (previous, exclusion) = persist_agent_switch(native, &id, "codex", None, exclusion)
-                .await
-                .unwrap();
-            drop(exclusion);
-            state.acp_supervisor.test_insert_worker(&id).await;
-            let held = state.acp_supervisor.current_lease(&id).unwrap().epoch();
-            let failed = held + u64::from(replaced);
-            restore_previous_agent(&state, &row, "codex", failed, previous)
-                .await
-                .unwrap();
-
-            assert_eq!(stored_pick(), expected, "replaced: {replaced}");
-        }
     }
 
     #[tokio::test]
