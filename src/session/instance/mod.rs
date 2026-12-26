@@ -1241,6 +1241,11 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
 
+    /// Event seq of the last identity change saved to this row, so a restart can tell which
+    /// changes in the Daemon's `unsaved-session-changes.json` already landed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_change_seq: Option<u64>,
+
     /// Set when this session was imported from an existing Claude Code
     /// session on disk, or switched to Structured view with its terminal
     /// conversation. While true, the next structured spawn seeds the

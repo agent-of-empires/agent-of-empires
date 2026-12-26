@@ -1036,6 +1036,7 @@ async fn listen_to_acp_events(
             let _kept = pause_kept_change_for_test(&frame.session_id).await;
             let session_id_for_log = frame.session_id.clone();
             let session_id_for_save = frame.session_id.clone();
+            let seq = frame.seq;
             let save_state = state.clone();
             let save_result = tokio::task::spawn_blocking(move || {
                 persist_or_keep(
@@ -1043,7 +1044,7 @@ async fn listen_to_acp_events(
                     profile,
                     &session_id_for_save,
                     generation,
-                    acp_change,
+                    acp_change.map(|change| (seq, change)),
                     prior,
                 )
             })
@@ -1072,16 +1073,16 @@ async fn listen_to_acp_events(
     }
 }
 
-/// Commit the changes in order to the row of `generation` only, through the daemon store, so a
+/// Commit the changes in order to the row [`holds_kept`] accepts only, through the daemon store, so a
 /// stale change cannot clear a newer launch's markers and an unreadable neighbouring row is kept.
 /// A failure that does not name the row's profile does not hold the write back.
-/// Returns the row's conversation id after the commit, `None` when no row holds `generation`.
+/// Returns the row's conversation id after the commit, `None` when no row holds the changes.
 fn persist_acp_session_change(
     state: Arc<AppState>,
     profile: &str,
     id: &str,
     generation: u64,
-    changes: &[AcpSessionChange],
+    changes: &[KeptChange],
     replayed: &Replayed,
 ) -> anyhow::Result<Option<Option<String>>> {
     use crate::session::SessionStore;
@@ -1092,7 +1093,7 @@ fn persist_acp_session_change(
     let committed = native.commit_metadata(&mut |rows, _| {
         if let Some(row) = rows
             .iter_mut()
-            .find(|row| row.id == id && row.lifecycle_generation == generation)
+            .find(|row| row.id == id && holds_kept(row, generation, replayed.landed, changes))
         {
             apply_kept_changes(row, changes, replayed);
             after = Some(row.acp_session_id.clone());
@@ -1107,20 +1108,52 @@ fn persist_acp_session_change(
     }
 }
 
+/// An identity change with the seq of the event that reported it.
+type KeptChange = (u64, AcpSessionChange);
+
+/// Whether `row` still holds the launch `changes` were kept for. A Stop, Archive or Trash commit
+/// lands them and advances the generation at once, before the journal learns of either.
+fn holds_kept(
+    row: &Instance,
+    generation: u64,
+    landed: Option<u64>,
+    changes: &[KeptChange],
+) -> bool {
+    row.lifecycle_generation == generation
+        || row
+            .acp_change_seq
+            .is_some_and(|last| landed == Some(last) || changes.iter().any(|(seq, _)| *seq == last))
+}
+
 /// The leading changes a restart replayed and the conversation id they were kept against.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Replayed {
     count: usize,
     prior: Option<String>,
+    landed: Option<u64>,
 }
 
-/// A replayed change acts only on the row it was kept against: once the row moved on, as when
-/// it landed before a journal write failed and a newer assignment followed, it is stale.
-fn apply_kept_changes(row: &mut Instance, changes: &[AcpSessionChange], replayed: &Replayed) {
-    let stale = replayed.count > 0 && row.acp_session_id != replayed.prior;
+/// The journal can be older than the row, so a replay skips the changes up to the last one the
+/// row recorded, and all of them once the row holds a conversation they did not leave there.
+fn apply_kept_changes(row: &mut Instance, changes: &[KeptChange], replayed: &Replayed) {
+    let landed =
+        changes[..replayed.count].partition_point(|(seq, _)| row.acp_change_seq >= Some(*seq));
+    let moved_on = match changes[..landed].last() {
+        None => row.acp_session_id != replayed.prior,
+        Some((seq, change)) if row.acp_change_seq == Some(*seq) => {
+            let left = match change {
+                AcpSessionChange::Assigned(id) => Some(id),
+                AcpSessionChange::Reset(_) | AcpSessionChange::Cleared => None,
+            };
+            row.acp_session_id.as_ref() != left
+        }
+        // The row recorded a later change, which the rest still follow.
+        Some(_) => false,
+    };
     let id = row.id.clone();
-    for change in &changes[if stale { replayed.count } else { 0 }..] {
+    for (seq, change) in &changes[if moved_on { replayed.count } else { landed }..] {
         apply_acp_session_change(row, &id, Some(change), false, false);
+        row.acp_change_seq = Some(*seq);
     }
 }
 
@@ -1144,14 +1177,17 @@ struct JournalEntry {
     id: String,
     profile: String,
     generation: u64,
-    changes: Vec<AcpSessionChange>,
+    changes: Vec<KeptChange>,
     /// The assignment queued behind `changes`. Nothing observes it again after a restart, so the
     /// restart applies it as a plain change after them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    assigned: Option<String>,
+    assigned: Option<(u64, String)>,
     /// The row's conversation id the changes were kept against.
     #[serde(default)]
     prior: Option<String>,
+    /// The seq of the last change that landed ahead of `changes` and `assigned`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    landed: Option<u64>,
 }
 
 const JOURNAL: &str = "unsaved-session-changes.json";
@@ -1220,7 +1256,10 @@ impl UnstoredSessionChanges {
         let entries = journal
             .iter()
             .map(|entry| {
-                let assigned = entry.assigned.clone().map(AcpSessionChange::Assigned);
+                let assigned = entry
+                    .assigned
+                    .clone()
+                    .map(|(seq, id)| (seq, AcpSessionChange::Assigned(id)));
                 let changes: Vec<_> = entry.changes.iter().cloned().chain(assigned).collect();
                 let change = UnstoredSessionChange {
                     profile: entry.profile.clone(),
@@ -1230,6 +1269,7 @@ impl UnstoredSessionChanges {
                     assignment: None,
                     writing: false,
                     prior: entry.prior.clone(),
+                    landed: entry.landed,
                 };
                 (entry.id.clone(), change)
             })
@@ -1258,8 +1298,12 @@ impl UnstoredSessionChanges {
                 profile: entry.profile.clone(),
                 generation: entry.generation,
                 changes: entry.changes.clone(),
-                assigned: entry.assignment.as_ref().map(|(_, id, _)| id.clone()),
+                assigned: entry
+                    .assignment
+                    .as_ref()
+                    .map(|(frame, id, _)| (frame.seq, id.clone())),
                 prior: entry.prior.clone(),
+                landed: entry.landed,
             })
             .collect();
         current.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1323,7 +1367,7 @@ async fn held_back_by_journal(state: &AppState, id: &str) -> bool {
 pub(crate) struct UnstoredSessionChange {
     profile: String,
     generation: u64,
-    changes: Vec<AcpSessionChange>,
+    changes: Vec<KeptChange>,
     /// An assignment observed behind `changes`, observed again in full once they land and
     /// kept until its own write lands or proves superseded.
     assignment: Option<QueuedAssignment>,
@@ -1332,6 +1376,8 @@ pub(crate) struct UnstoredSessionChange {
     writing: bool,
     /// The row's conversation id that `changes` act on.
     prior: Option<String>,
+    /// The seq of the last change that landed ahead of them.
+    landed: Option<u64>,
     /// How many leading `changes` a restart replayed.
     replayed: usize,
 }
@@ -1348,7 +1394,7 @@ pub(super) fn persist_or_keep(
     profile: String,
     id: &str,
     generation: u64,
-    change: Option<AcpSessionChange>,
+    change: Option<KeptChange>,
     prior: Option<String>,
 ) -> anyhow::Result<()> {
     let result = persist_or_keep_once(state, profile, id, generation, change, prior);
@@ -1361,7 +1407,7 @@ fn persist_or_keep_once(
     profile: String,
     id: &str,
     generation: u64,
-    change: Option<AcpSessionChange>,
+    change: Option<KeptChange>,
     prior: Option<String>,
 ) -> anyhow::Result<()> {
     #[cfg(test)]
@@ -1409,6 +1455,7 @@ fn persist_or_keep_once(
                     assignment: None,
                     writing: false,
                     prior,
+                    landed: None,
                     replayed: 0,
                 })
             }
@@ -1428,9 +1475,12 @@ fn persist_or_keep_once(
         let replayed = Replayed {
             count: entry.replayed,
             prior: entry.prior.clone(),
+            landed: entry.landed,
         };
         (entry.changes.clone(), replayed, fence)
     };
+    // Before the commit, which can wait on another process's lock, so a crash meanwhile keeps it.
+    state.unstored_session_changes.store();
     let mut done = WriteDone {
         state,
         profile: &profile,
@@ -1473,7 +1523,9 @@ impl Drop for WriteDone<'_> {
             entry.writing && entry.profile == self.profile && entry.generation == self.generation
         }) {
             entry.writing = false;
-            entry.changes.drain(..self.written);
+            if let Some((seq, _)) = entry.changes.drain(..self.written).next_back() {
+                entry.landed = Some(seq);
+            }
             entry.replayed = entry.replayed.saturating_sub(self.written);
             if let Some(after) = self.after.take() {
                 entry.prior = after;
@@ -1565,9 +1617,9 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
             let Some(entry) = kept.get_mut(&id) else {
                 continue;
             };
-            let row = instances
-                .iter()
-                .find(|row| row.id == id && row.lifecycle_generation == entry.generation);
+            let row = instances.iter().find(|row| {
+                row.id == id && holds_kept(row, entry.generation, entry.landed, &entry.changes)
+            });
             match row {
                 Some(row) if row.source_profile == entry.profile => true,
                 // A restart between a profile rename and its journal write kept the old name.
@@ -1637,7 +1689,7 @@ pub(crate) async fn drain_unstored_session_changes(state: &Arc<AppState>, id: &s
 pub(crate) struct KeptSessionChanges {
     profile: String,
     generation: u64,
-    changes: Vec<AcpSessionChange>,
+    changes: Vec<KeptChange>,
     replayed: Replayed,
     /// The row's conversation id once they applied.
     after: Option<Option<String>>,
@@ -1672,6 +1724,7 @@ impl KeptSessionChanges {
             replayed: Replayed {
                 count: entry.replayed,
                 prior: entry.prior.clone(),
+                landed: entry.landed,
             },
             after: None,
             applied: false,
@@ -1681,7 +1734,7 @@ impl KeptSessionChanges {
 
     /// Call inside the commit, before it advances the row's generation.
     pub(crate) fn apply(&mut self, row: &mut Instance) {
-        if row.lifecycle_generation == self.generation {
+        if holds_kept(row, self.generation, self.replayed.landed, &self.changes) {
             apply_kept_changes(row, &self.changes, &self.replayed);
             self.after = Some(row.acp_session_id.clone());
             self.applied = true;
@@ -1720,6 +1773,7 @@ impl KeptSessionChanges {
                     assignment: entry.assignment,
                     writing: false,
                     prior: self.after.unwrap_or(entry.prior),
+                    landed: self.changes.last().map(|(seq, _)| *seq).or(entry.landed),
                     replayed: entry.replayed.saturating_sub(self.changes.len()),
                 },
             );
@@ -1925,6 +1979,12 @@ async fn persist_assignment(
         settle_queued_assignment(state, frame).await;
         return None;
     }
+    let landed = state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&frame.session_id)
+        .and_then(|entry| entry.changes.last().map(|(seq, _)| *seq).or(entry.landed));
     // A kept clear must land before this assignment, or its retry would erase it.
     flush_unstored_session_changes(state, &frame.session_id).await;
     let save = 'queue: {
@@ -1965,6 +2025,7 @@ async fn persist_assignment(
                         assignment: Some((frame.clone(), assigned_id.clone(), from_replay)),
                         writing: false,
                         prior,
+                        landed,
                         replayed: 0,
                     },
                 );
@@ -2156,6 +2217,7 @@ async fn save_assignment(
                     });
                 }
                 apply_acp_session_change(row, &id, Some(&change), correlated, true);
+                row.acp_change_seq = Some(assignment_seq);
                 if correlated {
                     row.attest_launch_default_store(observed.as_ref());
                     if let AcpSessionChange::Assigned(assigned) = &change {
@@ -4420,7 +4482,7 @@ mod tests {
         for (observed, kept) in [(generation.wrapping_sub(1), true), (generation, false)] {
             let (state, id) = (state.clone(), id.clone());
             tokio::task::spawn_blocking(move || {
-                let cleared = [AcpSessionChange::Cleared];
+                let cleared = [(0, AcpSessionChange::Cleared)];
                 persist_acp_session_change(
                     state,
                     "default",
@@ -4489,7 +4551,7 @@ mod tests {
         };
         let (owner, wanted) = (state.clone(), id.clone());
         let refused = tokio::task::spawn_blocking(move || {
-            let cleared = Some(AcpSessionChange::Cleared);
+            let cleared = Some((0, AcpSessionChange::Cleared));
             persist_or_keep(
                 &owner,
                 "default".into(),
@@ -4640,7 +4702,7 @@ mod tests {
             *state.canonical_health.write().await = health.clone();
             let (owner, wanted) = (state.clone(), id.clone());
             let result = tokio::task::spawn_blocking(move || {
-                let reset = Some(AcpSessionChange::Reset("compacted".into()));
+                let reset = Some((0, AcpSessionChange::Reset("compacted".into())));
                 persist_or_keep(&owner, "default".into(), &wanted, generation, reset, None)
             })
             .await
@@ -4688,7 +4750,7 @@ mod tests {
                 .unwrap();
             *state.canonical_health.write().await = failure.health.clone();
             let (owner, wanted) = (state.clone(), id.clone());
-            let cleared = Some(AcpSessionChange::Cleared);
+            let cleared = Some((0, AcpSessionChange::Cleared));
             let refused = tokio::task::spawn_blocking(move || {
                 persist_or_keep(
                     &owner,
@@ -4813,7 +4875,7 @@ mod tests {
         };
         let (owner, wanted) = (state.clone(), id.clone());
         let refused = tokio::task::spawn_blocking(move || {
-            let cleared = Some(AcpSessionChange::Cleared);
+            let cleared = Some((0, AcpSessionChange::Cleared));
             persist_or_keep(
                 &owner,
                 "default".into(),
@@ -4851,6 +4913,195 @@ mod tests {
         retry_unstored_session_changes(&state).await;
         let disk = test_support::load_instances_from_disk_for_test("default");
         assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
+        assert!(!journal_path().unwrap().exists());
+    }
+
+    /// A Daemon started on the stored rows and `journal`, as after a crash.
+    async fn restart_on_journal(journal: &[u8]) -> Arc<AppState> {
+        std::fs::write(journal_path().unwrap(), journal).unwrap();
+        let rows = test_support::load_instances_from_disk_for_test("default");
+        let state = test_support::build_test_app_state_configured(rows, |state| {
+            state.unstored_session_changes = UnstoredSessionChanges::load();
+        });
+        test_support::refresh_canonical_metadata_for_test(&state).await;
+        state
+    }
+
+    /// Run the user action `path`, whose own commit applies what is still kept for `id`.
+    async fn land_through(path: &str, state: &Arc<AppState>, id: &str) -> axum::http::StatusCode {
+        use crate::server::api::sessions as api;
+        use axum::extract::{Path, State};
+        use axum::response::IntoResponse;
+        let (state, id) = (state.clone(), id.to_owned());
+        match path {
+            "stop" => {
+                let target = api::StructuredStopTarget::Session {
+                    turn: None,
+                    highest_seq: None,
+                };
+                api::stop_structured_with_commit(&state, "default".into(), &id, target, None)
+                    .await
+                    .map_or_else(|refused| refused.status(), |()| axum::http::StatusCode::OK)
+            }
+            "archive" => {
+                let body = crate::daemon::UpdateArchiveBody {
+                    archived: true,
+                    kill_pane: false,
+                };
+                api::update_session_archive(State(state), Path(id), Ok(axum::Json(body)))
+                    .await
+                    .into_response()
+                    .status()
+            }
+            "trash" => api::trash_session(State(state), Path(id), None)
+                .await
+                .into_response()
+                .status(),
+            _ => {
+                let request =
+                    crate::server::pane::AuxiliaryStopRequest::PairedTerminals { index: 1 };
+                let _ = crate::server::pane::stop_native_auxiliary(&state, &id, request).await;
+                axum::http::StatusCode::OK
+            }
+        }
+    }
+
+    /// A crash after a commit landed a kept clear, but before the journal learned of it, still
+    /// lands the assignment queued behind it, on a tick or on a launch before the first tick.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_crash_before_the_journal_rewrite_keeps_the_owed_assignment() {
+        for (path, clear_first, launch) in [
+            ("flush", false, false),
+            ("flush", false, true),
+            ("stop", false, false),
+            ("stop", false, true),
+            // The clear landed and was journaled first; only the generation is news.
+            ("stop", true, false),
+            ("archive", false, false),
+            ("trash", false, false),
+            ("auxiliary", false, false),
+        ] {
+            let case = format!("{path} {clear_first} {launch}");
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (state, id, epoch) = refused_clear_behind_a_worker().await;
+            let frame = assigned(&id, 1, "new", epoch);
+            persist_assigned_observation(&state, &frame, "new".into(), false).await;
+            let degraded = state.canonical_health.read().await.clone();
+            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+            if clear_first {
+                assert!(!flush_unstored_session_changes(&state, &id).await);
+                // The assignment's own write is refused, and queued again.
+                *state.canonical_health.write().await = degraded;
+                assert!(!drain_unstored_session_changes(&state, &id).await);
+                *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+            }
+            let journal = std::fs::read(journal_path().unwrap()).unwrap();
+            if path == "flush" {
+                assert!(!flush_unstored_session_changes(&state, &id).await);
+            } else {
+                {
+                    // The action's own commit lands what is kept, not the drain ahead of it.
+                    let mut kept = state.unstored_session_changes.lock().unwrap();
+                    let entry = kept.get_mut(&id).unwrap();
+                    entry.writing = true;
+                    entry.assignment = None;
+                }
+                land_through(path, &state, &id).await;
+            }
+            let disk = test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(disk[0].acp_session_id, None, "{case}");
+            assert_eq!(disk[0].lifecycle_generation > 0, path != "flush", "{case}");
+            drop(state);
+
+            let state = restart_on_journal(&journal).await;
+            if launch {
+                assert!(drain_unstored_session_changes(&state, &id).await, "{case}");
+            } else {
+                retry_unstored_session_changes(&state).await;
+            }
+            let disk = test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"), "{case}");
+            assert!(!journal_path().unwrap().exists(), "{case}");
+        }
+    }
+
+    /// A journal from before an assignment landed never brings it back over a later clear, nor
+    /// drops a later clear kept on top of it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stale_journal_never_undoes_a_later_clear() {
+        for (prior, refused) in [("\"old\"", false), ("null", false), ("\"old\"", true)] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (mut state, id, epoch) = refused_clear_behind_a_worker().await;
+            let generation = state.instances.read().await[0].lifecycle_generation;
+            let frame = assigned(&id, 1, "new", epoch);
+            persist_assigned_observation(&state, &frame, "new".into(), false).await;
+            let path = journal_path().unwrap();
+            let mut journal = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\"prior\":\"old\"", &format!("\"prior\":{prior}"));
+            let degraded = state.canonical_health.read().await.clone();
+            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+            retry_unstored_session_changes(&state).await;
+            let disk = test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
+
+            if refused {
+                state = restart_on_journal(journal.as_bytes()).await;
+                *state.canonical_health.write().await = degraded;
+            }
+            let (owner, wanted) = (state.clone(), id.clone());
+            let cleared = tokio::task::spawn_blocking(move || {
+                let cleared = Some((2, AcpSessionChange::Cleared));
+                let prior = Some("new".into());
+                persist_or_keep(
+                    &owner,
+                    "default".into(),
+                    &wanted,
+                    generation,
+                    cleared,
+                    prior,
+                )
+            });
+            assert_eq!(cleared.await.unwrap().is_err(), refused);
+            if refused {
+                journal = std::fs::read_to_string(&path).unwrap();
+            }
+            drop(state);
+
+            let state = restart_on_journal(journal.as_bytes()).await;
+            retry_unstored_session_changes(&state).await;
+            let disk = test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(disk[0].acp_session_id, None, "{prior} {refused}");
+            assert!(!path.exists());
+        }
+    }
+
+    /// A clear waiting for the row's lock is already in the journal, so a crash there keeps it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_clear_is_journaled_before_its_commit() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("cleared", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("old".into());
+        let (id, generation) = (row.id.clone(), row.lifecycle_generation);
+        let state = test_support::build_native_test_app_state(vec![row]).await;
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let lifecycle = storage.acquire_instance_lifecycle_lock(&id).unwrap();
+        let clear = tokio::task::spawn_blocking(move || {
+            let cleared = Some((1, AcpSessionChange::Cleared));
+            let prior = Some("old".into());
+            persist_or_keep(&state, "default".into(), &id, generation, cleared, prior)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !journal_path().unwrap().exists() {
+            assert!(std::time::Instant::now() < deadline, "never journaled");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(lifecycle);
+        clear.await.unwrap().unwrap();
         assert!(!journal_path().unwrap().exists());
     }
 
@@ -4923,7 +5174,6 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_kept_clear_lands_before_the_generation_advances() {
-        use axum::response::IntoResponse;
         for (path, stuck) in [
             ("stop", false),
             ("archive", false),
@@ -4939,34 +5189,7 @@ mod tests {
                 let mut kept = state.unstored_session_changes.lock().unwrap();
                 kept.get_mut(&id).unwrap().writing = true;
             }
-            let status = if path == "stop" {
-                let target = crate::server::api::sessions::StructuredStopTarget::Session {
-                    turn: None,
-                    highest_seq: None,
-                };
-                crate::server::api::sessions::stop_structured_with_commit(
-                    &state,
-                    "default".into(),
-                    &id,
-                    target,
-                    None,
-                )
-                .await
-                .map_or_else(|refused| refused.status(), |()| axum::http::StatusCode::OK)
-            } else {
-                let body = crate::daemon::UpdateArchiveBody {
-                    archived: true,
-                    kill_pane: false,
-                };
-                crate::server::api::sessions::update_session_archive(
-                    axum::extract::State(state.clone()),
-                    axum::extract::Path(id.clone()),
-                    Ok(axum::Json(body)),
-                )
-                .await
-                .into_response()
-                .status()
-            };
+            let status = land_through(path, &state, &id).await;
             assert!(status.is_success(), "{path} {stuck}: {status}");
             assert!(state.unstored_session_changes.lock().unwrap().is_empty());
             // The restart's own drain.
@@ -5394,6 +5617,7 @@ mod tests {
                     assignment: Some((frame, "new".into(), false)),
                     writing: false,
                     prior: None,
+                    landed: None,
                     replayed: 0,
                 },
             );
@@ -5510,7 +5734,7 @@ mod tests {
         let late = || {
             let (owner, wanted) = (state.clone(), id.clone());
             tokio::task::spawn_blocking(move || {
-                let cleared = Some(AcpSessionChange::Cleared);
+                let cleared = Some((0, AcpSessionChange::Cleared));
                 persist_or_keep(&owner, "work".into(), &wanted, generation, cleared, None)
             })
         };

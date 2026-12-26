@@ -407,6 +407,7 @@
     },
     "Instance": {
       "account_pinned": "boolean",
+      "acp_change_seq": "number",
       "acp_effort": "string",
       "acp_mode_id": "string",
       "acp_model_config": {

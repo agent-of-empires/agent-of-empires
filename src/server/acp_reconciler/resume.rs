@@ -1056,7 +1056,7 @@ mod tests {
                 "default".into(),
                 &id,
                 generation,
-                Some(AcpSessionChange::Cleared),
+                Some((0, AcpSessionChange::Cleared)),
                 Some("old".into()),
             )
         })

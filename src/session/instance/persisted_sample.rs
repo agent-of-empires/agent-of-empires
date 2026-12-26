@@ -313,6 +313,7 @@ pub(crate) fn instance() -> Value {
         "acp_effort": "high",
         "acp_model_config": {"k": "v"},
         "acp_session_id": "acp",
+        "acp_change_seq": 70_000,
         "import_pending": true,
         "fork_pending": "parent",
         "fork_parent_session_id": "parent-row",

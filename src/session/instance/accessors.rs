@@ -159,6 +159,7 @@ impl Instance {
             acp_effort: None,
             acp_model_config: std::collections::BTreeMap::new(),
             acp_session_id: None,
+            acp_change_seq: None,
             import_pending: None,
             fork_pending: None,
             fork_parent_session_id: None,
