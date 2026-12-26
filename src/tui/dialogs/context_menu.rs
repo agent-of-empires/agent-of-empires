@@ -11,6 +11,8 @@ use crate::tui::styles::Theme;
 pub enum ContextMenuAction {
     Rename,
     Delete,
+    /// Stop the session's agent; confirmed first, like the Stop keybinding.
+    Stop,
     /// Archive or unarchive the session (the `'z'` hotkey).
     ToggleArchive,
     /// Snooze or wake the session (the `'h'` hotkey). Snoozing opens the
@@ -152,8 +154,9 @@ impl ContextMenuDialog {
     /// `None` and carries the current state when `Some`, which flips the label:
     /// `snooze` (hidden for a header row, where the `'h'` keybinding collapses),
     /// `unread` (hidden when the feature is off), `can_fork` (only for an agent
-    /// that can actually fork), and `switch_view` (only for a row that can
-    /// change views, labelled with the view it lands on).
+    /// that can actually fork), `switch_view` (only for a row that can
+    /// change views, labelled with the view it lands on), and `can_stop` (only
+    /// while the session has a runtime to stop, matching the web sidebar).
     pub fn for_session(
         anchor: (u16, u16),
         is_archived: bool,
@@ -161,6 +164,7 @@ impl ContextMenuDialog {
         unread: Option<bool>,
         can_fork: bool,
         switch_view: Option<bool>,
+        can_stop: bool,
     ) -> Self {
         let archive_label = if is_archived { "Unarchive" } else { "Archive" };
         let mut items: Vec<(ContextMenuAction, &'static str)> = vec![
@@ -181,6 +185,9 @@ impl ContextMenuDialog {
             items.push((ContextMenuAction::ToggleUnread, unread_label));
         }
         items.push((ContextMenuAction::AddProject, "Add project"));
+        if can_stop {
+            items.push((ContextMenuAction::Stop, "Stop"));
+        }
         items.push((ContextMenuAction::Delete, "Delete"));
         if can_fork {
             items.push((ContextMenuAction::Fork, "Fork session"));
@@ -680,14 +687,14 @@ mod tests {
 
     /// A session menu at `(0, 0)` with snooze shown, unread hidden, fork on.
     fn session() -> ContextMenuDialog {
-        ContextMenuDialog::for_session((0, 0), false, Some(false), None, true, None)
+        ContextMenuDialog::for_session((0, 0), false, Some(false), None, true, None, true)
     }
 
     /// A session menu whose `last_area` is stubbed as if render had run, so
     /// click and hover routing can be exercised without a `Frame`.
     fn rendered_session(height: u16) -> ContextMenuDialog {
         let mut menu =
-            ContextMenuDialog::for_session((10, 10), false, Some(false), None, true, None);
+            ContextMenuDialog::for_session((10, 10), false, Some(false), None, true, None, true);
         menu.last_area = Rect::new(10, 10, 14, height);
         menu
     }
@@ -713,8 +720,9 @@ mod tests {
                 )
             })
             .collect();
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, None, None, false, None)
-            .with_source_links(links);
+        let mut menu =
+            ContextMenuDialog::for_session((0, 0), false, None, None, false, None, false)
+                .with_source_links(links);
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
         terminal
             .draw(|frame| menu.render(frame, frame.area(), &Theme::default()))
@@ -780,9 +788,16 @@ mod tests {
 
     #[test]
     fn the_reach_row_leaves_the_view_switch_last() {
-        let menu =
-            ContextMenuDialog::for_session((0, 0), false, Some(false), None, true, Some(true))
-                .with_mcp_access("sess", aoe_daemon_client::McpAccess::Inherit);
+        let menu = ContextMenuDialog::for_session(
+            (0, 0),
+            false,
+            Some(false),
+            None,
+            true,
+            Some(true),
+            true,
+        )
+        .with_mcp_access("sess", aoe_daemon_client::McpAccess::Inherit);
         let actions: Vec<_> = menu.items_for_test().iter().map(|(a, _)| *a).collect();
         assert_eq!(actions.last(), Some(&A::SwitchView));
         assert!(matches!(
@@ -850,6 +865,7 @@ mod tests {
                 unread,
                 true,
                 None,
+                true,
             ))
         };
         let cases: &[(&str, Vec<String>, Vec<&str>)] = &[
@@ -862,6 +878,7 @@ mod tests {
                     "Archive",
                     "Snooze",
                     "Add project",
+                    "Stop",
                     "Delete",
                     "Fork session",
                 ],
@@ -875,6 +892,7 @@ mod tests {
                     "Unarchive",
                     "Snooze",
                     "Add project",
+                    "Stop",
                     "Delete",
                     "Fork session",
                 ],
@@ -888,6 +906,7 @@ mod tests {
                     "Archive",
                     "Unsnooze",
                     "Add project",
+                    "Stop",
                     "Delete",
                     "Fork session",
                 ],
@@ -901,6 +920,7 @@ mod tests {
                     "Archive",
                     "Mark unread",
                     "Add project",
+                    "Stop",
                     "Delete",
                     "Fork session",
                 ],
@@ -914,6 +934,7 @@ mod tests {
                     "Archive",
                     "Mark read",
                     "Add project",
+                    "Stop",
                     "Delete",
                     "Fork session",
                 ],
@@ -926,6 +947,7 @@ mod tests {
                     "Rename",
                     "Archive",
                     "Add project",
+                    "Stop",
                     "Delete",
                     "Fork session",
                 ],
@@ -968,6 +990,7 @@ mod tests {
                 A::ToggleArchive,
                 A::ToggleSnooze,
                 A::AddProject,
+                A::Stop,
                 A::Delete,
                 A::Fork,
             ]
@@ -984,6 +1007,7 @@ mod tests {
                 None,
                 false,
                 switch_view,
+                false,
             ))
         };
         assert!(!rows(None).iter().any(|l| l.starts_with("Switch to")));
@@ -994,14 +1018,32 @@ mod tests {
     }
 
     #[test]
+    fn stop_row_appears_only_while_the_session_has_a_runtime() {
+        let rows = |can_stop| {
+            labels(&ContextMenuDialog::for_session(
+                (0, 0),
+                false,
+                None,
+                None,
+                false,
+                None,
+                can_stop,
+            ))
+        };
+        assert!(!rows(false).iter().any(|l| l == "Stop"));
+        assert!(rows(true).iter().any(|l| l == "Stop"));
+    }
+
+    #[test]
     fn arrows_walk_the_items_and_wrap() {
         // Down n times from the default lands on the nth item; 7 wraps back.
         for (downs, want) in [
             (0, A::NewFromSelection),
             (1, A::Rename),
             (3, A::ToggleSnooze),
-            (5, A::Delete),
-            (7, A::NewFromSelection),
+            (5, A::Stop),
+            (6, A::Delete),
+            (8, A::NewFromSelection),
         ] {
             let mut menu = session();
             for _ in 0..downs {
@@ -1064,13 +1106,14 @@ mod tests {
         // unbound key. `u` needs the unread row, `h` the snooze row, and the
         // session menu has no pin row at all.
         let mut unread_on =
-            ContextMenuDialog::for_session((0, 0), false, None, Some(false), true, None);
+            ContextMenuDialog::for_session((0, 0), false, None, Some(false), true, None, true);
         assert!(matches!(
             unread_on.handle_key(key(KeyCode::Char('u'))),
             DialogResult::Submit(A::ToggleUnread)
         ));
         for ch in ['u', 'h'] {
-            let mut bare = ContextMenuDialog::for_session((0, 0), false, None, None, true, None);
+            let mut bare =
+                ContextMenuDialog::for_session((0, 0), false, None, None, true, None, true);
             assert!(matches!(
                 bare.handle_key(key(KeyCode::Char(ch))),
                 DialogResult::Continue
@@ -1093,7 +1136,7 @@ mod tests {
             (13, A::ToggleArchive),
             (14, A::ToggleSnooze),
         ] {
-            let mut menu = rendered_session(7);
+            let mut menu = rendered_session(8);
             assert!(
                 matches!(menu.handle_click(12, row), Some(DialogResult::Submit(a)) if a == want)
             );
@@ -1112,9 +1155,15 @@ mod tests {
 
         // Before a render captures `last_area`, every point is outside, so a
         // stray click cannot be mistaken for one inside the menu.
-        assert!(
-            ContextMenuDialog::for_session((10, 10), false, Some(false), None, true, None)
-                .click_is_outside(10, 10)
-        );
+        assert!(ContextMenuDialog::for_session(
+            (10, 10),
+            false,
+            Some(false),
+            None,
+            true,
+            None,
+            true
+        )
+        .click_is_outside(10, 10));
     }
 }

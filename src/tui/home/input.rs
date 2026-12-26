@@ -4512,6 +4512,13 @@ impl HomeView {
             }
             ViewMode::Structured => {}
         }
+        self.stop_session_selected();
+    }
+
+    /// Confirm stopping the selected session's agent itself, regardless of the
+    /// visible view. The session menu's Stop row uses this so it never retargets
+    /// the paired terminal or tool.
+    fn stop_session_selected(&mut self) {
         if let Some(session_id) = &self.selected_session {
             if let Some(inst) = self.get_instance(session_id) {
                 if matches!(
@@ -5994,6 +6001,17 @@ impl HomeView {
                     super::Item::Session { id, .. } => self.session_switch_view_target(id),
                     _ => None,
                 };
+                // Stop mirrors the web sidebar's `stop` eligibility: offered
+                // while the session has a runtime to stop.
+                let can_stop = match &self.flat_items[idx] {
+                    super::Item::Session { id, .. } => self.get_instance(id).is_some_and(|inst| {
+                        !matches!(
+                            inst.status,
+                            Status::Stopped | Status::Deleting | Status::Creating
+                        )
+                    }),
+                    _ => false,
+                };
                 let menu = ContextMenuDialog::for_session(
                     anchor,
                     is_archived,
@@ -6001,6 +6019,7 @@ impl HomeView {
                     unread,
                     can_fork,
                     switch_view,
+                    can_stop,
                 );
                 match &self.flat_items[idx] {
                     super::Item::Session { id, .. } => match self.get_instance(id) {
@@ -6139,6 +6158,9 @@ impl HomeView {
         match action {
             ContextMenuAction::Rename => self.open_rename_for_selected(),
             ContextMenuAction::Delete => self.open_delete_for_selected(),
+            // The menu's Stop row acts on the session the row names, never on the
+            // visible terminal/tool, matching the web sidebar.
+            ContextMenuAction::Stop => self.stop_session_selected(),
             ContextMenuAction::ToggleArchive => {
                 // The right-click already moved the cursor onto the row, so the
                 // toggle acts on the same session the menu was opened for.

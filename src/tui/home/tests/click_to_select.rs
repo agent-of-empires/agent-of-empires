@@ -231,6 +231,7 @@ fn trash_transition_discards_edit_dialog_and_stale_menu_actions() {
             None,
             false,
             None,
+            false,
         ));
         env.view.enforce_trash_read_only();
         assert!(env.view.context_menu.is_none());
