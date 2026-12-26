@@ -678,4 +678,58 @@ mod tests {
             assert_eq!(checked.is_err(), copied, "{checked:?}");
         }
     }
+
+    /// The check reads the document the refresh leaves, parsed or skipped.
+    #[test]
+    #[serial_test::serial]
+    fn the_document_a_refresh_leaves_decides_the_refusal() {
+        const STALE: &[u8] = b"@antigravity-oauth-token\n";
+        const CLEAN: &[u8] = b"clean";
+        let mut oversized = STALE.to_vec();
+        oversized.resize(4 * 1024 * 1024 + 1, b'a');
+        let undecodable = [STALE, b"\xff"].concat();
+        for (case, stored, host, preserved, refused) in [
+            ("oversized", Some(STALE), Some(&oversized[..]), false, false),
+            ("undecodable", Some(STALE), Some(&undecodable), false, false),
+            ("missing", Some(STALE), None, false, true),
+            ("replaced", Some(CLEAN), Some(STALE), false, true),
+            ("preserved stale", Some(STALE), Some(CLEAN), true, true),
+            ("preserved clean", Some(CLEAN), Some(STALE), true, false),
+            ("preserved absent", None, Some(STALE), true, true),
+            ("directory", None, Some(b"@notes"), false, false),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let files = [("antigravity-oauth-token", "secret"), ("notes/a", "")];
+            let (host_dir, config) = share(&home, "antigravity", &files);
+            let store = home.join("store");
+            std::fs::create_dir(&store).unwrap();
+            for (dir, content) in [(&store, stored), (&host_dir, host)] {
+                if let Some(content) = content {
+                    std::fs::write(dir.join("CLAUDE.md"), content).unwrap();
+                }
+            }
+            let row = |tool: &str| {
+                let mut rows = agent_config_mounts().iter();
+                rows.find(|row| row.tool_name == tool).unwrap().clone()
+            };
+            let (mut claude, mut other) = (row("claude"), row("antigravity"));
+            claude.follow_imports_in = vec!["CLAUDE.md".into()];
+            if preserved {
+                claude.preserve_files.push("CLAUDE.md".into());
+            }
+            other.copy_files.push("notes".into());
+            let roles = [claude.container_suffix.clone()];
+            let seeds = SeedRows {
+                host: host_dir.clone(),
+                rows: vec![claude, other],
+            };
+            let session = &config.session;
+            let checked = check_configured_resources(
+                &seeds, &roles, &host_dir, &store, &home, session, &home,
+            );
+            assert_eq!(checked.is_err(), refused, "{case}: {checked:?}");
+        }
+    }
 }

@@ -1847,7 +1847,8 @@ pub(crate) fn check_configured_resources(
     let rows = seeds.rows().iter();
     for mount in rows.filter(|row| roles.contains(&row.container_suffix)) {
         seed::retry_source_change(|| {
-            let boundary = NativeStateBoundary::new(host, mount, home, session, &empty)?;
+            let boundary =
+                NativeStateBoundary::new(host, mount, home, session, &empty)?.for_store(store)?;
             let pass = seed::ResourcePass::Check(seeds);
             seed::seed_configured_resources(mount, host, store, home, workspace, &boundary, pass)
         })?;

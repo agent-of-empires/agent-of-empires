@@ -77,6 +77,12 @@ impl NativeStateBoundary {
     pub(super) fn validate_source(&self) -> Result<()> {
         self.source_root.validate()
     }
+
+    /// Judge sources as a seeding of `store` would, staging elsewhere.
+    pub(super) fn for_store(mut self, store: &Path) -> Result<Self> {
+        self.own_store = canonical_expected_path(store)?;
+        Ok(self)
+    }
     #[cfg(test)]
     pub(super) fn for_fixture(
         source: &Path,
@@ -550,6 +556,46 @@ impl Rewrite<'_> {
     }
 }
 
+/// A source file the boundary lets out, as its copy will hold it.
+struct AdmittedFile<'a> {
+    file: File,
+    guard: guard::ReadGuard<'a>,
+    permissions: Permissions,
+    rewritten: Option<Vec<u8>>,
+}
+
+/// Open `path` for copying; `None` when it is missing, unreadable, not a
+/// regular file or native state.
+fn admit_source_file<'a>(
+    path: &Path,
+    boundary: &'a NativeStateBoundary,
+    access: ReadAccess<'a>,
+    rewrite: Option<Rewrite<'_>>,
+) -> Result<Option<AdmittedFile<'a>>> {
+    let Some(canonical) = canonical_source(path, boundary, false, access)? else {
+        return Ok(None);
+    };
+    let Some(mut file) = open_canonical_file(&canonical, access)? else {
+        return Ok(None);
+    };
+    let mut guard = guard::ReadGuard::new(boundary, access)?;
+    guard.record_route(path, &canonical)?;
+    if !guard.record_file(&canonical, &file)? {
+        return Ok(None);
+    }
+    let permissions = file.metadata()?.permissions();
+    let rewritten = match rewrite {
+        Some(rewrite) => rewrite.bytes(rewrite.relative, &mut file)?,
+        None => None,
+    };
+    Ok(Some(AdmittedFile {
+        file,
+        guard,
+        permissions,
+        rewritten,
+    }))
+}
+
 fn publish_source_file(
     path: &Path,
     destination: &AnchoredDir,
@@ -559,36 +605,31 @@ fn publish_source_file(
     access: ReadAccess<'_>,
     rewrite: Option<Rewrite<'_>>,
 ) -> Result<bool> {
-    let Some(canonical) = canonical_source(path, boundary, false, access)? else {
+    let Some(mut admitted) = admit_source_file(path, boundary, access, rewrite)? else {
         return Ok(false);
     };
-    let Some(mut file) = open_canonical_file(&canonical, access)? else {
-        return Ok(false);
+    let mut rewritten = admitted.rewritten.as_deref();
+    let reader: &mut dyn Read = match rewritten.as_mut() {
+        Some(bytes) => bytes,
+        None => &mut admitted.file,
     };
-    let mut guard = guard::ReadGuard::new(boundary, access)?;
-    guard.record_route(path, &canonical)?;
-    if !guard.record_file(&canonical, &file)? {
-        return Ok(false);
+    let (guard, permissions) = (&admitted.guard, admitted.permissions);
+    publish_guarded_file(reader, guard, destination, leaf, permissions, replace)
+}
+
+/// Whether the sync puts a host file where a store holds `existing`, and if so
+/// whether by replacing it.
+fn copy_over(existing: Option<&nix::libc::stat>, preserve: bool) -> Option<bool> {
+    let kind = existing.map(|stat| stat.st_mode & nix::libc::S_IFMT);
+    // A directory cannot be renamed over; skip it rather than abort the sync.
+    if preserve && matches!(kind, Some(nix::libc::S_IFREG | nix::libc::S_IFDIR)) {
+        return None;
     }
-    let permissions = file.metadata()?.permissions();
-    if let Some(rewrite) = rewrite {
-        if let Some(bytes) = rewrite.bytes(rewrite.relative, &mut file)? {
-            let mut bytes = bytes.as_slice();
-            return publish_guarded_file(
-                &mut bytes,
-                &guard,
-                destination,
-                leaf,
-                permissions,
-                replace,
-            );
-        }
-    }
-    publish_guarded_file(&mut file, &guard, destination, leaf, permissions, replace)
+    Some(!preserve || kind.is_some())
 }
 
 fn publish_guarded_file(
-    file: &mut impl Read,
+    mut file: &mut dyn Read,
     guard: &guard::ReadGuard<'_>,
     destination: &AnchoredDir,
     leaf: &Path,
@@ -598,7 +639,7 @@ fn publish_guarded_file(
     let validate = || guard.validate();
     destination.publish_file(
         leaf,
-        file,
+        &mut file,
         permissions,
         replace,
         Some(crate::session::anchored_fs::FilePublication {
@@ -653,19 +694,15 @@ pub(super) fn sync_agent_config(
                 .context("configuration file has no leaf")?,
         );
         let preserve = preserve_files.contains(&name);
-        let kind = parent
-            .entry_stat(leaf)?
-            .map(|stat| stat.st_mode & nix::libc::S_IFMT);
-        // A directory cannot be renamed over; skip it rather than abort the sync.
-        if preserve && matches!(kind, Some(nix::libc::S_IFREG | nix::libc::S_IFDIR)) {
+        let Some(replace) = copy_over(parent.entry_stat(leaf)?.as_ref(), preserve) else {
             continue;
-        }
+        };
         publish_source_file(
             &host_dir.join(relative),
             &parent,
             leaf,
             boundary,
-            !preserve || kind.is_some(),
+            replace,
             ReadAccess::default(),
             rewrite_at(relative),
         )?;
@@ -1874,50 +1911,58 @@ pub(super) enum ResourcePass<'a> {
 }
 
 impl ResourceSeed<'_> {
-    /// A document as the store holds it, or will once seeded. `imported` says
-    /// the walk itself seeds it.
+    /// A document as the store holds it, or will once seeded; `None` when it is
+    /// missing or too large to parse. `imported` says the walk itself seeds it.
     fn document(&self, relative: &Path, imported: bool) -> Result<Option<Vec<u8>>> {
-        let stored = || {
-            self.destination
-                .read_regular(relative, MAX_STORE_DOCUMENT_BYTES)
-        };
-        let ResourcePass::Check(_) = self.pass else {
-            return stored();
-        };
-        let named = |list: &[String]| list.iter().any(|name| Path::new(name) == relative);
-        let has_parent = relative
-            .parent()
-            .is_none_or(|parent| self.destination.path().join(parent).is_dir());
-        let stored = if has_parent { stored()? } else { None };
-        let copied = if stored.is_some() {
-            named(&self.mount.copy_files) && !named(&self.mount.preserve_files)
-        } else {
-            imported || named(&self.mount.copy_files)
-        };
-        if !copied {
-            return Ok(stored);
-        }
-        Ok(self.host_document(relative)?.or(stored))
-    }
-
-    fn host_document(&self, relative: &Path) -> Result<Option<Vec<u8>>> {
-        let access = ReadAccess::default();
-        let input = self.source.join(relative);
-        let Some(canonical) = canonical_source(&input, self.boundary, false, access)? else {
-            return Ok(None);
-        };
-        let Some(mut file) = open_canonical_file(&canonical, access)? else {
-            return Ok(None);
-        };
-        if let Some(home) = self.rewrite {
-            if let Some(bytes) = (Rewrite { home, relative }).bytes(relative, &mut file)? {
-                return Ok(Some(bytes));
+        if let ResourcePass::Check(_) = self.pass {
+            let parent = relative.parent().unwrap_or(Path::new(""));
+            let leaf = Path::new(relative.file_name().context("document has no leaf")?);
+            let existing = if self.destination.path().join(parent).is_dir() {
+                self.destination.child(parent)?.entry_stat(leaf)?
+            } else {
+                None
+            };
+            let named = |list: &[String]| list.iter().any(|name| Path::new(name) == relative);
+            let copied = if named(&self.mount.copy_files) {
+                copy_over(existing.as_ref(), named(&self.mount.preserve_files)).is_some()
+            } else {
+                imported && existing.is_none()
+            };
+            if copied {
+                let input = self.source.join(relative);
+                let rewrite = self.rewrite.map(|home| Rewrite { home, relative });
+                let access = ReadAccess::default();
+                if let Some(host) = admit_source_file(&input, self.boundary, access, rewrite)? {
+                    let mut bytes = Vec::new();
+                    match host.rewritten {
+                        Some(rewritten) => bytes = rewritten,
+                        None => {
+                            host.file
+                                .take(MAX_STORE_DOCUMENT_BYTES as u64 + 1)
+                                .read_to_end(&mut bytes)?;
+                        }
+                    }
+                    host.guard.validate()?;
+                    return Ok((bytes.len() <= MAX_STORE_DOCUMENT_BYTES).then_some(bytes));
+                }
+            }
+            if existing.is_none() {
+                return Ok(None);
             }
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_STORE_DOCUMENT_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        Ok((bytes.len() <= MAX_STORE_DOCUMENT_BYTES).then_some(bytes))
+        self.destination
+            .read_regular(relative, MAX_STORE_DOCUMENT_BYTES)
+    }
+
+    /// Whether [`Self::seed`] has anything to copy from `input`.
+    fn publishes(&self, input: &Path, directory_allowed: bool) -> Result<bool> {
+        let access = ReadAccess::default();
+        if admit_source_file(input, self.boundary, access, None)?.is_some() {
+            return Ok(true);
+        }
+        Ok(directory_allowed
+            && input.is_dir()
+            && canonical_source(input, self.boundary, true, access)?.is_some())
     }
 
     fn read_document(&self, relative: &Path, yaml: bool) -> Result<Option<serde_json::Value>> {
@@ -1988,7 +2033,10 @@ impl ResourceSeed<'_> {
         let input = self.source.join(relative);
         match self.pass {
             ResourcePass::Check(seeds) => {
-                return seeds.admit_resource(self.mount, relative, &input);
+                return match seeds.admit_resource(self.mount, relative, &input) {
+                    Err(error) if self.publishes(&input, directory_allowed)? => Err(error),
+                    _ => Ok(()),
+                };
             }
             // Checked before the first write, so what conflicts here is a host
             // edit since then, which the next start refuses, or named only by a
