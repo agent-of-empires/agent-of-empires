@@ -77,6 +77,9 @@ impl HomeView {
         if self.setting_notices.is_empty() {
             if self.agent_plugin_offer().is_some() {
                 let offer = self.agent_plugin_notices.remove(0);
+                // An answer on its way may still list it.
+                self.agent_plugin_notices_rx = None;
+                self.agent_plugin_notices_asked_at = Some(std::time::Instant::now());
                 crate::tui::agent_plugin_notices::dismiss(offer.plugin_id);
             }
             return;

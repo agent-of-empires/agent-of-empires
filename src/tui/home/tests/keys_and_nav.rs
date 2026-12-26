@@ -653,6 +653,19 @@ fn an_agent_plugin_notice_waits_behind_a_setting_notice_and_goes_when_dismissed(
         narrow.contains("gh:agent-of-empires/plugin-claude"),
         "{narrow}"
     );
+
+    let offers = env.view.agent_plugin_notices.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    env.view.agent_plugin_notices_rx = Some(rx);
+    tx.send(Vec::new()).unwrap();
+    assert!(env.view.poll_agent_plugin_notices());
+    assert!(
+        !render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"),
+        "the plugin was installed"
+    );
+
+    env.view.agent_plugin_notices = offers;
+    assert!(render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"));
     env.view.handle_key(key(KeyCode::Char('.')), None);
     assert!(!render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"));
 }

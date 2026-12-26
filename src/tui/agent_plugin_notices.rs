@@ -24,7 +24,7 @@ pub(crate) fn fetch() -> Option<oneshot::Receiver<Vec<AgentPluginOffer>>> {
     Some(rx)
 }
 
-/// A dismissal that fails to save brings the notice back at the next launch.
+/// A dismissal that fails to save brings the notice back at the next check.
 pub(crate) fn dismiss(plugin_id: String) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;

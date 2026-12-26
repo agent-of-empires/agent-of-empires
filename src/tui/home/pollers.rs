@@ -50,23 +50,34 @@ impl HomeView {
         }
     }
 
-    /// Asks the Daemon once, when the first runtime snapshot shows it answers. True when a
-    /// notice arrived.
+    /// Asks the Daemon once a runtime snapshot shows it answers, then every minute, so a
+    /// notice goes away after its plugin is installed. True when the notices changed.
     pub fn poll_agent_plugin_notices(&mut self) -> bool {
-        if !self.agent_plugin_notices_requested && self.session_feed.latest_snapshot().is_some() {
-            self.agent_plugin_notices_requested = true;
+        const RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+        if self.agent_plugin_notices_rx.is_none()
+            && self.session_feed.latest_snapshot().is_some()
+            && self
+                .agent_plugin_notices_asked_at
+                .is_none_or(|at| at.elapsed() >= RECHECK)
+        {
+            self.agent_plugin_notices_asked_at = Some(std::time::Instant::now());
             self.agent_plugin_notices_rx = crate::tui::agent_plugin_notices::fetch();
         }
         let Some(rx) = self.agent_plugin_notices_rx.as_mut() else {
             return false;
         };
-        match rx.try_recv() {
+        let answer = match rx.try_recv() {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
-            Ok(notices) => self.agent_plugin_notices = notices,
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
-        }
+            answer => answer.ok(),
+        };
         self.agent_plugin_notices_rx = None;
-        !self.agent_plugin_notices.is_empty()
+        match answer {
+            Some(notices) if notices != self.agent_plugin_notices => {
+                self.agent_plugin_notices = notices;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Drains the suggestions worker. True when state changed.

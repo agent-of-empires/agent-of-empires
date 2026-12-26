@@ -484,7 +484,7 @@ pub struct HomeView {
     pub(super) agent_plugin_notices_rx: Option<
         tokio::sync::oneshot::Receiver<Vec<crate::plugin::agent_integration::AgentPluginOffer>>,
     >,
-    pub(super) agent_plugin_notices_requested: bool,
+    pub(super) agent_plugin_notices_asked_at: Option<std::time::Instant>,
     /// Click target of `dismiss` on that line while it is drawn.
     pub(super) setting_notice_dismiss: Option<Rect>,
     pub(super) tips_dialog: Option<super::dialogs::TipsDialog>,

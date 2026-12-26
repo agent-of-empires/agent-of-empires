@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { AgentPluginNotice } from "../../lib/api";
 
 const fetchAgentPluginNotices = vi.fn<() => Promise<AgentPluginNotice[] | null>>();
@@ -14,7 +14,7 @@ import { AgentPluginBanner } from "../AgentPluginBanner";
 
 afterEach(cleanup);
 
-it("shows the install command and dismisses one plugin at a time", async () => {
+it("shows one plugin at a time until it is dismissed or installed", async () => {
   const notice = (id: string, agent: string) => ({
     plugin_id: id,
     agent,
@@ -30,6 +30,8 @@ it("shows the install command and dismisses one plugin at a time", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Dismiss One plugin notice" }));
   expect(dismissAgentPluginNotice).toHaveBeenCalledWith("acme/one");
 
-  fireEvent.click(await screen.findByRole("button", { name: "Dismiss Two plugin notice" }));
-  expect(screen.queryByRole("region")).toBeNull();
+  expect(await screen.findByRole("region", { name: "Two plugin" })).toBeTruthy();
+  fetchAgentPluginNotices.mockResolvedValue([]);
+  fireEvent.focus(window);
+  await waitFor(() => expect(screen.queryByRole("region"), "Two was installed").toBeNull());
 });

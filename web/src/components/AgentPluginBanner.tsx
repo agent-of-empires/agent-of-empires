@@ -5,21 +5,31 @@ import { CopyCommand } from "./UpdateBanner";
 
 /** Offers the plugin that will take over an agent the user runs, until dismissed. */
 export function AgentPluginBanner({ hidden = false }: { hidden?: boolean }) {
-  // `null` until a read answers; an unreadable one is read again when the banner shows.
-  const [notices, setNotices] = useState<AgentPluginNotice[] | null>(null);
+  const [notices, setNotices] = useState<AgentPluginNotice[]>([]);
+  // Kept apart, since a read already on its way may still list a dismissed one.
+  const [dismissed, setDismissed] = useState<string[]>([]);
 
+  // Read again when the user comes back, maybe from running the install command.
   useEffect(() => {
-    if (hidden || notices !== null) return;
+    if (hidden) return;
     let live = true;
-    void fetchAgentPluginNotices().then((answer) => {
-      if (live && answer) setNotices(answer);
-    });
+    const read = () => {
+      if (document.visibilityState !== "visible") return;
+      void fetchAgentPluginNotices().then((answer) => {
+        if (live && answer) setNotices(answer);
+      });
+    };
+    read();
+    window.addEventListener("focus", read);
+    document.addEventListener("visibilitychange", read);
     return () => {
       live = false;
+      window.removeEventListener("focus", read);
+      document.removeEventListener("visibilitychange", read);
     };
-  }, [hidden, notices]);
+  }, [hidden]);
 
-  const notice = notices?.[0];
+  const notice = notices.find(({ plugin_id }) => !dismissed.includes(plugin_id));
   if (hidden || !notice) return null;
 
   return (
@@ -38,7 +48,7 @@ export function AgentPluginBanner({ hidden = false }: { hidden?: boolean }) {
         type="button"
         aria-label={`Dismiss ${notice.agent} plugin notice`}
         onClick={() => {
-          setNotices((prev) => prev?.slice(1) ?? null);
+          setDismissed((prev) => [...prev, notice.plugin_id]);
           void dismissAgentPluginNotice(notice.plugin_id);
         }}
         className="absolute right-1.5 top-1 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-base leading-none text-text-subtle hover:text-text-primary"
