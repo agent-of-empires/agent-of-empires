@@ -1710,7 +1710,9 @@ fn drop_planned_receipt(receipt: &Receipt, path: &Path) -> Result<()> {
             AnchoredDir::open(parent)?.remove_staged_dir(leaf)?;
         }
     }
-    fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
+    fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+    fs::File::open(path.parent().context("receipt has no parent")?)?.sync_all()?;
+    Ok(())
 }
 
 /// Drop a stage that was built while a writer could still appear and return the

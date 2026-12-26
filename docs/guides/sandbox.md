@@ -216,8 +216,9 @@ When `session.agent_config_dir` points several agents at one directory, they
 share each session's store, so they must seed it the same way. If two of them
 treat a path differently (for example Claude keeps the sandbox's
 `settings.json` while another agent refreshes it at every start), AoE refuses
-to start the session and names both agents, the directory and the path. Give
-one of them its own directory. A store that already exists is left as it is,
+to start the session. The error, which a remote dashboard leaves to the Daemon
+log, names both agents, the directory and the path. Give one of them its own
+directory. A store that already exists is left as it is,
 and a stopped one is still carried forward, but it does not start until the
 directories are separated.
 

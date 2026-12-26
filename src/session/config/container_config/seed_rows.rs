@@ -136,14 +136,12 @@ impl Claims {
         Self { paths, rewrites }
     }
 
-    /// The directory above `path` this row copies whole.
+    /// The path above `path` this row seeds whole.
     fn directory_over(&self, path: &Path) -> Option<&str> {
         path.ancestors()
             .skip(1)
-            .find_map(|parent| match self.paths.get(parent) {
-                Some((name, SeedKind::Dir)) => Some(name.as_str()),
-                _ => None,
-            })
+            .find_map(|parent| self.paths.get(parent))
+            .map(|(name, _)| name.as_str())
     }
 
     fn covers(&self, path: &Path) -> bool {
@@ -167,7 +165,7 @@ impl Claims {
                 Some((_, theirs)) if kind.agrees(*theirs) => continue,
                 Some((_, theirs)) => theirs.to_string(),
                 None => match other.directory_over(path) {
-                    Some(directory) => format!("copies the whole {directory} directory once"),
+                    Some(directory) => format!("seeds the whole {directory} directory once"),
                     None => continue,
                 },
             };
@@ -435,6 +433,11 @@ mod tests {
                 claude("copy_files = [\"agent/agent.db\"]"),
                 "omp",
                 "agent/agent.db",
+            ),
+            (
+                claude("copy_files = [\"plugins/a.json\"]"),
+                "hermes",
+                "plugins/a.json",
             ),
             (claude("copy_dirs = [\"skills\"]"), "hermes", "skills"),
             // the shared credential and home seeds
