@@ -1543,8 +1543,8 @@ async fn config(profile: &str) -> Result<()> {
     let pid = match super::serve::daemon_status() {
         DaemonStatus::Verified(pid) => pid,
         DaemonStatus::Absent => bail!(
-            "No aoe serve daemon is running, so there is no /mcp server to connect to.\n\
-             Start one with: aoe serve"
+            "No aoe serve daemon is running, so there is no /mcp server to connect to.\n{}",
+            crate::daemon::serve_files::dashboard_start_advice()
         ),
         DaemonStatus::Unverified => bail!(
             "Could not confirm that the aoe serve daemon is running: its pid file is unreadable \

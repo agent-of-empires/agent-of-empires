@@ -91,6 +91,15 @@ pub(super) struct SupervisorSignals {
     pub(super) xpc_service_name: Option<std::ffi::OsString>,
 }
 
+impl SupervisorSignals {
+    fn is_launchd_job(&self) -> bool {
+        self.xpc_service_name.as_deref().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            !name.is_empty() && name != "0" && !name.starts_with("application.")
+        })
+    }
+}
+
 /// Whether reading stdin's terminal won't stop this process with SIGTTIN: it is in the
 /// terminal's foreground process group. False when stdin is no terminal.
 pub fn stdin_terminal_is_foreground() -> bool {
@@ -136,12 +145,43 @@ pub fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
 /// The service manager or container init that owns this process, if any, so a
 /// server must stay in the foreground rather than detach from it.
 pub fn supervisor() -> Option<&'static str> {
+    supervised_by(&supervisor_signals())
+}
+
+/// The service manager that started this process and starts it again once it exits. Every
+/// shell and tmux pane under a service inherits its markers, so only a direct child counts.
+pub fn service_manager() -> Option<ServiceManager> {
+    #[cfg(unix)]
+    {
+        let parent = std::os::unix::process::parent_id();
+        let user_manager = std::env::var("MANAGERPID").ok();
+        if parent != 1 && user_manager.and_then(|pid| pid.parse().ok()) != Some(parent) {
+            return None;
+        }
+    }
+    let signals = supervisor_signals();
+    if signals.notify_socket {
+        Some(ServiceManager::Systemd)
+    } else if signals.is_launchd_job() {
+        Some(ServiceManager::Launchd)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceManager {
+    Launchd,
+    Systemd,
+}
+
+fn supervisor_signals() -> SupervisorSignals {
     let mut signals = platform::supervisor_signals();
     #[cfg(unix)]
     {
         signals.notify_socket = systemd::notify::requested();
     }
-    supervised_by(&signals)
+    signals
 }
 
 /// The inherited env [`supervisor`] reads, for a child the user started by hand that
@@ -149,15 +189,11 @@ pub fn supervisor() -> Option<&'static str> {
 pub const SUPERVISOR_ENV_MARKERS: &[&str] = &["NOTIFY_SOCKET", "XPC_SERVICE_NAME"];
 
 fn supervised_by(signals: &SupervisorSignals) -> Option<&'static str> {
-    let launchd_job = signals.xpc_service_name.as_deref().is_some_and(|name| {
-        let name = name.to_string_lossy();
-        !name.is_empty() && name != "0" && !name.starts_with("application.")
-    });
     if signals.notify_socket {
         Some("NOTIFY_SOCKET is set")
     } else if signals.container_init {
         Some("it runs as PID 1")
-    } else if launchd_job {
+    } else if signals.is_launchd_job() {
         Some("XPC_SERVICE_NAME names a launchd job")
     } else {
         None

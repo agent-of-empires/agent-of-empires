@@ -5,6 +5,62 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use super::serve_launch::launch_file;
+use crate::process::ServiceManager;
+
+/// Outlives the Daemon, unlike the rest of the serve state, so a Client can tell a restart
+/// by the service manager from a Daemon that nobody runs.
+const SUPERVISOR_FILE: &str = "serve.supervisor";
+
+/// Records who starts this Daemon again; `None` forgets an earlier service.
+pub fn record_service_manager(manager: Option<ServiceManager>) -> Result<()> {
+    let file = launch_file(SUPERVISOR_FILE)?;
+    match manager {
+        Some(manager) => file.replace(manager_name(manager).as_bytes()),
+        None if file.read()?.is_some() => file.remove(),
+        None => Ok(()),
+    }
+}
+
+/// The service manager that ran the last Daemon.
+pub fn recorded_service_manager() -> Option<ServiceManager> {
+    let raw = launch_file(SUPERVISOR_FILE).ok()?.read().ok()??;
+    [ServiceManager::Launchd, ServiceManager::Systemd]
+        .into_iter()
+        .find(|manager| manager_name(*manager) == raw.trim())
+}
+
+pub fn manager_name(manager: ServiceManager) -> &'static str {
+    match manager {
+        ServiceManager::Launchd => "launchd",
+        ServiceManager::Systemd => "systemd",
+    }
+}
+
+/// What to do when no local Daemon runs.
+pub fn start_advice() -> String {
+    supervised_advice().unwrap_or_else(|| "start one with `aoe serve --core-only`".into())
+}
+
+/// [`start_advice`] for a command that is about the dashboard.
+pub fn dashboard_start_advice() -> String {
+    supervised_advice().unwrap_or_else(|| "Start one with: aoe serve".into())
+}
+
+/// `None` when no service manager runs the Daemon. Agents follow this text, so it must not
+/// name a command that starts a second Daemon.
+pub fn supervised_advice() -> Option<String> {
+    let manager = recorded_service_manager()?;
+    let control = match manager {
+        ServiceManager::Launchd => "launchctl",
+        ServiceManager::Systemd => "systemctl --user",
+    };
+    Some(format!(
+        "{} runs this Daemon, so do not start another one. Wait a moment and retry the same \
+         command. If it stays down, start its service with `{control}`. If that service was \
+         removed, see \"Running under systemd or launchd\" in the web dashboard guide",
+        manager_name(manager)
+    ))
+}
 
 /// One URL we can show in the Active state. Tunnel mode has a public primary
 /// plus a loopback alternate for same-host clients. Local mode may have
