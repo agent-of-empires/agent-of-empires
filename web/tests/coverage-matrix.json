@@ -236,11 +236,12 @@
       "components": [
         "web/src/components/HomeTerminalPage.tsx",
         "web/src/hooks/useHomeTerminal.ts",
+        "web/src/lib/homeShells.ts",
         "web/src/lib/paneLayout.ts",
         "src/tmux/home_terminal.rs",
         "src/server/api/home_terminal.rs"
       ],
-      "notes": "Desktop opens the home terminal in a bottom panel on a page without a Session, by the top bar button or Cmd/Ctrl+`; + asks the Daemon for the running shells and takes a free index, and closing shell 0 never sends a DELETE. A phone opens it full screen from the header's menu. Its tabs stay out of the Sessions' docks, while a Session's terminal tab opened or closed in either place follows in the other. The refusals (not signed in, plugin and Session credentials, read-only, CityHall) are Rust tests."
+      "notes": "Desktop opens the home terminal in a bottom panel on a page without a Session, by the top bar button or Cmd/Ctrl+`; + asks the Daemon for the running shells and takes a free index, and closing shell 0 or one that ended never sends a DELETE. A phone opens it full screen from the header's menu. Its tabs stay out of the Sessions' docks, while a Session's terminal tab opened or closed in either place follows in the other. The refusals (not signed in, plugin and Session credentials, read-only, CityHall) are Rust tests."
     },
     {
       "id": "terminal.paired-shell-switcher",

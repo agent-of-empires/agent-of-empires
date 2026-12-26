@@ -1020,8 +1020,8 @@ async fn live_shell_ws(
     stream_shell(ws, &state, target.name, input)
 }
 
-/// Live view for a home terminal shell, started or revived like a paired one. A read-only Daemon
-/// shows none: no Session offers it there.
+/// Live view for a running home terminal shell. A redial starts none: its viewer would take the new
+/// shell for the one it had. A read-only Daemon shows none: no Session offers it there.
 pub async fn live_home_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -1031,8 +1031,15 @@ pub async fn live_home_terminal_ws(
     if let Some(response) = super::api::home_terminal::refusal(&state, q.index) {
         return response;
     }
-    let opened = match super::api::home_terminal::start(q.index, None, false).await {
+    let opened = match super::api::home_terminal::start(q.index, None, true).await {
         Ok(opened) => opened,
+        Err(response) if response.status() == axum::http::StatusCode::CONFLICT => {
+            return ws
+                .protocols(["aoe-auth"])
+                .on_upgrade(|mut socket| async move {
+                    close_early(&mut socket, CLOSE_CODE_PTY_DEAD, "pty_dead").await;
+                });
+        }
         Err(response) => return response,
     };
     let Some(pane) = opened.input_pane else {

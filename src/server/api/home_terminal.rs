@@ -8,7 +8,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use crate::daemon::{
-    ApiErrorCode, HomeTerminal, HomeTerminalBody, HomeTerminals, TerminalTargetStatus,
+    ApiErrorCode, CloseHomeTerminalBody, HomeTerminal, HomeTerminalBody, HomeTerminals,
+    TerminalTargetStatus,
 };
 use crate::server::live_ws::TerminalIndexQuery;
 use crate::server::pane::MAX_TERMINAL_INDEX;
@@ -94,11 +95,12 @@ pub async fn open_home_terminal(
     }
 }
 
-/// `DELETE /api/home-terminal?index=N`: end shell N. Shell 0 is the one the TUI shows, so, like a
+/// `DELETE /api/home-terminal?index=N`: end shell N, unless another one has that number by now. Shell 0 is the one the TUI shows, so, like a
 /// Session's first paired terminal, it ends only by its own `exit`.
 pub async fn close_home_terminal(
     State(state): State<Arc<AppState>>,
     Query(query): Query<TerminalIndexQuery>,
+    Json(body): Json<CloseHomeTerminalBody>,
 ) -> Response {
     // An index out of range is refused like shell 0.
     let index = if query.index == 0 {
@@ -109,7 +111,7 @@ pub async fn close_home_terminal(
     if let Some(response) = refusal(&state, index) {
         return response;
     }
-    match tokio::task::spawn_blocking(move || home_terminal::close(index)).await {
+    match tokio::task::spawn_blocking(move || home_terminal::close(index, &body.input_pane)).await {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(error)) => {
             tracing::warn!(target: "http.api.sessions", index, "home terminal not closed: {error:#}");
@@ -129,6 +131,13 @@ mod tests {
     #[serial_test::serial]
     async fn read_only_and_cityhall_daemons_offer_no_home_terminal() {
         let _home = crate::session::test_support::isolate_app_dir();
+        let body = || {
+            let pane = serde_json::json!({
+                "identity": {"session_id": "$1", "pane_id": "%1", "pane_pid": 1},
+                "server": {"socket": "/s", "pid": 1, "birth": {"boot_id": "b", "start_id": "1"}},
+            });
+            Json(serde_json::from_value(serde_json::json!({"input_pane": pane})).unwrap())
+        };
         let normal = support::build_test_app_state(Vec::new());
         let read_only =
             support::build_test_app_state_configured(Vec::new(), |state| state.read_only = true);
@@ -141,7 +150,7 @@ mod tests {
             let query = || Query(TerminalIndexQuery { index });
             let opened = open_home_terminal(State(state.clone()), query(), None).await;
             assert_eq!(opened.status(), status);
-            let closed = close_home_terminal(State(state.clone()), query()).await;
+            let closed = close_home_terminal(State(state.clone()), query(), body()).await;
             assert_eq!(closed.status(), status);
             // The live socket's handler asks this first.
             assert_eq!(refusal(state, index).map(|r| r.status()), Some(status));
@@ -151,7 +160,7 @@ mod tests {
             }
         }
         let first = Query(TerminalIndexQuery { index: 0 });
-        let closed = close_home_terminal(State(normal), first).await;
+        let closed = close_home_terminal(State(normal), first, body()).await;
         assert_eq!(closed.status(), StatusCode::BAD_REQUEST);
     }
 }

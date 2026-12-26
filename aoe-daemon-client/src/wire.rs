@@ -1364,6 +1364,14 @@ pub struct HomeTerminalBody {
     pub only_if_running: bool,
 }
 
+/// Ends a home terminal shell.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseHomeTerminalBody {
+    /// The shell that is meant, as [`HomeTerminal::input_pane`] gave it.
+    pub input_pane: crate::LegacyToolObservation,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HomeTerminal {
     pub tmux_session: String,

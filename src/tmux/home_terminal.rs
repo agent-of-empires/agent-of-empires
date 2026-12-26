@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard};
 use anyhow::{bail, Result};
 
 use super::terminal_session::PairedTerminal;
-use super::utils::{input_pane, name_digest, probe_pane, running_by_kind, PaneProbe};
+use super::utils::{input_pane, name_digest, pane_ended, probe_pane, running_by_kind, PaneProbe};
 use super::{SessionKind, HOME_TERMINAL_PREFIX};
 use crate::session::{LegacyToolObservation, PaneNotRunning};
 
@@ -57,8 +57,14 @@ pub fn open(index: u32, size: Option<(u16, u16)>, only_if_running: bool) -> Resu
             true
         }
     };
+    let input_pane = input_pane(shell.name());
+    if only_if_running && input_pane.is_none() {
+        // It ended since the probe.
+        anyhow::ensure!(pane_ended(shell.name()), "tmux did not answer");
+        return Err(PaneNotRunning.into());
+    }
     Ok(Opened {
-        input_pane: input_pane(shell.name()),
+        input_pane,
         tmux_session: shell.name().to_owned(),
         created,
     })
@@ -77,9 +83,18 @@ pub fn running() -> Result<Vec<u32>> {
     Ok(indices)
 }
 
-pub fn close(index: u32) -> Result<()> {
+/// Ends shell `index` if it still is the one in `pane`. A later shell with its number stays.
+pub fn close(index: u32, pane: &LegacyToolObservation) -> Result<()> {
     let _starts = lock();
-    PairedTerminal::home(session_name(index)?).kill()
+    let shell = PairedTerminal::home(session_name(index)?);
+    match input_pane(shell.name()) {
+        Some(current) if current == *pane => shell.kill(),
+        Some(_) => Ok(()),
+        None => {
+            anyhow::ensure!(pane_ended(shell.name()), "tmux did not answer");
+            Ok(())
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -118,10 +133,14 @@ mod tests {
         assert!(!again.created);
         assert_eq!(again.input_pane, started.input_pane);
 
-        assert!(open(1, None, false).unwrap().created);
+        let ended = open(1, None, false).unwrap().input_pane.unwrap();
         assert_eq!(running().unwrap(), [0, 1]);
-        close(1).unwrap();
+        close(1, &ended).unwrap();
         assert_eq!(running().unwrap(), [0]);
+        let reused = open(1, None, false).unwrap().input_pane.unwrap();
+        close(1, &ended).unwrap();
+        assert_eq!(running().unwrap(), [0, 1]);
+        close(1, &reused).unwrap();
         assert_eq!(probe_pane(second.name()), PaneProbe::Missing);
     }
 }

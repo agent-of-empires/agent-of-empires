@@ -40,6 +40,7 @@ import {
   pasteImage,
   PasteImageError,
 } from "../lib/api";
+import { forgetHomeShell } from "../lib/homeShells";
 import { reportError } from "../lib/toastBus";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
@@ -591,6 +592,11 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     }
   }, [session.id, session.status, sessionActive, paneDead, connected, surface, retryEnsure, readOnly]);
 
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (surface === "home" && paneDead) forgetHomeShell(terminalIndex);
+  }, [surface, paneDead, terminalIndex]);
+
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
   const openKeyboard = useCallback(() => {
     if (policyRef.current.readOnly) return;
@@ -654,7 +660,12 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         }`}
       />
 
-      <TerminalConnectionBanners banner={banner} onRetry={reconnect} onRestart={readOnly ? undefined : retryEnsure} />
+      <TerminalConnectionBanners
+        banner={banner}
+        exitedText={surface === "agent" ? "Agent exited" : "Shell ended"}
+        onRetry={reconnect}
+        onRestart={readOnly ? undefined : retryEnsure}
+      />
 
       {(ensureWarning || session.initial_prompt_error) && (
         <div className="absolute left-0 right-0 top-12 z-20 flex flex-col items-center gap-2 px-3 pointer-events-none">

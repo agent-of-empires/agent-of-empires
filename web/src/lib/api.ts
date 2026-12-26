@@ -37,6 +37,7 @@ import type {
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
 import type { LivePaneControl } from "./liveControl";
+import { forgetHomeShell, homeShellPane, rememberHomeShell } from "./homeShells";
 import { HOME_OWNER } from "./panes";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { scopeParam, type DiffScope } from "./diffScope";
@@ -538,8 +539,11 @@ export async function ensureTerminal(
 export async function ensureHomeTerminal(index: number, signal?: AbortSignal): Promise<EnsureSessionResult> {
   try {
     const res = await fetch(`/api/home-terminal?index=${index}`, { method: "POST", signal });
-    if (res.ok) return { ok: true };
     const body = await res.json().catch(() => ({}));
+    if (res.ok) {
+      rememberHomeShell(index, body.input_pane);
+      return { ok: true };
+    }
     return {
       ok: false,
       error: typeof body.error === "string" ? body.error : undefined,
@@ -621,11 +625,17 @@ export async function pasteImage(
 
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
  *  is the primary terminal shared with the native TUI and cannot be killed
- *  from the web UI (the server rejects it); closing that tab only hides it. The home terminal's work alike. */
+ *  from the web UI (the server rejects it); closing that tab only hides it. The home terminal's work alike, except
+ *  that one which ended needs no request. */
 export async function killTerminal(id: string, index: number): Promise<boolean> {
   try {
-    const path = id === HOME_OWNER ? "/api/home-terminal" : `/api/sessions/${id}/terminal`;
-    return await fetchOk(`${path}?index=${index}`, { method: "DELETE" });
+    if (id !== HOME_OWNER) return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+    const pane = homeShellPane(index);
+    if (pane === null) return true;
+    const body = { input_pane: JSON.parse(pane) as unknown };
+    const ended = await fetchOk(`/api/home-terminal?index=${index}`, jsonInit("DELETE", body));
+    if (ended) forgetHomeShell(index);
+    return ended;
   } catch {
     return false;
   }
