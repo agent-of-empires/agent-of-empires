@@ -125,9 +125,13 @@ impl LoginManager {
 
     /// Create a login manager that persists sessions under `app_dir`, rehydrating any
     /// previously stored sessions whose passphrase still matches and whose sliding window
-    /// has not lapsed.
+    /// has not lapsed. Without a passphrase the store is neither read nor written, so a
+    /// passphrase-less Daemon run in between does not sign every device out.
     pub fn with_persistence(passphrase: Option<&str>, app_dir: &Path) -> Self {
-        let passphrase_hash = passphrase.map(hash_passphrase);
+        let Some(passphrase) = passphrase else {
+            return Self::new(None);
+        };
+        let passphrase_hash = Some(hash_passphrase(passphrase));
         let sessions_path = app_dir.join(SESSIONS_FILE);
 
         let sessions = match load_sessions(&sessions_path, passphrase) {
@@ -650,10 +654,7 @@ fn write_sessions(path: &Path, file: &PersistedFile) -> bool {
 }
 
 /// Load and rehydrate persisted sessions.
-fn load_sessions(
-    path: &Path,
-    passphrase: Option<&str>,
-) -> anyhow::Result<HashMap<String, LoginSession>> {
+fn load_sessions(path: &Path, passphrase: &str) -> anyhow::Result<HashMap<String, LoginSession>> {
     use anyhow::Context;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -677,11 +678,6 @@ fn load_sessions(
         return Ok(HashMap::new());
     }
 
-    // Without a configured passphrase there is no login gate, so any
-    // persisted sessions are meaningless; start clean.
-    let Some(passphrase) = passphrase else {
-        return Ok(HashMap::new());
-    };
     // Drop everything if the passphrase changed since the file was
     // written (or the file carries no hash to verify against).
     match file.passphrase_hash.as_deref() {
@@ -1735,6 +1731,13 @@ mod tests {
             "an armed lockout must survive a restart"
         );
 
+        LoginManager::with_persistence(None, dir.path());
+        let back = LoginManager::with_persistence(Some("hunter2"), dir.path());
+        assert!(
+            back.validate_session(&id, &secret).await,
+            "a passphrase-less run must leave the store alone"
+        );
+
         let rekeyed = LoginManager::with_persistence(Some("second-pass"), dir.path());
         assert!(
             !rekeyed.validate_session(&id, &secret).await,
@@ -1763,7 +1766,7 @@ mod tests {
         };
         write_sessions(&path, &file);
 
-        let loaded = load_sessions(&path, Some("pass")).unwrap();
+        let loaded = load_sessions(&path, "pass").unwrap();
         assert!(loaded.is_empty(), "expired entry must be dropped on load");
     }
 
