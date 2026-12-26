@@ -518,7 +518,12 @@ If a service manager runs the Daemon, set the variable in its service and restar
 - **systemd**: a restart can stop the tmux server and its sessions, depending on `KillMode` and `survive_daemon_restart`. Check both under [systemd](#systemd), or finish your work in tmux first. After editing a user unit, run `systemctl --user daemon-reload`, then restart it.
 - **macOS LaunchAgent**: unload it with `launchctl bootout gui/$(id -u)/<label>`, where `<label>` is the `Label` in the plist you edited. Then load that file with `launchctl bootstrap gui/$(id -u) <path-to-plist>`.
 
-After the restart, run `aoe list` and check that your sessions are there. If the absolute path is over about 100 bytes, tmux can't open it; use a shorter symlink to the folder.
+After the restart, check the tmux server itself, because `aoe list` shows saved sessions even when they aren't running:
+
+- `TMUX_TMPDIR`: run `TMUX_TMPDIR=/srv/aoe/sockets tmux -L <name> list-sessions`, where `<name>` is your `tmux.socket_name`, or `default` if it's unset. The sessions you expect to be running should be listed.
+- `AOE_TMUX_SOCKET`: start a new Terminal session in AoE, then run `tmux -S /srv/aoe/aoe.sock list-sessions`. The new session should be listed.
+
+If the absolute path is over about 100 bytes, tmux can't open it; use a shorter symlink to the folder.
 
 AoE started inside a pane of a server with a relative socket misses it too, even with neither variable set. Use the `AOE_TMUX_SOCKET` steps.
 
