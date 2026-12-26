@@ -1,4 +1,11 @@
-import { createElement, type CSSProperties, type MouseEvent } from "react";
+import {
+  createContext,
+  createElement,
+  type CSSProperties,
+  type Dispatch,
+  type MouseEvent,
+  type SetStateAction,
+} from "react";
 
 import type { LucideIcon } from "lucide-react";
 
@@ -46,3 +53,35 @@ export function objectList(obj: Obj, key: string): Obj[] | undefined {
 export function renderIcon(icon: LucideIcon | undefined, className: string, style?: CSSProperties) {
   return icon && createElement(icon, { className, style, "aria-hidden": true });
 }
+
+// Forwarded verbatim with the action; the host injects the authoritative session_id.
+export function actionParams(block: Obj): Obj | undefined {
+  return isObject(block.params) ? block.params : undefined;
+}
+
+const sortKeys = (_: string, value: unknown) =>
+  isObject(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))) : value;
+
+/** What pressing a block does; undefined when it is no control. */
+export function blockAction(block: Obj): string | undefined {
+  const method = str(block, "method");
+  return method ? JSON.stringify([method, actionParams(block) ?? {}], sortKeys) : str(block, "href");
+}
+
+/** Keys siblings by what they do, so a control never turns into another item's, and the rest by their order within
+ *  their kind, so a section keeps its fold when its title changes. Equal ones are counted. */
+export function keyedBlocks(blocks: Obj[]): [string, Obj][] {
+  const seen = new Map<string, number>();
+  return blocks.map((block) => {
+    const id = JSON.stringify([str(block, "kind"), blockAction(block)]);
+    const nth = seen.get(id) ?? 0;
+    seen.set(id, nth + 1);
+    return [`${id}#${nth}`, block];
+  });
+}
+
+/** The unfinished presses of a pane by session and action; `baseline` is the UI revision the answer returned. */
+export type PanePresses = Record<string, { baseline?: number }>;
+
+/** Held by the pane, so a press outlives its button when another session is shown. */
+export const PanePressesContext = createContext<[PanePresses, Dispatch<SetStateAction<PanePresses>>]>([{}, () => {}]);

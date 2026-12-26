@@ -1,7 +1,7 @@
 import { LiveTerminalView } from "./LiveTerminalView";
 import { TrashedWorkerStoppedBanner } from "./acp/SessionBanners";
-import { effectiveShellMode } from "../lib/pairedShells";
-import type { SessionResponse } from "../lib/types";
+import { effectiveShellMode, type ShellOwner } from "../lib/pairedShells";
+import { HOME_OWNER } from "../lib/panes";
 
 export type ShellMode = "host" | "container";
 
@@ -47,7 +47,7 @@ export function PairedShellPane({
   onRestoreTrashed,
 }: {
   readOnly: boolean;
-  session: SessionResponse | null;
+  session: ShellOwner | null;
   active?: boolean;
   /** Which paired-terminal instance this tab renders (#2437). 0 is the
    *  primary shell shared with the native TUI. */
@@ -79,7 +79,9 @@ export function PairedShellPane({
           session={session}
           readOnly={readOnly}
           active={active}
-          surface={effectiveMode === "container" ? "paired-container" : "paired-host"}
+          surface={
+            session.id === HOME_OWNER ? "home" : effectiveMode === "container" ? "paired-container" : "paired-host"
+          }
           terminalIndex={terminalIndex}
         />
       )}
