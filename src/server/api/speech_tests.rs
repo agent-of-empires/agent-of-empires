@@ -1,6 +1,9 @@
 use super::*;
 use crate::server::speech::Provider;
-use crate::server::test_support::{build_router_for_test, build_test_app_state_with_policy};
+use crate::server::test_support::{
+    build_router_for_test, build_test_app_state_with_policy,
+    build_test_app_state_with_policy_configured, capture_log,
+};
 use axum::body::Body;
 use axum::http::{Method, Request};
 use axum::routing::{get, post};
@@ -428,7 +431,8 @@ async fn a_provider_switch_applies_to_the_next_recording_and_my_words_stay_home(
         }))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let word = json!({ "word": "pull request", "heard": ["pool request"] });
+    // Not one of the common words, which every provider gets.
+    let word = json!({ "word": "kubectl", "heard": ["cube control"] });
     let path = "/api/speech/words";
     let (status, body) = fixture.call(Method::PUT, path, "", word.to_string()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -440,7 +444,7 @@ async fn a_provider_switch_applies_to_the_next_recording_and_my_words_stay_home(
                 Method::POST,
                 "/api/speech/transcriptions",
                 "Ratatui",
-                "RIFF\0\0\0\0WAVE a pool request",
+                "RIFF\0\0\0\0WAVE cube control",
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -450,8 +454,8 @@ async fn a_provider_switch_applies_to_the_next_recording_and_my_words_stay_home(
     let text = sent().await;
     assert!(
         text.contains("name=\"prompt\"")
-            && text.contains("pull request, Ratatui, aoe")
-            && text.contains("WAVE a pull request"),
+            && text.contains("kubectl, Ratatui, aoe")
+            && text.contains("WAVE kubectl"),
         "{text}"
     );
 
@@ -468,7 +472,51 @@ async fn a_provider_switch_applies_to_the_next_recording_and_my_words_stay_home(
         text.starts_with("/v1/stt ")
             && text.contains("name=\"keyterm\"")
             && !text.contains("prompt")
-            && text.contains("WAVE a pool request"),
+            && !text.contains("kubectl")
+            && text.contains("WAVE cube control"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn my_words_are_not_shown_by_a_read_only_or_a_cityhall_daemon() {
+    let mut fixture = fixture();
+    let modes: [fn(&mut AppState); 2] = [|s| s.read_only = true, |s| s.cityhall_mode = true];
+    for mode in modes {
+        fixture.app = build_router_for_test(build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+            mode,
+        ));
+        let (status, body) = fixture.call(Method::GET, "/api/speech/words", "", "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+}
+
+#[test]
+fn a_damaged_list_is_named_and_its_words_stay_out_of_the_log() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fixture = runtime.block_on(async { fixture() });
+    let path = crate::session::get_app_dir()
+        .unwrap()
+        .join("speech-words.json");
+    let damaged = r#"{"words":[{"word":"kubectl","heard":"cube control","used":0}]}"#;
+    crate::util::secure_store::write_private(&path, damaged.as_bytes()).unwrap();
+    let mut answer = None;
+    let log = capture_log(|| {
+        answer = Some(runtime.block_on(fixture.call(Method::GET, "/api/speech/words", "", "")));
+    });
+    let (status, body) = answer.unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    for text in [&log, &body] {
+        assert!(
+            text.contains("speech-words.json") && !text.contains("cube control"),
+            "{text}"
+        );
+    }
 }

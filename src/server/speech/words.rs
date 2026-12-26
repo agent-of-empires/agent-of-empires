@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
+use unicode_segmentation::GraphemeCursor;
 
 use super::MAX_HINT_CHARS;
 use crate::util::secure_store::{check_path_security, write_private};
@@ -13,6 +15,7 @@ const MAX_WORDS: usize = 1000;
 const MAX_HEARD: usize = 20;
 /// What My words may take of the room for hints; the rest is for what is on screen.
 const MAX_HINTED_CHARS: usize = 400;
+const MAX_HINTED: usize = 50;
 /// Drafts arrive about every second, so the last use is kept only this precisely.
 const USED_STEP_SECS: u64 = 3600;
 
@@ -66,15 +69,28 @@ fn now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+/// Stops at the first difference, since a request can hold a long text.
 fn same(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
+
+/// For the user, who has to mend the file or free the disk.
+pub fn trouble() -> String {
+    match store_path() {
+        Ok(path) => format!("My words cannot be read or saved. Check {}", path.display()),
+        Err(_) => "My words cannot be read or saved".into(),
+    }
 }
 
 pub fn load() -> anyhow::Result<MyWords> {
     let path = store_path()?;
     check_path_security(&path)?;
     match std::fs::read(&path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        // The error itself can quote a word, and it is logged.
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| anyhow!("{} is damaged at line {}", path.display(), e.line())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MyWords::default()),
         Err(e) => Err(e.into()),
     }
@@ -139,6 +155,7 @@ impl MyWords {
         words
             .into_iter()
             .map(|word| word.word.clone())
+            .take(MAX_HINTED)
             .take_while(|word| {
                 total += word.chars().count();
                 total <= MAX_HINTED_CHARS
@@ -147,6 +164,9 @@ impl MyWords {
     }
 
     pub fn set(&mut self, request: SaveWord) -> Result<(), String> {
+        if request.heard.len() > MAX_HEARD {
+            return Err(format!("A word can replace at most {MAX_HEARD} others"));
+        }
         let word = clean(&request.word)?;
         let mut heard: Vec<String> = Vec::new();
         for text in &request.heard {
@@ -154,9 +174,6 @@ impl MyWords {
             if text != word && !heard.iter().any(|known| same(known, &text)) {
                 heard.push(text);
             }
-        }
-        if heard.len() > MAX_HEARD {
-            return Err(format!("A word can replace at most {MAX_HEARD} others"));
         }
         let old = request
             .replaces
@@ -168,8 +185,15 @@ impl MyWords {
             if same(&known.word, &word) {
                 return Err(format!("“{}” is already in the list", known.word));
             }
+            if heard.iter().any(|text| same(text, &known.word)) {
+                let kept = &known.word;
+                return Err(format!(
+                    "“{kept}” is in the list, so “{word}” cannot replace it"
+                ));
+            }
             if let Some(text) = heard
                 .iter()
+                .chain([&word])
                 .find(|text| known.heard.iter().any(|other| same(other, text)))
             {
                 let word = &known.word;
@@ -248,10 +272,27 @@ fn clean(text: &str) -> Result<String, String> {
     Ok(text)
 }
 
-/// The length of `wanted` at the start of `text`, in any case and as whole words only.
+/// Whether a space ends a word in the script of `c`. Not so in Thai, Lao, Burmese, Khmer, Japanese
+/// and Chinese.
+fn in_spaced_word(c: char) -> bool {
+    c.is_alphanumeric()
+        && !matches!(c,
+            '\u{0E00}'..='\u{0EFF}'
+            | '\u{1000}'..='\u{109F}'
+            | '\u{1780}'..='\u{17FF}'
+            | '\u{3005}'..='\u{3007}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF66}'..='\u{FF9F}'
+            | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// The length of `wanted` at the start of `text`, in any case. Where words have spaces between them,
+/// only as whole words.
 fn starts_with_word(text: &str, before: Option<char>, wanted: &str) -> Option<usize> {
     let inside = |a: Option<char>, b: Option<char>| {
-        a.is_some_and(char::is_alphanumeric) && b.is_some_and(char::is_alphanumeric)
+        a.is_some_and(in_spaced_word) && b.is_some_and(in_spaced_word)
     };
     if inside(before, text.chars().next()) {
         return None;
@@ -274,7 +315,11 @@ fn starts_with_word(text: &str, before: Option<char>, wanted: &str) -> Option<us
     }
     let len = text.len() - rest.len();
     let last = text[..len].chars().next_back();
-    (!inside(last, rest.chars().next())).then_some(len)
+    // A Thai vowel or tone mark belongs to the letter before it.
+    let whole = GraphemeCursor::new(len, text.len(), true)
+        .is_boundary(text, 0)
+        .unwrap_or(true);
+    (whole && !inside(last, rest.chars().next())).then_some(len)
 }
 
 #[cfg(test)]
@@ -303,6 +348,8 @@ mod tests {
             ("Clippy", &["clippie", "clippy"]),
             ("kubectl", &["cube control"]),
             ("C++", &["see plus plus"]),
+            ("拉取请求", &["提取请求"]),
+            ("queue", &["คิว"]),
         ]);
         for (said, wanted) in [
             (
@@ -317,6 +364,9 @@ mod tests {
             ),
             ("see plus plus, C++", "C++, C++"),
             ("größe cube control", "größe kubectl"),
+            ("请看提取请求的评论", "请看拉取请求的评论"),
+            ("请用cube control部署", "请用kubectl部署"),
+            ("ดูคิวนี้ คิว่า", "ดูqueueนี้ คิว่า"),
         ] {
             assert_eq!(list.replace(said).0, wanted);
         }
@@ -324,15 +374,18 @@ mod tests {
 
     #[test]
     fn the_words_used_last_go_along_as_hints() {
-        let names: Vec<_> = (0..200).map(|n| format!("word{n:04}")).collect();
-        let nothing: &[&str] = &[];
-        let words: Vec<_> = names.iter().map(|name| (name.as_str(), nothing)).collect();
-        let mut list = list(&words);
-        for word in &mut list.words {
-            word.used = u64::from(word.word == "word0007");
+        // Long words stop at 400 characters, short ones at 50 words.
+        for (start, hinted) in [("wordword", 36), ("", 50)] {
+            let names: Vec<_> = (0..200).map(|n| format!("{start}{n:03}")).collect();
+            let nothing: &[&str] = &[];
+            let words: Vec<_> = names.iter().map(|name| (name.as_str(), nothing)).collect();
+            let mut list = list(&words);
+            for word in &mut list.words {
+                word.used = u64::from(word.word == names[7]);
+            }
+            let hints = list.hints();
+            assert_eq!((hints.len(), &hints[0]), (hinted, &names[7]));
         }
-        let hints = list.hints();
-        assert_eq!((hints.len(), hints[0].as_str()), (50, "word0007"));
     }
 
     #[test]
@@ -348,6 +401,16 @@ mod tests {
         assert!(save("clippy", "klippy", None).is_err());
         assert!(save("Clip", "Cube Control", None).is_err());
         assert!(save("Clip", "...", None).is_err());
+        assert!(save("rebase", "KUBECTL", None).is_err());
+        assert!(save("Cube control", "cubes", None).is_err());
         assert!(save("clippy", "klippy", Some("Clippy")).is_ok());
+
+        // Counted before the texts are compared, which takes long for thousands of them.
+        let request = SaveWord {
+            word: "merge".into(),
+            heard: vec!["murge".into(); MAX_HEARD + 1],
+            replaces: None,
+        };
+        assert!(list.set(request).is_err());
     }
 }

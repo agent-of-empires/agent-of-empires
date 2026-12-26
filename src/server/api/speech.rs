@@ -29,6 +29,19 @@ impl IntoResponse for SpeechError {
 async fn stored<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
+    stored_or(|| "The saved speech settings cannot be used".into(), work).await
+}
+
+async fn stored_words<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Response> {
+    stored_or(words::trouble, work).await
+}
+
+async fn stored_or<T: Send + 'static>(
+    message: impl FnOnce() -> String,
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Response> {
     tokio::task::spawn_blocking(work)
         .await
         .map_err(anyhow::Error::from)
@@ -38,7 +51,7 @@ async fn stored<T: Send + 'static>(
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "speech_store_failed",
-                "The saved speech settings cannot be used",
+                message(),
             )
         })
 }
@@ -147,7 +160,7 @@ pub async fn get_speech_words(State(state): State<Arc<AppState>>) -> Response {
     if let Some(response) = cityhall_block(&state) {
         return response;
     }
-    match stored(words::load).await {
+    match stored_words(words::load).await {
         Ok(list) => Json(list.shown()).into_response(),
         Err(response) => response,
     }
@@ -156,7 +169,7 @@ pub async fn get_speech_words(State(state): State<Arc<AppState>>) -> Response {
 async fn change_words(
     change: impl FnOnce(&mut words::MyWords) -> Result<(), String> + Send + 'static,
 ) -> Response {
-    match stored(|| words::change(change)).await {
+    match stored_words(|| words::change(change)).await {
         Ok(Ok(shown)) => Json(shown).into_response(),
         Ok(Err(refused)) => api_error(StatusCode::BAD_REQUEST, "speech_word_refused", refused),
         Err(response) => response,
@@ -208,7 +221,7 @@ pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
     }
     // Without a list that can be read, dictation still works.
     let my_words = if connection.strategy().my_words() {
-        stored(words::load).await.unwrap_or_default().hints()
+        stored_words(words::load).await.unwrap_or_default().hints()
     } else {
         Vec::new()
     };
@@ -221,7 +234,9 @@ pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
         text
     } else {
         let heard = text.clone();
-        stored(move || words::apply(&heard)).await.unwrap_or(text)
+        stored_words(move || words::apply(&heard))
+            .await
+            .unwrap_or(text)
     };
     Json(json!({ "text": text })).into_response()
 }
