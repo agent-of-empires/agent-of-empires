@@ -146,7 +146,7 @@ aoe acp doctor --fix --adapter codex-acp        # install one bundled adapter in
 aoe acp doctor --fix --all-adapters             # install every bundled adapter and every plugin-declared one
 ```
 
-`--adapter` also takes an agent id. `--fix` prints a manual-install hint for adapters that neither aoe bundles nor a plugin declares. The report lists each plugin-declared adapter with its plugin id and whether it is installed.
+`--adapter` also takes an agent id. Each agent's row in the report says how to get a missing command and whether the version a session on this host would run is too old. The report lists each plugin-declared adapter with its plugin id as installed, not installed, or installed at the first session start.
 
 `--fix` installs a pinned adapter under the [app directory](guides/configuration.md#file-locations) at `acp-worker/adapter-versions/<adapter>/<version>/`, and a plugin-declared one under `acp-worker/plugin-adapters/<plugin_id>/<agent_id>/<binary>/<version>/`, the same install a Session start runs, without sudo or a global npm install.
 

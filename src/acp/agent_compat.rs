@@ -16,16 +16,6 @@ fn floor(version: &str) -> semver::Version {
     semver::Version::parse(version).expect("version floors must be valid semver")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VersionGate {
-    pub expected: ExpectedAgent,
-    pub binary: &'static str,
-    pub package_name: &'static str,
-    pub min_version: &'static str,
-    pub install_command: &'static str,
-    pub auto_install: bool,
-}
-
 /// The adapter aoe is trying to launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExpectedAgent {
@@ -94,6 +84,10 @@ struct CompatibilityPolicy {
 }
 
 impl ExpectedAgent {
+    pub fn min_version(self) -> Option<semver::Version> {
+        self.policy().min_version
+    }
+
     fn policy(self) -> CompatibilityPolicy {
         match self {
             Self::ClaudeAgentAcp => CompatibilityPolicy {
@@ -532,33 +526,6 @@ fn auto_install_for(expected: ExpectedAgent) -> bool {
     binary_for(expected)
         .and_then(crate::acp::install_hints::npm_package_for)
         .is_some()
-}
-
-pub fn version_gate_for(expected: ExpectedAgent) -> Option<VersionGate> {
-    let (binary, package_name, min_version) = match expected {
-        ExpectedAgent::ClaudeAgentAcp => (
-            "claude-agent-acp",
-            "@agentclientprotocol/claude-agent-acp",
-            CLAUDE_AGENT_ACP_MIN_VERSION,
-        ),
-        ExpectedAgent::OpenCode => ("opencode", "OpenCode", OPENCODE_MIN_VERSION),
-        _ => return None,
-    };
-    Some(VersionGate {
-        expected,
-        binary,
-        package_name,
-        min_version,
-        install_command: crate::acp::install_hints::install_hint_for(binary)
-            .unwrap_or("(see project docs)"),
-        auto_install: crate::acp::install_hints::npm_package_for(binary).is_some(),
-    })
-}
-
-pub fn version_gates() -> impl Iterator<Item = VersionGate> {
-    [ExpectedAgent::ClaudeAgentAcp, ExpectedAgent::OpenCode]
-        .into_iter()
-        .filter_map(version_gate_for)
 }
 
 #[cfg(test)]
