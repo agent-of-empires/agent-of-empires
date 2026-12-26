@@ -401,6 +401,32 @@ describe("pane actions", () => {
     expect(isDisabled()).toBe(false);
   });
 
+  it("an earlier press with the same baseline does not end a later one", async () => {
+    vi.useFakeTimers();
+    try {
+      // The Daemon is one revision ahead of the page, so the first press does not hold the button yet.
+      invokeMock.mockResolvedValue({ baselineRevision: 1 });
+      const entry = pane({ blocks: [action(12)] });
+      const { rerender } = render(<PluginPaneBody entry={entry} />);
+      const button = screen.getByRole<HTMLButtonElement>("button");
+      const press = () => act(async () => void fireEvent.click(button));
+      const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+      await press();
+      await wait(5000);
+      await press();
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+      revisionRef.current = 1;
+      rerender(<PluginPaneBody entry={entry} />);
+
+      await wait(10_000);
+      expect(button.disabled).toBe(true);
+      await wait(5000);
+      expect(button.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a refresh keeps a folded section folded when a block above it goes and its title changes", () => {
     const { container, rerender } = renderBlocks(action(12), section("Checks (2)", REFRESH));
     const fold = container.querySelector("details")!;

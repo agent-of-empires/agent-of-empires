@@ -77,8 +77,8 @@ export function keyedBlocks(blocks: Obj[]): [string, Obj][] {
   });
 }
 
-/** The unfinished presses of a pane by session and action: "posting", then the UI revision the answer returned. */
-export type PanePresses = Record<string, "posting" | number | undefined>;
+/** The unfinished presses of a pane by session and action; `baseline` is the UI revision the answer returned. */
+export type PanePresses = Record<string, { baseline?: number }>;
 
 /** Held by the pane, so a press outlives its button when another session is shown. */
 export const PanePressesContext = createContext<[PanePresses, Dispatch<SetStateAction<PanePresses>>]>([{}, () => {}]);

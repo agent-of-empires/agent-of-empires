@@ -57,25 +57,23 @@ function usePaneActionRunner(block: Obj, pluginId: string, sessionId?: string) {
   const key = JSON.stringify([pluginId, sessionId, blockAction(block)]);
   const press = presses[key];
   // `===` rather than `>`: a daemon restart may reset the counter lower.
-  const busy = press === "posting" || (press !== undefined && press === revision);
+  const busy = press !== undefined && (press.baseline === undefined || press.baseline === revision);
 
   const run = async (method: string, params: Obj = {}) => {
     if (postingRef.current || busy) return;
-    const setPress = (next: PanePresses[string]) => setPresses((all) => ({ ...all, [key]: next }));
+    const without = (all: PanePresses) => Object.fromEntries(Object.entries(all).filter(([other]) => other !== key));
     postingRef.current = true;
-    setPress("posting");
+    setPresses((all) => ({ ...all, [key]: {} }));
     const accepted = await invokePluginAction(pluginId, method, sessionId, params);
     postingRef.current = false;
+    if (accepted) poke();
     // Older daemons return no baseline; clear when the POST settles.
     const baseline = accepted?.baselineRevision ?? undefined;
-    setPress(baseline);
-    if (accepted) poke();
-    if (baseline === undefined) return;
-    // A later press has its own baseline, and its own timeout.
-    setTimeout(
-      () => setPresses((all) => (all[key] === baseline ? { ...all, [key]: undefined } : all)),
-      ACTION_TIMEOUT_MS,
-    );
+    if (baseline === undefined) return setPresses(without);
+    // Compared by identity: a later press can have the same baseline, and has its own timeout.
+    const settled = { baseline };
+    setPresses((all) => ({ ...all, [key]: settled }));
+    setTimeout(() => setPresses((all) => (all[key] === settled ? without(all) : all)), ACTION_TIMEOUT_MS);
   };
 
   return { busy, run };
