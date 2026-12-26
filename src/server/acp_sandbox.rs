@@ -47,6 +47,17 @@ impl LaunchExclusion {
         if !drained {
             return Err(crate::server::acp_events::SessionChangesUnsaved.into());
         }
+        // A crash after an import or fork launch emptied the event log restarts its seqs, and a
+        // new change must still follow the last one the row recorded.
+        let saved = {
+            let rows = state.instances.read().await;
+            rows.iter()
+                .find(|row| row.id == id)
+                .and_then(|row| row.acp_change_seq)
+        };
+        if let Some(seq) = saved {
+            state.acp_supervisor.observe_stored_seq(id, seq);
+        }
         Ok(Self {
             state,
             namespace: Some(namespace),
