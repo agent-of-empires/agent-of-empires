@@ -255,7 +255,10 @@ impl Session {
         };
         while self.lifecycle_rx.try_recv().is_ok() {}
 
-        let base_grace = silent_orphan_grace(self.source_profile.as_deref());
+        let base_grace = silent_orphan_grace(
+            self.source_profile.as_deref(),
+            shared.profile.silent_orphan_grace_floor,
+        );
         let orphan_check_period = silent_orphan_check_interval();
         let mut turn = Turn {
             epoch,
@@ -757,7 +760,7 @@ impl Session {
                     "_session/steering raced the turn's end; re-dispatching as a normal prompt"
                 );
                 self.pending_prompts.push_back(prompt);
-                self.pending_prompts.extend(turn.steer_backlog.drain(..));
+                self.pending_prompts.append(&mut turn.steer_backlog);
             }
             Ok(outcome @ (SteerOutcome::StartedNewTurn | SteerOutcome::Unknown)) => {
                 // Consumed into a detached turn: resending would duplicate it.

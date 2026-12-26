@@ -143,7 +143,7 @@ Merge rules and area owners are in [MAINTAINERS.md](MAINTAINERS.md).
 
 - Fix a problem your PR creates in that PR, whatever its priority (a problem, not a nit). An issue filed for it ships the bug, and a plugin API field that ships becomes a contract plugins rely on.
 - List next steps and out-of-scope ideas in the PR description under **Not done**.
-- Open a follow-up issue only for behavior already on `main`, with a reproduction or the code path. Several follow-ups from one PR go in one issue as a checklist.
+- Open a follow-up issue only for behavior already on `main`, with a reproduction or the code path. One exception: the missing TUI or Web side of a new feature (see [AGENTS.md](AGENTS.md)). Several follow-ups from one PR go in one issue as a checklist.
 - Whoever opens a follow-up issue is assigned to it. Maintainers set priority labels.
 
 ## Review rubric

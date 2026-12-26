@@ -5,7 +5,7 @@ import { useCallback, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useTranscriptScroll } from "./useTranscriptScroll";
-import { saveScrollState } from "../../lib/acpScrollState";
+import { loadScrollState, saveScrollState } from "../../lib/acpScrollState";
 
 class FakeResizeObserver {
   static instances: FakeResizeObserver[] = [];
@@ -160,4 +160,34 @@ describe("useTranscriptScroll fold corrections", () => {
     act(() => contentObserver(content).fire());
     expect(viewport.scrollTop).toBe(1140);
   });
+});
+
+it("keeps the reader's place while an open file or a maximized dock hides the viewport", () => {
+  const reading = { clientHeight: 100, scrollHeight: 1200, scrollTop: 240, cardPageTop: 1150 };
+  const metrics: Metrics = { ...reading, scrollTop: 1100 };
+  const sessionId = "covered-reader";
+  const harness = (streamed: boolean) => (
+    <Harness metrics={metrics} sessionId={sessionId} folded={false} closed={false} streamed={streamed} />
+  );
+  const view = render(harness(false));
+  const viewport = view.getByTestId("viewport") as HTMLDivElement;
+  const observer = contentObserver(view.getByTestId("content"));
+  // Leaving the bottom saves 600, so a saved 240 can only come from the `pagehide` below.
+  for (const top of [1100, 600, reading.scrollTop]) {
+    act(() => {
+      viewport.scrollTop = top;
+      viewport.dispatchEvent(new Event("scroll"));
+    });
+  }
+
+  // Without layout everything measures 0; the browser gives the scroll position back with the layout.
+  Object.assign(metrics, { clientHeight: 0, scrollHeight: 0, scrollTop: 0 });
+  view.rerender(harness(true));
+  act(() => observer.fire());
+  act(() => window.dispatchEvent(new Event("pagehide")));
+  expect(loadScrollState(sessionId)).toEqual({ stuck: false, top: 240 });
+
+  Object.assign(metrics, reading);
+  act(() => observer.fire());
+  expect(viewport.scrollTop).toBe(240);
 });
