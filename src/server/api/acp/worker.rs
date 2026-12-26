@@ -1465,7 +1465,7 @@ async fn switch_acp_agent_inner(
     if target.is_empty() {
         return (StatusCode::BAD_REQUEST, "target is required").into_response();
     }
-    let _switch_request = match state.acp_supervisor.begin_agent_switch_request(&id) {
+    let switch_request = match state.acp_supervisor.begin_agent_switch_request(&id) {
         Ok(request) => request,
         Err(error) => return supervisor_error_response("agent switch failed", &error),
     };
@@ -1598,10 +1598,11 @@ async fn switch_acp_agent_inner(
     }
     let reservation = match state
         .acp_supervisor
-        .reserve_spawn(
+        .reserve_for_switch(
             &id,
             crate::acp::supervisor::ResumeKind::SpawnFirst,
             crate::process::worker_registry::ResumeAuthority::Explicit,
+            &switch_request,
         )
         .await
     {

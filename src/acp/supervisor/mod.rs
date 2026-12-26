@@ -151,6 +151,12 @@ struct SpawnFence {
 }
 
 impl SpawnRequestState {
+    /// Whether an agent switch other than `holder` has claimed the session.
+    fn switching_agent(&self, session_id: &str, holder: Option<&SwitchRequestGuard>) -> bool {
+        !holder.is_some_and(|claim| claim.agent && claim.session_id == session_id)
+            && self.agent_switches.contains(session_id)
+    }
+
     #[track_caller]
     fn admission_error(&self, session_id: &str, restarting: bool) -> Option<SupervisorError> {
         let fence = self.stop_fences.get(session_id)?;
@@ -1496,6 +1502,27 @@ mod tests {
 
         drop(first);
         assert!(sup.try_begin_restart_with_reason("s-restart").await.is_ok());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_switch_claim_refuses_every_other_launch() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sup = Supervisor::new(VecSink::new());
+        let reserve = || {
+            sup.reserve_spawn(
+                "s",
+                crate::acp::runner_lifecycle::ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+        };
+        let claim = sup.begin_agent_switch_request("s").unwrap();
+        assert!(matches!(
+            reserve().await,
+            Err(SupervisorError::SwitchInProgress(_))
+        ));
+        drop(claim);
+        assert!(reserve().await.is_ok());
     }
 
     #[tokio::test]
