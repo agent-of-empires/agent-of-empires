@@ -282,17 +282,20 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                         "adopting build-stale structured view worker to drain in-flight turn before respawn"
                     );
                 }
-                let (sandbox, fork_pending) = {
+                let (sandbox, through_store) = {
                     let instances = state.instances.read().await;
                     let row = instances.iter().find(|i| i.id == id);
                     let sandbox = row.and_then(|i| {
                         let config_path = i.repo_config_path().to_path_buf();
                         i.sandbox_info.clone().map(|info| (info, config_path))
                     });
-                    (sandbox, row.is_some_and(|i| i.fork_pending.is_some()))
+                    let through_store =
+                        row.is_some_and(|i| i.fork_pending.is_some() || i.owes_log_match());
+                    (sandbox, through_store)
                 };
-                // The launch records the fork's roster on disk, which the cache may not hold yet.
-                let fork = if fork_pending {
+                // The launch records the fork's roster on disk, which the cache may not hold yet,
+                // and a row not matched to the event log must be before its runner logs more.
+                let fork = if through_store {
                     match pending_fork_roster(&state, &id, &target.source_profile).await {
                         Ok(fork) => fork,
                         Err(()) => return ResumeOutcome::Retry,
@@ -1071,6 +1074,64 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(req.prior_conversation, expected, "{case}");
+        }
+    }
+
+    /// A fork whose profile could not be read, at start or later, resumes the child only the
+    /// event log holds once the profile is repaired, and does not launch while the log is
+    /// unreadable.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_fork_in_a_repaired_profile_resumes_its_logged_child() {
+        use crate::server::test_support::{
+            accept_runtime_read_cache_for_test, build_test_app_state,
+            seed_instances_on_disk_for_test,
+        };
+        for loaded_before in [false, true] {
+            let _app_dir = crate::session::test_support::isolate_app_dir();
+            crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            seed_instances_on_disk_for_test("default", Vec::new());
+            let mut row = Instance::new("fork", "/tmp/aoe-fork");
+            row.view = crate::session::View::Structured;
+            row.fork_pending = Some("parent".into());
+            row.source_profile = "work".into();
+            let target = ResumeTarget::from_instance(&row);
+            seed_instances_on_disk_for_test("work", vec![row]);
+            let storage = crate::session::Storage::new_unwatched("work").unwrap();
+            let readable = std::fs::read(storage.sessions_path()).unwrap();
+            let state = build_test_app_state(Vec::new());
+            if loaded_before {
+                accept_runtime_read_cache_for_test(&state).await;
+                crate::server::acp_events::retry_unstored_session_changes(&state).await;
+                assert!(state.instances.read().await[0].acp_log_matched);
+            }
+            std::fs::write(storage.sessions_path(), b"{").unwrap();
+            accept_runtime_read_cache_for_test(&state).await;
+            assert!(state.instances.read().await.is_empty());
+            let child = crate::acp::Event::AcpSessionAssigned {
+                acp_session_id: "child".into(),
+            };
+            state.acp_event_store.record(&target.id, 1, &child).unwrap();
+
+            std::fs::write(storage.sessions_path(), readable).unwrap();
+            accept_runtime_read_cache_for_test(&state).await;
+            let cancelled = CancellationToken::new();
+            let launch = || {
+                let service = &state.session_service;
+                build_spawn_request(service, &target, LaunchOrigin::Unattended, &cancelled)
+            };
+            let edit_log = |json: &str| {
+                let log = state.acp_event_store.hold_writer();
+                log.execute_batch(&format!("UPDATE acp_events SET event_json = {json}"))
+                    .unwrap();
+            };
+            edit_log("'x' || event_json");
+            assert!(launch().await.is_err(), "{loaded_before}");
+            edit_log("substr(event_json, 2)");
+            let req = launch().await.unwrap();
+            assert_eq!(req.fork_from, None, "{loaded_before}");
+            assert_eq!(req.stored_acp_session_id.as_deref(), Some("child"));
         }
     }
 

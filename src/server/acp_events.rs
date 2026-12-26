@@ -1359,70 +1359,80 @@ impl UnstoredSessionChanges {
 static JOURNAL_WRITES_FAIL: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Keep the identity changes the last Daemon logged but never saved. The event log is written
-/// before anything acts on an event, so it holds every change a crash can leave owed, wherever
-/// the crash fell. Run before anything launches.
-pub(crate) async fn recover_logged_changes(state: &Arc<AppState>) {
-    let rows: Vec<_> = state
-        .instances
-        .read()
-        .await
-        .iter()
-        .filter(|row| row.is_structured())
-        .filter_map(|row| Some((row.clone(), row.acp_change_seq?)))
-        .collect();
+/// Keep the identity changes logged for `id` that its row does not reflect, once per row this
+/// Daemon loads. The event log is written before anything acts on an event, so it holds every
+/// change a crash, or a profile that could not be read, left owed. On `Err` the log was not
+/// read and the row still owes the check. The caller holds the session's instance lock.
+async fn keep_logged_changes(state: &Arc<AppState>, id: &str) -> anyhow::Result<()> {
+    let row = match state.instances.read().await.iter().find(|row| row.id == id) {
+        Some(row) if row.owes_log_match() => row.clone(),
+        _ => return Ok(()),
+    };
     let owner = state.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let store = &owner.acp_event_store;
-        let mut kept = owner
-            .unstored_session_changes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // A row that recorded the journal's last change or a later one is matched to the log.
-        kept.retain(|id, entry| {
-            let last = entry.changes.last().map(|(seq, _)| *seq);
-            !rows
-                .iter()
-                .any(|(row, saved)| row.id == *id && Some(*saved) >= last)
-        });
-        for (id, entry) in kept.iter_mut() {
-            let Some((last, _)) = entry.changes.last() else {
-                continue;
-            };
-            match logged_changes(store, id, *last) {
-                Ok(later) => {
-                    entry.changes.extend(later);
-                    entry.replayed = entry.changes.len();
-                }
-                Err(error) => tracing::warn!(target: "acp.event_listener", session = %id,
-                    "could not look for later changes in the event log: {error:#}"),
-            }
+    tokio::task::spawn_blocking(move || {
+        keep_logged_changes_of(&owner, &row)?;
+        let mut rows = owner.instances.blocking_write();
+        if let Some(row) = rows.iter_mut().find(|current| current.id == row.id) {
+            row.acp_log_matched = true;
         }
-        for (row, saved) in rows {
-            match owed_changes(store, &row, saved) {
-                Ok(changes) if changes.is_empty() => {}
-                Ok(changes) => {
-                    tracing::info!(target: "acp.event_listener", session = %row.id,
-                        "recovering logged identity changes the last Daemon did not save");
-                    kept.entry(row.id).or_insert(UnstoredSessionChange {
-                        profile: row.source_profile,
+        Ok(())
+    })
+    .await?
+}
+
+fn keep_logged_changes_of(state: &AppState, row: &Instance) -> anyhow::Result<()> {
+    let store = &state.acp_event_store;
+    let unstored = &state.unstored_session_changes;
+    let saved = row.acp_change_seq;
+    let last = match unstored
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&row.id)
+    {
+        None => None,
+        // This Daemon observed a change, which supersedes what was logged before it.
+        Some(entry) if entry.assignment.is_some() || entry.replayed < entry.changes.len() => {
+            return Ok(());
+        }
+        Some(entry) => entry.changes.last().map(|(seq, _)| *seq),
+    };
+    // A row that recorded the journal's last change or a later one is matched to the log.
+    let journaled = last.filter(|last| saved < Some(*last));
+    let changes = match (journaled, saved) {
+        (Some(last), _) => logged_changes(store, &row.id, last)?,
+        (None, Some(saved)) => owed_changes(store, row, saved)?,
+        (None, None) => Vec::new(),
+    };
+    {
+        let mut kept = unstored.lock().unwrap_or_else(|e| e.into_inner());
+        if journaled.is_some() {
+            if let Some(entry) = kept.get_mut(&row.id) {
+                entry.changes.extend(changes);
+                entry.replayed = entry.changes.len();
+            }
+        } else {
+            kept.remove(&row.id);
+            if !changes.is_empty() {
+                tracing::info!(target: "acp.event_listener", session = %row.id,
+                    "recovering logged identity changes that were not saved");
+                kept.insert(
+                    row.id.clone(),
+                    UnstoredSessionChange {
+                        profile: row.source_profile.clone(),
                         generation: row.lifecycle_generation,
                         replayed: changes.len(),
                         changes,
                         assignment: None,
                         writing: false,
-                        prior: row.acp_session_id,
-                        landed: Some(saved),
-                    });
-                }
-                Err(error) => tracing::warn!(target: "acp.event_listener", session = %row.id,
-                    "could not look for unsaved changes in the event log: {error:#}"),
+                        prior: row.acp_session_id.clone(),
+                        landed: saved,
+                    },
+                );
             }
         }
-        drop(kept);
-        owner.unstored_session_changes.store();
-    })
-    .await;
+    }
+    unstored.store();
+    Ok(())
 }
 
 /// The identity changes logged after seq `after`, oldest first.
@@ -1472,18 +1482,12 @@ pub(crate) async fn store_unstored_session_changes(state: &Arc<AppState>) {
     let _ = tokio::task::spawn_blocking(move || owner.unstored_session_changes.store()).await;
 }
 
-/// Whether an unreadable journal holds `id`'s resume back.
-async fn held_back_by_journal(state: &AppState, id: &str) -> bool {
-    state
-        .unstored_session_changes
-        .unreadable
-        .load(std::sync::atomic::Ordering::Acquire)
-        && state
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|row| row.id == id && state.unstored_session_changes.holds_back(row))
+/// Whether `id` may not resume yet: its row is not matched to the event log, or an unreadable
+/// journal may hold a clear for it.
+async fn held_back(state: &AppState, id: &str) -> bool {
+    state.instances.read().await.iter().any(|row| {
+        row.id == id && (row.owes_log_match() || state.unstored_session_changes.holds_back(row))
+    })
 }
 
 pub(crate) struct UnstoredSessionChange {
@@ -1670,11 +1674,17 @@ impl Drop for WriteDone<'_> {
     }
 }
 
-/// Retry the changes kept for `id`; true once nothing is left, a queued assignment included.
-/// The caller holds the session's instance lock and keeps a profile rename out, through the
-/// profile namespace or the profile's retirement lane.
+/// Retry the changes kept for `id`, those only the event log holds included; true once nothing
+/// is left, a queued assignment included. Every launch of a stored Session passes here first, as
+/// does the adoption of a runner whose row was not matched to the log. The caller holds the
+/// session's instance lock and keeps a profile rename out, through the profile namespace or the
+/// profile's retirement lane.
 pub(crate) async fn flush_unstored_session_changes(state: &Arc<AppState>, id: &str) -> bool {
-    if held_back_by_journal(state, id).await {
+    if let Err(error) = keep_logged_changes(state, id).await {
+        tracing::warn!(target: "acp.event_listener", session = %id,
+            "could not look for unsaved changes in the event log: {error:#}");
+    }
+    if held_back(state, id).await {
         return false;
     }
     let (profile, generation) = match state
@@ -1704,7 +1714,8 @@ pub(crate) async fn flush_unstored_session_changes(state: &Arc<AppState>, id: &s
         .contains_key(id)
 }
 
-/// Retry every kept change whose row still holds the same launch; drop the others.
+/// Retry every kept change whose row still holds the same launch; drop the others. A row not yet
+/// matched to the event log is matched first.
 pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
     // A journal write that failed after the last change, a landed clear's removal included.
     store_unstored_session_changes(state).await;
@@ -1722,13 +1733,22 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
             .unreadable
             .store(false, std::sync::atomic::Ordering::Release);
     }
-    let ids: Vec<String> = state
-        .unstored_session_changes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .keys()
-        .cloned()
+    let mut ids: std::collections::HashSet<String> = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter(|row| row.owes_log_match())
+        .map(|row| row.id.clone())
         .collect();
+    ids.extend(
+        state
+            .unstored_session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned(),
+    );
     for id in ids {
         // A busy session waits for the next tick rather than stalling this one. Its owner may
         // be moving the kept changes to the row's new generation, so a drop waits too.
@@ -1739,6 +1759,11 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
         let Ok(_identity) = lock.try_lock() else {
             continue;
         };
+        if let Err(error) = keep_logged_changes(state, &id).await {
+            tracing::debug!(target: "acp.event_listener", session = %id,
+                "could not look for unsaved changes in the event log: {error:#}");
+            continue;
+        }
         // Only a healthy load proves where the row is; a degraded one may not have loaded it.
         let healthy = *state.canonical_health.read().await == crate::daemon::RuntimeHealth::Healthy;
         let held = {
@@ -1812,7 +1837,7 @@ pub(crate) async fn drain_unstored_session_changes(state: &Arc<AppState>, id: &s
     let flushed = flush_unstored_session_changes(state, id).await;
     // After the flush, so a cancelled caller still leaves its write running.
     store_unstored_session_changes(state).await;
-    if !flushed && held_back_by_journal(state, id).await {
+    if !flushed && held_back(state, id).await {
         return false;
     }
     // Read, not removed: the entry stays until its write lands, so a cancelled caller loses nothing.
@@ -2109,6 +2134,8 @@ async fn persist_assigned_held(
     assigned_id: String,
     from_replay: bool,
 ) -> Option<(String, crate::time::Timestamp)> {
+    // The flush below retries a failure.
+    let _ = keep_logged_changes(state, &frame.session_id).await;
     let behind = state
         .unstored_session_changes
         .lock()
@@ -5366,7 +5393,6 @@ mod tests {
                     .record(&id, 2, &assigned(&id, 2, "next", epoch).event)
                     .unwrap();
             }
-            recover_logged_changes(&state).await;
             retry_unstored_session_changes(&state).await;
             let disk = test_support::load_instances_from_disk_for_test("default");
             let expected = reassigned.then_some("next");
@@ -5430,6 +5456,7 @@ mod tests {
             row.acp_session_id = held.map(Into::into);
             row.fork_pending = (saved == Some(0) && held.is_none()).then(|| "parent".into());
             row.acp_change_seq = saved;
+            row.acp_log_matched = false;
             let id = row.id.clone();
             let state = test_support::build_native_test_app_state(vec![row]).await;
             let store = &state.acp_event_store;
@@ -5442,7 +5469,6 @@ mod tests {
                     .record(&id, 3, &assigned(&id, 3, "new", 1).event)
                     .unwrap();
             }
-            recover_logged_changes(&state).await;
             retry_unstored_session_changes(&state).await;
             let disk = test_support::load_instances_from_disk_for_test("default");
             assert_eq!(disk[0].acp_session_id.as_deref(), expected, "{case}");
@@ -5459,13 +5485,13 @@ mod tests {
         let mut row = Instance::new("fork", "/tmp");
         row.view = crate::session::View::Structured;
         row.fork_pending = Some("parent".into());
+        row.acp_log_matched = false;
         let id = row.id.clone();
         let state = test_support::build_native_test_app_state(vec![row]).await;
         let store = &state.acp_event_store;
         store
             .record(&id, 1, &assigned(&id, 1, "child", 1).event)
             .unwrap();
-        recover_logged_changes(&state).await;
         retry_unstored_session_changes(&state).await;
         let disk = test_support::load_instances_from_disk_for_test("default");
         assert_eq!(disk[0].acp_session_id.as_deref(), Some("child"));
@@ -5499,7 +5525,7 @@ mod tests {
 
         let store = &state.acp_event_store;
         store.record(&id, 3, &frame.event).unwrap();
-        recover_logged_changes(&state).await;
+        state.instances.write().await[0].acp_log_matched = false;
         retry_unstored_session_changes(&state).await;
         let disk = test_support::load_instances_from_disk_for_test("default");
         assert_eq!(disk[0].acp_session_id, None);
@@ -5563,7 +5589,6 @@ mod tests {
         let store = &state.acp_event_store;
         store.record(&id, 2, &Event::SessionCleared).unwrap();
         store.record(&id, 3, &frame.event).unwrap();
-        recover_logged_changes(&state).await;
         retry_unstored_session_changes(&state).await;
         let disk = test_support::load_instances_from_disk_for_test("default");
         assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
@@ -5597,7 +5622,6 @@ mod tests {
                 let next = assigned(&id, 3, "next", epoch);
                 store.record(&id, 3, &next.event).unwrap();
             }
-            recover_logged_changes(&state).await;
             retry_unstored_session_changes(&state).await;
             let disk = test_support::load_instances_from_disk_for_test("default");
             let expected = reassigned.then_some("next");

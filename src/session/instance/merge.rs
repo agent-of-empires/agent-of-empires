@@ -73,6 +73,7 @@ impl Instance {
             }
         }
         self.inherit_acp_load_capability(&prior);
+        self.inherit_log_match(&prior);
         self.last_start_time = prior.last_start_time;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
@@ -108,6 +109,17 @@ impl Instance {
         } else {
             None
         };
+    }
+
+    /// A row another process put back to an earlier change is matched again.
+    fn inherit_log_match(&mut self, previous: &Self) {
+        self.acp_log_matched |=
+            previous.acp_log_matched && self.acp_change_seq >= previous.acp_change_seq;
+    }
+
+    /// Whether the Daemon must still match this row to the event log.
+    pub fn owes_log_match(&self) -> bool {
+        self.is_structured() && !self.acp_log_matched
     }
 
     /// Mutates launch-owned state. A strictly newer lifecycle generation also
@@ -235,6 +247,7 @@ impl Instance {
             Unserved::Stop,
         );
         self.inherit_acp_load_capability(previous);
+        self.inherit_log_match(previous);
     }
 
     /// Carry live launch and polling state across a committed profile move.
