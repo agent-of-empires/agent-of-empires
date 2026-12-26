@@ -5044,16 +5044,22 @@ async function changeWords(init: RequestInit, saved: (words: SpeechWord[]) => bo
   return now.ok && saved(now.words) ? now : answer;
 }
 
-const sameText = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+/** Letter by letter, as the Daemon does: a whole word would turn a final Σ into another letter. */
+const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
+const sameText = (a: string, b: string) => lower(a) === lower(b);
+
+/** Spaces as the Daemon keeps them. `\s` differs from it in U+0085 and U+FEFF. */
+export const cleanSpeechWord = (text: string) => text.replace(/\p{White_Space}+/gu, " ").replace(/^ | $/g, "");
 
 /** `replaces` is the word as it was before an edit. */
 export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
   changeWords(jsonInit("PUT", { ...entry, replaces }), (words) => {
     // The Daemon drops extra spaces, repeats and the word itself.
-    const clean = (text: string) => text.trim().replace(/\s+/g, " ");
-    const word = clean(entry.word);
-    const heard = entry.heard.map(clean).filter((text) => text !== word);
+    const word = cleanSpeechWord(entry.word);
+    const heard = entry.heard.map(cleanSpeechWord).filter((text) => text !== word);
     const kept = heard.filter((text, index) => heard.findIndex((other) => sameText(other, text)) === index);
+    // The new name can also be another word of the list, and then the rename was not saved.
+    if (replaces && !sameText(replaces, word) && words.some((known) => sameText(known.word, replaces))) return false;
     return words.some((known) => known.word === word && known.heard.join("\n") === kept.join("\n"));
   });
 

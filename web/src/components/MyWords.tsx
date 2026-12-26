@@ -3,6 +3,7 @@ import { Plus, Search } from "lucide-react";
 
 import { useBusy } from "../hooks/useBusy";
 import {
+  cleanSpeechWord,
   deleteSpeechWord,
   explainSpeech,
   fetchSpeechWords,
@@ -90,7 +91,7 @@ function Edit({
     const texts = untouched ? entry.heard : heard.split(/[,，、､،]/).filter((text) => text.trim());
     const result = await saveSpeechWord({ word, heard: texts }, isNew ? undefined : entry.word);
     setBusy(false);
-    if (result.ok) onSaved(result, left(), word.trim().replace(/\s+/g, " "));
+    if (result.ok) onSaved(result, left(), cleanSpeechWord(word));
     else refused(explainSpeech(result));
   };
   const remove = async () => {
