@@ -1,5 +1,7 @@
 //! Home view - main session list and navigation
 
+pub(in crate::tui) const PREVIEW_WHEEL_MAX_BATCH: usize = 8;
+
 pub(crate) mod bindings;
 mod config_refresh;
 mod creation;
