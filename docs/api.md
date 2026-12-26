@@ -892,7 +892,8 @@ would never run.
 ## GET /api/app-state/agent-plugin-notices
 
 Lists the plugins that will take over an agent AoE still bundles, when a session
-uses that agent and the plugin is neither installed nor dismissed. Each row has
+uses that agent, not a custom agent of the same name, and the plugin is neither
+installed nor dismissed. Each row has
 `plugin_id`, `agent` (the display name) and `install_command`. `POST
 /api/app-state/dismiss-agent-plugin-notice` with `{"plugin_id": "..."}`
 hides one on every client; an id that is not featured returns `400`.

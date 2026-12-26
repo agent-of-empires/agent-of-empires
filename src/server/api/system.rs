@@ -1860,36 +1860,39 @@ pub async fn set_show_tips(
 /// dismissed. An unreadable state file offers nothing: a dismissal may be in it.
 pub async fn get_agent_plugin_notices(
     State(state): State<Arc<AppState>>,
-) -> Json<Vec<crate::plugin::agent_integration::AgentPluginOffer>> {
-    let used: std::collections::BTreeSet<String> = state
+) -> Result<Json<Vec<crate::plugin::agent_integration::AgentPluginOffer>>, StatusCode> {
+    use crate::plugin::agent_integration::{fallback_plugin_offers, profile_launches_own_command};
+    let used: std::collections::BTreeSet<(String, String)> = state
         .instances
         .read()
         .await
         .iter()
         .filter(|instance| instance.trashed_at.is_none())
-        .map(|instance| instance.tool.clone())
+        .map(|instance| (instance.effective_profile(), instance.tool.clone()))
         .collect();
     let offers = tokio::task::spawn_blocking(move || {
         let dismissed =
             crate::session::config::AppStateConfig::load()?.dismissed_agent_plugin_notices;
-        let mut offers = crate::plugin::agent_integration::fallback_plugin_offers(
+        let mut offers = fallback_plugin_offers(
             &crate::plugin::registry(),
             &crate::plugin::featured::FeaturedIndex::load()?,
-            used.iter().map(String::as_str),
+            used.iter()
+                .filter(|(profile, tool)| !profile_launches_own_command(profile, tool))
+                .map(|(_, tool)| tool.as_str()),
         );
         offers.retain(|offer| !dismissed.contains(&offer.plugin_id));
         Ok::<_, anyhow::Error>(offers)
     })
     .await;
     match offers {
-        Ok(Ok(offers)) => Json(offers),
+        Ok(Ok(offers)) => Ok(Json(offers)),
         Ok(Err(error)) => {
             tracing::warn!(target: "http.api.system", %error, "could not read the agent plugin notices");
-            Json(Vec::new())
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
         Err(error) => {
             tracing::error!(target: "http.api.system", %error, "agent plugin notices task failed");
-            Json(Vec::new())
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
 }
@@ -4881,7 +4884,9 @@ mod tests {
             crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         let ids = || async {
-            let Json(offers) = get_agent_plugin_notices(State(state.clone())).await;
+            let Json(offers) = get_agent_plugin_notices(State(state.clone()))
+                .await
+                .unwrap();
             offers.into_iter().map(|o| o.plugin_id).collect::<Vec<_>>()
         };
         assert!(ids().await.is_empty(), "no session uses the agent");
@@ -4890,6 +4895,19 @@ mod tests {
         session.tool = "claude".into();
         state.instances.write().await.push(session);
         assert_eq!(ids().await, ["acme.zz"]);
+
+        let save_custom = |command: &str| {
+            crate::session::config::update_config(|config| {
+                config
+                    .session
+                    .custom_agents
+                    .insert("claude".into(), command.into());
+            })
+            .unwrap();
+        };
+        save_custom("my-wrapper");
+        assert!(ids().await.is_empty(), "a custom agent has the name");
+        save_custom("");
 
         for (plugin_id, status) in [
             ("acme.other", StatusCode::BAD_REQUEST),

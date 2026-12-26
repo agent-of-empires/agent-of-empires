@@ -855,7 +855,8 @@ pub fn agent_availability(
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentPluginOffer {
     pub plugin_id: String,
-    /// The agent as copy names it.
+    /// The tool id from [`missing_plugin_agents`], the display name from
+    /// [`fallback_plugin_offers`].
     pub agent: String,
     pub install_command: String,
 }
@@ -2240,7 +2241,7 @@ enum CustomOwnership {
 /// agent (`nono run -- opencode`), and [`custom_ownership`] grants a plugin status for
 /// that session, so withdrawing the rules for an override would leave a wrapped session
 /// with no report reading `idle` while the agent works.
-pub(crate) fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
+pub fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
     config_for_profile(profile).map_or(true, |config| {
         config
             .session
