@@ -126,7 +126,7 @@ describe("SettingsView navigation", () => {
       suggestions,
     });
     renderView("theme");
-    expect(await screen.findByRole("button", { name: "Speech 3 suggested" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: /^Speech, suggested words: ?3$/ })).toBeTruthy();
   });
 
   it("reads the installed plugins again on return to their page, and not for another page", async () => {

@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Check, X } from "lucide-react";
 
 import { deleteSpeechWord, explainSpeech, saveSpeechWord, type SpeechWord, type SpeechWords } from "../lib/api";
@@ -14,6 +15,11 @@ const FOOT =
 const NOTE = "px-4 py-3 text-[15px] text-text-secondary md:text-sm";
 const COLUMNS =
   "md:grid md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_4.5rem_8.5rem] md:gap-3 items-center px-4 md:text-sm";
+
+/** For a button that takes the place of a pressed one, unless the user moved on meanwhile. */
+const takeFocus = (button: HTMLButtonElement | null) => {
+  if (document.activeElement === document.body) button?.focus();
+};
 
 function Row({
   fix,
@@ -35,7 +41,6 @@ function Row({
   const [draft, setDraft] = useState<WordDraft>();
   const [busy, setBusy] = useBusy();
   const [error, setError] = useState<string | null>(null);
-  /** A button that goes away after a press hands its focus to the one in its place. */
   const [pressed, setPressed] = useState(false);
 
   const before = words.find((known) => known.word.toLowerCase() === fix.wanted.toLowerCase());
@@ -98,7 +103,7 @@ function Row({
           {undoable && (
             <button
               type="button"
-              autoFocus={pressed}
+              ref={pressed ? takeFocus : undefined}
               aria-label={`Undo ${word}`}
               className={BUTTON_GHOST_SM}
               onClick={() => void undo()}
@@ -119,7 +124,7 @@ function Row({
         replaces={before?.word}
         draft={draft}
         onType={setDraft}
-        onSaved={(list, _open, word) => added(list, word)}
+        onSaved={(list, _left, word) => added(list, word)}
         onCancel={() => {
           setPressed(false);
           setDraft(undefined);
@@ -147,7 +152,7 @@ function Row({
         <span className="flex shrink-0 items-center justify-end gap-1">
           <button
             type="button"
-            autoFocus={pressed}
+            ref={pressed ? takeFocus : undefined}
             disabled={busy}
             aria-label={`Add ${fix.wanted}`}
             className={BUTTON_SECONDARY_SM}
@@ -189,6 +194,8 @@ export function SuggestedWords({
   onChange: (list: SpeechWords) => void;
 }) {
   const [all, setAll] = useState(false);
+  const items = useRef<HTMLUListElement>(null);
+  const dismissedButton = useRef<HTMLButtonElement>(null);
   const [showDismissed, setShowDismissed] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -206,7 +213,7 @@ export function SuggestedWords({
           <span>Fixed</span>
         </div>
       )}
-      <ul className="divide-y divide-surface-700/30">
+      <ul ref={items} className="divide-y divide-surface-700/30">
         {rows.map((fix) => (
           <li key={fixKey(fix)} hidden={!shown.has(fixKey(fix))}>
             <Row
@@ -230,12 +237,22 @@ export function SuggestedWords({
         </p>
       )}
       {shown.size < found.length && (
-        <button type="button" className={FOOT} onClick={() => setAll(true)}>
+        <button
+          type="button"
+          className={FOOT}
+          onClick={() => {
+            const next = rows.indexOf(found[FIRST]!);
+            flushSync(() => setAll(true));
+            // This button is gone, so the first new row takes the focus.
+            items.current?.children[next]?.querySelector("button")?.focus();
+          }}
+        >
           Show all {found.length}
         </button>
       )}
       {list.dismissed.length > 0 && (
         <button
+          ref={dismissedButton}
           type="button"
           aria-expanded={showDismissed}
           className={FOOT}
@@ -255,7 +272,12 @@ export function SuggestedWords({
                 type="button"
                 aria-label={`Bring back ${fix.wanted}`}
                 className={BUTTON_GHOST_SM}
-                onClick={() => void dismiss(fix, false).then(setError)}
+                onClick={() =>
+                  void dismiss(fix, false).then((why) => {
+                    setError(why);
+                    takeFocus(dismissedButton.current);
+                  })
+                }
               >
                 Bring back
               </button>

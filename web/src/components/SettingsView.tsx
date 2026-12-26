@@ -1174,11 +1174,11 @@ export function SettingsView({
                 }`}
               >
                 {item.icon}
-                {item.label}{" "}
+                {item.label}
                 {item.id === "speech" && listValues.speech && (
                   <span className="ml-auto text-meta tabular-nums text-text-secondary">
+                    <span className="sr-only">, suggested words: </span>
                     {listValues.speech}
-                    <span className="sr-only"> suggested</span>
                   </span>
                 )}
               </button>

@@ -5,7 +5,7 @@ import { explainSpeech, fetchSpeechWords, type SpeechWord, type SpeechWords } fr
 import { useSuggestedWords } from "../hooks/useSuggestedWords";
 import { CARD, FIELD_HINT, INPUT, SECTION_DESCRIPTION, SECTION_HEADING } from "../lib/surfaces";
 import { isImeComposing } from "../lib/ime";
-import { MyWordForm, type WordDraft } from "./MyWordForm";
+import { MyWordForm, type Left, type WordDraft } from "./MyWordForm";
 import { SuggestedWords } from "./SuggestedWords";
 
 const FIRST = 12;
@@ -31,10 +31,11 @@ function List({
   const [view, setView] = useState<View>("all");
   const [byName, setByName] = useState(false);
   const [all, setAll] = useState(false);
-  /** The word being edited, with its name when opened, or `{ adding: true }` for the one typed in the search field. */
-  const [open, setOpen] = useState<{ word: string; opened: string } | { adding: true } | null>(null);
-  /** The row that gets the keyboard focus back. */
-  const [closed, setClosed] = useState<string | null>(null);
+  /** The word being edited, with its name when opened, or `adding` with the one typed in the search field, and
+   *  `added` once it is in the list while its form is open again. */
+  const [open, setOpen] = useState<{ word: string; opened: string } | { adding: string; added?: string } | null>(null);
+  /** The row to keep in sight, and whether it gets the keyboard focus. */
+  const [closed, setClosed] = useState<{ word: string; focus: boolean } | null>(null);
   /** Kept while another row is open or the search changes. */
   const [drafts, setDrafts] = useState<Record<string, WordDraft | undefined>>({});
   const search = useRef<HTMLInputElement>(null);
@@ -46,16 +47,21 @@ function List({
   const adding = !!open && "adding" in open;
   const known = words.find((entry) => entry.word.toLowerCase() === typed.toLowerCase());
   const replacing = words.filter((entry) => entry.heard.length > 0);
-  const found = (view === "replacing" ? replacing : words).filter(
-    (entry) => entry.word === editing || [entry.word, ...entry.heard].some((text) => contains(text, typed)),
+  const added = open && "added" in open ? words.find((entry) => entry.word === open.added) : undefined;
+  const found = words.filter(
+    (entry) =>
+      entry.word === editing ||
+      (entry !== added &&
+        (view !== "replacing" || entry.heard.length > 0) &&
+        [entry.word, ...entry.heard].some((text) => contains(text, typed))),
   );
   const sorted = byName
     ? found.toSorted((a, b) => a.word.localeCompare(b.word, undefined, { sensitivity: "base" }))
     : found;
   const shown =
-    all || typed ? sorted : sorted.filter((entry, index) => index < FIRST || entry.word === (editing ?? closed));
+    all || typed ? sorted : sorted.filter((entry, index) => index < FIRST || entry.word === (editing ?? closed?.word));
   const [order, OrderIcon] = byName ? (["A to Z", ArrowDownAZ] as const) : (["Newest first", ArrowDownUp] as const);
-  const key = adding ? `add ${typed}` : `edit ${editing}`;
+  const key = adding && !added ? `add ${typed}` : `edit ${added?.word ?? editing}`;
 
   const edit = (word: string) => {
     setOpen({ word, opened: word });
@@ -63,41 +69,44 @@ function List({
   };
   /** Not what was typed after it was sent. */
   const dropDraft = () => setDrafts((old) => (old[key] === drafts[key] ? { ...old, [key]: undefined } : old));
-  const close = (word: string | null) => {
+  const close = (word: string | null, focus = true) => {
     dropDraft();
     setOpen(null);
-    setClosed(word);
-    if (word === null) search.current?.focus();
+    setClosed(word === null ? null : { word, focus });
+    if (word === null && focus) search.current?.focus();
   };
   const unsaved = ({ word, heard }: SpeechWord) => {
     const draft = drafts[`edit ${word}`];
     return !!draft && (draft.word !== word || draft.heard !== heard.join(", "));
   };
-  /** Takes what was typed since a rename was sent to the row's new name. */
-  const followRename = (word: string) => {
+  /** Takes what was typed since a word was sent to the name it was saved under. */
+  const follow = (word: string) => {
+    const from = added?.word ?? editing ?? typed;
     setDrafts(({ [key]: draft, ...rest }) => ({
       ...rest,
       // A draft begun after Cancel still has the old name, and saving it would undo the rename.
-      [`edit ${word}`]: draft?.word === editing ? { ...draft, word } : draft,
+      [`edit ${word}`]: draft?.word === from ? { ...draft, word } : draft,
     }));
-    setOpen((now) => (now && "word" in now && now.word === editing ? { ...now, word } : now));
+    setOpen((now) => {
+      if (now && "word" in now) return now.word === editing ? { ...now, word } : now;
+      return now && (now.added ?? now.adding) === from ? { ...now, added: word } : now;
+    });
   };
-  const saved = (next: SpeechWords, open: boolean, word: string) => {
+  const saved = (next: SpeechWords, left: Left, word: string) => {
     onChange(next);
-    if (!open) {
+    if (left === "gone") {
       dropDraft();
-      if (editing !== null) followRename(word);
-      return;
+      return follow(word);
     }
-    close(word);
+    close(word, left === "here");
     setQuery("");
     if (view === "suggested" || !next.words.some((entry) => entry.word === word && entry.heard.length > 0))
       setView("all");
   };
-  const deleted = (next: SpeechWords, open: boolean) => {
+  const deleted = (next: SpeechWords, left: Left) => {
     onChange(next);
-    if (!open) return dropDraft();
-    close(null);
+    if (left === "gone") return dropDraft();
+    close(null, left === "here");
     setQuery("");
   };
   const form = {
@@ -106,7 +115,7 @@ function List({
     onSaved: saved,
     onDeleted: deleted,
     onRestored: onChange,
-    onCancel: () => close(editing),
+    onCancel: () => close(added?.word ?? editing),
   };
 
   return (
@@ -140,7 +149,7 @@ function List({
                 if (known) {
                   setView("all");
                   edit(known.word);
-                } else setOpen({ adding: true });
+                } else setOpen({ adding: typed });
               }}
             />
           </div>
@@ -162,13 +171,13 @@ function List({
           <button
             type="button"
             className="flex min-h-9 w-full cursor-pointer items-center gap-2 border-b border-surface-700/40 px-4 text-left text-[15px] text-brand-500 max-md:min-h-11 md:text-sm"
-            onClick={() => setOpen({ adding: true })}
+            onClick={() => setOpen({ adding: typed })}
           >
             <Plus size={15} aria-hidden className="shrink-0" />
             <span className="truncate">Add “{typed}”</span>
           </button>
         )}
-        {adding && <MyWordForm entry={{ word: typed, heard: [] }} isNew {...form} />}
+        {adding && <MyWordForm entry={added ?? { word: typed, heard: [] }} isNew={!added} {...form} />}
         <SuggestedWords
           suggested={suggested}
           hidden={view !== "suggested"}
@@ -206,7 +215,7 @@ function List({
                   ) : (
                     <button
                       type="button"
-                      autoFocus={closed === entry.word}
+                      autoFocus={closed?.focus && closed.word === entry.word}
                       aria-label={[
                         `Edit ${entry.word}`,
                         ...(entry.heard.length ? [`always written for ${entry.heard.join(", ")}`] : []),
@@ -236,7 +245,12 @@ function List({
               <button
                 type="button"
                 className="min-h-10 w-full cursor-pointer border-t border-surface-700/40 text-[14px] text-text-secondary hover:text-text-primary max-md:min-h-11 md:text-body"
-                onClick={() => setAll(true)}
+                onClick={() => {
+                  setAll(true);
+                  // This button goes away, so the first new row takes the focus.
+                  const next = sorted.find((entry) => !shown.includes(entry));
+                  if (next) setClosed({ word: next.word, focus: true });
+                }}
               >
                 Show all {sorted.length}
               </button>
@@ -253,6 +267,10 @@ function List({
   );
 }
 
+/** Every open list: a change can be answered after the list that sent it was closed and opened again. */
+const lists = new Set<(list: SpeechWords) => void>();
+const show = (list: SpeechWords) => lists.forEach((set) => set(list));
+
 /** Words the user's own Speech server should know, and what to write instead of what it hears. */
 export function MyWords({ onSuggested = () => {} }: { onSuggested?: () => void }) {
   const [list, setList] = useState<SpeechWords | null>(null);
@@ -260,6 +278,7 @@ export function MyWords({ onSuggested = () => {} }: { onSuggested?: () => void }
 
   useEffect(() => {
     let live = true;
+    lists.add(setList);
     void fetchSpeechWords().then((next) => {
       if (!live) return;
       if (next.ok) setList(next);
@@ -267,6 +286,7 @@ export function MyWords({ onSuggested = () => {} }: { onSuggested?: () => void }
     });
     return () => {
       live = false;
+      lists.delete(setList);
     };
   }, []);
 
@@ -281,7 +301,7 @@ export function MyWords({ onSuggested = () => {} }: { onSuggested?: () => void }
         <List
           list={list}
           onChange={(next) => {
-            setList(next);
+            show(next);
             onSuggested();
           }}
           onSuggested={onSuggested}

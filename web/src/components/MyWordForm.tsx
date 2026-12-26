@@ -6,6 +6,9 @@ import { isImeComposing } from "../lib/ime";
 import { BUTTON_DANGER_GHOST_SM, BUTTON_GHOST_SM, BUTTON_PRIMARY_SM, FIELD_LABEL, INPUT } from "../lib/surfaces";
 import { reportError, toastBus } from "../lib/toastBus";
 
+/** Where the user was when the answer came: `gone` once the form was closed, `elsewhere` with the focus outside it. */
+export type Left = "here" | "elsewhere" | "gone";
+
 /** What is typed in a row that is not saved yet. */
 export type WordDraft = { word: string; heard: string };
 
@@ -27,10 +30,9 @@ export function MyWordForm({
   replaces?: string;
   draft: WordDraft | undefined;
   onType: (draft: WordDraft) => void;
-  /** `open` is false when the user moved on before the answer came. */
-  onSaved: (list: SpeechWords, open: boolean, word: string) => void;
+  onSaved: (list: SpeechWords, left: Left, word: string) => void;
   /** With this and the next, a word that is not new can be deleted. */
-  onDeleted?: (list: SpeechWords, open: boolean) => void;
+  onDeleted?: (list: SpeechWords, left: Left) => void;
   onRestored?: (list: SpeechWords) => void;
   onCancel: () => void;
 }) {
@@ -38,6 +40,7 @@ export function MyWordForm({
   const [busy, setBusy] = useBusy();
   const [error, setError] = useState<string | null>(null);
   const first = useRef<HTMLInputElement>(null);
+  const form = useRef<HTMLFormElement>(null);
   const open = useRef(false);
   useEffect(() => {
     open.current = true;
@@ -46,20 +49,27 @@ export function MyWordForm({
     };
   }, []);
 
+  const left = (): Left => {
+    if (!open.current) return "gone";
+    // Safari does not focus a clicked button, so the focus may be nowhere.
+    const focused = document.activeElement;
+    return focused === document.body || form.current?.contains(focused) ? "here" : "elsewhere";
+  };
   const refused = (why: string) => {
     if (!open.current) return reportError(`${entry.word}: ${why}`);
     setError(why);
-    // Safari does not focus a clicked button, so there may be no focus to give back.
     if (document.activeElement === document.body) first.current?.focus();
   };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (busy) return;
     setBusy(true);
-    const texts = heard.split(/[,，、､،]/).filter((text) => text.trim());
+    // Another Client may have saved a text with a comma in it.
+    const untouched = heard === entry.heard.join(", ");
+    const texts = untouched ? entry.heard : heard.split(/[,，、､،]/).filter((text) => text.trim());
     const result = await saveSpeechWord({ word, heard: texts }, replaces);
     setBusy(false);
-    if (result.ok) onSaved(result, open.current, word.trim().replace(/\s+/g, " "));
+    if (result.ok) onSaved(result, left(), word.trim().replace(/\s+/g, " "));
     else refused(explainSpeech(result));
   };
   const remove = async () => {
@@ -67,7 +77,7 @@ export function MyWordForm({
     const result = await deleteSpeechWord(entry.word);
     setBusy(false);
     if (!result.ok) return refused(explainSpeech(result));
-    onDeleted?.(result, open.current);
+    onDeleted?.(result, left());
     toastBus.handler?.infoAction(`Deleted ${entry.word}`, "Undo", () => {
       void saveSpeechWord(entry).then((back) => {
         if (back.ok) onRestored?.(back);
@@ -78,6 +88,7 @@ export function MyWordForm({
 
   return (
     <form
+      ref={form}
       onSubmit={(e) => void submit(e)}
       onKeyDown={(e) => {
         if (e.key === "Escape" && !isImeComposing(e)) onCancel();

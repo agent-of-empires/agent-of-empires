@@ -4969,22 +4969,23 @@ async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords)
   return { ok: false, code: "no_words", message: "This Daemon does not have My words." };
 }
 
-export const fetchSpeechWords = () => askWords({});
-
-let lastChange: Promise<unknown> = Promise.resolve();
-/** One change at a time: each answer is the whole list, so a late one would bring an old list back. */
-function inTurn<T>(ask: () => Promise<T>): Promise<T> {
-  const change = lastChange.then(ask);
-  lastChange = change;
-  return change;
+let lastAsked: Promise<unknown> = Promise.resolve();
+/** One at a time: each answer is the whole list, so a late one would bring an old list back. */
+function inTurn<T>(ask: (init: RequestInit) => Promise<T>, init: RequestInit): Promise<T> {
+  // With a deadline, so that one without an answer cannot hold back the rest.
+  const asked = lastAsked.then(() => ask({ ...init, signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) }));
+  lastAsked = asked;
+  return asked;
 }
-const changeWords = (init: RequestInit) => inTurn(() => askWords(init));
+const askWordsInTurn = (init: RequestInit) => inTurn(askWords, init);
+
+export const fetchSpeechWords = () => askWordsInTurn({});
 
 /** `replaces` is the word as it was before an edit. */
 export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
-  changeWords(jsonInit("PUT", { ...entry, replaces }));
+  askWordsInTurn(jsonInit("PUT", { ...entry, replaces }));
 
-export const deleteSpeechWord = (word: string) => changeWords(jsonInit("DELETE", { word }));
+export const deleteSpeechWord = (word: string) => askWordsInTurn(jsonInit("DELETE", { word }));
 
 /** What the server wrote, and what the user made of it. */
 export interface SpeechFix {
@@ -4999,10 +5000,12 @@ export interface SpeechSuggestions {
   dismissed: SpeechFix[];
 }
 
-export const fetchSpeechSuggestions = () => askSpeech<SpeechSuggestions>("/api/speech/suggestions", {});
+const askSuggestions = (init: RequestInit) => askSpeech<SpeechSuggestions>("/api/speech/suggestions", init);
+
+export const fetchSpeechSuggestions = () => inTurn(askSuggestions, {});
 
 export const changeSpeechSuggestions = (change: { on: boolean } | { dismiss: SpeechFix } | { bring_back: SpeechFix }) =>
-  inTurn(() => askSpeech<SpeechSuggestions>("/api/speech/suggestions", jsonInit("PATCH", change)));
+  inTurn(askSuggestions, jsonInit("PATCH", change));
 
 /** The fixes in one sent message. A failure only means that they do not count. */
 export const sendSpeechFixes = (fixes: SpeechFix[]) =>
