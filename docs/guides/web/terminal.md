@@ -53,7 +53,9 @@ For a sandboxed session, a **Host** / **Container** control on the dock's tab st
 
 If the WebSocket drops (network blip, tunnel re-auth, daemon restart), the terminal reconnects on a fast-start retry ladder (200ms, 400ms, 800ms, 1.5s, 3s, 6s, 10s) so transient warm-up failures recover in well under five seconds. A **Reconnecting…** banner shows only once a drop outlasts two seconds, so a phone resuming from the background redials quietly, and not while the dashboard's Daemon unreachable banner already says so. Once the ladder is spent, **Connection lost** offers **Retry**; an exited agent shows **Agent exited** with **Restart** instead of looping.
 
-Keystrokes typed during a redial are not queued for the new pane.
+If you restart the same session from the CLI with `aoe session restart <id>`, an open terminal showing **Agent exited** reconnects once the new agent is running. The dashboard does not start another process or replay keystrokes from the old pane.
+
+Keystrokes typed during a redial are not queued for the new pane. If the terminal reconnects during an image upload, the file may already be in the worktree, but the dashboard will not paste its path or caption into the new connection. Check the prompt before pasting again.
 
 ### Terminal WebSocket close codes
 
@@ -63,6 +65,7 @@ When the browser fails to reach a working terminal, the disconnect banner shows 
 | ---- | ----------------- | ----------------------------------------------------------------------------------------- | -------------------------- |
 | 1001 | `server shutdown` | Daemon is shutting down (SIGINT/SIGTERM).                                                 | Retry with normal backoff. |
 | 1013 | `tmux_not_ready`  | Pane did not become capturable within 2s. Usually a benign warm-up on first session open. | Retry with normal backoff. |
+| 1013 | `input_unavailable` | The input route could not bind, or the Session is still `Starting` with a launch reservation. Even read-only connections wait for the Daemon to confirm which launch owns the pane. | Retry with normal backoff. |
 | 1013 | `capture_lost`    | An established live view lost its pane while the Session lives on (for example a rename or a restart replaced the agent's tmux session). | Redial with normal backoff. |
 | 4001 | `pty_dead`        | The pane is gone for good: it exited, its shell was killed, or the Session is Stopped with no tmux session.   | Show "Agent exited" or "Click retry". |
 

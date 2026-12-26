@@ -39,6 +39,7 @@ export type LiveFrame = Omit<FrameMessage, "type" | "seq" | "pane0"> & {
 
 export interface LiveTerminalState {
   connected: boolean;
+  connectionId: number;
   reconnecting: boolean;
   retryCount: number;
   frame: LiveFrame | null;
@@ -48,6 +49,7 @@ export interface LiveTerminalState {
   /** Which kind of window holds control, when this socket isn't the owner and the Daemon says (#5543). */
   ownerKind: LiveOwnerKind | null;
   transport: "grid" | "snapshot" | null;
+  agentLaunchAt?: string;
   /** Why the server is on the snapshot fallback, when it said. */
   transportReason: "pipe_owned" | null;
   /** The agent exited and left a dead pane; redialing cannot help until it is restarted. */
@@ -57,6 +59,7 @@ export interface LiveTerminalState {
 
 const INITIAL_STATE: LiveTerminalState = {
   connected: false,
+  connectionId: 0,
   reconnecting: false,
   retryCount: 0,
   frame: null,
@@ -80,18 +83,21 @@ function ownerKindOf(msg: object): LiveOwnerKind | null {
 }
 
 export function useLiveTerminal(
-  sessionId: string | null,
+  targetId: string | null,
   readOnly: boolean,
   wsPath: string = "live-ws",
   onClipboard?: (text: string) => void,
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
   onInputFailure?: (reason: InputFailure) => void,
+  agent?: { errorHeld: boolean; starting: boolean; launchAt?: string },
 ) {
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
   const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
+  const agentRef = useRef(agent);
+  const outgoingAgentRef = useRef<typeof agent>(undefined);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
@@ -111,6 +117,7 @@ export function useLiveTerminal(
   const firstSocketRef = useRef<WebSocket | null>(null);
   // Hold input until the server confirms this connection owns the pane.
   const ownerKnownRef = useRef(false);
+  const pendingReleasesRef = useRef(0);
   const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pendingClaimRef = useRef<(() => void) | null>(null);
   const cancelDeferredClaim = useCallback(() => {
@@ -118,23 +125,42 @@ export function useLiveTerminal(
     claimAfterResizeRef.current = undefined;
     pendingClaimRef.current = null;
   }, []);
-  const readOnlyRef = useRef(readOnly);
+  const errorHeld = agent?.errorHeld ?? false;
+  const writesBlocked = readOnly || errorHeld;
+  const readOnlyRef = useRef(writesBlocked);
   useLayoutEffect(() => {
-    readOnlyRef.current = readOnly;
-    if (readOnly) {
+    readOnlyRef.current = writesBlocked;
+    if (writesBlocked) {
       pendingInputRef.current = [];
       desiredRef.current.resize = null;
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
     }
-  }, [readOnly, cancelDeferredClaim]);
+  }, [writesBlocked, cancelDeferredClaim]);
 
   const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
+  const observing = state.connected || state.reconnecting || state.paneDead;
+  const sessionId = errorHeld && !observing ? null : targetId;
 
   const sendIfOpen = useCallback((data: string | ArrayBufferView<ArrayBuffer>) => {
     const ws = wsRef.current;
     if (ws?.readyState === WebSocket.OPEN) ws.send(data);
   }, []);
+
+  useLayoutEffect(() => {
+    const previous = agentRef.current;
+    agentRef.current = agent;
+    if (previous?.errorHeld && agent?.starting) outgoingAgentRef.current = previous;
+    if (readOnly || !previous || !agent || previous.errorHeld === agent.errorHeld) return;
+    const ws = wsRef.current;
+    if (ws?.readyState !== WebSocket.OPEN) return;
+    if (agent.errorHeld) {
+      pendingReleasesRef.current++;
+      ownerKnownRef.current = true;
+      setState((prev) => ({ ...prev, isOwner: false, ownerKnown: true, ownerKind: null }));
+    }
+    ws.send(encodeControl({ type: agent.errorHeld ? "release" : "claim_if_vacant" }));
+  }, [agent, readOnly, setState]);
 
   const sendMutationIfOpen = useCallback(
     (data: string | ArrayBufferView<ArrayBuffer>) => {
@@ -253,11 +279,13 @@ export function useLiveTerminal(
       discardPendingInput();
       ownerKnownRef.current = false;
       // A replaced socket's onclose returns early, so its ownership must not outlive it here.
-      setState((prev) =>
-        prev.ownerKnown || prev.isOwner || prev.ownerKind !== null
-          ? { ...prev, isOwner: false, ownerKnown: false, ownerKind: null }
-          : prev,
-      );
+      setState((prev) => ({
+        ...prev,
+        connectionId: prev.connectionId + 1,
+        isOwner: false,
+        ownerKnown: false,
+        ownerKind: null,
+      }));
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const url = wsPath.startsWith("/")
         ? `${proto}//${location.host}${wsPath}`
@@ -276,6 +304,9 @@ export function useLiveTerminal(
       ws.binaryType = "arraybuffer";
       firstSocketRef.current ??= ws;
       wsRef.current = ws;
+      pendingReleasesRef.current = 0;
+      outgoingAgentRef.current = undefined;
+      const launchAtDial = agentRef.current?.launchAt;
 
       const flushPendingInput = () => {
         if (readOnlyRef.current || wsRef.current !== ws || !ownerKnownRef.current || ws.readyState !== WebSocket.OPEN)
@@ -323,7 +354,12 @@ export function useLiveTerminal(
         } catch {
           return;
         }
+        if (msg.type === "released") {
+          pendingReleasesRef.current--;
+          return;
+        }
         if (msg.type === "size_owner") {
+          if (pendingReleasesRef.current > 0 || agentRef.current?.errorHeld) return;
           const owner = msg.is_owner;
           const ownerKind = owner ? null : ownerKindOf(msg);
           ownerKnownRef.current = true;
@@ -339,10 +375,13 @@ export function useLiveTerminal(
         if (msg.type === "transport") {
           const transport = msg.grid ? "grid" : "snapshot";
           const transportReason = msg.grid ? null : (msg.reason ?? null);
+          const agentLaunchAt = msg.agent_launch_at;
           setState((prev) =>
-            prev.transport === transport && prev.transportReason === transportReason
+            prev.transport === transport &&
+            prev.transportReason === transportReason &&
+            prev.agentLaunchAt === agentLaunchAt
               ? prev
-              : { ...prev, transport, transportReason },
+              : { ...prev, transport, transportReason, agentLaunchAt },
           );
           if (msg.grid) handleGridTransport();
           return;
@@ -352,7 +391,12 @@ export function useLiveTerminal(
           return;
         }
         if (msg.type === "clipboard") {
-          if (msg.text.length === 0) return;
+          if (readOnlyRef.current || msg.text.length === 0) return;
+          const listed = agentRef.current?.launchAt;
+          const outgoing = outgoingAgentRef.current;
+          if (outgoing) {
+            if (!listed || listed === outgoing.launchAt || listed !== msg.agent_launch_at) return;
+          } else if (listed !== launchAtDial && listed !== msg.agent_launch_at) return;
           handleClipboard(msg.text);
           return;
         }
@@ -425,6 +469,7 @@ export function useLiveTerminal(
 
       ws.onclose = (event: CloseEvent) => {
         if (disposed || wsRef.current !== ws) return;
+        cancelDeferredClaim();
         discardPendingInput();
         disposeInflater();
         if (probedSocket === ws) stopProbe();
@@ -471,6 +516,7 @@ export function useLiveTerminal(
     const tryAutoReconnect = (resumed = false) => {
       // A pending redial reconnects from its socket's onclose, after the server releases the old claim.
       if (redialRef.current) return;
+      if (read().paneDead && (agentRef.current?.errorHeld || agentRef.current?.starting)) return;
       const ws = wsRef.current;
       const readyState = ws?.readyState;
       const now = Date.now();

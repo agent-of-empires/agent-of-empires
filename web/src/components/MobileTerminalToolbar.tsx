@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import type { Ref, RefObject } from "react";
 import { useHoldRepeat } from "../hooks/useHoldRepeat";
 import { readClipboardText } from "../lib/clipboard";
+import { reportInfo } from "../lib/toastBus";
 import { invalidateRetainedImeContext } from "../lib/mobileKeyboardProxy";
 import { MAX_TOOLBAR_KEYS, toolbarKeySpec, type ToolbarKeyId, type ToolbarKeySpec } from "../lib/terminalToolbarKeys";
 import { StrokeIcon } from "./icons";
@@ -160,7 +161,10 @@ export function MobileTerminalToolbar({
       return;
     }
     const text = await readClipboardText();
-    if (!canWrite()) return;
+    if (!canWrite()) {
+      reportInfo("Paste cancelled. Try again or use Compose.");
+      return;
+    }
     if (!text) {
       // The compose sheet's native long-press paste still works.
       onCompose();

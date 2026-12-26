@@ -1509,6 +1509,7 @@ mod workspace_ordering_tests {
 
     fn mock_response(id: &str, project_path: &str, branch: Option<&str>) -> SessionResponse {
         SessionResponse {
+            agent_launch_at: None,
             agent_pane: Default::default(),
             auxiliary: Vec::new(),
             acp_provider: None,

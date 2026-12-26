@@ -125,6 +125,7 @@ export interface SessionResponse {
   /** Renaming also moves the worktree directory. */
   tie_workdir_to_name?: boolean;
   has_terminal: boolean;
+  agent_launch_at?: string;
   /** The Daemon's latest look at the Session's paired shells and tool panes. */
   auxiliary?: AuxiliaryObservation[];
   profile: string;

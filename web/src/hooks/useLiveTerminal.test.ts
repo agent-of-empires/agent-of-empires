@@ -168,6 +168,54 @@ describe("mouse forwarding", () => {
 });
 
 describe("clipboard", () => {
+  it.each(["before transport", "after delayed Starting"])("accepts a replacement's copy %s", (order) => {
+    const copy = vi.fn();
+    const previous = { errorHeld: false, starting: false, launchAt: "2026-01-01T00:00:00Z" };
+    const replacement = { ...previous, launchAt: "2026-01-01T00:01:00Z" };
+    const { rerender } = renderHook(
+      (agent) => useLiveTerminal("s", false, "live-ws", copy, undefined, undefined, agent),
+      {
+        initialProps: previous,
+      },
+    );
+    const socket = FakeWS.sockets[0]!;
+    socket.open();
+    if (order === "after delayed Starting") {
+      rerender({ ...previous, errorHeld: true });
+      socket.deliver({ type: "transport", grid: true, agent_launch_at: replacement.launchAt });
+      rerender({ ...previous, starting: true });
+    }
+    rerender(replacement);
+    socket.deliver({ type: "size_owner", is_owner: true });
+    socket.deliver({ type: "clipboard", text: "fresh", agent_launch_at: replacement.launchAt });
+    expect(copy.mock.calls).toEqual([["fresh"]]);
+    expect(FakeWS.sockets).toHaveLength(1);
+  });
+
+  it("forwards a new pane's copy before the list catches up but drops it after another launch", () => {
+    const copy = vi.fn();
+    const { rerender } = renderHook(
+      (launchAt) =>
+        useLiveTerminal("s", false, "live-ws", copy, undefined, undefined, {
+          errorHeld: false,
+          starting: false,
+          launchAt,
+        }),
+      { initialProps: "2026-01-01T00:00:00Z" },
+    );
+    const socket = FakeWS.sockets[0]!;
+    socket.open();
+    socket.deliver({ type: "size_owner", is_owner: true });
+    const agent_launch_at = "2026-01-01T00:01:00Z";
+    socket.deliver({ type: "transport", grid: true, agent_launch_at });
+    socket.deliver({ type: "clipboard", text: "early", agent_launch_at });
+    rerender(agent_launch_at);
+    socket.deliver({ type: "clipboard", text: "current", agent_launch_at });
+    rerender("2026-01-01T00:02:00Z");
+    socket.deliver({ type: "clipboard", text: "late", agent_launch_at });
+    expect(copy.mock.calls).toEqual([["early"], ["current"]]);
+  });
+
   it("delivers every event, even repeated text, to the latest callback without reconnecting", () => {
     const first = vi.fn();
     const second = vi.fn();
@@ -877,13 +925,33 @@ describe("size owner", () => {
     act(() => ws.onclose?.(new CloseEvent("close")));
     expect(result.current.state).toMatchObject({ isOwner: true, ownerKnown: true });
   });
-  it("flags a dead pane on close 4001 without redialing, and clears it when a socket opens again", () => {
+  it("keeps a 4001 close through the Error panel until a replacement socket opens", () => {
     vi.useFakeTimers();
     try {
-      const { result, ws } = mount();
+      const { result, rerender } = renderHook(
+        (errorHeld) =>
+          useLiveTerminal("s1", false, "live-ws", undefined, undefined, undefined, { errorHeld, starting: false }),
+        { initialProps: false },
+      );
+      const ws = FakeWS.sockets[0]!;
+      ws.open();
+      ws.deliver({ type: "size_owner", is_owner: true });
+      act(() => result.current.claimAfterResize(1000));
+      rerender(true);
+      act(() => vi.advanceTimersByTime(1000));
+      expect(claims(ws)).toEqual(["claim_if_vacant"]);
+      expect(ws.json().at(-1)).toEqual({ type: "release" });
+      rerender(false);
+      expect(result.current.submitPaste("keep this draft")).toBe(false);
+      expect(result.current.sendData("discard")).toBe(false);
+      rerender(true);
       ws.readyState = FakeWS.CLOSED;
       act(() => ws.onclose?.(new CloseEvent("close", { code: 4001 })));
       expect(result.current.state).toMatchObject({ paneDead: true, reconnecting: false });
+      rerender(false);
+      rerender(true);
+      act(() => window.dispatchEvent(new Event("online")));
+      rerender(false);
       act(() => vi.advanceTimersByTime(60_000));
       expect(FakeWS.sockets).toHaveLength(1);
 
