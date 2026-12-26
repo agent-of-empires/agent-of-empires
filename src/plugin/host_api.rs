@@ -812,11 +812,10 @@ fn session_capture_exists(
                     None => {
                         matches!(execution.capture, Some(CaptureContext::Hooks(_)))
                             && execution.binding.stores.is_empty()
-                            // Only a takeover records its launcher; a plugin's own tool has none.
-                            && row.launch_declaration.as_ref().map_or_else(
-                                || crate::plugin::bundled_agents::definition(&row.tool).is_none(),
-                                |launched| launched.plugin == ctx.plugin_id,
-                            )
+                            && row
+                                .launch_declaration
+                                .as_ref()
+                                .is_some_and(|launched| launched.plugin == ctx.plugin_id)
                     }
                 }
             });
@@ -3005,8 +3004,8 @@ method = "{tool}.session_id"
     }
 
     /// A launch the plugin's capture did not run is not its to report on. One recorded before
-    /// launches named that owner counts when it ran hook capture without a store and no other
-    /// plugin launched it.
+    /// launches named that owner counts when it ran hook capture without a store and this
+    /// plugin is on record as its launcher.
     #[test]
     #[serial_test::serial]
     fn capture_exists_refuses_a_launch_the_plugin_did_not_capture() {
@@ -3018,9 +3017,7 @@ method = "{tool}.session_id"
         let refused = json!({ "applied": false, "reason": "unbound" });
         // (recorded launcher, hook capture, routed store, accepted)
         for (launcher, hooks, store, accepted) in [
-            // A plugin's own tool records no launcher.
-            (None, true, false, true),
-            (None, false, false, false),
+            (None, true, false, false),
             (Some("acme.other"), true, false, false),
             (Some("acme.capture"), false, false, false),
             (Some("acme.capture"), true, true, false),
