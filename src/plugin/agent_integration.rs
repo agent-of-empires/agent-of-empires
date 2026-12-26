@@ -611,7 +611,6 @@ impl DeclaredAgent {
             {
                 definition.fork_strategy = fallback.fork_strategy;
                 definition.fork_host_only = fallback.fork_host_only;
-                definition.structured_fork = fallback.structured_fork;
             }
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
@@ -5914,12 +5913,11 @@ sandbox = "unsupported"
         use crate::agents::ForkStrategy;
         let argv = "[agent_integrations.launch.managed_argv]\nswitches = [\"--verbose\", \"--fork-session\"]\n";
         let bundled = "--resume {parent} --fork-session --session-id {child}";
-        for (fork, args, structured) in [
-            ("", bundled, true),
+        for (fork, args) in [
+            ("", bundled),
             (
                 "[agent_integrations.launch.fork]\nargs = \"--branch {parent}\"\n",
                 "--branch {parent}",
-                false,
             ),
         ] {
             let manifest = bundled_manifest("aoe.x", 75, "claude", "launch command") + argv + fork;
@@ -5928,7 +5926,6 @@ sandbox = "unsupported"
                 .unwrap()
                 .with_definition(|agent| {
                     assert_eq!(agent.fork_strategy, ForkStrategy::Template(args));
-                    assert_eq!(agent.structured_fork, structured);
                     // The bundled fork flag never becomes an ordinary switch.
                     assert_eq!(agent.managed_argv_table().switches, ["--verbose"]);
                 })

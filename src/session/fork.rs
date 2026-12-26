@@ -74,7 +74,7 @@ impl ForkDenied {
                 "Nothing to fork: session '{title}' runs agent '{agent}', which has no native fork capability."
             ),
             Self::ChildNotCapturable { agent } => format!(
-                "Nothing to fork: session '{title}' runs agent '{agent}', which mints the forked conversation id, and AoE can't capture that id on the host."
+                "Nothing to fork: session '{title}' runs agent '{agent}', which mints the forked conversation id, and AoE can't capture that id where the fork would run."
             ),
             Self::SandboxedParent { agent } => format!(
                 "Nothing to fork: session '{title}' runs agent '{agent}' in a sandbox, and AoE forks this agent only on the host."
@@ -290,6 +290,14 @@ pub fn structured_fork_capable_in(
     )
 }
 
+/// Whether a fork can launch in a sandbox: each sandbox has its own store, and only Prime's
+/// conversation is handed off into it.
+fn forks_into_sandbox(def: &AgentDef<'_>) -> bool {
+    def.session_support
+        .and_then(|support| support.capture)
+        .is_some_and(|capture| capture.backend == crate::agents::SessionCaptureBackend::PrimeAgent)
+}
+
 /// Whether a child of `source` can fork a conversation `agent` recorded, judged on the
 /// definition the launch picks: the declaration that answers for `source`, unless its
 /// conversation keeps the bundled agent's route, else the native definition of `agent`.
@@ -305,8 +313,7 @@ fn check_fork(
             Err(ForkDenied::AgentCannotFork { agent })
         } else if source.is_sandboxed() && def.fork_host_only {
             Err(ForkDenied::SandboxedParent { agent })
-        } else if !def.can_fork_in(false) {
-            // A child whose id the agent mints runs on the host, wherever the parent runs.
+        } else if !def.can_fork_in(source.is_sandboxed() && forks_into_sandbox(def)) {
             Err(ForkDenied::ChildNotCapturable { agent })
         } else {
             Ok(())
@@ -421,14 +428,10 @@ pub(crate) fn apply_terminal_fork_seed(
             .execution
             .as_ref()
             .map(|execution| execution.agent.as_str());
-        // Each sandbox has its own store, and only Prime's conversation is handed off into it.
-        let handed_off = recorded
+        if !recorded
             .and_then(native_definition)
-            .and_then(|def| def.session_support?.capture)
-            .is_some_and(|capture| {
-                capture.backend == crate::agents::SessionCaptureBackend::PrimeAgent
-            });
-        if !handed_off {
+            .is_some_and(forks_into_sandbox)
+        {
             let agent = unattributed_parent_agent.or(recorded).unwrap_or("unknown");
             return Err(ForkIntoSandboxUnsupported {
                 agent: agent.to_owned(),
@@ -714,16 +717,19 @@ mod tests {
         assert_eq!(refused("claude", "claude", false), None);
         assert_eq!(refused("claude-acct", "claude", true), None);
         assert_eq!(refused("omp", "omp", false), None);
+        assert_eq!(refused("prime-agent", "prime-agent", true), None);
         let agent = "claude".into();
         assert_eq!(
             refused("claude", "claude", true),
             Some(ForkDenied::SandboxedParent { agent })
         );
-        let agent = "zeta".into();
-        assert_eq!(
-            refused("zeta", "zeta", true),
-            Some(ForkDenied::ChildNotCapturable { agent })
-        );
+        for (tool, sandboxed) in [("zeta", true), ("prime-agent", false)] {
+            let agent = tool.into();
+            assert_eq!(
+                refused(tool, tool, sandboxed),
+                Some(ForkDenied::ChildNotCapturable { agent })
+            );
+        }
     }
 
     #[cfg(unix)]
