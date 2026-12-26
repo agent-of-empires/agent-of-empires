@@ -658,9 +658,18 @@ fn publish_source_file(
     access: ReadAccess<'_>,
     rewrite: Option<Rewrite<'_>>,
 ) -> Result<bool> {
-    let Some(mut admitted) = admit_source_file(path, boundary, access, rewrite)? else {
-        return Ok(false);
-    };
+    match admit_source_file(path, boundary, access, rewrite)? {
+        Some(admitted) => publish_admitted_file(admitted, destination, leaf, replace),
+        None => Ok(false),
+    }
+}
+
+fn publish_admitted_file(
+    mut admitted: AdmittedFile<'_>,
+    destination: &AnchoredDir,
+    leaf: &Path,
+    replace: bool,
+) -> Result<bool> {
     let mut rewritten = admitted.rewritten.as_deref();
     let reader: &mut dyn Read = match rewritten.as_mut() {
         Some(bytes) => bytes,
@@ -1951,14 +1960,8 @@ impl ResourceSeed<'_> {
     /// A document as the store holds it, or will once seeded; `None` when it is
     /// missing or too large to parse. `imported` says the walk itself seeds it.
     fn document(&self, relative: &Path, imported: bool) -> Result<Option<Vec<u8>>> {
+        let existing = self.stored(relative)?;
         if let ResourcePass::Check(seeds, _) = self.pass {
-            let parent = relative.parent().unwrap_or(Path::new(""));
-            let leaf = Path::new(relative.file_name().context("document has no leaf")?);
-            let existing = if self.destination.path().join(parent).is_dir() {
-                self.destination.child(parent)?.entry_stat(leaf)?
-            } else {
-                None
-            };
             let named = |list: &[String]| list.iter().any(|name| Path::new(name) == relative);
             // No launch refreshes the document of a role that left the root.
             let copied = if seeds.left(self.mount) {
@@ -1986,19 +1989,26 @@ impl ResourceSeed<'_> {
                     return Ok((bytes.len() <= MAX_STORE_DOCUMENT_BYTES).then_some(bytes));
                 }
             }
-            if existing.is_none() {
-                return Ok(None);
-            }
+        }
+        if existing.is_none() {
+            return Ok(None);
         }
         self.destination
             .read_regular(relative, MAX_STORE_DOCUMENT_BYTES)
     }
 
-    /// What [`Self::seed`] copies from `input` where the store has nothing.
-    fn admits(&self, input: &Path, directory_allowed: bool) -> Result<Option<SeedKind>> {
+    /// What [`Self::seed`] copies to `relative` where the store has nothing,
+    /// with the file when it is one.
+    fn admits(
+        &self,
+        relative: &Path,
+        directory_allowed: bool,
+    ) -> Result<Option<(SeedKind, Option<AdmittedFile<'_>>)>> {
+        let input = &self.source.join(relative);
         let access = ReadAccess::default();
-        if admit_source_file(input, self.boundary, access, None)?.is_some() {
-            return Ok(Some(SeedKind::Resource));
+        let rewrite = self.rewrite.map(|home| Rewrite { home, relative });
+        if let Some(file) = admit_source_file(input, self.boundary, access, rewrite)? {
+            return Ok(Some((SeedKind::Resource, Some(file))));
         }
         if !directory_allowed || !input.is_dir() {
             return Ok(None);
@@ -2013,14 +2023,29 @@ impl ResourceSeed<'_> {
             let entry = admit_entry(&root.join(name), self.boundary, access)?;
             links &= entry.is_none_or(|canonical| canonical.starts_with(root));
         }
-        Ok(Some(SeedKind::Dir { links }))
+        Ok(Some((SeedKind::Dir { links }, None)))
     }
 
-    fn holds(&self, relative: &Path) -> Result<bool> {
-        let parent = relative.parent().unwrap_or(Path::new(""));
+    /// The store's entry at `relative`; `None` also when a parent is missing or
+    /// not a directory, which a container can leave.
+    fn stored(&self, relative: &Path) -> Result<Option<libc::stat>> {
+        use nix::errno::Errno;
         let leaf = Path::new(relative.file_name().context("resource has no leaf")?);
-        Ok(self.destination.path().join(parent).is_dir()
-            && self.destination.child(parent)?.entry_stat(leaf)?.is_some())
+        match self
+            .destination
+            .child(relative.parent().unwrap_or(Path::new("")))
+        {
+            Ok(parent) => parent.entry_stat(leaf),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<Errno>(),
+                    Some(Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP)
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn read_document(&self, relative: &Path, yaml: bool) -> Result<Option<serde_json::Value>> {
@@ -2088,64 +2113,55 @@ impl ResourceSeed<'_> {
     }
 
     fn seed(&self, relative: &Path, directory_allowed: bool) -> Result<()> {
-        let input = self.source.join(relative);
         // Admitting a host file scans every agent's native history, so whatever
         // settles the resource without it comes first.
-        if let ResourcePass::Check(seeds, named) = self.pass {
+        let stored = self.stored(relative)?.is_some();
+        let settled = match self.pass {
             // The row's own claim covers a path it lists, and a role that left the
             // root writes nothing more.
-            if seeds.lists(self.mount, relative)
-                || (seeds.left(self.mount) && !self.holds(relative)?)
-            {
-                return Ok(());
+            ResourcePass::Check(seeds, _) => {
+                seeds.lists(self.mount, relative) || (seeds.left(self.mount) && !stored)
             }
-            let Some(kind) = self.admits(&input, directory_allowed)? else {
-                return Ok(());
-            };
-            seeds.admit_resource(self.mount, relative, kind)?;
-            named.admit(seeds, self.mount, relative, kind)?;
-            if matches!(kind, SeedKind::Dir { .. })
-                && seeds.added(self.mount)
-                && self.holds(relative)?
-            {
-                named.hold(self.mount, relative);
-            }
+            ResourcePass::Write(_) => stored,
+        };
+        if settled {
             return Ok(());
         }
-        let parent = self
-            .destination
-            .create_child(relative.parent().unwrap_or(Path::new("")))?;
-        let leaf = Path::new(
-            relative
-                .file_name()
-                .context("configured resource has no leaf")?,
-        );
-        if parent.regular_lookup(leaf)?.is_some() {
+        let Some((kind, file)) = self.admits(relative, directory_allowed)? else {
             return Ok(());
-        }
-        // Checked before the first write, so what conflicts here is a host edit
-        // since then, which the next start refuses, or named only by a stored
-        // document the launch is about to refresh.
-        if let ResourcePass::Write(Some(seeds)) = self.pass {
-            if seeds.shared() {
-                let Some(kind) = self.admits(&input, directory_allowed)? else {
-                    return Ok(());
-                };
+        };
+        match self.pass {
+            ResourcePass::Check(seeds, named) => {
+                seeds.admit_resource(self.mount, relative, kind)?;
+                named.admit(seeds, self.mount, relative, kind)?;
+                if file.is_none() && stored && seeds.added(self.mount) {
+                    named.hold(self.mount, relative);
+                }
+                return Ok(());
+            }
+            // Checked before the first write, so what conflicts here is a host
+            // edit since then, which the next start refuses, or named only by a
+            // stored document the launch is about to refresh.
+            ResourcePass::Write(Some(seeds)) => {
                 if let Err(error) = seeds.admit_resource(self.mount, relative, kind) {
                     tracing::warn!(target: "session.profile", %error, "Skipping a configured resource");
                     return Ok(());
                 }
             }
+            ResourcePass::Write(None) => {}
         }
-        let rewrite = || self.rewrite.map(|home| Rewrite { home, relative });
+        // Only now, so a resource the host cannot supply leaves no directory.
+        let parent = self
+            .destination
+            .create_child(relative.parent().unwrap_or(Path::new("")))?;
+        let leaf = Path::new(relative.file_name().context("resource has no leaf")?);
+        if let Some(file) = file {
+            return publish_admitted_file(file, &parent, leaf, false).map(|_| ());
+        }
+        let input = self.source.join(relative);
         let access = ReadAccess::default();
-        let boundary = self.boundary;
-        if !publish_source_file(&input, &parent, leaf, boundary, false, access, rewrite())?
-            && directory_allowed
-        {
-            seed_directory(&input, &parent, leaf, boundary, false, access, rewrite())?;
-        }
-        Ok(())
+        let rewrite = self.rewrite.map(|home| Rewrite { home, relative });
+        seed_directory(&input, &parent, leaf, self.boundary, false, access, rewrite)
     }
 
     fn follow_file_imports(

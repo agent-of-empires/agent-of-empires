@@ -1143,6 +1143,44 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn an_import_the_host_cannot_supply_leaves_the_store_alone() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let (host, mut config) = share(&home, "qwen", &[("skills/a/SKILL.md", "")]);
+        config.session.agent_config_dir.remove("qwen");
+        let store = launch(&home, "claude", &config).unwrap();
+        // What a container left where the import's directory would go.
+        std::fs::write(store.join("skills/file"), "").unwrap();
+        std::fs::create_dir(home.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(home.join("elsewhere"), store.join("skills/link")).unwrap();
+        for (parent, supplied) in [
+            ("team", false),
+            ("file", false),
+            ("link", false),
+            ("late", true),
+        ] {
+            let import = format!("skills/{parent}/a.md");
+            if supplied {
+                std::fs::create_dir(host.join("skills").join(parent)).unwrap();
+                std::fs::write(host.join(&import), "").unwrap();
+            }
+            // Listed first, so only a completed walk seeds the marker.
+            let marker = format!("{parent}.md");
+            std::fs::write(host.join(&marker), "").unwrap();
+            let document = format!("@{import} @{marker}");
+            std::fs::write(host.join("CLAUDE.md"), document).unwrap();
+            let id = store.file_name().unwrap().to_str().unwrap();
+            let fold = CredentialFold::SeedOnly;
+            refresh_agent_configs_for_instance(&config, id, "claude", None, fold, false);
+            assert!(!store.join("skills/team").exists(), "{parent}");
+            assert!(store.join(&marker).exists(), "{parent}: the refresh failed");
+            assert_eq!(store.join(&import).exists(), supplied, "{parent}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn an_import_only_the_stored_document_names_refuses_nothing() {
         // Claude, which follows it, is certified already or added by the launch.
         for (certified, added) in [("claude", "antigravity"), ("antigravity", "claude")] {
