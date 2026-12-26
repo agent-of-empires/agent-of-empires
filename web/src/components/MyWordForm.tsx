@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { useBusy } from "../hooks/useBusy";
-import { deleteSpeechWord, explainSpeech, saveSpeechWord, type SpeechWord, type SpeechWords } from "../lib/api";
+import {
+  cleanSpeechWord,
+  deleteSpeechWord,
+  explainSpeech,
+  saveSpeechWord,
+  type SpeechWord,
+  type SpeechWords,
+} from "../lib/api";
 import { isImeComposing } from "../lib/ime";
 import { BUTTON_DANGER_GHOST_SM, BUTTON_GHOST_SM, BUTTON_PRIMARY_SM, FIELD_LABEL, INPUT } from "../lib/surfaces";
 import { reportError, toastBus } from "../lib/toastBus";
@@ -69,7 +76,7 @@ export function MyWordForm({
     const texts = untouched ? entry.heard : heard.split(/[,，、､،]/).filter((text) => text.trim());
     const result = await saveSpeechWord({ word, heard: texts }, replaces);
     setBusy(false);
-    if (result.ok) onSaved(result, left(), word.trim().replace(/\s+/g, " "));
+    if (result.ok) onSaved(result, left(), cleanSpeechWord(word));
     else refused(explainSpeech(result));
   };
   const remove = async () => {

@@ -2180,3 +2180,24 @@ it("keeps the code of a Speech refusal whose body breaks off", async () => {
   fetchSpy.mockResolvedValueOnce(new Response(cut, { status: 409, headers: { "AoE-Error-Code": "speech_changed" } }));
   expect(await api.transcribeSpeech(new Blob(), [], "own")).toMatchObject({ ok: false, code: "speech_changed" });
 });
+
+const speechWord = (word: string, ...heard: string[]) => ({ word, heard });
+it.each([
+  ["a rename that another word stood in for", ["beta"], "alpha", [["alpha"], ["beta"]], false],
+  ["a rename that went through", ["beta"], "alpha", [["beta"]], true],
+  ["a rename in capitals only", ["Alpha"], "alpha", [["Alpha"]], true],
+  ["texts the Daemon keeps apart", ["odos", "ΟΔΟΣ", "οδος"], undefined, [["odos", "ΟΔΟΣ", "οδος"]], true],
+  ["spaces as the Daemon counts them", ["a\u0085b", "\uFEFFc"], undefined, [["a b", "\uFEFFc"]], true],
+] as const)("judges a save of My words without an answer by the list: %s", async (_, sent, replaces, list, ok) => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  const words = list.map(([word, ...heard]) => speechWord(word, ...heard));
+  fetchSpy.mockResolvedValueOnce(json({ words, hinted: words.length }));
+  const [word, ...heard] = sent;
+  expect((await api.saveSpeechWord(speechWord(word, ...heard), replaces)).ok).toBe(ok);
+});
+
+it("counts a delete without an answer as done while a word the Daemon keeps apart is left", async () => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("ΟΔΟΣ")], hinted: 1 }));
+  expect((await api.deleteSpeechWord("οδος")).ok).toBe(true);
+});
