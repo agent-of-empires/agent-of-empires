@@ -653,6 +653,14 @@ fn an_agent_plugin_notice_waits_behind_a_setting_notice_and_goes_when_dismissed(
         narrow.contains("gh:agent-of-empires/plugin-claude"),
         "{narrow}"
     );
+    let split = render_home_to_string(&mut env.view, 32, 24);
+    assert!(
+        split.contains("gh:agent-of-empires/plugin-cla")
+            && split
+                .lines()
+                .any(|row| row.contains("ude") && row.contains("dismiss")),
+        "{split}"
+    );
 
     let offers = env.view.agent_plugin_notices.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -678,6 +686,28 @@ fn a_setting_notice_keeps_its_page_name_whole_at_68_columns() {
     show_pending_notices(&mut env, vec![notice]);
     let shown = render_home_to_string(&mut env.view, 68, 24);
     assert!(shown.contains("Settings > Defaults."), "{shown}");
+}
+
+#[test]
+#[serial]
+fn a_wrapped_notice_leaves_the_session_list_on_a_short_terminal() {
+    let mut env = create_test_env_with_sessions(1);
+    let title = env.view.instances().next().unwrap().title.clone();
+    show_pending_notices(
+        &mut env,
+        vec![setting_notice(
+            crate::session::config::SettingNotice::SESSION_OPENING,
+            "",
+            "",
+        )],
+    );
+    for height in [14, 18] {
+        render_home_to_string(&mut env.view, 40, height);
+        let list = crate::tui::responsive::stacked_list_height(env.view.main_area_height, None);
+        assert_eq!(list, if height == 14 { 3 } else { 5 }, "{height} rows");
+    }
+    let shown = render_home_to_string(&mut env.view, 40, 14);
+    assert!(shown.contains(&title), "{shown}");
 }
 
 #[test]

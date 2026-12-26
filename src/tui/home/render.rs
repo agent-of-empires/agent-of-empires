@@ -1218,8 +1218,20 @@ impl HomeView {
         let setting_notice = if self.is_live_send_capturing() {
             None
         } else {
+            // More than two rows only where the stacked list and preview keep their minimum.
+            let other_rows = [
+                last_prompt.is_some(),
+                show_telemetry_ask,
+                has_status_bar,
+                has_update_bar,
+            ]
+            .into_iter()
+            .filter(|shown| *shown)
+            .count() as u16;
+            let kept = responsive::STACKED_LIST_HEIGHT_MIN + responsive::STACKED_PREVIEW_MIN;
+            let max_rows = area.height.saturating_sub(other_rows + kept).clamp(2, 5);
             self.current_setting_notice_text()
-                .map(|text| self.setting_notice_rows(&text, area.width))
+                .map(|text| self.setting_notice_rows(&text, area.width, max_rows as usize))
         };
         let mut constraints = vec![Constraint::Min(0)];
         if last_prompt.is_some() {
@@ -5551,7 +5563,7 @@ impl HomeView {
         }
     }
 
-    fn setting_notice_rows(&self, text: &str, width: u16) -> Vec<String> {
+    fn setting_notice_rows(&self, text: &str, width: u16, max_rows: usize) -> Vec<String> {
         let dismiss_width = if self.home_takes_char('.') {
             "dismiss"
         } else {
@@ -5559,20 +5571,14 @@ impl HomeView {
         }
         .len();
         let beside_dismiss = (width as usize).saturating_sub(dismiss_width + 3);
-        const MAX_ROWS: usize = 5;
         let mut rows = Vec::new();
         let mut rest = text;
         while beside_dismiss > 0
-            && rows.len() + 1 < MAX_ROWS
+            && rows.len() + 1 < max_rows
             && rendered_width(rest) > beside_dismiss
         {
             let head = prefix_within_width(rest, (width as usize).saturating_sub(2));
-            // A word that fits only without the dismiss control leaves it a row of its own.
-            let split = match head.rfind(' ') {
-                Some(split) => split,
-                None if head.len() == rest.len() => rest.len(),
-                None => break,
-            };
+            let split = head.rfind(' ').unwrap_or(head.len());
             rows.push(rest[..split].to_string());
             rest = rest[split..].trim_start();
         }
