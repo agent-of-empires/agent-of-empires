@@ -1,7 +1,7 @@
 //! The capability-gated host API a plugin worker calls over the worker
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -53,6 +53,8 @@ pub struct HostApiState {
     phone_pushes: PhonePushes,
     /// Where launch failures are recorded; absent in reduced hosts.
     pub(crate) start_errors: Option<std::sync::Arc<crate::acp::control_cache::ControlStateCache>>,
+    /// The server's handler for suggestions calls, installed once the state exists.
+    suggestions_rpc: OnceLock<std::sync::Arc<dyn crate::plugin::suggestions_rpc::SuggestionsRpc>>,
 }
 
 /// A worker that never answers stops counting as refreshing after this long.
@@ -94,7 +96,21 @@ impl HostApiState {
             auto_start_wakes: tokio::sync::broadcast::channel(AUTO_START_WAKES).0,
             phone_pushes: PhonePushes::new(),
             start_errors: None,
+            suggestions_rpc: OnceLock::new(),
         })
+    }
+
+    pub fn set_suggestions_rpc(
+        &self,
+        rpc: std::sync::Arc<dyn crate::plugin::suggestions_rpc::SuggestionsRpc>,
+    ) {
+        let _ = self.suggestions_rpc.set(rpc);
+    }
+
+    pub(crate) fn suggestions_rpc(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::plugin::suggestions_rpc::SuggestionsRpc>> {
+        self.suggestions_rpc.get().cloned()
     }
 
     /// Why a session in `status` failed to start; only an `Error` session has one.
