@@ -1,6 +1,6 @@
 // Renderers for the plugin pane block vocabulary; a block missing required fields renders nothing.
 
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useContext, useId, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, ChevronRight } from "lucide-react";
 
 import { invokePluginAction, type PluginUiTone } from "../../lib/api";
@@ -17,11 +17,13 @@ import {
   isObject,
   keyedBlocks,
   objectList,
+  PanePressesContext,
   pluginLinkProps,
   renderIcon,
   safeHref,
   str,
   type Obj,
+  type PanePresses,
 } from "./slotPayload";
 
 interface BlockProps {
@@ -46,44 +48,34 @@ const ACTION_TIMEOUT_MS = 15000;
 
 /** POST an action, then stay busy until the plugin's UI revision moves off the
  *  baseline the POST returned (or the timeout fires). A failed POST clears at once. */
-function usePaneActionRunner(pluginId: string, sessionId?: string) {
+function usePaneActionRunner(block: Obj, pluginId: string, sessionId?: string) {
   const revision = usePluginUiRevision(pluginId, sessionId);
   const poke = usePluginUiPoke();
-  const [posting, setPosting] = useState(false);
-  const [waitBaseline, setWaitBaseline] = useState<number | null>(null);
-  // Guards a same-tick double click before `posting` commits.
+  const [presses, setPresses] = useContext(PanePressesContext);
+  // Guards a same-tick double click before `presses` commits.
   const postingRef = useRef(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const key = JSON.stringify([pluginId, sessionId, blockAction(block)]);
+  const press = presses[key];
   // `===` rather than `>`: a daemon restart may reset the counter lower.
-  const busy = posting || (waitBaseline !== null && revision === waitBaseline);
-
-  useEffect(
-    () => () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    },
-    [],
-  );
+  const busy = press === "posting" || (press !== undefined && press === revision);
 
   const run = async (method: string, params: Obj = {}) => {
     if (postingRef.current || busy) return;
+    const setPress = (next: PanePresses[string]) => setPresses((all) => ({ ...all, [key]: next }));
     postingRef.current = true;
-    setPosting(true);
-    try {
-      const accepted = await invokePluginAction(pluginId, method, sessionId, params);
-      if (!accepted) return;
-      poke();
-      // Older daemons return no baseline; clear when the POST settles.
-      if (accepted.baselineRevision === null) return;
-      setWaitBaseline(accepted.baselineRevision);
-      if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(() => {
-        setWaitBaseline(null);
-        timerRef.current = null;
-      }, ACTION_TIMEOUT_MS);
-    } finally {
-      postingRef.current = false;
-      setPosting(false);
-    }
+    setPress("posting");
+    const accepted = await invokePluginAction(pluginId, method, sessionId, params);
+    postingRef.current = false;
+    // Older daemons return no baseline; clear when the POST settles.
+    const baseline = accepted?.baselineRevision ?? undefined;
+    setPress(baseline);
+    if (accepted) poke();
+    if (baseline === undefined) return;
+    // A later press has its own baseline, and its own timeout.
+    setTimeout(
+      () => setPresses((all) => (all[key] === baseline ? { ...all, [key]: undefined } : all)),
+      ACTION_TIMEOUT_MS,
+    );
   };
 
   return { busy, run };
@@ -127,7 +119,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
   const tooltip = str(block, "tooltip") || undefined;
   const mono = block.mono === true ? "font-mono" : "";
   const badges = objectList(block, "badges") ?? [];
-  const { busy, run } = usePaneActionRunner(pluginId, sessionId);
+  const { busy, run } = usePaneActionRunner(block, pluginId, sessionId);
   if (!label && !value && !prefix && !icon && !avatar) return null;
   const ariaLabel = [prefix, label, value, sublabel].filter(Boolean).join(" · ") || undefined;
   const toneText = accent ? "" : toneTextClass(tone);
@@ -244,7 +236,7 @@ function BlockAction({ block, pluginId, sessionId, stretch = false }: BlockProps
   const disabled = block.disabled === true;
   const tooltip = str(block, "tooltip") || undefined;
   const safe = safeHref(str(block, "href"));
-  const { busy, run } = usePaneActionRunner(pluginId, sessionId);
+  const { busy, run } = usePaneActionRunner(block, pluginId, sessionId);
   if (!label || (!method && !safe && !disabled)) return null;
 
   const layout = stretch ? "w-full justify-center" : "self-start";

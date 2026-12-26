@@ -1,4 +1,11 @@
-import { createElement, type CSSProperties, type MouseEvent } from "react";
+import {
+  createContext,
+  createElement,
+  type CSSProperties,
+  type Dispatch,
+  type MouseEvent,
+  type SetStateAction,
+} from "react";
 
 import type { LucideIcon } from "lucide-react";
 
@@ -55,7 +62,7 @@ export function actionParams(block: Obj): Obj | undefined {
 /** What pressing a block does; undefined when it is no control. */
 export function blockAction(block: Obj): string | undefined {
   const method = str(block, "method");
-  return method ? JSON.stringify([method, actionParams(block)]) : str(block, "href");
+  return method ? JSON.stringify([method, actionParams(block) ?? {}]) : str(block, "href");
 }
 
 /** Keys siblings by what they do, so a control never turns into another item's, and the rest by their order within
@@ -69,3 +76,9 @@ export function keyedBlocks(blocks: Obj[]): [string, Obj][] {
     return [`${id}#${nth}`, block];
   });
 }
+
+/** The unfinished presses of a pane by session and action: "posting", then the UI revision the answer returned. */
+export type PanePresses = Record<string, "posting" | number | undefined>;
+
+/** Held by the pane, so a press outlives its button when another session is shown. */
+export const PanePressesContext = createContext<[PanePresses, Dispatch<SetStateAction<PanePresses>>]>([{}, () => {}]);

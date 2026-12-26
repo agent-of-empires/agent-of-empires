@@ -1,11 +1,20 @@
-import { Component, createRef, Fragment, type ReactNode } from "react";
+import { Component, createRef, Fragment, useState, type ReactNode } from "react";
 import { useLazyPane } from "../../hooks/useLazyPane";
 import type { PluginUiEntry } from "../../lib/api";
 import { usePluginUiRefreshing } from "../../lib/pluginUiContext";
 import { lucideIcon, payloadStr, toneTextClass, validTone } from "../../lib/pluginUi";
 import { DetailBlock } from "./paneBlocks";
 import { Spinner } from "./SlotChrome";
-import { isObject, keyedBlocks, objectList, renderIcon, str, type Obj } from "./slotPayload";
+import {
+  isObject,
+  keyedBlocks,
+  objectList,
+  PanePressesContext,
+  renderIcon,
+  str,
+  type Obj,
+  type PanePresses,
+} from "./slotPayload";
 
 /** Only these stub keys carry into a rendered pane; any other stub key could suppress the rendered content form. */
 function stubPresentation(payload: Obj): Obj {
@@ -79,6 +88,7 @@ export function PluginPaneBody({
   const body = payloadStr(entry, "body");
   const footer = isObject(entry.payload.footer) ? entry.payload.footer : undefined;
   const refreshing = usePluginUiRefreshing();
+  const presses = useState<PanePresses>({});
   return (
     <div
       className="relative flex flex-1 min-h-0 flex-col"
@@ -102,11 +112,13 @@ export function PluginPaneBody({
             Could not load this pane.
           </div>
         ) : blocks ? (
-          <div className="flex flex-col gap-1.5">
-            {keyedBlocks(blocks).map(([key, b]) => (
-              <DetailBlock key={key} block={b} pluginId={entry.plugin_id} sessionId={entry.session_id} />
-            ))}
-          </div>
+          <PanePressesContext.Provider value={presses}>
+            <div className="flex flex-col gap-1.5">
+              {keyedBlocks(blocks).map(([key, b]) => (
+                <DetailBlock key={key} block={b} pluginId={entry.plugin_id} sessionId={entry.session_id} />
+              ))}
+            </div>
+          </PanePressesContext.Provider>
         ) : (
           <>
             {title && <div className="font-semibold text-sm text-text-primary">{title}</div>}

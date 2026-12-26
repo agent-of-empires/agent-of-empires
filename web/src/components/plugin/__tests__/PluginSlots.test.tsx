@@ -362,16 +362,43 @@ describe("pane actions", () => {
     expect(document.activeElement!.getAttribute("tabindex")).toBe("-1");
   });
 
-  it.each(["row", "action"])("a %s whose link changes while its action is sent cannot send it twice", (kind) => {
+  it.each([
+    ["a row's link", { kind: "row", href: "https://example.com/1" }, { kind: "row", href: "https://example.com/2" }],
+    ["an action's link", { href: "https://example.com/1" }, { href: "https://example.com/2" }],
+    ["the way to say no params", { params: undefined }, { params: {} }],
+    ["null for no params", { params: null }, { params: {} }],
+  ])("a refresh that changes only %s while the action is sent does not let it be sent twice", (_, before, after) => {
     invokeMock.mockReturnValue(new Promise(() => {}));
-    const block = (pr: number) => ({ ...action(12), kind, href: `https://example.com/${pr}` });
-    const { rerender } = renderBlocks(block(1));
+    const { rerender } = renderBlocks({ ...action(12), ...before });
     fireEvent.click(screen.getByRole("button"));
-    rerender(<PluginPaneBody entry={pane({ blocks: [block(2)] })} />);
+    rerender(<PluginPaneBody entry={pane({ blocks: [{ ...action(12), ...after }] })} />);
     const button = screen.getByRole<HTMLButtonElement>("button");
     expect(button.disabled).toBe(true);
     fireEvent.click(button);
     expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("an action stays busy in its own session while another one is shown", async () => {
+    let answer!: (accepted: { baselineRevision: number }) => void;
+    invokeMock.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const show = (session_id: string) => <PluginPaneBody entry={{ ...pane({ blocks: [action(12)] }), session_id }} />;
+    const { rerender } = render(show("s1"));
+    const isDisabled = () => screen.getByRole<HTMLButtonElement>("button").disabled;
+    fireEvent.click(screen.getByRole("button"));
+
+    rerender(show("s2"));
+    expect(isDisabled()).toBe(false);
+    rerender(show("s1"));
+    expect(isDisabled()).toBe(true);
+
+    // The answer arrives in the other session; the plugin has yet to push.
+    rerender(show("s2"));
+    await act(async () => answer({ baselineRevision: 0 }));
+    rerender(show("s1"));
+    expect(isDisabled()).toBe(true);
+    revisionRef.current = 1;
+    rerender(show("s1"));
+    expect(isDisabled()).toBe(false);
   });
 
   it("a refresh keeps a folded section folded when a block above it goes and its title changes", () => {
