@@ -527,8 +527,9 @@ pub async fn collect_handler(
             if first {
                 tracing::info!(target: "auth.device_code", %ip, "new device signed in");
                 announce_login(&state, device);
-                state.login_manager.persist().await;
             }
+            // Each time: the first save may have failed, or still be on its way.
+            state.login_manager.persist().await;
             login_response(&state, &login)
         }
         Collect::Ended => ended(),
@@ -712,6 +713,11 @@ mod tests {
         assert!(codes.claim(&second.code, &OTHER, "", ip(), now).is_some());
     }
 
+    /// The logins as a Daemon that starts now finds them.
+    fn restarted(passphrase: Option<&str>) -> LoginManager {
+        LoginManager::with_persistence(passphrase, &crate::session::get_app_dir().unwrap())
+    }
+
     struct Dashboard {
         state: Arc<AppState>,
         app: axum::Router,
@@ -726,7 +732,7 @@ mod tests {
                 vec![origin.to_string()],
                 None,
                 |state| {
-                    state.login_manager = Arc::new(LoginManager::new(passphrase));
+                    state.login_manager = Arc::new(restarted(passphrase));
                     state.read_only = read_only;
                 },
             );
@@ -822,7 +828,7 @@ mod tests {
             .send("POST", &allow, ORIGIN, desktop, none.clone())
             .await;
         assert_eq!(status, StatusCode::OK);
-        // The first answer is lost, so the phone asks again.
+        // The first answer is lost, so the phone asks again. So is the first save.
         let mut logins = Vec::new();
         for _ in 0..2 {
             let (status, headers, _) = dash
@@ -831,7 +837,12 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             let cookie = headers["set-cookie"].to_str().unwrap();
             let login = cookie.strip_prefix("aoe_session=").unwrap();
-            logins.push(login.split(';').next().unwrap().to_string());
+            let login = login.split(';').next().unwrap();
+            let saved = restarted(Some("example passphrase"));
+            assert!(saved.session_live(login).await);
+            let file = crate::session::get_app_dir().unwrap();
+            std::fs::remove_file(file.join("login_sessions.toml")).unwrap();
+            logins.push(login.to_string());
         }
         let session = &logins[0];
         assert_eq!(session, &logins[1], "whichever answer comes last");
