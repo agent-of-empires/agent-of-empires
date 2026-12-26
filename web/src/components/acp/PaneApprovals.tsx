@@ -216,7 +216,11 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
                     : "sr-only"
               }
             >
-              {failed?.nonce === approval.nonce ? failed.message : retry ? "Answer recorded. Retry if the agent does not continue." : ""}
+              {failed?.nonce === approval.nonce
+                ? failed.message
+                : retry
+                  ? "Answer recorded. Retry if the agent does not continue."
+                  : ""}
             </p>
           </div>
         );

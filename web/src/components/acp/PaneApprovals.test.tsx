@@ -229,6 +229,36 @@ describe("PaneApprovals", () => {
     expect(container.firstChild).toBeNull();
   });
 
+  it("keeps focus off Allow when the same card is rerendered after its button was blurred", () => {
+    const { rerender } = render(
+      <PaneApprovals sessionId="s-1" approvals={[makeApproval({ nonce: "a", tool_name: "Prompt A" })]} />,
+    );
+
+    const allowA = screen.getByRole("button", { name: /Allow/ });
+    allowA.focus();
+    expect(document.activeElement).toBe(allowA);
+
+    // The row republishes the same nonce with a new title: the card element stays and
+    // keeps its focused button.
+    rerender(
+      <PaneApprovals sessionId="s-1" approvals={[makeApproval({ nonce: "a", tool_name: "Prompt B changed title" })]} />,
+    );
+    const allowB = screen.getByRole("button", { name: /Allow/ });
+    expect(screen.getByText("Prompt B changed title")).toBeTruthy();
+    expect(document.activeElement).toBe(allowB);
+
+    // The user moves focus off the card (to the body); the still-mounted button must
+    // not pull focus back on the next poll.
+    allowB.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    rerender(
+      <PaneApprovals sessionId="s-1" approvals={[makeApproval({ nonce: "a", tool_name: "Prompt C changed title" })]} />,
+    );
+    expect(screen.getByText("Prompt C changed title")).toBeTruthy();
+    expect(document.activeElement).not.toBe(screen.getByRole("button", { name: /Allow/ }));
+  });
+
   it("does not focus Allow after prompt swap when focus was lost to body", async () => {
     fetchMock.mockResolvedValue(jsonResponse(204));
     const { rerender } = render(
