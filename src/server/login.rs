@@ -239,8 +239,8 @@ impl LoginManager {
     }
 
     /// Signs in the browser that claimed `code`, once it is allowed. The code and the session change
-    /// under one lock, so neither knows of a login that the other does not. The caller announces and
-    /// persists a first one; nothing here awaits after the change, so a dropped request can't skip it.
+    /// under one lock, so neither knows of a login that the other does not. The caller announces a
+    /// first one and persists; nothing here awaits after the change, so a dropped request can't skip it.
     pub(super) async fn sign_in_device(
         &self,
         code: &str,
