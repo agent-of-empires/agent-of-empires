@@ -525,22 +525,34 @@ pub async fn collect_handler(
         )
             .into_response(),
         Collect::Allowed => {
-            let (login, response) = issue_named_session(&state, &binding, ip, &headers).await;
-            let manager = &state.login_manager;
-            let dropped = manager
-                .device_codes
-                .signed_in(&binding, &login, Instant::now());
-            if let Some(dropped) = &dropped {
-                manager.revoke_session(dropped).await;
-            }
-            if dropped == Some(login) {
-                return ended();
-            }
-            tracing::info!(target: "auth.device_code", %ip, "new device signed in");
-            response
+            // On its own task: a connection that drops midway would leave a login no code knows of.
+            tokio::spawn(async move { sign_in(&state, &binding, ip, &headers).await })
+                .await
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Collect::Ended => ended(),
     }
+}
+
+async fn sign_in(
+    state: &Arc<AppState>,
+    binding: &[u8],
+    ip: IpAddr,
+    headers: &HeaderMap,
+) -> Response {
+    let (login, response) = issue_named_session(state, binding, ip, headers).await;
+    let manager = &state.login_manager;
+    let dropped = manager
+        .device_codes
+        .signed_in(binding, &login, Instant::now());
+    if let Some(dropped) = &dropped {
+        manager.revoke_session(dropped).await;
+    }
+    if dropped == Some(login) {
+        return ended();
+    }
+    tracing::info!(target: "auth.device_code", %ip, "new device signed in");
+    response
 }
 
 fn ended() -> Response {
