@@ -3,11 +3,12 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DeviceSignIn } from "../DeviceSignIn";
-import { claimDeviceCode, collectDeviceSignIn } from "../../lib/api";
+import { claimDeviceCode, collectDeviceSignIn, logout } from "../../lib/api";
 
 vi.mock("../../lib/api", () => ({
   claimDeviceCode: vi.fn(),
   collectDeviceSignIn: vi.fn(),
+  logout: vi.fn(),
 }));
 
 const tick = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
@@ -58,5 +59,40 @@ it("stops when the other device refuses", async () => {
   screen.getByText("That code has ended");
   expect(document.activeElement).toBe(screen.getByRole("button", { name: "Back" }));
   await tick(5000);
+  expect(collectDeviceSignIn).toHaveBeenCalledOnce();
+});
+
+it("offers Back while the code is checked and while the Daemon can't be reached", async () => {
+  let claimed!: (value: { ok: true; number: number }) => void;
+  vi.mocked(claimDeviceCode).mockReturnValue(new Promise((resolve) => (claimed = resolve)));
+  vi.mocked(collectDeviceSignIn).mockResolvedValue({ ok: false, waiting: true });
+  render(<DeviceSignIn code="BCDFGHJK" onSuccess={() => {}} onCancel={() => {}} />);
+  screen.getByText(/Checking the code/);
+  screen.getByRole("button", { name: "Back" });
+  claimed({ ok: true, number: 47 });
+  await tick();
+  await tick(5000);
+  screen.getByText(/Waiting for Allow/);
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  screen.getByLabelText("Code");
+});
+
+it("goes back to an empty code field while waiting, and a late Allow signs nobody in", async () => {
+  const onSuccess = vi.fn();
+  let answer!: (value: { ok: boolean }) => void;
+  vi.mocked(collectDeviceSignIn).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  render(<DeviceSignIn code="BCDFGHJK" onSuccess={onSuccess} onCancel={() => {}} />);
+  await tick();
+  await tick(1500);
+  expect(collectDeviceSignIn).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  const field = screen.getByLabelText<HTMLInputElement>("Code");
+  expect(field.value).toBe("");
+  expect(document.activeElement).toBe(field);
+
+  answer({ ok: true });
+  await tick(5000);
+  expect(logout).toHaveBeenCalledOnce();
+  expect(onSuccess).not.toHaveBeenCalled();
   expect(collectDeviceSignIn).toHaveBeenCalledOnce();
 });

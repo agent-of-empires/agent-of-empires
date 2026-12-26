@@ -17,7 +17,7 @@ interface Props extends DockControls {
   renderBody: (id: string) => ReactNode;
   onActivate: (id: string) => void;
   onClose: (id: string) => void;
-  onMove: (id: string, dock: DockLocation) => void;
+  onMove?: (id: string, dock: DockLocation) => void;
 }
 
 /** Lays a dock's groups out along its split axis: the tall right column stacks groups top to bottom (flex column),

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{ConnectInfo, FromRequest, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, State};
+use axum::http::{header, request::Parts, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,9 @@ use crate::util::{now_ms, system_time_to_ms};
 
 /// Session lifetime (sliding window).
 pub(crate) const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The longest wait between two removals of expired sessions and page tickets.
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Step-up elevation window.
 const ELEVATION_LIFETIME: Duration = Duration::from_secs(15 * 60);
@@ -67,6 +70,54 @@ struct LoginSession {
     user_agent: String,
     /// Deadline value at the last time this session was persisted to disk.
     last_persisted_expires_at: Instant,
+    sockets: OpenSockets,
+}
+
+/// Stops the open sockets of a login when its session goes, however it is removed.
+#[derive(Default)]
+struct OpenSockets(Option<CancellationToken>);
+
+impl Drop for OpenSockets {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.0 {
+            stop.cancel();
+        }
+    }
+}
+
+/// When a WebSocket must close: the Daemon stops, or the login that opened it ends.
+pub struct SocketStop(pub CancellationToken);
+
+impl FromRequestParts<Arc<AppState>> for SocketStop {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let login = parts
+            .extensions
+            .get::<super::auth::AuthenticatedBrowserSession>();
+        Ok(Self(match login {
+            Some(login) => {
+                let manager = &state.login_manager;
+                manager.socket_stop(&login.0, &state.shutdown).await
+            }
+            None => state.shutdown.clone(),
+        }))
+    }
+}
+
+impl SocketStop {
+    /// Runs `connection` until this stop, checked before each poll of `connection`. A poll already
+    /// running when the stop comes can still send what it has ready.
+    pub async fn run<F: std::future::Future>(self, connection: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            _ = self.0.cancelled() => None,
+            output = connection => Some(output),
+        }
+    }
 }
 
 impl LoginSession {
@@ -82,6 +133,7 @@ impl LoginSession {
             created_ip: created_ip.to_string(),
             user_agent: user_agent.to_string(),
             last_persisted_expires_at: expires_at,
+            sockets: OpenSockets::default(),
         }
     }
 }
@@ -370,6 +422,26 @@ impl LoginManager {
             .is_some_and(|s| Instant::now() < s.expires_at)
     }
 
+    /// Cancelled with `shutdown` and when `session_id` ends, so at once if it already has.
+    async fn socket_stop(
+        &self,
+        session_id: &str,
+        shutdown: &CancellationToken,
+    ) -> CancellationToken {
+        match self.sessions.write().await.get_mut(session_id) {
+            Some(session) => session
+                .sockets
+                .0
+                .get_or_insert_with(|| shutdown.child_token())
+                .child_token(),
+            None => {
+                let ended = CancellationToken::new();
+                ended.cancel();
+                ended
+            }
+        }
+    }
+
     /// Mark a session as elevated (passphrase confirmed) for `ELEVATION_LIFETIME`.
     pub async fn elevate_session(&self, session_id: &str) -> bool {
         if session_id.is_empty() {
@@ -536,24 +608,23 @@ impl LoginManager {
         out
     }
 
-    /// Remove expired sessions. Called periodically.
-    pub async fn cleanup_expired(&self) {
-        let before;
-        let after;
-        {
+    /// Remove expired sessions. Returns when to call it again: a session ends on time, as its
+    /// open sockets do. So this does not wait for a save; loading the store drops expired ones.
+    pub async fn cleanup_expired(&self) -> Instant {
+        let next = {
             let mut sessions = self.sessions.write().await;
-            before = sessions.len();
             let now = Instant::now();
             sessions.retain(|_, s| now < s.expires_at);
-            after = sessions.len();
-        }
+            sessions
+                .values()
+                .map(|s| s.expires_at)
+                .fold(now + CLEANUP_INTERVAL, Instant::min)
+        };
         self.page_tickets
             .write()
             .await
             .retain(|_, t| Instant::now() < t.expires_at);
-        if after != before {
-            self.persist().await;
-        }
+        next
     }
 
     /// Persist the current sessions to disk when persistence is enabled.
@@ -575,17 +646,16 @@ impl LoginManager {
         .unwrap_or(false)
     }
 
-    /// Spawn periodic cleanup (piggybacks on the rate limiter's interval).
+    /// Spawn periodic cleanup.
     /// Exits cleanly on shutdown so `aoe serve --stop` drains within one
     /// tick instead of waiting for the 5 s force exit safety net.
     pub fn spawn_cleanup_task(self: &Arc<Self>, shutdown: CancellationToken) {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                let next = manager.cleanup_expired().await;
                 tokio::select! {
-                    _ = interval.tick() => manager.cleanup_expired().await,
+                    _ = tokio::time::sleep_until(next.into()) => {}
                     _ = shutdown.cancelled() => break,
                 }
             }
@@ -793,6 +863,7 @@ fn load_sessions(path: &Path, passphrase: &str) -> anyhow::Result<HashMap<String
                 created_ip: ps.created_ip,
                 user_agent: ps.user_agent,
                 last_persisted_expires_at: expires_at,
+                sockets: OpenSockets::default(),
             },
         );
     }
@@ -1135,9 +1206,9 @@ pub async fn logout_handler(
 ) -> axum::response::Response {
     let mut push_cleanup_failed = false;
     if let Some(session_id) = extract_login_session(&request) {
+        state.login_manager.invalidate_session(&session_id).await;
         {
             let _gate = state.push_login_gate.lock().await;
-            state.login_manager.invalidate_session(&session_id).await;
             if let Err(error) =
                 drop_push_subscriptions(&state, std::slice::from_ref(&session_id)).await
             {
@@ -1221,11 +1292,10 @@ async fn drop_push_subscriptions(state: &AppState, sessions: &[String]) -> anyho
 
 /// POST /api/login/logout-all
 pub async fn logout_all_handler(State(state): State<Arc<AppState>>) -> axum::response::Response {
-    let (cleared, push_cleanup) = {
+    let cleared = state.login_manager.logout_all().await;
+    let push_cleanup = {
         let _gate = state.push_login_gate.lock().await;
-        let cleared = state.login_manager.logout_all().await;
-        let cleanup = drop_push_subscriptions(&state, &cleared).await;
-        (cleared, cleanup)
+        drop_push_subscriptions(&state, &cleared).await
     };
     let count = cleared.len();
     tracing::info!(target: "auth.passphrase", count, "signed out all devices");
@@ -1264,15 +1334,12 @@ pub async fn revoke_session_handler(
     request: axum::extract::Request,
 ) -> axum::response::Response {
     let is_self = extract_login_session(&request).as_deref() == Some(id.as_str());
-    let (revoked, push_cleanup) = {
+    let revoked = state.login_manager.revoke_session(&id).await;
+    let push_cleanup = if revoked {
         let _gate = state.push_login_gate.lock().await;
-        let revoked = state.login_manager.revoke_session(&id).await;
-        let cleanup = if revoked {
-            drop_push_subscriptions(&state, std::slice::from_ref(&id)).await
-        } else {
-            Ok(0)
-        };
-        (revoked, cleanup)
+        drop_push_subscriptions(&state, std::slice::from_ref(&id)).await
+    } else {
+        Ok(0)
     };
     tracing::info!(target: "auth.passphrase", revoked, is_self, "revoked device session");
     let push_cleanup_failed = match push_cleanup {
@@ -1703,6 +1770,31 @@ mod tests {
         assert_eq!(left, [false, false], "logout-all");
     }
 
+    /// A subscription holds the gate while it is saved, which must not keep a login's sockets open.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_revoke_ends_the_login_before_it_waits_for_the_push_gate() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = login_state();
+        let id = session(&state.login_manager, &binding(1)).await;
+        let saving = state.push_login_gate.lock().await;
+        let request = axum::extract::Request::new(axum::body::Body::empty());
+        let path = axum::extract::Path(id.clone());
+        let revoke = revoke_session_handler(State(state.clone()), path, request);
+        tokio::pin!(revoke);
+        let ended = async {
+            while state.login_manager.session_live(&id).await {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = &mut revoke => panic!("the revoke did not wait for the gate"),
+            ended = tokio::time::timeout(Duration::from_secs(10), ended) => ended.unwrap(),
+        }
+        drop(saving);
+        revoke.await;
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn sign_out_drops_persisted_subscriptions_even_with_push_disabled() {
@@ -1844,13 +1936,27 @@ mod tests {
         );
 
         let id = session(&mgr, &secret).await;
-        {
-            let mut sessions = mgr.sessions.write().await;
-            sessions.get_mut(&id).expect("session").expires_at =
-                Instant::now() - Duration::from_secs(1);
+        let stop = mgr.socket_stop(&id, &CancellationToken::new()).await;
+        let idle = Instant::now() + CLEANUP_INTERVAL;
+        assert!(mgr.cleanup_expired().await >= idle);
+        let left = Duration::from_secs(5);
+        for (expires_at, live) in [
+            (Instant::now() + left, true),
+            (Instant::now() - left, false),
+        ] {
+            mgr.sessions
+                .write()
+                .await
+                .get_mut(&id)
+                .expect("session")
+                .expires_at = expires_at;
+            // The next sweep comes no later than the session's end.
+            assert_eq!(mgr.cleanup_expired().await <= expires_at, live);
+            assert_eq!(mgr.sessions.read().await.contains_key(&id), live);
+            assert_eq!(stop.is_cancelled(), !live);
         }
-        mgr.cleanup_expired().await;
-        assert!(!mgr.sessions.read().await.contains_key(&id));
+        let late = mgr.socket_stop(&id, &CancellationToken::new()).await;
+        assert!(late.is_cancelled(), "a login gone before the upgrade");
     }
 
     const PEER_IP: [u8; 4] = [127, 0, 0, 1];
@@ -2144,8 +2250,16 @@ mod tests {
         let id = {
             let mgr = LoginManager::with_persistence(Some("pass"), dir.path());
             let id = session(&mgr, &secret).await;
+            let (codes, phone, now) = (&mgr.device_codes, binding(0xE6), Instant::now());
+            let ip = IpAddr::from([203, 0, 113, 7]);
+            let new = mgr.start_device_code(Some(&id)).await.unwrap();
+            codes.claim(&new.code, &phone, "", ip, now).unwrap();
+            assert!(codes.allow(&new.id, Some(&id), now));
+
             assert_eq!(mgr.logout_all().await, vec![id.clone()]);
             assert!(!mgr.validate_session(&id, &secret).await);
+            let late = mgr.sign_in_device(&new.code, &phone, ip, "").await;
+            assert_eq!(late, Collect::Ended, "an allowed code signs nobody in");
             id
         };
 

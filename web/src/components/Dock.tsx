@@ -50,7 +50,8 @@ interface Props extends DockControls {
   renderBody: (id: string) => ReactNode;
   onActivate: (id: string) => void;
   onClose: (id: string) => void;
-  onMove: (id: string, dock: DockLocation) => void;
+  /** Omitted where no other dock shows. */
+  onMove?: (id: string, dock: DockLocation) => void;
 }
 
 const btn =
@@ -355,14 +356,16 @@ export function Dock({
         </div>
         <div className="flex items-center ml-auto px-1 gap-0.5 shrink-0">
           {tabActions?.(activeId)}
-          <button
-            onClick={() => onMove(activeId, target)}
-            className={btn}
-            title={`Move ${activeName} to ${target} dock`}
-            aria-label={`Move ${activeName} to ${target} dock`}
-          >
-            <MoveIcon className="size-3.5" aria-hidden />
-          </button>
+          {onMove && (
+            <button
+              onClick={() => onMove(activeId, target)}
+              className={btn}
+              title={`Move ${activeName} to ${target} dock`}
+              aria-label={`Move ${activeName} to ${target} dock`}
+            >
+              <MoveIcon className="size-3.5" aria-hidden />
+            </button>
+          )}
           {showMaximize && (
             <button
               type="button"
