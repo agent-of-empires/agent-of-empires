@@ -461,9 +461,15 @@ async fn recover_after_lag(state: &Arc<AppState>, skipped: u64) {
         recover_missed_retry_assignment(state, &id).await;
     }
     // Any identity change may be among the skipped frames, so every row is matched again.
-    for row in state.instances.write().await.iter_mut() {
+    let mut rows = state.instances.write().await;
+    state
+        .unstored_session_changes
+        .lags
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    for row in rows.iter_mut() {
         row.acp_log_matched = false;
     }
+    drop(rows);
     reassert_held_waiting(state).await;
     if recovered > 0 {
         tracing::info!(
@@ -1166,10 +1172,13 @@ fn apply_kept_changes(row: &mut Instance, changes: &[KeptChange], replayed: &Rep
     };
     let id = row.id.clone();
     let from = if moved_on { replayed.count } else { landed };
-    for (at, (seq, change)) in changes.iter().enumerate().skip(from) {
+    for (seq, change) in &changes[from..] {
+        // The listener observed it after the row recorded a newer change from the event log.
+        if row.acp_change_seq > Some(*seq) {
+            continue;
+        }
         // Only the fork's own launch logs an assignment for a row still waiting for one.
-        let forked = at < replayed.count
-            && row.fork_pending.is_some()
+        let forked = row.fork_pending.is_some()
             && row.acp_session_id.is_none()
             && matches!(row.resume_intent, crate::session::ResumeIntent::Default);
         apply_acp_session_change(row, &id, Some(change), forked, forked);
@@ -1190,6 +1199,8 @@ pub(crate) struct UnstoredSessionChanges {
     unreadable: std::sync::atomic::AtomicBool,
     /// The unreadable journal could not be moved aside, so it is never overwritten.
     unreadable_in_place: bool,
+    /// Counts listener lags, so a log read that began before one does not mark its row matched.
+    lags: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1299,6 +1310,7 @@ impl UnstoredSessionChanges {
             journal: std::sync::Mutex::new(journal),
             unreadable: unreadable.into(),
             unreadable_in_place: in_place,
+            lags: Default::default(),
         }
     }
 
@@ -1375,8 +1387,16 @@ async fn keep_logged_changes(state: &Arc<AppState>, id: &str) -> anyhow::Result<
     };
     let owner = state.clone();
     tokio::task::spawn_blocking(move || {
+        let lags = || {
+            let lags = &owner.unstored_session_changes.lags;
+            lags.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let before = lags();
         keep_logged_changes_of(&owner, &row)?;
         let mut rows = owner.instances.blocking_write();
+        if lags() != before {
+            return Ok(());
+        }
         // A reload may have replaced the row since; that one is still unmatched.
         if let Some(current) = rows
             .iter_mut()
@@ -1393,36 +1413,44 @@ fn keep_logged_changes_of(state: &AppState, row: &Instance) -> anyhow::Result<()
     let store = &state.acp_event_store;
     let unstored = &state.unstored_session_changes;
     let saved = row.acp_change_seq;
-    let last = match unstored
+    let kept = unstored
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&row.id)
-    {
-        None => None,
-        // This Daemon observed a change, which supersedes what was logged before it.
-        Some(entry) if entry.assignment.is_some() || entry.replayed < entry.changes.len() => {
-            return Ok(());
-        }
-        Some(entry) => entry.changes.last().map(|(seq, _)| {
+        .and_then(|entry| {
             let held = conversation_after(&entry.changes, &entry.prior);
-            (*seq, row.fork_pending.is_some() && held.is_none())
-        }),
-    };
+            let forking =
+                row.fork_pending.is_some() && held.is_none() && entry.assignment.is_none();
+            let live = entry.assignment.is_some() || entry.replayed < entry.changes.len();
+            Some((entry.newest()?, forking, live))
+        });
     // A row that recorded the journal's last change or a later one is matched to the log.
-    let journaled = last.filter(|(last, _)| saved < Some(*last));
-    let changes = match (journaled, saved) {
-        (Some((last, forking)), _) => logged_changes(store, &row.id, last, forking)?,
+    let behind = kept.filter(|(last, _, live)| *live || saved < Some(*last));
+    let changes = match (behind, saved) {
+        (Some((last, forking, _)), _) => logged_changes(store, &row.id, last, forking)?,
         (None, Some(saved)) => owed_changes(store, row, saved)?,
         (None, None) => Vec::new(),
     };
     {
         let mut kept = unstored.lock().unwrap_or_else(|e| e.into_inner());
-        if journaled.is_some() {
+        if let Some((newest, _, live)) = behind {
             let entry = kept
                 .get_mut(&row.id)
-                .context("the session's kept changes landed meanwhile")?;
-            entry.changes.extend(changes);
-            entry.replayed = entry.changes.len();
+                .filter(|entry| entry.newest() == Some(newest))
+                .context("the session's kept changes moved on meanwhile")?;
+            if !changes.is_empty() {
+                // The logged changes follow the queued assignment, so it is no longer the last.
+                if let Some((frame, id, _)) = entry.assignment.take() {
+                    if frame.seq == newest {
+                        let assigned = AcpSessionChange::Assigned(id);
+                        entry.changes.push((frame.seq, assigned));
+                    }
+                }
+                entry.changes.extend(changes);
+            }
+            if !live {
+                entry.replayed = entry.changes.len();
+            }
         } else {
             kept.remove(&row.id);
             if !changes.is_empty() {
@@ -1549,6 +1577,13 @@ pub(crate) struct UnstoredSessionChange {
 }
 
 impl UnstoredSessionChange {
+    /// The seq of the newest change or assignment. An observed one can follow a newer one that
+    /// came from the event log.
+    fn newest(&self) -> Option<u64> {
+        let queued = self.assignment.as_ref().map(|(frame, ..)| frame.seq);
+        self.changes.iter().map(|(seq, _)| *seq).chain(queued).max()
+    }
+
     /// Whether the assignment observed at `seq` is all that is left.
     fn awaits_only(&self, seq: u64) -> bool {
         self.changes.is_empty()
@@ -1830,8 +1865,7 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
                         profile = %entry.profile, generation = entry.generation,
                         "dropping identity changes kept for a launch the row no longer holds");
                     let entry = kept.remove(&id).expect("found above");
-                    let queued = entry.assignment.map(|(frame, ..)| frame.seq);
-                    let last = queued.or(entry.changes.last().map(|(seq, _)| *seq));
+                    let last = entry.newest();
                     // An empty row records the drop, or a restart takes them from the event log.
                     let empty = instances.iter().find(|row| {
                         row.id == id && row.is_structured() && row.acp_session_id.is_none()
@@ -2491,9 +2525,13 @@ async fn save_assignment(
                         Status::Idle
                     });
                 }
-                apply_acp_session_change(row, &id, Some(&change), correlated, true);
-                row.acp_change_seq = Some(assignment_seq);
-                if correlated {
+                // The row may hold a newer change from the event log.
+                let newest = row.acp_change_seq <= Some(assignment_seq);
+                if newest {
+                    apply_acp_session_change(row, &id, Some(&change), correlated, true);
+                    row.acp_change_seq = Some(assignment_seq);
+                }
+                if correlated && newest {
                     row.attest_launch_default_store(observed.as_ref());
                     if let AcpSessionChange::Assigned(assigned) = &change {
                         row.record_observed_acp_store(assigned, observed.as_ref());
@@ -5584,6 +5622,81 @@ mod tests {
                 crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
             assert!(launch.await.is_ok(), "{case}");
             let disk = test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(disk[0].acp_session_id.as_deref(), expected, "{case}");
+            assert!(disk[0].fork_pending.is_none(), "{case}");
+        }
+    }
+
+    /// What a lagged listener skipped lands after the change or assignment kept before it, and
+    /// an assignment observed late does not land over it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn changes_skipped_by_a_lag_follow_what_was_kept_before_it() {
+        for (kept, reassigned) in [
+            ("assignment", false),
+            ("assignment", true),
+            ("dropped", true),
+            ("late assignment", false),
+            ("late clear", true),
+        ] {
+            let case = format!("{kept} {reassigned}");
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (state, id, epoch) = refused_clear_behind_a_worker().await;
+            let frame = assigned(&id, 4, "new", epoch);
+            let store = &state.acp_event_store;
+            store.record(&id, 4, &frame.event).unwrap();
+            let observe = || persist_assigned_observation(&state, &frame, "new".into(), false);
+            if kept == "assignment" {
+                observe().await;
+            }
+            if kept == "dropped" {
+                // A fork that waits for its first assignment behind a dropped one.
+                {
+                    let mut entries = state.unstored_session_changes.lock().unwrap();
+                    let entry = entries.get_mut(&id).unwrap();
+                    entry.changes = vec![(4, AcpSessionChange::Dropped)];
+                    entry.prior = None;
+                }
+                let fork = |row: &mut Instance| {
+                    row.acp_session_id = None;
+                    row.fork_pending = Some("parent".into());
+                };
+                fork(&mut state.instances.write().await[0]);
+                let storage = crate::session::Storage::new_unwatched("default").unwrap();
+                storage
+                    .update(|rows, _| {
+                        fork(&mut rows[0]);
+                        Ok(())
+                    })
+                    .unwrap();
+            } else {
+                let cleared = crate::acp::Event::SessionCleared;
+                store.record(&id, 6, &cleared).unwrap();
+            }
+            if reassigned {
+                let next = assigned(&id, 7, "next", epoch);
+                store.record(&id, 7, &next.event).unwrap();
+            }
+            recover_after_lag(&state, 1).await;
+            if kept == "late assignment" {
+                observe().await;
+            }
+            if kept == "late clear" {
+                retry_unstored_session_changes(&state).await;
+                let generation = state.instances.read().await[0].lifecycle_generation;
+                let (owner, id) = (state.clone(), id.clone());
+                let refused = tokio::task::spawn_blocking(move || {
+                    let cleared = Some((6, AcpSessionChange::Cleared));
+                    persist_or_keep(&owner, "default".into(), &id, generation, cleared, None)
+                });
+                assert!(refused.await.unwrap().is_err());
+            }
+            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+            let launch =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
+            assert!(launch.await.is_ok(), "{case}");
+            let disk = test_support::load_instances_from_disk_for_test("default");
+            let expected = reassigned.then_some("next");
             assert_eq!(disk[0].acp_session_id.as_deref(), expected, "{case}");
             assert!(disk[0].fork_pending.is_none(), "{case}");
         }
