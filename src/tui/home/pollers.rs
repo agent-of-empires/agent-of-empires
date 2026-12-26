@@ -50,6 +50,25 @@ impl HomeView {
         }
     }
 
+    /// Asks the Daemon once, when the first runtime snapshot shows it answers. True when a
+    /// notice arrived.
+    pub fn poll_agent_plugin_notices(&mut self) -> bool {
+        if !self.agent_plugin_notices_requested && self.session_feed.latest_snapshot().is_some() {
+            self.agent_plugin_notices_requested = true;
+            self.agent_plugin_notices_rx = crate::tui::agent_plugin_notices::fetch();
+        }
+        let Some(rx) = self.agent_plugin_notices_rx.as_mut() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
+            Ok(notices) => self.agent_plugin_notices = notices,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+        }
+        self.agent_plugin_notices_rx = None;
+        !self.agent_plugin_notices.is_empty()
+    }
+
     /// Drains the suggestions worker. True when state changed.
     pub fn apply_suggestions_results(&mut self) -> bool {
         self.suggestions_feed

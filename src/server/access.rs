@@ -450,6 +450,7 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     // Per-device UI preferences / client log.
     ("PATCH", "/api/app-state/web-ui-state"),
     ("POST", "/api/app-state/dismiss-update"),
+    ("POST", "/api/app-state/dismiss-agent-plugin-notice"),
     ("POST", "/api/app-state/tip-seen"),
     ("POST", "/api/app-state/volume-ignores-globs-acknowledged"),
     ("POST", "/api/tips/show"),
@@ -1893,6 +1894,7 @@ mod tests {
     /// request is `NotElevated`.
     const ELEVATION_ROUTES: &[(&str, &str, Elevation, &str)] = &[
         ("POST", "/api/acp/quickstart", Elevation::NotElevated, "{}"),
+        ("POST", "/api/app-state/dismiss-agent-plugin-notice", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/dismiss-update", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/tip-seen", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/volume-ignores-globs-acknowledged", Elevation::NotElevated, "{}"),

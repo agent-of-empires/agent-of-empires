@@ -1,5 +1,6 @@
 //! Terminal user interface.
 
+mod agent_plugin_notices;
 mod app;
 mod approval_poller;
 mod boot_spinner;

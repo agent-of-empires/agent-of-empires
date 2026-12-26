@@ -1172,6 +1172,13 @@
       "components": ["web/src/components/settings/SettingsHeader.tsx"]
     },
     {
+      "id": "app-shell.agent-plugin-banner",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/__tests__/AgentPluginBanner.test.tsx"],
+      "components": ["web/src/components/AgentPluginBanner.tsx"]
+    },
+    {
       "id": "settings.telemetry-consent",
       "kind": "vitest",
       "risk": "medium",

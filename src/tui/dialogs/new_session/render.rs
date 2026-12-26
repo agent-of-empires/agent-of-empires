@@ -255,7 +255,21 @@ impl NewSessionDialog {
         if fields.profile != super::FieldIndices::ABSENT {
             constraints.push(Constraint::Length(profile_field_height));
         }
-        constraints.extend([Constraint::Length(1); 2]);
+        constraints.push(Constraint::Length(1));
+        // A profile's custom agent of the same name is available, so it needs no plugin.
+        let missing: Vec<Line> = self
+            .missing_plugin_agents
+            .iter()
+            .filter(|offer| !self.available_tools.contains(&offer.agent))
+            .map(|offer| {
+                Line::styled(
+                    format!("  {}: needs {}", offer.agent, offer.install_command),
+                    Style::default().fg(theme.dimmed),
+                )
+            })
+            .collect();
+        constraints.push(Constraint::Length(missing.len() as u16));
+        constraints.push(Constraint::Length(1));
         for (field, height) in [
             (fields.issue_text, 1),
             (fields.more, 1),
@@ -413,6 +427,9 @@ impl NewSessionDialog {
         if has_tool_selection {
             self.focusable_rects.push((fields.tool, area));
         }
+        ci += 1;
+
+        frame.render_widget(Paragraph::new(missing), chunks[ci]);
         ci += 1;
 
         let area = chunks[ci];

@@ -922,6 +922,10 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_image_digest: Option<String>,
 
+    /// Ids of the plugins whose "agent support is moving to a plugin" notice was dismissed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_agent_plugin_notices: Vec<String>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_list_width: Option<u16>,
 

@@ -163,27 +163,21 @@ fn unavailable_agent_infos<'a>(
     listed: impl IntoIterator<Item = &'a str>,
 ) -> Vec<AgentInfo> {
     let listed: std::collections::HashSet<&str> = listed.into_iter().collect();
-    featured
-        .provided_agents()
-        .filter(|tool| !listed.contains(tool))
-        .filter_map(|tool| {
-            let availability =
-                crate::plugin::agent_integration::agent_availability(registry, featured, tool);
-            let (
-                Some(install_hint),
-                crate::plugin::agent_integration::AgentAvailability::Unavailable {
-                    plugin_id, ..
-                },
-            ) = (availability.install_hint(), availability)
-            else {
-                return None;
-            };
-            Some(AgentInfo {
+    crate::plugin::agent_integration::missing_plugin_agents(registry, featured)
+        .into_iter()
+        .filter(|offer| !listed.contains(offer.agent.as_str()))
+        .map(|offer| {
+            let crate::plugin::agent_integration::AgentPluginOffer {
+                plugin_id,
+                agent: tool,
+                install_command: install_hint,
+            } = offer;
+            AgentInfo {
                 kind: "plugin".to_string(),
-                name: tool.to_string(),
-                display_name: tool.to_string(),
+                name: tool.clone(),
+                display_name: tool.clone(),
                 icon: None,
-                binary: tool.to_string(),
+                binary: tool,
                 host_only: false,
                 always_yolo: false,
                 acp_always_yolo: false,
@@ -204,7 +198,7 @@ fn unavailable_agent_infos<'a>(
                     install_hint,
                 }),
                 default: false,
-            })
+            }
         })
         .collect()
 }
@@ -1853,6 +1847,103 @@ pub async fn set_show_tips(
         }
         Err(e) => {
             tracing::error!(target: "http.api.system", "Setting show_tips panicked: {}", e);
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "Internal server error",
+            )
+        }
+    }
+}
+
+/// Plugins that would take over a bundled agent some session uses, minus those the user
+/// dismissed. An unreadable state file offers nothing: a dismissal may be in it.
+pub async fn get_agent_plugin_notices(
+    State(state): State<Arc<AppState>>,
+) -> Json<Vec<crate::plugin::agent_integration::AgentPluginOffer>> {
+    let used: std::collections::BTreeSet<String> = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter(|instance| instance.trashed_at.is_none())
+        .map(|instance| instance.tool.clone())
+        .collect();
+    let offers = tokio::task::spawn_blocking(move || {
+        let dismissed =
+            crate::session::config::AppStateConfig::load()?.dismissed_agent_plugin_notices;
+        let mut offers = crate::plugin::agent_integration::fallback_plugin_offers(
+            &crate::plugin::registry(),
+            &crate::plugin::featured::FeaturedIndex::load()?,
+            used.iter().map(String::as_str),
+        );
+        offers.retain(|offer| !dismissed.contains(&offer.plugin_id));
+        Ok::<_, anyhow::Error>(offers)
+    })
+    .await;
+    match offers {
+        Ok(Ok(offers)) => Json(offers),
+        Ok(Err(error)) => {
+            tracing::warn!(target: "http.api.system", %error, "could not read the agent plugin notices");
+            Json(Vec::new())
+        }
+        Err(error) => {
+            tracing::error!(target: "http.api.system", %error, "agent plugin notices task failed");
+            Json(Vec::new())
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct DismissAgentPluginNoticeBody {
+    pub plugin_id: String,
+}
+
+/// Keeps one plugin's notice dismissed on every Client. Like [`dismiss_update`], exempt from
+/// the elevation wall and blocked by `read_only`. Only a featured plugin has a notice.
+pub async fn dismiss_agent_plugin_notice(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<DismissAgentPluginNoticeBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    let Json(DismissAgentPluginNoticeBody { plugin_id }) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        if crate::plugin::featured::FeaturedIndex::load()?
+            .get(&plugin_id)
+            .is_none()
+        {
+            return Ok(false);
+        }
+        crate::session::update_app_state(|state| {
+            if !state.dismissed_agent_plugin_notices.contains(&plugin_id) {
+                state.dismissed_agent_plugin_notices.push(plugin_id);
+            }
+        })?;
+        Ok::<_, anyhow::Error>(true)
+    })
+    .await;
+    match result {
+        Ok(Ok(true)) => Json(serde_json::json!({"ok": true})).into_response(),
+        Ok(Ok(false)) => api_error(
+            StatusCode::BAD_REQUEST,
+            "unknown_plugin",
+            "No featured plugin has that id",
+        ),
+        Ok(Err(e)) => {
+            tracing::warn!(target: "http.api.system", "Dismissing an agent plugin notice failed: {}", e);
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "save_failed",
+                "Failed to persist dismissal",
+            )
+        }
+        Err(e) => {
+            tracing::error!(target: "http.api.system", "Dismissing an agent plugin notice panicked: {}", e);
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
@@ -4773,6 +4864,46 @@ mod tests {
         assert_eq!(defaults.len(), 1);
         assert_eq!(defaults[0].name, "wrapper");
         assert!(defaults[0].unavailable.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_plugin_notice_shows_for_a_used_fallback_until_dismissed() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("featured.toml");
+        std::fs::write(
+            &index,
+            "[plugins.\"acme.zz\"]\nsource = \"gh:acme/zz\"\nversions = { \"1.0.0\" = \"sha256:x\" }\nprovides_agents = [\"claude\"]\n",
+        )
+        .unwrap();
+        let _featured =
+            crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let ids = || async {
+            let Json(offers) = get_agent_plugin_notices(State(state.clone())).await;
+            offers.into_iter().map(|o| o.plugin_id).collect::<Vec<_>>()
+        };
+        assert!(ids().await.is_empty(), "no session uses the agent");
+
+        let mut session = crate::session::Instance::new("s", "/tmp/s");
+        session.tool = "claude".into();
+        state.instances.write().await.push(session);
+        assert_eq!(ids().await, ["acme.zz"]);
+
+        for (plugin_id, status) in [
+            ("acme.other", StatusCode::BAD_REQUEST),
+            ("acme.zz", StatusCode::OK),
+        ] {
+            let body = Json(DismissAgentPluginNoticeBody {
+                plugin_id: plugin_id.into(),
+            });
+            let response = dismiss_agent_plugin_notice(State(state.clone()), Ok(body))
+                .await
+                .into_response();
+            assert_eq!(response.status(), status, "{plugin_id}");
+        }
+        assert!(ids().await.is_empty(), "dismissed");
     }
 
     #[tokio::test]

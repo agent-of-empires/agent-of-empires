@@ -814,7 +814,7 @@ impl AgentAvailability {
     pub fn install_hint(&self) -> Option<String> {
         match self {
             Self::Available => None,
-            Self::Unavailable { source, .. } => Some(format!("aoe plugin install {source}")),
+            Self::Unavailable { source, .. } => Some(install_command(source)),
         }
     }
 }
@@ -849,6 +849,72 @@ pub fn agent_availability(
         }
         _ => AgentAvailability::Available,
     }
+}
+
+/// An agent whose featured plugin is not installed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentPluginOffer {
+    pub plugin_id: String,
+    /// The agent as copy names it.
+    pub agent: String,
+    pub install_command: String,
+}
+
+/// The featured agents nothing on this machine provides, each with the plugin that would.
+pub fn missing_plugin_agents(
+    registry: &super::PluginRegistry,
+    featured: &super::featured::FeaturedIndex,
+) -> Vec<AgentPluginOffer> {
+    featured
+        .provided_agents()
+        .filter_map(|tool| {
+            let availability = agent_availability(registry, featured, tool);
+            let install_command = availability.install_hint()?;
+            let AgentAvailability::Unavailable { plugin_id, .. } = availability else {
+                return None;
+            };
+            Some(AgentPluginOffer {
+                plugin_id,
+                agent: tool.to_owned(),
+                install_command,
+            })
+        })
+        .collect()
+}
+
+/// The pinned plugins that would take over a bundled fallback in `used` and are not
+/// installed, one offer per plugin. A disabled plugin is installed.
+pub fn fallback_plugin_offers<'a>(
+    registry: &super::PluginRegistry,
+    featured: &super::featured::FeaturedIndex,
+    used: impl IntoIterator<Item = &'a str>,
+) -> Vec<AgentPluginOffer> {
+    let mut offers: Vec<AgentPluginOffer> = Vec::new();
+    for tool in used {
+        let Some(fallback) = super::bundled_agents::definition(tool) else {
+            continue;
+        };
+        let Some((plugin_id, entry)) = featured.provider_of_agent(tool) else {
+            continue;
+        };
+        if entry.versions.is_empty()
+            || offers.iter().any(|offer| offer.plugin_id == plugin_id)
+            || registry.get(plugin_id).is_some()
+            || installed_on_disk(plugin_id)
+        {
+            continue;
+        }
+        offers.push(AgentPluginOffer {
+            plugin_id: plugin_id.to_owned(),
+            agent: fallback.display_name.to_owned(),
+            install_command: install_command(&entry.source),
+        });
+    }
+    offers
+}
+
+fn install_command(source: &str) -> String {
+    format!("aoe plugin install {source}")
 }
 
 /// Why an installed plugin that declares `tool` does not offer it: it is
@@ -5979,6 +6045,35 @@ switches = ["--verbose", "--session"]
         std::fs::write(dir.join("aoe-plugin.toml"), "").unwrap();
         let skipped = agent_availability(&test_registry(&[]), &featured, "xagent");
         assert_eq!(skipped, AgentAvailability::Available);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_used_fallback_offers_its_pinned_plugin_until_it_is_installed() {
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let index = |versions: &str| {
+            super::super::featured::FeaturedIndex::from_toml_str(&format!(
+                "[plugins.\"acme.x\"]\nsource = \"gh:acme/x\"\nversions = {versions}\nprovides_agents = [\"omp\", \"claude\", \"xagent\"]\n"
+            ))
+            .unwrap()
+        };
+        let pinned = index("{ \"1.0.0\" = \"sha256:x\" }");
+        let installed = bundled_manifest("acme.x", 28, "xagent", "launch command");
+        let cases = [
+            (&pinned, vec![], vec!["claude"], vec!["Claude Code"]),
+            // One plugin is offered once, whichever of its agents run.
+            (&pinned, vec![], vec!["claude", "omp"], vec!["Claude Code"]),
+            (&pinned, vec![], vec!["xagent", "codex"], vec![]),
+            (&index("{}"), vec![], vec!["claude"], vec![]),
+            (&pinned, vec![(installed, false)], vec!["claude"], vec![]),
+        ];
+        for (featured, plugins, used, expected) in cases {
+            let offers =
+                fallback_plugin_offers(&test_registry(&plugins), featured, used.iter().copied());
+            let agents: Vec<_> = offers.iter().map(|offer| offer.agent.as_str()).collect();
+            assert_eq!(agents, expected, "{used:?}");
+        }
     }
 
     /// One predicate gates takeover for the catalog, declaration lookup, the

@@ -1538,6 +1538,7 @@ impl App {
 
             needs_full_refresh |= self.home.apply_restart_results();
             needs_full_refresh |= self.home.apply_suggestions_results();
+            needs_full_refresh |= self.home.poll_agent_plugin_notices();
 
             needs_full_refresh |= self.home.poll_store_move();
 

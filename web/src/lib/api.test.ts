@@ -224,6 +224,11 @@ const requestCases: RequestCase[] = [
     () => api.dismissUpdate("1.2.3"),
     { body: { version: "1.2.3" }, result: true },
   ],
+  [
+    "POST /api/app-state/dismiss-agent-plugin-notice",
+    () => api.dismissAgentPluginNotice("acme.x"),
+    { body: { plugin_id: "acme.x" }, result: true },
+  ],
   ["GET /api/git/branches?path=%2Frepo", () => api.fetchBranches("/repo")],
   ["GET /api/git/branches?path=%2Frepo&include_remote=true", () => api.fetchBranches("/repo", true)],
   ["GET /api/git/worktrees?path=%2Frepo", () => api.fetchWorktrees("/repo")],

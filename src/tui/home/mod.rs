@@ -479,6 +479,12 @@ pub struct HomeView {
     pub(super) telemetry_ask_targets: Vec<(bool, Rect)>,
     /// Pending setting notices the schema can describe, oldest first; the first one shows.
     pub(super) setting_notices: Vec<crate::session::config::SettingNotice>,
+    /// Agent plugins to offer; the first one shows once no setting notice is left.
+    pub(super) agent_plugin_notices: Vec<crate::plugin::agent_integration::AgentPluginOffer>,
+    pub(super) agent_plugin_notices_rx: Option<
+        tokio::sync::oneshot::Receiver<Vec<crate::plugin::agent_integration::AgentPluginOffer>>,
+    >,
+    pub(super) agent_plugin_notices_requested: bool,
     /// Click target of `dismiss` on that line while it is drawn.
     pub(super) setting_notice_dismiss: Option<Rect>,
     pub(super) tips_dialog: Option<super::dialogs::TipsDialog>,

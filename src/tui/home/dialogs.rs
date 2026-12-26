@@ -55,14 +55,25 @@ impl HomeView {
     }
 
     pub(super) fn current_setting_notice_text(&self) -> Option<String> {
-        setting_notice_text(self.setting_notices.first()?)
+        if let Some(notice) = self.setting_notices.first() {
+            return setting_notice_text(notice);
+        }
+        let offer = self.agent_plugin_notices.first()?;
+        Some(format!(
+            "{} support is moving to a plugin. Install it with: {}",
+            offer.agent, offer.install_command
+        ))
     }
 
     pub(super) fn dismiss_setting_notice(&mut self) {
+        self.setting_notice_dismiss = None;
         if self.setting_notices.is_empty() {
+            if !self.agent_plugin_notices.is_empty() {
+                let offer = self.agent_plugin_notices.remove(0);
+                crate::tui::agent_plugin_notices::dismiss(offer.plugin_id);
+            }
             return;
         }
-        self.setting_notice_dismiss = None;
         let key = self.setting_notices.remove(0).key;
         if let Err(error) = crate::session::config::update_app_state(|state| {
             state.setting_notices.retain(|notice| notice.key != key);

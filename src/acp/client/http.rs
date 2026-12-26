@@ -611,6 +611,18 @@ impl HttpClient {
         Ok(crate::daemon::decode_json::<UiSnapshot>(res).await?)
     }
 
+    /// `GET /api/app-state/agent-plugin-notices`: plugins to offer for the bundled agents in use.
+    pub async fn agent_plugin_notices(
+        &self,
+    ) -> Result<Vec<crate::plugin::agent_integration::AgentPluginOffer>, HttpError> {
+        let url = format!(
+            "{}/api/app-state/agent-plugin-notices",
+            self.endpoint.base_url
+        );
+        let res = check_global_status(self.execute(self.http.get(&url)).await?)?;
+        Ok(crate::daemon::decode_json(res).await?)
+    }
+
     /// `GET /api/sandbox/image-status` for the configured image. `fresh` skips the cached
     /// registry check.
     /// `image` empty: the Daemon's configured default.

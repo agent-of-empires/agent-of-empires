@@ -1730,3 +1730,25 @@ fn ctrl_p_on_path_offers_recent_projects_then_the_browser() {
     assert!(!dialog.dir_picker.is_active());
     assert!(!dialog.recent_picker.is_active());
 }
+
+#[test]
+fn a_missing_plugin_agent_shows_its_install_command_and_cannot_be_picked() {
+    let mut dialog = multi_tool_dialog();
+    let offer = |agent: &str| crate::plugin::agent_integration::AgentPluginOffer {
+        plugin_id: "acme.zz".into(),
+        agent: agent.into(),
+        install_command: format!("aoe plugin install gh:acme/{agent}"),
+    };
+    dialog.missing_plugin_agents = vec![offer("zzagent"), offer("opencode")];
+    let shown = screen_of(&mut dialog, 100, 40);
+    assert!(
+        shown.contains("zzagent: needs aoe plugin install gh:acme/zzagent"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("gh:acme/opencode"),
+        "an available agent needs no plugin"
+    );
+    dialog.set_tool("zzagent");
+    assert_eq!(dialog.selected_tool(), "claude");
+}

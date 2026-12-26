@@ -889,6 +889,14 @@ An agent whose adapter a plugin declares has no `acp_install_command`: aoe
 installs that adapter itself, as it does the ones it pins, so a global copy
 would never run.
 
+## GET /api/app-state/agent-plugin-notices
+
+Lists the plugins that will take over an agent AoE still bundles, when a session
+uses that agent and the plugin is neither installed nor dismissed. Each row has
+`plugin_id`, `agent` (the display name) and `install_command`. `POST
+/api/app-state/dismiss-agent-plugin-notice` with `{"plugin_id": "..."}`
+hides one on every client; an id that is not featured returns `400`.
+
 ## GET /api/sessions/{id}/acp/install-info and POST /api/sessions/{id}/acp/install-agent
 
 For a host Session whose adapter is aoe-managed, core-pinned or declared by a

@@ -233,6 +233,8 @@ pub struct NewSessionDialog {
     last_tool: Option<String>,
     tools: AvailableTools,
     pub(super) available_tools: Vec<String>,
+    /// Featured agents whose plugin is not installed; shown, never selectable.
+    pub(super) missing_plugin_agents: Vec<crate::plugin::agent_integration::AgentPluginOffer>,
     /// Set by a direct tool choice, so a later path pick keeps the user's choice.
     pub(super) tool_dirty: bool,
     pub(super) worktree_enabled: bool,
@@ -620,6 +622,17 @@ impl FieldIndices {
     }
 }
 
+fn missing_plugin_agents() -> Vec<crate::plugin::agent_integration::AgentPluginOffer> {
+    crate::plugin::featured::FeaturedIndex::load()
+        .map(|featured| {
+            crate::plugin::agent_integration::missing_plugin_agents(
+                &crate::plugin::registry(),
+                &featured,
+            )
+        })
+        .unwrap_or_default()
+}
+
 impl NewSessionDialog {
     pub fn new(
         tools: AvailableTools,
@@ -741,6 +754,7 @@ impl NewSessionDialog {
             last_tool,
             tools,
             available_tools,
+            missing_plugin_agents: missing_plugin_agents(),
             existing_groups,
             group_picker: ListPicker::new("Select Group"),
             branch_picker: ListPicker::new("Select Branch"),
@@ -1616,6 +1630,7 @@ impl NewSessionDialog {
             last_tool: None,
             tools: listed,
             available_tools: tools,
+            missing_plugin_agents: Vec::new(),
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
             branch_picker: ListPicker::new("Select Branch"),
@@ -1719,6 +1734,7 @@ impl NewSessionDialog {
             last_tool: None,
             tools: AvailableTools::with_tools(&tools),
             available_tools: tools.iter().map(|s| s.to_string()).collect(),
+            missing_plugin_agents: Vec::new(),
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
             branch_picker: ListPicker::new("Select Branch"),

@@ -622,6 +622,28 @@ fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed
     assert!(!last.contains("a click outside leaves"));
 }
 
+#[test]
+#[serial]
+fn an_agent_plugin_notice_waits_behind_a_setting_notice_and_goes_when_dismissed() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.agent_plugin_notices = vec![crate::plugin::agent_integration::AgentPluginOffer {
+        plugin_id: "acme.zz".into(),
+        agent: "Zed Agent".into(),
+        install_command: "aoe plugin install gh:acme/zz".into(),
+    }];
+    show_pending_notices(&mut env, vec![attach_mode_notice()]);
+    assert!(!render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"));
+
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    let shown = render_home_to_string(&mut env.view, 200, 24);
+    assert!(
+        shown.contains("Zed Agent support is moving to a plugin. Install it with: aoe plugin install gh:acme/zz"),
+        "{shown}"
+    );
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert!(!render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"));
+}
+
 /// The second row is cut beside the dismiss control, so the page name must fit at 68 columns.
 #[test]
 #[serial]
