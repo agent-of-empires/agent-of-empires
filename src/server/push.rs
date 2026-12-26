@@ -528,13 +528,19 @@ impl SubscriptionStore {
         if endpoints.is_empty() {
             return;
         }
-        let rev = self.mutation_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        // Allocate the revision while holding the dirty map lock, so revision publication and
+        // map insertion cannot be reordered with a concurrent persist's prune.
         let mut map = self
             .endpoint_dirty_revision
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let rev = self.mutation_counter.fetch_add(1, Ordering::SeqCst) + 1;
         for endpoint in endpoints {
-            map.insert(endpoint.clone(), rev);
+            // Never move an endpoint's dirty revision backwards.
+            let entry = map.entry(endpoint.clone()).or_insert(0);
+            if rev > *entry {
+                *entry = rev;
+            }
         }
     }
 
@@ -663,6 +669,17 @@ impl SubscriptionStore {
             let generation = sub.generation;
             if let Some(existing) = guard.get(&sub.endpoint) {
                 sub.created_at = existing.created_at;
+                // Decide the registration identity under this same write guard, so an
+                // unsubscribe that retires the row between a lookup and the insert cannot
+                // make this upsert revive the retired identity.
+                if existing.owner_token_hash == sub.owner_token_hash
+                    && existing.login_session == sub.login_session
+                    && existing.p256dh == sub.p256dh
+                    && existing.auth == sub.auth
+                    && !existing.registration.is_empty()
+                {
+                    sub.registration = existing.registration.clone();
+                }
             }
             guard.insert(sub.endpoint.clone(), sub);
             generation
@@ -2136,20 +2153,9 @@ pub async fn subscribe(
             return Err(StatusCode::UNAUTHORIZED.into_response());
         }
     }
-    // Preserve the registration id of an unchanged retry so re-registering a durable binding
-    // does not mint a new identity and invalidate notification action buttons already sent.
-    let registration = match push.store.get(&body.endpoint).await {
-        Some(existing)
-            if existing.owner_token_hash == auth.0
-                && existing.login_session == login_session
-                && existing.p256dh == body.keys.p256dh
-                && existing.auth == body.keys.auth
-                && !existing.registration.is_empty() =>
-        {
-            existing.registration
-        }
-        _ => new_registration_id(),
-    };
+    // Mint a fresh registration id; `upsert` reuses the existing one only when that row is
+    // still present and unchanged under the store's write guard, so a concurrent unsubscribe
+    // cannot revive a retired identity.
     let sub = Subscription {
         endpoint: body.endpoint,
         p256dh: body.keys.p256dh,
@@ -2160,7 +2166,7 @@ pub async fn subscribe(
         generation: 0,
         origin,
         login_session,
-        registration,
+        registration: new_registration_id(),
         client: Some(client),
     };
     push.store
@@ -4118,5 +4124,75 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "{}", path.display());
         }
+    }
+
+    #[tokio::test]
+    async fn upsert_reuses_registration_when_row_still_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("push.subscriptions.json");
+        let store = SubscriptionStore::load_or_empty(path);
+
+        let sub = subscription("https://p/a", None);
+        store.upsert(sub.clone()).await.unwrap();
+
+        // An unchanged retry reuses the existing registration identity.
+        let mut retry = sub.clone();
+        retry.registration = "fresh-id".into();
+        store.upsert(retry).await.unwrap();
+        assert_eq!(
+            store.get("https://p/a").await.unwrap().registration,
+            TEST_REGISTRATION
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_does_not_revive_registration_after_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("push.subscriptions.json");
+        let store = SubscriptionStore::load_or_empty(path);
+
+        let sub = subscription("https://p/a", None);
+        store.upsert(sub.clone()).await.unwrap();
+
+        // Retire the row, as an unsubscribe does.
+        assert!(store
+            .remove_if_owner("https://p/a", &[0u8; 32])
+            .await
+            .unwrap());
+
+        // A later registration must keep its own identity instead of reviving the retired one.
+        let mut replacement = sub.clone();
+        replacement.registration = "fresh-id".into();
+        store.upsert(replacement).await.unwrap();
+        assert_eq!(
+            store.get("https://p/a").await.unwrap().registration,
+            "fresh-id"
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_dirty_does_not_lower_an_existing_newer_revision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("push.subscriptions.json");
+        let store = SubscriptionStore::load_or_empty(path);
+
+        // Simulate a newer marker already published for the endpoint, ahead of the counter.
+        store
+            .endpoint_dirty_revision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("https://p/a".to_string(), 5);
+
+        // A later mark_dirty allocates a lower revision, but it must not replace the
+        // newer marker already present.
+        store.mark_dirty(&["https://p/a".to_string()]);
+        let rev = store
+            .endpoint_dirty_revision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("https://p/a")
+            .copied()
+            .unwrap_or(0);
+        assert!(rev >= 5, "dirty revision moved backwards: {rev}");
     }
 }
