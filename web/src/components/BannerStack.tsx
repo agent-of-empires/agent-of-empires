@@ -22,8 +22,8 @@ import { UsageCountsBanner } from "./UsageCountsBanner";
  * Disconnected, the Reconnected flash, the error line, server settings unavailable, Out of date, Dashboard updated,
  * Update available, then the sandbox image. Below that one the push banner, the phone install banner, the agent
  * plugin notice and the usage-counts question may all show, except while locked out, Disconnected or under an error
- * line. The last two show only where `offerAgentPlugins` and `askUsageCounts` say the viewer may answer them. `onRetryServerSettings` is set while /api/about
- * has no answer. `onRetryConnection` is the Disconnected banner's Try again. `about` comes from the page, since the
+ * line. The last two show only where `offerAgentPlugins` and `askUsageCounts` say the viewer may answer them.
+ * `onRetryServerSettings` is set while /api/about has no answer. `onRetryConnection` is the Disconnected banner's Try again. `about` comes from the page, since the
  * layout moves this stack between slots and a remount would lose a restart in progress. The sandbox banner comes
  * from `SandboxImageProvider`, which also learns whether a higher banner is covering it. `covered` says the phone's
  * session drawer hides this slot, so the error line shows over it.

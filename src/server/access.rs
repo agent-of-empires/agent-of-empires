@@ -450,7 +450,6 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     // Per-device UI preferences / client log.
     ("PATCH", "/api/app-state/web-ui-state"),
     ("POST", "/api/app-state/dismiss-update"),
-    ("POST", "/api/app-state/dismiss-agent-plugin-notice"),
     ("POST", "/api/app-state/tip-seen"),
     ("POST", "/api/app-state/volume-ignores-globs-acknowledged"),
     ("POST", "/api/tips/show"),
@@ -477,6 +476,8 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     // First run never applies in CityHall mode.
     ("PATCH", "/api/setup"),
     ("POST", "/api/acp/quickstart"),
+    // Clients hide the notice in CityHall mode.
+    ("POST", "/api/app-state/dismiss-agent-plugin-notice"),
     ("POST", "/api/hooks/approve"),
     ("POST", "/api/sandbox/image-pull"),
     ("POST", "/api/sandbox/image-pull/cancel"),
