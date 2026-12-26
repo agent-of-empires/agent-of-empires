@@ -24,14 +24,21 @@ class PaneScroller extends Component<{ children: ReactNode }> {
   }
 
   componentDidUpdate(_props: unknown, _state: unknown, hadFocus: boolean) {
-    if (hadFocus && document.activeElement === document.body) this.scroller.current?.focus({ preventScroll: true });
+    const scroller = this.scroller.current;
+    if (!hadFocus || !scroller || document.activeElement !== document.body) return;
+    // Only while it holds this focus: a lasting tabindex takes a pane without controls out of the browser's Tab order.
+    scroller.tabIndex = -1;
+    scroller.focus({ preventScroll: true });
   }
 
   render() {
     return (
       <div
         ref={this.scroller}
-        tabIndex={-1}
+        onBlur={({ currentTarget }) => {
+          // The window losing the focus blurs it too, but it stays the active element.
+          if (document.activeElement !== currentTarget) currentTarget.removeAttribute("tabindex");
+        }}
         className="min-h-0 flex-1 overflow-auto p-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500"
       >
         {this.props.children}
