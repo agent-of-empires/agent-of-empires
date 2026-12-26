@@ -150,11 +150,9 @@ pub struct SandboxInfo {
     /// Same grammar as `extra_env`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before_start_hook_env: Vec<String>,
-    /// The provider the container was built for, which decides whether it
-    /// carries the GCP ADC mount. Distinct from `Instance::agent_provider`,
-    /// which is what the session wants: a difference between the two is what
-    /// makes a provider switch recreate the container. `None` is a container
-    /// built before the pick existed, so it matches no explicit pick.
+    /// The provider pick the container is planned with. Distinct from
+    /// `Instance::agent_provider`, which is what the session wants: a structured
+    /// launch records that one here before it compares the container with its plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// The project root's identity when the container was created. ACP refuses

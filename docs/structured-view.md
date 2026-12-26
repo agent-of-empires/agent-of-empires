@@ -88,7 +88,7 @@ For Claude the pick only sets `CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VER
 Two further effects are worth knowing before you switch:
 
 - The model the session chose is reset, because model ids differ between providers and a resumed conversation would otherwise stay on the model it last ran. Claude moves to the new provider's default; for another agent, the adapter's configured default or a model pin can still decide the next model. Pick a model again afterwards if you want another.
-- A sandboxed session's container is recreated, since the GCP credential mount is decided when the container is built. Anything written inside the container but outside the workspace volume is lost.
+- A sandboxed session's container is recreated when the new provider changes the variables or credential files it gets, as every Claude pick does, since those are fixed when the container is built. Anything written inside the container but outside the workspace volume is lost.
 
 The switch is refused while a turn or a background agent is running, since it restarts the worker. Once idle, the worker restarts and resumes the same conversation.
 

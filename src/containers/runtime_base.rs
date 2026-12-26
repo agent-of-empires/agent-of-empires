@@ -587,7 +587,7 @@ impl RuntimeBase {
         };
         if self.supports_labels {
             use crate::containers::container_interface::{
-                AGENT_TOOL_LABEL, PROVIDER_BINDING_LABEL, SHARED_CREDENTIAL_MOUNTS_LABEL,
+                AGENT_TOOL_LABEL, PROVIDER_INPUTS_LABEL, SHARED_CREDENTIAL_MOUNTS_LABEL,
                 WORKSPACE_ROOT_LABEL,
             };
             push(
@@ -616,11 +616,9 @@ impl RuntimeBase {
                     format!("{AGENT_TOOL_LABEL}={}", config.agent_tool),
                 );
             }
-            if !config.provider_binding.label.is_empty() {
-                push(
-                    "--label",
-                    format!("{PROVIDER_BINDING_LABEL}={}", config.provider_binding.label),
-                );
+            if !config.provider_inputs.is_empty() {
+                let names = serde_json::json!(config.provider_inputs);
+                push("--label", format!("{PROVIDER_INPUTS_LABEL}={names}"));
             }
             if let Some(root) = config.workspace_root_identity {
                 push(

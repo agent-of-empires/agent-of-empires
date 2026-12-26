@@ -8,9 +8,7 @@
 //!
 //! - The gate counts the launch's real auth route. A configured `host_hooks.before_start`
 //!   hook may produce one, so the hook runs lazily: only when the cheap decision would refuse
-//!   and the hook has no usable resolution yet. An empty result is a result. A launch about
-//!   to discard its container for its provider grants also resolves it first
-//!   ([`Instance::provider_binding_stale`]), into the same slot.
+//!   and the hook has no usable resolution yet. An empty result is a result.
 //! - A resolution belongs to the session, not to a copy of its row: one slot per session id
 //!   (`BEFORE_START_SLOTS`), whose lock is the resolution guard. Concurrent callers and the
 //!   come-up run the hook once between them. A wait for the lock is bounded by the hook
@@ -29,8 +27,7 @@
 //!   consuming it, and forwards that fresh resolution rather than an older row cache.
 //! - A come-up gates the environment it comes up with again, consumed or minted, with the
 //!   admission's agent and request environment kept on the row ([`LaunchAdmission`]), before
-//!   any destructive step. So does a launch that resolves the hook before it discards its
-//!   container for its provider grants.
+//!   any destructive step. Replacing a running container is a come-up too.
 //! - A restart resolves the hook first, before the title and lifecycle locks and before it
 //!   stops or discards anything, wanting [`RESTART_RESOLUTION_MARGIN`] of life left. Under the
 //!   locks it re-checks strictly and runs no hook.
@@ -512,18 +509,33 @@ impl Instance {
         launch_generation: Option<u64>,
         run_hook: impl BeforeStartHook,
     ) -> Result<(containers::DockerContainer, bool)> {
-        let guard = self.is_structured();
-        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, guard)
+        // Any other caller (a paired shell, a create hook) may find the agent running in it.
+        let agent_launch = launch_generation.is_some();
+        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, agent_launch)
     }
 
+    /// [`Self::ensure_container_with_hook_in`] for a structured agent's launch, which holds
+    /// its own guards and no launch generation.
+    pub fn ensure_structured_agent_container_in(
+        &mut self,
+        store: &dyn SessionStore,
+        run_hook: impl BeforeStartHook,
+    ) -> Result<(containers::DockerContainer, bool)> {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.ensure_container_guarded(store, &cancel, None, run_hook, true)
+    }
+
+    /// `agent_launch` starts the agent, so a running container that does not hold its
+    /// provider inputs is replaced; without it a running container is always reused.
     fn ensure_container_guarded(
         &mut self,
         store: &dyn SessionStore,
         cancel: &tokio_util::sync::CancellationToken,
         launch_generation: Option<u64>,
         mut run_hook: impl BeforeStartHook,
-        acp_workspace_guard: bool,
+        agent_launch: bool,
     ) -> Result<(containers::DockerContainer, bool)> {
+        let acp_workspace_guard = self.is_structured();
         let launch_config = store.launch_configuration(self.repo_config_path())?;
         let global_config = &launch_config.global;
         let profile_config = &launch_config.profile;
@@ -661,6 +673,7 @@ impl Instance {
             },
         );
 
+        let mut recreate = false;
         if container.is_running()? {
             if acp_workspace_guard {
                 self.ensure_container_mounts_project(&container)?;
@@ -672,6 +685,13 @@ impl Instance {
                     "running sandbox {} uses a legacy store generation; stop it before relaunch",
                     self.id
                 );
+            }
+            let unfilled = (self.sandbox_info.as_ref())
+                .is_some_and(|sandbox| sandbox.before_start_env.is_empty());
+            if agent_launch && unfilled {
+                // Into the slot, so a replacement below comes up with this run.
+                let fresh = std::time::Duration::ZERO;
+                self.resolve_before_start_in_slot(&launch_config, fresh, &mut scoped_hook)?;
             }
             // Already up: not a come-up, so don't re-mint. Fill lazily only if a
             // fresh process attached to a running container with no values yet.
@@ -702,9 +722,33 @@ impl Instance {
                     Path::new(&self.container_workdir()),
                 ),
             );
-            let config = self.build_container_config_with(&launch_config, fold)?;
-            self.finish_container_reuse(&container, &config, &command, &profile_config.session)?;
-            return Ok((container, false));
+            let mut config = self.build_container_config_with(&launch_config, fold)?;
+            let mut reused = !agent_launch || container.provider_inputs_match(&config)?;
+            if !reused {
+                if self.terminal_destination_preflight {
+                    return Err(DestinationContainerDeferred.into());
+                }
+                // Decided again on the hook values a replacement comes up with, which the
+                // admission's gate may refuse before anything is removed.
+                self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+                config = self.build_container_config_with(&launch_config, fold)?;
+                reused = container.provider_inputs_match(&config)?;
+            }
+            if reused {
+                self.finish_container_reuse(
+                    &container,
+                    &config,
+                    &command,
+                    &profile_config.session,
+                )?;
+                return Ok((container, false));
+            }
+            if acp_workspace_guard {
+                self.ensure_config_mounts_project(&config)?;
+            }
+            checkpoint()?;
+            container.remove(true)?;
+            recreate = true;
         }
 
         if self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION {
@@ -714,7 +758,6 @@ impl Instance {
             );
         }
 
-        let mut recreate = false;
         if container.exists()? {
             if container.sandbox_store_generation_matches()? == Some(false) {
                 if acp_workspace_guard {
@@ -740,9 +783,9 @@ impl Instance {
                 let config = self.build_container_config(&launch_config)?;
                 // Built before its agent shared a credential file, so it
                 // mounts only the store, whose copy the come-up no longer
-                // refreshes; or with other provider grants.
+                // refreshes; or holding other provider inputs.
                 recreate = container.shared_credential_mounts_match(&config)? == Some(false)
-                    || container.provider_binding_matches(&config.provider_binding)? == Some(false);
+                    || !container.provider_inputs_match(&config)?;
                 if recreate {
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
@@ -808,7 +851,7 @@ impl Instance {
 
         // Mint before building the container config so the docker-run env also
         // carries the values (leak-safe via the inherit path in run_create).
-        // A container just removed for its credential mount was minted above.
+        // A container just removed for its credential mount or provider inputs was minted above.
         if !recreate {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
@@ -944,86 +987,6 @@ impl Instance {
             }
             Err(error) => Err(error),
         }
-    }
-
-    /// Whether the session's existing container was built with other provider grants than a
-    /// container built now: another agent's provider (a switch that never took over), on a
-    /// switch any grant but the one the target gets under the host's environment now, or
-    /// mounts, routing or activation rules a plugin update has since changed while a build
-    /// now applies something else. A container without the label predates it and is kept.
-    /// A stale verdict is taken on the `before_start` environment a replacement comes up
-    /// with: `run_hook` resolves it into the session's slot, which that come-up consumes, and
-    /// the admission's gate refuses it before anything is discarded. A switch under the same
-    /// selection policy decides on what the container holds, not on which entries count as
-    /// the provider's (`ProviderBinding::reuses`).
-    pub fn provider_binding_stale(
-        &mut self,
-        store: &dyn SessionStore,
-        run_hook: &mut impl BeforeStartHook,
-    ) -> Result<bool> {
-        let sandbox = self
-            .sandbox_info
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("sandbox_info missing for sandboxed session"))?;
-        let config = store.launch_configuration(self.repo_config_path())?;
-        let container = DockerContainer::new(
-            &self.id,
-            &sandbox.image,
-            config.global.sandbox.container_runtime.into(),
-        );
-        if !container.exists()? {
-            return Ok(false);
-        }
-        // Where the launch reuses or refuses the container without a build, so does this check:
-        // a pending store transition, or a running container still rotating its store copy
-        // that a build would fold.
-        let command = self.get_tool_command();
-        if self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION
-            || (container.is_running()?
-                && self.predates_shared_credential(
-                    &container,
-                    &command,
-                    &config.profile.session,
-                )?)
-        {
-            return Ok(false);
-        }
-        // The binding comes from the build that creates the container, so both read one set
-        // of final inputs. It leaves a running container's credential rotation alone.
-        let stale = |this: &Self| -> Result<bool> {
-            let built = this
-                .build_container_config_with(&config, container_config::CredentialFold::SeedOnly)?;
-            Ok(container.provider_binding_matches(&built.provider_binding)? == Some(false))
-        };
-        if config.profile.host_hooks.before_start.is_empty() {
-            // As the come-up does, drop what an earlier hook left on the row.
-            self.ensure_before_start_env(false, &config, run_hook)?;
-            return stale(self);
-        }
-        // The row's hook result (none after a Daemon restart) may not be the one a
-        // replacement comes up with, so a discard waits for that one.
-        if !stale(self)? {
-            return Ok(false);
-        }
-        self.resolve_before_discard(store, run_hook)?;
-        stale(self)
-    }
-
-    /// Before a launch discards its container: resolves the `before_start` environment the
-    /// replacement comes up with, kept fresh for that come-up, and refuses it as the
-    /// admission would, so a refusal discards nothing. It may postdate the admission.
-    pub fn resolve_before_discard(
-        &mut self,
-        store: &dyn SessionStore,
-        run_hook: &mut impl BeforeStartHook,
-    ) -> Result<()> {
-        let config = store.launch_configuration(self.repo_config_path())?;
-        if config.profile.host_hooks.before_start.is_empty() {
-            return Ok(());
-        }
-        let env =
-            self.resolve_before_start_in_slot(&config, RESTART_RESOLUTION_MARGIN, run_hook)?;
-        self.gate_before_start_env(&config, env)
     }
 
     fn container_agent_identity(&self) -> Result<String> {
@@ -1774,75 +1737,32 @@ impl Instance {
         self.build_container_config(&config)
     }
 
-    /// The ACP agent whose providers a Structured session's container applies: the agent
-    /// the launch in progress was admitted for, which a reload keeps, else the one a spawn
-    /// of the stored row picks under `merged`, as
-    /// [`crate::acp::agent_registry::granting_acp_agent_name`] grants it under `profile`.
-    fn provider_agent(
-        &self,
-        profile: &crate::session::Config,
-        merged: &crate::session::config::SessionConfig,
-    ) -> Option<String> {
-        self.provider_agent_admitting(profile, merged, self.admitted_agent())
-    }
-
     fn admitted_agent(&self) -> Option<&str> {
         self.launch_admission
             .as_ref()
             .and_then(|a| a.agent.as_deref())
     }
 
-    /// [`Self::provider_agent`] with `admitted` as the admitted agent.
-    fn provider_agent_admitting(
-        &self,
-        profile: &crate::session::Config,
-        merged: &crate::session::config::SessionConfig,
-        admitted: Option<&str>,
-    ) -> Option<String> {
-        let registry = crate::acp::AgentRegistry::with_defaults();
-        let default_agent = profile.acp.resolved_default_agent();
-        let agent = match admitted {
-            Some(admitted) => admitted.to_string(),
-            None => crate::acp::agent_registry::pick_acp_agent_name_with_default(
-                &registry,
-                merged,
-                default_agent,
-                &self.tool,
-                self.agent_name.as_deref(),
-            ),
-        };
-        crate::acp::agent_registry::granting_acp_agent_name(
-            &registry,
-            merged,
-            default_agent,
-            &profile.session,
-            &self.tool,
-            &agent,
-        )
-    }
-
     /// The providers every plan of this session's launch applies (container, exec
-    /// environment, ACP spawn), under this row's profile and repository settings, and whether
-    /// the grant differs from the stored row's: a switch. A Structured session takes the grant
-    /// of the agent it runs, the admitted one else the one a spawn picks, and keeps an empty
-    /// grant empty; any other view takes the tool's own.
+    /// environment, ACP spawn), under this row's profile and repository settings. A
+    /// Structured session takes the grant of the agent it runs, the admitted one else the one
+    /// a spawn picks, and keeps an empty grant empty; any other view takes the tool's own.
     pub(super) fn launch_providers(
         &self,
         profile: &crate::session::Config,
-    ) -> (Vec<aoe_plugin_api::agent_integration::AgentProvider>, bool) {
+    ) -> Vec<aoe_plugin_api::agent_integration::AgentProvider> {
         let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &self.effective_profile(),
             self.repo_config_path(),
         );
         if self.view != View::Structured {
-            let providers = crate::plugin::agent_integration::launch_agent_providers(
+            return crate::plugin::agent_integration::launch_agent_providers(
                 &self.tool,
                 Some(&self.get_tool_command()),
                 &merged.session,
                 Some(&self.tool),
                 &profile.session,
             );
-            return (providers, false);
         }
         let registry = crate::acp::AgentRegistry::with_defaults();
         let agent = match self.admitted_agent() {
@@ -1855,41 +1775,21 @@ impl Instance {
                 self.agent_name.as_deref(),
             ),
         };
-        let switch = self.admitted_agent().is_some()
-            && self.provider_agent_admitting(profile, &merged.session, None)
-                != self.provider_agent(profile, &merged.session);
-        let providers = crate::plugin::agent_integration::acp_launch_providers(
+        crate::plugin::agent_integration::acp_launch_providers(
             &registry,
             &agent,
             &self.tool,
             &merged,
             &profile.session,
-        );
-        (providers, switch)
+        )
     }
 
     /// Forgets an admission for a switch to `target` that the row never adopted, so a container
     /// built later follows the stored agent again. Another launch's admission is kept.
     pub fn forget_switch_admission(&mut self, target: &str) {
-        let admitted = self
-            .launch_admission
-            .as_ref()
-            .and_then(|a| a.agent.as_deref());
-        if admitted == Some(target) && self.agent_name.as_deref() != Some(target) {
+        if self.admitted_agent() == Some(target) && self.agent_name.as_deref() != Some(target) {
             self.launch_admission = None;
         }
-    }
-
-    /// The tool, run with `command`, and the providers of [`Self::launch_providers`] a
-    /// container of this session applies.
-    fn provider_selection<'a>(
-        &'a self,
-        command: &'a str,
-        (providers, switch): &'a (Vec<aoe_plugin_api::agent_integration::AgentProvider>, bool),
-    ) -> container_config::ContainerAgentSelection<'a> {
-        container_config::ContainerAgentSelection::new(&self.tool, Some(command))
-            .with_providers(providers)
-            .with_agent_switch(*switch)
     }
 
     /// [`Self::build_container_config`] with `fold` deciding what the build
@@ -1920,9 +1820,13 @@ impl Instance {
         container_config::build_container_config(
             &self.project_path,
             sandbox,
-            self.provider_selection(&self.get_tool_command(), &providers)
-                .with_selected_agent(selected_agent.as_deref())
-                .with_credential_fold(fold),
+            container_config::ContainerAgentSelection::new(
+                &self.tool,
+                Some(&self.get_tool_command()),
+            )
+            .with_providers(&providers)
+            .with_selected_agent(selected_agent.as_deref())
+            .with_credential_fold(fold),
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },
@@ -2342,23 +2246,27 @@ mod tests {
     use crate::session::config::SharedCredentialMode;
 
     #[test]
+    #[serial_test::serial]
     fn a_reload_keeps_the_admitted_agent_for_the_container_providers() {
+        let _app = crate::session::test_support::isolate_app_dir();
         let mut stored = sandboxed_instance("claude");
         stored.view = View::Structured;
         let mut profile = crate::session::Config::default();
-        profile
-            .session
-            .agent_detect_as
-            .insert("work-codex".into(), "codex".into());
-        let provider_agent = |inst: &Instance| inst.provider_agent(&profile, &profile.session);
+        let detect_as = &mut profile.session.agent_detect_as;
+        detect_as.insert("work-claude".into(), "claude".into());
+        crate::session::config::update_config(|c| c.session = profile.session.clone()).unwrap();
+        let granted = |inst: &Instance| {
+            let providers = inst.launch_providers(&profile);
+            providers.iter().any(|p| !p.forward.is_empty())
+        };
         // Without a stored agent, the one a spawn picks: here the base it inherits. A tool
-        // the profile serves with no ACP agent gets none, not the default agent.
-        stored.tool = "work-codex".to_string();
-        assert_eq!(provider_agent(&stored).as_deref(), Some("codex"));
+        // the profile serves with no ACP agent gets no grant, not the default agent's.
+        stored.tool = "work-claude".to_string();
+        assert!(granted(&stored));
         stored.tool = "work-other".to_string();
-        assert_eq!(provider_agent(&stored), None);
+        assert!(!granted(&stored));
         stored.agent_name = Some("codex".to_string());
-        assert_eq!(provider_agent(&stored).as_deref(), Some("codex"));
+        assert!(!granted(&stored));
         let mut switching = stored.clone();
         switching.launch_admission = Some(LaunchAdmission {
             agent: Some("claude".to_string()),
@@ -2367,10 +2275,10 @@ mod tests {
         // A reload replaces the row with the stored one, still naming the outgoing agent.
         stored.inherit_runtime(switching, true);
         assert_eq!(stored.agent_name.as_deref(), Some("codex"));
-        assert_eq!(provider_agent(&stored).as_deref(), Some("claude"));
+        assert!(granted(&stored));
         // #7726: a failed switch gives the container back to the stored agent.
         stored.forget_switch_admission("claude");
-        assert_eq!(provider_agent(&stored).as_deref(), Some("codex"));
+        assert!(!granted(&stored));
     }
 
     /// #7723: a switch's container gets the providers of the agent it was admitted for.
@@ -2403,14 +2311,12 @@ mod tests {
             inst.forget_switch_admission(target);
             let outgoing = inst.build_container_config_for_test().unwrap();
             assert!(
-                !outgoing
-                    .provider_binding
-                    .accepts(&config.provider_binding.label),
+                !outgoing.reuses_container_of(&config),
                 "{stored} -> {target}"
             );
         }
-        // Without a pick, a switch reuses a container only with the grant the target gets
-        // under the host flag now; a launch of the same agent keeps it across a flag change.
+        // Without a pick, any launch reuses a container only with what the target gets under
+        // the host flag now.
         // `cred` is what GOOGLE_APPLICATION_CREDENTIALS names for the target's build.
         let reused_with = |stored: &str,
                            target: &str,
@@ -2441,9 +2347,7 @@ mod tests {
             let accepted = inst.build_container_config_for_test().unwrap();
             set_flag(false);
             std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
-            accepted
-                .provider_binding
-                .accepts(&built.provider_binding.label)
+            accepted.reuses_container_of(&built)
         };
         let reused = |stored: &str, target: &str, built_flag: bool, flag: bool| {
             reused_with(stored, target, built_flag, flag, None)
@@ -2452,7 +2356,7 @@ mod tests {
             ("codex", "claude", true, true, false),
             ("codex", "claude", false, false, true),
             ("claude", "codex", true, true, false),
-            ("claude", "claude", true, false, true),
+            ("claude", "claude", true, false, false),
             // A resume, restart or view enable keeps it when nothing effective changed.
             ("claude", "claude", true, true, true),
             ("claude", "claude", false, false, true),
@@ -2509,9 +2413,8 @@ mod tests {
         assert_eq!(granted(), (true, true), "profile");
         // A switch to an agent with the same grants keeps the container.
         assert!(reused("claude", "work-claude", true, true), "same grants");
-        // The switch compares the file the mount binds: the variable naming the same file
-        // keeps the container, another file replaces it (the old code compared the
-        // declaration and kept it, so only that row fails there).
+        // The variable naming the file the mount binds keeps the container, another file
+        // replaces it.
         let other_key = app.path().join("key.json");
         std::fs::write(&other_key, "{}").unwrap();
         for (cred, kept) in [

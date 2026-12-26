@@ -819,42 +819,47 @@ impl ContainerRuntime {
         )
     }
 
-    /// A container without the label predates it and matches.
-    pub fn provider_binding_matches(
-        &self,
-        name: &str,
-        binding: &crate::containers::container_interface::ProviderBinding,
-    ) -> Result<Option<bool>> {
-        if !self.base.supports_labels {
-            return Ok(None);
-        }
+    /// [`ContainerConfig::provider_inputs_match`] for the container `name`. A container
+    /// without the label is compared on the names of `config` alone.
+    pub fn provider_inputs_match(&self, name: &str, config: &ContainerConfig) -> Result<bool> {
         let label = self.inspect_container_label(
             name,
-            crate::containers::container_interface::PROVIDER_BINDING_LABEL,
+            crate::containers::container_interface::PROVIDER_INPUTS_LABEL,
         )?;
-        let Some(label) = label else {
-            return Ok(Some(true));
-        };
-        binding
-            .reuses(
-                &label,
-                || self.inspect_container_env(name),
-                || {
-                    Ok(self
-                        .inspect_container(name)?
-                        .map_or_else(Vec::new, |inspected| inspected.bind_mounts))
-                },
-            )
-            .map(Some)
+        config.provider_inputs_match(
+            label.as_deref(),
+            || {
+                if !matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
+                    return Ok(None);
+                }
+                self.inspect_env("container", name).map(Some)
+            },
+            || {
+                let image = self.inspect_format("container", "{{.Image}}", name)?;
+                self.inspect_env("image", String::from_utf8_lossy(&image).trim())
+            },
+            || {
+                let inspected = self.inspect_container(name)?;
+                Ok(inspected.map_or_else(Vec::new, |inspected| inspected.bind_mounts))
+            },
+        )
     }
 
-    /// The container's `KEY=value` environment; `None` where the runtime does not report it.
-    fn inspect_container_env(&self, name: &str) -> Result<Option<Vec<String>>> {
-        if !matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
-            return Ok(None);
-        }
+    /// The `KEY=value` environment of a container or image. Errors never carry a value.
+    fn inspect_env(&self, object: &str, name: &str) -> Result<Vec<String>> {
+        let output = self.inspect_format(object, "{{json .Config.Env}}", name)?;
+        serde_json::from_slice::<Option<Vec<String>>>(&output)
+            .map(Option::unwrap_or_default)
+            .map_err(|_| {
+                DockerError::InspectFailed(format!(
+                    "{object} inspect returned a malformed environment"
+                ))
+            })
+    }
+
+    fn inspect_format(&self, object: &str, format: &str, name: &str) -> Result<Vec<u8>> {
         let mut cmd = self.base.command();
-        cmd.args(["container", "inspect", "-f", "{{json .Config.Env}}", name]);
+        cmd.args([object, "inspect", "-f", format, name]);
         let output = self
             .base
             .probe_output(&mut cmd)
@@ -864,8 +869,7 @@ impl ContainerRuntime {
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
             ));
         }
-        serde_json::from_slice(&output.stdout)
-            .map_err(|error| DockerError::InspectFailed(error.to_string()))
+        Ok(output.stdout)
     }
 
     pub fn shared_credential_mounts_match(

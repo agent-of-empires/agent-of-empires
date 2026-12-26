@@ -186,142 +186,12 @@ pub struct RunPolicy {
     pub extra_run_args: Vec<String>,
 }
 
-/// The provider grant a container is labelled with, and which labels a container of the same
-/// selection may carry to be reused.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProviderBinding {
-    /// `{declared}.{applied}.{keys}`: digests of the selection policy, of what a build
-    /// applies under the host's environment now, and of the variable names and mounts alone.
-    pub label: String,
-    /// This build's declared digest, which a launch of the same agent also reuses; none on
-    /// a switch.
-    pub accepted: Option<String>,
-    /// The values this build delivers for the keys the provider applies, compared in memory
-    /// with a container's environment and never written to the label.
-    pub delivered: DeliveredEnv,
-    /// Whether one of those values comes from the host, which the label holds by name only.
-    pub inherits: bool,
-    /// What this build delivers for every variable and mount path the selection policy can
-    /// apply, compared in memory with a container of the same policy.
-    pub policy: PolicyInputs,
-}
-
-/// Values compared in memory only; `Debug` shows the keys.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct DeliveredEnv(pub Vec<(String, String)>);
-
-impl std::fmt::Debug for DeliveredEnv {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list()
-            .entries(self.0.iter().map(|(key, _)| key))
-            .finish()
-    }
-}
-
-/// A build's final value for each variable (`None`: not set) and its final bind for each
-/// container path (`None`: nothing bound there, else the canonical host file and the
-/// read-only flag). Compared in memory only; `Debug` shows the keys and paths.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct PolicyInputs {
-    pub env: Vec<(String, Option<String>)>,
-    pub mounts: Vec<(String, Option<(String, bool)>)>,
-}
-
-impl std::fmt::Debug for PolicyInputs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list()
-            .entries(self.env.iter().map(|(key, _)| key))
-            .entries(self.mounts.iter().map(|(path, _)| path))
-            .finish()
-    }
-}
-
 /// The file a bind reads, however its source is spelled.
-pub(crate) fn canonical_source(host_path: &str) -> String {
+fn canonical_source(host_path: &str) -> String {
     std::fs::canonicalize(host_path).map_or_else(
         |_| host_path.to_string(),
         |p| p.to_string_lossy().into_owned(),
     )
-}
-
-impl ProviderBinding {
-    fn parts(label: &str) -> (&str, &str, Option<&str>) {
-        let (declared, rest) = label.split_once('.').unwrap_or((label, ""));
-        let (applied, keys) = rest
-            .split_once('.')
-            .map_or((rest, None), |(applied, keys)| (applied, Some(keys)));
-        (declared, applied, keys)
-    }
-
-    /// Whether a container labelled `label` may serve this selection without reading its
-    /// environment: it holds what a build applies now, or its declared digest is accepted.
-    pub fn accepts(&self, label: &str) -> bool {
-        let (declared, applied, _) = Self::parts(label);
-        Self::parts(&self.label).1 == applied || self.accepted.as_deref() == Some(declared)
-    }
-
-    /// Whether a container labelled `label` may serve this selection: [`Self::accepts`], else
-    /// what the container was created with, read from the runtime and compared in memory.
-    ///
-    /// - Under the same selection policy, the container could only have received what that
-    ///   policy can apply, so every such variable and mount path must hold what this build
-    ///   delivers, `None` included ([`Self::policy`]). Which entries count as the provider's
-    ///   does not matter: a provider value that wins over an equal or different hook value
-    ///   reaches the container the same.
-    /// - Under another policy, the container must apply the same variable names and mounts
-    ///   (the `keys` digest) and hold every value this build delivers for them.
-    /// - An accepted label that names a host value on a switch is compared as above.
-    ///
-    /// `inspect_env` returns the container's `KEY=value` environment, `None` where the
-    /// runtime does not report it (Apple Container), which replaces the container;
-    /// `inspect_binds` its bind mounts. Nothing is read when the label alone decides.
-    pub fn reuses<E>(
-        &self,
-        label: &str,
-        inspect_env: impl FnOnce() -> Result<Option<Vec<String>>, E>,
-        inspect_binds: impl FnOnce() -> Result<Vec<VolumeMount>, E>,
-    ) -> Result<bool, E> {
-        let accepts = self.accepts(label);
-        if accepts && (self.accepted.is_some() || !self.inherits) {
-            return Ok(true);
-        }
-        let (declared, _, keys) = Self::parts(label);
-        let (own_declared, _, own_keys) = Self::parts(&self.label);
-        let same_policy = declared == own_declared;
-        if !accepts && !same_policy && (keys.is_none() || keys != own_keys) {
-            return Ok(false);
-        }
-        let Some(env) = inspect_env()? else {
-            return Ok(false);
-        };
-        let value = |key: &str| {
-            env.iter()
-                .find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
-        };
-        if !same_policy {
-            return Ok(self
-                .delivered
-                .0
-                .iter()
-                .all(|(key, delivered)| value(key) == Some(delivered.as_str())));
-        }
-        if !self
-            .policy
-            .env
-            .iter()
-            .all(|(key, delivered)| value(key) == delivered.as_deref())
-        {
-            return Ok(false);
-        }
-        let binds = inspect_binds()?;
-        Ok(self.policy.mounts.iter().all(|(path, delivered)| {
-            let bound = binds
-                .iter()
-                .find(|bind| &bind.container_path == path)
-                .map(|bind| (canonical_source(&bind.host_path), bind.read_only));
-            bound.as_ref() == delivered.as_ref()
-        }))
-    }
 }
 
 #[derive(Default)]
@@ -345,9 +215,9 @@ pub struct ContainerConfig {
     pub shared_credential_mounts: Vec<String>,
     /// Labelled at create so a container reused after a tool swap can be told apart.
     pub agent_tool: String,
-    /// Labelled at create, when not empty, so a container built with other provider
-    /// grants is not reused.
-    pub provider_binding: ProviderBinding,
+    /// The variables and container paths (those start with `/`) the agent's providers can
+    /// set or mount. Labelled at create by name, never with a value or a host path.
+    pub provider_inputs: std::collections::BTreeSet<String>,
     /// Labelled at create so the container carries the root it was built against
     /// through an interrupted publication and any later adoption.
     pub workspace_root_identity: Option<crate::session::DirectoryIdentity>,
@@ -359,7 +229,7 @@ pub(crate) const SHARED_CREDENTIAL_MOUNTS_LABEL: &str =
 
 pub(crate) const AGENT_TOOL_LABEL: &str = "com.agent-of-empires.agent-tool";
 
-pub(crate) const PROVIDER_BINDING_LABEL: &str = "com.agent-of-empires.provider-binding";
+pub(crate) const PROVIDER_INPUTS_LABEL: &str = "com.agent-of-empires.provider-inputs";
 
 /// The workspace root's `dev:ino` when the container was created.
 pub(crate) const WORKSPACE_ROOT_LABEL: &str = "com.agent-of-empires.workspace-root";
@@ -368,6 +238,91 @@ pub(crate) const WORKSPACE_ROOT_LABEL: &str = "com.agent-of-empires.workspace-ro
 pub(crate) const CGROUP_PARENT_LABEL: &str = "com.agent-of-empires.cgroup-parent";
 
 impl ContainerConfig {
+    /// Whether a container labelled `label` holds what this build would deliver for every
+    /// provider input: the one decision on reusing a container for its providers.
+    ///
+    /// Compares, in memory, the names this build's providers can set and those the label
+    /// lists, absence included. Which entry supplies a value does not matter. A variable the
+    /// build leaves unset may still come from the container's image. A name
+    /// `extra_run_args` mentions is skipped: those arguments outrank the build's, and no
+    /// container is compared on them. Nothing is read when no name is left.
+    ///
+    /// `env` is the container's `KEY=value` list, `None` where the runtime does not report
+    /// it, which refuses the container; `image_env` is its image's.
+    pub(crate) fn provider_inputs_match<E>(
+        &self,
+        label: Option<&str>,
+        env: impl FnOnce() -> Result<Option<Vec<String>>, E>,
+        image_env: impl FnOnce() -> Result<Vec<String>, E>,
+        binds: impl FnOnce() -> Result<Vec<VolumeMount>, E>,
+    ) -> Result<bool, E> {
+        let mut names = self.provider_inputs.clone();
+        if let Some(label) = label {
+            let Ok(created_for) = serde_json::from_str::<Vec<String>>(label) else {
+                return Ok(false);
+            };
+            names.extend(created_for);
+        }
+        let raw = &self.run_policy.extra_run_args;
+        names.retain(|name| !raw.iter().any(|arg| arg.contains(name.as_str())));
+        let (paths, keys): (Vec<_>, Vec<_>) = names.iter().partition(|name| name.starts_with('/'));
+        if names.is_empty() {
+            return Ok(true);
+        }
+        let Some(env) = env()? else {
+            return Ok(false);
+        };
+        fn value<'a>(env: &'a [String], key: &str) -> Option<&'a str> {
+            env.iter()
+                .find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
+        }
+        let mut unplanned = Vec::new();
+        for key in keys {
+            let held = value(&env, key);
+            // The first entry per key is the one the runtime gets.
+            let planned = self.environment.iter().find(|entry| entry.key() == key);
+            match (planned.map(EnvEntry::value), held) {
+                (None, Some(held)) => unplanned.push((key, held)),
+                (planned, held) if planned != held => return Ok(false),
+                _ => {}
+            }
+        }
+        if !unplanned.is_empty() {
+            let image = image_env()?;
+            if (unplanned.iter()).any(|(key, held)| value(&image, key) != Some(*held)) {
+                return Ok(false);
+            }
+        }
+        if paths.is_empty() {
+            return Ok(true);
+        }
+        let binds = binds()?;
+        let bound = |volumes: &[VolumeMount], path: &str| {
+            let volume = volumes.iter().find(|v| v.container_path == path)?;
+            Some((canonical_source(&volume.host_path), volume.read_only))
+        };
+        Ok(paths
+            .into_iter()
+            .all(|path| bound(&self.volumes, path) == bound(&binds, path)))
+    }
+
+    /// [`Self::provider_inputs_match`] for a container created from `built`.
+    #[cfg(test)]
+    pub(crate) fn reuses_container_of(&self, built: &ContainerConfig) -> bool {
+        let label = serde_json::to_string(&built.provider_inputs).unwrap();
+        let mut env: Vec<String> = Vec::new();
+        for entry in &built.environment {
+            env.push(format!("{}={}", entry.key(), entry.value()));
+        }
+        let matched = self.provider_inputs_match(
+            Some(&label),
+            || Ok::<_, std::convert::Infallible>(Some(env)),
+            || Ok(Vec::new()),
+            || Ok(built.volumes.clone()),
+        );
+        matched.unwrap()
+    }
+
     pub(crate) fn mount_fingerprint(&self) -> String {
         use sha2::{Digest, Sha256};
 
@@ -440,6 +395,128 @@ impl ContainerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_is_reused_for_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let bind = |file: &str, read_only| {
+            let host = dir.path().join(file);
+            std::fs::write(&host, "").unwrap();
+            vec![VolumeMount {
+                host_path: host.to_string_lossy().into_owned(),
+                container_path: "/root/key".into(),
+                read_only,
+            }]
+        };
+        let mut plan = ContainerConfig {
+            volumes: bind("a", true),
+            environment: vec![EnvEntry::Literal {
+                key: "KEY".into(),
+                value: "1".into(),
+            }],
+            provider_inputs: ["KEY", "/root/key"].map(String::from).into(),
+            ..Default::default()
+        };
+        let label = r#"["OLD"]"#;
+        // (label, container env, image env, container binds, reused)
+        for (case, label, env, image, binds, reused) in [
+            (
+                "same",
+                Some(label),
+                Some("KEY=1 OTHER=x"),
+                "",
+                bind("a", true),
+                true,
+            ),
+            (
+                "unlabelled",
+                None,
+                Some("KEY=2"),
+                "",
+                bind("a", true),
+                false,
+            ),
+            (
+                "unset",
+                Some(label),
+                Some("OTHER=x"),
+                "",
+                bind("a", true),
+                false,
+            ),
+            (
+                "old key left",
+                Some(label),
+                Some("KEY=1 OLD=x"),
+                "",
+                bind("a", true),
+                false,
+            ),
+            (
+                "image key",
+                Some(label),
+                Some("KEY=1 OLD=x"),
+                "OLD=x",
+                bind("a", true),
+                true,
+            ),
+            (
+                "not reported",
+                Some(label),
+                None,
+                "",
+                bind("a", true),
+                false,
+            ),
+            ("no bind", Some(label), Some("KEY=1"), "", Vec::new(), false),
+            (
+                "other file",
+                Some(label),
+                Some("KEY=1"),
+                "",
+                bind("b", true),
+                false,
+            ),
+            (
+                "writable",
+                Some(label),
+                Some("KEY=1"),
+                "",
+                bind("a", false),
+                false,
+            ),
+        ] {
+            let list = |env: &str| env.split(' ').map(String::from).collect::<Vec<_>>();
+            let matched = plan.provider_inputs_match(
+                label,
+                || Ok::<_, ()>(env.map(list)),
+                || Ok(list(image)),
+                || Ok(binds),
+            );
+            assert_eq!(matched, Ok(reused), "{case}");
+        }
+        let unread = |plan: &ContainerConfig, label| {
+            plan.provider_inputs_match(label, || Err(()), || Err(()), || Err(()))
+        };
+        assert_eq!(
+            unread(&plan, None),
+            Err(()),
+            "a failed inspect decides nothing"
+        );
+        plan.run_policy.extra_run_args = vec!["-eKEY=2".into(), "-v=/x:/root/key".into()];
+        assert_eq!(
+            unread(&plan, None),
+            Ok(true),
+            "raw arguments outrank the plan"
+        );
+        plan.provider_inputs.clear();
+        assert_eq!(unread(&plan, None), Ok(true), "no provider on either side");
+        assert_eq!(
+            unread(&plan, Some(label)),
+            Err(()),
+            "the old agent's names count"
+        );
+    }
 
     #[test]
     fn publisher_home_must_be_explicit_and_is_fingerprinted() {
