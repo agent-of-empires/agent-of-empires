@@ -1146,7 +1146,8 @@ mod tests {
             id,
             &project.path().to_string_lossy(),
         ));
-        let _claim = state.acp_supervisor.begin_agent_switch_request(id).unwrap();
+        let claim = state.acp_supervisor.begin_agent_switch_request(id).unwrap();
+        claim.refuse_other_launches();
 
         let outcome = resume_one(Arc::clone(&state), target).await;
         assert!(matches!(outcome, ResumeOutcome::AdmissionDeferred));

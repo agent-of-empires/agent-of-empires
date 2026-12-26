@@ -1487,6 +1487,7 @@ async fn switch_acp_agent_inner(
         Ok(agent) => agent,
         Err(resp) => return resp,
     };
+    switch_request.refuse_other_launches();
     let instance =
         match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
             Ok(instance) => instance,
@@ -3890,6 +3891,40 @@ mod tests {
         assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
         let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
         assert_eq!(rows[0].tool, "claude");
+    }
+
+    /// The claim alone must not fail a launch already under way.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_launch_holding_the_exclusion_reserves_while_an_agent_switch_waits() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (_project, state, id) =
+            switch_fixture(crate::server::test_support::succeeding_launcher()).await;
+        let exclusion =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
+                .await
+                .unwrap();
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+        within("switch claims", async {
+            while !state.acp_supervisor.agent_switch_in_progress(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let reserved = state
+            .acp_supervisor
+            .reserve_spawn(
+                &id,
+                crate::acp::runner_lifecycle::ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await;
+
+        assert!(reserved.is_ok(), "{:?}", reserved.err());
+        drop(reserved);
+        drop(exclusion);
+        let resp = within("switch returns", switch).await.unwrap();
+        assert!(resp.status().is_success());
     }
 
     /// The stored write fails on a valid row: the caller gets the 500, no target

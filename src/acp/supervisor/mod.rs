@@ -139,6 +139,8 @@ struct SpawnRequestState {
     switches: HashMap<String, usize>,
     /// Sessions whose claimed switch changes the agent.
     agent_switches: HashSet<String>,
+    /// Agent switches that passed their checks: every other launch is refused.
+    launch_locks: HashSet<String>,
     /// Stops that may cancel a launch, per session. Unlike the disk intent it is set
     /// before the stop cancels or waits on anything.
     launch_cancelling_stops: HashMap<String, u64>,
@@ -151,10 +153,10 @@ struct SpawnFence {
 }
 
 impl SpawnRequestState {
-    /// Whether an agent switch other than `holder` has claimed the session.
+    /// Whether an agent switch other than `holder` refuses launches of the session.
     fn switching_agent(&self, session_id: &str, holder: Option<&SwitchRequestGuard>) -> bool {
         !holder.is_some_and(|claim| claim.agent && claim.session_id == session_id)
-            && self.agent_switches.contains(session_id)
+            && self.launch_locks.contains(session_id)
     }
 
     #[track_caller]
@@ -427,12 +429,25 @@ impl Drop for SwitchRequestGuard {
         let mut requests = lock_recover(&self.requests);
         if self.agent {
             requests.agent_switches.remove(&self.session_id);
+            requests.launch_locks.remove(&self.session_id);
         }
         if let Some(count) = requests.switches.get_mut(&self.session_id) {
             *count -= 1;
             if *count == 0 {
                 requests.switches.remove(&self.session_id);
             }
+        }
+    }
+}
+
+impl SwitchRequestGuard {
+    /// Until this agent switch ends, refuse every launch of the session but its own. Call under
+    /// the launch exclusion, so a launch already holding it is not refused.
+    pub fn refuse_other_launches(&self) {
+        if self.agent {
+            lock_recover(&self.requests)
+                .launch_locks
+                .insert(self.session_id.clone());
         }
     }
 }
@@ -1518,6 +1533,7 @@ mod tests {
             )
         };
         let claim = sup.begin_agent_switch_request("s").unwrap();
+        claim.refuse_other_launches();
         assert!(matches!(
             reserve().await,
             Err(SupervisorError::SwitchInProgress(_))
