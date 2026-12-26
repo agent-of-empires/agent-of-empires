@@ -783,13 +783,25 @@ pub struct LoginRequest {
 }
 
 /// Create a device-bound login session and build the success response (cookie and
-/// new-login push). Shared by every way to sign in.
+/// new-login push).
 pub(super) async fn issue_session(
     state: &Arc<AppState>,
     binding_bytes: &[u8],
     client_ip: std::net::IpAddr,
     headers: &axum::http::HeaderMap,
 ) -> axum::response::Response {
+    issue_named_session(state, binding_bytes, client_ip, headers)
+        .await
+        .1
+}
+
+/// [`issue_session`], with the new session's id. Shared by every way to sign in.
+pub(super) async fn issue_named_session(
+    state: &Arc<AppState>,
+    binding_bytes: &[u8],
+    client_ip: std::net::IpAddr,
+    headers: &axum::http::HeaderMap,
+) -> (String, axum::response::Response) {
     // Display-only, for the connected-devices label and the new-login push.
     let user_agent = headers
         .get(axum::http::header::USER_AGENT)
@@ -814,7 +826,7 @@ pub(super) async fn issue_session(
         header::SET_COOKIE,
         cookie.parse().expect("cookie format must be valid"),
     );
-    response
+    (session_id, response)
 }
 
 /// POST /api/login

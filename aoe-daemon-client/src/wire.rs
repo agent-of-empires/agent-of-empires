@@ -1008,6 +1008,8 @@ pub enum DeviceCodeStatus {
     },
     Allowed,
     SignedIn,
+    /// Too many wrong codes ended it.
+    TooManyGuesses,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

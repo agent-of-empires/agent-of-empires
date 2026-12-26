@@ -22,7 +22,7 @@ use super::access::{authority_from_url, norm_host, norm_origin};
 use super::api::api_error_with_code_header;
 use super::auth::{AuthenticatedBrowserSession, CredentialFreeCaller};
 use super::ip_discovery::{classify_host, IpKind};
-use super::login::{decode_binding_secret, issue_session};
+use super::login::{decode_binding_secret, issue_named_session};
 use super::rate_limit::AuthBudget;
 use super::AppState;
 use crate::daemon::{ApiErrorCode, DeviceCodeStatus, NewDeviceCode};
@@ -30,7 +30,8 @@ use crate::daemon::{ApiErrorCode, DeviceCodeStatus, NewDeviceCode};
 /// How long a code can be claimed and, once claimed, how long it waits for Allow.
 const CODE_LIFETIME: Duration = Duration::from_secs(120);
 
-/// The least time an allowed device has to collect its sign-in.
+/// The least time an allowed device has to collect its sign-in and, once it has, how long it may
+/// ask again because the answer was lost.
 const COLLECT_GRACE: Duration = Duration::from_secs(30);
 
 /// Wrong guesses, from anywhere, that end a code nobody has claimed. The rate limiter counts a burst
@@ -54,7 +55,12 @@ enum Stage {
     Open,
     Claimed(Claim),
     Allowed(Claim),
-    SignedIn,
+    SignedIn {
+        binding_hash: [u8; 32],
+        again_until: Instant,
+        login: Option<String>,
+    },
+    TooManyGuesses,
 }
 
 struct DeviceCode {
@@ -79,8 +85,8 @@ pub(super) enum Collect {
     Ended,
 }
 
-/// The live codes, one for each session that made one: its new code replaces its last, whatever
-/// the stage.
+/// The live codes, one for each session that made one: its new code replaces its last, unless that
+/// one has signed its device in.
 #[derive(Default)]
 pub(super) struct DeviceCodes {
     codes: Mutex<Vec<DeviceCode>>,
@@ -105,7 +111,9 @@ impl DeviceCodes {
         };
         let id = super::generate_token();
         let mut codes = self.live(now);
-        codes.retain(|code| code.owner.as_deref() != owner);
+        codes.retain(|code| {
+            code.owner.as_deref() != owner || matches!(code.stage, Stage::SignedIn { .. })
+        });
         codes.push(DeviceCode {
             id: id.clone(),
             owner: owner.map(str::to_string),
@@ -134,10 +142,12 @@ impl DeviceCodes {
             .find(|code| same(&code.code_hash, &presented))
         else {
             // A guess is a guess at every open code.
-            codes.retain_mut(|code| {
+            for code in codes.iter_mut() {
                 code.wrong_guesses += 1;
-                code.wrong_guesses < MAX_WRONG_GUESSES || !matches!(code.stage, Stage::Open)
-            });
+                if code.wrong_guesses >= MAX_WRONG_GUESSES && matches!(code.stage, Stage::Open) {
+                    code.stage = Stage::TooManyGuesses;
+                }
+            }
             return None;
         };
         match &live.stage {
@@ -172,7 +182,8 @@ impl DeviceCodes {
                 expires_in_secs,
             },
             Stage::Allowed(_) => DeviceCodeStatus::Allowed,
-            Stage::SignedIn => DeviceCodeStatus::SignedIn,
+            Stage::SignedIn { .. } => DeviceCodeStatus::SignedIn,
+            Stage::TooManyGuesses => DeviceCodeStatus::TooManyGuesses,
         })
     }
 
@@ -188,7 +199,7 @@ impl DeviceCodes {
                 true
             }
             other => {
-                let allowed = matches!(other, Stage::Allowed(_) | Stage::SignedIn);
+                let allowed = matches!(other, Stage::Allowed(_) | Stage::SignedIn { .. });
                 live.stage = other;
                 allowed
             }
@@ -200,25 +211,47 @@ impl DeviceCodes {
         self.live(now).retain(|code| !code.is(id, owner));
     }
 
-    /// Ends the code made by `session`, which has just signed out.
+    /// Ends the code made by `session`, and the one that signed it in, now that it has signed out.
     pub fn close_for_session(&self, session: &str) {
-        self.live(Instant::now())
-            .retain(|code| code.owner.as_deref() != Some(session));
+        self.live(Instant::now()).retain(|code| {
+            let signed_in = matches!(
+                &code.stage,
+                Stage::SignedIn { login: Some(login), .. } if login == session
+            );
+            code.owner.as_deref() != Some(session) && !signed_in
+        });
     }
 
     pub fn close_all(&self) {
         self.live(Instant::now()).clear();
     }
 
-    /// Whether the browser holding `binding` may sign in now. `Allowed` is answered once.
+    /// Whether the browser holding `binding` may sign in now. After `Allowed`, its login goes to
+    /// [`Self::signed_in`].
     pub fn collect(&self, binding: &[u8], now: Instant) -> Collect {
         let presented = hash(binding);
         let mut answer = Collect::Ended;
         for code in self.live(now).iter_mut() {
             match &code.stage {
                 Stage::Allowed(claim) if same(&claim.binding_hash, &presented) => {
-                    code.stage = Stage::SignedIn;
+                    code.stage = Stage::SignedIn {
+                        binding_hash: presented,
+                        again_until: now + COLLECT_GRACE,
+                        login: None,
+                    };
+                    // The device that chose Allow still has to see how it ended.
+                    code.expires_at = now + CODE_LIFETIME;
                     return Collect::Allowed;
+                }
+                Stage::SignedIn {
+                    binding_hash,
+                    again_until,
+                    ..
+                } if same(binding_hash, &presented)
+                    && now < *again_until
+                    && answer == Collect::Ended =>
+                {
+                    answer = Collect::Allowed;
                 }
                 Stage::Claimed(claim) if same(&claim.binding_hash, &presented) => {
                     answer = Collect::Waiting;
@@ -227,6 +260,27 @@ impl DeviceCodes {
             }
         }
         answer
+    }
+
+    /// Records the `login` a collect made. Returns the login to drop: the one it replaces, whose
+    /// answer was lost, or `login` itself when the code has ended meanwhile.
+    pub fn signed_in(&self, binding: &[u8], login: &str, now: Instant) -> Option<String> {
+        let presented = hash(binding);
+        self.live(now)
+            .iter_mut()
+            .filter_map(|code| match &mut code.stage {
+                Stage::SignedIn {
+                    binding_hash,
+                    again_until,
+                    login,
+                } if same(binding_hash, &presented) => Some((*again_until, login)),
+                _ => None,
+            })
+            .max_by_key(|(again_until, _)| *again_until)
+            .map_or_else(
+                || Some(login.to_string()),
+                |(_, held)| held.replace(login.to_string()),
+            )
     }
 }
 
@@ -471,8 +525,19 @@ pub async fn collect_handler(
         )
             .into_response(),
         Collect::Allowed => {
+            let (login, response) = issue_named_session(&state, &binding, ip, &headers).await;
+            let manager = &state.login_manager;
+            let dropped = manager
+                .device_codes
+                .signed_in(&binding, &login, Instant::now());
+            if let Some(dropped) = &dropped {
+                manager.revoke_session(dropped).await;
+            }
+            if dropped == Some(login) {
+                return ended();
+            }
             tracing::info!(target: "auth.device_code", %ip, "new device signed in");
-            issue_session(&state, &binding, ip, &headers).await
+            response
         }
         Collect::Ended => ended(),
     }
@@ -539,7 +604,6 @@ mod tests {
         assert!(codes.allow(&new.id, OWNER, now));
         assert_eq!(codes.collect(&OTHER, now), Collect::Ended);
         assert_eq!(codes.collect(&PHONE, now), Collect::Allowed);
-        assert_eq!(codes.collect(&PHONE, now), Collect::Ended);
         assert_eq!(codes.claim(&new.code, &PHONE, "phone", ip(), now), None);
         assert_eq!(
             codes.status(&new.id, OWNER, now),
@@ -548,14 +612,47 @@ mod tests {
     }
 
     #[test]
+    fn only_the_same_browser_may_collect_again_and_only_for_thirty_seconds() {
+        let now = Instant::now();
+        let (codes, new) = started(now);
+        codes.claim(&new.code, &PHONE, "phone", ip(), now).unwrap();
+        assert!(codes.allow(&new.id, OWNER, now));
+        assert_eq!(codes.collect(&PHONE, now), Collect::Allowed);
+        assert_eq!(codes.signed_in(&PHONE, "first", now), None);
+
+        let late = now + COLLECT_GRACE - Duration::from_secs(1);
+        assert_eq!(codes.collect(&OTHER, late), Collect::Ended);
+        assert_eq!(codes.collect(&PHONE, late), Collect::Allowed);
+        assert_eq!(
+            codes.signed_in(&PHONE, "second", late).as_deref(),
+            Some("first")
+        );
+        codes.close_for_session("first");
+        let ended = now + COLLECT_GRACE;
+        assert_eq!(codes.collect(&PHONE, ended), Collect::Ended);
+
+        assert_eq!(codes.collect(&PHONE, late), Collect::Allowed);
+        codes.close_for_session("second");
+        assert_eq!(codes.collect(&PHONE, late), Collect::Ended, "revoked");
+        assert_eq!(
+            codes.signed_in(&PHONE, "third", late).as_deref(),
+            Some("third")
+        );
+    }
+
+    #[test]
     fn a_code_ends_by_time_guesses_closing_replacing_and_sign_out() {
         type End = fn(&DeviceCodes, &NewCode, Instant) -> Instant;
         let ends: [(&str, End); 6] = [
             ("two minutes", |_, _, now| now + CODE_LIFETIME),
-            ("wrong guesses", |codes, _, now| {
+            ("wrong guesses", |codes, new, now| {
                 for _ in 0..MAX_WRONG_GUESSES {
                     codes.claim("wrong", &OTHER, "", ip(), now);
                 }
+                assert_eq!(
+                    codes.status(&new.id, OWNER, now),
+                    Some(DeviceCodeStatus::TooManyGuesses)
+                );
                 now
             }),
             ("closed", |codes, new, now| {
@@ -706,20 +803,28 @@ mod tests {
             .send("POST", &allow, ORIGIN, desktop, none.clone())
             .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, headers, _) = dash.send("POST", COLLECT, ORIGIN, None, phone).await;
-        assert_eq!(status, StatusCode::OK);
-        let cookie = headers["set-cookie"].to_str().unwrap();
-        let session = cookie
-            .strip_prefix("aoe_session=")
-            .and_then(|rest| rest.split(';').next())
-            .unwrap();
+        // The first answer is lost, so the phone asks again.
+        let mut logins = Vec::new();
+        for _ in 0..2 {
+            let (status, headers, _) = dash
+                .send("POST", COLLECT, ORIGIN, None, phone.clone())
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            let cookie = headers["set-cookie"].to_str().unwrap();
+            let login = cookie.strip_prefix("aoe_session=").unwrap();
+            logins.push(login.split(';').next().unwrap().to_string());
+        }
+        let [first, session] = [&logins[0], &logins[1]];
 
         let manager = &dash.state.login_manager;
+        assert!(!manager.session_live(first).await);
         assert!(manager.validate_session(session, &PHONE).await);
         assert!(!manager.is_elevated(session).await);
         assert!(manager.revoke_session(session).await);
         assert!(!manager.session_live(session).await);
         assert!(manager.session_live(desktop.unwrap().0).await);
+        let (status, ..) = dash.send("POST", COLLECT, ORIGIN, None, phone).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "revoked, so not again");
 
         let logged = String::from_utf8(logged.lock().unwrap().clone()).unwrap();
         assert!(logged.contains("new device signed in"));
