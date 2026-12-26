@@ -2702,6 +2702,27 @@ impl Instance {
         Ok(())
     }
 
+    /// Release a bound selection that never reached the native constructor.
+    pub fn release_unissued_acp_selection(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+    ) -> anyhow::Result<()> {
+        if !expected.matches_pending(self, storage)? {
+            return Ok(());
+        }
+        let previous = expected.preimage.authority;
+        anyhow::ensure!(
+            expected.origin == EstablishmentOrigin::Selection
+                && expected.preimage.selection_matches(self)
+                && previous.is_none_or(|key| key.phase == AuthorityPhase::Applied),
+            EstablishmentRefusal::Superseded
+        );
+        self.acp_establishment =
+            previous.map(|key| AcpEstablishment::Applied { attempt_id: key.id });
+        Ok(())
+    }
+
     fn clear_acp_selection_for_fresh(&mut self) {
         self.acp_session_id = None;
         self.fork_pending = None;

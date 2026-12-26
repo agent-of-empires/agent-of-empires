@@ -628,6 +628,7 @@ pub struct EstablishmentDelivery {
     pub through: u64,
     pub original: bool,
     pub complete: bool,
+    sealed_unissued: bool,
     resolution: watch::Sender<EstablishmentResolution>,
 }
 
@@ -642,16 +643,17 @@ impl EstablishmentDelivery {
     pub(super) fn definitive_failure(&self) -> bool {
         use super::establishment::NativeEstablishmentOutcome;
 
-        self.receipt.as_ref().is_some_and(|receipt| {
-            matches!(
+        match self.receipt.as_deref() {
+            Some(receipt) => matches!(
                 receipt.outcome,
                 NativeEstablishmentOutcome::Failed {
                     reason: EstablishmentBlockReason::Rejected
                         | EstablishmentBlockReason::Unsupported
                         | EstablishmentBlockReason::NotIssued,
                 }
-            )
-        })
+            ),
+            None => self.sealed_unissued,
+        }
     }
 
     pub fn resolve(&self, result: EstablishmentResolution) {
@@ -1293,6 +1295,8 @@ impl ProjectionState {
             }
             None => return None,
         };
+        let sealed_unissued =
+            receipt.is_none() && failure == Some(EstablishmentBlockReason::NotIssued);
         let (resolution, _) = watch::channel(EstablishmentResolution::Pending);
         let delivery = Arc::new(EstablishmentDelivery {
             attempt: Arc::clone(&window.attempt),
@@ -1302,6 +1306,7 @@ impl ProjectionState {
             through,
             original: window.original,
             complete: false,
+            sealed_unissued,
             resolution,
         });
         window.delivery = Some(Arc::clone(&delivery));
@@ -1993,6 +1998,13 @@ impl EventSender {
         if let Some(delivery) = &window.delivery {
             return Some(Arc::clone(delivery));
         }
+        let sealed_unissued = failure == Some(EstablishmentBlockReason::NotIssued)
+            && window.original
+            && !window.rpc_possible
+            && window.receipt.is_none();
+        if sealed_unissued {
+            window.sealed = true;
+        }
         window.lost |= permit.is_none();
         let (resolution, _) = watch::channel(EstablishmentResolution::Pending);
         let delivery = Arc::new(EstablishmentDelivery {
@@ -2003,6 +2015,7 @@ impl EventSender {
             through,
             original: window.original,
             complete: window.wire_closed && !window.lost,
+            sealed_unissued,
             resolution,
         });
         window.delivery = Some(Arc::clone(&delivery));
@@ -2152,8 +2165,8 @@ mod metadata_tests {
     use super::*;
     use crate::acp::state::BackgroundAgentStatus;
 
-    #[test]
-    fn proxy_fallback_seals_only_an_unissued_unverified_original_attempt() {
+    #[tokio::test]
+    async fn proxy_fallback_seals_only_an_unissued_unverified_original_attempt() {
         use crate::acp::establishment::{EstablishmentOrigin, EstablishmentTarget};
         use crate::acp::state::{NativeBindingState, NativeEventContext};
 
@@ -2192,6 +2205,23 @@ mod metadata_tests {
         assert!(!verified.seal_unissued_proxy_failure());
         assert!(!verified.seal_unissued_agent_switch(&attempt, uuid::Uuid::nil()));
         assert!(verified.seal_unissued_agent_switch(&attempt, producer));
+
+        for issued in [false, true] {
+            let projection = Arc::new(ProjectionState::new(Some(Arc::clone(&attempt))));
+            if issued {
+                assert!(projection.rpc_may_be_issued(attempt.id));
+            }
+            let (tx, _rx) = mpsc::channel(1);
+            let delivery = EventSender::tracked(tx, Arc::clone(&projection), None)
+                .close_establishment(Some(EstablishmentBlockReason::NotIssued))
+                .await
+                .unwrap();
+            assert!(delivery.receipt.is_none());
+            assert_eq!(delivery.definitive_failure(), !issued);
+            if !issued {
+                assert!(!projection.rpc_may_be_issued(attempt.id));
+            }
+        }
 
         assert!(!ProjectionState::read_only(Some(attempt)).seal_unissued_proxy_failure());
     }

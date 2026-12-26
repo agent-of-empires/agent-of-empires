@@ -8,6 +8,7 @@ use crate::acp::protocol::{
     StopAcpWorkerBody, StopAcpWorkerReceipt, SwitchAgentRequest, SwitchAgentResponse,
     SwitchProviderRequest, SwitchProviderResponse,
 };
+use crate::acp::state::StartupCause;
 use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
 use crate::server::acp_reconciler::{
     discard_restart_continuation, prepare_restart_continuation, resume_rate_limited, QuotaResume,
@@ -349,9 +350,9 @@ pub async fn spawn_acp(
     #[cfg(test)]
     crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#prepare")).await;
     let ensured = match preparation_fault(&id) {
-        Some(fault) => Err(fault),
+        Some(fault) => Err((fault, Some(exclusion))),
         None => {
-            crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
+            crate::server::acp_sandbox::ensure_container_holding_exclusion(
                 native.clone(),
                 instance.clone(),
                 exclusion,
@@ -370,9 +371,14 @@ pub async fn spawn_acp(
     }
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
-        Err(e) => {
-            if let Some(prepared) = prepared {
-                prepared.fail_preparation(&agent, &e);
+        Err((e, exclusion)) => {
+            if let Some(exclusion) = &exclusion {
+                exclusion.release_unissued_selection(&admission).await;
+            }
+            drop(reservation);
+            match prepared {
+                Some(prepared) => prepared.fail_preparation(&agent, &e, exclusion),
+                None => publish_unreadable_config(&state, &instance, exclusion, &e).await,
             }
             return launch_error_response("sandbox container ensure", &e);
         }
@@ -837,12 +843,14 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     #[cfg(test)]
     crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#prepare")).await;
     let ensured = match preparation_fault(&id) {
-        Some(fault) => Err(fault),
+        Some(fault) => Err((fault, Some(exclusion))),
         None => {
-            crate::server::acp_sandbox::ensure_container_for_session(
+            crate::server::acp_sandbox::ensure_container_holding_exclusion(
                 native.clone(),
                 instance.clone(),
                 exclusion,
+                None,
+                Vec::new(),
             )
             .await
         }
@@ -856,9 +864,14 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     }
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
-        Err(error) => {
-            if let Some(prepared) = prepared {
-                prepared.fail_preparation(&agent, &error);
+        Err((error, exclusion)) => {
+            if let Some(exclusion) = &exclusion {
+                exclusion.release_unissued_selection(&admission).await;
+            }
+            drop(reservation);
+            match prepared {
+                Some(prepared) => prepared.fail_preparation(&agent, &error, exclusion),
+                None => publish_unreadable_config(&state, &instance, exclusion, &error).await,
             }
             return launch_error_response("sandbox container ensure", &error);
         }
@@ -1010,6 +1023,46 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             }
             supervisor_error_response("restart spawn failed", &e)
         }
+    }
+}
+
+/// Published under the failed launch's `exclusion`, so its error can't land on a newer launch or
+/// replace a newer launch's error.
+async fn publish_unreadable_config(
+    state: &Arc<AppState>,
+    instance: &crate::session::Instance,
+    exclusion: Option<crate::server::acp_sandbox::LaunchExclusion>,
+    error: &anyhow::Error,
+) {
+    let (Some(cause @ StartupCause::SandboxConfigUnreadable { .. }), Some(_exclusion)) =
+        (StartupCause::of_launch_error(error), exclusion)
+    else {
+        return;
+    };
+    tracing::warn!(target: "http.api.acp", session = %instance.id,
+        "sandbox container ensure failed: {error:#}");
+    #[cfg(test)]
+    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+        "{}#unreadable",
+        instance.id
+    ))
+    .await;
+    let message = format!(
+        "sandbox container ensure failed: {}",
+        crate::server::acp_sandbox::launch_error_text(error)
+    );
+    let current = super::view::launch_is_current(
+        state,
+        &instance.id,
+        &instance.source_profile,
+        instance.lifecycle_generation,
+    )
+    .await;
+    let worker = state.acp_supervisor.worker_state(&instance.id).await;
+    if current && worker == crate::daemon::AcpWorkerState::Absent {
+        state
+            .acp_supervisor
+            .publish_launch_error(&instance.id, message, Some(cause), false);
     }
 }
 
@@ -3391,81 +3444,116 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_failed_agent_switch_before_native_rpc_restores_the_original_selection() {
-        use crate::acp::establishment::EstablishmentBlockReason;
-        use crate::acp::event_sender::{EventSender, ProjectionState};
-        use crate::session::{Instance, Status, Storage, View};
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn a_failed_agent_switch_before_native_rpc_restores_and_restarts_the_original_agent() {
+        use crate::server::managed::with_managed;
+        use crate::server::test_support as support;
+        use serde_json::json;
+        use std::time::Duration;
 
-        let _home = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        let mut row = Instance::new(
-            "agent switch launch failure",
-            project.path().to_str().unwrap(),
-        );
-        row.source_profile = "default".into();
-        row.view = View::Structured;
-        row.status = Status::Idle;
-        row.tool = "claude".into();
-        row.agent_name = Some("claude".into());
-        row.agent_model = Some("original-model".into());
-        row.acp_session_id = Some("original-sid".into());
-        crate::server::test_support::select_retained_for_test(&mut row);
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let launches = Arc::new(AtomicUsize::new(0));
-        let state = crate::server::test_support::build_test_app_state_with_launcher(
-            vec![row.clone()],
-            Arc::new({
-                let launches = launches.clone();
-                move |config, _| {
-                    launches.fetch_add(1, Ordering::SeqCst);
-                    Box::pin(async move {
-                        let lease = config.launch_lease.unwrap();
-                        let attempt = lease.admission().unwrap().establishment.unwrap();
-                        let projection = Arc::new(ProjectionState::new(Some(attempt)));
-                        lease
-                            .retirement()
-                            .retain_establishment_projection(Arc::clone(&projection));
-
-                        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-                        let events = EventSender::tracked(tx, projection, None);
-                        events
-                            .close_establishment(Some(EstablishmentBlockReason::NotIssued))
-                            .await;
-                        assert!(rx.try_recv().is_ok());
-
-                        Err(crate::acp::acp_client::AcpError::Spawn(
-                            "destination initialize failed".into(),
-                        ))
+        with_managed(|scope| {
+            Box::pin(async move {
+                for (label, eof) in [("switch-initialize-rejected", false), ("switch-initialize-eof", true)] {
+                    let original = support::managed_control_session(scope, label, "claude", None).await;
+                    let state = original.state.clone();
+                    let id = original.id().to_owned();
+                    let retained = find_instance(&state, &id).await.unwrap();
+                    let (seen, initialized) = tokio::sync::oneshot::channel();
+                    let mut seen = Some(seen);
+                    let (config, destination) = scope.native_peer(
+                        PathBuf::from(&retained.project_path),
+                        "codex",
+                        &retained.tool,
+                        move |request| {
+                            assert_eq!(request["method"], "initialize");
+                            let _ = seen.take().unwrap().send(());
+                            (!eof).then(|| json!({"jsonrpc":"2.0","id":request["id"],
+                                "error":{"code":-32603,"message":"fixture refused initialize"}}))
+                        },
+                    );
+                    scope.bind_external_launch(&id, config);
+                    let request = switch_acp_agent(
+                        State(state.clone()),
+                        Path(id.clone()),
+                        Ok(Json(SwitchAgentRequest {
+                            target: "codex".into(),
+                            model: None,
+                            reason: None,
+                        })),
+                    );
+                    let (response, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+                        tokio::join!(request, async {
+                            initialized.await.expect("destination receives initialize");
+                            if eof {
+                                destination.close_stdout().await;
+                            }
+                        })
                     })
-                }
-            }),
-        );
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let response = switch_acp_agent(
-            State(state),
-            Path(row.id.clone()),
-            Ok(Json(SwitchAgentRequest {
-                target: "codex".into(),
-                model: None,
-                reason: None,
-            })),
-        )
-        .await
-        .into_response();
+                    .await
+                    .expect("destination initialize failure settles before retrying");
+                    assert!(!response.into_response().status().is_success(), "{label}");
+                    assert_eq!(destination.requests(), ["initialize"], "{label}");
 
-        assert!(!response.status().is_success());
-        assert_eq!(launches.load(Ordering::SeqCst), 1);
-        let retained = Storage::open_unwatched("default")
-            .unwrap()
-            .load()
-            .unwrap()
-            .remove(0);
-        assert_eq!(retained.agent_name, row.agent_name);
-        assert_eq!(retained.agent_model, row.agent_model);
-        assert_eq!(retained.acp_session_id, row.acp_session_id);
-        assert_eq!(retained.resume_intent, row.resume_intent);
-        assert!(retained.require_resolved_acp_selection().is_ok());
+                    crate::server::acp_events::commit_background_bindings(&state).await;
+                    let row = support::load_instances_from_disk_for_test("test")
+                        .into_iter()
+                        .find(|row| row.id == id)
+                        .unwrap();
+                    assert_eq!(row.agent_name, retained.agent_name, "{label}");
+                    assert_eq!(row.agent_model, retained.agent_model, "{label}");
+                    assert_eq!(row.acp_session_id, retained.acp_session_id, "{label}");
+                    assert_eq!(row.resume_intent, retained.resume_intent, "{label}");
+                    assert!(row.require_resolved_acp_selection().is_ok(), "{label}");
+
+                    let sid = original.sid.clone();
+                    let (config, resumed_peer) = scope.native_peer(
+                        PathBuf::from(&row.project_path),
+                        "claude",
+                        &row.tool,
+                        move |request| Some(match request["method"].as_str().unwrap() {
+                            "initialize" => json!({"jsonrpc":"2.0","id":request["id"],
+                                "result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}),
+                            "session/load" => {
+                                assert_eq!(request["params"]["sessionId"], sid);
+                                json!({"jsonrpc":"2.0","id":request["id"],"result":{}})
+                            }
+                            "session/set_model" | "session/set_mode" =>
+                                json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+                            "session/set_config_option" =>
+                                json!({"jsonrpc":"2.0","id":request["id"],"result":{"configOptions":[]}}),
+                            other => panic!("unexpected Native request while restoring {label}: {other}"),
+                        }),
+                    );
+                    let events = scope.bind_external_launch(&id, config);
+                    let response = spawn_acp(
+                        State(state.clone()),
+                        Path(id.clone()),
+                        Ok(Json(SpawnAcpRequest {
+                            agent: Some("claude".into()),
+                            model: None,
+                            additional_dirs: Vec::new(),
+                            provider_env: Vec::new(),
+                        })),
+                    )
+                    .await
+                    .into_response();
+                    let status = response.status();
+                    let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+                    assert!(status.is_success(), "{label}: {status}, {}", String::from_utf8_lossy(&body));
+                    let resumed = scope.observe_external_resume(id, events).await;
+                    resumed.ready().await;
+                    let requests = resumed_peer.requests();
+                    assert_eq!(
+                        requests.iter().map(String::as_str)
+                            .filter(|method| matches!(*method, "session/load" | "session/new" | "session/fork"))
+                            .collect::<Vec<_>>(),
+                        ["session/load"],
+                        "{label}",
+                    );
+                    resumed.shutdown().await.unwrap();
+                }
+            })
+        })
+        .await;
     }
 
     async fn assert_capacity_refusal_preserves_native_stop(prompt: bool) {

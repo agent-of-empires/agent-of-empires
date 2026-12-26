@@ -747,6 +747,7 @@ export type StartupCause =
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
+  | { kind: "sandbox_config_unreadable"; path: string; repair?: string }
   | { kind: "adapter_setup_failed"; adapter: string; repair?: string }
   | { kind: "agent_cli_missing"; agent: string }
   | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string };
@@ -764,6 +765,7 @@ const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "container_missing",
   "sandbox_login_required",
   "sandbox_login_unsupported",
+  "sandbox_config_unreadable",
   "adapter_setup_failed",
   "agent_cli_missing",
   "adapter_unavailable",
@@ -1954,8 +1956,11 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     next.establishmentRevision = null;
     next.startupError = event.AgentStartupError.message;
     next.startupCause = diagnosed;
-    // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error.
-    const retried = state.restartInFlight && !next.startupCause ? state.retriedError : null;
+    // An unreadable config can be published before the Retry's HTTP error.
+    const retried =
+      diagnosed?.kind === "sandbox_config_unreadable" || (state.restartInFlight && !diagnosed)
+        ? state.retriedError
+        : null;
     endRestart(next);
     next.retriedError = retried;
     next.restartFailedStart = state.restartInFlight && state.retriedError === null;

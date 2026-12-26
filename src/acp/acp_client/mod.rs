@@ -82,7 +82,7 @@ use crate::acp::approvals::{ApprovalDecision, Nonce};
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::fs_handler::{FsPolicy, SandboxPathMap};
-use crate::acp::state::{AcpSessionId, TurnIdentity};
+use crate::acp::state::{AcpConnectionPhase, AcpConnectionSource, AcpSessionId, TurnIdentity};
 use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
 use agent_client_protocol::v1::schema::{
@@ -714,6 +714,17 @@ impl PendingRunnerConnection {
                 &error,
                 AcpError::IncompatibleAgent(error)
                     if matches!(error.detail, crate::acp::state::StartupErrorDetail::InvalidProxyHello { .. })
+            ) {
+                return Err(error);
+            }
+            // A runner-observed native loss before Fresh initialization
+            // completes is a construction failure, not a retained SDK route.
+            if matches!(
+                &error,
+                AcpError::ConnectionUnavailable(loss)
+                    if owned
+                        && loss.source == AcpConnectionSource::Native
+                        && loss.phase == AcpConnectionPhase::Initializing
             ) {
                 return Err(error);
             }
