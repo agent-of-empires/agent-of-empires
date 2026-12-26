@@ -72,8 +72,15 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
       return;
     }
     focused.current = null;
-    const next = container.current?.querySelector<HTMLElement>(ENABLED_BUTTON);
-    (next ?? focusFallback?.current)?.focus();
+    // A prompt replaced by a different one must not hand focus to the new prompt's
+    // Allow, or a stray Enter would answer it unread. Focus the card itself instead.
+    const nextCard = container.current?.querySelector<HTMLElement>('[data-testid="pane-approval"]');
+    if (nextCard) {
+      if (!nextCard.hasAttribute("tabindex")) nextCard.setAttribute("tabindex", "-1");
+      nextCard.focus();
+      return;
+    }
+    focusFallback?.current?.focus();
   }, [approvals, answered, accepted, inflight, focusFallback]);
 
   if (pending.length === 0) return null;
@@ -121,11 +128,20 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
               if (node) cards.current.set(approval.nonce, node);
               else cards.current.delete(approval.nonce);
             }}
+            tabIndex={-1}
+            aria-labelledby={titleId}
             onFocus={() => {
               focused.current = approval.nonce;
             }}
+            onBlur={() => {
+              const card = cards.current.get(approval.nonce);
+              const active = document.activeElement;
+              if (active && active !== document.body && (!card || !card.contains(active))) {
+                if (focused.current === approval.nonce) focused.current = null;
+              }
+            }}
             data-testid="pane-approval"
-            className={PROMPT_CARD}
+            className={`${PROMPT_CARD} border-surface-600 bg-surface-850 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500`}
           >
             <div className={PROMPT_CARD_HEADER}>
               {approval.destructive ? (
@@ -194,9 +210,15 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
               role="status"
               aria-live="polite"
               data-testid="pane-approval-error"
-              className={failed?.nonce === approval.nonce ? PROMPT_ERROR : "sr-only"}
+              className={
+                failed?.nonce === approval.nonce
+                  ? PROMPT_ERROR
+                  : retry
+                    ? "px-3 text-xs md:text-meta text-text-muted"
+                    : "sr-only"
+              }
             >
-              {failed?.nonce === approval.nonce ? failed.message : ""}
+              {failed?.nonce === approval.nonce ? failed.message : retry ? "Sent, waiting for the agent" : ""}
             </p>
           </div>
         );

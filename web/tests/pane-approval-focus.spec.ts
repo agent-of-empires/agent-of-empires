@@ -58,27 +58,6 @@ async function openPaneCards(page: Page, approvals: unknown[], reply?: ReplyHand
   return mock;
 }
 
-test("answering the first card moves focus to the next card when the row clears it", async ({ page }) => {
-  const mock = await openPaneCards(page, [
-    paneApproval("pane-a", "Allow edit?"),
-    paneApproval("pane-b", "Run command?"),
-  ]);
-  const cards = page.getByTestId("pane-approval");
-  const allow = cards.nth(0).getByRole("button", { name: "Allow", exact: true });
-  await allow.focus();
-  await allow.click();
-
-  // A 204 keeps the card retryable until the row stops publishing the nonce.
-  const retry = cards.nth(0).getByRole("button", { name: /Retry Allow/ });
-  await expect(retry).toBeVisible();
-  await expect(retry).toBeFocused();
-  await expect(cards).toHaveCount(2);
-
-  mock.setSessionFields({ pending_approvals: [paneApproval("pane-b", "Run command?")] });
-  await expect(cards).toHaveCount(1, { timeout: ROW_POLL_TIMEOUT });
-  await expect(cards.nth(0).getByRole("button", { name: "Allow", exact: true })).toBeFocused();
-});
-
 test("answering the last card falls back to this Session's transcript once the row clears it", async ({ page }) => {
   const mock = await openPaneCards(page, [paneApproval("pane-last", "Allow edit?")]);
   const allow = page.getByTestId("pane-approval").getByRole("button", { name: "Allow", exact: true });
@@ -128,6 +107,25 @@ test("focus moved elsewhere while the answer is in flight stays there", async ({
   mock.setSessionFields({ pending_approvals: [] });
   await expect(card).toHaveCount(0, { timeout: ROW_POLL_TIMEOUT });
   await expect(page.locator("#elsewhere")).toBeFocused();
+});
+
+test("a prompt swapped in by one row update does not take a fresh Enter", async ({ page }) => {
+  const requests: PaneRequest[] = [];
+  const mock = await openPaneCards(page, [paneApproval("pane-a", "Allow edit?")], async (request) => {
+    requests.push(request);
+    return { status: 204 };
+  });
+  const card = page.getByTestId("pane-approval");
+  const allow = card.getByRole("button", { name: "Allow", exact: true });
+  await allow.focus();
+
+  mock.setSessionFields({ pending_approvals: [paneApproval("pane-b", "Run command?")] });
+  await expect(card).toContainText("Run command?", { timeout: ROW_POLL_TIMEOUT });
+  await expect(card.getByRole("button", { name: "Allow", exact: true })).not.toBeFocused();
+
+  await page.keyboard.press("Enter");
+  await expect.poll(() => requests.length, { timeout: 1_000 }).toBe(0);
+  expect(requests).toEqual([]);
 });
 
 for (const decision of ["Allow", "Deny"] as const) {

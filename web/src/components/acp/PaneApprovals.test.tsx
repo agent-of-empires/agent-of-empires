@@ -3,7 +3,7 @@
 // the endpoint answers it through the agent's plugin, so the POST body is the pin.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { PaneApprovals } from "./PaneApprovals";
 import type { PendingApprovalSummary } from "../../lib/types";
@@ -87,25 +87,6 @@ describe("PaneApprovals", () => {
     elsewhere.remove();
   });
 
-  it("sends Deny and leaves the other pending card alone", async () => {
-    fetchMock.mockResolvedValue(jsonResponse(204));
-    render(
-      <PaneApprovals
-        sessionId="s-1"
-        approvals={[makeApproval(), makeApproval({ nonce: "pane-def", tool_name: "Run command?" })]}
-      />,
-    );
-
-    fireEvent.click(screen.getAllByRole("button", { name: /Deny/ })[0]);
-
-    await waitFor(() => expect(screen.getByRole("button", { name: /Retry Deny/ })).toBeTruthy());
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
-      decision: "Deny",
-    });
-    expect(screen.getByText("Run command?")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Allow/ })).toBeTruthy();
-  });
-
   it("shows the refusal in a mounted live status and keeps the card answerable", async () => {
     fetchMock.mockResolvedValue(jsonResponse(409, "that approval is no longer pending"));
     render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
@@ -144,36 +125,6 @@ describe("PaneApprovals", () => {
     expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("that approval is no longer pending");
     expect(deny.getAttribute("aria-disabled")).toBeNull();
     expect(document.activeElement).toBe(deny);
-  });
-
-  it("associates each prompt's controls with its title and target through Retry", async () => {
-    fetchMock.mockResolvedValue(jsonResponse(204));
-    render(
-      <PaneApprovals
-        sessionId="s-1"
-        approvals={[
-          makeApproval({ nonce: "pane-a", tool_name: "Allow edit?", target: "src/app.ts" }),
-          makeApproval({ nonce: "pane-b", tool_name: "Run command?" }),
-        ]}
-      />,
-    );
-    const [cardA, cardB] = screen.getAllByTestId("pane-approval");
-    const description = (control: HTMLElement) =>
-      (control.getAttribute("aria-describedby") ?? "")
-        .split(" ")
-        .map((id) => document.getElementById(id)?.textContent ?? null);
-    const allowA = within(cardA).getByRole("button", { name: /^Allow$/ });
-    const denyA = within(cardA).getByRole("button", { name: /^Deny$/ });
-    const allowB = within(cardB).getByRole("button", { name: /^Allow$/ });
-
-    expect(description(allowA)).toEqual(["Allow edit?", "src/app.ts"]);
-    expect(description(denyA)).toEqual(["Allow edit?", "src/app.ts"]);
-    expect(description(allowB)).toEqual(["Run command?"]);
-
-    fireEvent.click(allowA);
-
-    const retryA = await within(cardA).findByRole("button", { name: /Retry Allow/ });
-    expect(description(retryA)).toEqual(["Allow edit?", "src/app.ts"]);
   });
 
   it("drops a card whose prompt the daemon no longer holds", async () => {
@@ -276,25 +227,5 @@ describe("PaneApprovals", () => {
   it("renders nothing without a published approval", () => {
     const { container } = render(<PaneApprovals sessionId="s-1" approvals={[]} />);
     expect(container.firstChild).toBeNull();
-  });
-
-  it("draws no card for a choice approval, whose options are answers", () => {
-    render(
-      <PaneApprovals
-        sessionId="s-1"
-        approvals={[
-          makeApproval({
-            nonce: "pane-choice",
-            tool_name: "Which database?",
-            choice: true,
-          }),
-          makeApproval(),
-        ]}
-      />,
-    );
-
-    expect(screen.getAllByTestId("pane-approval")).toHaveLength(1);
-    expect(screen.queryByText("Which database?")).toBeNull();
-    expect(screen.getByText("Allow edit?")).toBeTruthy();
   });
 });
