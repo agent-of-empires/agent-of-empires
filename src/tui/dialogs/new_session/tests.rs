@@ -2,7 +2,7 @@ use super::*;
 use crate::session::test_support::declare_profile_agents;
 use crate::session::{Config, Instance, SandboxInfo};
 use crate::tui::dialogs::test_keys::{alt_key, ctrl_key, key};
-use crate::tui::dialogs::test_render::find;
+use crate::tui::dialogs::test_render::{self, find};
 use std::fs;
 
 const TEST_PATH: &str = ".";
@@ -55,7 +55,7 @@ fn screen_of(dialog: &mut NewSessionDialog, width: u16, height: u16) -> String {
 }
 
 fn draw(dialog: &mut NewSessionDialog) -> ratatui::buffer::Buffer {
-    crate::tui::dialogs::test_render::draw(100, 40, |f, theme| dialog.render(f, f.area(), theme))
+    test_render::draw(100, 40, |f, theme| dialog.render(f, f.area(), theme))
 }
 
 /// A suggestion with an empty prompt and no source text: just the Prompt row.
@@ -216,13 +216,10 @@ fn a_narrow_terminal_shows_the_whole_question_and_answers_where_they_are_clicked
             let mut dialog = single_tool_dialog();
             dialog.confirm_create_dir = create_dir;
             dialog.confirm_host_fork = host_fork;
-            let screen = screen_of(&mut dialog, width, 40);
-            assert!(screen.contains(question_end), "{width}: {screen}");
-            let byte = screen
-                .find(label)
-                .unwrap_or_else(|| panic!("{label} is clipped at {width}"));
-            let at = screen[..byte].chars().count() as u16;
-            let result = dialog.handle_click(at % width, at / width);
+            let buf = test_render::draw(width, 40, |f, theme| dialog.render(f, f.area(), theme));
+            find(&buf, question_end);
+            let (col, row) = find(&buf, label);
+            let result = dialog.handle_click(col, row);
             assert_eq!(matches!(result, Some(DialogResult::Submit(_))), submits);
             assert_eq!(
                 (dialog.confirm_create_dir, dialog.confirm_host_fork),
