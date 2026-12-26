@@ -2090,6 +2090,21 @@ mod tests {
             &manifest.replace("preassign = true", "preassign = false"),
         );
 
+        // Another store says nothing about a reserved id recorded in this one.
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        {
+            let _env =
+                crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", elsewhere)]);
+            let mut moved = inst.clone();
+            moved.agent_session_binding.as_mut().unwrap().provenance =
+                ConversationProvenance::Preallocated;
+            let prepared = moved
+                .prepare_launch_command(moved.conversation_state())
+                .unwrap();
+            assert!(prepared.is_existing);
+        }
+
         let mut prepared = inst
             .prepare_launch_command(inst.conversation_state())
             .unwrap();

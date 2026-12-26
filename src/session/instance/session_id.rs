@@ -279,7 +279,7 @@ impl Instance {
                 )
                 && !self.agent_session_binding.as_ref().is_some_and(|binding| {
                     binding.session_id == stored
-                        && binding.is_known()
+                        && (binding.is_known() || declared_preassigns.is_some())
                         && execution.is_some_and(|execution| {
                             binding.execution.as_ref().is_some_and(|bound| {
                                 bound.agent == execution.binding.agent
