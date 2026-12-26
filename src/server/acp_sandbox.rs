@@ -4,6 +4,7 @@ use crate::server::session_store::NativeSessionStore;
 use crate::session::{BeforeStartHook, Instance, Releasing, SessionStore};
 use anyhow::{Context, Result};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) struct LaunchExclusion {
     state: Arc<crate::server::AppState>,
@@ -18,6 +19,8 @@ pub(crate) struct LaunchExclusion {
         Option<crate::acp::runner_lifecycle::Lease>,
         crate::acp::runner_lifecycle::WorkerPhase,
     )>,
+    /// Ends every wait for the guards, see [`Self::acquire_cancellable`].
+    cancelled: CancellationToken,
 }
 
 impl LaunchExclusion {
@@ -46,7 +49,26 @@ impl LaunchExclusion {
             submission,
             released: None,
             owner: None,
+            cancelled: CancellationToken::new(),
         })
+    }
+
+    /// [`Self::acquire`] for a launch that already holds its lease. A purge keeps the guards
+    /// until that lease is gone, so `cancelled` ends this wait and the one after a hook.
+    /// `None` when it did.
+    pub(crate) async fn acquire_cancellable(
+        state: Arc<crate::server::AppState>,
+        id: &str,
+        submission: bool,
+        cancelled: &CancellationToken,
+    ) -> Option<Result<Self>> {
+        let acquired = cancelled
+            .run_until_cancelled(Self::acquire(state, id, submission))
+            .await?;
+        Some(acquired.map(|exclusion| Self {
+            cancelled: cancelled.clone(),
+            ..exclusion
+        }))
     }
 
     /// Gives the guards up for a hook run, which holds the session's resolution slot. It
@@ -73,11 +95,13 @@ impl LaunchExclusion {
             return Ok(());
         };
         let owner = self.owner.take();
-        *self = tokio::runtime::Handle::current().block_on(Self::acquire(
+        let acquired = tokio::runtime::Handle::current().block_on(Self::acquire_cancellable(
             self.state.clone(),
             &instance.id,
             submission,
-        ))?;
+            &self.cancelled,
+        ));
+        *self = acquired.context("the launch was cancelled during its hook")??;
         validate_launch(store, instance)?;
         let now = self.state.acp_supervisor.worker_owner(&instance.id);
         use crate::acp::runner_lifecycle::WorkerPhase;

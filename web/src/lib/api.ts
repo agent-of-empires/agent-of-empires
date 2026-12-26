@@ -36,6 +36,7 @@ import type {
 } from "./types";
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
+import type { LivePaneControl } from "./liveControl";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
@@ -569,14 +570,13 @@ export class PasteImageError extends Error {
   }
 }
 
-/**
- * Upload an image pasted or dropped into the live terminal. The host writes it
- * into the session worktree and returns the path the tmux pane can read, so
- * the CLI agent (e.g. Claude Code) attaches it. Resolves to null when
- * `canUpload` withdraws before the upload is sent; throws `PasteImageError`
- * when it fails. See #2678.
- */
-export async function pasteImage(id: string, file: File, canUpload: () => boolean): Promise<string | null> {
+/** Returns the image path visible to the receiving terminal, or null if upload admission was revoked. */
+export async function pasteImage(
+  id: string,
+  file: File,
+  surface: LivePaneControl["surface"],
+  canUpload: () => boolean,
+): Promise<string | null> {
   if (!canUpload()) return null;
   // Refused before it is read and encoded; the Daemon's MAX_PASTE_IMAGE_BYTES still decides.
   if (file.size > PASTE_IMAGE_MAX_BYTES) throw new PasteImageError("too_large");
@@ -584,7 +584,7 @@ export async function pasteImage(id: string, file: File, canUpload: () => boolea
   try {
     const data = await fileToBase64(file);
     if (!canUpload()) return null;
-    reply = await send(`/api/sessions/${id}/paste-image`, jsonInit("POST", { mime_type: file.type, data }));
+    reply = await send(`/api/sessions/${id}/paste-image`, jsonInit("POST", { mime_type: file.type, data, surface }));
   } catch {
     throw new PasteImageError("failed");
   }
