@@ -250,6 +250,33 @@ pub(crate) fn acp_declaration_applies(
     reserved.is_none() && takeover_keeps_builtin_id(entry)
 }
 
+/// Whether the one active plugin that supplies ACP agent `acp_agent` says its adapter
+/// forks. `None` when no plugin supplies it, or its takeover declares no fork, so the
+/// native definition answers.
+pub(crate) fn declared_structured_fork(
+    registry: &super::PluginRegistry,
+    acp_agent: &str,
+) -> Option<bool> {
+    let native_tool = crate::agents::terminal_tool_for_acp_agent(acp_agent);
+    let mut providers = registry.active().flat_map(|plugin| {
+        plugin
+            .manifest
+            .agent_integrations
+            .iter()
+            .filter(move |entry| {
+                entry.acp.as_ref().is_some_and(|acp| {
+                    acp.id == acp_agent || acp.aliases.iter().any(|alias| alias == acp_agent)
+                }) && native_tool.is_none_or(|tool| entry.tool == tool)
+                    && acp_declaration_applies(plugin, entry)
+            })
+    });
+    let entry = providers.next()?;
+    if providers.next().is_some() {
+        return None;
+    }
+    Some(entry.launch.as_ref()?.fork.as_ref()?.structured)
+}
+
 /// A takeover of a bundled tool keeps the built-in id, because sessions, profiles and pins
 /// key on it. An `acp` table on any other tool is not a takeover.
 pub(crate) fn takeover_keeps_builtin_id(entry: &AgentIntegrationContribution) -> bool {
@@ -599,15 +626,20 @@ impl DeclaredAgent {
         let mut definition = data.definition(entry, status)?;
         definition.mounts_hook_dir =
             status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
-        // A manifest declares no fork mechanism or argv grammar, so a declaration
-        // that takes over a bundled tool keeps that fallback's: without it AoE reads a
-        // `--fork` launch as one that honours a reserved child id, and adopts a
-        // placeholder the agent never learns. The store stays the fallback's,
-        // which every route reads by native identity.
+        // A takeover that declares no fork keeps the fallback's whole fork. The argv
+        // grammar and the store, which every route reads by native identity, always
+        // stay the fallback's.
         let fallback = super::bundled_agents::definition(&entry.tool);
         if let Some(fallback) = fallback {
-            definition.fork_strategy = fallback.fork_strategy;
-            definition.fork_host_only = fallback.fork_host_only;
+            if entry
+                .launch
+                .as_ref()
+                .is_none_or(|launch| launch.fork.is_none())
+            {
+                definition.fork_strategy = fallback.fork_strategy;
+                definition.fork_host_only = fallback.fork_host_only;
+                definition.structured_fork = fallback.structured_fork;
+            }
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
         } else {
@@ -693,8 +725,8 @@ fn selector_floor(agent: Option<&'static crate::agents::AgentDef<'static>>) -> V
         }) => floor.extend([existing, new_session]),
         _ => {}
     }
-    if let crate::agents::ForkStrategy::ValueFlag(flag) = agent.fork_strategy {
-        floor.push(flag);
+    if let crate::agents::ForkStrategy::Template(args) = agent.fork_strategy {
+        floor.extend(args.split(' ').filter(|word| word.starts_with('-')));
     }
     if agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::Omp) {
         floor.extend(crate::session::capture::OMP_RESUME_STYLE_FLAGS);
@@ -1449,6 +1481,16 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ));
         }
         lines.extend(launch_env_line(launch));
+        if let Some(fork) = &launch.fork {
+            let mut line = format!("  fork: {}", display_command(&fork.args));
+            if fork.structured {
+                line.push_str("; Structured view");
+            }
+            if fork.host_only {
+                line.push_str("; host only");
+            }
+            lines.push(line);
+        }
         if let Some(argv) = &launch.managed_argv {
             let grammar = super::bundled_agents::definition(&integration.tool)
                 .and_then(|bundled| bundled.argv_grammar())
@@ -5892,6 +5934,51 @@ sandbox = "unsupported"
                 assert!(argv.switches.contains(&"--verbose"));
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_takeover_keeps_the_bundled_fork_unless_it_declares_one() {
+        use crate::agents::ForkStrategy;
+        let argv = "[agent_integrations.launch.managed_argv]\nswitches = [\"--verbose\", \"--fork-session\"]\n";
+        let bundled = "--resume {parent} --fork-session --session-id {child}";
+        for (fork, args, structured) in [
+            ("", bundled, true),
+            (
+                "[agent_integrations.launch.fork]\nargs = \"--branch {parent}\"\n",
+                "--branch {parent}",
+                false,
+            ),
+        ] {
+            let manifest = bundled_manifest("aoe.x", 75, "claude", "launch command") + argv + fork;
+            let registry = test_registry(&[(manifest, true)]);
+            declared_agent(registry, "claude", std::iter::empty())
+                .unwrap()
+                .with_definition(|agent| {
+                    assert_eq!(agent.fork_strategy, ForkStrategy::Template(args));
+                    assert_eq!(agent.structured_fork, structured);
+                    // The bundled fork flag never becomes an ordinary switch.
+                    assert_eq!(agent.managed_argv_table().switches, ["--verbose"]);
+                })
+                .unwrap();
+        }
+    }
+
+    /// A declaration speaks for the ACP adapter it supplies, never for a built-in one
+    /// whose id it copies.
+    #[test]
+    fn a_declared_structured_fork_covers_only_its_own_acp_agent() {
+        let manifest = |acp_id: &str| {
+            bundled_manifest("acme.x", 75, "helper", "launch command")
+                + "[agent_integrations.launch.fork]\nargs = \"--fork {parent}\"\nstructured = true\n"
+                + &format!(
+                    "[agent_integrations.acp]\nid = \"{acp_id}\"\ndisplay_name = \"Helper\"\nfailure_policy = \"refuse\"\n\
+                     [agent_integrations.acp.proxy]\ncommand = \"proxy\"\nprotocol_version = 2\nprimitive_schema_version = 4\n"
+                )
+        };
+        let own = test_registry(&[(manifest("helper"), true)]);
+        assert_eq!(declared_structured_fork(&own, "helper"), Some(true));
+        let copied = test_registry(&[(manifest("codex"), true)]);
+        assert_eq!(declared_structured_fork(&copied, "codex"), None);
     }
 
     #[test]

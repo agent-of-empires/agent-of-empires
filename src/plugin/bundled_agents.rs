@@ -6,8 +6,8 @@
 use std::sync::LazyLock;
 
 use crate::agents::{
-    AgentDef, ForkStrategy, ResumeStrategy, SessionCaptureBackend, SessionCaptureContext,
-    SessionCaptureSpec, SessionSupport,
+    AgentDef, ResumeStrategy, SessionCaptureBackend, SessionCaptureContext, SessionCaptureSpec,
+    SessionSupport,
 };
 
 use super::agent_definition::DefinitionData;
@@ -24,14 +24,13 @@ static CLAUDE_MANIFEST: LazyLock<aoe_plugin_api::PluginManifest> =
     LazyLock::new(|| manifest(include_str!("../../assets/agents/claude.toml"), "claude"));
 static CLAUDE_DATA: LazyLock<DefinitionData<'static>> =
     LazyLock::new(|| DefinitionData::new(&CLAUDE_MANIFEST.agent_integrations[0]));
-/// The declaration lacks the pane detector, fork, non-strict hook
+/// The declaration lacks the pane detector, non-strict hook
 /// installation and session support: validation accepts `resume` only with OMP capture.
 static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
     let mut definition = CLAUDE_DATA
         .definition(&CLAUDE_MANIFEST.agent_integrations[0], false)
         .expect("bundled Claude fallback must declare a command");
     definition.detect_status = crate::tmux::status_detection::detect_claude_status;
-    definition.fork_strategy = ForkStrategy::ClaudeFork;
     if let Some(hooks) = definition.hook_config.as_mut() {
         hooks.strict = false;
     }
@@ -60,8 +59,6 @@ static OMP: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .expect("bundled OMP fallback must declare a command");
     definition.display_name = "Oh My Pi";
     definition.detect_status = crate::tmux::status_detection::detect_omp_status;
-    definition.fork_strategy = ForkStrategy::ValueFlag("--fork");
-    definition.fork_host_only = true;
     definition
 });
 

@@ -962,7 +962,7 @@ impl Instance {
             );
             anyhow::ensure!(
                 agent.can_fork_in(self.is_sandboxed()),
-                "{} mints the forked conversation id, and AoE can capture that id only in a sandbox",
+                "{} mints the forked conversation id, and AoE can't capture that id where this session runs",
                 agent.name
             );
             if matches!(fork_strategy, crate::agents::ForkStrategy::ServeFork) {
@@ -992,7 +992,7 @@ impl Instance {
                 }
                 None => anyhow::bail!("fork child seed is missing"),
             };
-            let fork_part = build_fork_flags(agent.name, &from, child_id, generation);
+            let fork_part = build_fork_flags(agent, &from, child_id, generation);
             anyhow::ensure!(
                 !fork_part.is_empty(),
                 "native agent cannot execute this fork"

@@ -2957,7 +2957,7 @@ method = "{tool}.session_id"
             }
         ));
         report(&state, &id, "launch-1", true).unwrap();
-        // The reservation no longer refuses; a declared agent has no fork strategy yet.
+        // The reservation no longer refuses; this declaration has no `launch.fork`.
         assert!(matches!(
             refusal(&row(&id)),
             crate::session::fork::ForkDenied::AgentCannotFork { .. }

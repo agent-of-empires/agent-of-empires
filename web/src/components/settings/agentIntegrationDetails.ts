@@ -133,6 +133,12 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
         `launch environment: ${launchEnv.map(([key, value]) => `${key}=${displayEnvValue(value)}`).join(", ")}`,
       );
     if (launch.aliases?.length) details.push(`aliases: ${launch.aliases.join(", ")}`);
+    if (launch.fork) {
+      const { args, structured, host_only } = launch.fork;
+      details.push(
+        `fork: ${[args, structured && "Structured view", host_only && "host only"].filter(Boolean).join("; ")}`,
+      );
+    }
     const argv = launch.managed_argv;
     if (argv) {
       for (const [label, list] of [

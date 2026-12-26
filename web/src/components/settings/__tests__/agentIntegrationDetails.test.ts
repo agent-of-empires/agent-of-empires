@@ -54,6 +54,7 @@ describe("agentIntegrationDetails", () => {
             session_name_flag: "--name",
             oneshot_cheap_model: "haiku",
             resume_command: "/resume {id}",
+            fork: { args: "--fork {parent}", structured: true, host_only: true },
             managed_argv: {
               switches: ["--verbose"],
               selector_flags: ["--continue"],
@@ -84,6 +85,7 @@ describe("agentIntegrationDetails", () => {
       "sandbox environment: HOME_DIR=/tmp\\u{1b}[2J",
       'launch environment: ID_FILE="{instance_dir}/session_id"',
       "aliases: alias",
+      "fork: --fork {parent}; Structured view; host only",
       "managed switches: --verbose",
       "Session selectors, which pick the conversation instead of AoE: --continue",
       "Disables AoE session hooks: --bare, --setting-sources without user",

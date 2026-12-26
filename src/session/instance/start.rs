@@ -1824,6 +1824,78 @@ mod tests {
         assert_eq!(report(&state, &id, &launch, false).unwrap(), applied);
     }
 
+    /// A tool only a plugin declares passes the fork gate and launches with its declared arguments.
+    #[test]
+    #[serial_test::serial]
+    fn a_plugin_only_agent_forks_with_its_declared_arguments() {
+        use crate::plugin::host_api::tests::{install_plugin_manifest, seed_reserved};
+        use crate::session::fork::{apply_terminal_fork_seed, terminal_fork_seed, ForkSeed};
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            tmp.path(),
+            "fork-helper",
+            "#!/bin/sh\nexit 1\n",
+        );
+        install_plugin_manifest(
+            "acme.fork",
+            r#"id = "acme.fork"
+name = "Fork"
+version = "1.0.0"
+api_version = 75
+[[agent_integrations]]
+tool = "fork-helper"
+command = "fork-helper"
+[agent_integrations.launch.fork]
+args = "--from {parent} --branch --as {child}"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--from"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "unsupported"
+"#,
+        );
+        seed_reserved(tmp.path(), "fork-helper", crate::session::Status::Stopped);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let mut parent = storage.load().unwrap().remove(0);
+        parent.agent_session_binding.as_mut().unwrap().provenance =
+            ConversationProvenance::Observed;
+
+        let seed = terminal_fork_seed(parent.fork_parent_ref().unwrap(), "branch-1".into(), false);
+        let Ok(ForkSeed::Terminal {
+            parent: binding,
+            child_session_id,
+            ..
+        }) = seed
+        else {
+            panic!("the declared agent must fork: {seed:?}");
+        };
+        let mut child = Instance::new("child", &tmp.path().to_string_lossy());
+        child.tool = "fork-helper".into();
+        let config = crate::session::config::SessionConfig::default();
+        apply_terminal_fork_seed(
+            &mut child,
+            &config,
+            "default",
+            *binding,
+            child_session_id,
+            None,
+        )
+        .unwrap();
+        let command = child
+            .prepare_launch_command(child.conversation_state())
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(
+            command.contains("--from minted --branch --as branch-1"),
+            "{command}"
+        );
+    }
+
     /// A reported-absent observed id whose recorded cwd is a symlink to the launch's cwd is the
     /// same execution: its binding is kept, nothing is excluded from capture, and the replacement
     /// launch's own report is accepted.

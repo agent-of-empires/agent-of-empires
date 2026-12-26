@@ -1,7 +1,7 @@
 //! Pure fork-eligibility logic for terminal sessions, plus the one-shot fork seed a new session
 //! carries.
 
-use crate::agents::{native_definition, ForkStrategy};
+use crate::agents::{native_definition, AgentDef, ForkStrategy};
 use crate::session::ConversationProvenance;
 
 /// The kind of one-shot fork a freshly-created session should perform on its first launch.
@@ -74,7 +74,7 @@ impl ForkDenied {
                 "Nothing to fork: session '{title}' runs agent '{agent}', which has no native fork capability."
             ),
             Self::ChildNotCapturable { agent } => format!(
-                "Nothing to fork: session '{title}' runs agent '{agent}', which mints the forked conversation id, and that id can only be captured for sandboxed sessions."
+                "Nothing to fork: session '{title}' runs agent '{agent}', which mints the forked conversation id, and AoE can't capture that id where this session runs."
             ),
             Self::SandboxedParent { agent } => format!(
                 "Nothing to fork: session '{title}' runs agent '{agent}' in a sandbox, and AoE forks this agent only on the host."
@@ -183,29 +183,22 @@ pub(crate) fn builtin_acp_registry() -> &'static crate::acp::AgentRegistry {
     REG.get_or_init(crate::acp::AgentRegistry::with_defaults)
 }
 
-/// True when `tool`/`agent_name` can run the structured ACP `session/fork` handshake: it maps to a
-/// built-in ACP adapter AND that adapter is verified to implement ACP `session/fork`. A custom
+/// True when `tool`/`agent_name` can run the structured ACP `session/fork` handshake: the
+/// adapter that runs it, a plugin's or the built-in one, is declared to implement it. A custom
 /// agent needs its config, so [`custom_structured_fork_capable`] answers for it.
-///
-/// The strategy is read from the native identity, not the listing, so a plugin
-/// taking the agent over does not hide the retained native adapter's fork.
-///
-/// Whether an agent can fork does not depend on which generation is installed,
-/// so these two predicates read the descriptor directly instead of probing the
-/// binary. They answer per row while a menu or a dashboard renders, and a probe
-/// there would spawn a subprocess on the render thread.
 pub fn structured_fork_capable(tool: &str, agent_name: Option<&str>) -> bool {
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-    builtin_acp_registry().get(resolved).is_some()
-        && crate::agents::terminal_tool_for_acp_agent(resolved)
+    crate::plugin::agent_integration::declared_structured_fork(&crate::plugin::registry(), resolved)
+        .unwrap_or_else(|| native_structured_fork(resolved))
+}
+
+/// Whether the built-in ACP adapter of `agent` forks. Read from the native identity, not the
+/// listing, so a terminal takeover does not hide the retained native adapter's fork.
+fn native_structured_fork(agent: &str) -> bool {
+    builtin_acp_registry().get(agent).is_some()
+        && crate::agents::terminal_tool_for_acp_agent(agent)
             .and_then(native_definition)
-            .is_some_and(|agent| match agent.fork_strategy {
-                ForkStrategy::EitherGeneration { legacy, current } => {
-                    matches!(legacy, ForkStrategy::ClaudeFork)
-                        && matches!(current, ForkStrategy::ClaudeFork)
-                }
-                strategy => matches!(strategy, ForkStrategy::ClaudeFork),
-            })
+            .is_some_and(|def| def.structured_fork)
 }
 
 /// True when a custom agent's own `agent_acp_cmd` can run `session/fork`: the
@@ -231,7 +224,7 @@ pub fn custom_structured_fork_capable(
         && session
             .agent_execution_as
             .get(resolved)
-            .is_some_and(|base| structured_fork_capable(base, None))
+            .is_some_and(|base| native_structured_fork(base))
 }
 
 /// Whether a structured fork of a parent running `tool`/`agent_name` in
@@ -270,18 +263,37 @@ pub fn structured_fork_capable_in(
         )
 }
 
-/// Whether a canonical native agent supports terminal forking. An agent that
-/// declares two generations is forkable when either arm is, since the installed
-/// binary sits on one side or the other and refusing on the strength of the arm
-/// that does not apply would hide a capability the user has.
-pub fn terminal_agent_can_fork(agent: &str) -> bool {
-    native_definition(agent).is_some_and(|def| match def.fork_strategy {
+/// Whether the native definition of `agent`, or the active declaration that provides it,
+/// passes `test`. The launch checks again with the definition it runs.
+///
+/// Menus and dashboards ask per row while they render, so this reads only memory and never
+/// probes the binary for its generation.
+fn any_definition(agent: &str, test: impl Fn(&AgentDef<'_>) -> bool) -> bool {
+    native_definition(agent).is_some_and(&test)
+        || crate::plugin::agent_integration::declared_agent(
+            crate::plugin::registry(),
+            agent,
+            std::iter::empty(),
+        )
+        .and_then(|declared| declared.with_definition(&test))
+        .unwrap_or(false)
+}
+
+fn forks(def: &AgentDef<'_>) -> bool {
+    match def.fork_strategy {
         ForkStrategy::EitherGeneration { legacy, current } => {
             !matches!(legacy, ForkStrategy::Unsupported)
                 || !matches!(current, ForkStrategy::Unsupported)
         }
         strategy => !matches!(strategy, ForkStrategy::Unsupported),
-    })
+    }
+}
+
+/// Whether an agent supports terminal forking. An agent that declares two generations is
+/// forkable when either arm is, since the installed binary sits on one side or the other and
+/// refusing on the strength of the arm that does not apply would hide a capability the user has.
+pub fn terminal_agent_can_fork(agent: &str) -> bool {
+    any_definition(agent, forks)
 }
 
 /// Whether `agent` can fork from a parent running `sandboxed` or not: it forks
@@ -289,8 +301,7 @@ pub fn terminal_agent_can_fork(agent: &str) -> bool {
 /// `sandboxed` is the parent row's runtime context, not its store's filesystem:
 /// a sandbox whose store is mounted from the host records `host` there.
 pub fn terminal_agent_can_fork_in(agent: &str, sandboxed: bool) -> bool {
-    terminal_agent_can_fork(agent)
-        && native_definition(agent).is_some_and(|def| def.can_fork_in(sandboxed))
+    any_definition(agent, |def| forks(def) && def.can_fork_in(sandboxed))
 }
 
 /// The child of an unattributed parent would launch another agent than the parent's.
@@ -436,12 +447,12 @@ pub fn terminal_fork_seed(
             agent: agent.to_owned(),
         });
     }
-    if sandboxed && native_definition(agent).is_some_and(|def| def.fork_host_only) {
-        return Err(ForkDenied::SandboxedParent {
-            agent: agent.to_owned(),
-        });
-    }
     if !terminal_agent_can_fork_in(agent, sandboxed) {
+        if sandboxed && any_definition(agent, |def| def.fork_host_only) {
+            return Err(ForkDenied::SandboxedParent {
+                agent: agent.to_owned(),
+            });
+        }
         return Err(ForkDenied::ChildNotCapturable {
             agent: agent.to_owned(),
         });
