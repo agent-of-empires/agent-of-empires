@@ -2141,6 +2141,198 @@ mod tests {
         }
     }
 
+    const FORK_PARENT: &str = "11111111-2222-4333-8444-555555555555";
+    const FORK_CHILD: &str = "22222222-3333-4444-8555-666666666666";
+
+    fn claude_row_in(root: &std::path::Path) -> (Instance, impl Sized) {
+        let home = crate::session::test_support::isolate_app_dir_at(root);
+        let path = crate::session::test_support::install_login_shell_path_command(
+            root,
+            "claude",
+            "#!/bin/sh\nexit 1\n",
+        );
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let mut row =
+            super::super::test_helpers::tool_instance("claude", project.to_str().unwrap());
+        row.source_profile = "unwritten-fork".into();
+        (row, (path, home))
+    }
+
+    fn seed_pending_fork(row: &mut Instance) {
+        row.resume_binding = row.agent_session_binding.clone();
+        row.set_agent_conversation(Some(FORK_CHILD.into()), None, None);
+        row.resume_intent = ResumeIntent::Fork {
+            from: FORK_PARENT.into(),
+        };
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, row);
+    }
+
+    fn install_claude_takeover() {
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude-takeover",
+            r#"
+id = "aoe.claude-takeover"
+name = "Claude takeover"
+version = "1.0.0"
+api_version = 62
+[[agent_integrations]]
+tool = "claude"
+command = "claude"
+[agent_integrations.launch.resume]
+kind = "flag_pair"
+existing = "--resume"
+new_session = "--session-id"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "unsupported"
+preassign = true
+"#,
+        );
+    }
+
+    fn launch_and_reload(row: &mut Instance) -> (String, Instance) {
+        let mut prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        row.apply_prepared_launch_state(&mut prepared, None);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        assert_eq!(
+            row.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
+            SidPersistOutcome::Published
+        );
+        (prepared.command.unwrap(), storage.load().unwrap().remove(0))
+    }
+
+    fn assert_forks_parent(command: &str) {
+        let fork = format!("--resume {FORK_PARENT} --fork-session --session-id {FORK_CHILD}");
+        assert!(command.contains(&fork), "{command}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unwritten_claude_fork_forks_again_until_its_child_is_written() {
+        use crate::session::instance::test_helpers::{
+            seed_claude_transcript, write_reserved_claude_transcript,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        seed_claude_transcript(&mut row, FORK_PARENT);
+        seed_pending_fork(&mut row);
+        let (first, mut stopped) = launch_and_reload(&mut row);
+        assert_forks_parent(&first);
+
+        let (second, mut restarted) = launch_and_reload(&mut stopped);
+        assert_forks_parent(&second);
+
+        write_reserved_claude_transcript(&restarted, FORK_CHILD);
+        let (resumed, written) = launch_and_reload(&mut restarted);
+        assert!(
+            resumed.contains(&format!("--resume {FORK_CHILD}")) && !resumed.contains(FORK_PARENT),
+            "{resumed}"
+        );
+        assert_eq!(written.resume_binding, None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unwritten_fork_with_a_missing_parent_is_refused_before_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        super::super::test_helpers::seed_claude_transcript(&mut row, FORK_PARENT);
+        seed_pending_fork(&mut row);
+        let (_, stopped) = launch_and_reload(&mut row);
+        let parent_transcript = directory
+            .path()
+            .join(".claude/projects")
+            .join(crate::session::capture::encode_claude_project_path(
+                &stopped.project_path,
+            ))
+            .join(format!("{FORK_PARENT}.jsonl"));
+        std::fs::remove_file(parent_transcript).unwrap();
+
+        let preflight = stopped
+            .preflight_resume_launch()
+            .map_err(|error| format!("{error:#}"));
+        assert!(
+            matches!(&preflight, Err(error) if error.contains(FORK_PARENT)),
+            "{preflight:?}"
+        );
+        let parent = stopped.resume_binding.map(|binding| binding.session_id);
+        assert_eq!(parent.as_deref(), Some(FORK_PARENT));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unwritten_fork_reported_by_a_claude_takeover_forks_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (mut row, _env) = claude_row_in(directory.path());
+        install_claude_takeover();
+        let parent = row.clone().prepare_launch_command(row.conversation_state());
+        let execution = parent.unwrap().execution.unwrap().binding;
+        assert!(execution.stores.is_empty(), "launched by the takeover");
+        row.agent_session_binding = Some(ConversationBinding {
+            session_id: FORK_PARENT.into(),
+            execution: Some(execution),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        seed_pending_fork(&mut row);
+        let (first, mut stopped) = launch_and_reload(&mut row);
+        assert_forks_parent(&first);
+        let launch_id = stopped.minted_launch.clone().unwrap().launch_id;
+        stopped.unwritten_pin = Some(super::super::UnwrittenPin {
+            session_id: FORK_CHILD.into(),
+            launch_id,
+        });
+
+        let (second, _) = launch_and_reload(&mut stopped);
+        assert_forks_parent(&second);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unwritten_fork_follows_an_account_swap() {
+        use crate::session::conversation_carry::{classify, ToolSwap};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("config.toml"),
+            "[session.agent_detect_as]\nother = \"claude\"\n\
+             [session.agent_config_dir]\nother = \"~/other-account\"\n",
+        )
+        .unwrap();
+        row.command = "claude".into();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&row.source_profile);
+        crate::session::config::profile_config::resolve_config_or_warn(&row.source_profile);
+        super::super::test_helpers::seed_claude_transcript(&mut row, FORK_PARENT);
+        seed_pending_fork(&mut row);
+        let (_, mut stopped) = launch_and_reload(&mut row);
+
+        let ToolSwap::KeepConversation(Some(carry)) =
+            classify(&stopped, &stopped.source_profile, "other")
+        else {
+            panic!("the other account has its own store");
+        };
+        stopped.swap_account_from("other", false);
+        carry.run_for(&mut stopped).unwrap();
+        let prepared = stopped
+            .prepare_launch_command(stopped.conversation_state())
+            .unwrap();
+        assert_forks_parent(&prepared.command.unwrap());
+        assert_eq!(
+            prepared.execution.unwrap().binding.stores,
+            [directory
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("other-account")]
+        );
+    }
+
     /// Legacy OpenCode's `--fork` mints a child no capture path records, so the
     /// launch spends the fork in memory and on disk, and a restart does not
     /// fork the parent again.
