@@ -60,8 +60,13 @@ for (const width of [1280, 375]) {
     await page.goto("/");
     const hide = page.getByRole("button", { name: "Hide sandbox image notice" });
     const chip = page.getByTestId("sandbox-pull-chip");
-    await hide.press("Enter");
+    await hide.focus();
+    await page.keyboard.down("Enter");
     await expect(chip).toBeFocused();
+    // A held Enter repeats on the chip, which must not bring the notice back.
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    await expect(hide).toBeHidden();
     await chip.press("Enter");
     await expect(hide).toBeFocused();
 
