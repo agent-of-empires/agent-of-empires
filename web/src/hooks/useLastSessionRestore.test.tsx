@@ -88,6 +88,16 @@ describe("useLastSessionRestore", () => {
     expect(localStorage.getItem(LAST_SESSION_KEY)).toBe("s1");
   });
 
+  it("a launch that stored nothing keeps what another window stores at that moment", () => {
+    stubStandalone(true);
+    vi.spyOn(Storage.prototype, "getItem").mockImplementationOnce(() => {
+      localStorage.setItem(LAST_SESSION_KEY, "s1");
+      return null;
+    });
+    setup("/");
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBe("s1");
+  });
+
   it("resolves a stored id that is absent from the list through the trash before dropping it", async () => {
     stubStandalone(true);
     localStorage.setItem(LAST_SESSION_KEY, "trashed");
