@@ -542,9 +542,13 @@ fn declared_managed_argv_matches_the_legacy_policy() {
                 legacy::validate(agent, &words).ok(),
                 "acceptance: {case}"
             );
+            // A takeover that keeps the claude fork reads its `--session-id` too, as the
+            // built-in claude does from its resume pair.
+            let kept = (agent.name == "claude" && args.starts_with("--session-id"))
+                .then(|| "--session-id".to_owned());
             assert_eq!(
                 super::session_id::session_selector(agent, &argv),
-                legacy::selector(agent, &argv),
+                legacy::selector(agent, &argv).or(kept),
                 "selector: {case}"
             );
             assert_eq!(

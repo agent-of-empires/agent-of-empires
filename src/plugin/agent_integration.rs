@@ -603,6 +603,7 @@ impl DeclaredAgent {
         // grammar and the store, which every route reads by native identity, always
         // stay the fallback's.
         let fallback = super::bundled_agents::definition(&entry.tool);
+        let mut kept_fork_flags = Vec::new();
         if let Some(fallback) = fallback {
             if entry
                 .launch
@@ -611,6 +612,7 @@ impl DeclaredAgent {
             {
                 definition.fork_strategy = fallback.fork_strategy;
                 definition.fork_host_only = fallback.fork_host_only;
+                kept_fork_flags = fork_flags(fallback.fork_strategy);
             }
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
@@ -629,12 +631,14 @@ impl DeclaredAgent {
             .managed_argv
             .or(bundled)
             .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV);
-        // The declaration's own resume and fork flags pick a conversation too, whichever table
-        // applies. An inherited table otherwise stays as it is.
+        // The resume and fork flags this takeover launches with, declared or kept from the
+        // fallback, pick a conversation too, whichever table applies. An inherited table
+        // otherwise stays as it is.
         let floor = match definition.managed_argv {
             Some(_) => argv_source.map_or_else(Vec::new, |agent| selector_floor(agent)),
             None => Vec::new(),
         };
+        let floor = union(&floor, &kept_fork_flags);
         let floor = union(
             &floor,
             &entry.launch.as_ref().map_or_else(Vec::new, launch_flags),
@@ -705,13 +709,25 @@ fn selector_floor<'a>(agent: &crate::agents::AgentDef<'a>) -> Vec<&'a str> {
         }) => floor.extend([existing, new_session]),
         _ => {}
     }
-    if let crate::agents::ForkStrategy::Template(args) = agent.fork_strategy {
-        floor.extend(args.split(' ').filter(|word| word.starts_with('-')));
-    }
+    floor.extend(fork_flags(agent.fork_strategy));
     if agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::Omp) {
         floor.extend(crate::session::capture::OMP_RESUME_STYLE_FLAGS);
     }
     floor
+}
+
+/// The options a fork template passes.
+fn fork_flags(strategy: crate::agents::ForkStrategy<'_>) -> Vec<&str> {
+    match strategy {
+        crate::agents::ForkStrategy::Template(args) => template_options(args),
+        _ => Vec::new(),
+    }
+}
+
+fn template_options(args: &str) -> Vec<&str> {
+    args.split(' ')
+        .filter(|word| word.starts_with('-'))
+        .collect()
 }
 
 /// The options a declared `resume` and `fork` pick a conversation with.
@@ -725,7 +741,7 @@ fn launch_flags(launch: &aoe_plugin_api::agent_integration::AgentLaunchDeclarati
         _ => Vec::new(),
     };
     if let Some(fork) = &launch.fork {
-        flags.extend(fork.args.split(' ').filter(|word| word.starts_with('-')));
+        flags.extend(template_options(&fork.args));
     }
     flags
 }
@@ -5976,6 +5992,35 @@ sandbox = "unsupported"
                     for flag in ["--agent", "--model"] {
                         assert!(argv.selector_flags.contains(&flag), "{tool} {flag}");
                         assert!(!argv.value_options.contains(&flag), "{tool} {flag}");
+                    }
+                })
+                .unwrap();
+        }
+    }
+
+    /// A takeover launches the fork it keeps, so that template's flags stay selectors.
+    #[test]
+    fn a_takeover_reads_the_fork_flags_it_keeps_as_selectors() {
+        let launch = "[agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--pick\"\n\
+            [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+            host = \"pane_scoped\"\nsandbox = \"unsupported\"\n";
+        let own_fork = "[agent_integrations.launch.fork]\nargs = \"--branch {parent}\"\n";
+        let claude = ["--resume", "--fork-session", "--session-id"];
+        for (tool, fork, flags, kept) in [
+            ("claude", "", &claude[..], true),
+            ("omp", "", &["--fork"][..], true),
+            ("claude", own_fork, &["--session-id"][..], false),
+        ] {
+            let manifest = format!(
+                "id = \"aoe.x\"\nname = \"X\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}\"\n{launch}{fork}"
+            );
+            declared_agent(test_registry(&[(manifest, true)]), tool, std::iter::empty())
+                .unwrap()
+                .with_definition(|agent| {
+                    let argv = agent.managed_argv_table();
+                    for flag in flags {
+                        assert_eq!(argv.selector_flags.contains(flag), kept, "{tool} {flag}");
                     }
                 })
                 .unwrap();
