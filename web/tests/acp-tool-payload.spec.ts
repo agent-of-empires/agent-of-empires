@@ -290,3 +290,46 @@ test("long keys and deep nesting keep every value on screen on a phone", async (
   await expect(showAll).toHaveCount(0);
   expect(await output.evaluate((el) => el.contains(document.activeElement))).toBe(true);
 });
+
+test("Tab skips the links a fold hides until Show all", async ({ page }) => {
+  const items = Array.from({ length: 40 }, (_, i) => `- item ${i}`).join("\n");
+  const message = `[shown](https://example.com/shown)\n\n${items}\n\n[hidden](https://example.com/hidden)`;
+  const mock = await mockAcpSession(page, {
+    title: "story-tool-payload-folded-links",
+    initialEvents: [
+      {
+        ToolCallStarted: {
+          tool_call: {
+            id: "payload-links",
+            name: "mcp__jobs__start_job",
+            kind: "other",
+            args_preview: JSON.stringify({ message }),
+            started_at: new Date().toISOString(),
+          },
+        },
+      },
+      { ToolCallCompleted: { tool_call_id: "payload-links", is_error: false, content: "ok" } },
+      stopped(),
+    ],
+  });
+  await openStructuredSession(page, mock);
+  await page
+    .getByRole("button")
+    .filter({ hasText: /start.job/i })
+    .first()
+    .tap();
+
+  const input = page.getByTestId("tool-input");
+  const shown = input.getByRole("link", { name: "shown" });
+  const showAll = input.getByRole("button", { name: "Show all" });
+  await expect(showAll).toBeVisible();
+  await shown.focus();
+  await page.keyboard.press("Tab");
+  await expect(showAll).toBeFocused();
+
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(shown).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(input.getByRole("link", { name: "hidden" })).toBeFocused();
+});

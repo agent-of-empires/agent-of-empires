@@ -5,6 +5,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -77,6 +78,17 @@ function BlockHeader({ label, children }: { label: string; children?: ReactNode 
 /** Opens the enclosing folds, so showing all of an inner block never leaves an outer one clipping it. */
 const FoldContext = createContext<(() => void) | null>(null);
 
+/** Takes the links and buttons that a closed fold cuts off out of the Tab order. Folds nest, so any one around counts. */
+function updateTabOrder(body: HTMLElement) {
+  for (const control of body.querySelectorAll<HTMLElement>("a, button")) {
+    const { top } = control.getBoundingClientRect();
+    let fold = control.closest("[data-folded]");
+    while (fold && top < fold.getBoundingClientRect().bottom) fold = fold.parentElement!.closest("[data-folded]");
+    if (fold) control.tabIndex = -1;
+    else control.removeAttribute("tabindex");
+  }
+}
+
 // Folds by line count, or by rendered height once laid out, so one long wrapped line folds too.
 function Fold({ rows, maxRows, children }: { rows: number; maxRows: number; children: ReactNode }) {
   const [showAll, setShowAll] = useState(false);
@@ -95,18 +107,23 @@ function Fold({ rows, maxRows, children }: { rows: number; maxRows: number; chil
       const limit = Number.parseFloat(getComputedStyle(el).fontSize) * maxRows * 1.6;
       const content = el.firstElementChild;
       if (!content) return;
-      const observer = new ResizeObserver(() => setTall(content.scrollHeight > limit));
+      const observer = new ResizeObserver(() => {
+        setTall(content.scrollHeight > limit);
+        updateTabOrder(el);
+      });
       observer.observe(content);
       return () => observer.disconnect();
     },
     [maxRows, showAll],
   );
   const folds = !showAll && (tall || rows > maxRows);
+  useLayoutEffect(() => updateTabOrder(bodyRef.current!), [folds]);
   return (
     <>
       <div
         ref={measure}
         tabIndex={-1}
+        data-folded={folds || undefined}
         className={folds ? "overflow-hidden outline-none" : "outline-none"}
         style={folds ? { maxHeight } : undefined}
       >
