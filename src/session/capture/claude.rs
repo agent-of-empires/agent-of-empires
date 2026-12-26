@@ -130,10 +130,19 @@ pub fn claude_transcript_lookup_in(
     }
 }
 
-/// [`claude_transcript_lookup_in`] over every project directory: `/cd` moves a transcript to another
-/// one, and `--resume` still finds it there. Follows links, as Claude does.
-pub fn claude_transcript_lookup_in_store(store: &Path, session_id: &str) -> Option<bool> {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
+/// [`claude_transcript_lookup_in`], then every other project directory: `/cd` moves a transcript to
+/// another one, and `--resume` still finds it there. Another directory that denies access counts as
+/// missing, or one folder left by `sudo` would fail every session that was never prompted.
+pub fn claude_transcript_lookup_in_store(
+    store: &Path,
+    agent_cwd: &str,
+    session_id: &str,
+) -> Option<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    let in_launch_folder = claude_transcript_lookup_in(store, agent_cwd, session_id);
+    if in_launch_folder != Some(false) {
+        return in_launch_folder;
+    }
     let projects = match std::fs::read_dir(store.join("projects")) {
         Ok(projects) => projects,
         Err(error) => return (error.kind() == NotFound).then_some(false),
@@ -144,7 +153,9 @@ pub fn claude_transcript_lookup_in_store(store: &Path, session_id: &str) -> Opti
         match project.and_then(|project| std::fs::metadata(project.path().join(&leaf))) {
             Ok(metadata) if metadata.is_file() => return Some(true),
             Ok(_) => {}
-            Err(error) => unreadable |= !matches!(error.kind(), NotFound | NotADirectory),
+            Err(error) => {
+                unreadable |= !matches!(error.kind(), NotFound | NotADirectory | PermissionDenied);
+            }
         }
     }
     (!unreadable).then_some(false)
@@ -198,11 +209,26 @@ mod tests {
         }
 
         let missing = "99999999-2222-4333-8444-555555555555";
-        let in_store = |sid| claude_transcript_lookup_in_store(store.path(), sid);
-        assert_eq!(in_store(sid), Some(true), "found despite the loop");
-        assert_eq!(in_store(missing), None, "the loop could hold it");
+        let in_store = |cwd, sid| claude_transcript_lookup_in_store(store.path(), cwd, sid);
+        assert_eq!(in_store("/moved-from", sid), Some(true));
+        assert_eq!(
+            in_store("/missing", missing),
+            None,
+            "the loop could hold it"
+        );
         std::fs::remove_file(dir("/loop")).unwrap();
-        assert_eq!(in_store(missing), Some(false));
+        std::fs::create_dir(dir("/denied")).unwrap();
+        let mode = |mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(dir("/denied"), mode).unwrap();
+        };
+        mode(0o000);
+        let elsewhere = in_store("/missing", missing);
+        let launched_there = in_store("/denied", missing);
+        let denies = std::fs::read_dir(dir("/denied")).is_err();
+        mode(0o700);
+        assert_eq!(elsewhere, Some(false));
+        assert_eq!(launched_there, if denies { None } else { Some(false) });
     }
 
     /// Absence is existence-only (an hour-old transcript still counts), and a declared

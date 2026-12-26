@@ -933,6 +933,7 @@ impl Instance {
         let execution = self.agent_session_binding.as_ref()?.execution.as_ref()?;
         crate::session::capture::claude_transcript_lookup_in_store(
             execution.stores.first()?,
+            &execution.cwd.to_string_lossy(),
             self.agent_session_id.as_deref()?,
         )
     }
@@ -974,14 +975,18 @@ impl Instance {
             return Ok(false);
         };
         let from = parent.session_id;
-        if let Some(store) = parent
+        let execution = parent
             .execution
             .as_ref()
-            .filter(|execution| execution.filesystem == "host")
-            .and_then(|execution| execution.stores.first())
+            .filter(|execution| execution.filesystem == "host");
+        if let Some((execution, store)) =
+            execution.and_then(|execution| Some((execution, execution.stores.first()?)))
         {
-            if crate::session::capture::claude_transcript_lookup_in_store(store, &from)
-                == Some(false)
+            if crate::session::capture::claude_transcript_lookup_in_store(
+                store,
+                &execution.cwd.to_string_lossy(),
+                &from,
+            ) == Some(false)
             {
                 return Err(anyhow::anyhow!(
                     "this fork has no conversation of its own and its parent conversation {from} is missing from {}; launch refused without replacing it; restore the parent, or start fresh with aoe session set-session-id {} \"\"",

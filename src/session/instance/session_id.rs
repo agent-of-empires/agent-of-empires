@@ -277,8 +277,12 @@ impl Instance {
                     .ok(),
                 }
                 .is_some_and(|store| {
-                    crate::session::capture::claude_transcript_lookup_in_store(&store, &stored)
-                        == Some(false)
+                    let cwd = execution.map_or(self.project_path.as_str().into(), |execution| {
+                        execution.inputs.cwd.to_string_lossy()
+                    });
+                    crate::session::capture::claude_transcript_lookup_in_store(
+                        &store, &cwd, &stored,
+                    ) == Some(false)
                 });
             if absent || reported_unwritten {
                 tracing::info!(
