@@ -35,6 +35,7 @@ pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
 
+pub(crate) use acp::PaneApprovals;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,

@@ -2544,15 +2544,17 @@ impl std::fmt::Display for ReportFailure {
 
 impl std::error::Error for ReportFailure {}
 
-/// Owner and liveness rules for a report.
+/// Owner, mode and size rules for a report or a durable reply.
 ///
 /// A sandboxed provider runs inside the container, where the writing uid is the
 /// container's (root in the AoE images), and on rootful Linux the host sees
 /// that uid unchanged. Only root can create a root-owned file, and root can
 /// already write any session's status, so this admits no writer that could not
-/// spoof one already. The report's pid is a container-namespace (or VM) pid, so
-/// the freshness bound is what proves it is live there.
-fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<(), ReportFailure> {
+/// spoof one already.
+fn check_file_shape(
+    meta: &std::fs::Metadata,
+    sandboxed: bool,
+) -> std::result::Result<(), ReportFailure> {
     let owner = meta.uid();
     if owner != nix::unistd::geteuid().as_raw() && !(sandboxed && owner == 0) {
         return Err(ReportFailure::rejected(
@@ -2572,11 +2574,29 @@ fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<
             "integration report exceeds size limit",
         ));
     }
+    Ok(())
+}
+
+/// Owner, mode, size and freshness rules for a report.
+///
+/// The report's pid is a container-namespace (or VM) pid, so the freshness
+/// bound is what proves it is live there.
+fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<(), ReportFailure> {
+    check_file_shape(meta, sandboxed)?;
     let modified = meta.modified().map_err(ReportFailure::rejected)?;
     if !modified.elapsed().is_ok_and(|age| age <= REPORT_MAX_AGE) {
         return Err(ReportFailure::stale("integration report expired"));
     }
     Ok(())
+}
+
+/// Durable replies outlive the report window so recovery after a restart still
+/// finds them; only the owner, mode and size checks apply.
+fn check_reply_file(
+    meta: &std::fs::Metadata,
+    sandboxed: bool,
+) -> std::result::Result<(), ReportFailure> {
+    check_file_shape(meta, sandboxed)
 }
 
 /// One read of an integration report.
@@ -2844,6 +2864,20 @@ pub fn respond(
     expected: &AgentIntegrationSnapshot,
     response: AgentIntegrationResponse,
 ) -> Result<()> {
+    publish_reply(instance, expected, response)?;
+    wake_pane(instance, &expected.reply_keys)
+}
+
+/// Validate the current provider identity and publish its reply atomically.
+///
+/// The reply file is what settles the prompt, so a caller that holds the accepted
+/// decision records it between this and [`wake_pane`]: a wake that fails must not
+/// lose the decision the provider is about to read.
+pub fn publish_reply(
+    instance: &Instance,
+    expected: &AgentIntegrationSnapshot,
+    response: AgentIntegrationResponse,
+) -> Result<()> {
     ensure!(
         eligible(instance),
         "session does not support provider integration replies"
@@ -2897,6 +2931,7 @@ pub fn respond(
         tmux.exists() && !tmux.is_pane_dead(),
         "target session is not live"
     );
+    let nonce = prompt_nonce(&current, prompt);
     let reply = AgentIntegrationReply {
         schema_version: 1,
         instance_id: &current.instance_id,
@@ -2904,6 +2939,7 @@ pub fn respond(
         writer_pid: current.writer_pid,
         revision: current.revision,
         prompt_id: prompt.id(),
+        nonce: &nonce,
         response_id: uuid::Uuid::new_v4().to_string(),
         response,
     };
@@ -2917,14 +2953,110 @@ pub fn respond(
         dir.as_fd(),
         &format!("integration-{}.reply.json", plugin.id()),
         &bytes,
-    )?;
-    let tokens: Vec<_> = current
-        .reply_keys
+    )
+}
+
+/// Send the keys a reply's provider declared into its pane.
+///
+/// [`publish_reply`] checks the target is live before it writes, so a caller that
+/// published a reply only has to say whether the pane was woken.
+pub fn wake_pane(instance: &Instance, reply_keys: &[String]) -> Result<()> {
+    let tokens: Vec<_> = reply_keys
         .iter()
         .map(|name| crate::agents::KeyToken::Named(name))
         .collect();
-    tmux.send_key_tokens(&tokens)
+    crate::tmux::Session::new(&instance.id, &instance.title)?
+        .send_key_tokens(&tokens)
         .map_err(|error| ReplyNotWoken(error.to_string()).into())
+}
+
+/// The choice a durable reply file already carries for this exact prompt.
+///
+/// The reply is written before the broker records the decision, so reading it
+/// recovers the accepted choice when that record was lost across a restart.
+pub fn published_reply_choice(
+    instance: &Instance,
+    snapshot: &AgentIntegrationSnapshot,
+    prompt: &AgentIntegrationPrompt,
+) -> Option<IntegrationApprovalChoice> {
+    if !eligible(instance) || custom_ownership(instance, &instance.tool) != CustomOwnership::Plugin
+    {
+        return None;
+    }
+    let registry = super::registry();
+    let plugin = provider(&registry, &instance.tool).ok()??;
+    let dir = dir_guard::open_instance_dir_read_only(&instance.id).ok()??;
+    let leaf = format!("integration-{}.reply.json", plugin.id());
+    let (meta, bytes) =
+        dir_guard::read_file_with_metadata_at(dir.as_fd(), &leaf, MAX_REPORT_BYTES + 1).ok()??;
+    if bytes.len() > MAX_REPORT_BYTES {
+        return None;
+    }
+    check_reply_file(&meta, instance.is_sandboxed()).ok()?;
+    let reply: StoredReply = serde_json::from_slice(&bytes).ok()?;
+    if reply.schema_version != 1
+        || reply.response_id.is_empty()
+        || reply.instance_id != snapshot.instance_id
+        || reply.provider_session_id != snapshot.provider_session_id
+        || reply.writer_pid != snapshot.writer_pid
+        || reply.revision != snapshot.revision
+        || reply.prompt_id != prompt.id()
+        || reply.nonce.is_empty()
+        || reply.nonce != prompt_nonce(snapshot, prompt)
+    {
+        return None;
+    }
+    validate_response(prompt, &reply.response).ok()?;
+    match reply.response {
+        AgentIntegrationResponse::Approval { choice } => Some(choice),
+        _ => None,
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredReply {
+    schema_version: u32,
+    instance_id: String,
+    provider_session_id: String,
+    writer_pid: u32,
+    revision: u64,
+    prompt_id: String,
+    #[serde(default)]
+    nonce: String,
+    response_id: String,
+    response: AgentIntegrationResponse,
+}
+
+/// Prefix of the nonce a pane prompt is published and answered under.
+pub const PANE_NONCE_PREFIX: &str = "pane-";
+
+/// The nonce a pane prompt is published and answered under.
+///
+/// It is derived from every field `same_prompt` compares, so one answer names one
+/// exact prompt however many Clients saw it, and an answer from a replaced launch,
+/// a changed provider or a changed approval is refused rather than written blind.
+/// Both the Daemon and a Client that read the snapshot compute the same value, so
+/// no nonce is stored between publishing and answering, and a prompt id needs no
+/// URL escaping.
+pub fn prompt_nonce(
+    snapshot: &AgentIntegrationSnapshot,
+    prompt: &AgentIntegrationPrompt,
+) -> String {
+    let identity = serde_json::json!([
+        snapshot.instance_id,
+        snapshot.launch_id,
+        snapshot.provider_version,
+        snapshot.provider_session_id,
+        snapshot.writer_pid,
+        snapshot.revision,
+        prompt,
+        snapshot.reply_keys,
+    ]);
+    let identity = serde_json::to_vec(&identity).unwrap_or_default();
+    let digest = aoe_plugin_api::PluginManifest::hash_bytes(&identity);
+    let digest = digest.strip_prefix("sha256:").unwrap_or(&digest);
+    format!("{PANE_NONCE_PREFIX}{}", &digest[..32])
 }
 
 #[cfg(test)]
@@ -3404,6 +3536,29 @@ deny = [{ kind = "literal", value = "n" }]
             .unwrap_err()
             .to_string()
             .contains("size limit"));
+    }
+
+    #[test]
+    fn check_reply_file_ignores_age_and_keeps_shape_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("reply.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        assert!(check_reply_file(&std::fs::metadata(&path).unwrap(), false).is_ok());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(check_reply_file(&std::fs::metadata(&path).unwrap(), false)
+            .unwrap_err()
+            .to_string()
+            .contains("mode 0600"));
     }
 
     #[cfg(target_os = "linux")]
@@ -4823,6 +4978,10 @@ api_version = 36
         assert_eq!(reply["prompt_id"], "approval");
         assert_eq!(reply["instance_id"], instance.id);
         assert_eq!(reply["response"]["choice"], "allow");
+        assert_eq!(
+            reply["nonce"],
+            prompt_nonce(&current, current.prompt.as_ref().unwrap())
+        );
 
         let mut pane = String::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -4855,6 +5014,90 @@ api_version = 36
         assert!(error.is::<ReplyNotWoken>(), "{error:#}");
         assert!(reply_path.exists());
         drop(registry);
+    }
+
+    #[test]
+    fn a_prompt_nonce_names_one_prompt_and_is_url_safe() {
+        let snapshot = AgentIntegrationSnapshot {
+            schema_version: 1,
+            instance_id: "s-1".into(),
+            provider_version: "1.0.0".into(),
+            provider_session_id: "p-1".into(),
+            writer_pid: 42,
+            launch_id: None,
+            revision: 3,
+            status: AgentIntegrationStatus::Waiting,
+            reply_keys: vec!["F12".into()],
+            prompt: None,
+        };
+        let prompt =
+            |id: &str| aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
+                id: id.into(),
+                title: "Run?".into(),
+                allow_always: false,
+            };
+        // A provider writes the prompt id, so it may hold anything: the nonce
+        // puts it in a URL path, so it must be stable and path-safe.
+        let nonce = prompt_nonce(&snapshot, &prompt("a/b c\u{1b}"));
+        assert!(nonce.starts_with(PANE_NONCE_PREFIX));
+        assert!(nonce.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        assert_eq!(nonce, prompt_nonce(&snapshot, &prompt("a/b c\u{1b}")));
+        assert_ne!(nonce, prompt_nonce(&snapshot, &prompt("other")));
+        let mut later = snapshot.clone();
+        later.revision += 1;
+        assert_ne!(
+            nonce,
+            prompt_nonce(&later, &prompt("a/b c\u{1b}")),
+            "a new revision is a new prompt"
+        );
+        let mut other_keys = snapshot.clone();
+        other_keys.reply_keys = vec!["F11".into()];
+        assert_ne!(
+            nonce,
+            prompt_nonce(&other_keys, &prompt("a/b c\u{1b}")),
+            "the wake keys are part of what an answer names"
+        );
+        // The rest of what `same_prompt` compares, so an answer cannot outlive a
+        // provider upgrade, a replacement launch or a changed approval.
+        let cases = [
+            ({
+                let mut other = snapshot.clone();
+                other.provider_version = "1.0.1".into();
+                other
+            }),
+            ({
+                let mut other = snapshot.clone();
+                other.launch_id = Some("launch-2".into());
+                other
+            }),
+            ({
+                let mut other = snapshot.clone();
+                other.provider_session_id = "p-2".into();
+                other
+            }),
+            ({
+                let mut other = snapshot.clone();
+                other.writer_pid += 1;
+                other
+            }),
+        ];
+        for other in cases {
+            assert_ne!(
+                nonce,
+                prompt_nonce(&other, &prompt("a/b c\u{1b}")),
+                "{other:?}"
+            );
+        }
+        let retitled = aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
+            id: "a/b c\u{1b}".into(),
+            title: "Run something else?".into(),
+            allow_always: false,
+        };
+        assert_ne!(
+            nonce,
+            prompt_nonce(&snapshot, &retitled),
+            "the approval the user saw is part of what an answer names"
+        );
     }
 
     use aoe_plugin_api::agent_integration::{
