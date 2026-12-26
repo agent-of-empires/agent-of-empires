@@ -33,7 +33,9 @@ Focusing or zooming a secondary tmux pane does not retarget them.
 
 ## Images
 
-Pasting an image, or dropping image files onto the terminal, uploads each one into the session's worktree and types its path at the prompt, as a native terminal types a dropped file's path, so an agent such as Claude Code can read it. In a sandboxed session the path is the one inside its container, which a Host paired shell cannot open. PNG, JPEG, GIF and WebP images up to 5 MiB are accepted, and dropped files that are not images are ignored. An image that is refused or fails to upload is not typed; an error names it and says why. The Daemon deletes the uploaded copy after an hour, unless it stops first.
+Pasting an image or dropping image files onto the terminal uploads each one into the session's worktree and types its path at the prompt. In a sandboxed session, the **Host** paired shell gets the absolute host path. The agent and the **Container** paired shell get the path inside the container. Switching shells or tabs during an upload won't send the path to the newly selected terminal.
+
+PNG, JPEG, GIF and WebP images up to 5 MiB are accepted, and dropped files that are not images are ignored. If an upload fails or is refused, an error names the image and says why its path wasn't typed. The Daemon deletes the uploaded copy after an hour, unless it stops first.
 
 ## Paired terminal
 
