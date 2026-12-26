@@ -904,6 +904,23 @@ fn managed_option_ok(value: &str) -> bool {
             .is_some_and(managed_word_ok)
 }
 
+/// Fork arguments: single-spaced options, with one `{parent}` and at most one
+/// `{child}`, each right after an option.
+fn fork_args_ok(value: &str) -> bool {
+    let words: Vec<&str> = value.split(' ').collect();
+    let count = |placeholder| words.iter().filter(|word| **word == placeholder).count();
+    value.len() <= crate::agent_integration::AGENT_FORK_ARGS_MAX
+        && count("{parent}") == 1
+        && count("{child}") <= 1
+        && words.iter().enumerate().all(|(index, word)| {
+            if matches!(*word, "{parent}" | "{child}") {
+                index > 0 && managed_option_ok(words[index - 1])
+            } else {
+                managed_option_ok(word)
+            }
+        })
+}
+
 /// At most [`MANAGED_ARGV_LIST_MAX`](crate::agent_integration::MANAGED_ARGV_LIST_MAX)
 /// distinct entries, each accepted by `ok`.
 fn managed_list_ok<'a>(
@@ -3231,6 +3248,18 @@ impl PluginManifest {
                         ),
                     );
                 }
+                if let Some(fork) = &launch.fork {
+                    check(
+                        self.api_version >= 75,
+                        format!("agent_integrations[{i}].launch.fork requires api_version >= 75"),
+                    );
+                    check(
+                        fork_args_ok(&fork.args),
+                        format!(
+                            "agent_integrations[{i}].launch.fork.args must be at most 128 bytes of single-spaced options with exactly one {{parent}} and at most one {{child}}, each right after an option"
+                        ),
+                    );
+                }
                 if let Some(argv) = &launch.managed_argv {
                     check(
                         self.api_version >= 72,
@@ -3285,16 +3314,22 @@ impl PluginManifest {
                         }) => vec![existing, new_session],
                         _ => Vec::new(),
                     };
+                    let fork_args = launch.fork.iter().flat_map(|fork| fork.args.split(' '));
                     check(
                         !argv
                             .selector_flags
                             .iter()
                             .chain(resume_flags)
+                            .map(String::as_str)
+                            .chain(fork_args)
                             .any(|flag| {
-                                argv.switches.contains(flag) || argv.value_options.contains(flag)
+                                argv.switches
+                                    .iter()
+                                    .chain(&argv.value_options)
+                                    .any(|option| option == flag)
                             }),
                         format!(
-                            "agent_integrations[{i}].launch.managed_argv lists a selector or resume flag as a switch or value option"
+                            "agent_integrations[{i}].launch.managed_argv lists a selector, resume or fork flag as a switch or value option"
                         ),
                     );
                 }

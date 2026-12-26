@@ -786,6 +786,10 @@ pub struct AgentLaunchDeclaration {
     /// means a bundled or the host's generic table, not "accept anything".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_argv: Option<ManagedArgvDeclaration>,
+    /// Requires API 75: how the agent forks a conversation. Absent means a
+    /// bundled agent's own fork, else no fork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<AgentForkDeclaration>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
     /// Environment this provider's launch adds on the host and in a container.
@@ -883,6 +887,24 @@ pub enum AgentResumeDeclaration {
         command: String,
     },
 }
+
+/// How an agent forks a conversation into a new session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentForkDeclaration {
+    /// Launch arguments: flags, one `{parent}` and at most one `{child}`, each
+    /// as a flag's value. Without `{child}` the agent mints the child id, so the
+    /// host forks only where `capture` can read it.
+    pub args: String,
+    /// The agent's ACP adapter supports `session/fork`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured: bool,
+    /// The fork reads the parent on the host, so a sandboxed parent is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_only: bool,
+}
+
+pub const AGENT_FORK_ARGS_MAX: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

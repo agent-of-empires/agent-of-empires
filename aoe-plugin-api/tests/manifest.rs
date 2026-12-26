@@ -2416,7 +2416,7 @@ fn managed_argv_requires_api_72_and_strict_tokens() {
         ),
         (
             "switches = [\"--continue\"]\nselector_flags = [\"--continue\"]",
-            "selector or resume flag",
+            "selector, resume or fork flag",
         ),
     ] {
         let errors = invalid(72, &declaration(bad));
@@ -2426,6 +2426,44 @@ fn managed_argv_requires_api_72_and_strict_tokens() {
         );
     }
     assert!(PluginManifest::from_toml_str(&manifest(72, &declaration("unknown = []"))).is_err());
+}
+
+#[test]
+fn fork_requires_api_75_and_a_flag_only_template() {
+    let declaration = |args: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.managed_argv]\nswitches = [\"--verbose\"]\n\
+             [agent_integrations.launch.fork]\nargs = \"{args}\"\n"
+        )
+    };
+    for good in [
+        "--fork {parent}",
+        "--resume {parent} --fork-session --session-id {child}",
+    ] {
+        parse(75, &declaration(good));
+    }
+    let long = format!("--{} {{parent}}", "a".repeat(130));
+    for (version, args, want) in [
+        (74, "--fork {parent}", "fork requires api_version >= 75"),
+        (75, "", "fork.args must be"),
+        (75, "--fork", "fork.args must be"),
+        (75, "{parent} --fork", "fork.args must be"),
+        (75, "fork {parent}", "fork.args must be"),
+        (75, "--fork={parent}", "fork.args must be"),
+        (75, "--fork {parent} {child}", "fork.args must be"),
+        (75, "--fork {parent} --from {parent}", "fork.args must be"),
+        (75, "--fork {parent} --id {other}", "fork.args must be"),
+        (75, "--fork {parent} --x;ls", "fork.args must be"),
+        (75, long.as_str(), "fork.args must be"),
+        (75, "--verbose {parent}", "selector, resume or fork flag"),
+    ] {
+        let errors = invalid(version, &declaration(args));
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{args}: {errors:?}"
+        );
+    }
 }
 
 #[test]
