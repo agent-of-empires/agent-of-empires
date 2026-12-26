@@ -629,11 +629,15 @@ impl DeclaredAgent {
             .managed_argv
             .or(bundled)
             .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV);
-        // The definition's own resume and fork flags pick a conversation too, whichever table
-        // it ends up with.
+        // The declaration's own resume and fork flags pick a conversation too, whichever table
+        // applies. An inherited table otherwise stays as it is.
+        let floor = match definition.managed_argv {
+            Some(_) => argv_source.map_or_else(Vec::new, |agent| selector_floor(agent)),
+            None => Vec::new(),
+        };
         let floor = union(
-            &argv_source.map_or_else(Vec::new, |agent| selector_floor(agent)),
-            &selector_floor(&definition),
+            &floor,
+            &entry.launch.as_ref().map_or_else(Vec::new, launch_flags),
         );
         let merged = MergedArgv::new(
             table,
@@ -708,6 +712,22 @@ fn selector_floor<'a>(agent: &crate::agents::AgentDef<'a>) -> Vec<&'a str> {
         floor.extend(crate::session::capture::OMP_RESUME_STYLE_FLAGS);
     }
     floor
+}
+
+/// The options a declared `resume` and `fork` pick a conversation with.
+fn launch_flags(launch: &aoe_plugin_api::agent_integration::AgentLaunchDeclaration) -> Vec<&str> {
+    let mut flags = match &launch.resume {
+        Some(AgentResumeDeclaration::Flag { flag }) => vec![flag.as_str()],
+        Some(AgentResumeDeclaration::FlagPair {
+            existing,
+            new_session,
+        }) => vec![existing.as_str(), new_session.as_str()],
+        _ => Vec::new(),
+    };
+    if let Some(fork) = &launch.fork {
+        flags.extend(fork.args.split(' ').filter(|word| word.starts_with('-')));
+    }
+    flags
 }
 
 /// A declared `managed_argv` joined with the bundled table's selector and hook-disabling
