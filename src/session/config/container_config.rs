@@ -1114,77 +1114,135 @@ fn sync_shared_credential(
     // subprocess); the file is read again under it, right before the write,
     // so another come-up or a container's own refresh in between is seen.
     crate::hooks::with_config_lock_policy(&shared, "lock", SymlinkPolicy::Never, || {
-        // A store copy over the cap may be the only login there is: keep it, and
-        // refuse a come-up whose route needs the shared file while that file
-        // keeps no usable credential.
-        let refusal = |shared_state: Option<String>| {
-            (fold == CredentialFold::Freshest
-                && needs_shared
-                && matches!(
-                    read_credential_file(sandbox_dir, name, SymlinkPolicy::Never),
-                    Ok(CredentialRead::Oversized)
-                ))
-            .then(|| OversizedCredentialCopy {
-                copy: sandbox_dir.join(name),
-                shared: shared_state.map(|state| (shared.clone(), state)),
-            })
-        };
-        let existing = match read_credential_file(root, name, SymlinkPolicy::Never) {
-            Ok(CredentialRead::Present(content)) => Some(content),
-            Ok(CredentialRead::Absent) => None,
-            Ok(CredentialRead::Oversized) => {
-                let state = format!("is over the {STORE_FILE_READ_MAX} byte cap");
-                if let Some(refusal) = refusal(Some(state)) {
-                    return Err(refusal.into());
-                }
-                tracing::warn!(target: "session.profile", path = %shared.display(),
-                    "Keeping the shared credential: it exceeds the cap");
-                return Ok(());
-            }
-            Err(error) => {
-                return Err(match refusal(Some(format!("cannot be read ({error:#})"))) {
-                    Some(refusal) => refusal.into(),
-                    None => error,
-                });
-            }
-        };
-        let existing_usable = credential.usable(existing.as_deref());
-        let mut winner: Option<&str> = None;
-        for (candidate, sandbox_chain) in &candidates {
-            if existing_usable && !(*sandbox_chain && fold == CredentialFold::Freshest) {
-                continue;
-            }
-            let current = winner.or(existing.as_deref());
-            if current
-                .is_none_or(|current| should_overwrite_credential(credential, current, candidate))
-            {
-                winner = Some(candidate);
-            }
-        }
-        let write = match (existing.as_deref(), winner) {
-            (None, None) => Some("{}".to_owned()),
-            (_, None) => None,
-            (existing, Some(winner)) => {
-                let merged = credential.merge(existing, winner);
-                if merged.len() as u64 > STORE_FILE_READ_MAX {
-                    tracing::warn!(target: "session.profile", path = %shared.display(),
-                        max = STORE_FILE_READ_MAX, "Keeping the shared credential: the merge exceeds the cap");
-                    None
-                } else {
-                    Some(merged)
-                }
-            }
-        };
-        if !credential.usable(write.as_deref().or(existing.as_deref())) {
-            if let Some(refusal) = refusal(None) {
-                return Err(refusal.into());
-            }
-        }
-        write.map_or(Ok(()), |content| {
+        shared_credential_write(
+            credential,
+            &shared,
+            sandbox_dir,
+            &candidates,
+            fold,
+            needs_shared,
+        )?
+        .map_or(Ok(()), |content| {
             write_credential_in_place(&shared, &content)
         })
     })?;
     Ok(Some(shared))
+}
+
+/// Refuse the come-up [`sync_shared_credential`] would refuse once `store`
+/// holds the credential copy now in `source`. Writes no credential.
+fn check_shared_credential(
+    mount: &AgentConfigMount,
+    host_dir: &Path,
+    store: &Path,
+    source: &Path,
+    fold: CredentialFold,
+    needs_shared: bool,
+) -> Result<()> {
+    let Some(credential) = mount.credential else {
+        return Ok(());
+    };
+    let name = credential.file();
+    let Some(shared) = shared_credential_path(store, name) else {
+        return Ok(());
+    };
+    let candidates = credential_candidates(mount, host_dir, source, name, fold, |service| {
+        crate::process::read_keychain_credential(service, STORE_FILE_READ_MAX)
+    });
+    let decide =
+        || shared_credential_write(credential, &shared, source, &candidates, fold, needs_shared);
+    // Locking a missing file would create its root and lock file.
+    let decided = if shared.exists() {
+        crate::hooks::with_config_lock_policy(&shared, "lock", SymlinkPolicy::Never, decide)
+    } else {
+        decide()
+    };
+    match decided {
+        Err(error) if error.is::<OversizedCredentialCopy>() => Err(error),
+        // The sync only warns about any other failure.
+        _ => Ok(()),
+    }
+}
+
+/// What a come-up writes to the `shared` credential file; `None` keeps it.
+///
+/// A store copy over the cap may be the only login there is: keep it, and
+/// refuse a come-up whose route needs the shared file while that file keeps no
+/// usable credential.
+fn shared_credential_write(
+    credential: &Credential,
+    shared: &Path,
+    store: &Path,
+    candidates: &[(String, bool)],
+    fold: CredentialFold,
+    needs_shared: bool,
+) -> Result<Option<String>> {
+    let (Some(root), name) = (shared.parent(), credential.file()) else {
+        return Ok(None);
+    };
+    let refusal = |shared_state: Option<String>| {
+        (fold == CredentialFold::Freshest
+            && needs_shared
+            && matches!(
+                read_credential_file(store, name, SymlinkPolicy::Never),
+                Ok(CredentialRead::Oversized)
+            ))
+        .then(|| OversizedCredentialCopy {
+            copy: store.join(name),
+            shared: shared_state.map(|state| (shared.to_path_buf(), state)),
+        })
+    };
+    let existing = match read_credential_file(root, name, SymlinkPolicy::Never) {
+        Ok(CredentialRead::Present(content)) => Some(content),
+        Ok(CredentialRead::Absent) => None,
+        Ok(CredentialRead::Oversized) => {
+            let state = format!("is over the {STORE_FILE_READ_MAX} byte cap");
+            if let Some(refusal) = refusal(Some(state)) {
+                return Err(refusal.into());
+            }
+            tracing::warn!(target: "session.profile", path = %shared.display(),
+                "Keeping the shared credential: it exceeds the cap");
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(match refusal(Some(format!("cannot be read ({error:#})"))) {
+                Some(refusal) => refusal.into(),
+                None => error,
+            });
+        }
+    };
+    let existing_usable = credential.usable(existing.as_deref());
+    let mut winner: Option<&str> = None;
+    for (candidate, sandbox_chain) in candidates {
+        if existing_usable && !(*sandbox_chain && fold == CredentialFold::Freshest) {
+            continue;
+        }
+        let current = winner.or(existing.as_deref());
+        if current.is_none_or(|current| should_overwrite_credential(credential, current, candidate))
+        {
+            winner = Some(candidate);
+        }
+    }
+    let write = match (existing.as_deref(), winner) {
+        (None, None) => Some("{}".to_owned()),
+        (_, None) => None,
+        (existing, Some(winner)) => {
+            let merged = credential.merge(existing, winner);
+            if merged.len() as u64 > STORE_FILE_READ_MAX {
+                tracing::warn!(target: "session.profile", path = %shared.display(),
+                    max = STORE_FILE_READ_MAX, "Keeping the shared credential: the merge exceeds the cap");
+                None
+            } else {
+                Some(merged)
+            }
+        }
+    };
+    if !credential.usable(write.as_deref().or(existing.as_deref())) {
+        if let Some(refusal) = refusal(None) {
+            return Err(refusal.into());
+        }
+    }
+    Ok(write)
 }
 
 /// A store's own credential copy over the read cap while the shared file holds
@@ -3940,9 +3998,12 @@ fn home_seed_mountable(
 /// What a config build may touch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigPass {
-    /// Refuse what no store decides, touching none: the store may still have to
-    /// move, which removes the container it is mounted in.
-    Check,
+    /// Refuse what the build would, seeding no store: it may still have to move,
+    /// which removes the container it is mounted in. `legacy_store` says it
+    /// moves out of the store its agent's sandboxes shared.
+    Check {
+        legacy_store: bool,
+    },
     Build,
 }
 
@@ -4099,7 +4160,39 @@ pub(crate) fn build_container_config(
         }
     }
 
-    if pass == ConfigPass::Check {
+    check_sandbox_seeds(
+        agent_selection,
+        profile_session_config,
+        instance_id,
+        Path::new(&workspace_path),
+    )?;
+    let declared_config_dir =
+        profile_session_config.agent_config_dir_for(agent_selection.tool, &home);
+    // Global-only and read without the repo merge.
+    let credential_fold = agent_selection
+        .credential_fold
+        .under(profile_config.sandbox.shared_credential);
+    let needs_shared = |mount: &AgentConfigMount| {
+        mount.credential.is_some_and(|credential| {
+            agent_selection
+                .launch_auth
+                .is_none_or(|auth| credential.needs(auth))
+        })
+    };
+
+    if let ConfigPass::Check { legacy_store } = pass {
+        for mount in mounts.iter().filter(|m| m.tool_name == config_tool) {
+            let host = declared_config_dir
+                .clone()
+                .unwrap_or_else(|| home.join(&mount.host_rel));
+            let store = host.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
+            // The move carries this file over unchanged.
+            let source = Some(host.join(SANDBOX_SUBDIR))
+                .filter(|legacy| legacy_store && legacy.is_dir())
+                .unwrap_or_else(|| store.clone());
+            let needed = needs_shared(mount);
+            check_shared_credential(mount, &host, &store, &source, credential_fold, needed)?;
+        }
         return Ok(None);
     }
 
@@ -4180,8 +4273,6 @@ pub(crate) fn build_container_config(
     }
 
     // Bind only the resolved agent's config, including declared custom roots.
-    let declared_config_dir =
-        profile_session_config.agent_config_dir_for(agent_selection.tool, &home);
     let mut active_sandbox_config: Option<(&AgentConfigMount, PathBuf)> = None;
     let auto_propagate = launch_config.global.skills.auto_propagate;
     let mut shared_credential_mounts = Vec::new();
@@ -4196,12 +4287,6 @@ pub(crate) fn build_container_config(
         &home,
         instance_id,
     )?;
-    check_sandbox_seeds(
-        agent_selection,
-        profile_session_config,
-        instance_id,
-        Path::new(&workspace_path),
-    )?;
     let _content_admission = crate::migrations::v033_isolate_sandbox_content::ensure_fresh_content(
         &crate::session::get_app_dir()?,
         &home,
@@ -4211,17 +4296,9 @@ pub(crate) fn build_container_config(
         profile_config,
         Path::new(&workspace_path),
     )?;
-    // Global-only and read without the repo merge.
-    let credential_fold = agent_selection
-        .credential_fold
-        .under(profile_config.sandbox.shared_credential);
     for mount in mounts.iter().filter(|m| m.tool_name == config_tool) {
         let container_path = agent_config_container_path(mount, CONTAINER_HOME, &environment);
-        let needs_shared = mount.credential.is_some_and(|credential| {
-            agent_selection
-                .launch_auth
-                .is_none_or(|auth| credential.needs(auth))
-        });
+        let needs_shared = needs_shared(mount);
 
         let sandbox_dir = match declared_config_dir.as_ref() {
             Some(directory) => prepare_sandbox_dir_from(

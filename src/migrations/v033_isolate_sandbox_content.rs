@@ -1135,6 +1135,19 @@ fn prove_binds<'a>(
     Ok(())
 }
 
+/// What `id`'s container binds, unproven while it runs.
+fn declared_bind_sources(id: &str) -> Result<Vec<PathBuf>> {
+    let container = crate::containers::DockerContainer::from_session_id(id);
+    if !container.exists()? {
+        return Ok(Vec::new());
+    }
+    let inspected = container
+        .inspect()?
+        .context("runtime cannot establish recovery mount isolation")?;
+    let sources = inspected.bind_mounts.into_iter();
+    Ok(sources.map(|mount| mount.host_path.into()).collect())
+}
+
 fn live_bind_sources(id: &str) -> Result<Vec<PathBuf>> {
     use std::os::unix::fs::MetadataExt;
     let mut container = crate::containers::DockerContainer::from_session_id(id);
@@ -2242,13 +2255,31 @@ pub(crate) fn launch_deferral(id: &str, tool: &str) -> Result<Option<String>> {
             continue;
         }
         container_config::expand_content_roles(&mut roots, &home, &config.session)?;
-        // Its own mounts can be proven only after the stop.
-        let exposure = |member: &str| {
-            if member == id {
-                Ok(Vec::new())
-            } else {
-                live_bind_sources(member)
+        // Its v027 move removes the container before this one looks at it.
+        let legacy = row
+            .get("sandbox_store_generation")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            < 2;
+        let mut retires = legacy;
+        for root in &roots {
+            retires |= root.path.exists() && owned_root(&app, id, &root.path)?.is_none();
+        }
+        if !retires {
+            // The launch's own admission fills these roots, before any removal.
+            continue;
+        }
+        unfinished_receipt(&app, id, tool, &roots)?;
+        for root in &roots {
+            // Retiring an original refuses a recovery directory others can read.
+            if recovery_root(&root.host)?.exists() {
+                private_recovery_root(&root.host)?;
             }
+        }
+        let exposure = |member: &str| match member == id {
+            true if legacy => Ok(Vec::new()),
+            true => declared_bind_sources(id),
+            false => live_bind_sources(member),
         };
         let deferral = content_deferral(&app, id, &roots, &|_| Ok(false), &exposure)?;
         if deferral.is_some() {
@@ -2256,6 +2287,27 @@ pub(crate) fn launch_deferral(id: &str, tool: &str) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// The journal of `id`'s move of `tool`, and whether it plans `roots`. An
+/// unfinished one of another plan is refused.
+fn unfinished_receipt(
+    app: &Path,
+    id: &str,
+    tool: &str,
+    roots: &[ContentRoot],
+) -> Result<Option<(Receipt, bool)>> {
+    guard_other_transactions(app, id, tool, roots)?;
+    let Some(receipt) = read_receipt(&receipt_path(app, id, tool)?)? else {
+        return Ok(None);
+    };
+    let matches = receipt_matches(&receipt, id, tool, roots);
+    if !matches && receipt.phase != Phase::Committed {
+        bail!(
+            "unfinished content transition has a different root or role plan; restore the original configuration and finish aoe migrate; its originals and journal are retained"
+        );
+    }
+    Ok(Some((receipt, matches)))
 }
 
 fn checked_receipt(
@@ -2269,14 +2321,7 @@ fn checked_receipt(
         .and_then(Value::as_str)
         .context("sandbox row has no id")?;
     let path = receipt_path(app, id, tool)?;
-    guard_other_transactions(app, id, tool, roots)?;
-    if let Some(receipt) = read_receipt(&path)? {
-        let matches = receipt_matches(&receipt, id, tool, roots);
-        if !matches && receipt.phase != Phase::Committed {
-            bail!(
-                "unfinished content transition has a different root or role plan; restore the original configuration and finish aoe migrate; its originals and journal are retained"
-            );
-        }
+    if let Some((receipt, matches)) = unfinished_receipt(app, id, tool, roots)? {
         uuid::Uuid::parse_str(&receipt.transaction)
             .context("invalid content transaction identity")?;
         for (index, part) in receipt.roots.iter().enumerate() {
@@ -2485,21 +2530,22 @@ fn migrate_target_with(
     }
     layout::refresh_liveness();
     let liveness_blocker = if running(id)? || detached_writer_live(app, id)? {
-        Some("stop its container and structured runner to isolate native history")
+        Some("stop its container and structured runner to isolate native history".to_owned())
+    } else if let Some(message) =
+        recovery_exposure(app, &migration_targets(app, &roots)?, exposure)?.refusal(None)
+    {
+        Some(format!("{message}; this sandbox stays pending"))
     } else if !reap(id)? {
-        Some("container runtime could not confirm whether its old container can be removed")
+        // Last, so nothing above defers the move of a removed container.
+        Some(
+            "container runtime could not confirm whether its old container can be removed"
+                .to_owned(),
+        )
     } else {
         None
     };
     if let Some(message) = liveness_blocker {
         progress::sandbox_deferred(id, message);
-        discard_stage(app, &mut receipt, &path)?;
-        return Ok(false);
-    }
-    if let Some(message) =
-        recovery_exposure(app, &migration_targets(app, &roots)?, exposure)?.refusal(None)
-    {
-        progress::sandbox_deferred(id, format_args!("{message}; this sandbox stays pending"));
         discard_stage(app, &mut receipt, &path)?;
         return Ok(false);
     }
@@ -2597,9 +2643,12 @@ fn reconcile_in_with(
             }
         }
     }
-    for ((path, id, tool), ()) in targets {
+    let launched = |tool: &str| planned.is_some_and(|planned| planned.tool() == tool);
+    // The first move removes the container, so the launched tool's goes first.
+    let mut targets: Vec<_> = targets.into_keys().collect();
+    targets.sort_by_key(|(_, _, tool)| !launched(tool));
+    for (path, id, tool) in targets {
         if move_stores || only.is_some() {
-            let planned = planned.filter(|_| only == Some(id.as_str()));
             if let Err(error) = migrate_target_with(
                 app,
                 home,
@@ -2607,12 +2656,12 @@ fn reconcile_in_with(
                 (running, reap, exposure),
                 planned,
             ) {
-                // Only a launch of the refused tool fails; a sweep, or a launch
-                // of another tool, leaves this store pending.
-                if error.is::<container_config::SeedConflict>()
-                    && planned.is_none_or(|planned| planned.tool() != tool)
+                // A launch of another tool, and a sweep a conflict stops, leave
+                // this store pending.
+                if !launched(&tool)
+                    && (planned.is_some() || error.is::<container_config::SeedConflict>())
                 {
-                    progress::sandbox_deferred(&id, format_args!("{error}"));
+                    progress::sandbox_deferred(&id, format_args!("{error:#}"));
                     continue;
                 }
                 if !container_config::source_changed(&error) {

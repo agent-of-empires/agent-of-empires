@@ -629,17 +629,18 @@ impl Instance {
                     &launch_config,
                     container_config::CredentialFold::Freshest,
                     Some(&plan.declaration),
-                    container_config::ConfigPass::Check,
+                    container_config::ConfigPass::Check {
+                        legacy_store: self.sandbox_store_generation
+                            < container_config::CURRENT_SANDBOX_STORE_GENERATION,
+                    },
                 )?;
                 ready_image = Some(ensure_image()?);
-                if running {
-                    crate::migrations::ensure_sandbox_store_can_move(
-                        &self.id,
-                        store,
-                        container.runtime(),
-                        plan.declaration.tool(),
-                    )?;
-                }
+                crate::migrations::ensure_sandbox_store_can_move(
+                    &self.id,
+                    store,
+                    container.runtime(),
+                    plan.declaration.tool(),
+                )?;
                 // Also refuses a superseded launch.
                 let _launch_locks = launch_generation
                     .map(|generation| {
@@ -647,6 +648,7 @@ impl Instance {
                     })
                     .transpose()?;
                 self.ensure_planned_agent(&plan)?;
+                checkpoint()?;
                 // Only stopped: the move removes it once nothing defers the move.
                 if container.is_running()?
                     && container.agent_tool_matches(&self.container_agent_identity()?)?
@@ -3424,11 +3426,12 @@ mod tests {
              *agent-tool*) cat tool;;\n\
              *sandbox-store-generation*) cat generation;;\n\
              *State.Running*) case \"$*\" in *\"$(cat peer)\"*) echo true;; *) cat running;; esac;;\n\
-             *) [ \"$#\" -ne 3 ] || echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]';;\n\
+             *) [ \"$#\" -ne 3 ] || echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":['\"$(cat mounts)\"']}}]';;\n\
              esac\n",
             temp.path().display()
         );
-        for binary in ["docker", "podman", "container"] {
+        // `security` misses, so no test reads the Keychain.
+        for binary in ["docker", "podman", "container", "security"] {
             let binary = path("bin").join(binary);
             std::fs::write(&binary, &script).unwrap();
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3454,6 +3457,16 @@ mod tests {
             ("pending", ("claude", "2", "false"), true),
             // Nothing else stops it, so waiting for that would wedge the session.
             ("pending", ("codex", "2", "true"), true),
+            // The store's own login is over the cap, and no other is usable.
+            ("pending credential", ("claude", "2", "false"), false),
+            ("pending credential", ("codex", "2", "true"), false),
+            ("legacy credential", ("claude", "1", "false"), false),
+            ("pending api key", ("claude", "2", "false"), true),
+            // Its own mount, or a declared one, reaches the retired originals.
+            ("pending exposed", ("codex", "2", "true"), false),
+            ("legacy exposed", ("claude", "1", "false"), false),
+            ("pending recovery", ("claude", "2", "false"), false),
+            ("legacy orphan", ("claude", "1", "true"), false),
             ("legacy hook", ("codex", "1", "true"), false),
             ("legacy", ("codex", "1", "true"), true),
             // A running session sharing the store defers the move.
@@ -3467,7 +3480,19 @@ mod tests {
             for stale in ["calls", "removed", "no-image"] {
                 let _ = std::fs::remove_file(path(stale));
             }
+            let recovery = path(crate::migrations::v033_isolate_sandbox_content::RECOVERY);
+            for stale in [&path(".claude"), &recovery] {
+                let _ = std::fs::remove_dir_all(stale);
+            }
+            let mounts = match case {
+                "pending exposed" => serde_json::json!({
+                    "Type": "bind", "Source": recovery, "Destination": "/r", "RW": true
+                })
+                .to_string(),
+                _ => String::new(),
+            };
             for (file, value) in [
+                ("mounts", mounts.as_str()),
                 ("tool", tool),
                 ("generation", generation),
                 ("running", running),
@@ -3486,6 +3511,11 @@ mod tests {
                 config.host_hooks.before_start = vec![hook.into()];
                 config.sandbox.environment = match case {
                     "pending environment" => vec!["HOME=/elsewhere".into()],
+                    "pending api key" => vec!["ANTHROPIC_API_KEY=sk-test".into()],
+                    _ => Vec::new(),
+                };
+                config.sandbox.extra_volumes = match case {
+                    "legacy exposed" => vec![format!("{}:/r", recovery.display())],
                     _ => Vec::new(),
                 };
                 config.session.agent_config_dir.clear();
@@ -3511,6 +3541,30 @@ mod tests {
                 };
                 let store = path(root).join("sandbox-v2").join(&instance.id);
                 std::fs::create_dir_all(store).unwrap();
+            }
+            let legacy = path(".claude/sandbox");
+            let store = path(".claude/sandbox-v2").join(&instance.id);
+            let copy = if case.starts_with("legacy") {
+                legacy.join(".credentials.json")
+            } else {
+                store.join(".credentials.json")
+            };
+            let login = "x".repeat((1 << 20) + 1);
+            if case.ends_with("credential") || case.ends_with("api key") {
+                std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+                std::fs::write(&copy, &login).unwrap();
+            } else if case.ends_with("exposed") {
+                std::fs::create_dir_all(&legacy).unwrap();
+            } else if case.ends_with("recovery") {
+                std::fs::create_dir(&recovery).unwrap();
+                let open = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(&recovery, open).unwrap();
+            } else if case.ends_with("orphan") {
+                instance.tool = "codex".into();
+                let orphans = path(".codex/sandbox");
+                std::fs::create_dir_all(&orphans).unwrap();
+                let orphan = orphans.join("00000000000000aa");
+                std::os::unix::fs::symlink(path("project"), orphan).unwrap();
             }
             assert!(instance.sandbox_store_move_pending());
             let mut rows_on_disk = vec![instance.clone()];
@@ -3540,11 +3594,20 @@ mod tests {
             assert_eq!(created, removed, "{case}");
             let stopped = calls.lines().any(|call| call.starts_with("stop"));
             assert!(removed || !stopped, "{case}");
+            let deferred = ["legacy peer", "exposed ", "recovery ", "orphan "];
             assert_eq!(
                 error.is::<crate::migrations::SandboxMigrationError>(),
-                case.starts_with("legacy peer"),
+                deferred.iter().any(|name| case.contains(name)),
                 "{case}"
             );
+            if case.contains(" credential ") {
+                assert!(error.to_string().contains("byte cap"), "{case}");
+                assert_eq!(std::fs::read_to_string(&copy).unwrap(), login);
+                // Refused before the move stages or journals anything.
+                let app = crate::session::get_app_dir().unwrap();
+                let pending = crate::migrations::v033_isolate_sandbox_content::has_pending_content;
+                assert!(!pending(&app, &instance.id).unwrap(), "{case}");
+            }
             let conflict = case.contains("shared root ");
             assert_eq!(
                 error.is::<container_config::SeedConflict>(),

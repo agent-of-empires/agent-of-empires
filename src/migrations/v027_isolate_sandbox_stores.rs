@@ -884,6 +884,16 @@ fn live_cohort(
     }))
 }
 
+/// Whether the store of no session at `source` is not one to move.
+fn orphan_stays(
+    source: &Path,
+    id: &std::ffi::OsStr,
+    is_running: &RunningProbe<'_>,
+) -> Result<bool> {
+    let metadata = fs::symlink_metadata(source)?;
+    Ok(!metadata.is_dir() || is_running(&id.to_string_lossy())?)
+}
+
 /// The lock a pass holds on one legacy root while it copies and publishes the
 /// stores under it. Per root rather than global so the copy, which can take
 /// minutes, blocks neither registry writes in any profile nor moves under
@@ -942,7 +952,7 @@ fn copy_gate(root: &Path) {
 /// One pass over the registries: plan under the transition and registry
 /// locks, copy under the cohort locks alone, then reacquire the former,
 /// revalidate the plan against the registries as they are now, and publish.
-/// Without `reap`, only report whether a live cohort defers the scoped row.
+/// Without `reap`, only report what defers the scoped row.
 fn run_pass(
     app_dir: &Path,
     home: &Path,
@@ -1189,7 +1199,7 @@ fn run_pass(
             }
         }
     }
-    let Some(reap) = reap else {
+    if reap.is_none() {
         for cohort in cohorts.values() {
             if cohort.iter().any(|target| only == Some(target.id.as_str())) {
                 if let Some(message) = live_cohort(cohort, is_running, defer_stores)? {
@@ -1197,8 +1207,7 @@ fn run_pass(
                 }
             }
         }
-        return Ok(PassOutcome::Done);
-    };
+    }
     // The rows this pass will actually publish. Derived from the targets, so a
     // row cannot be marked ready without a target that says it may move.
     let movable_rows: BTreeSet<(usize, usize)> = cohorts
@@ -1238,7 +1247,7 @@ fn run_pass(
     {
         return Ok(PassOutcome::Done);
     }
-    if needs_registry_write {
+    if needs_registry_write && reap.is_some() {
         scope.publish(LockedSandboxCheckpoint {
             app_dir,
             registries: &registries,
@@ -1249,7 +1258,7 @@ fn run_pass(
             locks: registry_locks.as_ref().context("missing registry locks")?,
         })?;
     }
-    if !known_sources.is_empty() {
+    if !known_sources.is_empty() && reap.is_some() {
         let paths: Vec<String> = known_sources
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
@@ -1344,6 +1353,28 @@ fn run_pass(
         }
     }
 
+    let Some(reap) = reap else {
+        let own = cohorts.values().flatten();
+        for root in own
+            .filter(|target| only == Some(target.id.as_str()))
+            .map(|target| &target.cleanup_root)
+        {
+            let mut stays = orphan_blocked_roots.contains(root);
+            for (_, _, orphans) in orphan_plan.iter().filter(|(planned, ..)| planned == root) {
+                for orphan in orphans {
+                    stays |= orphan_stays(&root.join(orphan), orphan, is_running)?;
+                }
+            }
+            if stays {
+                return Ok(PassOutcome::Deferred(format!(
+                    "{} holds a live or ambiguous store of no session; stop its container or move it away",
+                    root.display()
+                )));
+            }
+        }
+        return Ok(PassOutcome::Done);
+    };
+
     // The copies below run without the transition and registry locks, so each
     // root's own lock serialises it. Tried, not waited for (see
     // `cohort_lock_name`): a busy root is another process's transition, which
@@ -1391,12 +1422,7 @@ fn run_pass(
         for orphan in orphans {
             let id = orphan.to_string_lossy();
             let source = root.join(orphan);
-            let metadata = fs::symlink_metadata(&source)?;
-            if defer_stores
-                || metadata.file_type().is_symlink()
-                || !metadata.is_dir()
-                || is_running(&id)?
-            {
+            if defer_stores || orphan_stays(&source, orphan, is_running)? {
                 tracing::warn!(
                     "v027 preserving ambiguous or live orphan store: {}",
                     source.display()
@@ -1644,7 +1670,11 @@ fn run_pass(
             ready_ids.len()
         ));
     }
-    for (id, keys) in &ready_ids {
+    // The scoped row last, so no peer's failure costs a launch its container.
+    let (own, peers): (Vec<_>, Vec<_>) = ready_ids
+        .iter()
+        .partition(|(id, _)| only == Some(id.as_str()));
+    for (id, keys) in peers.into_iter().chain(own) {
         scope.check_available()?;
         if !reap(id)? {
             deferred_rows.extend(keys.iter().copied());

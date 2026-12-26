@@ -493,7 +493,8 @@ pub(crate) fn ensure_sandbox_store_can_move(
 ) -> Result<()> {
     let deferral = match v027_isolate_sandbox_stores::launch_deferral(id, store, runtime)? {
         Some(message) => Some(message),
-        None => v033_isolate_sandbox_content::launch_deferral(id, tool)?,
+        None => v033_isolate_sandbox_content::launch_deferral(id, tool)
+            .context(SandboxMigrationError::Failed)?,
     };
     match deferral {
         Some(message) => Err(anyhow::Error::new(SandboxMigrationError::Deferred).context(message)),
