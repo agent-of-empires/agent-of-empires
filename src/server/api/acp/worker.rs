@@ -3961,10 +3961,9 @@ mod tests {
             );
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             if case == "provider_preparation" {
-                crate::server::acp_events::retry_test_gate::fail_next_preparation(
-                    &row.id,
-                    anyhow::anyhow!("fixture refused provider container preparation"),
-                );
+                crate::server::acp_events::retry_test_gate::fail_next_preparation(&row.id, || {
+                    anyhow::anyhow!("fixture refused provider container preparation")
+                });
             }
             let response = if case.contains("backend") {
                 switch_acp_agent(
