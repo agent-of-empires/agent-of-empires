@@ -3453,7 +3453,6 @@ impl ConversationState {
     pub(super) fn matches_launch_observation(&self, instance: &Instance) -> bool {
         let confirmed = match self.active.as_ref() {
             Some(ActiveExecution {
-                capture_plugin: None,
                 binding,
                 capture: Some(CaptureContext::Omp(metadata)),
                 ..
