@@ -402,8 +402,6 @@ function AcpChrome({
 
       <ThreadPrimitive.Root className="flex flex-1 flex-col min-h-0">
         <div className="relative flex min-h-0 flex-1 flex-col">
-          {/* A phone's keyboard leaves too little of the conversation to cover any. */}
-          {!keyboardOpen && <PromptBar viewportRef={viewportRef} contentRef={messagesContentRef} />}
           <ThreadPrimitive.Viewport
             autoScroll={false}
             scrollToBottomOnInitialize={false}
@@ -414,6 +412,8 @@ function AcpChrome({
             tabIndex={0}
             className={`flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none] ${PROMPT_BAR_CLEARANCE}`}
           >
+            {/* A phone's keyboard leaves too little of the conversation to cover any. */}
+            {!keyboardOpen && <PromptBar viewportRef={viewportRef} contentRef={messagesContentRef} />}
             <div ref={messagesContentRef} data-phone-transcript className={`${TRANSCRIPT_COLUMN} px-4 py-6`}>
               {!readOnly && (
                 <ThreadPrimitive.Empty>

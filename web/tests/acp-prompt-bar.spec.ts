@@ -36,8 +36,7 @@ test.describe("on a computer", () => {
     const whole = bar.getByRole("button", { name: "Show the whole prompt" });
     await expect(bar).toContainText("Second question");
     await viewport.focus();
-    await page.keyboard.press("Shift+Tab");
-    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
     await expect(whole).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(whole).toHaveAttribute("aria-expanded", "true");
@@ -55,6 +54,9 @@ test.describe("on a computer", () => {
 
     await page.keyboard.press("PageUp");
     await expect(bar).toContainText("First question");
+    await bar.hover();
+    await page.mouse.wheel(0, 2000);
+    await expect(bar).toContainText("Second question");
   });
 });
 

@@ -5,8 +5,10 @@ import { ArrowUp, ChevronDown } from "lucide-react";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 
-/** The bar's height, for the viewport to keep a control focused by keyboard out from under it. */
+/** The bar's height as scroll padding of the viewport: paging and keyboard focus leave out what the bar covers. */
 export const PROMPT_BAR_CLEARANCE = "scroll-pt-8 pointer-coarse:scroll-pt-11";
+/** For the bar's own controls, which lie in that padding: focus would scroll the conversation to get them out of it. */
+const STAYS_ON_FOCUS = "-scroll-mt-8 pointer-coarse:-scroll-mt-11";
 
 /** The message at the top edge, and whether all of it is above. */
 interface TopMessage {
@@ -46,8 +48,8 @@ function promptText({ content, metadata }: ThreadMessage): string {
 }
 
 /**
- * The prompt of the Turn at the top edge, while that prompt itself is above it. One line over the conversation, which
- * therefore never moves for it.
+ * The prompt of the Turn at the top edge, while that prompt itself is above it. It sticks to that edge and takes no
+ * height, so the conversation never moves for it.
  */
 export function PromptBar({
   viewportRef,
@@ -92,12 +94,15 @@ export function PromptBar({
     // Not scrollIntoView, which moves the page around the viewport as well.
     viewport.scrollTop += message.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 8;
   };
-  return <PromptLine key={prompt.id} text={text} viewportRef={viewportRef} onGo={goToPrompt} />;
+  return (
+    <div className="sticky top-0 z-[5] h-0">
+      <PromptLine key={prompt.id} text={text} viewportRef={viewportRef} onGo={goToPrompt} />
+    </div>
+  );
 }
 
 // The area to press is wider than the icon, so that on a phone it is 44px both ways.
-const ICON =
-  "flex h-8 pointer-coarse:h-11 w-6 shrink-0 cursor-pointer items-center justify-center text-text-dim hover:text-text-primary before:absolute before:top-0 before:h-8 pointer-coarse:before:h-11";
+const ICON = `${STAYS_ON_FOCUS} flex h-8 pointer-coarse:h-11 w-6 shrink-0 cursor-pointer items-center justify-center text-text-dim hover:text-text-primary before:absolute before:top-0 before:h-8 pointer-coarse:before:h-11`;
 
 function PromptLine({
   text,
@@ -131,9 +136,10 @@ function PromptLine({
       data-testid="acp-prompt-bar"
       data-owns-escape={open ? "open" : undefined}
       onKeyDown={onKeyDown}
-      className={`absolute inset-x-0 top-0 z-[5] border-b border-surface-700/45 bg-surface-900 ${open ? "shadow-md" : ""}`}
+      // Out of the way of a text selection: dragged onto the bar, it would take in all text from there on.
+      className={`group-active/pane:not-active:pointer-events-none border-b border-surface-700/45 bg-surface-900 ${open ? "shadow-md" : ""}`}
     >
-      <div className={`${TRANSCRIPT_COLUMN} relative flex gap-1 px-4 text-meta`}>
+      <div className={`${TRANSCRIPT_COLUMN} relative flex gap-2 px-4 text-meta`}>
         <button
           ref={toggleRef}
           type="button"
@@ -148,7 +154,7 @@ function PromptLine({
         </button>
         <p
           tabIndex={open ? 0 : undefined}
-          className={`min-w-0 flex-1 py-1.5 pointer-coarse:py-3 ${
+          className={`${STAYS_ON_FOCUS} min-w-0 flex-1 py-1.5 pointer-coarse:py-3 ${
             open
               ? "max-h-[40dvh] overflow-y-auto whitespace-pre-wrap break-words text-text-primary"
               : "truncate text-text-secondary"
