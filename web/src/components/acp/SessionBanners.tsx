@@ -60,6 +60,9 @@ export function SessionBanners({
     ? `Agent integration lost: ${reason.kind === "contract_violation" ? reason.detail : reason.kind.replace("_", " ")}`
     : null;
   const startupError = state.startupError;
+  const needsRecovery =
+    state.establishmentRevision !== null &&
+    (!startingAgent || startupError !== null || state.connectionUnavailable !== null);
   const variant = reason
     ? "none"
     : pickWorkerStoppedVariant({
@@ -91,7 +94,7 @@ export function SessionBanners({
             tool={tool}
             message={startupError}
             acpWorkerState={acpWorkerState}
-            canRecover={canRestart && state.connectionUnavailable === null}
+            canRecover={canRestart && !needsRecovery && state.connectionUnavailable === null}
             retriedError={state.retriedError}
             restartFailed={state.restartFailedStart}
             restartEpoch={state.restartEpoch}
@@ -101,7 +104,7 @@ export function SessionBanners({
             onSwitchToTerminal={onSwitchToTerminal}
           />
         )}
-      {startupError && startupDiagnosticOnly && (
+      {startupError && startupDiagnosticOnly && !needsRecovery && (
         <InteractionErrorBanner message={startupError} onDismiss={dismissError} />
       )}
       {state.connectionUnavailable ? (
@@ -112,13 +115,14 @@ export function SessionBanners({
       {state.nativeSnapshotSeq !== null &&
         !nativeReady &&
         !state.connectionUnavailable &&
+        !needsRecovery &&
         !startingAgent &&
         acpWorkerState === "running" && (
           <div
             className="border-b border-surface-700 px-4 py-2 text-xs text-text-muted"
             data-testid="native-channel-unknown"
           >
-            Native input readiness is unconfirmed. The transcript remains available.
+            The agent is not ready to receive messages. You can still read your saved messages.
           </div>
         )}
       {state.integrationLost && <IntegrationLostBanner reason={state.integrationLost} />}
@@ -130,13 +134,20 @@ export function SessionBanners({
       {state.workerRestarting && !startupError && !reason && !state.workerStopped && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
       )}
-      {!reason && startingAgent ? (
+      {needsRecovery || (!reason && startingAgent) ? (
         <StartupWaitLine
           sessionId={sessionId}
-          agent={startingAgent}
+          agent={startingAgent ?? state.agent ?? tool ?? "agent"}
+          unresolved={needsRecovery}
           sentPending={state.turnActive || state.hostPromptIntent != null}
           queuedPending={state.queuedPrompts.length > 0}
-          canRestart={canRestart && state.connectionUnavailable === null}
+          canRestart={
+            canRestart &&
+            !trashedAt &&
+            !archivedAt &&
+            !snoozedUntil &&
+            (needsRecovery || state.connectionUnavailable === null)
+          }
           restartEpoch={state.restartEpoch}
           establishmentRevision={state.establishmentRevision}
           onRestarted={onRestarted}
@@ -177,11 +188,12 @@ function NativeChannelNotice({ observation, current }: { observation: AcpConnect
       className="border-b border-status-warning/30 bg-status-warning/10 px-4 py-2 text-xs text-status-warning"
       data-testid={current ? "native-channel-unavailable" : "native-channel-diagnostic"}
     >
-      <div className="font-medium">{current ? "Native input unavailable" : "Previous native-channel diagnostic"}</div>
+      <div className="font-medium">{current ? "Cannot send messages to the agent" : "Earlier connection problem"}</div>
       <div className="mt-0.5">
-        {observation.cause.replaceAll("_", " ")} ({observation.source}; {observation.phase}).
-        {current &&
-          " The retained conversation has not been replaced. Channel loss alone does not prove the process exited."}
+        {observation.source === "native" || observation.source === "control"
+          ? "The connection to the agent was lost."
+          : "We could not confirm the connection to the agent."}{" "}
+        Your saved messages are still available.
       </div>
     </div>
   );
@@ -200,6 +212,7 @@ const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce
 export function StartupWaitLine({
   sessionId,
   agent,
+  unresolved = false,
   sentPending = false,
   queuedPending,
   canRestart,
@@ -210,6 +223,7 @@ export function StartupWaitLine({
 }: {
   sessionId: string;
   agent: string;
+  unresolved?: boolean;
   /** Queued prompts wait on this start; the Daemon sends them to the replacement. */
   queuedPending: boolean;
   canRestart: boolean;
@@ -258,14 +272,15 @@ export function StartupWaitLine({
     },
   });
   useEffect(() => {
+    if (unresolved) return;
     const tick = setInterval(() => setSeconds(Math.floor((Date.now() - startedAt) / 1000)), 1000);
     return () => clearInterval(tick);
-  }, [startedAt]);
+  }, [startedAt, unresolved]);
   useEffect(() => {
-    if (still) return;
+    if (still || unresolved) return;
     const spin = setInterval(() => setFrame((f) => (f + 1) % RATTLES.breathe.frames.length), RATTLES.breathe.interval);
     return () => clearInterval(spin);
-  }, [still]);
+  }, [still, unresolved]);
   const glyph = still ? "⣿" : RATTLES.breathe.frames[frame];
   const elapsed = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const restart = async () => {
@@ -300,28 +315,37 @@ export function StartupWaitLine({
       ? "Unsent messages stay queued."
       : "";
   const offerRestart =
-    canRestart && (seconds >= RESTART_OFFERED_AFTER_S || restartState === "retrying" || restartState === "failed");
+    canRestart &&
+    (unresolved || seconds >= RESTART_OFFERED_AFTER_S || restartState === "retrying" || restartState === "failed");
   return (
     <div
-      data-testid="startup-wait-line"
+      data-testid={unresolved ? "conversation-recovery-line" : "startup-wait-line"}
       // Right padding below md clears the header collapse toggle that overhangs this edge.
       className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-surface-700/60 bg-surface-850 py-2 pl-4 pr-12 text-xs md:text-meta text-text-muted md:pr-4"
     >
-      <span aria-hidden className="w-3 shrink-0 font-mono text-text-secondary">
-        {glyph}
-      </span>
-      <span className="min-w-0 flex-1 wrap-anywhere">
-        {seconds < STILL_STARTING_AFTER_S ? `Starting ${agent}… You can type now.` : `Still starting ${agent}…`}
-      </span>
-      <span data-testid="startup-wait-elapsed" className="ml-auto shrink-0 font-mono tabular-nums">
-        {elapsed}
-      </span>
+      {unresolved ? (
+        <span className="min-w-0 flex-1 wrap-anywhere">
+          We could not confirm which conversation can receive messages. Your saved messages are still available.
+        </span>
+      ) : (
+        <>
+          <span aria-hidden className="w-3 shrink-0 font-mono text-text-secondary">
+            {glyph}
+          </span>
+          <span className="min-w-0 flex-1 wrap-anywhere">
+            {seconds < STILL_STARTING_AFTER_S ? `Starting ${agent}… You can type now.` : `Still starting ${agent}…`}
+          </span>
+          <span data-testid="startup-wait-elapsed" className="ml-auto shrink-0 font-mono tabular-nums">
+            {elapsed}
+          </span>
+        </>
+      )}
       {offerRestart && (
         <button
           type="button"
           className={`${BUTTON_SECONDARY_SM} shrink-0`}
           data-testid="startup-wait-restart"
-          aria-label={`Start fresh ${agent}`}
+          aria-label={unresolved ? "Start fresh" : `Start fresh ${agent}`}
           disabled={restartState === "retrying" || establishmentRevision === null}
           title={establishmentRevision === null ? "Waiting for current conversation state." : undefined}
           aria-describedby={cost ? costId : undefined}
@@ -348,7 +372,13 @@ export function StartupWaitLine({
         </span>
       )}
       {canRestart && confirmation?.sessionId === sessionId && (
-        <StartupFreshDialog agent={agent} cost={cost} onConfirm={restart} onCancel={() => setConfirmation(null)} />
+        <StartupFreshDialog
+          agent={agent}
+          unresolved={unresolved}
+          cost={cost}
+          onConfirm={restart}
+          onCancel={() => setConfirmation(null)}
+        />
       )}
     </div>
   );
@@ -356,11 +386,13 @@ export function StartupWaitLine({
 
 function StartupFreshDialog({
   agent,
+  unresolved,
   cost,
   onConfirm,
   onCancel,
 }: {
   agent: string;
+  unresolved: boolean;
   cost: string;
   onConfirm: () => Promise<void>;
   onCancel: () => void;
@@ -384,7 +416,9 @@ function StartupFreshDialog({
       }
     >
       <p className="text-meta text-text-secondary">
-        Start a fresh {agent} conversation? This stops the current start.
+        {unresolved
+          ? "Start a new conversation? Your saved messages stay visible, but the new conversation starts without the old context."
+          : `Start a fresh ${agent} conversation? This stops the current start.`}
         {cost && ` ${cost}`}
       </p>
     </Dialog>

@@ -812,7 +812,7 @@ async fn apply_intent(
         _ => true,
     };
     if !admitted {
-        native_input_refused(state, toast_deadline);
+        native_input_refused(state, toast_deadline, false);
         return Ok(false);
     }
     match intent {
@@ -2244,11 +2244,15 @@ fn set_toast(
     *deadline = Some(Instant::now() + TOAST_TTL);
 }
 
-fn native_input_refused(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
-    let message = if state.transcript.connection_unavailable.is_some() {
-        "native input unavailable; pending input retained"
+fn native_input_refused(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    draft_retained: bool,
+) {
+    let message = if draft_retained {
+        "Cannot send to the agent right now. Your draft is still here."
     } else {
-        "native input readiness is unconfirmed; pending input retained"
+        "Cannot send to the agent right now."
     };
     set_toast(state, toast_deadline, message.into(), ToastKind::Info);
 }
@@ -2262,7 +2266,7 @@ async fn send_prompt_now(
     use crate::acp::client::http::{PromptDispositionWire, PromptReplayOutcome};
     if !state.can_submit_prompt_intent() {
         state.set_composer_text(text);
-        native_input_refused(state, toast_deadline);
+        native_input_refused(state, toast_deadline, true);
         return;
     }
     // A test submit stands in for a `Sent` response: accepted, with the submit

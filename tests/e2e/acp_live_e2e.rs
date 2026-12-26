@@ -755,7 +755,7 @@ fn configured_host_environment_reaches_structured_worker() {
 // A snapshot can revoke admission between rendering a shortcut and handling it.
 // Retry only a key the TUI explicitly refused before sending a request.
 fn send_approval_key(h: &TuiTestHarness, key: &str, ready: impl Fn(&str) -> bool) {
-    const REFUSED: &str = "native input readiness is unconfirmed";
+    const REFUSED: &str = "Cannot send to the agent right now.";
     let wait_ready = || {
         wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
             let screen = h.capture_screen();

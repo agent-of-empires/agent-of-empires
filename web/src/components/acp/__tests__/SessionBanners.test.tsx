@@ -978,6 +978,7 @@ describe("accepted integration-loss snapshot diagnostics", () => {
 });
 
 describe("host-only Stop while the same Native constructor is pending", () => {
+  afterEach(() => vi.unstubAllGlobals());
   const connection = {
     status: "open" as const,
     hasEverOpened: true,
@@ -1041,6 +1042,30 @@ describe("host-only Stop while the same Native constructor is pending", () => {
       expect(screen.queryByText("Structured view worker stopped")).toBeNull();
     },
   );
+
+  it("offers explicit recovery with a current revision even after the agent stops responding", async () => {
+    const post = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });
+    vi.stubGlobal("fetch", post);
+    const snapshot = currentControlSnapshot(
+      emptyAcpState(),
+      { ready: false, unavailable: { source: "native", cause: "stdout_eof", phase: "established" } },
+      2,
+    );
+    snapshot.state.establishment_revision = revision;
+    const state = reducer(emptyAcpState(), snapshot);
+    const recovery = (canRestart: boolean) => (
+      <SessionBanners {...props} state={state} startingAgent={null} acpWorkerState="absent" canRestart={canRestart} />
+    );
+    const view = render(recovery(false));
+    expect(screen.queryByRole("button", { name: "Start fresh" })).toBeNull();
+    view.rerender(recovery(true));
+    fireEvent.click(screen.getByRole("button", { name: "Start fresh" }));
+    expect(post).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(screen.getByTestId("startup-fresh-confirm")));
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0]![0]).toBe(`/api/sessions/${props.sessionId}/acp/restart`);
+    expect(JSON.parse(post.mock.calls[0]![1].body)).toEqual({ recovery: { revision, action: "fresh" } });
+  });
 
   it("retains the real worker-stop explanation when the live constructor is gone", () => {
     const initial = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 2);

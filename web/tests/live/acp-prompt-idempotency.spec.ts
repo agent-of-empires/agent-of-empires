@@ -382,12 +382,25 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
         });
         await openSession(page, serve, sessionId);
         const banner = page.getByTestId("native-channel-unavailable");
-        await expect(banner).toContainText("Native input unavailable");
-        await expect(banner).toContainText("stdout eof (native;");
+        await expect(banner).toContainText("Cannot send messages to the agent");
+        await expect(banner).toContainText("Your saved messages are still available.");
+        const recovery = page.getByTestId("conversation-recovery-line");
+        await expect(recovery.getByRole("button", { name: "Start fresh" })).toBeEnabled();
+        await recovery.getByRole("button", { name: "Start fresh" }).click();
+        await expect(page.getByRole("dialog")).toContainText("Your saved messages stay visible");
+        await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
         await expect(page.getByText("held before reset", { exact: true })).toBeVisible();
         const capture = info.outputPath("native-input-unavailable.png");
         await page.screenshot({ path: capture, fullPage: true, animations: "disabled" });
         await info.attach("native-input-unavailable", { path: capture, contentType: "image/png" });
+        await recovery.getByRole("button", { name: "Start fresh" }).click();
+        const restarted = page.waitForResponse(
+          (response) => response.url().endsWith("/acp/restart") && response.request().method() === "POST",
+        );
+        await page.getByTestId("startup-fresh-confirm").click();
+        const response = await restarted;
+        expect(response.status(), await response.text()).toBe(200);
+        await expect.poll(() => agentPrompts(serve)).toEqual(["start", "after the reset"]);
       } else if (fault === "conflicting" && stillBlocked.headers.get("content-type")?.includes("application/json")) {
         // The restarted Daemon checks retained runner authority before durable conversation selection.
         expect(await stillBlocked.json()).toEqual({

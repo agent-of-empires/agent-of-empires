@@ -947,7 +947,7 @@ fn approval_actions_line(
     if !native_available {
         return (
             Line::from(Span::styled(
-                "Native input unavailable",
+                "Cannot send an answer to the agent",
                 Style::default().fg(theme.hint),
             )),
             Vec::new(),
@@ -2015,7 +2015,7 @@ fn render_status(
         ));
     } else if state.transcript.connection_unavailable.is_some() {
         spans.push(Span::styled(
-            "· ○ Native input unavailable ",
+            "· ○ Cannot send to agent ",
             Style::default().fg(theme.error),
         ));
     } else if state.host_prompt_intent().is_some() && !state.transcript.turn_active {
@@ -2027,7 +2027,7 @@ fn render_status(
         let label = if state.can_submit_prompt_intent() {
             "· ○ Wake eligible "
         } else {
-            "· ○ Native input unconfirmed "
+            "· ○ Waiting for agent "
         };
         spans.push(Span::styled(label, Style::default().fg(theme.hint)));
     } else if !state.is_working() {
@@ -3400,7 +3400,7 @@ fn help_hint(
         // so keep these short.
         Focus::Transcript if has_notices => " x dismiss · scroll · p pane · Ctrl+Q exit ",
         Focus::Transcript => " scroll · p pane · Ctrl+Q exit ",
-        Focus::Approval if !native_available => " Native input unavailable · Ctrl+Q exit ",
+        Focus::Approval if !native_available => " Cannot answer · Ctrl+Q exit ",
         Focus::Approval if approval_is_choice => " a answer · d deny · Esc stop ",
         Focus::Approval => " a allow · A always · d deny · Esc stop ",
         Focus::Pane => " scroll to read · Esc to close ",
