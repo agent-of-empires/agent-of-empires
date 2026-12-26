@@ -278,9 +278,6 @@ pub struct ServeArgs {
     /// [`BUNDLE_TOKEN_ENV`], held by [`ServeArgs::take_env_secrets`].
     #[arg(skip)]
     bundle_token: Option<String>,
-
-    #[arg(skip)]
-    settings_request: Option<std::ffi::OsString>,
 }
 
 #[derive(Clone, Copy)]
@@ -297,11 +294,6 @@ impl ServeArgs {
     /// # Safety
     /// Call before any other thread reads the environment.
     pub unsafe fn take_env_secrets(&mut self) {
-        if self.restart {
-            self.settings_request = std::env::var_os(SERVE_SETTINGS_ENV);
-            // SAFETY: forwarded to the caller.
-            unsafe { std::env::remove_var(SERVE_SETTINGS_ENV) };
-        }
         if !self.hosts_daemon(crate::process::supervisor()) {
             return;
         }
@@ -379,18 +371,9 @@ impl ServeArgs {
             self.passphrase = resolve_launch_passphrase(self.passphrase.take(), None, || {
                 held.or_else(|| std::env::var(PASSPHRASE_ENV).ok())
             });
-            if let Some(mut configured) = configured {
-                if let Some(bootstrap) = configured.bootstrap.take() {
-                    self.host = Some(bootstrap.host);
-                    self.auth = Some(bootstrap.auth);
-                    self.behind_proxy = bootstrap.behind_proxy;
-                    self.tailnet = bootstrap.tailnet && !configured.remote;
-                    self.read_only = bootstrap.read_only;
-                    self.cityhall = bootstrap.cityhall;
-                    self.allowed_host = bootstrap.allowed_host;
-                    self.allowed_origin = bootstrap.allowed_origin;
-                }
-                self.fill_tunnel(configured);
+            if let Some(configured) = configured {
+                let requires_passphrase = self.apply_saved_exposure(configured);
+                self.check_saved_passphrase(requires_passphrase)?;
             }
             self.resolve_port(|| match requested {
                 None => crate::acp::client::autostart::load_or_generate_port(),
@@ -402,7 +385,40 @@ impl ServeArgs {
         Ok(())
     }
 
-    /// Fresh autostart only: copy `[serve]` tunnel settings, which are inert while `remote` is off.
+    fn apply_saved_exposure(
+        &mut self,
+        mut configured: crate::session::config::ServeConfig,
+    ) -> bool {
+        let mut requires_passphrase = false;
+        if let Some(bootstrap) = configured.bootstrap.take() {
+            self.host = Some(bootstrap.host);
+            self.auth = Some(bootstrap.auth);
+            self.behind_proxy = bootstrap.behind_proxy;
+            self.tailnet = bootstrap.tailnet && !configured.remote;
+            self.read_only |= bootstrap.read_only;
+            self.cityhall |= bootstrap.cityhall;
+            self.allowed_host = bootstrap.allowed_host;
+            self.allowed_origin = bootstrap.allowed_origin;
+            requires_passphrase = bootstrap.require_passphrase;
+        }
+        self.fill_tunnel(configured);
+        requires_passphrase
+    }
+
+    fn check_saved_passphrase(&self, required: bool) -> Result<()> {
+        anyhow::ensure!(
+            !required
+                || self.auth == Some(AuthMode::None)
+                || self
+                    .passphrase
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty()),
+            "The saved Web exposure requires AOE_SERVE_PASSPHRASE or an explicit passphrase"
+        );
+        Ok(())
+    }
+
+    /// Tunnel options are inert while `remote` is off.
     fn fill_tunnel(&mut self, configured: crate::session::config::ServeConfig) {
         if !configured.remote {
             return;
@@ -702,13 +718,13 @@ pub async fn lock_for_startup(
     };
     let status = tokio::task::spawn_blocking(daemon_status).await?;
     if let DaemonStatus::Verified(pid) = status {
-        if announce && args.requests_serve_settings() {
+        if pid != std::process::id() && announce && args.requests_serve_settings() {
             if transaction.try_lifetime()?.is_some() {
                 return Err(serve_settings_unsupported());
             }
             // The Daemon owns the replacement transaction; the request pins its Unix peer.
             drop(transaction);
-            apply_serve_settings(pid, ServeSettingsChange::take(args)).await?;
+            apply_serve_settings(pid, ServeSettingsChange::take(args, profile)).await?;
             return Ok(None);
         }
     }
@@ -826,7 +842,6 @@ fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs 
         allowed_origin: launch.allowed_origin.clone(),
         env_passphrase: None,
         bundle_token: None,
-        settings_request: None,
     }
 }
 
@@ -1212,10 +1227,15 @@ pub(crate) fn recorded_launch() -> Option<ServeLaunch> {
 /// Detached from the Daemon that spawns it, so stopping that Daemon does not stop the restart.
 /// Its output stays out of the log: the restart announces the successor's URL, which can hold the token.
 pub(crate) fn restart_command(exe: &std::path::Path) -> std::process::Command {
+    let mut cmd = daemon_helper_command(exe);
+    cmd.args(["serve", "--restart"]);
+    cmd
+}
+
+fn daemon_helper_command(exe: &std::path::Path) -> std::process::Command {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(exe);
-    cmd.args(["serve", "--restart"])
-        .env_remove(SERVE_INSTANCE_ENV)
+    cmd.env_remove(SERVE_INSTANCE_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1386,10 +1406,7 @@ pub async fn run_control(args: &ServeArgs) -> Option<Result<()>> {
     } else if args.status {
         Some(print_status().await)
     } else if args.restart {
-        Some(match args.settings_request.as_deref() {
-            Some(request) => finish_serve_settings(request).await,
-            None => restart_daemon().await,
-        })
+        Some(restart_daemon().await)
     } else if args.rollback {
         Some(rollback_daemon().await)
     } else {
@@ -2358,7 +2375,7 @@ async fn replay_managed_launch(
         args,
         announce,
         progress,
-        false,
+        None,
     )
     .await
 }
@@ -2369,15 +2386,18 @@ async fn replace_managed_launch(
     args: ServeArgs,
     announce: bool,
     progress: Option<crate::migrations::progress::Reporter>,
-    save_settings: bool,
+    settings_profile: Option<&str>,
 ) -> Result<ServeLaunch> {
     let pid = launch.pid;
+    let profile = settings_profile
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&launch.profile);
     let stage = |message: &str| {
         if let Some(progress) = &progress {
             progress(crate::migrations::progress::Event::Step(message.to_owned()));
         }
     };
-    validate_launch_args(&launch.profile, &args).await?;
+    validate_launch_args(profile, &args).await?;
     // Refuse a disallowed Funnel port before the running Daemon is stopped.
     if let Some(port) = args.funnel_port {
         use crate::server::tunnel::{preflight_funnel_port, skips_tailscale, tailscale_probe};
@@ -2405,12 +2425,12 @@ async fn replace_managed_launch(
             .unwrap_or_else(crate::cli::migrate::stderr_reporter);
         let transaction = migrate_managed_launch_reporting(transaction, true, reporter).await?;
         stage("Starting the new Daemon");
-        start_daemon(&launch.profile, &args, &transaction, announce).await?;
+        start_daemon(profile, &args, &transaction, announce).await?;
         let successor = tokio::task::spawn_blocking(|| {
             managed_launch(daemon_pid().context("Restart successor is unavailable")?)
         })
         .await??;
-        if save_settings {
+        if settings_profile.is_some() {
             if let Err(error) = persist_serve_settings(&args) {
                 let cleanup = stop_daemon_locked(&transaction, AfterStop::Replacement, false).await;
                 return Err(match cleanup {
@@ -2418,8 +2438,10 @@ async fn replace_managed_launch(
                     Err(cleanup) => error.context(format!("Could not stop the successor: {cleanup:#}")),
                 });
             }
-            if let Err(error) = complete_rollback_after(Ok(())) {
-                tracing::warn!(target: "serve.lifecycle", "Could not consume rollback state: {error:#}");
+            if !launch.core_only {
+                if let Err(error) = complete_rollback_after(Ok(())) {
+                    tracing::warn!(target: "serve.lifecycle", "Could not consume rollback state: {error:#}");
+                }
             }
         } else {
             complete_rollback_after(Ok(()))?;
@@ -2440,12 +2462,17 @@ async fn replace_managed_launch(
     Ok(successor)
 }
 
-const SERVE_SETTINGS_ENV: &str = "AOE_INTERNAL_SERVE_SETTINGS";
-const SERVE_SETTINGS_RESULT: &str = "serve.settings-result";
+pub const APPLY_SERVE_SETTINGS_HELPER: &str = "__apply-serve-settings";
+const SERVE_SETTINGS_FD: std::os::fd::RawFd = 4;
+
+fn serve_settings_result(id: uuid::Uuid) -> Result<crate::session::ResolvedDataFile> {
+    launch_file(&format!("serve.settings-result.{id}"))
+}
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ServeSettingsChange {
+    profile: String,
     port: Option<u16>,
     host: Option<String>,
     auth: Option<AuthMode>,
@@ -2462,11 +2489,13 @@ pub(crate) struct ServeSettingsChange {
     allowed_host: Vec<String>,
     allowed_origin: Vec<String>,
     passphrase: Option<String>,
+    env_passphrase: Option<String>,
 }
 
 impl ServeSettingsChange {
-    fn take(args: &mut ServeArgs) -> Self {
+    fn take(args: &mut ServeArgs, profile: &str) -> Self {
         Self {
+            profile: profile.to_owned(),
             port: args.port,
             host: args.host.take(),
             auth: args.auth.or(args.no_auth.then_some(AuthMode::None)),
@@ -2482,14 +2511,17 @@ impl ServeSettingsChange {
             cityhall: args.cityhall,
             allowed_host: std::mem::take(&mut args.allowed_host),
             allowed_origin: std::mem::take(&mut args.allowed_origin),
-            passphrase: args
-                .passphrase
-                .take()
-                .or_else(|| std::env::var(PASSPHRASE_ENV).ok()),
+            passphrase: args.passphrase.take(),
+            env_passphrase: std::env::var(PASSPHRASE_ENV).ok(),
         }
     }
 
-    fn overlay(self, launch: &ServeLaunch, passphrase: Option<&str>) -> Result<ServeArgs> {
+    fn overlay(
+        self,
+        launch: &ServeLaunch,
+        passphrase: Option<&str>,
+        saved: crate::session::config::ServeConfig,
+    ) -> Result<ServeArgs> {
         anyhow::ensure!(
             self.remote || self.host.is_some() || self.port.is_some() || self.auth.is_some(),
             "Specify a Web serving setting to update"
@@ -2502,13 +2534,19 @@ impl ServeSettingsChange {
 
         let mut args = to_serve_args(launch, None);
         args.core_only = false;
+        let requires_passphrase = if launch.core_only && saved.bootstrap.is_some() {
+            args.apply_saved_exposure(saved)
+        } else {
+            false
+        };
         args.port = self.port.or(args.port);
         args.host = self.host.or(args.host);
         args.auth = self.auth.or(args.auth);
         args.passphrase = self.passphrase.or_else(|| match args.auth {
             Some(AuthMode::None) => None,
-            _ => passphrase.map(str::to_owned),
+            _ => passphrase.map(str::to_owned).or(self.env_passphrase),
         });
+        args.check_saved_passphrase(requires_passphrase)?;
         if self.remote || self.tailnet {
             args.remote = self.remote;
             args.tailnet = self.tailnet;
@@ -2540,15 +2578,9 @@ impl ServeSettingsChange {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ServeSettingsRequest {
-    id: String,
+    id: uuid::Uuid,
     predecessor: u32,
     change: ServeSettingsChange,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ServeSettingsResult {
-    id: String,
-    outcome: std::result::Result<u32, String>,
 }
 
 fn serve_settings_unsupported() -> anyhow::Error {
@@ -2580,23 +2612,22 @@ async fn apply_serve_settings(pid: u32, change: ServeSettingsChange) -> Result<(
                 anyhow::Error::new(error).context("Requesting Web serving settings update")
             }
         })?;
-    let transaction =
-        crate::daemon::lifecycle::Transaction::acquire_for(std::time::Duration::from_secs(150))
-            .await
-            .context("Web serving update outcome is unknown; inspect `aoe serve --status`")?;
-    let successor = tokio::task::spawn_blocking(move || -> Result<u32> {
-        let _transaction = transaction;
-        let missing = || {
-            anyhow::anyhow!("Web serving update outcome is unknown; inspect `aoe serve --status`")
-        };
-        let raw = launch_file(SERVE_SETTINGS_RESULT)?
-            .read()?
-            .ok_or_else(missing)?;
-        let result: ServeSettingsResult = serde_json::from_str(&raw)?;
-        anyhow::ensure!(result.id == id, missing());
-        result.outcome.map_err(anyhow::Error::msg)
+    let file = serve_settings_result(uuid::Uuid::parse_str(&id)?)?;
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        loop {
+            if let Some(raw) = file.read()? {
+                return Ok::<_, anyhow::Error>(raw);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     })
-    .await??;
+    .await
+    .context("Web serving update outcome is unknown; inspect `aoe serve --status`")??;
+    if let Err(error) = file.remove() {
+        tracing::warn!(target: "serve.lifecycle", "Could not remove Web settings receipt: {error:#}");
+    }
+    let outcome: std::result::Result<u32, String> = serde_json::from_str(&raw)?;
+    let successor = outcome.map_err(anyhow::Error::msg)?;
     println!("Updated Web serving settings (Daemon PID {successor}).");
     Ok(())
 }
@@ -2604,29 +2635,44 @@ async fn apply_serve_settings(pid: u32, change: ServeSettingsChange) -> Result<(
 pub(crate) fn stage_serve_settings(
     change: ServeSettingsChange,
 ) -> Result<(String, tokio::process::Child)> {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let transaction = crate::daemon::lifecycle::Transaction::try_acquire()?;
-    let id = uuid::Uuid::new_v4().to_string();
     let request = ServeSettingsRequest {
-        id,
+        id: uuid::Uuid::new_v4(),
         predecessor: std::process::id(),
         change,
     };
-    let mut command = restart_command(&std::env::current_exe()?);
+    let mut payload = tempfile::tempfile_in(crate::session::get_app_dir()?)?;
+    payload.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    serde_json::to_writer(&mut payload, &request)?;
+    let mut command = daemon_helper_command(&crate::process::executable_for_native_launch()?);
     command
-        .env(SERVE_SETTINGS_ENV, serde_json::to_string(&request)?)
+        .arg(APPLY_SERVE_SETTINGS_HELPER)
         .stdin(transaction.handoff()?);
+    crate::process::inherit_file_at_fd(&mut command, payload, SERVE_SETTINGS_FD)?;
     let child = tokio::process::Command::from(command).spawn()?;
-    Ok((request.id, child))
+    Ok((request.id.to_string(), child))
 }
 
-async fn finish_serve_settings(raw: &std::ffi::OsStr) -> Result<()> {
+/// Complete a settings change admitted by the Daemon's Unix settings route.
+pub async fn finish_serve_settings() -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
     let transaction = crate::daemon::lifecycle::Transaction::receive()?;
-    let request: ServeSettingsRequest = serde_json::from_str(
-        raw.to_str()
-            .context("Invalid Web serving settings request")?,
-    )?;
-    // Hold exclusion until the receipt is durable, including a failure before stop.
-    let receipt_lock = transaction.try_clone()?;
+    let payload = std::fs::File::open(format!("/dev/fd/{SERVE_SETTINGS_FD}"))
+        .context("Missing Web serving settings handoff")?;
+    nix::unistd::close(SERVE_SETTINGS_FD)?;
+    let meta = payload.metadata()?;
+    anyhow::ensure!(
+        meta.is_file()
+            && meta.nlink() == 0
+            && meta.uid() == nix::unistd::geteuid().as_raw()
+            && meta.mode() & 0o077 == 0,
+        "Invalid Web serving settings handoff"
+    );
+    let mut request: ServeSettingsRequest = serde_json::from_reader(payload)?;
+    let profile = std::mem::take(&mut request.change.profile);
     let outcome = async {
         anyhow::ensure!(
             daemon_pid() == Some(request.predecessor),
@@ -2635,19 +2681,23 @@ async fn finish_serve_settings(raw: &std::ffi::OsStr) -> Result<()> {
         let transaction = migrate_managed_launch(transaction, false).await?;
         let launch = managed_launch(request.predecessor)?;
         let passphrase = recall_serve_passphrase(&launch)?;
-        let args = request.change.overlay(&launch, passphrase.as_deref())?;
-        let successor =
-            replace_managed_launch(transaction, (launch, passphrase), args, false, None, true)
-                .await?;
+        let saved = crate::session::Config::load()?.serve;
+        let args = request
+            .change
+            .overlay(&launch, passphrase.as_deref(), saved)?;
+        let successor = replace_managed_launch(
+            transaction,
+            (launch, passphrase),
+            args,
+            false,
+            None,
+            Some(&profile),
+        )
+        .await?;
         Ok::<_, anyhow::Error>(successor.pid)
     };
-    let result = ServeSettingsResult {
-        id: request.id,
-        outcome: outcome.await.map_err(|error| format!("{error:#}")),
-    };
-    let saved = launch_file(SERVE_SETTINGS_RESULT)?.replace(&serde_json::to_vec(&result)?);
-    drop(receipt_lock);
-    saved
+    let result = outcome.await.map_err(|error| format!("{error:#}"));
+    serve_settings_result(request.id)?.replace(&serde_json::to_vec(&result)?)
 }
 
 fn persist_serve_settings(args: &ServeArgs) -> Result<()> {
@@ -2656,6 +2706,7 @@ fn persist_serve_settings(args: &ServeArgs) -> Result<()> {
         serve.bootstrap = Some(crate::session::config::ServeBootstrap {
             host: args.host().to_owned(),
             auth: resolve_auth_mode(args.auth, args.no_auth),
+            require_passphrase: args.passphrase.is_some(),
             behind_proxy: args.behind_proxy,
             tailnet: args.tailnet,
             read_only: args.read_only,

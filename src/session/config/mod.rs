@@ -3021,6 +3021,7 @@ impl Default for ServeConfig {
 pub struct ServeBootstrap {
     pub host: String,
     pub auth: crate::daemon::serve_launch::AuthMode,
+    pub require_passphrase: bool,
     pub behind_proxy: bool,
     pub tailnet: bool,
     pub read_only: bool,

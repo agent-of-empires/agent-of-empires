@@ -73,11 +73,18 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     assert_eq!(read_launch()["host"], "127.0.0.1");
     assert_eq!(read_launch()["auth_mode"], "passphrase");
     assert!(wait_for_port(port.parse().unwrap(), Duration::from_secs(2)));
+    let retained: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(app.join("serve.rollback.launch")).unwrap()).unwrap();
+    assert_eq!(retained["pid"], core_pid);
 
     h.run_cli_ok(&["serve", "--remote", "--no-tailscale", "--auth", "token"]);
     assert!(primary_serve_url(&h)
         .unwrap()
         .starts_with("https://fixture.trycloudflare.com/"));
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.run_cli_ok(&["serve", "--port", &pick_free_port().to_string()]);
+    assert_eq!(read_launch()["remote"], true);
     let saved = std::fs::read(&config).unwrap();
     let predecessor = read_launch();
     let blocked = bind_saved_port(Ipv4Addr::LOCALHOST);
@@ -108,6 +115,38 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     ] {
         assert_eq!(autostart[field], predecessor[field], "{field}");
     }
+}
+
+#[test]
+#[parallel]
+fn serve_settings_preserve_token_mode_second_factor() {
+    let mut h = TuiTestHarness::new_in_tmp("serve_settings_second_factor");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_SERVE_PORT");
+    const SECRET: &str = "fixture-original-serve-passphrase";
+    h.set_env("AOE_SERVE_PASSPHRASE", SECRET);
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let port = pick_free_port().to_string();
+    h.run_cli_ok(&["serve", "--port", &port, "--auth", "token", "--no-open"]);
+    assert_original_passphrase_login(&h, SECRET);
+
+    h.set_env("AOE_SERVE_PASSPHRASE", "fixture-other-shell-passphrase");
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    assert_original_passphrase_login(&h, SECRET);
+    h.run_cli_ok(&["serve", "--stop"]);
+
+    h.remove_env("AOE_SERVE_PASSPHRASE");
+    let error = h.run_cli_err(&["acp", "status", "no-such-session"]);
+    assert!(
+        error.contains("saved Web exposure requires AOE_SERVE_PASSPHRASE"),
+        "{error}"
+    );
+    assert!(!daemon_pid_path(&h).exists());
 }
 
 #[cfg(unix)]

@@ -129,6 +129,7 @@ pub use suggestions::{
 pub(crate) use suggestions::{push_agent_suggestion, spawn_auto_start};
 
 pub use speech::{delete_speech, get_speech, get_speech_models, put_speech, transcribe_speech};
+pub(crate) use system::update_serve_settings;
 pub use system::{
     apply_cityhall_bundle, browse_filesystem, create_profile, default_profile, delete_profile,
     dismiss_update, docker_status, filesystem_home, get_about, get_agent_default_model,
@@ -712,6 +713,7 @@ mod tests {
                 "set_agent_default_model",
                 "set_show_tips",
                 "update_profile_settings",
+                "update_serve_settings",
                 "update_settings",
                 "update_theme",
             ],
@@ -1891,6 +1893,7 @@ mod tests {
             ("POST", "/api/projects"),
             ("PATCH", "/api/projects/work"),
             ("PATCH", "/api/settings"),
+            ("PATCH", "/api/settings/serve"),
             ("POST", "/api/tips/show"),
             ("POST", "/api/app-state/tip-seen"),
             ("POST", "/api/suggestions/refresh"),

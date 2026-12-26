@@ -78,12 +78,8 @@ impl Transaction {
     }
 
     pub async fn acquire() -> Result<Self> {
-        Self::acquire_for(Duration::from_secs(60)).await
-    }
-
-    pub async fn acquire_for(wait: Duration) -> Result<Self> {
         let file = open_lock("transaction.lock")?;
-        let deadline = Instant::now() + wait;
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match file.try_lock_exclusive() {
                 Ok(()) => return Ok(Self(file)),
@@ -111,11 +107,6 @@ impl Transaction {
             .context("Invalid daemon transaction handoff")?;
         crate::process::detach_daemon_stdin()?;
         Ok(Self(file))
-    }
-
-    /// Retain the same exclusion while another owner consumes this transaction.
-    pub fn try_clone(&self) -> Result<Self> {
-        Ok(Self(self.0.try_clone()?))
     }
 
     pub fn handoff(&self) -> Result<std::process::Stdio> {
