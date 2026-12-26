@@ -137,6 +137,25 @@ pub async fn spawn_acp(
         Ok(request) => request,
         Err(error) => return supervisor_error_response("spawn cancelled", &error),
     };
+    let work = state.runtime.work.clone();
+    match work
+        .run(
+            "server.acp.spawn",
+            Box::pin(spawn_acp_inner(state, id, req, spawn_request)),
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn spawn_acp_inner(
+    state: Arc<AppState>,
+    id: String,
+    req: SpawnAcpRequest,
+    spawn_request: crate::acp::supervisor::PendingSpawnGuard,
+) -> Response {
     // A stop must be able to cancel a launch waiting on either exclusion guard.
     let mut exclusion = tokio::select! {
         biased;
@@ -2276,10 +2295,34 @@ pub async fn switch_acp_provider(
             ),
         );
     }
-    let _switch_request = match state.acp_supervisor.begin_switch_request(&id) {
+    let switch_request = match state.acp_supervisor.begin_switch_request(&id) {
         Ok(request) => request,
         Err(error) => return supervisor_error_response("provider switch failed", &error),
     };
+    let work = state.runtime.work.clone();
+    match work
+        .run(
+            "server.acp.switch_provider",
+            Box::pin(switch_acp_provider_inner(
+                state,
+                id,
+                provider,
+                switch_request,
+            )),
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn switch_acp_provider_inner(
+    state: Arc<AppState>,
+    id: String,
+    provider: String,
+    _switch_request: crate::acp::supervisor::SwitchRequestGuard,
+) -> Response {
     let exclusion = match crate::server::acp_sandbox::LaunchExclusion::acquire(
         state.clone(),
         &id,

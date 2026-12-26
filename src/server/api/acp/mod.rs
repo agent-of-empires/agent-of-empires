@@ -1277,60 +1277,46 @@ mod tests {
         }
     }
 
-    /// #5671: a Retry dropped after it wrote `Starting` (the client went away mid-launch) still
-    /// puts the row back. Only spawn runs in the request future; restart runs as runtime work.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_dropped_retry_restores_the_prior_status() {
+    async fn a_disconnected_retry_settles_its_own_launch_failure() {
+        use crate::server::acp_events::retry_test_gate::RevertGate;
         use crate::session::Status::{Error, Starting};
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
-        let [ready, release, done] = ["ready", "release", "done"].map(|f| project.path().join(f));
-        let hook = format!(
-            ": > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; : > '{}'",
-            ready.display(),
-            release.display(),
-            done.display()
-        );
-        crate::session::config::update_config(|global| {
-            global.host_hooks.before_session = vec![hook];
-        })
-        .unwrap();
-        // Nothing awaits the dropped launch's hook, and the runtime joins its blocking thread at
-        // shutdown: release it on every exit path and wait until it has seen the release.
-        struct Release([std::path::PathBuf; 2]);
-        impl Drop for Release {
-            fn drop(&mut self) {
-                let [release, done] = &self.0;
-                let _ = std::fs::write(release, b"release");
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !done.exists() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-            }
-        }
-        let release = Release([release, done]);
-        let id = "sess-5671-drop".to_string();
-        let state = errored_retry_state(project.path(), &id).await;
+        let id = "retry-gone";
+        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+        let state = errored_retry_state_with(project.path(), id, launcher, None).await;
         let mut changes = state.status_tx.subscribe();
-        let mut launch = Box::pin(spawn_acp(State(state.clone()), Path(id), retry_request()));
-        let hook_running = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while !ready.exists() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        });
+        let (gate, preparing) = RevertGate::arm(&format!("{id}#prepare"));
+        let mut launch = Box::pin(spawn_acp(
+            State(state.clone()),
+            Path(id.into()),
+            retry_request(),
+        ));
         tokio::select! {
-            response = &mut launch => panic!("launch ended before its hook: {}", response.into_response().status()),
-            waited = hook_running => waited.expect("before_session hook started"),
+            response = &mut launch => panic!("launch ended before preparation: {}", response.into_response().status()),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), preparing) => {
+                result.expect("launch reaches its preparation").expect("gate open");
+            }
         }
-        assert_eq!(next_change(&mut changes).await, (Error, Starting));
 
         drop(launch);
-        let restored = next_change(&mut changes).await;
-        drop(release);
-        assert_eq!(restored, (Starting, Error));
+        drop(gate);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.runtime.work.drain(),
+        )
+        .await
+        .expect("disconnected launch finishes");
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(next_change(&mut changes).await, (Error, Starting));
+        assert_eq!(next_change(&mut changes).await, (Starting, Error));
         assert_eq!(state.instances.read().await[0].status, Error);
-        assert_eq!(rolled_back(&state, "sess-5671-drop"), Some(true));
+        let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
+        let row = stored.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.acp_session_id.as_deref(), Some("retained-conversation"));
+        assert!(row.require_resolved_acp_selection().is_ok());
     }
 
     /// #5921: a Retry the agent policy refuses answers 403 before it shows `Starting`, as a
@@ -2626,16 +2612,6 @@ mod tests {
                 Some(StatusCode::INTERNAL_SERVER_ERROR),
             ),
             (
-                "prepare-cancelled",
-                "spawn",
-                "cancel",
-                &rolled_back,
-                Idle,
-                0,
-                0,
-                None,
-            ),
-            (
                 "prepare-superseded",
                 "spawn",
                 "superseded",
@@ -2704,7 +2680,7 @@ mod tests {
             .await
             .expect("listener subscribes");
             let mut changes = state.status_tx.subscribe();
-            let gate = matches!(prepare, "park" | "cancel" | "stop-then-fail")
+            let gate = matches!(prepare, "park" | "stop-then-fail")
                 .then(|| RevertGate::arm(&format!("{id}#prepare")));
             match prepare {
                 "fail" | "stop-then-fail" => fail_next_preparation(&id, injected),
@@ -2742,12 +2718,6 @@ mod tests {
                     }
                     let at_gate = state.instances.read().await[0].status;
                     match prepare {
-                        "cancel" => {
-                            drop(launch);
-                            drop(gate);
-                            sent.push(recv(&mut changes, case).await);
-                            state.instances.read().await[0].status
-                        }
                         "stop-then-fail" => {
                             let stop = state
                                 .acp_supervisor
