@@ -929,7 +929,22 @@ impl Instance {
         std::mem::take(&mut self.force_fresh_next_launch) && self.resume_intent.is_default()
     }
 
-    fn transcript_on_disk(execution: &crate::session::ExecutionBinding, sid: &str) -> Option<bool> {
+    /// That plugin says with `session.capture.exists` whether a conversation was written.
+    fn plugin_captures_last_launch(&self) -> bool {
+        self.active_execution
+            .as_ref()
+            .and_then(|active| active.capture_plugin.as_deref())
+            .is_some_and(|plugin| crate::plugin::agent_integration::owns_capture(self, plugin))
+    }
+
+    fn transcript_on_disk(
+        &self,
+        execution: &crate::session::ExecutionBinding,
+        sid: &str,
+    ) -> Option<bool> {
+        if self.plugin_captures_last_launch() {
+            return None;
+        }
         crate::session::capture::claude_transcript_lookup_in_store(
             execution.stores.first()?,
             &execution.cwd.to_string_lossy(),
@@ -938,7 +953,7 @@ impl Instance {
     }
 
     fn fork_child_on_disk(&self) -> Option<bool> {
-        Self::transcript_on_disk(
+        self.transcript_on_disk(
             self.agent_session_binding.as_ref()?.execution.as_ref()?,
             self.agent_session_id.as_deref()?,
         )
@@ -978,7 +993,9 @@ impl Instance {
 
     pub(super) fn restore_unwritten_fork(&mut self) -> Result<bool> {
         let Some(parent) = self.unwritten_fork_parent() else {
-            let pending = self.resume_intent.is_default() && self.resume_binding.is_some();
+            let pending = self.resume_intent.is_default()
+                && self.resume_binding.is_some()
+                && !self.plugin_captures_last_launch();
             let store = self
                 .agent_session_binding
                 .as_ref()
@@ -999,7 +1016,7 @@ impl Instance {
         let from = parent.session_id;
         if let Some(execution) = parent.execution.as_ref().filter(|execution| {
             execution.filesystem == "host"
-                && Self::transcript_on_disk(execution, &from) == Some(false)
+                && self.transcript_on_disk(execution, &from) == Some(false)
         }) {
             return Err(anyhow::anyhow!(
                 "this fork has no conversation of its own and its parent conversation {from} is missing from {}; launch refused without replacing it; restore the parent, or start fresh with aoe session set-session-id {} \"\"",

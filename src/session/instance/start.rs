@@ -2404,30 +2404,6 @@ mod tests {
         super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, row);
     }
 
-    fn install_claude_takeover() {
-        crate::session::test_support::install_agent_plugin(
-            "aoe.claude-takeover",
-            r#"
-id = "aoe.claude-takeover"
-name = "Claude takeover"
-version = "1.0.0"
-api_version = 62
-[[agent_integrations]]
-tool = "claude"
-command = "claude"
-[agent_integrations.launch.resume]
-kind = "flag_pair"
-existing = "--resume"
-new_session = "--session-id"
-[agent_integrations.launch.capture]
-backend = "extension_sidecar"
-host = "pane_scoped"
-sandbox = "unsupported"
-preassign = true
-"#,
-        );
-    }
-
     fn launch_and_reload(row: &mut Instance) -> (String, Instance) {
         let mut prepared = row
             .prepare_launch_command(row.conversation_state())
@@ -2561,10 +2537,9 @@ preassign = true
         let directory = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let (mut row, _env) = claude_row_in(directory.path());
-        install_claude_takeover();
+        crate::plugin::host_api::tests::install_capture_plugin_at("aoe.capture", "claude", 75);
         let parent = row.clone().prepare_launch_command(row.conversation_state());
         let execution = parent.unwrap().execution.unwrap().binding;
-        assert!(execution.stores.is_empty(), "launched by the takeover");
         row.agent_session_binding = Some(ConversationBinding {
             session_id: FORK_PARENT.into(),
             execution: Some(execution),
@@ -2574,6 +2549,22 @@ preassign = true
         seed_pending_fork(&mut row);
         let (first, mut stopped) = launch_and_reload(&mut row);
         assert_forks_parent(&first);
+        assert!(stopped.resume_binding.is_some());
+        let unreported = stopped
+            .clone()
+            .prepare_launch_command(stopped.conversation_state());
+        let unreported = unreported.unwrap().command.unwrap();
+        assert!(!unreported.contains("--fork-session"), "{unreported}");
+        let mut not_captured = stopped.clone();
+        not_captured
+            .active_execution
+            .as_mut()
+            .unwrap()
+            .capture_plugin = None;
+        for error in fork_refusals(&mut not_captured) {
+            let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
+            assert_eq!(refusal.0, ManagedResumeCause::ForkParentMissing);
+        }
         let launch_id = stopped.minted_launch.clone().unwrap().launch_id;
         stopped.unwritten_pin = Some(super::super::UnwrittenPin {
             session_id: FORK_CHILD.into(),
