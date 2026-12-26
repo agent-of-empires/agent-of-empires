@@ -190,6 +190,14 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
     let profile = host.suggestions_profile();
     let refreshing = host.refreshing_suggestions();
     let reported_profile = profile.clone();
+    let live_ids: std::collections::HashSet<String> = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            .filter(|inst| !inst.is_trashed())
+            .map(|inst| inst.id.clone())
+            .collect()
+    };
     let result = tokio::task::spawn_blocking(move || {
         let providers = suggestions::providers();
         // Disk reads stay off the store lock.
@@ -201,7 +209,7 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
                 Ok::<_, anyhow::Error>((
                     snapshot,
                     suggestions::load_mappings(conn, profile)?,
-                    suggestions::links(conn, profile)?,
+                    suggestions::links(conn, profile, &|id| live_ids.contains(id))?,
                     suggestions::presets(conn, profile)?,
                 ))
             })?;
@@ -669,12 +677,23 @@ pub async fn patch_suggestion_prefs(
 }
 
 /// The prefill of item `id`: `None` when it is no longer published.
+/// If `expected_occurrence` is `Some((criterion, trigger))`, the live
+/// occurrence must match it or the item is treated as stale.
 fn prefill_for(
     host: &crate::plugin::host::PluginHost,
     provider: &Provider,
     id: &str,
+    expected_occurrence: Option<(&str, &str)>,
 ) -> anyhow::Result<Option<Result<serde_json::Value, PrepareRefusal>>> {
     let (profile, found, preset) = host.with_suggestions_db(|conn, profile| {
+        if let Some((criterion, trigger)) = expected_occurrence {
+            let live = suggestions::live_occurrence(conn, profile, provider, id)?;
+            if !live.as_ref().is_some_and(|(live_criterion, live_trigger)| {
+                live_criterion == criterion && live_trigger == trigger
+            }) {
+                return Ok((profile.to_string(), None, None));
+            }
+        }
         let found = suggestions::find_item_with_mapping(conn, profile, provider, id)?;
         let preset = match &found {
             Some((found, _)) => suggestions::preset(conn, profile, &provider.id, &found.criterion)?,
@@ -982,12 +1001,15 @@ where
 /// A handler's answer as its status and JSON body.
 pub(super) async fn response_json(
     response: axum::response::Response,
-) -> (StatusCode, serde_json::Value) {
+) -> anyhow::Result<(StatusCode, serde_json::Value)> {
     let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .unwrap_or_default();
-    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes)?
+    };
+    Ok((status, body))
 }
 
 /// Starts each item as `start_suggestion` would, concurrently, with results
@@ -1039,7 +1061,12 @@ pub async fn start_suggestions(
                 None,
             )
             .await;
-            let (status, answer) = response_json(response).await;
+            let (status, answer) = response_json(response).await.unwrap_or_else(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "response_read_failed" }),
+                )
+            });
             json!({
                 "provider_id": provider_id,
                 "id": id,
@@ -1096,6 +1123,15 @@ pub(super) async fn start_suggestion_with(
         expected_profile: _,
     } = body;
 
+    // The sweep selected one occurrence; refuse when the published item has
+    // been replaced since then, so its identity is carried into the create.
+    let expected_occurrence = auto.as_ref().and_then(|origin| {
+        origin
+            .occurrence
+            .as_deref()
+            .map(|expected| (origin.criterion.clone(), expected.to_string()))
+    });
+
     let prefill = {
         let (host, id) = (host.clone(), id.clone());
         tokio::task::spawn_blocking(move || {
@@ -1108,7 +1144,10 @@ pub(super) async fn start_suggestion_with(
                     )));
                 }
             }
-            prefill_for(&host, &provider, &id).map(Ok)
+            let expected_occurrence = expected_occurrence
+                .as_ref()
+                .map(|(criterion, trigger)| (criterion.as_str(), trigger.as_str()));
+            prefill_for(&host, &provider, &id, expected_occurrence).map(Ok)
         })
         .await
     };
@@ -1192,14 +1231,17 @@ pub(super) async fn start_suggestion_with(
     // A preset that supplies its own prompt sends it as the Session's first
     // turn; a worker needs the session.prompt grant for that.
     if let Some(ctx) = worker {
-        if prefill["prompt_customized"].as_bool().unwrap_or(false) {
+        let sends_prompt = prefill["initial_prompt"]
+            .as_str()
+            .is_some_and(|prompt| !prompt.trim().is_empty());
+        if sends_prompt {
             let cap = crate::plugin::session_rpc::CAP_SESSION_PROMPT;
             if ctx.require(cap).is_err() {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({
                         "error": "prompt_grant_required",
-                        "message": "Starting this suggestion sends a preset prompt and needs the session.prompt grant",
+                        "message": "Starting this suggestion sends an initial prompt and needs the session.prompt grant",
                         "required_capability": cap,
                     })),
                 )
@@ -1305,7 +1347,8 @@ pub async fn prepare_suggestion(
     let Some(provider) = find_provider(&item.provider_id) else {
         return unknown_provider();
     };
-    let result = tokio::task::spawn_blocking(move || prefill_for(&host, &provider, &item.id)).await;
+    let result =
+        tokio::task::spawn_blocking(move || prefill_for(&host, &provider, &item.id, None)).await;
     match result {
         Ok(Ok(Some(Ok(prefill)))) => Json(prefill).into_response(),
         Ok(Ok(Some(Err(refusal)))) => refusal_response(refusal),
@@ -1659,6 +1702,11 @@ impl crate::plugin::suggestions_rpc::SuggestionsRpc for SuggestionRpc {
 }
 
 fn parse_params<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, DispatchError> {
+    let params = if params.is_null() {
+        &Value::Object(Default::default())
+    } else {
+        params
+    };
     serde_json::from_value(params.clone())
         .map_err(|error| DispatchError::invalid_params(format!("invalid params: {error}")))
 }
@@ -1807,12 +1855,21 @@ pub(super) async fn dispatch_from_worker(
             check_profile(&host, params.expected_profile.as_deref())?;
             let mut body =
                 response_value(get_suggestions(State(state.clone())).await.into_response()).await?;
+            let live_ids: std::collections::HashSet<String> = {
+                let instances = state.instances.read().await;
+                instances
+                    .iter()
+                    .filter(|inst| !inst.is_trashed())
+                    .map(|inst| inst.id.clone())
+                    .collect()
+            };
             let reads = {
                 let host = host.clone();
+                let live_ids = live_ids.clone();
                 tokio::task::spawn_blocking(move || {
                     host.with_suggestions_db(|conn, profile| {
                         Ok::<_, anyhow::Error>((
-                            suggestions::links(conn, profile)?,
+                            suggestions::links(conn, profile, &|id| live_ids.contains(id))?,
                             suggestions::list_mappings(conn, profile)?,
                         ))
                     })
@@ -2041,35 +2098,19 @@ pub(super) async fn dispatch_from_worker(
         "suggestions.auto_start.set" => {
             write_guard(state)?;
             let body: AutoStartBody = parse_params(params)?;
-            // Enabling auto start for a kind whose preset supplies a prompt
-            // sends that prompt unattended; the worker needs session.prompt.
+            // Auto start sends the published draft prompt unattended, so any
+            // enable needs the session.prompt grant.
             if body.enabled {
-                let host = handler(state)?.clone();
-                let provider_id = body.provider_id.clone();
-                let criterion = body.criterion.clone();
-                let needs_prompt = tokio::task::spawn_blocking(move || {
-                    host.with_suggestions_db(|conn, profile| {
-                        crate::plugin::suggestions::preset(conn, profile, &provider_id, &criterion)
-                            .ok()
-                            .flatten()
-                            .and_then(|preset| preset.prompt)
-                            .is_some_and(|prompt| !prompt.trim().is_empty())
-                    })
-                })
-                .await
-                .unwrap_or(false);
-                if needs_prompt {
-                    let cap = crate::plugin::session_rpc::CAP_SESSION_PROMPT;
-                    if ctx.require(cap).is_err() {
-                        return Err(DispatchError {
-                            code: codes::POLICY_DENIED,
-                            message: "Enabling auto start for a preset with a prompt needs the session.prompt grant".into(),
-                            data: Some(json!({
-                                "kind": "prompt_grant_required",
-                                "required_capability": cap,
-                            })),
-                        });
-                    }
+                let cap = crate::plugin::session_rpc::CAP_SESSION_PROMPT;
+                if ctx.require(cap).is_err() {
+                    return Err(DispatchError {
+                        code: codes::POLICY_DENIED,
+                        message: "Enabling auto start needs the session.prompt grant".into(),
+                        data: Some(json!({
+                            "kind": "prompt_grant_required",
+                            "required_capability": cap,
+                        })),
+                    });
                 }
             }
             response_value(

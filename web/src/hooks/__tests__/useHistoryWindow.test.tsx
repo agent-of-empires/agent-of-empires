@@ -55,6 +55,25 @@ describe("useHistoryWindow", () => {
     expect(result.current.canLoadEarlier).toBe(false);
   });
 
+  it.each<[string, ActivityRow[], string, boolean]>([
+    ["the first loaded row", [], "t-0", false],
+    ["an earlier user turn", transcript(80, 1).slice(0, -1), "u-6", true],
+  ])("one loadEarlier crosses a 900-row turn to %s (#7942)", (_name, lead, firstId, canLoadEarlier) => {
+    const thinking = Array.from({ length: 900 }, (_, i): ActivityRow => ({ id: `t-${i}`, kind: "thinking", text: "" }));
+    const { result } = render([
+      ...lead,
+      ...thinking,
+      { id: "u-last", kind: "user_prompt", text: "/compact" },
+      { id: "c-0", kind: "compacted", text: "" },
+      { id: "c-1", kind: "compaction_summary", text: "" },
+    ]);
+    expect(result.current.windowedActivity[0]!.id).toBe("u-last");
+
+    act(() => result.current.loadEarlier());
+    expect(result.current.windowedActivity[0]!.id).toBe(firstId);
+    expect(result.current.canLoadEarlier).toBe(canLoadEarlier);
+  });
+
   it("never snaps a long last turn forward when the next prompt lands (#3707)", () => {
     const long = longTurn(10);
     const { result, rerender } = render(long);

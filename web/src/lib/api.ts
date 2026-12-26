@@ -36,6 +36,7 @@ import type {
 } from "./types";
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
+import type { LivePaneControl } from "./liveControl";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
@@ -569,14 +570,13 @@ export class PasteImageError extends Error {
   }
 }
 
-/**
- * Upload an image pasted or dropped into the live terminal. The host writes it
- * into the session worktree and returns the path the tmux pane can read, so
- * the CLI agent (e.g. Claude Code) attaches it. Resolves to null when
- * `canUpload` withdraws before the upload is sent; throws `PasteImageError`
- * when it fails. See #2678.
- */
-export async function pasteImage(id: string, file: File, canUpload: () => boolean): Promise<string | null> {
+/** Returns the image path visible to the receiving terminal, or null if upload admission was revoked. */
+export async function pasteImage(
+  id: string,
+  file: File,
+  surface: LivePaneControl["surface"],
+  canUpload: () => boolean,
+): Promise<string | null> {
   if (!canUpload()) return null;
   // Refused before it is read and encoded; the Daemon's MAX_PASTE_IMAGE_BYTES still decides.
   if (file.size > PASTE_IMAGE_MAX_BYTES) throw new PasteImageError("too_large");
@@ -584,7 +584,7 @@ export async function pasteImage(id: string, file: File, canUpload: () => boolea
   try {
     const data = await fileToBase64(file);
     if (!canUpload()) return null;
-    reply = await send(`/api/sessions/${id}/paste-image`, jsonInit("POST", { mime_type: file.type, data }));
+    reply = await send(`/api/sessions/${id}/paste-image`, jsonInit("POST", { mime_type: file.type, data, surface }));
   } catch {
     throw new PasteImageError("failed");
   }
@@ -2478,6 +2478,13 @@ async function queueWrite<T>(
   return "unconfirmed";
 }
 
+/** Every answer the Daemon gives to an enqueue has an id; any other body says nothing about the queue. */
+async function enqueueReceipt<T extends { id: string }>(response: Response): Promise<T> {
+  const receipt = (await response.json()) as T | null;
+  if (typeof receipt?.id !== "string") throw new TypeError("not an enqueue receipt");
+  return receipt;
+}
+
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
  *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
@@ -2509,7 +2516,7 @@ export async function enqueueServerPrompt(
   return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
     sessionId,
     request,
-    (response) => (response.status === 200 ? response.json() : undefined),
+    (response) => (response.status === 200 ? enqueueReceipt(response) : undefined),
   );
 }
 
@@ -2523,17 +2530,26 @@ export async function listServerQueue(sessionId: string): Promise<ServerQueuedPr
   return Array.isArray(rows) ? rows : null;
 }
 
-/** Replace a queued prompt's text (PATCH /queue/{id}). */
+const isQueuedPromptGone = async (response: Response) =>
+  response.status === 404 && (await response.text()) === "queued prompt not found";
+
+/** Replace a queued prompt's text (PATCH /queue/{id}). "saved" and "gone" are the Daemon's own answers; a proxy can
+ *  give the same status class. */
 export async function editServerQueuedPrompt(
   sessionId: string,
   promptId: string,
   text: string,
 ): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
   try {
-    const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
-    if (response.ok) return "saved";
-    if (response.status === 409) return { conflict: (await response.text()).slice(0, 200) };
-    return response.status === 404 ? "gone" : "failed";
+    const response = await fetch(queuePath(sessionId, promptId), {
+      ...jsonInit("PATCH", { text }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    if (response.status === 204) return "saved";
+    // The Daemon's reason is plain text; a proxy's page is not one to show.
+    if (response.status === 409 && response.headers.get("Content-Type")?.startsWith("text/plain"))
+      return { conflict: (await response.text()).slice(0, 200) };
+    return (await isQueuedPromptGone(response)) ? "gone" : "failed";
   } catch {
     return "failed";
   }
@@ -2560,7 +2576,7 @@ export async function removeServerQueuedPrompt(
   try {
     const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE", signal });
     if (response.status === 204) return "removed";
-    if (response.status === 404 && (await response.text()) === "queued prompt not found") return "gone";
+    if (await isQueuedPromptGone(response)) return "gone";
     if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
       return "withdrawn";
     }

@@ -3776,8 +3776,8 @@ impl PluginManifest {
         for cap in ["suggestions.read", "suggestions.write"] {
             if self.capabilities.iter().any(|c| c.as_str() == cap) {
                 check(
-                    self.api_version >= 74,
-                    format!("the {cap} capability requires api_version >= 74"),
+                    self.api_version >= 75,
+                    format!("the {cap} capability requires api_version >= 75"),
                 );
             }
         }
@@ -3919,19 +3919,19 @@ mod tests {
     const HEAD: &str = "id = \"a.b\"\nname = \"B\"\nversion = \"1.0.0\"\napi_version = ";
 
     #[test]
-    fn suggestion_capabilities_need_api_74() {
+    fn suggestion_capabilities_need_api_75() {
         for cap in ["suggestions.read", "suggestions.write"] {
             let manifest = format!(
-                "{HEAD}73\ncapabilities = [\"{cap}\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"sleep\", \"1\"]\n"
+                "{HEAD}74\ncapabilities = [\"{cap}\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"sleep\", \"1\"]\n"
             );
             let error = PluginManifest::from_toml_str(&manifest)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("requires api_version >= 74"), "{error}");
+            assert!(error.contains("requires api_version >= 75"), "{error}");
             let manifest = format!(
-                "{HEAD}74\ncapabilities = [\"runtime.worker\", \"{cap}\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"sleep\", \"1\"]\n"
+                "{HEAD}75\ncapabilities = [\"runtime.worker\", \"{cap}\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"sleep\", \"1\"]\n"
             );
-            PluginManifest::from_toml_str(&manifest).expect("API 74 accepts the capability");
+            PluginManifest::from_toml_str(&manifest).expect("API 75 accepts the capability");
         }
     }
 

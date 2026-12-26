@@ -710,6 +710,7 @@ export type StartupCause =
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
+  | { kind: "sandbox_config_unreadable"; path: string; repair?: string }
   | { kind: "adapter_setup_failed"; adapter: string; repair?: string }
   | { kind: "agent_cli_missing"; agent: string }
   | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string };
@@ -726,6 +727,7 @@ const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "container_missing",
   "sandbox_login_required",
   "sandbox_login_unsupported",
+  "sandbox_config_unreadable",
   "adapter_setup_failed",
   "agent_cli_missing",
   "adapter_unavailable",
@@ -1723,8 +1725,12 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     const cause = event.AgentStartupError.cause;
     // A kind from a newer Daemon reads as none, as an old client would see it.
     next.startupCause = cause && STARTUP_CAUSE_KINDS.includes(cause.kind) ? cause : null;
-    // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error.
-    const retried = state.restartInFlight && !next.startupCause ? state.retriedError : null;
+    // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error. An unreadable
+    // config is also published before the Retry's 500, which must still find the error it retried.
+    const retried =
+      next.startupCause?.kind === "sandbox_config_unreadable" || (state.restartInFlight && !next.startupCause)
+        ? state.retriedError
+        : null;
     endRestart(next);
     next.retriedError = retried;
     next.restartFailedStart = state.restartInFlight && state.retriedError === null;

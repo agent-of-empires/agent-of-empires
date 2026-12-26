@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 
 import type { ActivityRow } from "../lib/acpTypes";
-import { HISTORY_WINDOW_STEP, canLoadEarlierFrom, historyWindow, initialHistoryWindow } from "../lib/acpHistoryWindow";
+import { canLoadEarlierFrom, growHistoryWindow, historyWindow, initialHistoryWindow } from "../lib/acpHistoryWindow";
 import { useWebSettings } from "./useWebSettings";
 
 export interface HistoryWindowState {
@@ -52,7 +52,10 @@ export function useHistoryWindow(
   }
   const canLoadEarlier = canLoadEarlierFrom(activity, start, showClearedTurns);
   const windowedActivity = useMemo(() => (start === 0 ? activity : activity.slice(start)), [activity, start]);
-  const loadEarlier = useCallback(() => setVisibleRows((v) => v + HISTORY_WINDOW_STEP), []);
+  const loadEarlier = useCallback(
+    () => setVisibleRows((v) => growHistoryWindow(activity, v, start)),
+    [activity, start],
+  );
   return { windowedActivity, canLoadEarlier, loadEarlier };
 }
 

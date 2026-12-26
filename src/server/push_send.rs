@@ -81,8 +81,13 @@ struct VapidClaims {
 /// Payload for status-driven pushes; the service worker reads it via `event.data.json()`.
 #[derive(Serialize)]
 pub struct PushPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
     pub tag: String,
     pub session_id: String,

@@ -84,6 +84,10 @@
 
 @import "tailwindcss";
 
+/* A phone on its side, where the keyboard leaves about 170px. By width, not orientation: on Android the keyboard
+   shortens the page, which can make an upright phone count as landscape. */
+@custom-variant phone-landscape (@media (pointer: coarse) and (width >= 35rem) and (height < 31.25rem));
+
 /* Build-time fallback palette. Mirrors the `zinc` builtin theme
    (themes/builtin/zinc.toml) so the cold-load paint, before
    useResolvedTheme has fetched and applied the user's selection,

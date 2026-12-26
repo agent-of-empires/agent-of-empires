@@ -303,7 +303,7 @@ const requestCases: RequestCase[] = [
   [
     "PATCH /api/sessions/s1/queue/q1",
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
-    { body: { text: "edited" }, result: "saved" },
+    { body: { text: "edited" }, respond: new Response(null, { status: 204 }), result: "saved" },
   ],
   [
     "DELETE /api/sessions/a%2Fb/queue/c%20d",
@@ -1037,27 +1037,63 @@ describe("failure fallbacks", () => {
   });
 });
 
-it("callPluginWorker gives up on a reply whose body stalls, later than any declared call may run", async () => {
+/** Answers the next request with a body that never ends, and passes the call's deadline once it is being read. */
+async function stallBody<T>(call: () => Promise<T>, init?: ResponseInit) {
   const deadline = new AbortController();
   const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
   let reading = () => {};
   const read = new Promise<void>((resolve) => (reading = resolve));
-  fetchSpy.mockImplementationOnce(async (_url, init) => {
+  fetchSpy.mockImplementationOnce(async (_url, { signal } = {}) => {
     const body = new ReadableStream({
-      start: (c) => init?.signal?.addEventListener("abort", () => c.error(init.signal?.reason)),
+      start: (c) => signal?.addEventListener("abort", () => c.error(signal.reason)),
       pull: () => reading(),
     });
-    return new Response(body);
+    return new Response(body, init);
   });
   try {
-    const call = api.callPluginWorker("p", "picture", {});
+    const answer = call();
     await read;
     deadline.abort();
-    expect(await call).toEqual({ ok: false });
-    expect(timeout.mock.calls[0]![0]).toBeGreaterThan(60_000);
+    return { answer: await answer, deadlineMs: timeout.mock.calls[0]![0] };
   } finally {
     timeout.mockRestore();
   }
+}
+
+it("callPluginWorker gives up on a reply whose body stalls, later than any declared call may run", async () => {
+  const { answer, deadlineMs } = await stallBody(() => api.callPluginWorker("p", "picture", {}));
+  expect(answer).toEqual({ ok: false });
+  expect(deadlineMs).toBeGreaterThan(60_000);
+});
+
+describe("queue answers that are not the Daemon's", () => {
+  const page = (status: number) =>
+    new Response("<!doctype html>", { status, headers: { "Content-Type": "text/html" } });
+
+  it.each([
+    ["the Daemon's 404", new Response("queued prompt not found", { status: 404 }), "gone"],
+    ["a bare 404", new Response(null, { status: 404 }), "failed"],
+    ["a proxy's 404", page(404), "failed"],
+    ["a proxy's 409", page(409), "failed"],
+    ["a sign-in page", page(200), "failed"],
+  ])("an edit answered by %s", async (_, response, answer) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.editServerQueuedPrompt("s1", "q1", "edited")).toBe(answer);
+  });
+
+  it.each([404, 409])("an edit gives up on a %s whose body stalls", async (status) => {
+    const init = { status, headers: { "Content-Type": "text/plain" } };
+    const { answer } = await stallBody(() => api.editServerQueuedPrompt("s1", "q1", "edited"), init);
+    expect(answer).toBe("failed");
+  });
+
+  it.each([
+    ["null", json(null)],
+    ["an empty object", json({})],
+  ])("an enqueue answered by %s is unconfirmed", async (_, response) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.enqueueServerPrompt("s1", { id: "q1", text: "hi" })).toBe("unconfirmed");
+  });
 });
 
 describe("removeServerQueuedPrompt", () => {
@@ -1326,12 +1362,12 @@ describe("acpDisable", () => {
   });
 });
 
-it("pasteImage uploads raw base64 and returns the host path", async () => {
+it("pasteImage uploads raw base64 for the receiving terminal and returns its path", async () => {
   fetchSpy.mockResolvedValueOnce(json({ path: "/wt/img.png" }));
   const file = new File(["hi"], "img.png", { type: "image/png" });
-  expect(await api.pasteImage("s1", file, () => true)).toBe("/wt/img.png");
+  expect(await api.pasteImage("s1", file, "paired-host", () => true)).toBe("/wt/img.png");
   expect(lastCall().url).toBe("/api/sessions/s1/paste-image");
-  expect(bodyOf(lastCall().init)).toEqual({ mime_type: "image/png", data: btoa("hi") });
+  expect(bodyOf(lastCall().init)).toEqual({ mime_type: "image/png", data: btoa("hi"), surface: "paired-host" });
 });
 
 it.each([
@@ -1343,7 +1379,7 @@ it.each([
 ])("pasteImage throws a PasteImageError on %s", async (_name, reply, reason) => {
   fetchSpy.mockImplementationOnce(reply);
   const file = new File(["hi"], "img.png", { type: "image/png" });
-  const thrown = await api.pasteImage("s1", file, () => true).catch((e: unknown) => e);
+  const thrown = await api.pasteImage("s1", file, "agent", () => true).catch((e: unknown) => e);
   expect(thrown).toBeInstanceOf(api.PasteImageError);
   expect((thrown as InstanceType<typeof api.PasteImageError>).reason).toBe(reason);
 });
@@ -1362,7 +1398,7 @@ it("drops an image upload revoked during file decoding without replaying it", as
   );
   let readOnly = false;
   const file = new File(["hi"], "img.png", { type: "image/png" });
-  const pending = api.pasteImage("s1", file, () => !readOnly);
+  const pending = api.pasteImage("s1", file, "agent", () => !readOnly);
   readOnly = true;
   finish();
   expect(await pending).toBeNull();
@@ -1370,7 +1406,7 @@ it("drops an image upload revoked during file decoding without replaying it", as
   readOnly = false;
   expect(fetchSpy).not.toHaveBeenCalled();
   fetchSpy.mockResolvedValueOnce(json({ path: "/wt/new.png" }));
-  const fresh = api.pasteImage("s1", file, () => !readOnly);
+  const fresh = api.pasteImage("s1", file, "agent", () => !readOnly);
   finish();
   expect(await fresh).toBe("/wt/new.png");
   expect(fetchSpy).toHaveBeenCalledTimes(1);

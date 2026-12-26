@@ -539,6 +539,12 @@ pub mod test_support {
         FileWatchService::noop()
     }
 
+    /// Test hook for the in-process change notification, so tests can wake a
+    /// consumer deterministically without depending on kernel file events.
+    pub fn notify_local_change(svc: &FileWatchService, path: &Path) {
+        svc.notify_local_change(path);
+    }
+
     #[cfg(any(test, debug_assertions))]
     pub struct ManualBackend {
         service: std::sync::Weak<FileWatchService>,
