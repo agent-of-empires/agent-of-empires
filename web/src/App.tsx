@@ -941,14 +941,16 @@ function AppContent({
       }
       const shell = parseTerminalTabId(id);
       if (shell?.sessionId === HOME_OWNER) {
-        const number = shell.index === 0 ? "" : ` · ${shell.index + 1}`;
-        return { title: `${HOME_TERMINAL.title}${number}`, icon: SquareTerminal };
+        const titleSuffix = shell.index === 0 ? "" : ` · ${shell.index + 1}`;
+        return { title: `${HOME_TERMINAL.title}${titleSuffix}`, titleSuffix, icon: SquareTerminal };
       }
       if (shell) {
         const term = BUILTIN_PANES.find((p) => p.id === "terminal")!;
         const session = sessionById.get(shell.sessionId);
+        const titleSuffix = ` · ${shell.index + 1}`;
         return {
-          title: `${session?.title ?? term.title} · ${shell.index + 1}`,
+          title: `${session?.title ?? term.title}${titleSuffix}`,
+          titleSuffix,
           icon: term.icon,
           badge: session?.is_sandboxed
             ? shellModeFor(shell.sessionId, shell.index) === "container"

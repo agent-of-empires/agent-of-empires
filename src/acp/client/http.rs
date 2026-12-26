@@ -137,6 +137,10 @@ pub enum HttpError {
         "the selected Daemon does not support stopping an exact ACP worker; upgrade and restart it on its host"
     )]
     AcpWorkerStopUnsupported,
+    #[error(
+        "the selected Daemon does not support Worker-only ACP kill; upgrade and restart it on its host"
+    )]
+    AcpWorkerKillUnsupported,
     #[error("ACP stop committed; Worker retirement is pending")]
     AcpWorkerRetirementPending,
     #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
@@ -925,21 +929,23 @@ impl HttpClient {
     pub async fn stop_acp_worker(
         &self,
         session_id: &str,
-        timeout_secs: u64,
+        body: StopAcpWorkerBody,
     ) -> Result<Option<u32>, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/stop-worker",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
-        let res = self
-            .execute(
-                self.http
-                    .post(url)
-                    .json(&StopAcpWorkerBody { timeout_secs }),
-            )
-            .await?;
+        let res = self.execute(self.http.post(url).json(&body)).await?;
         match res.status() {
+            // Older Daemons deny unknown fields before they can stop anything.
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::UNPROCESSABLE_ENTITY
+                if body.worker_only =>
+            {
+                return Err(HttpError::AcpWorkerKillUnsupported);
+            }
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
                 return Err(HttpError::AcpWorkerStopUnsupported);
             }
@@ -1240,7 +1246,7 @@ impl HttpClient {
             option_id,
         };
         let res = self.execute(self.http.post(&url).json(&body)).await?;
-        check_resolve_status(res, session_id)
+        check_resolve_status(res, session_id).await
     }
 
     /// `POST /api/sessions/{id}/acp/elicitations/{nonce}`. The native TUI
@@ -1260,7 +1266,7 @@ impl HttpClient {
             path_segment(nonce)?
         );
         let res = self.execute(self.http.post(&url).json(resolution)).await?;
-        check_resolve_status(res, session_id)
+        check_resolve_status(res, session_id).await
     }
 
     /// Read sessions with the endpoint's bearer token or passphrase session,
@@ -1828,11 +1834,22 @@ fn check_global_status(res: reqwest::Response) -> Result<reqwest::Response, Http
     }
 }
 
-fn check_resolve_status(res: reqwest::Response, session_id: &str) -> Result<(), HttpError> {
+async fn check_resolve_status(res: reqwest::Response, session_id: &str) -> Result<(), HttpError> {
     if res.status().is_success() {
-        Ok(())
-    } else {
-        Err(status_error(&res, Some(session_id), true))
+        return Ok(());
+    }
+    let status = res.status();
+    let headers = res.headers().clone();
+    let text = res.text().await.unwrap_or_default();
+    let code = crate::daemon::ApiErrorCode::from_headers(status, &headers, true);
+    let error = classify_code(status, code, Some(session_id), true);
+    // Keep the Daemon's message when it sent one, so a refused approval names why.
+    match error {
+        HttpError::Server { status, body } => Err(HttpError::Server {
+            status,
+            body: brief_body(status, body, &text),
+        }),
+        other => Err(other),
     }
 }
 
@@ -1921,7 +1938,11 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = HttpClient::new(endpoint(&url, None)).unwrap();
-        let stop = tokio::spawn(async move { client.stop_acp_worker("test", 120).await });
+        let stop = tokio::spawn(async move {
+            client
+                .stop_acp_worker("test", StopAcpWorkerBody::stop(120))
+                .await
+        });
         seen.acquire().await.unwrap().forget();
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(60)).await;

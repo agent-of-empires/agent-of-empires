@@ -48,11 +48,10 @@ jobs:
             // (`.github/workflows/nix-npm-hash.yml`) and the release PR
             // (`.github/workflows/release-plz.yml`).
             //
-            // Both open their PR with `secrets.RELEASE_TOKEN`, so the
-            // author is the token owner, not github-actions[bot]. Key on
-            // the head branch: creating a
-            // branch in the base repo needs push access, so a fork cannot
-            // opt out of enforcement by pasting a marker into its body.
+            // Key on the head branch, not the author: both PRs are opened
+            // with a user's token, and creating a branch in the base repo
+            // needs push access, so a fork cannot opt out of enforcement by
+            // pasting a marker into its body.
             const head = context.payload.pull_request.head;
             const isInternalRepo =
               head?.repo?.full_name === `${context.repo.owner}/${context.repo.repo}`;

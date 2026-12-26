@@ -933,6 +933,11 @@ describe("persist flush on cleanup", () => {
     const id = "sess-confirm";
     const queuedAt = "2026-01-01T00:00:00.000Z";
     cacheSet(id, { ...emptyAcpState(), queuedPrompts: [{ id: "u1", text: "u1", queuedAt, pending: true }] });
+    installAcpFakes(({ url, method }) =>
+      method === "POST" && url.endsWith("/queue")
+        ? json({ id: "u1", seq: 1, text: "u1", created_at: queuedAt })
+        : undefined,
+    );
     const hook = render(id, "running");
     await flushAsync();
     lastSocket().open();

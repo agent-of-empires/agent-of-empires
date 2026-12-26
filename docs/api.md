@@ -544,7 +544,9 @@ Only a verified local Unix peer may use absolute local directories or `dev`,
 including updates whose recorded source is local. Other principals receive
 `403` with `AoE-Error-Code: local_plugin_source_required`, even over loopback TCP.
 Preview and apply retain read-only and CityHall restrictions; apply also requires
-elevation. See [plugin consent and job recovery](plugins.md#installing-external-plugins).
+elevation. `POST /api/cityhall/apply` with `[[plugins]]` shares the same admission:
+it answers `409` with `AoE-Error-Code: plugin_job_active` while another plugin
+operation is running. See [plugin consent and job recovery](plugins.md#installing-external-plugins).
 
 ## Sandbox login
 
@@ -1655,8 +1657,8 @@ curl -sS \
 
 What this Session's runtime can serve each Client, so a Client attaches to a
 surface that exists instead of inferring one from the view. Every value comes
-from the runtime and the agent's `[[agent_integrations]]` declaration, and the
-read touches no instance directory.
+from the runtime, the agent's `[[agent_integrations]]` declaration and the
+session's configuration, and the read touches no instance directory.
 
 **Response fields**
 
@@ -1674,10 +1676,34 @@ until the attachment record exists, which is a later change.
 runtime whose agent integration declares `session.transcript.provide`, and
 `none` where nothing feeds one. `prompt` and `plan` name `worker` where the
 Daemon's event log and ACP dispatch carry them, and `none` where nothing does.
-`approvals` is `control` on a `worker` runtime and `none` on a `pane` runtime: a
-pane integration's prompt is read and answered by the TUI in process, so the
-Daemon serves no approval path a Client could reach. `keys` is false, because a
-structured surface carries no raw keys.
+`approvals` is `control` on a `worker` runtime, `plugin` on a `pane` runtime
+whose agent integration declares `replies = true`, and `none` where nothing
+answers one. A `plugin` approval is published on the Session row's
+`pending_approvals` under a nonce, and answered with
+`POST /api/sessions/{id}/acp/approvals/{nonce}`: the Daemon writes the plugin's
+reply file and sends its declared keys into the pane. That answer is `204` when
+the reply is published and the plugin's wake keys reach the pane, `404` with `pending_target_gone` when nothing is pending
+under the nonce, `409` when the prompt cannot take that answer or the Session
+is archived or trashed (`session_archived`, `session_trashed`), and `503` when
+the plugin's report cannot be read, which writes nothing and can be retried.
+A prompt takes one answer: the Daemon records the decision it published and
+refuses a second one under the same nonce with `409 approval_refused`, naming the
+decision already taken, so two attached Clients cannot replace each other's reply
+before the provider reads it. That record is kept in the app directory
+(`pane_approvals.json`), so a Daemon restart while the provider still awaits its
+reply keeps the accepted decision instead of taking the opposite one; if saving
+that record failed, a restarted Daemon recovers the choice from the durable reply
+before admitting another answer. Delivery is acknowledged when the plugin's report stops naming the
+prompt, not when the wake keys reach the pane. While the report still names the
+prompt, the Session row keeps publishing it with `accepted_decision` set to the
+accepted decision and `retry` true, so a Client offers a retry for that choice
+only. Repeating the accepted choice publishes a fresh reply with a new response
+id and sends the keys again, so a provider that rejected an earlier delivery can
+accept the retry. A delivery that fails answers `503 approval_wake_failed`: the
+decision stands, and repeating the same decision retries it without accepting a
+different one. Once the report stops naming the prompt, the row stops publishing
+the approval.
+`keys` is false, because a structured surface carries no raw keys.
 
 **Responses**
 
@@ -1977,7 +2003,10 @@ If a write commits but canonical publication fails, the stop remains durable and
 `POST /api/sessions/{id}/acp/stop-worker` selects the exact Worker. The request
 requires JSON with `timeout_secs`, a nonnegative integer. It sets the grace
 period after SIGTERM before escalation to SIGKILL, not the HTTP timeout. Set
-it to `0` to skip the grace period.
+it to `0` to skip the grace period. Set `worker_only: true` to preserve the
+Session's pinned sandbox container and any staged ACP restart continuation.
+The Session still enters Stopped state. `worker_only` defaults to `false`.
+Older Daemons reject requests that include this field before changing state.
 
 Success returns `200` with one of these JSON receipts:
 

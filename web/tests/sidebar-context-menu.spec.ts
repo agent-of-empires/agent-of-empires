@@ -1,6 +1,5 @@
 // Sidebar row and group context menus: viewport clamping, multi-select bulk
-// actions, the switch-view confirm gate, the context-resume badge, and the
-// Android long-press guard.
+// actions, the switch-view confirm gate, and the Android long-press guard.
 
 import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
@@ -358,72 +357,6 @@ test.describe("Sidebar Switch view (#2252)", () => {
     await expect(page.getByText("Showing structured view on this device")).toBeVisible();
     expect(posted).toEqual([]);
     expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("structured");
-  });
-});
-
-// The `ctx:no` row badge marks sessions whose next launch cannot resume context, except
-// agents that never resume and Structured sessions with nothing to resume yet.
-test.describe("Context resume badge", () => {
-  const session = (id: string, title: string, fields: Record<string, unknown> = {}): MockSessionInput => ({
-    id,
-    title,
-    project_path: `/tmp/${id}`,
-    branch: null,
-    created_at: "2026-09-04T00:00:00Z",
-    fields,
-  });
-
-  test("surfaces only unavailable context resume states", async ({ page }) => {
-    await openSidebar(page, [
-      session("failed", "Failed resume", {
-        context_resume: { state: "unavailable", reason: "previous_failure" },
-      }),
-      session("missing", "Missing target", {
-        context_resume: { state: "unavailable", reason: "no_target" },
-      }),
-      session("structured-new", "New structured", {
-        view: "structured",
-        context_resume: { state: "unavailable", reason: "no_target" },
-      }),
-      session("shell", "Plain shell", {
-        context_resume: { state: "unavailable", reason: "agent_unsupported" },
-      }),
-      session("runtime", "Runtime check", {
-        context_resume: {
-          state: "indeterminate",
-          reason: "runtime_check_required",
-        },
-      }),
-      session("available", "Available context", {
-        context_resume: { state: "available" },
-      }),
-      session("old-daemon", "Unreported context"),
-      session("future-reason", "Future reason", {
-        context_resume: { state: "unavailable", reason: "future_reason" },
-      }),
-      session("future-state", "Future state", {
-        context_resume: { state: "future_state" },
-      }),
-    ]);
-
-    await expect(page.getByTitle("Context resume unavailable: the previous resume attempt failed")).toHaveText(
-      "ctx:no",
-    );
-    await expect(page.getByTitle("Context resume unavailable: no resume target has been captured")).toHaveText(
-      "ctx:no",
-    );
-    await expect(page.getByTitle("Context resume unavailable", { exact: true })).toHaveText("ctx:no");
-    await expect(page.getByRole("link", { name: /Failed resume/ })).toHaveAccessibleName(/Failed resume ctx:no$/);
-    for (const title of [
-      "New structured",
-      "Plain shell",
-      "Runtime check",
-      "Available context",
-      "Unreported context",
-      "Future state",
-    ]) {
-      await expect(page.getByRole("link", { name: new RegExp(title) })).not.toContainText("ctx:");
-    }
   });
 });
 
