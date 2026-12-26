@@ -399,6 +399,9 @@ pub(crate) struct ServerConfig<'a> {
     /// Operator-supplied `--allowed-origin` entries (normalized to the browser
     /// `Origin` form), for reverse proxies on nonstandard ports. See #2735.
     pub extra_allowed_origins: Vec<String>,
+    /// Plugin sources from the startup CityHall bundle, provisioned as a tracked plugin job
+    /// after readiness so a slow first install does not block startup.
+    pub cityhall_plugins: Vec<crate::session::cityhall_bundle::BundlePlugin>,
 }
 
 /// Resolve the coarse auth-mode label the same way `/api/about` reports it, so
@@ -589,6 +592,7 @@ pub(crate) async fn start_server(
         open_browser,
         extra_allowed_hosts,
         extra_allowed_origins,
+        cityhall_plugins,
     } = config;
 
     // Before anything can create a session scope.
@@ -1555,6 +1559,9 @@ pub(crate) async fn start_server(
     }
 
     // Opt-in clean-only plugin auto-update sweep (off by default).
+    // Signal completion so bundle provisioning can wait out the sweep before taking the
+    // plugin storage lock.
+    let (auto_update_complete_tx, auto_update_complete_rx) = tokio::sync::oneshot::channel::<()>();
     let update_notifier = state
         .plugin_host
         .clone()
@@ -1563,11 +1570,12 @@ pub(crate) async fn start_server(
         .runtime
         .work
         .spawn("server.plugin_auto_update", async move {
-            crate::plugin::auto_update::run_if_enabled(
+            let _ = crate::plugin::auto_update::run_if_enabled(
                 &crate::session::Config::load_or_warn(),
                 update_notifier,
             )
             .await;
+            let _ = auto_update_complete_tx.send(());
         });
 
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
@@ -1645,6 +1653,25 @@ pub(crate) async fn start_server(
         "daemon ready"
     );
     notify_ready("daemon ready").await;
+    // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
+    // slow first install never holds the readiness deadline. The job waits out the auto-update
+    // sweep itself, so the daemon is not blocked while plugins download/build.
+    if !cityhall_plugins.is_empty() {
+        let started = super::api::plugins::start_bundle_plugins_job(
+            state.clone(),
+            cityhall_plugins,
+            crate::session::cityhall_bundle::PluginApproval::Publisher,
+            crate::session::cityhall_bundle::ApplyReport::default(),
+            None,
+            Some(auto_update_complete_rx),
+        );
+        if !started {
+            tracing::warn!(
+                target: "serve.cityhall",
+                "another plugin operation is running; CityHall bundle plugins were not provisioned"
+            );
+        }
+    }
     // Publish counts after readiness so its initial status cannot overwrite them.
     super::systemd_reconcile::push_status(&state).await;
 

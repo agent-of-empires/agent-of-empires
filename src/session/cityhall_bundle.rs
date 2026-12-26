@@ -17,12 +17,17 @@ use super::mcp::mcp_overrides::reconcile_cityhall_servers;
 use super::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 use super::projects::{self, Project, ProjectScope};
 
-/// Oldest format version. [`export`] writes it, so any aoe can read an export.
+/// Oldest format version. [`export`] writes it for a plugin-free bundle, so any aoe can read
+/// an export.
 const BASE_SCHEMA_VERSION: u32 = 1;
 
 /// Format version of a bundle with `[[mcp_servers]]`. An older aoe refuses it outright
 /// instead of silently dropping the section.
 const MCP_SCHEMA_VERSION: u32 = 2;
+
+/// Format version of a bundle with `[[plugins]]`. An older aoe refuses it outright
+/// instead of silently ignoring the section.
+const PLUGINS_SCHEMA_VERSION: u32 = 3;
 
 /// Subdirectory of the app dir bundle repos are cloned into.
 const REPOS_DIR: &str = "repos";
@@ -57,9 +62,15 @@ pub struct CityHallBundle {
     pub git: Option<GitIdentity>,
 
     /// Global MCP servers (HTTP), written to `mcp.json`. Needs `schema_version = 2`. A v1 bundle
-    /// leaves managed servers alone and an empty v2 list removes them. Never written by [`export`].
+    /// leaves managed servers alone and an empty v2 list removes them. A v3 bundle reconciles only
+    /// when the section is present. Never written by [`export`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<BundleMcpServer>>,
+
+    /// Plugin sources to install in the workspace. Needs `schema_version = 3`. A plugin the
+    /// bundle does not name is left alone: the section installs, it never uninstalls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mcp_servers: Vec<BundleMcpServer>,
+    pub plugins: Vec<BundlePlugin>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -99,6 +110,23 @@ impl std::fmt::Debug for BundleMcpServer {
     }
 }
 
+/// A plugin source to install in the workspace: `gh:owner/repo[@ref]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BundlePlugin {
+    pub source: String,
+}
+
+/// Who approves a bundle's plugin candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginApproval {
+    /// The configured publisher path (`AOE_CITYHALL_BUNDLE_URL` at startup): the installer
+    /// approves unattended only a featured-verified or full-commit-pinned candidate.
+    Publisher,
+    /// Interactive import: no automatic approval. A candidate that needs approval must be
+    /// installed first with `aoe plugin install <source>`.
+    Interactive,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct GitIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,7 +157,7 @@ fn is_empty_object(v: &Value) -> bool {
     v.as_object().is_some_and(|o| o.is_empty())
 }
 
-/// What [`apply`] did, so the CLI can print it and the serve path can log it.
+/// What applying a bundle did, so the CLI can print it and the serve path can log it.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyReport {
     /// Settings leaves merged into `config.toml`.
@@ -138,7 +166,8 @@ pub struct ApplyReport {
     pub cloned: Vec<String>,
     /// Projects added to the registry by this run.
     pub registered: Vec<String>,
-    /// Projects already checked out and already registered, so this run had nothing to do.
+    /// Projects already checked out and registered, and plugin sources already installed,
+    /// so this run had nothing to do.
     pub preserved: Vec<String>,
     /// Names of the MCP servers now managed in `mcp.json`.
     #[serde(default)]
@@ -146,6 +175,9 @@ pub struct ApplyReport {
     /// Names of managed MCP servers this run removed from `mcp.json`.
     #[serde(default)]
     pub mcp_removed: Vec<String>,
+    /// Ids of plugins this run installed.
+    #[serde(default)]
+    pub plugins_installed: Vec<String>,
     /// Per-section failures, pre-formatted for display.
     pub failures: Vec<String>,
 }
@@ -163,14 +195,19 @@ impl CityHallBundle {
 
     /// Refuses versions this aoe does not understand and MCP servers an older aoe would ignore.
     fn check_version(&self) -> Result<()> {
-        if !(BASE_SCHEMA_VERSION..=MCP_SCHEMA_VERSION).contains(&self.schema_version) {
+        if !(BASE_SCHEMA_VERSION..=PLUGINS_SCHEMA_VERSION).contains(&self.schema_version) {
             bail!(
-                "unsupported CityHall bundle schema_version {} (this aoe understands {BASE_SCHEMA_VERSION} to {MCP_SCHEMA_VERSION})",
+                "unsupported CityHall bundle schema_version {} (this aoe understands {BASE_SCHEMA_VERSION} to {PLUGINS_SCHEMA_VERSION})",
                 self.schema_version
             );
         }
-        if self.schema_version < MCP_SCHEMA_VERSION && !self.mcp_servers.is_empty() {
+        if self.schema_version < MCP_SCHEMA_VERSION
+            && self.mcp_servers.as_deref().is_some_and(|s| !s.is_empty())
+        {
             bail!("a CityHall bundle with mcp_servers needs schema_version {MCP_SCHEMA_VERSION}");
+        }
+        if self.schema_version < PLUGINS_SCHEMA_VERSION && !self.plugins.is_empty() {
+            bail!("a CityHall bundle with plugins needs schema_version {PLUGINS_SCHEMA_VERSION}");
         }
         Ok(())
     }
@@ -219,21 +256,30 @@ pub fn export() -> Result<CityHallBundle> {
         }
     }
 
+    let plugins = export_plugins()?;
+
     Ok(CityHallBundle {
-        schema_version: BASE_SCHEMA_VERSION,
+        // A reader that predates plugins refuses a version too low for them outright
+        // instead of dropping the section, so an export carrying any must declare v3.
+        schema_version: if plugins.is_empty() {
+            BASE_SCHEMA_VERSION
+        } else {
+            PLUGINS_SCHEMA_VERSION
+        },
         meta: Some(Meta {
             generated_by: Some(format!("aoe {}", env!("CARGO_PKG_VERSION"))),
         }),
         settings,
         projects: projects_out,
         git: None,
-        mcp_servers: Vec::new(),
+        mcp_servers: None,
+        plugins,
     })
 }
 
-/// Apply a bundle to this install: merge its settings, install its git identity, clone and
-/// register its projects, then reconcile its MCP servers.
-pub fn apply(bundle: &CityHallBundle) -> Result<ApplyReport> {
+/// Apply the parts of a bundle that do not touch the plugin lifecycle: settings, git identity,
+/// projects and MCP servers.
+pub fn apply_base(bundle: &CityHallBundle) -> Result<ApplyReport> {
     bundle.check_version()?;
 
     let mut report = ApplyReport::default();
@@ -246,8 +292,13 @@ pub fn apply(bundle: &CityHallBundle) -> Result<ApplyReport> {
     }
 
     apply_projects(&bundle.projects, &app_dir, &mut report);
-    if bundle.schema_version >= MCP_SCHEMA_VERSION {
-        apply_mcp_servers(&bundle.mcp_servers, &mut report);
+    match (bundle.schema_version, bundle.mcp_servers.as_deref()) {
+        (version, Some(servers)) if version >= MCP_SCHEMA_VERSION => {
+            apply_mcp_servers(servers, &mut report);
+        }
+        // v2 has always treated an omitted section as an empty list that removes managed servers.
+        (MCP_SCHEMA_VERSION, None) => apply_mcp_servers(&[], &mut report),
+        _ => {}
     }
 
     Ok(report)
@@ -273,6 +324,409 @@ fn apply_mcp_servers(wanted: &[BundleMcpServer], report: &mut ApplyReport) {
         }
         Err(e) => report.failures.push(format!("mcp_servers: {e:#}")),
     }
+}
+
+/// Install each bundle plugin source. Only remote `gh:` sources are installable; a source
+/// the install pipeline would refuse (a local path) is recorded as a failure instead. An
+/// install that fails is recorded rather than failing the whole apply. A plugin already
+/// installed with an eligible manifest and matching source is skipped before any fetch and
+/// reported as preserved: the bundle installs, it never uninstalls.
+pub async fn apply_plugins(
+    wanted: &[BundlePlugin],
+    approval: PluginApproval,
+    report: &mut ApplyReport,
+    log: &crate::plugin::install::OperationLog,
+) {
+    // Repositories that appear more than once in this bundle: a second plugin from the same
+    // repository may be a distinct plugin id installed from a different pin, so do not treat it
+    // as a changed pin of the first before its manifest id is known. Decide this from the whole
+    // bundle up front so the result does not depend on bundle order.
+    let mut repo_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for plugin in wanted {
+        if let Some(key) = repo_key_of(plugin.source.trim()) {
+            *repo_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    // Repositories handled earlier in this run.
+    let mut seen_repos: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for plugin in wanted {
+        let source = plugin.source.trim();
+        if source.is_empty() {
+            report
+                .failures
+                .push("plugins: plugin source is empty".to_string());
+            continue;
+        }
+        if !source.starts_with("gh:") {
+            report.failures.push(format!(
+                "plugins: {source}: plugin source must be a gh:owner/repo slug"
+            ));
+            continue;
+        }
+        let repo_key = repo_key_of(source);
+        let is_changed_pin = match installed_plugin(source) {
+            InstalledPlugin::Same(source) => {
+                report.preserved.push(source);
+                if let Some(key) = &repo_key {
+                    seen_repos.insert(key.clone());
+                }
+                continue;
+            }
+            InstalledPlugin::DifferentPin { id, installed } => {
+                // A bundle may carry two plugins from one repository at different pins, possibly
+                // in either order, or a repository already handled earlier in this run may be a
+                // distinct id; fetch to learn its id instead of refusing before it is known.
+                if repo_key.as_ref().is_some_and(|key| {
+                    seen_repos.contains(key) || repo_counts.get(key).copied().unwrap_or(0) > 1
+                }) {
+                    false
+                } else {
+                    report
+                        .failures
+                        .push(changed_pin_failure(source, &id, &installed, approval));
+                    true
+                }
+            }
+            InstalledPlugin::None => false,
+        };
+        if is_changed_pin {
+            continue;
+        }
+        if let Some(refusal) = plugin_source_refusal(source) {
+            report.failures.push(refusal);
+            continue;
+        }
+        // A candidate decision is obtained through the standard operator approval flow, not from the
+        // imported document.
+        let install_approval = match approval {
+            PluginApproval::Publisher => crate::plugin::install::BundleInstallApproval::Publisher,
+            PluginApproval::Interactive => {
+                crate::plugin::install::BundleInstallApproval::Interactive
+            }
+        };
+
+        let plugin_log = match log.try_clone() {
+            Ok(log) => log,
+            Err(e) => {
+                report.failures.push(format!("plugins: {source}: {e:#}"));
+                continue;
+            }
+        };
+        match crate::plugin::install::install_bundle_plugin(
+            source,
+            install_approval,
+            false,
+            plugin_log,
+        )
+        .await
+        {
+            Ok(install) => {
+                if let Some(key) = &repo_key {
+                    seen_repos.insert(key.clone());
+                }
+                report.plugins_installed.push(install.id);
+            }
+            Err(e)
+                if e.downcast_ref::<crate::plugin::install::PluginAlreadyInstalled>()
+                    .is_some() =>
+            {
+                // The id carried by `PluginAlreadyInstalled` is the plugin whose directory
+                // already exists (the colliding id). Recover with that id instead of
+                // re-scanning the config, which could pick a sibling plugin from the same
+                // repository and advise uninstalling an unrelated plugin.
+                let colliding_id = e
+                    .downcast_ref::<crate::plugin::install::PluginAlreadyInstalled>()
+                    .map(|already| already.id().to_string());
+                let recovered = colliding_id
+                    .as_deref()
+                    .map(|id| installed_plugin_for(source, id))
+                    .unwrap_or(InstalledPlugin::None);
+                match recovered {
+                    InstalledPlugin::Same(_) => report.preserved.push(source.to_string()),
+                    InstalledPlugin::DifferentPin { id, installed } => {
+                        report.failures.push(changed_pin_failure(
+                            source, &id, &installed, approval,
+                        ));
+                    }
+                    InstalledPlugin::None => report.failures.push(format!(
+                        "plugins: {source}: {e:#}; the installed plugin is not an eligible match for this source"
+                    )),
+                }
+            }
+            Err(e) => report.failures.push(format!("plugins: {source}: {e:#}")),
+        }
+    }
+}
+
+/// Whether two plugin sources refer to the same GitHub repository, comparing owner and repo
+/// names without regard to case (GitHub treats them case-insensitively) while keeping tag and
+/// branch names case-sensitive.
+fn same_repository(
+    wanted: &crate::plugin::source::PluginSource,
+    installed: &crate::plugin::source::PluginSource,
+) -> bool {
+    match (wanted, installed) {
+        (
+            crate::plugin::source::PluginSource::Github {
+                owner: o1,
+                repo: r1,
+                ..
+            },
+            crate::plugin::source::PluginSource::Github {
+                owner: o2,
+                repo: r2,
+                ..
+            },
+        ) => o1.eq_ignore_ascii_case(o2) && r1.eq_ignore_ascii_case(r2),
+        _ => false,
+    }
+}
+
+/// Whether two references denote the same commit or tag: full commit shas compare case-insensitively,
+/// while tags and branches keep their case.
+fn same_reference(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            if crate::plugin::fetch::is_full_commit_sha(x)
+                && crate::plugin::fetch::is_full_commit_sha(y)
+            {
+                x.eq_ignore_ascii_case(y)
+            } else {
+                x == y
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether two source strings denote the same installation, canonicalizing GitHub owner/repo case
+/// and full-commit case while preserving case-sensitive tag names.
+fn same_source(a: &str, b: &str) -> bool {
+    let Ok(pa) = crate::plugin::source::PluginSource::parse(a) else {
+        return a.trim() == b.trim();
+    };
+    let Ok(pb) = crate::plugin::source::PluginSource::parse(b) else {
+        return a.trim() == b.trim();
+    };
+    match (&pa, &pb) {
+        (
+            crate::plugin::source::PluginSource::Github { .. },
+            crate::plugin::source::PluginSource::Github { .. },
+        ) => same_repository(&pa, &pb) && same_reference(pa.reference(), pb.reference()),
+        _ => a.trim() == b.trim(),
+    }
+}
+
+/// Normalized `owner/repo` key for tracking repositories handled in one apply run.
+fn repo_key_of(source: &str) -> Option<String> {
+    let parsed = crate::plugin::source::PluginSource::parse(source).ok()?;
+    match parsed {
+        crate::plugin::source::PluginSource::Github { owner, repo, .. } => Some(format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        )),
+        _ => None,
+    }
+}
+
+/// Format the refusal for a bundle plugin installed from a different ref pin.
+fn changed_pin_failure(
+    source: &str,
+    id: &str,
+    installed: &str,
+    approval: PluginApproval,
+) -> String {
+    if let Some(refusal) = plugin_source_refusal(source) {
+        return refusal;
+    }
+    match approval {
+        PluginApproval::Interactive => format!(
+            "plugins: {source}: plugin {id} is installed from {installed} with a different ref; run `aoe plugin uninstall {id}` and then `aoe plugin install {source}` to review and approve it"
+        ),
+        PluginApproval::Publisher => format!(
+            "plugins: {source}: plugin {id} is installed from {installed} with a different ref; run `aoe plugin uninstall {id}` and apply the bundle again"
+        ),
+    }
+}
+
+#[derive(Debug)]
+enum InstalledPlugin {
+    None,
+    /// The same source is installed with a manifest the loader accepts, so a later boot can
+    /// skip the fetch instead of re-downloading and refusing the plugin again.
+    Same(String),
+    /// The same repository is installed at a different `@ref` pin.
+    DifferentPin {
+        id: String,
+        installed: String,
+    },
+}
+
+fn installed_plugin(source: &str) -> InstalledPlugin {
+    let Ok(wanted) = crate::plugin::source::PluginSource::parse(source) else {
+        return InstalledPlugin::None;
+    };
+    let Ok(config) = Config::load() else {
+        return InstalledPlugin::None;
+    };
+    let Ok(dir) = crate::plugin::plugins_dir() else {
+        return InstalledPlugin::None;
+    };
+    // Prefer an exact, loader-eligible installation with matching provenance before reporting
+    // a different pin, so one repository installed under two manifest ids is not refused wrongly.
+    let eligible_exact = config.plugins.iter().any(|(id, entry)| {
+        entry
+            .source
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|installed| same_source(installed, source))
+            && crate::plugin::registry::installed_plugin_state(&config, id, &dir.join(id)).is_some()
+    });
+    if eligible_exact {
+        return InstalledPlugin::Same(source.to_string());
+    }
+    if wanted.reference().is_none() {
+        let satisfied = config.plugins.iter().any(|(id, entry)| {
+            let Some(installed) = entry.source.as_deref().map(str::trim) else {
+                return false;
+            };
+            if same_source(installed, source) {
+                return false;
+            }
+            let Ok(parsed) = crate::plugin::source::PluginSource::parse(installed) else {
+                return false;
+            };
+            same_repository(&parsed, &wanted)
+                && crate::plugin::registry::installed_plugin_state(&config, id, &dir.join(id))
+                    .is_some()
+        });
+        if satisfied {
+            return InstalledPlugin::Same(source.to_string());
+        }
+    }
+    let different_pin = config.plugins.iter().find_map(|(id, entry)| {
+        let installed = entry.source.as_deref()?.trim();
+        if same_source(installed, source) {
+            return None;
+        }
+        let parsed = crate::plugin::source::PluginSource::parse(installed).ok()?;
+        same_repository(&parsed, &wanted).then(|| (id.clone(), installed.to_string()))
+    });
+    match different_pin {
+        Some((id, installed)) => InstalledPlugin::DifferentPin { id, installed },
+        None => InstalledPlugin::None,
+    }
+}
+
+/// Resolve the installed state for `source` using `colliding_id` (the id reported by
+/// `PluginAlreadyInstalled`) instead of scanning every config entry. This avoids picking a
+/// sibling plugin that shares the repository but has a different id.
+fn installed_plugin_for(source: &str, colliding_id: &str) -> InstalledPlugin {
+    let Ok(wanted) = crate::plugin::source::PluginSource::parse(source) else {
+        return InstalledPlugin::None;
+    };
+    let Ok(config) = Config::load() else {
+        return InstalledPlugin::None;
+    };
+    let Ok(plugins_dir) = crate::plugin::plugins_dir() else {
+        return InstalledPlugin::None;
+    };
+    let Some(entry) = config.plugins.get(colliding_id) else {
+        return InstalledPlugin::None;
+    };
+    let Some(installed) = entry.source.as_deref().map(str::trim) else {
+        return InstalledPlugin::None;
+    };
+    let dir = plugins_dir.join(colliding_id);
+    if same_source(installed, source)
+        && crate::plugin::registry::installed_plugin_state(&config, colliding_id, &dir).is_some()
+    {
+        return InstalledPlugin::Same(source.to_string());
+    }
+    if wanted.reference().is_none() {
+        if let Ok(parsed) = crate::plugin::source::PluginSource::parse(installed) {
+            if same_repository(&parsed, &wanted)
+                && crate::plugin::registry::installed_plugin_state(&config, colliding_id, &dir)
+                    .is_some()
+            {
+                return InstalledPlugin::Same(source.to_string());
+            }
+        }
+    }
+    if !same_source(installed, source) {
+        if let Ok(parsed) = crate::plugin::source::PluginSource::parse(installed) {
+            if same_repository(&parsed, &wanted)
+                && crate::plugin::registry::installed_plugin_state(&config, colliding_id, &dir)
+                    .is_some()
+            {
+                return InstalledPlugin::DifferentPin {
+                    id: colliding_id.to_string(),
+                    installed: installed.to_string(),
+                };
+            }
+        }
+    }
+    InstalledPlugin::None
+}
+
+/// Why a bundle plugin source cannot be installed without prompts, if it cannot.
+///
+/// `apply_plugins` approves every capability without a preview, so a source the featured index
+/// does not vouch for must name an immutable commit.
+fn plugin_source_refusal(source: &str) -> Option<String> {
+    let parsed = match crate::plugin::source::PluginSource::parse(source) {
+        Ok(parsed) => parsed,
+        Err(e) => return Some(format!("plugins: {source}: {e}")),
+    };
+    let featured = crate::plugin::featured::FeaturedIndex::load()
+        .map(|index| index.is_featured_source(&parsed.slug()))
+        .unwrap_or(false);
+    if featured
+        || parsed
+            .reference()
+            .is_some_and(crate::plugin::fetch::is_full_commit_sha)
+    {
+        return None;
+    }
+    Some(format!(
+        "plugins: {source}: a source that is not featured-verified needs a full commit sha in @ref"
+    ))
+}
+
+/// The install's external plugins a bundle can apply, so an exported bundle round-trips what an
+/// operator provisioned on another machine. Only enabled entries whose installation is loader-eligible,
+/// carries an eligible `gh:` source, and whose current grant covers the installed manifest are exported.
+fn export_plugins() -> Result<Vec<BundlePlugin>> {
+    let config = Config::load()?;
+    let Ok(dir) = crate::plugin::plugins_dir() else {
+        return Ok(Vec::new());
+    };
+    Ok(config
+        .plugins
+        .iter()
+        .filter_map(|(id, entry)| {
+            if !entry.enabled {
+                return None;
+            }
+            let source = entry.source.as_deref()?.trim();
+            if plugin_source_refusal(source).is_some() {
+                return None;
+            }
+            // A plugin is exported only when its current grant covers the installed manifest, so an
+            // approval never travels to another machine unattended.
+            if !crate::plugin::registry::installed_plugin_state(&config, id, &dir.join(id))
+                .is_some_and(|state| state.granted)
+            {
+                return None;
+            }
+            Some(BundlePlugin {
+                source: source.to_string(),
+            })
+        })
+        .collect())
 }
 
 /// Merge the sparse settings patch into the global `config.toml`, going through
@@ -601,7 +1055,7 @@ mod tests {
         let mut bundle = mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])]);
         bundle.schema_version = BASE_SCHEMA_VERSION;
         bundle.settings = json!({"acp": {"max_concurrent_workers": 7}});
-        let err = apply(&bundle).unwrap_err().to_string();
+        let err = apply_base(&bundle).unwrap_err().to_string();
         assert!(err.contains("schema_version 2"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let workers = Config::load().unwrap().acp.max_concurrent_workers;
@@ -710,7 +1164,7 @@ mod tests {
     fn mcp_bundle(servers: Vec<BundleMcpServer>) -> CityHallBundle {
         CityHallBundle {
             schema_version: MCP_SCHEMA_VERSION,
-            mcp_servers: servers,
+            mcp_servers: Some(servers),
             ..Default::default()
         }
     }
@@ -734,16 +1188,16 @@ headers = { Authorization = "Bearer secret-token" }
         .unwrap();
         assert_eq!(
             bundle.mcp_servers,
-            vec![mcp(
+            Some(vec![mcp(
                 "docs",
                 "https://mcp.example/mcp",
                 &[("Authorization", "Bearer secret-token")]
-            )]
+            )])
         );
         assert!(!format!("{bundle:?}").contains("secret-token"));
 
         let bare = CityHallBundle::from_toml("schema_version = 1\n").unwrap();
-        assert!(bare.mcp_servers.is_empty());
+        assert!(bare.mcp_servers.is_none());
         assert!(!bare.to_toml().unwrap().contains("mcp_servers"));
     }
 
@@ -765,7 +1219,7 @@ headers = { Authorization = "Bearer secret-token" }
         }
 
         let docs = mcp("docs", "https://e/mcp", &[("Authorization", "Bearer t")]);
-        let report = apply(&mcp_bundle(vec![
+        let report = apply_base(&mcp_bundle(vec![
             docs.clone(),
             mcp("old", "https://e/old", &[]),
         ]))
@@ -795,13 +1249,13 @@ headers = { Authorization = "Bearer secret-token" }
         }
 
         // Idempotent, and the entry the bundle dropped goes away while user entries stay.
-        apply(&mcp_bundle(vec![
+        apply_base(&mcp_bundle(vec![
             docs.clone(),
             mcp("old", "https://e/old", &[]),
         ]))
         .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), after_first);
-        let report = apply(&mcp_bundle(vec![docs])).unwrap();
+        let report = apply_base(&mcp_bundle(vec![docs])).unwrap();
         assert_eq!(report.mcp_removed, vec!["old"]);
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(root["mcpServers"].get("old").is_none());
@@ -809,7 +1263,7 @@ headers = { Authorization = "Bearer secret-token" }
         assert!(root["mcpServers"].get("mine").is_some());
 
         // An empty section removes everything the bundle owned.
-        let report = apply(&mcp_bundle(vec![])).unwrap();
+        let report = apply_base(&mcp_bundle(vec![])).unwrap();
         assert_eq!(report.mcp_removed, vec!["docs"]);
         assert!(report.mcp_servers.is_empty());
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -821,7 +1275,7 @@ headers = { Authorization = "Bearer secret-token" }
     fn a_v1_bundle_leaves_managed_mcp_servers_alone_and_an_empty_v2_removes_them() {
         let _home = crate::session::test_support::isolate_app_dir();
         let path = mcp_json();
-        apply(&mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])])).unwrap();
+        apply_base(&mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])])).unwrap();
         let provisioned = std::fs::read_to_string(&path).unwrap();
 
         let exported = export().unwrap();
@@ -834,14 +1288,14 @@ headers = { Authorization = "Bearer secret-token" }
         ];
         for bundle in v1_bundles {
             assert_eq!(bundle.schema_version, BASE_SCHEMA_VERSION);
-            let report = apply(&bundle).unwrap();
+            let report = apply_base(&bundle).unwrap();
             assert!(report.mcp_servers.is_empty());
             assert!(report.mcp_removed.is_empty());
             assert!(report.failures.is_empty(), "{:?}", report.failures);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), provisioned);
         }
 
-        let report = apply(&mcp_bundle(vec![])).unwrap();
+        let report = apply_base(&mcp_bundle(vec![])).unwrap();
         assert_eq!(report.mcp_removed, vec!["docs"]);
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(root["mcpServers"].get("docs").is_none());
@@ -877,7 +1331,7 @@ headers = { Authorization = "Bearer secret-token" }
         for (label, servers) in cases {
             let mut bundle = mcp_bundle(servers);
             bundle.settings = json!({"acp": {"max_concurrent_workers": 7}});
-            let report = apply(&bundle).unwrap();
+            let report = apply_base(&bundle).unwrap();
             assert_eq!(report.settings_applied, 1, "{label}");
             assert!(report.mcp_servers.is_empty(), "{label}");
             assert_eq!(report.failures.len(), 1, "{label}: {:?}", report.failures);
@@ -889,7 +1343,7 @@ headers = { Authorization = "Bearer secret-token" }
     #[serial_test::serial]
     fn an_apply_error_never_echoes_a_header_value() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let report = apply(&mcp_bundle(vec![mcp(
+        let report = apply_base(&mcp_bundle(vec![mcp(
             "h",
             "https://e/x",
             &[("K", "tok\u{7}en-secret")],
@@ -904,5 +1358,547 @@ headers = { Authorization = "Bearer secret-token" }
         for bad in ["", "..", "a/b", "a\\b"] {
             assert!(check_project_name(bad).is_err(), "{bad} must be refused");
         }
+    }
+
+    fn fixture_plugin(id: &str, manifest: &str, source: &str, enabled: bool, granted: bool) {
+        let dir = crate::plugin::plugins_dir().unwrap().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                id.to_string(),
+                crate::session::PluginConfig {
+                    enabled,
+                    source: Some(source.to_string()),
+                    grant: granted.then(|| crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: Vec::new(),
+                        env_policy: None,
+                        run_files: Default::default(),
+                        takeover_policy: None,
+                        adapter_digests: Default::default(),
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+    }
+
+    fn widget_manifest(id: &str) -> String {
+        format!("id = \"{id}\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n")
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn v3_bundle_with_plugins_parses_and_an_older_one_without_them_still_does() {
+        let bundle = CityHallBundle::from_toml(
+            r#"
+schema_version = 3
+
+[[plugins]]
+source = "gh:acme/widget"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bundle.plugins,
+            vec![BundlePlugin {
+                source: "gh:acme/widget".into(),
+            }]
+        );
+        assert!(bundle.check_version().is_ok());
+
+        let bare = CityHallBundle::from_toml("schema_version = 2\n").unwrap();
+        assert!(bare.plugins.is_empty());
+        assert!(!bare.to_toml().unwrap().contains("plugins"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_v2_bundle_with_plugins_is_refused() {
+        let err = CityHallBundle::from_toml(
+            r#"
+schema_version = 2
+
+[[plugins]]
+source = "gh:acme/widget"
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("needs schema_version 3"), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_bad_plugin_source_is_recorded_and_the_rest_still_applies() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        // Each of these would need a network fetch, so the rejection paths that stay local
+        // are the ones a bundle apply can guarantee deterministically.
+        let bundle = CityHallBundle {
+            schema_version: PLUGINS_SCHEMA_VERSION,
+            plugins: vec![
+                BundlePlugin { source: "".into() },
+                BundlePlugin {
+                    source: "/some/local/path".into(),
+                },
+            ],
+            settings: json!({"acp": {"max_concurrent_workers": 7}}),
+            ..Default::default()
+        };
+        let mut report = apply_base(&bundle).unwrap();
+        apply_plugins(
+            &bundle.plugins,
+            PluginApproval::Publisher,
+            &mut report,
+            &crate::plugin::install::OperationLog::Inherit,
+        )
+        .await;
+        assert_eq!(report.settings_applied, 1);
+        assert_eq!(report.plugins_installed.len(), 0);
+        assert_eq!(report.failures.len(), 2, "{:?}", report.failures);
+        assert!(report.failures[0].contains("plugin source is empty"));
+        assert!(report.failures[1].contains("/some/local/path"));
+        assert!(report.failures[1].contains("gh:owner/repo"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn export_round_trips_only_eligible_approved_gh_plugins() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let pinned = "gh:acme/widget@0123456789abcdef0123456789abcdef01234567";
+        let pinned_ungranted = "gh:acme/ungranted@0123456789abcdef0123456789abcdef01234567";
+        fixture_plugin(
+            "acme.widget",
+            &widget_manifest("acme.widget"),
+            pinned,
+            true,
+            true,
+        );
+        fixture_plugin(
+            "acme.ungranted",
+            &widget_manifest("acme.ungranted"),
+            pinned_ungranted,
+            true,
+            false,
+        );
+        fixture_plugin(
+            "acme.loose",
+            &widget_manifest("acme.loose"),
+            "gh:acme/loose",
+            true,
+            true,
+        );
+        fixture_plugin(
+            "acme.off",
+            &widget_manifest("acme.off"),
+            "gh:acme/off@0123456789abcdef0123456789abcdef01234567",
+            false,
+            true,
+        );
+        fixture_plugin(
+            "acme.incompatible",
+            "id = \"acme.incompatible\"\nname = \"Incompatible\"\nversion = \"1.0.0\"\napi_version = 2\naoe_version = \">=999\"\n",
+            "gh:acme/incompatible@0123456789abcdef0123456789abcdef01234567",
+            true,
+            true,
+        );
+        let bundle = export().unwrap();
+        assert_eq!(
+            bundle.plugins,
+            vec![BundlePlugin {
+                source: pinned.into(),
+            }],
+            "only an enabled, granted, eligible gh: source round-trips"
+        );
+        assert_eq!(
+            bundle.schema_version, PLUGINS_SCHEMA_VERSION,
+            "an export carrying plugins must declare a version that permits them"
+        );
+        let parsed = CityHallBundle::from_toml(&bundle.to_toml().unwrap()).unwrap();
+        assert_eq!(parsed, bundle);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_exported_plugin_bundle_applies_and_preserves_an_installed_plugin() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = "gh:acme/widget@0123456789abcdef0123456789abcdef01234567";
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.widget");
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "acme.widget".into(),
+                crate::session::PluginConfig {
+                    source: Some(source.into()),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        assert!(
+            matches!(installed_plugin(source), InstalledPlugin::None),
+            "a directory without a manifest is not installed"
+        );
+        std::fs::write(dir.join("aoe-plugin.toml"), widget_manifest("acme.widget")).unwrap();
+        crate::session::update_config(|config| {
+            let manifest = widget_manifest("acme.widget");
+            config.plugins.get_mut("acme.widget").unwrap().grant =
+                Some(crate::session::CapabilityGrant {
+                    manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
+                    capabilities: Vec::new(),
+                    env_policy: None,
+                    run_files: Default::default(),
+                    takeover_policy: None,
+                    adapter_digests: Default::default(),
+                    granted_at: crate::time::Timestamp::now(),
+                });
+        })
+        .unwrap();
+
+        let bundle = export().unwrap();
+        let parsed = CityHallBundle::from_toml(&bundle.to_toml().unwrap()).unwrap();
+        let mut report = apply_base(&parsed).unwrap();
+        apply_plugins(
+            &parsed.plugins,
+            PluginApproval::Publisher,
+            &mut report,
+            &crate::plugin::install::OperationLog::Inherit,
+        )
+        .await;
+        assert_eq!(report.preserved, vec![source]);
+        assert!(report.plugins_installed.is_empty());
+        // No fetch: a re-download would either fail or refuse the existing install.
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_exported_bundle_with_two_ids_from_one_repo_preserves_both() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let first = "gh:acme/widget@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let second = "gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        fixture_plugin("acme.one", &widget_manifest("acme.one"), first, true, true);
+        fixture_plugin("acme.two", &widget_manifest("acme.two"), second, true, true);
+
+        let bundle = export().unwrap();
+        assert_eq!(bundle.plugins.len(), 2, "{:?}", bundle.plugins);
+
+        let parsed = CityHallBundle::from_toml(&bundle.to_toml().unwrap()).unwrap();
+        let mut report = apply_base(&parsed).unwrap();
+        apply_plugins(
+            &parsed.plugins,
+            PluginApproval::Publisher,
+            &mut report,
+            &crate::plugin::install::OperationLog::Inherit,
+        )
+        .await;
+        assert!(
+            report.plugins_installed.is_empty(),
+            "{:?}",
+            report.plugins_installed
+        );
+        assert_eq!(report.preserved.len(), 2, "{:?}", report.preserved);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plugins_from_one_repo_install_in_either_bundle_order() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        // A local bare repo stands in for gh:acme/widget, so the test never touches the network.
+        let base = tempfile::tempdir().unwrap();
+        let work = base.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let run_git = crate::git::test_support::run_git;
+        run_git(&work, &["init", "-q", "-b", "main"]);
+        run_git(&work, &["config", "user.email", "t@t.test"]);
+        run_git(&work, &["config", "user.name", "Test"]);
+        std::fs::write(
+            work.join("aoe-plugin.toml"),
+            "id = \"acme.one\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
+        )
+        .unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-q", "-m", "first"]);
+        let sha1 = run_git(&work, &["rev-parse", "HEAD"]).trim().to_string();
+        let bare = base.path().join("acme").join("widget.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        run_git(
+            base.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                work.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(
+            work.join("aoe-plugin.toml"),
+            "id = \"acme.two\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
+        )
+        .unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-q", "-m", "second"]);
+        let sha2 = run_git(&work, &["rev-parse", "HEAD"]).trim().to_string();
+        run_git(&work, &["push", "-q", bare.to_str().unwrap(), "main"]);
+
+        let clone_base = format!("file://{}", base.path().display());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("AOE_GITHUB_CLONE_BASE", clone_base.as_str()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ])
+        .and_unset(&["AOE_FEATURED_INDEX_PATH"]);
+
+        let first_source = format!("gh:acme/widget@{}", sha1);
+        let second_source = format!("gh:acme/widget@{}", sha2);
+        for sources in [
+            vec![first_source.clone(), second_source.clone()],
+            vec![second_source.clone(), first_source.clone()],
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let bundle = CityHallBundle {
+                schema_version: PLUGINS_SCHEMA_VERSION,
+                plugins: sources
+                    .into_iter()
+                    .map(|source| BundlePlugin { source })
+                    .collect(),
+                ..Default::default()
+            };
+            let mut report = ApplyReport::default();
+            apply_plugins(
+                &bundle.plugins,
+                PluginApproval::Publisher,
+                &mut report,
+                &crate::plugin::install::OperationLog::Inherit,
+            )
+            .await;
+            assert!(
+                report.plugins_installed.contains(&"acme.one".to_string()),
+                "{:?}",
+                report
+            );
+            assert!(
+                report.plugins_installed.contains(&"acme.two".to_string()),
+                "{:?}",
+                report
+            );
+            assert!(report.failures.is_empty(), "{:?}", report.failures);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_exact_eligible_installation_wins_over_a_different_pin() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let old = "gh:acme/widget@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let wanted = "gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        fixture_plugin("acme.old", &widget_manifest("acme.old"), old, true, true);
+        fixture_plugin(
+            "acme.widget",
+            &widget_manifest("acme.widget"),
+            wanted,
+            true,
+            true,
+        );
+        assert!(matches!(
+            installed_plugin(wanted),
+            InstalledPlugin::Same(source) if source == wanted
+        ));
+        let unpinned = "gh:acme/widget";
+        assert!(matches!(
+            installed_plugin(unpinned),
+            InstalledPlugin::Same(source) if source == unpinned
+        ));
+    }
+
+    #[test]
+    fn same_source_and_same_reference_cover_their_cases() {
+        let cases = [
+            (
+                "gh:Acme/Widget@0123456789ABCDEF0123456789ABCDEF01234567",
+                "gh:acme/widget@0123456789abcdef0123456789abcdef01234567",
+                true,
+            ),
+            ("gh:acme/widget@v1.0.0", "gh:acme/widget@v1.0.0", true),
+            ("gh:acme/widget@v1.0.0", "gh:acme/widget@V1.0.0", false),
+            ("gh:acme/widget", "gh:acme/widget@abc", false),
+            ("gh:acme/widget@abc", "gh:acme/widget", false),
+            ("gh:acme/a", "gh:acme/b", false),
+            ("not-a-source", "not-a-source", true),
+            ("not-a-source", "other", false),
+        ];
+        for (a, b, expected) in cases {
+            assert_eq!(same_source(a, b), expected, "{a} vs {b}");
+        }
+        // same_reference directly
+        assert!(same_reference(None, None));
+        assert!(!same_reference(Some("abc"), None));
+        assert!(same_reference(
+            Some("0123456789abcdef0123456789abcdef01234567"),
+            Some("0123456789ABCDEF0123456789ABCDEF01234567")
+        ));
+        assert!(!same_reference(
+            Some("0123456789abcdef0123456789abcdef01234567"),
+            Some("0123456789abcdef0123456789abcdef01234568")
+        ));
+        assert!(same_reference(Some("v1.0.0"), Some("v1.0.0")));
+        assert!(!same_reference(Some("v1.0.0"), Some("v1.0.1")));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_ineligible_installation_is_not_preserved() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = "gh:acme/widget@0123456789abcdef0123456789abcdef01234567";
+        fixture_plugin(
+            "acme.widget",
+            "id = \"acme.widget\"\nname = \"Incompatible\"\nversion = \"1.0.0\"\napi_version = 2\naoe_version = \">=999\"\n",
+            source,
+            true,
+            true,
+        );
+        assert!(matches!(installed_plugin(source), InstalledPlugin::None));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn recovery_uses_the_colliding_id_not_a_sibling_from_the_same_repo() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let first = "gh:acme/widget@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let second = "gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        fixture_plugin("acme.one", &widget_manifest("acme.one"), first, true, true);
+        fixture_plugin("acme.two", &widget_manifest("acme.two"), second, true, true);
+
+        let wanted = "gh:acme/widget@cccccccccccccccccccccccccccccccccccccccc";
+        // The colliding id is acme.two; recovery should name it, not acme.one.
+        let recovered = installed_plugin_for(wanted, "acme.two");
+        match recovered {
+            InstalledPlugin::DifferentPin { id, .. } => {
+                assert_eq!(id, "acme.two");
+            }
+            other => panic!("expected a changed pin for acme.two, got {other:?}"),
+        }
+        // An unknown colliding id withholds uninstall advice.
+        assert!(matches!(
+            installed_plugin_for(wanted, "acme.missing"),
+            InstalledPlugin::None
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_changed_pin_reports_an_update_failure_without_fetching() {
+        let cases = [
+            (PluginApproval::Publisher, "apply the bundle again", false),
+            (
+                PluginApproval::Interactive,
+                "aoe plugin install gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                true,
+            ),
+        ];
+        for (approval, expected, interactive) in cases {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let installed = "gh:acme/widget@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let wanted = "gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let path = super::super::config::config_path().unwrap();
+            let config = format!("[plugins.\"acme.widget\"]\nsource = \"{installed}\"\n");
+            std::fs::write(&path, &config).unwrap();
+            let dir = crate::plugin::plugins_dir().unwrap().join("acme.widget");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("aoe-plugin.toml"),
+                "id = \"acme.widget\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
+            )
+            .unwrap();
+
+            let bundle = CityHallBundle {
+                schema_version: PLUGINS_SCHEMA_VERSION,
+                plugins: vec![BundlePlugin {
+                    source: wanted.into(),
+                }],
+                ..Default::default()
+            };
+            let mut report = apply_base(&bundle).unwrap();
+            apply_plugins(
+                &bundle.plugins,
+                approval,
+                &mut report,
+                &crate::plugin::install::OperationLog::Inherit,
+            )
+            .await;
+            assert!(report.preserved.is_empty(), "{:?}", report.preserved);
+            assert!(report.plugins_installed.is_empty());
+            assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+            assert!(
+                report.failures[0].contains("aoe plugin uninstall acme.widget")
+                    && report.failures[0].contains(expected),
+                "{:?}",
+                report.failures
+            );
+            if interactive {
+                assert!(
+                    report.failures[0].contains("aoe plugin install"),
+                    "{:?}",
+                    report.failures
+                );
+            } else {
+                assert!(
+                    !report.failures[0].contains("aoe plugin update"),
+                    "{:?}",
+                    report.failures
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                config,
+                "the installed plugin stays unchanged"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_non_featured_source_needs_a_full_commit_in_its_ref() {
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        assert!(plugin_source_refusal("gh:acme/widget").is_some());
+        assert!(plugin_source_refusal("gh:acme/widget@v1.0.0").is_some());
+        assert!(plugin_source_refusal("gh:acme").is_some());
+        assert!(
+            plugin_source_refusal("gh:acme/widget@0123456789abcdef0123456789abcdef01234567")
+                .is_none()
+        );
+        assert!(plugin_source_refusal("gh:agent-of-empires/plugin-github").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_v3_bundle_reconciles_mcp_servers_only_when_the_section_is_present() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let path = mcp_json();
+        apply_base(&mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])])).unwrap();
+        let provisioned = std::fs::read_to_string(&path).unwrap();
+
+        let omitted = CityHallBundle {
+            schema_version: PLUGINS_SCHEMA_VERSION,
+            ..Default::default()
+        };
+        let report = apply_base(&omitted).unwrap();
+        assert!(report.mcp_removed.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), provisioned);
+
+        let explicit_empty = CityHallBundle {
+            schema_version: PLUGINS_SCHEMA_VERSION,
+            mcp_servers: Some(vec![]),
+            ..Default::default()
+        };
+        let report = apply_base(&explicit_empty).unwrap();
+        assert_eq!(report.mcp_removed, vec!["docs"]);
     }
 }

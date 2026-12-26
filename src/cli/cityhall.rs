@@ -13,7 +13,7 @@ pub enum CityHallCommands {
     Export(ExportArgs),
 
     /// Apply a bundle to this install (merge settings, clone and register
-    /// projects, register MCP servers, install the git identity)
+    /// projects, register MCP servers, install plugins and the git identity)
     Apply(ApplyArgs),
 }
 
@@ -95,6 +95,9 @@ async fn run_apply(args: ApplyArgs) -> Result<()> {
     if !report.mcp_removed.is_empty() {
         println!("MCP servers removed: {}", report.mcp_removed.join(", "));
     }
+    if !report.plugins_installed.is_empty() {
+        println!("Plugins installed: {}", report.plugins_installed.join(", "));
+    }
     for failure in &report.failures {
         eprintln!("Warning: {failure}");
     }
@@ -112,4 +115,26 @@ fn nothing_applied(report: &cityhall_bundle::ApplyReport) -> bool {
         && report.cloned.is_empty()
         && report.registered.is_empty()
         && report.preserved.is_empty()
+        && report.plugins_installed.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_partial_plugin_install_is_not_reported_as_nothing_applied() {
+        let report = cityhall_bundle::ApplyReport {
+            failures: vec!["plugins: /local/path: must be a gh:owner/repo slug".into()],
+            plugins_installed: vec!["acme.widget".into()],
+            ..Default::default()
+        };
+        assert!(!nothing_applied(&report));
+
+        let refused = cityhall_bundle::ApplyReport {
+            failures: report.failures,
+            ..Default::default()
+        };
+        assert!(nothing_applied(&refused));
+    }
 }
