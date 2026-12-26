@@ -1145,9 +1145,9 @@ pub async fn logout_handler(
 ) -> axum::response::Response {
     let mut push_cleanup_failed = false;
     if let Some(session_id) = extract_login_session(&request) {
+        state.login_manager.invalidate_session(&session_id).await;
         {
             let _gate = state.push_login_gate.lock().await;
-            state.login_manager.invalidate_session(&session_id).await;
             if let Err(error) =
                 drop_push_subscriptions(&state, std::slice::from_ref(&session_id)).await
             {
@@ -1231,11 +1231,10 @@ async fn drop_push_subscriptions(state: &AppState, sessions: &[String]) -> anyho
 
 /// POST /api/login/logout-all
 pub async fn logout_all_handler(State(state): State<Arc<AppState>>) -> axum::response::Response {
-    let (cleared, push_cleanup) = {
+    let cleared = state.login_manager.logout_all().await;
+    let push_cleanup = {
         let _gate = state.push_login_gate.lock().await;
-        let cleared = state.login_manager.logout_all().await;
-        let cleanup = drop_push_subscriptions(&state, &cleared).await;
-        (cleared, cleanup)
+        drop_push_subscriptions(&state, &cleared).await
     };
     let count = cleared.len();
     tracing::info!(target: "auth.passphrase", count, "signed out all devices");
@@ -1274,15 +1273,12 @@ pub async fn revoke_session_handler(
     request: axum::extract::Request,
 ) -> axum::response::Response {
     let is_self = extract_login_session(&request).as_deref() == Some(id.as_str());
-    let (revoked, push_cleanup) = {
+    let revoked = state.login_manager.revoke_session(&id).await;
+    let push_cleanup = if revoked {
         let _gate = state.push_login_gate.lock().await;
-        let revoked = state.login_manager.revoke_session(&id).await;
-        let cleanup = if revoked {
-            drop_push_subscriptions(&state, std::slice::from_ref(&id)).await
-        } else {
-            Ok(0)
-        };
-        (revoked, cleanup)
+        drop_push_subscriptions(&state, std::slice::from_ref(&id)).await
+    } else {
+        Ok(0)
     };
     tracing::info!(target: "auth.passphrase", revoked, is_self, "revoked device session");
     let push_cleanup_failed = match push_cleanup {
@@ -1680,6 +1676,31 @@ mod tests {
                 .is_some(),
         ];
         assert_eq!(left, [false, false], "logout-all");
+    }
+
+    /// A subscription holds the gate while it is saved, which must not keep a login's sockets open.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_revoke_ends_the_login_before_it_waits_for_the_push_gate() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = login_state();
+        let id = session(&state.login_manager, &binding(1)).await;
+        let saving = state.push_login_gate.lock().await;
+        let request = axum::extract::Request::new(axum::body::Body::empty());
+        let path = axum::extract::Path(id.clone());
+        let revoke = revoke_session_handler(State(state.clone()), path, request);
+        tokio::pin!(revoke);
+        let ended = async {
+            while state.login_manager.session_live(&id).await {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = &mut revoke => panic!("the revoke did not wait for the gate"),
+            ended = tokio::time::timeout(Duration::from_secs(10), ended) => ended.unwrap(),
+        }
+        drop(saving);
+        revoke.await;
     }
 
     #[tokio::test]
