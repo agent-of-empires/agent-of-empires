@@ -2180,11 +2180,12 @@ function AppContent({
     [activeSession, singlePane],
   );
 
+  const readSelectedFile = useLatestReader(selectedFile);
   // On a phone, a file opened from the conversation closes back to it, one from the Diff list to that list.
   const closeFile = useCallback(() => {
-    if (selectedFile?.cited) setRightPanelView((view) => (view === "diff" ? "agent" : view));
+    if (readSelectedFile()?.cited) setRightPanelView((view) => (view === "diff" ? "agent" : view));
     setSelectedFile(null);
-  }, [selectedFile]);
+  }, [readSelectedFile]);
 
   const handleCloseFile = useCallback(() => {
     if (confirmFileEditPanes([null])) closeFile();
