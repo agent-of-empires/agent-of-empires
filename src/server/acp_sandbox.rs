@@ -298,9 +298,10 @@ fn ensure_container_blocking(
     // A worker that is up or coming up owns its container: `reserve_spawn` refuses this
     // launch, and a Terminal preflight leaves a replacement to retirement.
     let (owner, phase) = exclusion.state.acp_supervisor.worker_owner(&instance.id);
-    let worker_up =
-        owner != exclusion.lease && matches!(phase, WorkerPhase::Resuming | WorkerPhase::Running);
-    if worker_up && !instance.terminal_destination_preflight {
+    let owned = owner != exclusion.lease;
+    let worker_up = owned && phase == WorkerPhase::Running;
+    let coming_up = owned && phase == WorkerPhase::Resuming;
+    if (worker_up || coming_up) && !instance.terminal_destination_preflight {
         exclusion.occupied = true;
         return Ok(instance.sandbox_info.clone());
     }
@@ -308,6 +309,13 @@ fn ensure_container_blocking(
         .sandbox_info
         .as_ref()
         .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
+    // A preflight attests the conversation in a running container, which it never
+    // replaces. It could only start a stopped one by discarding it under the coming worker.
+    if coming_up
+        && !crate::containers::DockerContainer::from_session_id(&instance.id).is_running()?
+    {
+        return Err(crate::session::LifecycleReservationError::Superseded.into());
+    }
     if worker_up && provider_swap {
         // The Terminal launch after retirement plans its container from the recorded pick.
         record_provider_pick(instance, &**store)?;
@@ -1447,45 +1455,71 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
-    async fn a_deferred_terminal_preflight_records_the_provider_pick() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        let (runtime, _path) = construction_runtime();
-        let project = runtime.path().join("project");
-        std::fs::create_dir(&project).unwrap();
-        let mut instance = construction_instance(&project);
-        instance.agent_provider = Some("bedrock".to_string());
-        let (state, store) = native(&instance).await;
-        let id = instance.id.clone();
-        let _reservation = state
-            .acp_supervisor
-            .reserve_spawn(
-                &id,
-                crate::acp::supervisor::ResumeKind::SpawnFirst,
-                crate::process::worker_registry::ResumeAuthority::Explicit,
-            )
-            .await
+    async fn a_terminal_preflight_leaves_another_workers_container() {
+        use crate::session::{DestinationContainerDeferred, LifecycleReservationError};
+        // (the worker is Running, else Starting; the pick changed)
+        for (running, swap) in [(true, true), (false, true), (false, false)] {
+            let case = format!("running={running} swap={swap}");
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|c| {
+                c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
             .unwrap();
-        let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
-            .await
-            .unwrap();
-        instance.view = crate::session::View::Terminal;
-        instance.terminal_destination_preflight = true;
-        let error = ensure_container_for_session(store.clone(), instance, exclusion)
-            .await
-            .err()
-            .expect("the replacement is left to retirement");
-        assert!(
-            error.is::<crate::session::DestinationContainerDeferred>(),
-            "{error:#}"
-        );
-        let row =
-            tokio::task::spawn_blocking(move || SessionStore::load(&*store).unwrap().remove(0))
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            instance.agent_provider = swap.then(|| "bedrock".to_string());
+            let name = &instance.sandbox_info.as_ref().unwrap().container_name;
+            seed_running_resource(runtime.path(), "old", name);
+            let old = runtime.path().join("resources/old");
+            std::fs::write(old.join("agent"), "another-tool").unwrap();
+            std::fs::write(old.join("running"), "false").unwrap();
+            std::fs::write(old.join("layer"), "").unwrap();
+            let (state, store) = native(&instance).await;
+            let id = instance.id.clone();
+            let supervisor = &state.acp_supervisor;
+            let _reservation = if running {
+                supervisor.test_insert_worker(&id).await;
+                None
+            } else {
+                Some(
+                    supervisor
+                        .reserve_spawn(
+                            &id,
+                            crate::acp::supervisor::ResumeKind::SpawnFirst,
+                            crate::process::worker_registry::ResumeAuthority::Explicit,
+                        )
+                        .await
+                        .unwrap(),
+                )
+            };
+            let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
                 .await
                 .unwrap();
-        assert_eq!(
-            row.sandbox_info.unwrap().provider.as_deref(),
-            Some("bedrock")
-        );
+            instance.view = crate::session::View::Terminal;
+            instance.terminal_destination_preflight = true;
+            let error = ensure_container_for_session(store.clone(), instance, exclusion)
+                .await
+                .err()
+                .expect("the replacement is refused");
+            assert!(old.join("layer").exists(), "{case}");
+            if running {
+                assert!(
+                    error.is::<DestinationContainerDeferred>(),
+                    "{case}: {error:#}"
+                );
+                let row = tokio::task::spawn_blocking(move || {
+                    SessionStore::load(&*store).unwrap().remove(0)
+                })
+                .await
+                .unwrap();
+                let provider = row.sandbox_info.unwrap().provider;
+                assert_eq!(provider.as_deref(), Some("bedrock"), "{case}");
+            } else {
+                assert!(error.is::<LifecycleReservationError>(), "{case}: {error:#}");
+            }
+        }
     }
 
     #[cfg(unix)]

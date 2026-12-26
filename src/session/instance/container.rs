@@ -1130,7 +1130,7 @@ impl Instance {
         request_env: &[(String, String)],
         run_hook: &mut impl BeforeStartHook,
     ) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
+        let config = store.launch_configuration(self.repo_config_path())?;
         self.launch_admission = Some(LaunchAdmission {
             agent: launch_agent.map(str::to_string),
             request_env: request_env.to_vec(),
@@ -1214,7 +1214,7 @@ impl Instance {
     /// lifecycle locks, immediately before it stops or discards anything (hooks may call
     /// `aoe` on the session, so none runs there).
     pub fn ensure_sandbox_launchable_strict(&self, store: &dyn SessionStore) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
+        let config = store.launch_configuration(self.repo_config_path())?;
         let gate = self.sandbox_login_gate_with(
             &config,
             None,
@@ -1234,7 +1234,7 @@ impl Instance {
         store: &dyn SessionStore,
         reconcile: bool,
     ) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
+        let config = store.launch_configuration(self.repo_config_path())?;
         self.resolve_before_start_if_refused(
             reconcile.then_some(store),
             &config,
