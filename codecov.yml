@@ -7,12 +7,7 @@
 # scoped under src/**.
 #
 # Components segment the web frontend by user-facing surface so the PR
-# comment shows exactly which area moved (or regressed). Targets are 90%
-# project + patch with a 1% threshold; first PRs after the foundation
-# merges will run well below this, so the report-only philosophy lives
-# in the Codecov "informational" flag at the project level until the
-# follow-ups (#1217-#1224) lift the baseline.
-# Touched 2026-05-28 to force another YAML re-resolve after reinstalling the Codecov GitHub App on the agent-of-empires org. The 2026-05-27 touch happened before the App install was completed; per-PR processing was still falling back to defaults (bare-bones comment, missing codecov/project status) because the "Current bot" field on the Codecov repo config page stayed at "none".
+# comment shows exactly which area moved (or regressed).
 
 comment:
   layout: "header, diff, files, components, sunburst, uncovered, footer"
@@ -70,9 +65,7 @@ component_management:
     # No per-component GitHub status checks. Components still appear
     # in the codecov PR comment under the "components" layout block
     # so authors see which surface moved, but we don't spam the merge
-    # box with a separate row per component. The repo-wide gates are
-    # enforced by the aggregate `codecov/project` and `codecov/patch`
-    # statuses defined under `coverage.status` below.
+    # box with a separate row per component.
     statuses: []
   individual_components:
     # ============================================================
@@ -133,10 +126,8 @@ component_management:
         - "web/src/components/DeleteSessionDialog.tsx"
         - "web/src/components/StopSessionDialog.tsx"
         - "web/src/components/SessionGroupModal.tsx"
-        - "web/src/components/BulkActionBar.tsx"
-        - "web/src/components/sidebar/SidebarViewMenu.tsx"
+        - "web/src/components/sidebar/**"
         - "web/src/components/TopBar.tsx"
-        - "web/src/components/ProjectsView.tsx"
 
     # ============================================================
     # RIGHT PANEL + TERMINAL VIEW
@@ -144,9 +135,8 @@ component_management:
     - component_id: "right-panel-terminal"
       name: "Right Panel + Terminal"
       paths:
-        - "web/src/components/RightPanel.tsx"
         - "web/src/components/TerminalView.tsx"
-        - "web/src/components/XtermTerminalView.tsx"
+        - "web/src/components/live-terminal/**"
         - "web/src/components/LiveTerminalView.tsx"
         - "web/src/components/MobileLiveTerminal.tsx"
         - "web/src/components/TerminalSessionStack.tsx"
@@ -178,7 +168,6 @@ component_management:
       paths:
         - "web/src/components/AboutModal.tsx"
         - "web/src/components/HelpOverlay.tsx"
-        - "web/src/components/TelemetryConsentModal.tsx"
 
     # ============================================================
     # COMMAND PALETTE
@@ -227,10 +216,8 @@ coverage:
       default:
         # Project status compares the whole repo's coverage against the
         # base (auto-resolved to main on PRs). `auto` target means
-        # "don't drop below where main is today", which is the right
-        # behavior while the baseline climbs from the foundation
-        # baseline (~16%) toward the 90% goal across follow-ups
-        # #1217-#1224. `patch` below only informs.
+        # "don't drop below where main is today". `patch` below only
+        # informs.
         target: auto
         threshold: 1%
         base: auto
