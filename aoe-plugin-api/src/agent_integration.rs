@@ -134,6 +134,10 @@ pub struct AcpDeclaration {
     /// Requires API 42: the adapter command's arguments, passed verbatim with no shell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adapter_args: Vec<String>,
+    /// Requires API 75: whether the adapter supports `session/fork`. Absent keeps the
+    /// answer of the bundled agent this entry takes over, else no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_fork: Option<bool>,
     #[serde(default, skip_serializing_if = "AcpEnv::is_empty")]
     pub env: AcpEnv,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -896,12 +900,6 @@ pub struct AgentForkDeclaration {
     /// as a flag's value. Without `{child}` the agent mints the child id, so the
     /// host forks only where `capture` can read it.
     pub args: String,
-    /// The agent's ACP adapter supports `session/fork`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub structured: bool,
-    /// The fork reads the parent on the host, so a sandboxed parent is refused.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_only: bool,
 }
 
 pub const AGENT_FORK_ARGS_MAX: usize = 128;

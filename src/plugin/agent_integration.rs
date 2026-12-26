@@ -1478,14 +1478,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         }
         lines.extend(launch_env_line(launch));
         if let Some(fork) = &launch.fork {
-            let mut line = format!("  fork: {}", display_command(&fork.args));
-            if fork.structured {
-                line.push_str("; Structured view");
-            }
-            if fork.host_only {
-                line.push_str("; host only");
-            }
-            lines.push(line);
+            lines.push(format!("  fork: {}", display_command(&fork.args)));
         }
         if let Some(argv) = &launch.managed_argv {
             let grammar = super::bundled_agents::definition(&integration.tool)
@@ -1751,6 +1744,10 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
         display_command(&acp.display_name),
         display_command(&acp.proxy.command)
     )];
+    if let Some(forks) = acp.structured_fork {
+        let answer = if forks { "yes" } else { "no" };
+        lines.push(format!("  ACP Structured view fork: {answer}"));
+    }
     if !acp.aliases.is_empty() {
         lines.push(format!(
             "    ACP aliases: {}",
@@ -5264,6 +5261,7 @@ api_version = 36
             launch: None,
             command: None,
             acp: Some(AcpDeclaration {
+                structured_fork: None,
                 id: "claude".into(),
                 aliases: Vec::new(),
                 display_name: "claude".into(),
@@ -5353,6 +5351,7 @@ api_version = 36
         let integration = AgentIntegrationContribution {
             tool: "helper".into(),
             acp: Some(AcpDeclaration {
+                structured_fork: None,
                 id: "helper-acp".into(),
                 aliases: vec!["helper-cli".into()],
                 display_name: "Helper\u{202e}".into(),
@@ -5513,6 +5512,7 @@ api_version = 36
             command: launch.then(|| format!("{tool}-next")),
             launch: launch.then(AgentLaunchDeclaration::default),
             acp: Some(AcpDeclaration {
+                structured_fork: None,
                 id: tool.into(),
                 aliases: Vec::new(),
                 display_name: tool.into(),

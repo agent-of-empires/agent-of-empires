@@ -1707,18 +1707,19 @@ mod tests {
             manifest_hash: String::new(),
             granted: true,
         }]);
-        for (command, selector) in [
-            ("zeta --system-prompt --pick", None),
-            ("zeta --system-prompt x --pick y", Some("--pick")),
+        let declared = crate::plugin::agent_integration::declared_agent(
+            crate::plugin::registry(),
+            "zeta",
+            std::iter::empty(),
+        )
+        .unwrap();
+        for (args, selector) in [
+            ("--system-prompt --pick", None),
+            ("--system-prompt x --pick y", Some("--pick")),
         ] {
-            let mut instance = Instance::new("t", "/tmp");
-            instance.tool = "zeta".into();
-            instance.command = command.into();
-            assert_eq!(
-                instance.command_session_selector().as_deref(),
-                selector,
-                "{command}"
-            );
+            let words = shell_words::split(&format!("zeta {args}")).unwrap();
+            let found = declared.with_definition(|agent| super::session_selector(agent, &words));
+            assert_eq!(found.unwrap().as_deref(), selector, "{args}");
         }
     }
 

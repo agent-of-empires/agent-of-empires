@@ -3160,6 +3160,12 @@ impl PluginManifest {
                         "agent_integrations[{i}].acp.profile.initial_mode requires api_version >= 60"
                     ),
                 );
+                check(
+                    self.api_version >= 75 || acp.structured_fork.is_none(),
+                    format!(
+                        "agent_integrations[{i}].acp.structured_fork requires api_version >= 75"
+                    ),
+                );
                 validate_acp_declaration(i, acp, &mut check);
             }
             for (table, declared) in [
@@ -3252,6 +3258,10 @@ impl PluginManifest {
                     check(
                         self.api_version >= 75,
                         format!("agent_integrations[{i}].launch.fork requires api_version >= 75"),
+                    );
+                    check(
+                        launch.capture.is_some(),
+                        format!("agent_integrations[{i}].launch.fork requires launch.capture"),
                     );
                     check(
                         fork_args_ok(&fork.args),

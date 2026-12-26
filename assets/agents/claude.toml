@@ -24,10 +24,6 @@ ready_markers = ["shift+tab to cycle", "manual mode on", "for shortcuts", "for a
 kind = "flag"
 flag = "--dangerously-skip-permissions"
 
-[agent_integrations.launch.fork]
-args = "--resume {parent} --fork-session --session-id {child}"
-structured = true
-
 [agent_integrations.launch.managed_argv]
 value_options = ["--model", "--fallback-model", "--effort", "--permission-mode", "--append-system-prompt", "--system-prompt"]
 switches = ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--verbose", "--strict-mcp-config"]

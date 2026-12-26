@@ -37,6 +37,8 @@ pub enum ForkDenied {
     /// The agent mints the fork's child id, and AoE cannot capture it where the
     /// parent runs (or cannot tell where that is).
     ChildNotCapturable { agent: String },
+    /// As `ChildNotCapturable` on the host, where a sandboxed parent could fork.
+    ForksOnlyInSandbox { agent: String },
     /// The agent forks only on the host, and the parent runs in a sandbox.
     SandboxedParent { agent: String },
     /// The parent names no single conversation to fork: no row carries the id,
@@ -75,6 +77,9 @@ impl ForkDenied {
             ),
             Self::ChildNotCapturable { agent } => format!(
                 "Nothing to fork: session '{title}' runs agent '{agent}', which mints the forked conversation id, and AoE can't capture that id where the fork would run."
+            ),
+            Self::ForksOnlyInSandbox { agent } => format!(
+                "Nothing to fork: session '{title}' runs agent '{agent}', which mints the forked conversation id, and that id can only be captured for sandboxed sessions."
             ),
             Self::SandboxedParent { agent } => format!(
                 "Nothing to fork: session '{title}' runs agent '{agent}' in a sandbox, and AoE forks this agent only on the host."
@@ -314,7 +319,15 @@ fn check_fork(
         } else if source.is_sandboxed() && def.fork_host_only {
             Err(ForkDenied::SandboxedParent { agent })
         } else if !def.can_fork_in(source.is_sandboxed() && forks_into_sandbox(def)) {
-            Err(ForkDenied::ChildNotCapturable { agent })
+            let sandbox_would_fork = !source.is_sandboxed()
+                && forks_into_sandbox(def)
+                && !def.fork_host_only
+                && def.can_fork_in(true);
+            Err(if sandbox_would_fork {
+                ForkDenied::ForksOnlyInSandbox { agent }
+            } else {
+                ForkDenied::ChildNotCapturable { agent }
+            })
         } else {
             Ok(())
         }
@@ -682,14 +695,18 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn a_fork_is_judged_by_the_declaration_its_child_launches() {
-        let host_only = "[agent_integrations.launch.fork]\nargs = \"--branch {parent} --as {child}\"\nhost_only = true\n";
+        let declared_fork =
+            "[agent_integrations.launch.fork]\nargs = \"--branch {parent} --as {child}\"\n\
+            [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--branch\"\n\
+            [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+            host = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n";
         let sandbox_capture = "[agent_integrations.launch.fork]\nargs = \"--from {parent}\"\n\
             [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--from\"\n\
             [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
             host = \"unsupported\"\nsandbox = \"pane_scoped\"\n";
         let _home = crate::session::test_support::isolate_app_dir();
         let plugins = [
-            ("claude", host_only),
+            ("claude", declared_fork),
             ("omp", "[agent_integrations.launch]\n"),
             ("zeta", sandbox_capture),
         ]
@@ -723,13 +740,16 @@ mod tests {
             refused("claude", "claude", true),
             Some(ForkDenied::SandboxedParent { agent })
         );
-        for (tool, sandboxed) in [("zeta", true), ("prime-agent", false)] {
-            let agent = tool.into();
-            assert_eq!(
-                refused(tool, tool, sandboxed),
-                Some(ForkDenied::ChildNotCapturable { agent })
-            );
-        }
+        let agent = "zeta".into();
+        assert_eq!(
+            refused("zeta", "zeta", true),
+            Some(ForkDenied::SandboxedParent { agent })
+        );
+        let agent = "prime-agent".into();
+        assert_eq!(
+            refused("prime-agent", "prime-agent", false),
+            Some(ForkDenied::ForksOnlyInSandbox { agent })
+        );
     }
 
     #[cfg(unix)]

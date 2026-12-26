@@ -2306,6 +2306,23 @@ fn acp_agent_cli_needs_api_75_and_a_bare_binary_and_allowed_env() {
 }
 
 #[test]
+fn acp_structured_fork_requires_api_75() {
+    let body = acp_body(&ACP.replace(
+        "[agent_integrations.acp.proxy]",
+        "structured_fork = true\n[agent_integrations.acp.proxy]",
+    ));
+    let acp = parse(75, &body).agent_integrations[0].acp.clone().unwrap();
+    assert_eq!(acp.structured_fork, Some(true));
+    let errors = invalid(74, &body);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("structured_fork requires api_version >= 75")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn acp_initial_mode_requires_api_60() {
     let body = acp_body(&ACP.replace(
         "[[agent_integrations.acp.profile.modes]]",
@@ -2434,6 +2451,9 @@ fn fork_requires_api_75_and_a_flag_only_template() {
         format!(
             "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
              [agent_integrations.launch.managed_argv]\nswitches = [\"--verbose\"]\n\
+             [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--resume\"\n\
+             [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+             host = \"pane_scoped\"\nsandbox = \"unsupported\"\n\
              [agent_integrations.launch.fork]\nargs = \"{args}\"\n"
         )
     };
@@ -2464,6 +2484,13 @@ fn fork_requires_api_75_and_a_flag_only_template() {
             "{args}: {errors:?}"
         );
     }
+    let uncaptured = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                      [agent_integrations.launch.fork]\nargs = \"--fork {parent}\"\n";
+    let errors = invalid(75, uncaptured);
+    assert!(
+        errors.iter().any(|e| e.contains("requires launch.capture")),
+        "{errors:?}"
+    );
 }
 
 #[test]

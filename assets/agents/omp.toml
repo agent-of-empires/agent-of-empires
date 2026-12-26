@@ -20,7 +20,6 @@ flag = "--auto-approve"
 
 [agent_integrations.launch.fork]
 args = "--fork {parent}"
-host_only = true
 
 [agent_integrations.launch.managed_argv]
 value_options = ["--model", "--thinking", "-m", "--system-prompt", "--append-system-prompt", "--agent", "--session-dir", "--profile", "--cwd"]
