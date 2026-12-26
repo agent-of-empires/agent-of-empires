@@ -1044,6 +1044,23 @@ pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribu
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
 }
 
+/// The rewrite table a launch applies for `mount`: its own, or the one a
+/// takeover that omits it inherits from the bundled fallback mount.
+pub(crate) fn effective_rewrite_home_paths(
+    tool: &str,
+    mount: &aoe_plugin_api::agent_integration::AgentSandboxMount,
+) -> Option<aoe_plugin_api::agent_integration::AgentRewriteHomePaths> {
+    mount.rewrite_home_paths.clone().or_else(|| {
+        crate::plugin::bundled_agents::sandbox_mounts()
+            .find(|(fallback_tool, fallback)| {
+                *fallback_tool == tool
+                    && fallback.host_dir == mount.host_dir
+                    && fallback.container_dir == mount.container_dir
+            })
+            .and_then(|(_, fallback)| fallback.rewrite_home_paths.clone())
+    })
+}
+
 fn claims_bundled_acp(entry: &AgentIntegrationContribution) -> bool {
     super::bundled_agents::contains(&entry.tool)
         && entry.acp.as_ref().is_some_and(|acp| acp.id == entry.tool)
@@ -1159,18 +1176,34 @@ pub(crate) fn fixture_takeover_policy(manifest: &aoe_plugin_api::PluginManifest)
     TakeoverPolicy::for_manifest(manifest).digest()
 }
 
-/// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
-/// consent may list as copied. Mirrors `launch_declaration_applies`: a
-/// reserved-namespace launch declaration (manifest validation gives it API 21),
-/// not an ACP-only takeover.
+/// Whether `integration` is a launch takeover of a bundled tool. Mirrors
+/// `launch_declaration_applies`: a reserved-namespace launch declaration
+/// (manifest validation gives it API 21), not an ACP-only takeover.
+fn takes_over_launch(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
+    claims_bundled(integration)
+        && takes_over(plugin_id, integration)
+        && matches_bundled_store(integration)
+}
+
+/// Whether a launch applies `integration`'s own `sandbox_mounts`.
 pub(crate) fn applies_sandbox_mounts(
     plugin_id: &str,
     integration: &AgentIntegrationContribution,
 ) -> bool {
-    claims_bundled(integration)
-        && takes_over(plugin_id, integration)
-        && matches_bundled_store(integration)
+    takes_over_launch(plugin_id, integration)
         && crate::session::config::container_config::sandbox_mounts_apply(integration)
+}
+
+/// The sandbox mounts consent lists: the rows a launch takeover's launch
+/// copies, the fallback's when its own are omitted or ignored; none otherwise.
+pub(crate) fn consented_sandbox_mounts(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+) -> Vec<aoe_plugin_api::agent_integration::AgentSandboxMount> {
+    if !takes_over_launch(plugin_id, integration) {
+        return Vec::new();
+    }
+    crate::session::config::container_config::launch_sandbox_mounts(integration)
 }
 
 /// Digest of the bundled env every inheriting takeover in `integrations` keeps,
@@ -1645,12 +1678,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             trust.sandbox
         ));
     }
-    let applied_mounts = if applies_sandbox_mounts(plugin_id, integration) {
-        &integration.sandbox_mounts[..]
-    } else {
-        &[]
-    };
-    for mount in applied_mounts {
+    for mount in &consented_sandbox_mounts(plugin_id, integration) {
         let list = |label: &str, names: &[String]| {
             (!names.is_empty()).then(|| {
                 format!(
@@ -1674,12 +1702,15 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             .filter(|name| !mount.preserve_files.contains(name))
             .cloned()
             .collect();
+        let rewrite_files = effective_rewrite_home_paths(&integration.tool, mount)
+            .map_or_else(Vec::new, |rewrite| rewrite.files);
         let parts: Vec<String> = [
             list("refreshed each launch", &refreshed),
             list("seeded when absent", &mount.copy_dirs),
             list("kept once present", &mount.preserve_files),
             list("imports followed in", &mount.follow_imports_in),
             list("home files", &home),
+            list("home paths rewritten in", &rewrite_files),
         ]
         .into_iter()
         .flatten()
@@ -1690,10 +1721,9 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             format!(" ({})", parts.join("; "))
         };
         lines.push(format!(
-            "  sandbox mount: copies ~/{} into the sandbox at /root/{}{detail}; new stores are also seeded from the bundled {} defaults",
+            "  sandbox mount: copies ~/{} into the sandbox at /root/{}{detail}",
             display_command(&mount.host_dir),
             display_command(&mount.container_dir),
-            display_command(&integration.tool)
         ));
     }
     if let Some(acp) = &integration.acp {
@@ -4934,8 +4964,8 @@ api_version = 36
         assert!(lines.contains("\\u{202e}") && lines.contains("\\u{1b}"));
     }
 
-    /// The prompt lists only mounts a launch would apply: a takeover's rows
-    /// that pin to the bundled fallback's.
+    /// The prompt lists the mounts a launch applies: a takeover's rows that pin
+    /// to the bundled fallback's, else the fallback's own.
     #[test]
     fn consent_lines_disclose_the_sandbox_mounts_a_launch_applies() {
         use aoe_plugin_api::agent_integration::{
@@ -4960,6 +4990,7 @@ api_version = 36
                 name: ".claude.json".into(),
                 seed: HomeSeed::ClaudeOnboarding,
             }],
+            rewrite_home_paths: None,
         };
         let integration = |tool: &str, dir: &str| AgentIntegrationContribution {
             tool: tool.into(),
@@ -4975,9 +5006,17 @@ api_version = 36
         let applied = shown("aoe.claude", &integration("claude", ".claude"));
         assert!(
             applied.contains(
-                "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: a\\u{1b}b, CLAUDE.md; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json); new stores are also seeded from the bundled claude defaults"
+                "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: a\\u{1b}b, CLAUDE.md; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json; home paths rewritten in: plugins/known_marketplaces.json, plugins/installed_plugins.json, plugins/marketplaces/known_marketplaces.json, plugins/marketplaces/installed_plugins.json)"
             ),
             "{applied}"
+        );
+        let fallback = shown("aoe.claude", &integration("claude", ".elsewhere"));
+        assert!(
+            fallback
+                .contains("  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (")
+                && fallback.contains("keybindings.json")
+                && !fallback.contains(".elsewhere"),
+            "{fallback}"
         );
         let acp_only = AgentIntegrationContribution {
             launch: None,
@@ -5003,7 +5042,6 @@ api_version = 36
         for (id, integration) in [
             ("acme.claude", integration("claude", ".claude")),
             ("acme.helper", integration("helper", ".helper")),
-            ("aoe.claude", integration("claude", ".elsewhere")),
             ("aoe.omp", integration("omp", ".omp")),
             ("aoe.claude", acp_only),
         ] {

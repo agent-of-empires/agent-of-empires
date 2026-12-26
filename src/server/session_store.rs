@@ -774,11 +774,18 @@ impl SessionStore for NativeSessionStore {
         &self,
         id: &str,
         runtime: &crate::containers::ContainerRuntime,
+        planned: Option<&crate::session::config::container_config::LaunchDeclaration>,
     ) -> Result<()> {
         let (reporter, _progress) =
             super::runtime::sandbox_reporter(self.state.clone(), id, self.storage.profile());
         let result = self.run_sandbox_migration(|| {
-            crate::migrations::migrate_sandbox_store_for_with(id, Some(reporter), self, runtime)
+            crate::migrations::migrate_sandbox_store_for_with(
+                id,
+                Some(reporter),
+                self,
+                runtime,
+                planned,
+            )
         });
         // Content isolation also retires conversation bindings in this profile.
         match (result, self.commit_metadata(&mut |_, _| Ok(()))) {
@@ -2552,7 +2559,11 @@ mod tests {
                     });
                 }
                 Ok(store
-                    .migrate_sandbox_store(&id, &crate::containers::ContainerRuntime::docker())
+                    .migrate_sandbox_store(
+                        &id,
+                        &crate::containers::ContainerRuntime::docker(),
+                        None,
+                    )
                     .expect_err("migration or its final canonical adoption must fail"))
             })
             .await??;

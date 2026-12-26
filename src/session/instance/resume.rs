@@ -1047,6 +1047,16 @@ impl Instance {
         } = options;
         // Capture may refresh memory, but publication must compare against durable prior state.
         let prior = self.conversation_state();
+        let plan = match self.take_launch_plan() {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.fail_reserved_launch(storage, generation, &error, None, None);
+                return Err(error);
+            }
+        };
+        // Preflight through spawn read the plan the come-up resolved.
+        let pin = crate::plugin::pin_registry(plan.registry.clone());
+        let outer = self.launch_plan.replace(plan);
         let skipped_failed_resume_sid =
             self.capture_then_apply_resume_policy(storage, resume_policy);
         let mut abandoned = None;
@@ -1072,6 +1082,8 @@ impl Instance {
             self.preflight_resume_launch()
         };
         if let Err(error) = preflight {
+            self.launch_plan = outer;
+            drop(pin);
             if preflight_owned_fresh && retired.is_none() {
                 self.restore_capture_after_refused_revival(storage, generation, prior);
             } else {
@@ -1104,6 +1116,8 @@ impl Instance {
                 skipped_failed_resume_sid.is_some() || abandoned.is_some();
             self.spawn_prepared_launch(size, storage, prepared)
         })();
+        self.launch_plan = outer;
+        drop(pin);
         let (launch_outcome, probe) = match spawned {
             Ok(spawned) => spawned,
             Err(failure) => {

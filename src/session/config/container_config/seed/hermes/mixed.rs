@@ -70,6 +70,7 @@ pub(in super::super) fn seed_skills(
         boundary,
         discovery_links,
         access,
+        None,
     )?;
     let Some(local) = optional_child(destination, Path::new("skills"))? else {
         return Ok(HashSet::new());
@@ -110,6 +111,7 @@ pub(in super::super) fn seed_plugins(
         boundary,
         discovery_links,
         access,
+        None,
     )
 }
 
@@ -589,6 +591,7 @@ mod tests {
             &boundary,
             false,
             ReadAccess::default(),
+            None,
         )
         .unwrap();
         assert_eq!(

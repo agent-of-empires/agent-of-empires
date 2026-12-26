@@ -446,7 +446,7 @@ pub(crate) struct ContentSeed<'a> {
     container_workdir: &'a str,
 }
 
-impl ContentSeed<'_> {
+impl<'a> ContentSeed<'a> {
     pub(crate) fn path(&self) -> &Path {
         self.source
     }
@@ -999,20 +999,28 @@ fn row_roots(
         .get("id")
         .and_then(Value::as_str)
         .context("sandbox row has no id")?;
-    let current = row.get("tool").and_then(Value::as_str) == Some(tool);
-    let command = if current {
+    // A row stored without a command keeps the identity its tool's own contract
+    // names, which an approved takeover does not move.
+    let command = stored_command(row, tool, config)
+        .or_else(|| crate::agents::native_definition(tool).map(|agent| agent.binary))
+        .unwrap_or("bash");
+    container_config::sandbox_content_roots(tool, Some(command), &config.session, home, id)
+}
+
+/// The command `row` stores for `tool`: its own when `tool` is the row's
+/// tool, else the configured custom agent's.
+fn stored_command<'a>(
+    row: &'a Value,
+    tool: &str,
+    config: &'a crate::session::Config,
+) -> Option<&'a str> {
+    if row.get("tool").and_then(Value::as_str) == Some(tool) {
         row.get("command")
             .and_then(Value::as_str)
             .filter(|command| !command.is_empty())
     } else {
         config.session.custom_agents.get(tool).map(String::as_str)
-    };
-    // A row stored without a command keeps the identity its tool's own contract
-    // names, which an approved takeover does not move.
-    let command = command
-        .or_else(|| crate::agents::native_definition(tool).map(|agent| agent.binary))
-        .unwrap_or("bash");
-    container_config::sandbox_content_roots(tool, Some(command), &config.session, home, id)
+    }
 }
 
 /// Whether the same-kernel inode proof can authenticate a running container's
@@ -1508,6 +1516,7 @@ fn resume_candidates(
     Ok(candidates)
 }
 
+#[cfg(test)]
 fn stage_receipt(
     app: &Path,
     receipt: &mut Receipt,
@@ -1516,9 +1525,43 @@ fn stage_receipt(
     config: &crate::session::Config,
     workspace: &Path,
 ) -> Result<()> {
+    stage_receipt_with(app, receipt, path, home, config, workspace, None)
+}
+
+/// Seeds every part from one read of the declaration: the launch's own,
+/// `pinned`, when it was resolved for the receipt's tool. The launch's plan
+/// decides its rows even when the profile changed since it was resolved.
+fn stage_receipt_with(
+    app: &Path,
+    receipt: &mut Receipt,
+    path: &Path,
+    home: &Path,
+    config: &crate::session::Config,
+    workspace: &Path,
+    pinned: Option<&container_config::LaunchDeclaration>,
+) -> Result<()> {
     if receipt.phase != Phase::Planned {
         return Ok(());
     }
+    let staged = stage_parts(app, receipt, home, config, workspace, pinned);
+    if let Err(error) = staged {
+        if error.is::<container_config::SeedConflict>() {
+            drop_planned_receipt(receipt, path)?;
+        }
+        return Err(error);
+    }
+    receipt.phase = Phase::Staged;
+    write_receipt(path, receipt)
+}
+
+fn stage_parts(
+    app: &Path,
+    receipt: &mut Receipt,
+    home: &Path,
+    config: &crate::session::Config,
+    workspace: &Path,
+    pinned: Option<&container_config::LaunchDeclaration>,
+) -> Result<()> {
     let workspace_info = receipt
         .retired_identity
         .get("workspace_info")
@@ -1535,7 +1578,42 @@ fn stage_receipt(
             .and_then(Value::as_str),
         workspace_info.as_ref(),
     );
-    for part in &mut receipt.roots {
+    let declarations =
+        receipt_declarations(&receipt.tool, &receipt.retired_identity, config, pinned);
+    let declarations: Vec<_> = declarations.iter().map(|entry| &**entry).collect();
+    let mut seeds = Vec::with_capacity(receipt.roots.len());
+    for part in &receipt.roots {
+        // A stopped original is carried with the bundled rows, never refused.
+        seeds.push(match part.original {
+            Some(_) => None,
+            None => Some(container_config::SeedRows::resolve(
+                &part.root,
+                &declarations,
+                home,
+                &config.session,
+            )?),
+        });
+    }
+    for (part, seeds) in receipt.roots.iter().zip(&seeds) {
+        let Some(seeds) = seeds else { continue };
+        let mut roles = part.root.roles.clone();
+        if part.published.is_some() {
+            // Only the roles an owned store lacks are seeded below.
+            if let Some(certificate) = owned_root(app, &receipt.instance, &part.root.path)? {
+                roles.retain(|role| !certificate.root.roles.contains(role));
+            }
+        }
+        container_config::check_configured_resources(
+            seeds,
+            &roles,
+            &part.root.host,
+            &part.root.path,
+            home,
+            &config.session,
+            workspace,
+        )?;
+    }
+    for (part, seeds) in receipt.roots.iter_mut().zip(&seeds) {
         if let Some(published) = &part.published {
             let certificate = owned_root(app, &receipt.instance, &part.root.path)?.context(
                 "owned native content lost its physical certificate before role preparation",
@@ -1548,7 +1626,13 @@ fn stage_receipt(
                 .roles
                 .retain(|role| !certificate.root.roles.contains(role));
             if !missing.roles.is_empty() {
-                container_config::extend_owned_content(&missing, home, &config.session, workspace)?;
+                container_config::extend_owned_content(
+                    seeds.as_ref(),
+                    &missing,
+                    home,
+                    &config.session,
+                    workspace,
+                )?;
                 if identity(&part.root.path)?.as_ref() != Some(published) {
                     bail!("owned native content changed during role preparation");
                 }
@@ -1582,6 +1666,7 @@ fn stage_receipt(
             anchor.remove_staged_dir(leaf)?;
             let stage = anchor.create_child(leaf)?;
             let carried = container_config::seed_content_stage(
+                seeds.as_ref(),
                 &capability,
                 &part.root,
                 stage.path(),
@@ -1595,8 +1680,58 @@ fn stage_receipt(
         part.staged = staged;
         part.carried_tools = carried_tools;
     }
-    receipt.phase = Phase::Staged;
-    write_receipt(path, receipt)
+    Ok(())
+}
+
+/// The declaration `tool`'s rows seed with: the launch's `pinned` one when it
+/// was resolved for `tool`, else one read from `row`'s stored command.
+fn receipt_declaration<'a>(
+    tool: &'a str,
+    row: &'a Value,
+    config: &'a crate::session::Config,
+    pinned: Option<&'a container_config::LaunchDeclaration>,
+) -> std::borrow::Cow<'a, container_config::LaunchDeclaration> {
+    match pinned.filter(|pinned| pinned.tool() == tool) {
+        Some(pinned) => std::borrow::Cow::Borrowed(pinned),
+        None => {
+            container_config::ContainerAgentSelection::new(tool, stored_command(row, tool, config))
+                .declaration(&config.session)
+        }
+    }
+}
+
+/// The declarations seeding a receipt of `tool`, the launch's first: a shared
+/// root another tool's receipt seeds still takes the launch's rows.
+fn receipt_declarations<'a>(
+    tool: &'a str,
+    row: &'a Value,
+    config: &'a crate::session::Config,
+    pinned: Option<&'a container_config::LaunchDeclaration>,
+) -> Vec<std::borrow::Cow<'a, container_config::LaunchDeclaration>> {
+    let active = pinned
+        .map(container_config::LaunchDeclaration::tool)
+        .or_else(|| row.get("tool").and_then(Value::as_str))
+        .filter(|active| *active != tool);
+    active
+        .into_iter()
+        .chain([tool])
+        .map(|tool| receipt_declaration(tool, row, config, pinned))
+        .collect()
+}
+
+/// Forget a receipt still `Planned`: every root still holds what it was
+/// planned from, and kept, the journal would refuse the changed configuration.
+fn drop_planned_receipt(receipt: &Receipt, path: &Path) -> Result<()> {
+    for part in receipt.roots.iter().filter(|part| part.published.is_none()) {
+        let parent = part.stage.parent().context("stage has no parent")?;
+        if parent.exists() {
+            let leaf = Path::new(part.stage.file_name().context("stage has no leaf")?);
+            AnchoredDir::open(parent)?.remove_staged_dir(leaf)?;
+        }
+    }
+    fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+    fs::File::open(path.parent().context("receipt has no parent")?)?.sync_all()?;
+    Ok(())
 }
 
 /// Drop a stage that was built while a writer could still appear and return the
@@ -2079,6 +2214,58 @@ fn detached_writer_live(app: &Path, id: &str) -> Result<bool> {
     Ok(crate::process::worker::is_pid_alive(record.pid))
 }
 
+/// What defers the move of `id`'s content before anything is staged.
+fn content_deferral(
+    app: &Path,
+    id: &str,
+    roots: &[ContentRoot],
+    running: &dyn Fn(&str) -> Result<bool>,
+    exposure: &ExposureProbe<'_>,
+) -> Result<Option<String>> {
+    if running(id)? || detached_writer_live(app, id)? {
+        return Ok(Some(
+            "stop its container and structured runner to isolate native history".to_owned(),
+        ));
+    }
+    Ok(
+        recovery_exposure(app, &migration_targets(app, roots)?, exposure)?
+            .refusal(None)
+            .map(|message| format!("{message}; this sandbox stays pending")),
+    )
+}
+
+/// What would defer [`migrate_instance`] for `tool` once `id`'s own container
+/// is stopped. Changes nothing.
+pub(crate) fn launch_deferral(id: &str, tool: &str) -> Result<Option<String>> {
+    let app = crate::session::get_app_dir()?;
+    let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
+    for path in layout::registry_paths(&app)? {
+        let Some(row) = read_row(&path, id)? else {
+            continue;
+        };
+        let profile = layout::profile_for_registry(&app, &path);
+        let config = crate::session::config::profile_config::resolve_config(&profile)?;
+        let mut roots = row_roots(&row, tool, &home, &config)?;
+        if roots.is_empty() || roots_ready(&app, id, tool, &roots)? {
+            continue;
+        }
+        container_config::expand_content_roles(&mut roots, &home, &config.session)?;
+        // Its own mounts can be proven only after the stop.
+        let exposure = |member: &str| {
+            if member == id {
+                Ok(Vec::new())
+            } else {
+                live_bind_sources(member)
+            }
+        };
+        let deferral = content_deferral(&app, id, &roots, &|_| Ok(false), &exposure)?;
+        if deferral.is_some() {
+            return Ok(deferral);
+        }
+    }
+    Ok(None)
+}
+
 fn checked_receipt(
     app: &Path,
     row: &Value,
@@ -2167,6 +2354,7 @@ fn report_changed_row(
     Ok(())
 }
 
+#[cfg(test)]
 fn migrate_target(
     app: &Path,
     home: &Path,
@@ -2174,6 +2362,17 @@ fn migrate_target(
     running: &dyn Fn(&str) -> Result<bool>,
     reap: &dyn Fn(&str) -> Result<bool>,
     exposure: &ExposureProbe<'_>,
+) -> Result<bool> {
+    migrate_target_with(app, home, target, (running, reap, exposure), None)
+}
+
+/// [`migrate_target`], seeding the first fill with `planned` when given.
+fn migrate_target_with(
+    app: &Path,
+    home: &Path,
+    target: (&Path, &str, &str),
+    (running, reap, exposure): ReconcileProbes<'_>,
+    planned: Option<&container_config::LaunchDeclaration>,
 ) -> Result<bool> {
     let (registry, id, tool) = target;
     let profile = layout::profile_for_registry(app, registry);
@@ -2215,17 +2414,8 @@ fn migrate_target(
     {
         return Ok(false);
     }
-    if running(id)? || detached_writer_live(app, id)? {
-        progress::sandbox_deferred(
-            id,
-            "stop its container and structured runner to isolate native history",
-        );
-        return Ok(false);
-    }
-    if let Some(message) =
-        recovery_exposure(app, &migration_targets(app, &roots)?, exposure)?.refusal(None)
-    {
-        progress::sandbox_deferred(id, format_args!("{message}; this sandbox stays pending"));
+    if let Some(message) = content_deferral(app, id, &roots, running, exposure)? {
+        progress::sandbox_deferred(id, message);
         return Ok(false);
     }
     let (path, mut receipt) = checked_receipt(app, &row, tool, &roots)?;
@@ -2250,7 +2440,7 @@ fn migrate_target(
             .and_then(Value::as_str)
             .context("sandbox row has no project path")?,
     );
-    stage_receipt(app, &mut receipt, &path, home, &config, workspace)?;
+    stage_receipt_with(app, &mut receipt, &path, home, &config, workspace, planned)?;
     #[cfg(test)]
     AFTER_STAGE_HOOK.with(|hook| {
         if let Some(hook) = hook.borrow_mut().take() {
@@ -2347,6 +2537,32 @@ fn reconcile_in(
     reap: &dyn Fn(&str) -> Result<bool>,
     exposure: &ExposureProbe<'_>,
 ) -> Result<()> {
+    reconcile_in_with(
+        app,
+        home,
+        only,
+        move_stores,
+        (running, reap, exposure),
+        None,
+    )
+}
+
+/// The probes [`reconcile_in`] runs: container liveness, reaping and recovery exposure.
+type ReconcileProbes<'a> = (
+    &'a dyn Fn(&str) -> Result<bool>,
+    &'a dyn Fn(&str) -> Result<bool>,
+    &'a ExposureProbe<'a>,
+);
+
+/// [`reconcile_in`], seeding the `only` row's first fill with `planned` when given.
+fn reconcile_in_with(
+    app: &Path,
+    home: &Path,
+    only: Option<&str>,
+    move_stores: bool,
+    (running, reap, exposure): ReconcileProbes<'_>,
+    planned: Option<&container_config::LaunchDeclaration>,
+) -> Result<()> {
     let registries = match read_registries(app) {
         Ok(registries) => registries,
         Err(error) => {
@@ -2391,9 +2607,22 @@ fn reconcile_in(
     }
     for ((path, id, tool), ()) in targets {
         if move_stores || only.is_some() {
-            if let Err(error) =
-                migrate_target(app, home, (&path, &id, &tool), running, reap, exposure)
-            {
+            let planned = planned.filter(|_| only == Some(id.as_str()));
+            if let Err(error) = migrate_target_with(
+                app,
+                home,
+                (&path, &id, &tool),
+                (running, reap, exposure),
+                planned,
+            ) {
+                // Only a launch of the refused tool fails; a sweep, or a launch
+                // of another tool, leaves this store pending.
+                if error.is::<container_config::SeedConflict>()
+                    && planned.is_none_or(|planned| planned.tool() != tool)
+                {
+                    progress::sandbox_deferred(&id, format_args!("{error}"));
+                    continue;
+                }
                 if !container_config::source_changed(&error) {
                     return Err(error);
                 }
@@ -2498,22 +2727,24 @@ fn reconcile_pending_with_home(move_stores: bool, home: Option<PathBuf>) -> Resu
     )
 }
 
+/// Move `id`'s stores. A launch passes the declaration it `planned`, so the
+/// first fill seeds its rows rather than reading the profile again.
 pub(crate) fn migrate_instance(
     id: &str,
     runtime: &crate::containers::ContainerRuntime,
+    planned: Option<&container_config::LaunchDeclaration>,
 ) -> Result<()> {
     let app = crate::session::get_app_dir()?;
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
     let running = layout::batched_running_probe(runtime, false);
     let reap = |id: &str| layout::reap_migrated_container(id, runtime);
-    reconcile_in(
+    reconcile_in_with(
         &app,
         &home,
         Some(id),
         true,
-        &running,
-        &reap,
-        &live_bind_sources,
+        (&running, &reap, &live_bind_sources),
+        planned,
     )
 }
 
@@ -2523,7 +2754,7 @@ pub(crate) fn ensure_fresh_content(
     app: &Path,
     home: &Path,
     instance: &str,
-    tool: &str,
+    selection: container_config::ContainerAgentSelection<'_>,
     roots: &[ContentRoot],
     config: &crate::session::Config,
     workspace: &Path,
@@ -2531,7 +2762,7 @@ pub(crate) fn ensure_fresh_content(
     ensure_fresh_content_with(
         app,
         home,
-        (instance, tool),
+        (instance, selection),
         roots,
         config,
         workspace,
@@ -2542,12 +2773,13 @@ pub(crate) fn ensure_fresh_content(
 fn ensure_fresh_content_with(
     app: &Path,
     home: &Path,
-    (instance, tool): (&str, &str),
+    (instance, selection): (&str, container_config::ContainerAgentSelection<'_>),
     roots: &[ContentRoot],
     config: &crate::session::Config,
     workspace: &Path,
     exposure: &ExposureProbe<'_>,
 ) -> Result<crate::session::StorageFlock> {
+    let tool = selection.tool;
     crate::session::validate_instance_id(instance)?;
     if !roots_ready(app, instance, tool, roots)? {
         // Never wait for a cohort held by a migrator while already holding the
@@ -2571,21 +2803,33 @@ fn ensure_fresh_content_with(
                 }
             }
             ensure_private_recovery(app, instance, &migration_targets(app, &planned)?, exposure)?;
-            let row = serde_json::json!({"id":instance,"tool":tool});
+            // The receipt carries this launch's command, so staging, a replay
+            // included, seeds its rows.
+            let row = serde_json::json!({"id":instance,"tool":tool,"command":selection.command});
             let (path, mut receipt) = checked_receipt(app, &row, tool, &planned)?;
             if receipt.roots.iter().any(|part| part.original.is_some()) {
                 bail!(super::SandboxMigrationError::Deferred);
             }
+            // An unpublished stage may predate this launch's rows: rebuild it.
+            discard_stage(app, &mut receipt, &path)?;
+            if receipt.phase == Phase::Planned && receipt.retired_identity != row {
+                receipt.retired_identity = row;
+                write_receipt(&path, &receipt)?;
+            }
             drop(transition);
-            stage_receipt(app, &mut receipt, &path, home, config, workspace)?;
+            stage_receipt_with(
+                app,
+                &mut receipt,
+                &path,
+                home,
+                config,
+                workspace,
+                selection.pinned_declaration(),
+            )?;
             let _transition = crate::session::acquire_storage_flock(app, layout::LOCK)?;
-            let agent = roots
-                .first()
-                .and_then(|root| root.roles.first())
-                .and_then(|role| container_config::content_role_agent(role));
             let mut current = container_config::sandbox_content_roots(
                 tool,
-                agent,
+                selection.command,
                 &config.session,
                 home,
                 instance,
@@ -2610,12 +2854,20 @@ fn ensure_fresh_content_with(
 }
 
 pub(crate) fn instance_roots(instance: &crate::session::Instance) -> Result<Vec<ContentRoot>> {
+    launch_roots(instance, &instance.tool, &instance.get_tool_command())
+}
+
+fn launch_roots(
+    instance: &crate::session::Instance,
+    tool: &str,
+    command: &str,
+) -> Result<Vec<ContentRoot>> {
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
     let config =
         crate::session::config::profile_config::resolve_config(&instance.effective_profile())?;
     container_config::sandbox_content_roots(
-        &instance.tool,
-        Some(&instance.get_tool_command()),
+        tool,
+        Some(command),
         &config.session,
         &home,
         &instance.id,
@@ -2640,6 +2892,15 @@ pub(crate) fn instance_ready(instance: &crate::session::Instance) -> Result<bool
 pub(crate) fn admit_fresh_instance(
     instance: &crate::session::Instance,
 ) -> Result<crate::session::StorageFlock> {
+    admit_fresh_instance_with(instance, None)
+}
+
+/// [`admit_fresh_instance`] for the tool, command and declaration the launch
+/// planned, read no further.
+pub(crate) fn admit_fresh_instance_with(
+    instance: &crate::session::Instance,
+    declaration: Option<&container_config::LaunchDeclaration>,
+) -> Result<crate::session::StorageFlock> {
     if instance.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION {
         bail!(super::SandboxMigrationError::Deferred);
     }
@@ -2647,17 +2908,31 @@ pub(crate) fn admit_fresh_instance(
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
     let config =
         crate::session::config::profile_config::resolve_config(&instance.effective_profile())?;
+    let command;
+    let selection = match declaration {
+        Some(declaration) => container_config::ContainerAgentSelection::for_launch(declaration),
+        None => {
+            command = instance.get_tool_command();
+            container_config::ContainerAgentSelection::new(&instance.tool, Some(&command))
+        }
+    };
     ensure_fresh_content(
         &app,
         &home,
         &instance.id,
-        &instance.tool,
-        &instance_roots(instance)?,
+        selection,
+        &launch_roots(
+            instance,
+            selection.tool,
+            selection.command.unwrap_or_default(),
+        )?,
         &config,
         Path::new(&instance.container_workdir()),
     )
     .map_err(|error| {
-        if error.is::<super::SandboxMigrationError>() {
+        if error.is::<super::SandboxMigrationError>()
+            || error.is::<container_config::SeedConflict>()
+        {
             error
         } else {
             error.context(super::SandboxMigrationError::Failed)
@@ -3530,7 +3805,10 @@ mod tests {
                 "fresh" => ensure_fresh_content_with(
                     &app,
                     &home,
-                    (fresh_id, "codex"),
+                    (
+                        fresh_id,
+                        container_config::ContainerAgentSelection::new("codex", None),
+                    ),
                     &fresh_roots,
                     &config,
                     temporary.path(),
@@ -3679,7 +3957,10 @@ mod tests {
             ensure_fresh_content_with(
                 &app,
                 &home,
-                (id, "codex"),
+                (
+                    id,
+                    container_config::ContainerAgentSelection::new("codex", None),
+                ),
                 &roots,
                 &config,
                 temporary.path(),
@@ -4953,7 +5234,17 @@ mod tests {
     #[serial_test::serial]
     fn a_staged_receipt_is_rebuilt_from_the_latest_stopped_content() {
         let temporary = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        // A takeover whose host lists omit the store's settings and plugins.
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 75\n\
+             capabilities = [\"session.integration\"]\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\nprovider_versions = [\">=0.1.0\"]\n\
+             [agent_integrations.launch]\n[[agent_integrations.sandbox_mounts]]\n\
+             host_dir = \".claude\"\ncontainer_dir = \".claude\"\ncopy_files = [\"CLAUDE.md\"]\n",
+        );
         let home = dirs::home_dir().unwrap();
         let app = crate::session::get_app_dir().unwrap();
         let project = temporary.path().join("project");
@@ -4977,6 +5268,9 @@ mod tests {
         let resume = root.join("projects/proj/session.jsonl");
         fs::create_dir_all(resume.parent().unwrap()).unwrap();
         fs::write(&resume, b"OLD").unwrap();
+        fs::write(root.join("settings.json"), b"{}").unwrap();
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        fs::write(root.join("plugins/x"), b"X").unwrap();
         let mut row = serde_json::to_value(&instance).unwrap();
         row["sandbox_info"] = serde_json::json!({
             "enabled": true,
@@ -4988,14 +5282,17 @@ mod tests {
         let (receipt_path, mut receipt) = checked_receipt(&app, &row, "claude", &roots).unwrap();
         stage_receipt(&app, &mut receipt, &receipt_path, &home, &config, &project).unwrap();
         assert_eq!(receipt.phase, Phase::Staged);
-        let staged_resume = receipt
+        let stage = &receipt
             .roots
             .iter()
             .find(|part| part.root.path == *root)
             .unwrap()
-            .stage
-            .join("projects/proj/session.jsonl");
-        assert_eq!(fs::read(staged_resume).unwrap(), b"OLD");
+            .stage;
+        assert_eq!(
+            fs::read(stage.join("projects/proj/session.jsonl")).unwrap(),
+            b"OLD"
+        );
+        assert!(stage.join("settings.json").exists() && stage.join("plugins/x").exists());
 
         fs::write(&resume, b"LATEST").unwrap();
         let target = (registry.as_path(), instance.id.as_str(), "claude");
@@ -5006,6 +5303,129 @@ mod tests {
             .unwrap()
         );
         assert_eq!(fs::read(&resume).unwrap(), b"LATEST");
+        assert!(root.join("settings.json").exists() && root.join("plugins/x").exists());
+    }
+
+    /// A prior tool that shares the active tool's root and sorts first seeds
+    /// the active role from the launch's planned declaration.
+    #[test]
+    #[serial_test::serial]
+    fn a_prior_tool_seeds_a_shared_root_with_the_planned_declaration() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let host = home.join(".claude");
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("settings.json"), "{}").unwrap();
+        fs::write(host.join("CLAUDE.md"), "bundled only").unwrap();
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 75\n\
+             capabilities = [\"session.integration\"]\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\nprovider_versions = [\">=0.1.0\"]\n\
+             [agent_integrations.launch]\n[[agent_integrations.sandbox_mounts]]\n\
+             host_dir = \".claude\"\ncontainer_dir = \".claude\"\ncopy_files = [\"settings.json\"]\n",
+        );
+        // `aaa` runs the native claude binary, so it shares claude's root.
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("aaa".into(), "claude".into());
+        })
+        .unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut instance = crate::session::Instance::new("shared", project.to_str().unwrap());
+        instance.tool = "claude".into();
+        let mut row = serde_json::to_value(&instance).unwrap();
+        row["sandbox_info"] =
+            serde_json::json!({"enabled": true, "image": "img", "container_name": "aoe-shared"});
+        row["prior_tool_session_ids"] = serde_json::json!({"aaa": {"agent_session_id": null}});
+        let registry = app.join("sessions.json");
+        fs::write(&registry, serde_json::to_vec(&vec![row]).unwrap()).unwrap();
+        let planned = container_config::LaunchDeclaration::for_instance(
+            &instance,
+            &crate::plugin::registry(),
+        );
+        let probes: ReconcileProbes<'_> = (&|_| Ok(false), &|_| Ok(true), &|_| Ok(Vec::new()));
+        reconcile_in_with(
+            &app,
+            &home,
+            Some(&instance.id),
+            true,
+            probes,
+            Some(&planned),
+        )
+        .unwrap();
+        let root = &instance_roots(&instance).unwrap()[0].path;
+        assert!(root.join("settings.json").exists() && !root.join("CLAUDE.md").exists());
+    }
+
+    /// Bundled Claude and Antigravity seed `settings.json` and `plugins`
+    /// differently, which refuses a fresh store but never a stopped one.
+    #[test]
+    #[serial_test::serial]
+    fn a_stopped_store_two_disagreeing_roles_share_is_carried() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let host = home.join("shared");
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("settings.json"), "host").unwrap();
+        crate::session::config::update_config(|config| {
+            for tool in ["antigravity", "claude"] {
+                let dir = host.to_str().unwrap().to_owned();
+                config.session.agent_config_dir.insert(tool.into(), dir);
+            }
+        })
+        .unwrap();
+        let project = home.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let rows = ["stopped", "fresh"].map(|title| {
+            let mut instance = crate::session::Instance::new(title, project.to_str().unwrap());
+            instance.tool = "antigravity".into();
+            let mut row = serde_json::to_value(&instance).unwrap();
+            row["sandbox_info"] =
+                serde_json::json!({"enabled": true, "image": "img", "container_name": title});
+            (instance, row)
+        });
+        let [stopped, fresh] = rows.each_ref().map(|(instance, _)| {
+            let roots = instance_roots(instance).unwrap();
+            roots[0].path.clone()
+        });
+        fs::create_dir_all(stopped.join("plugins")).unwrap();
+        fs::write(stopped.join("settings.json"), "store").unwrap();
+        fs::write(stopped.join("plugins/x"), "X").unwrap();
+        let registry: Vec<_> = rows.iter().map(|(_, row)| row).collect();
+        fs::write(
+            app.join("sessions.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        // The sweep leaves the refused store pending and still moves the other.
+        let (running, reap) = (|_: &str| Ok(false), |_: &str| Ok(true));
+        reconcile_in(
+            &app,
+            &home,
+            None,
+            true,
+            &running,
+            &reap,
+            &|_| Ok(Vec::new()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(stopped.join("settings.json")).unwrap(), b"store");
+        assert_eq!(fs::read(stopped.join("plugins/x")).unwrap(), b"X");
+        let ready = rows.each_ref().map(|(row, _)| {
+            let roots = instance_roots(row).unwrap();
+            roots_ready(&app, &row.id, "antigravity", &roots).unwrap()
+        });
+        assert_eq!(ready, [true, false]);
+        assert!(!fresh.exists());
     }
 
     #[test]
@@ -5127,6 +5547,71 @@ mod tests {
         certify_test_content(&app, &instance.id, root, &[]).unwrap();
         discard_stage(&app, &mut receipt, &path).unwrap();
         assert_eq!(read_receipt(&path).unwrap().unwrap().phase, Phase::Planned);
+    }
+
+    /// A first fill resumed after its rows changed rebuilds an unpublished
+    /// stage, and keeps one that publication already renamed into place.
+    #[test]
+    #[serial_test::serial]
+    fn a_resumed_first_fill_rebuilds_a_stage_its_rows_no_longer_select() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let host = home.join(".claude");
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("settings.json"), "{}").unwrap();
+        fs::write(host.join("CLAUDE.md"), "notes").unwrap();
+        let install = |copy: &str| {
+            crate::session::test_support::install_agent_plugin("aoe.claude", &format!(
+                "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 75\n\
+                 capabilities = [\"session.integration\"]\n[[agent_integrations]]\ntool = \"claude\"\n\
+                 command = \"claude-next\"\nprovider_versions = [\">=0.1.0\"]\n\
+                 [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
+                 [[agent_integrations.sandbox_mounts]]\nhost_dir = \".claude\"\n\
+                 container_dir = \".claude\"\ncopy_files = [\"{copy}\"]\n"
+            ));
+        };
+        for renamed in [false, true] {
+            install("settings.json");
+            let instance =
+                crate::session::Instance::new("fill", temporary.path().to_str().unwrap());
+            let config = crate::session::config::profile_config::resolve_config(
+                &instance.effective_profile(),
+            )
+            .unwrap();
+            let mut planned = instance_roots(&instance).unwrap();
+            container_config::expand_content_roles(&mut planned, &home, &config.session).unwrap();
+            let row = serde_json::json!({"id": instance.id, "tool": "claude", "command": instance.get_tool_command()});
+            let (path, mut receipt) = checked_receipt(&app, &row, "claude", &planned).unwrap();
+            let workspace = instance.container_workdir();
+            stage_receipt(
+                &app,
+                &mut receipt,
+                &path,
+                &home,
+                &config,
+                Path::new(&workspace),
+            )
+            .unwrap();
+            let part = receipt
+                .roots
+                .iter()
+                .find(|part| part.root.roles.iter().any(|role| role == ".claude"))
+                .unwrap();
+            if renamed {
+                fs::create_dir_all(part.root.path.parent().unwrap()).unwrap();
+                fs::rename(&part.stage, &part.root.path).unwrap();
+            }
+            install("CLAUDE.md");
+            drop(admit_fresh_instance(&instance).unwrap());
+            let has = |name: &str| part.root.path.join(name).exists();
+            assert_eq!(
+                (has("CLAUDE.md"), has("settings.json")),
+                (!renamed, renamed)
+            );
+        }
     }
 
     /// The window's other sub-state: the retention rename has already moved the
@@ -5533,7 +6018,7 @@ mod tests {
                 &app,
                 &home,
                 &instance.id,
-                "claude",
+                container_config::ContainerAgentSelection::new("claude", None),
                 &claude,
                 &config,
                 temporary.path(),
@@ -5573,7 +6058,7 @@ mod tests {
                 &app,
                 &home,
                 &instance.id,
-                "my-omp",
+                container_config::ContainerAgentSelection::new("my-omp", None),
                 &omp,
                 &config,
                 temporary.path(),
@@ -5690,7 +6175,7 @@ mod tests {
                 &app,
                 &home,
                 &instance.id,
-                "claude",
+                container_config::ContainerAgentSelection::new("claude", None),
                 &roots,
                 &config,
                 temporary.path(),

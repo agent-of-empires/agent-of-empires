@@ -79,6 +79,20 @@ pub fn is_tcc_protected_home_dir(parent: &Path, name: &str, home: Option<&Path>)
     }
 }
 
+/// The credential stored in the macOS Keychain under `service`, `None` when
+/// there is none, it is unreadable or it exceeds `max` bytes. Always `None` off macOS.
+pub(crate) fn read_keychain_credential(service: &str, max: u64) -> anyhow::Result<Option<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_keychain_credential(service, max)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, max);
+        Ok(None)
+    }
+}
+
 /// What this process can see of a supervisor that would lose it if it forked away.
 #[derive(Debug, Default)]
 pub(super) struct SupervisorSignals {

@@ -1,113 +1,19 @@
-//! Claude's sandbox login: the `claude auth login` command, its output, and the credential
-//! file it fills. Nothing outside this module knows these formats.
+//! Claude's sandbox login output: the `claude auth login` link, failure text and code
+//! rejection. Its credential and command are declared in `assets/agents/claude.toml`.
 
 use regex::Regex;
 use std::sync::LazyLock;
 
-use super::{now_ms, AgentLogin, CredentialState, HomeSeed, LaunchAuth};
+use super::LoginOutput;
 
 /// The helper's `~/.claude.json`: onboarding is skipped. The sandboxes' own seed uses the same.
 pub(crate) const ONBOARDING_SEED: &str = r#"{"hasCompletedOnboarding":true}"#;
 
-pub static LOGIN: AgentLogin = AgentLogin {
-    argv: &["claude", "auth", "login"],
-    home_seed: HomeSeed {
-        path: ".claude.json",
-        content: ONBOARDING_SEED,
-    },
-    credential_expires_at,
-    merge_credential,
-    credential_state,
-    needs_credential,
+pub(crate) static OUTPUT: LoginOutput = LoginOutput {
     login_url: extract_login_url,
     failure_message,
     rejected_code: is_rejected_code,
 };
-
-/// Routing and credential variables that put a launch on an auth route other than the
-/// shared OAuth login. aoe itself writes these flags on as `"1"` and off as the empty string,
-/// never `"0"` (the adapter reads them by truthiness, for which `"0"` is on; see
-/// `provider_override_env`). Claude Code's own reading is not verified here, so the hold is
-/// lifted for any non-empty value: the launch is then not gated by aoe. `FOUNDRY` is from
-/// Claude Code's documented environment variables and appears nowhere else in this repo.
-pub(crate) const OTHER_AUTH_ROUTES: &[&str] = &[
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_USE_VERTEX",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-];
-
-fn needs_credential(auth: &LaunchAuth) -> bool {
-    !OTHER_AUTH_ROUTES.iter().any(|key| auth.var(key).is_some())
-}
-
-/// The furthest `expiresAt` a real token carries. The shared file is writable
-/// from inside every sandbox, so a planted timestamp beyond this would
-/// otherwise outrank every later login for good.
-pub(crate) const CREDENTIAL_EXPIRY_HORIZON: std::time::Duration =
-    std::time::Duration::from_secs(400 * 24 * 60 * 60);
-
-/// The `expiresAt` of a credential a container could use, or `None` when the
-/// content is not one.
-///
-/// A blanked token block is not one. Claude Code empties `accessToken` and
-/// `refreshToken` in place when its credential fails to authenticate and
-/// keeps the rest of the block, so what it leaves still parses and can still
-/// carry an expiry (#3860). Read as a credential, that shell mounts dead into
-/// every later container and blocks the seed that would repair it.
-fn credential_expires_at(content: &str, now_ms: u64) -> Option<u64> {
-    let value: serde_json::Value = serde_json::from_str(content).ok()?;
-    let oauth = value.get("claudeAiOauth")?;
-    let filled = |field| {
-        oauth
-            .get(field)
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|token| !token.trim().is_empty())
-    };
-    if !filled("accessToken") && !filled("refreshToken") {
-        return None;
-    }
-    oauth.get("expiresAt")?.as_u64().filter(|expires_at| {
-        *expires_at <= now_ms.saturating_add(CREDENTIAL_EXPIRY_HORIZON.as_millis() as u64)
-    })
-}
-
-/// `winner` with everything `existing` held beside `claudeAiOauth` kept, so a
-/// host copy that wins on expiry does not drop what the agent stored in the
-/// file inside a container. Anything that is not two JSON objects is replaced
-/// whole.
-fn merge_credential(existing: Option<&str>, winner: &str) -> String {
-    let parsed = |content: &str| {
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(content).ok()
-    };
-    let merged = existing.and_then(parsed).and_then(|mut merged| {
-        let oauth = parsed(winner)?.remove("claudeAiOauth")?;
-        merged.insert("claudeAiOauth".to_string(), oauth);
-        serde_json::to_string(&merged).ok()
-    });
-    merged.unwrap_or_else(|| winner.to_string())
-}
-
-fn credential_state(content: &str) -> CredentialState {
-    if credential_expires_at(content, now_ms()).is_some() {
-        CredentialState::Usable {
-            refresh_expires_at: refresh_expires_at(content),
-        }
-    } else {
-        CredentialState::Unusable
-    }
-}
-
-/// `refreshTokenExpiresAt` when Claude writes one; its presence is unmeasured.
-fn refresh_expires_at(content: &str) -> Option<u64> {
-    serde_json::from_str::<serde_json::Value>(content)
-        .ok()?
-        .get("claudeAiOauth")?
-        .get("refreshTokenExpiresAt")?
-        .as_u64()
-}
 
 /// Claude's reply to a code it does not accept (measured on 2.1.294); it does not exit afterwards.
 fn is_rejected_code(output: &str) -> bool {
@@ -390,8 +296,8 @@ mod tests {
         assert_eq!(failure_message("", &[]), "Claude printed nothing");
     }
 
-    fn auth(env: &[(&str, &str)]) -> LaunchAuth {
-        LaunchAuth::from_env(
+    fn auth(env: &[(&str, &str)]) -> super::super::LaunchAuth {
+        super::super::LaunchAuth::from_env(
             &env.iter()
                 .map(|(key, value)| crate::containers::EnvEntry::Literal {
                     key: key.to_string(),
@@ -399,6 +305,10 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
         )
+    }
+
+    fn credential() -> &'static super::super::credential::Credential {
+        super::super::credential::bundled_credential("claude").unwrap()
     }
 
     #[test]
@@ -423,7 +333,7 @@ mod tests {
             (&[("AWS_PROFILE", "dev")], true),
         ];
         for (env, needs) in cases {
-            assert_eq!((LOGIN.needs_credential)(&auth(env)), needs, "{env:?}");
+            assert_eq!(credential().needs(&auth(env)), needs, "{env:?}");
         }
     }
 
@@ -432,18 +342,24 @@ mod tests {
         let existing = r#"{"claudeAiOauth":{"expiresAt":1},"designOauth":{"k":"v"}}"#;
         let winner = r#"{"claudeAiOauth":{"expiresAt":2}}"#;
         let merged: serde_json::Value =
-            serde_json::from_str(&merge_credential(Some(existing), winner)).unwrap();
+            serde_json::from_str(&credential().merge(Some(existing), winner)).unwrap();
         assert_eq!(merged["claudeAiOauth"]["expiresAt"], 2);
         assert_eq!(merged["designOauth"]["k"], "v");
-        assert_eq!(merge_credential(Some("{}"), winner), winner);
-        assert_eq!(merge_credential(Some("not json"), winner), winner);
-        assert_eq!(merge_credential(None, winner), winner);
+        assert_eq!(credential().merge(Some("{}"), winner), winner);
+        assert_eq!(credential().merge(Some("not json"), winner), winner);
+        assert_eq!(credential().merge(None, winner), winner);
     }
 }
 
 /// Credential files in the native format, for the tests of everything that fills or reads one.
 #[cfg(any(test, debug_assertions))]
 pub mod fixtures {
+    /// Claude's login as the bundled fallback declares it.
+    pub fn login() -> &'static crate::session::sandbox_login::AgentLogin {
+        crate::session::sandbox_login::credential::bundled_login("claude")
+            .expect("the bundled Claude fallback declares a login")
+    }
+
     /// Fields in the order `serde_json` writes them back, so a fold that re-serializes a
     /// credential produces this string again.
     pub fn credential(expires_at: u64) -> String {

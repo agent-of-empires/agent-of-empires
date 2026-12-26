@@ -1,0 +1,735 @@
+//! One seed policy per path across every role sharing a config root.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+use super::{
+    content_role_agent, expand_content_roles, private_seed_files, resolve_active_agent,
+    AgentConfigMount, Credential, LaunchDeclaration,
+};
+use crate::migrations::v033_isolate_sandbox_content::{canonical_expected_path, ContentRoot};
+use crate::session::config::SessionConfig;
+
+/// What Hermes' own projections seed, which its row does not list.
+const HERMES_PROJECTIONS: &[&str] = &[
+    "skills",
+    "plugins",
+    "projects.db",
+    "workspace/meetings/nodes.json",
+];
+
+/// Two roles sharing a config root seed one path differently.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "sandbox config root {root} is shared by {first} and {second}, which seed {path} differently: \
+     {first} {first_policy}, {second} {second_policy}; give one of them its own directory in \
+     session.agent_config_dir"
+)]
+pub(crate) struct SeedConflict {
+    root: String,
+    path: String,
+    first: String,
+    first_policy: String,
+    second: String,
+    second_policy: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SeedKind {
+    File {
+        preserve: bool,
+    },
+    Dir,
+    /// A file a role's configuration names: copied once, whoever copies it first.
+    Resource,
+    Content(&'static str),
+    /// A credential or other file only `tool` may seed.
+    Private(&'static str),
+}
+
+impl SeedKind {
+    fn agrees(self, other: Self) -> bool {
+        self == other
+            || matches!(
+                (self, other),
+                (Self::Resource, Self::File { .. }) | (Self::File { .. }, Self::Resource)
+            )
+    }
+}
+
+impl fmt::Display for SeedKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::File { preserve: true } => "copies it once and keeps the sandbox's copy",
+            Self::File { preserve: false } => "refreshes it from the host at every start",
+            Self::Dir => "copies it as a directory",
+            Self::Resource => "copies it because its configuration names it",
+            Self::Content(_) => "seeds it with AoE's own content",
+            Self::Private(_) => "manages it itself",
+        })
+    }
+}
+
+struct Difference {
+    path: String,
+    mine: String,
+    theirs: String,
+}
+
+/// The paths one row seeds. `paths` fold case, as a case-insensitive filesystem
+/// does, so no spelling reaches another role's credential. `rewrites` keep
+/// theirs, because the copy rewrites only a file spelled as declared.
+struct Claims {
+    paths: BTreeMap<PathBuf, (String, SeedKind)>,
+    rewrites: BTreeMap<PathBuf, BTreeSet<String>>,
+}
+
+fn fold(name: &str) -> PathBuf {
+    PathBuf::from(name.to_ascii_lowercase())
+}
+
+impl Claims {
+    fn of(row: &AgentConfigMount) -> Self {
+        let mut paths = BTreeMap::new();
+        let mut claim = |name: &str, kind| paths.insert(fold(name), (name.to_owned(), kind));
+        for name in &row.copy_files {
+            let preserve = row.preserve_files.contains(name);
+            claim(name, SeedKind::File { preserve });
+        }
+        for name in &row.copy_dirs {
+            claim(name, SeedKind::Dir);
+        }
+        for (name, content) in row.seed_files.iter().chain(&row.home_seed_files) {
+            claim(name, SeedKind::Content(content));
+        }
+        let projections = if row.tool_name == "hermes" {
+            HERMES_PROJECTIONS
+        } else {
+            &[]
+        };
+        for name in private_seed_files(row.tool_name)
+            .iter()
+            .chain(
+                row.credential_pairs
+                    .iter()
+                    .flat_map(|(data, key)| [data, key]),
+            )
+            .chain(row.sqlite_seed_files)
+            .chain(projections)
+            .copied()
+            .chain(row.credential.map(Credential::file))
+        {
+            claim(name, SeedKind::Private(row.tool_name));
+        }
+        let rewrites = row
+            .rewrite_home_paths
+            .iter()
+            .flat_map(|rewrite| {
+                rewrite.files.iter().map(|name| {
+                    let keys = rewrite.keys.iter().cloned().collect();
+                    (PathBuf::from(name), keys)
+                })
+            })
+            .collect();
+        Self { paths, rewrites }
+    }
+
+    /// The path above `path` this row seeds whole.
+    fn directory_over(&self, path: &Path) -> Option<&str> {
+        path.ancestors()
+            .skip(1)
+            .find_map(|parent| self.paths.get(parent))
+            .map(|(name, _)| name.as_str())
+    }
+
+    fn covers(&self, path: &Path) -> bool {
+        self.paths.contains_key(path) || self.directory_over(path).is_some()
+    }
+
+    fn rewrites_within(&self, path: &Path) -> bool {
+        self.rewrites
+            .keys()
+            .any(|file| fold(&file.to_string_lossy()).starts_with(path))
+    }
+
+    fn difference(&self, other: &Self) -> Option<Difference> {
+        self.one_way(other).or_else(|| {
+            let found = other.one_way(self)?;
+            Some(Difference {
+                path: found.path,
+                mine: found.theirs,
+                theirs: found.mine,
+            })
+        })
+    }
+
+    fn one_way(&self, other: &Self) -> Option<Difference> {
+        for (path, (name, kind)) in &self.paths {
+            let theirs = match other.paths.get(path) {
+                Some((spelled, theirs)) if kind.agrees(*theirs) => {
+                    // One file to a case-insensitive filesystem, yet a rewrite
+                    // applies under one of the two spellings only.
+                    if Path::new(spelled) == Path::new(name)
+                        || !(self.rewrites_within(path) || other.rewrites_within(path))
+                    {
+                        continue;
+                    }
+                    format!("spells it {spelled}")
+                }
+                Some((_, theirs)) => theirs.to_string(),
+                None => match other.directory_over(path) {
+                    Some(directory) => format!("seeds the whole {directory} directory once"),
+                    None => continue,
+                },
+            };
+            return Some(Difference {
+                path: name.clone(),
+                mine: kind.to_string(),
+                theirs,
+            });
+        }
+        self.rewrites.iter().find_map(|(path, keys)| {
+            let theirs = match other.rewrites.get(path) {
+                Some(theirs) if theirs == keys => return None,
+                Some(_) => "rewrites home paths under other keys",
+                None => "copies it without that rewrite",
+            };
+            let name = path.to_string_lossy();
+            other.covers(&fold(&name)).then(|| Difference {
+                path: name.into_owned(),
+                mine: "rewrites home paths in it".into(),
+                theirs: theirs.into(),
+            })
+        })
+    }
+}
+
+/// The rows of every role on one config root, checked to seed no path two ways,
+/// so neither the role seeding first nor the one launching decides the store.
+pub(crate) struct SeedRows {
+    host: PathBuf,
+    rows: Vec<AgentConfigMount>,
+}
+
+impl SeedRows {
+    /// The rows of `root`: a role takes the first of `declarations` launching
+    /// its agent, else the declaration its agent would launch with.
+    pub(crate) fn resolve(
+        root: &ContentRoot,
+        declarations: &[&LaunchDeclaration],
+        home: &Path,
+        session: &SessionConfig,
+    ) -> Result<Self> {
+        let mut decided = Vec::new();
+        for declaration in declarations {
+            let command = declaration.command.as_deref();
+            let Some(agent) = resolve_active_agent(&declaration.tool, command, session) else {
+                continue;
+            };
+            let rows = declaration.rows();
+            decided.extend(rows.iter().filter(|r| r.tool_name == agent.name).cloned());
+        }
+        Self::checked(root, &decided, home, session)
+    }
+
+    /// The rows of the root a launch of `mount` refreshes from `host`.
+    pub(super) fn for_mount(
+        mount: &AgentConfigMount,
+        host: &Path,
+        store: &Path,
+        home: &Path,
+        session: &SessionConfig,
+    ) -> Result<Self> {
+        let root = ContentRoot {
+            path: store.to_path_buf(),
+            host: canonical_expected_path(host)?,
+            roles: vec![mount.container_suffix.clone()],
+        };
+        Self::checked(&root, std::slice::from_ref(mount), home, session)
+    }
+
+    fn checked(
+        root: &ContentRoot,
+        decided: &[AgentConfigMount],
+        home: &Path,
+        session: &SessionConfig,
+    ) -> Result<Self> {
+        let mut roots = [root.clone()];
+        expand_content_roles(&mut roots, home, session)?;
+        let mut rows: Vec<AgentConfigMount> = Vec::new();
+        for role in &roots[0].roles {
+            let of_role = |row: &&AgentConfigMount| row.container_suffix == *role;
+            let row = decided.iter().find(of_role).cloned().or_else(|| {
+                let agent = content_role_agent(role)?;
+                let declared = LaunchDeclaration::resolve(agent, None, session).rows();
+                declared.iter().find(of_role).cloned()
+            });
+            rows.extend(row);
+        }
+        let host = root.host.clone();
+        let claims: Vec<Claims> = rows.iter().map(Claims::of).collect();
+        for (index, first) in claims.iter().enumerate() {
+            for (offset, second) in claims[index + 1..].iter().enumerate() {
+                if let Some(found) = first.difference(second) {
+                    let second = &rows[index + 1 + offset];
+                    return Err(conflict(&host, &rows[index], second, found).into());
+                }
+            }
+        }
+        // These only withhold host entries, so every role honours them all.
+        let union = |list: fn(&AgentConfigMount) -> &Vec<String>| -> Vec<String> {
+            let all: BTreeSet<_> = rows.iter().flat_map(list).cloned().collect();
+            all.into_iter().collect()
+        };
+        let markers = union(|row| &row.host_process_markers);
+        let native = union(|row| &row.native_state_paths);
+        for row in &mut rows {
+            row.host_process_markers.clone_from(&markers);
+            row.native_state_paths.clone_from(&native);
+        }
+        Ok(Self { host, rows })
+    }
+
+    /// Whether another role seeds this root too, so a resource can conflict.
+    pub(super) fn shared(&self) -> bool {
+        self.rows.len() > 1
+    }
+
+    pub(super) fn rows(&self) -> &[AgentConfigMount] {
+        &self.rows
+    }
+
+    /// Refuse a file or directory `mount`'s configuration names at `relative`
+    /// when another role seeds that path differently.
+    pub(super) fn admit_resource(
+        &self,
+        mount: &AgentConfigMount,
+        relative: &Path,
+        input: &Path,
+    ) -> Result<()> {
+        let mut own = Claims::of(mount);
+        let name = relative.to_string_lossy().into_owned();
+        let Ok(metadata) = std::fs::metadata(input) else {
+            return Ok(());
+        };
+        if own.covers(&fold(&name)) {
+            return Ok(());
+        }
+        let kind = if metadata.is_dir() {
+            SeedKind::Dir
+        } else {
+            SeedKind::Resource
+        };
+        own.paths = BTreeMap::from([(fold(&name), (name, kind))]);
+        for other in &self.rows {
+            if other.container_suffix == mount.container_suffix {
+                continue;
+            }
+            if let Some(found) = own.difference(&Claims::of(other)) {
+                return Err(conflict(&self.host, mount, other, found).into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn conflict(
+    host: &Path,
+    first: &AgentConfigMount,
+    second: &AgentConfigMount,
+    found: Difference,
+) -> SeedConflict {
+    let role = |row: &AgentConfigMount| format!("{} ({})", row.tool_name, row.container_suffix);
+    SeedConflict {
+        root: host.display().to_string(),
+        path: found.path,
+        first: role(first),
+        first_policy: found.mine,
+        second: role(second),
+        second_policy: found.theirs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migrations::v033_isolate_sandbox_content::ensure_fresh_content;
+    use crate::session::config::container_config::{
+        agent_config_mounts, check_configured_resources, check_sandbox_seeds,
+        refresh_agent_configs_for_instance, sandbox_content_roots, ContainerAgentSelection,
+        CredentialFold,
+    };
+
+    const NO_REWRITE: &str = "rewrite_home_paths = { files = [], keys = [] }\n";
+
+    fn take_over(tool: &str, dir: &str, lists: &str) {
+        let id = format!("aoe.{tool}");
+        let manifest = format!(
+            "id = \"{id}\"\nname = \"Fixture\"\nversion = \"2.0.0\"\napi_version = 75\n\
+             capabilities = [\"session.integration\"]\n[[agent_integrations]]\ntool = \"{tool}\"\n\
+             command = \"{tool}-next\"\nprovider_versions = [\">=0.1.0\"]\n\
+             [agent_integrations.launch]\n[[agent_integrations.sandbox_mounts]]\n\
+             host_dir = \"{dir}\"\ncontainer_dir = \"{dir}\"\n{lists}"
+        );
+        crate::session::test_support::install_agent_plugin(&id, &manifest);
+    }
+
+    /// Claude and `other` on one host root holding `files`.
+    fn share(
+        home: &Path,
+        other: &str,
+        files: &[(&str, &str)],
+    ) -> (PathBuf, crate::session::Config) {
+        let host = home.join("shared");
+        for (name, content) in files {
+            let path = host.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let mut config = crate::session::Config::default();
+        for tool in ["claude", other] {
+            let dir = host.to_str().unwrap().to_owned();
+            config.session.agent_config_dir.insert(tool.into(), dir);
+        }
+        (host, config)
+    }
+
+    fn launch(home: &Path, tool: &str, config: &crate::session::Config) -> Result<PathBuf> {
+        let id = "00000000000000aa";
+        let roots = sandbox_content_roots(tool, None, &config.session, home, id)?;
+        let app = crate::session::get_app_dir()?;
+        let selection = ContainerAgentSelection::new(tool, None);
+        ensure_fresh_content(&app, home, id, selection, &roots, config, home)?;
+        Ok(roots[0].path.clone())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_path_two_roles_seed_differently_is_refused_before_any_copy() {
+        const ANTIGRAVITY: &str = ".gemini/antigravity-cli";
+        let claude = |lists: &str| ("claude", ".claude", format!("{lists}\n{NO_REWRITE}"));
+        let rewrite = |file: &str| {
+            let lists =
+                format!("rewrite_home_paths = {{ files = [\"{file}\"], keys = [\"p\"] }}\n");
+            ("antigravity", ANTIGRAVITY, lists)
+        };
+        let plugins = "copy_dirs = [\"plugins\"]\n";
+        let (tool, dir, rewritten) = rewrite("plugins/known.json");
+        for ((tool, dir, lists), other, path) in [
+            // preserve_files, copy_dirs, a file inside a copied directory
+            (
+                claude("copy_files = [\"settings.json\"]\npreserve_files = [\"settings.json\"]"),
+                "antigravity",
+                "settings.json",
+            ),
+            (
+                claude("copy_dirs = [\"hooks.json\"]"),
+                "antigravity",
+                "hooks.json",
+            ),
+            (
+                claude("copy_files = [\"plugins/a.json\"]"),
+                "antigravity",
+                "plugins/a.json",
+            ),
+            // rewrite_home_paths inside a directory the other role copies
+            (
+                (tool, dir, format!("{plugins}{rewritten}")),
+                "antigravity",
+                "plugins/known.json",
+            ),
+            // private seeds, credential pairs, SQLite seeds, Hermes projections
+            (
+                claude("copy_files = [\"Antigravity-OAuth-Token\"]"),
+                "antigravity",
+                "Antigravity-OAuth-Token",
+            ),
+            (
+                claude("copy_files = [\"auth.v2.key\"]"),
+                "droid",
+                "auth.v2.key",
+            ),
+            (
+                claude("copy_files = [\"agent/agent.db\"]"),
+                "omp",
+                "agent/agent.db",
+            ),
+            (
+                claude("copy_files = [\"plugins/a.json\"]"),
+                "hermes",
+                "plugins/a.json",
+            ),
+            (claude("copy_dirs = [\"skills\"]"), "hermes", "skills"),
+            // the shared credential and home seeds
+            (
+                rewrite(".credentials.json"),
+                "antigravity",
+                ".credentials.json",
+            ),
+            (rewrite(".claude.json"), "antigravity", ".claude.json"),
+            // a file only the configuration names
+            (
+                claude("copy_files = [\"CLAUDE.md\"]\nfollow_imports_in = [\"CLAUDE.md\"]"),
+                "antigravity",
+                "antigravity-oauth-token",
+            ),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            take_over(tool, dir, &lists);
+            if tool == "antigravity" {
+                // Leaves Claude's rows agreeing with every other list.
+                let home_seed = "{ name = \".claude.json\", seed = \"claude_onboarding\" }";
+                let (tool, dir, lists) =
+                    claude(&format!("{plugins}home_seed_files = [{home_seed}]"));
+                take_over(tool, dir, &lists);
+            }
+            let files = [
+                ("CLAUDE.md", "@antigravity-oauth-token"),
+                ("antigravity-oauth-token", "secret"),
+            ];
+            let (host, mut config) = share(&home, other, &files);
+            let error = launch(&home, other, &config).expect_err(path);
+            let found = error.downcast_ref::<SeedConflict>();
+            let found = found.unwrap_or_else(|| panic!("{path}: {error:#}"));
+            assert_eq!(found.path, path, "{found}");
+            let message = found.to_string();
+            let root = host.file_name().unwrap().to_str().unwrap();
+            for part in ["claude (.claude)", other, root] {
+                assert!(message.contains(part), "{message}");
+            }
+            // Following the message's advice launches: no store or journal is in the way.
+            config.session.agent_config_dir.remove("claude");
+            launch(&home, other, &config).unwrap_or_else(|error| panic!("{path}: {error:#}"));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn agreeing_roles_share_a_root_until_a_refresh_would_overwrite_a_preserved_file() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let lists = "copy_files = [\"settings.json\"]\ncopy_dirs = [\"plugins\"]\n\
+             rewrite_home_paths = { files = [\"plugins/known.json\"], keys = [\"p\"] }\n";
+        take_over("claude", ".claude", lists);
+        take_over("antigravity", ".gemini/antigravity-cli", lists);
+        let known = format!(r#"{{"p":"{}/x"}}"#, home.display());
+        let files = [
+            ("settings.json", "v1"),
+            ("plugins/known.json", known.as_str()),
+            ("plugins/.in_use", "host"),
+        ];
+        let (host, config) = share(&home, "antigravity", &files);
+        let store = launch(&home, "antigravity", &config).unwrap();
+        let read = |name: &str| std::fs::read_to_string(store.join(name)).unwrap();
+        let refresh = |content: &str| {
+            std::fs::write(host.join("settings.json"), content).unwrap();
+            let id = store.file_name().unwrap().to_str().unwrap();
+            let fold = CredentialFold::SeedOnly;
+            refresh_agent_configs_for_instance(&config, id, "antigravity", None, fold, false);
+        };
+        assert_eq!(read("settings.json"), "v1");
+        assert_eq!(read("plugins/known.json"), r#"{"p":"/root/x"}"#);
+
+        // Antigravity's own copy also honours Claude's host process markers.
+        std::fs::remove_dir_all(store.join("plugins")).unwrap();
+        refresh("v2");
+        assert_eq!(read("settings.json"), "v2");
+        assert_eq!(read("plugins/known.json"), r#"{"p":"/root/x"}"#);
+        assert!(!store.join("plugins/.in_use").exists());
+
+        let preserved = format!("preserve_files = [\"settings.json\"]\n{lists}");
+        take_over("claude", ".claude", &preserved);
+        refresh("v3");
+        assert_eq!(read("settings.json"), "v2");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_rewrite_spelled_another_way_is_refused() {
+        for (directory, file) in [
+            ("plugins", "plugins/Known.json"),
+            ("Plugins", "plugins/known.json"),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let lists = |directory: &str, file: &str| {
+                format!(
+                    "copy_dirs = [\"{directory}\"]\n\
+                     rewrite_home_paths = {{ files = [\"{file}\"], keys = [\"p\"] }}\n"
+                )
+            };
+            take_over("claude", ".claude", &lists(directory, file));
+            let known = "plugins/known.json";
+            take_over(
+                "antigravity",
+                ".gemini/antigravity-cli",
+                &lists("plugins", known),
+            );
+            let (_, config) = share(&home, "antigravity", &[(known, "{}")]);
+            let error = launch(&home, "antigravity", &config).expect_err(file);
+            assert!(error.is::<SeedConflict>(), "{error:#}");
+        }
+    }
+
+    /// The conflict is two imports deep and only in the host's new files.
+    #[test]
+    #[serial_test::serial]
+    fn a_discovered_conflict_leaves_a_certified_store_untouched() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let lists = "copy_files = [\"settings.json\", \"CLAUDE.md\"]\n\
+             follow_imports_in = [\"CLAUDE.md\"]\n";
+        take_over("claude", ".claude", &format!("{lists}{NO_REWRITE}"));
+        let files = [("settings.json", "v1"), ("CLAUDE.md", "v1")];
+        let (host, config) = share(&home, "antigravity", &files);
+        let store = launch(&home, "claude", &config).unwrap();
+        std::fs::write(store.join("settings.json"), "local").unwrap();
+        for (name, content) in [
+            ("settings.json", "v2"),
+            ("CLAUDE.md", "@notes.md"),
+            ("notes.md", "@antigravity-oauth-token"),
+            ("antigravity-oauth-token", "secret"),
+        ] {
+            std::fs::write(host.join(name), content).unwrap();
+        }
+        let id = store.file_name().unwrap().to_str().unwrap();
+        let selection = ContainerAgentSelection::new("claude", None);
+        let error = check_sandbox_seeds(selection, &config.session, id, &home).unwrap_err();
+        assert!(error.is::<SeedConflict>(), "{error:#}");
+        let fold = CredentialFold::SeedOnly;
+        refresh_agent_configs_for_instance(&config, id, "claude", None, fold, false);
+        let read = |name: &str| std::fs::read_to_string(store.join(name)).unwrap();
+        assert_eq!([read("settings.json"), read("CLAUDE.md")], ["local", "v1"]);
+        assert!(!store.join("notes.md").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_import_only_the_stored_document_names_refuses_nothing() {
+        // Claude, which follows it, is certified already or added by the launch.
+        for (certified, added) in [("claude", "antigravity"), ("antigravity", "claude")] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let lists = "copy_files = [\"CLAUDE.md\"]\nfollow_imports_in = [\"CLAUDE.md\"]\n";
+            take_over("claude", ".claude", &format!("{lists}{NO_REWRITE}"));
+            let files = [
+                ("CLAUDE.md", "clean"),
+                ("antigravity-oauth-token", "secret"),
+            ];
+            let (_, both) = share(&home, "antigravity", &files);
+            let mut alone = both.clone();
+            alone.session.agent_config_dir.remove(added);
+            let store = launch(&home, certified, &alone).unwrap();
+            std::fs::write(store.join("CLAUDE.md"), "@antigravity-oauth-token").unwrap();
+            launch(&home, added, &both).unwrap_or_else(|error| panic!("{added}: {error:#}"));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_host_document_seeding_never_copies_refuses_nothing() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let settings = r#"{"extensions":["~/.omp/agent/ext"]}"#;
+        let files = [
+            ("agent/settings.json", settings),
+            ("agent/ext/a.json", "{}"),
+        ];
+        let (host, config) = share(&home, "omp", &files);
+        let row = |tool: &str| {
+            let mut rows = agent_config_mounts().iter();
+            rows.find(|row| row.tool_name == tool).unwrap().clone()
+        };
+        for copied in [true, false] {
+            let (mut omp, mut claude) = (row("omp"), row("claude"));
+            omp.copy_files.retain(|_| copied);
+            claude.copy_files = vec!["agent/ext/a.json".into()];
+            let roles = [omp.container_suffix.clone()];
+            let rows = vec![omp, claude];
+            let seeds = SeedRows {
+                host: host.clone(),
+                rows,
+            };
+            let store = home.join("absent");
+            let checked = check_configured_resources(
+                &seeds,
+                &roles,
+                &host,
+                &store,
+                &home,
+                &config.session,
+                &home,
+            );
+            assert_eq!(checked.is_err(), copied, "{checked:?}");
+        }
+    }
+
+    /// The check reads the document the refresh leaves, parsed or skipped.
+    #[test]
+    #[serial_test::serial]
+    fn the_document_a_refresh_leaves_decides_the_refusal() {
+        const STALE: &[u8] = b"@antigravity-oauth-token\n";
+        const CLEAN: &[u8] = b"clean";
+        let mut oversized = STALE.to_vec();
+        oversized.resize(4 * 1024 * 1024 + 1, b'a');
+        let undecodable = [STALE, b"\xff"].concat();
+        for (case, stored, host, preserved, refused) in [
+            ("oversized", Some(STALE), Some(&oversized[..]), false, false),
+            ("undecodable", Some(STALE), Some(&undecodable), false, false),
+            ("missing", Some(STALE), None, false, true),
+            ("replaced", Some(CLEAN), Some(STALE), false, true),
+            ("preserved stale", Some(STALE), Some(CLEAN), true, true),
+            ("preserved clean", Some(CLEAN), Some(STALE), true, false),
+            ("preserved absent", None, Some(STALE), true, true),
+            ("directory", None, Some(b"@notes"), false, false),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let files = [("antigravity-oauth-token", "secret"), ("notes/a", "")];
+            let (host_dir, config) = share(&home, "antigravity", &files);
+            let store = home.join("store");
+            std::fs::create_dir(&store).unwrap();
+            for (dir, content) in [(&store, stored), (&host_dir, host)] {
+                if let Some(content) = content {
+                    std::fs::write(dir.join("CLAUDE.md"), content).unwrap();
+                }
+            }
+            let row = |tool: &str| {
+                let mut rows = agent_config_mounts().iter();
+                rows.find(|row| row.tool_name == tool).unwrap().clone()
+            };
+            let (mut claude, mut other) = (row("claude"), row("antigravity"));
+            claude.follow_imports_in = vec!["CLAUDE.md".into()];
+            if preserved {
+                claude.preserve_files.push("CLAUDE.md".into());
+            }
+            other.copy_files.push("notes".into());
+            let roles = [claude.container_suffix.clone()];
+            let seeds = SeedRows {
+                host: host_dir.clone(),
+                rows: vec![claude, other],
+            };
+            let session = &config.session;
+            let checked = check_configured_resources(
+                &seeds, &roles, &host_dir, &store, &home, session, &home,
+            );
+            assert_eq!(checked.is_err(), refused, "{case}: {checked:?}");
+        }
+    }
+}

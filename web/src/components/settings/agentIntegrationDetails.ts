@@ -199,12 +199,13 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       ["kept once present", mount.preserve_files],
       ["imports followed in", mount.follow_imports_in],
       ["home files", mount.home_seed_files?.map((file) => file.name)],
+      ["home paths rewritten in", mount.rewrite_home_paths?.files],
     ];
     const parts = lists.flatMap(([label, names]) => (names?.length ? [`${label}: ${names.join(", ")}`] : []));
     details.push(
       `sandbox mount: copies ~/${mount.host_dir} into the sandbox at /root/${mount.container_dir}${
         parts.length ? ` (${parts.join("; ")})` : ""
-      }; new stores are also seeded from the bundled ${displayAgentText(agent.tool)} defaults`,
+      }`,
     );
   }
   const acp = agent.acp;

@@ -1983,7 +1983,24 @@ impl Instance {
     pub(super) fn execution_agent(&self) -> Result<&'static AgentDef<'static>> {
         let config =
             crate::session::config::profile_config::resolve_config(&self.effective_profile())?;
-        Self::execution_agent_for(&self.tool, &self.get_tool_command(), &config.session)
+        self.execution_agent_in(&self.get_tool_command(), &config.session)
+    }
+
+    /// [`Self::execution_agent_for`] this row's tool, reading the registry the
+    /// launch plan in force was resolved from.
+    pub(super) fn execution_agent_in(
+        &self,
+        command: &str,
+        config: &crate::session::config::SessionConfig,
+    ) -> Result<&'static AgentDef<'static>> {
+        Self::execution_agent_from(&self.tool, command, config, self.launch_registry())
+    }
+
+    /// The registry the launch plan in force was resolved from, else the live one.
+    pub(super) fn launch_registry(&self) -> std::sync::Arc<crate::plugin::PluginRegistry> {
+        self.launch_plan
+            .as_ref()
+            .map_or_else(crate::plugin::registry, |plan| plan.registry.clone())
     }
 
     pub(crate) fn execution_agent_for(
@@ -1991,6 +2008,28 @@ impl Instance {
         command: &str,
         config: &crate::session::config::SessionConfig,
     ) -> Result<&'static AgentDef<'static>> {
+        Self::execution_agent_from(tool, command, config, crate::plugin::registry())
+    }
+
+    fn execution_agent_from(
+        tool: &str,
+        command: &str,
+        config: &crate::session::config::SessionConfig,
+        registry: std::sync::Arc<crate::plugin::PluginRegistry>,
+    ) -> Result<&'static AgentDef<'static>> {
+        // Unlike the mount lookup, a profile override does not hide the
+        // declaration: an override naming its command still runs its wrapper.
+        let own_declaration = || {
+            crate::plugin::agent_integration::declared_agent(
+                registry,
+                tool,
+                config
+                    .custom_agents
+                    .iter()
+                    .filter(|(_, command)| !command.trim().is_empty())
+                    .map(|(name, _)| name.as_str()),
+            )
+        };
         if Self::contains_active_shell_syntax(command) {
             return Err(anyhow::anyhow!(
                 "managed conversation requires a direct native command or an explicitly declared wrapper"
@@ -2017,17 +2056,7 @@ impl Instance {
         // proved the command's direct invocation, so that command runs the
         // tool's retained native identity and needs no separate namespace.
         let own_declaration = (direct.is_none() && declared.is_none())
-            .then(|| {
-                crate::plugin::agent_integration::declared_agent(
-                    crate::plugin::registry(),
-                    tool,
-                    config
-                        .custom_agents
-                        .iter()
-                        .filter(|(_, command)| !command.trim().is_empty())
-                        .map(|(name, _)| name.as_str()),
-                )
-            })
+            .then(own_declaration)
             .flatten()
             .filter(|declared| declared.contribution().command.as_deref() == Some(command))
             .and_then(|_| crate::agents::native_definition(tool));
@@ -2133,51 +2162,29 @@ impl Instance {
             &self.effective_profile(),
             self.repo_config_path(),
         )?;
-        if crate::agents::get_agent(&self.tool).is_none()
-            && !config
-                .session
-                .agent_command_override
-                .get(&self.tool)
-                .is_some_and(|command| !command.trim().is_empty())
-        {
-            if let Some(declared) = crate::plugin::agent_integration::declared_agent(
-                crate::plugin::registry(),
-                &self.tool,
-                config
-                    .session
-                    .custom_agents
-                    .iter()
-                    .filter(|(_, command)| !command.trim().is_empty())
-                    .map(|(name, _)| name.as_str()),
-            )
-            .filter(|agent| {
-                self.command.is_empty()
-                    || agent.contribution().command.as_deref() == Some(self.command.as_str())
-            }) {
-                let identity = NativeAgent::Declared(declared.clone());
-                let selected = declared.contribution().command.as_deref();
-                let resolved = declared.with_definition(|agent| {
-                    anyhow::ensure!(
-                        !Self::contains_active_shell_syntax(&self.tool_command_from(selected))
-                            && self.launch_invokes_agent_directly_from(agent, selected),
-                        "managed conversation requires the declared direct executable"
-                    );
-                    self.resolve_native_execution_for(target, &config, agent, identity, selected)
-                });
-                // A declaration that records no store cannot answer a binding the
-                // bundled identity launched, so that launch keeps the recorded
-                // route; a store-backed declaration resolves it itself.
-                let records_a_store = matches!(
-                    &resolved,
-                    Some(Ok(execution)) if !execution.binding.stores.is_empty()
+        if let Some(declared) = self.declared_agent_in(&config.session) {
+            let identity = NativeAgent::Declared(declared.clone());
+            let selected = declared.contribution().command.as_deref();
+            let resolved = declared.with_definition(|agent| {
+                anyhow::ensure!(
+                    !Self::contains_active_shell_syntax(&self.tool_command_from(selected))
+                        && self.launch_invokes_agent_directly_from(agent, selected),
+                    "managed conversation requires the declared direct executable"
                 );
-                if records_a_store || !self.retains_bundled_execution(target) {
-                    return resolved.context("invalid agent declaration")?;
-                }
+                self.resolve_native_execution_for(target, &config, agent, identity, selected)
+            });
+            // A declaration that records no store cannot answer a binding the
+            // bundled identity launched, so that launch keeps the recorded
+            // route; a store-backed declaration resolves it itself.
+            let records_a_store = matches!(
+                &resolved,
+                Some(Ok(execution)) if !execution.binding.stores.is_empty()
+            );
+            if records_a_store || !self.retains_bundled_execution(target) {
+                return resolved.context("invalid agent declaration")?;
             }
         }
-        let agent =
-            Self::execution_agent_for(&self.tool, &self.get_tool_command(), &config.session)?;
+        let agent = self.execution_agent_in(&self.get_tool_command(), &config.session)?;
         self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent), None)
     }
 
@@ -2199,10 +2206,11 @@ impl Instance {
         {
             return Ok(None);
         }
-        let Some(declared) = crate::plugin::agent_integration::host_terminal_takeover(
-            crate::plugin::registry(),
+        let declared = crate::plugin::agent_integration::host_terminal_takeover(
+            self.launch_registry(),
             &self.tool,
-        ) else {
+        );
+        let Some(declared) = declared else {
             return Ok(None);
         };
         if self.prime_agent_requests_unmanaged_launch() {

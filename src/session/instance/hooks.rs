@@ -413,6 +413,8 @@ impl Instance {
         launch_generation: Option<u64>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<()> {
+        // A come-up outside this launch must not hand it a plan.
+        self.planned_launch = None;
         if self.tool == "omp" && !self.has_command_override() {
             reject_omp_secret_args(&crate::session::config::quote_model_value_in_args(
                 &self.extra_args,

@@ -44,7 +44,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile`'s `tool_presentations`, `use_agent_wording`, `sign_in` and `startup_error_hints` require API 74, and `acp.adapter.agent_cli` requires API 75, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile`'s `tool_presentations`, `use_agent_wording`, `sign_in` and `startup_error_hints` require API 74, `acp.adapter.agent_cli` requires API 75, `credential` and `sandbox_mounts` `rewrite_home_paths` require API 75, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -378,7 +378,7 @@ target = "extensions/session-id.js"
 
 ### Sandbox config mounts (API 55)
 
-`[[agent_integrations.sandbox_mounts]]` declares the agent config directories a sandbox seeds into its store. It requires `api_version >= 55`, a nonblank `command` and a host implementing it. Rows are honoured only when a reserved-namespace plugin takes over a bundled tool, and each row's `host_dir` and `container_dir` must equal a row of the bundled fallback. Omitting the table, or declaring it empty, inherits the fallback rows; a non-empty array replaces them. Credentials are not declarable: when any row lists a credential or home seed file name (such as `.credentials.json` or `.claude.json`, compared without regard to case) in `copy_files`, `copy_dirs` or `preserve_files`, the whole declaration is ignored and the fallback rows apply. The same holds when any row is not pinned to a fallback row. A path that is absolute, non-ASCII or has a `.` or `..` segment is a manifest error, not a fallback.
+`[[agent_integrations.sandbox_mounts]]` declares the agent config directories a sandbox seeds into its store. It requires `api_version >= 55`, a nonblank `command` and a host implementing it. Rows are honoured only when a reserved-namespace plugin takes over a bundled tool, and each row's `host_dir` and `container_dir` must equal a row of the bundled fallback. Omitting the table, or declaring it empty, inherits the fallback rows; a non-empty array replaces them. A row never copies a credential: when any row lists a credential or home seed file name (such as `.credentials.json` or `.claude.json`, compared without regard to case) in `copy_files`, `copy_dirs`, `preserve_files` or `rewrite_home_paths.files`, the whole declaration is ignored and the fallback rows apply. A mount that declares `credential` and lists that credential's file in `rewrite_home_paths.files` is a manifest error instead. The shared credential is declared on its own; see [Agent credentials](#agent-credentials-api-75). The same holds when any row is not pinned to a fallback row. A path that is absolute, non-ASCII or has a `.` or `..` segment is a manifest error, not a fallback. Consent lists the rows the launch applies, so it shows the fallback rows whenever the declared ones are omitted or ignored.
 
 ```toml
 [agent_integrations.launch.container_env]
@@ -397,14 +397,15 @@ home_seed_files = [{ name = ".claude.json", seed = "claude_onboarding" }]
 
 - `host_dir` is relative to the home directory and `container_dir` to `/root`; the latter is the row's unique key. Every path is relative, has no `.` or `..` segment, and is at most 256 bytes. At most 4 rows, and at most 32 entries per list.
 - `config_dir_env_var` is a `launch.container_env` key whose value is `/root/<container_dir>`.
-- `copy_files` refresh from the host each launch. `copy_dirs` seed only while individually absent in the store. `preserve_files` is a subset of `copy_files` that is not overwritten once present. `native_state` holds guarded globs relative to the mount, where `*` is the only wildcard. `host_process_markers` and `follow_imports_in` (files whose imports are followed, such as `CLAUDE.md`) are plain names. A `copy_files` entry must not equal or sit under a `copy_dirs` entry. Each `follow_imports_in` file must be in `copy_files` and not in `preserve_files`. Every directory and name in a row is ASCII, so no name can fold onto a credential file on a case-folding filesystem. `retains_native_resume = true` on any row keeps native resume for the agent.
+- Each launch refreshes `copy_files` from the host: the store's file is replaced with the host file's current content, rewritten as `rewrite_home_paths` says, so a change made to it inside the sandbox lasts until the next launch. `copy_dirs` seed only while individually absent in the store. `preserve_files` is a subset of `copy_files` that is kept once present in the store. `native_state` holds guarded globs relative to the mount, where `*` is the only wildcard. `host_process_markers` and `follow_imports_in` (files whose imports are followed, such as `CLAUDE.md`) are plain names. A `copy_files` entry must not equal or sit under a `copy_dirs` entry. Each `follow_imports_in` file must be in `copy_files` and not in `preserve_files`. Every directory and name in a row is ASCII, so no name can fold onto a credential file on a case-folding filesystem. `retains_native_resume = true` on any row keeps native resume for the agent.
 - `home_seed_files` names a host-owned seed, `claude_onboarding` (`.claude.json`) or `github_credential_gitconfig` (`.sandbox-gitconfig`). `name` must be that seed's file name; the plugin never supplies content.
+- `rewrite_home_paths = { files, keys }` (API 75) rewrites, while AoE copies each JSON file in `files` into the store, every string that is the direct value of a key in `keys`, anywhere in the file (strings inside an array or object under the key are not rewritten), that is the host home or a path under it, so it starts with `/root` instead (a sibling such as `/home/alice-other` is left alone). `files` are relative to the mount, at most 32, and never the credential file. A takeover row that omits it keeps the fallback row's. A source that is not UTF-8 JSON, or is over 1 MiB before or after the rewrite, is copied unchanged, as is the credential file. A source reached through a symlink is read and rewritten like any other, since only the copy changes: AoE never writes the host file. A file already in the store is never modified, so a plugin the container installs or updates is never touched: a file under `copy_dirs` is rewritten only when its directory is first seeded, and one in `copy_files` each time it is refreshed from the host. That first seed, including a new store's, uses the rows the session's launch selects, so a takeover that applies seeds with its own rewrite. A rewritten file gets the source file's mode, like any copied file.
+- When `session.agent_config_dir` points two agents at one directory, their rows must seed every path they share the same way. A launch is refused, naming both agents, the directory, the path and the difference, when one preserves a file the other refreshes, one copies a file or directory inside a directory the other copies whole, their `rewrite_home_paths` differ for a path the other copies, or one copies or rewrites a credential, home seed or other private file of the other. An import followed from `follow_imports_in` is held to the same rule. `native_state` and `host_process_markers` are not compared: every agent sharing the directory honours the entries of all of them.
 - When the fallback seeds a private credential, a takeover can only narrow its `copy_files`, `copy_dirs`, `follow_imports_in` and `native_state` lists. AoE still seeds and preserves the credential itself.
 
 Current limits of a takeover's rows, which core does not yet apply:
 
 - `retains_native_resume` is ignored. The resume check reads only the bundled fallback's rows.
-- The first fill of a new store uses the fallback's copy lists. An explicit array replaces the lists for later refreshes, but cannot leave a fallback file out of a new store's first fill.
 - Imports named in `follow_imports_in` are followed from the sandbox store copy, so a file the sandbox wrote survives while the host file is absent, as for the bundled agents.
 
 The install and update consent prompt lists each row a launch applies: its source, its destination and the files copied.
@@ -427,6 +428,45 @@ pin_per_conversation = true
 - `pin_per_conversation` (default `true`) must be `true`: a recorded conversation keeps its store when configuration later moves it.
 
 A host launch takes the store the conversation recorded, else `session.agent_config_dir`, else the ambient `config_dir_env`, else `<home>/<default_dir>`. The launch exports `config_dir_env` unless the store is the default one, left implicit, and `export_default` is off. A sandboxed launch always exports its isolated store.
+
+### Agent credentials (API 75)
+
+`[agent_integrations.credential]` declares the rotating credential every sandbox of the agent shares through one file, which the host seeds from the freshest copy and the optional sandbox login fills. It requires `api_version >= 75` and is read only through JSON pointers, so the host runs no plugin code on it.
+
+```toml
+[agent_integrations.credential]
+mount = ".claude"
+file = ".credentials.json"
+expires_at_pointer = "/claudeAiOauth/expiresAt"
+expires_at_unit = "ms"
+required_nonblank_any = ["/claudeAiOauth/accessToken", "/claudeAiOauth/refreshToken"]
+merge_pointer = "/claudeAiOauth"
+refresh_expires_at_pointer = "/claudeAiOauth/refreshTokenExpiresAt"
+max_days = 400
+other_auth_env = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+]
+keychain = { service = "Claude Code-credentials" }
+
+[agent_integrations.credential.login]
+argv = ["claude", "auth", "login"]
+home_seed = "claude_onboarding"
+output_parser = "claude"
+```
+
+- `mount` is the `container_dir` of a declared `sandbox_mounts` row, and `file` a plain ASCII name in it.
+- Pointers follow RFC 6901 (`~0` is `~`, `~1` is `/`); a malformed one is a manifest error. `merge_pointer` names a non-empty subtree, and `expires_at_pointer`, every `required_nonblank_any` entry and `refresh_expires_at_pointer` lie strictly under it. At most 8 `required_nonblank_any` entries, 256 bytes per pointer.
+- A file holds a credential when one `required_nonblank_any` pointer is a string that is not blank after trimming, and `expires_at_pointer` is an unsigned JSON integer in `expires_at_unit` (`s` or `ms`; a string or a fraction is no expiry) no later than now plus `max_days` (1 to 400). An expiry already past still counts, since its refresh token renews it. The host file and the Keychain entry only seed a shared file that holds no credential; a fresher copy left in a sandbox chain's store replaces one that does, and when the shared credential is `separate_login` nothing is read from the host. Whichever copy wins, only the subtree at `merge_pointer` replaces the shared file's; the rest of the file is kept. A shared file that is not a JSON object, or a path a non-object blocks, is replaced whole.
+- `other_auth_env` lists variables that put a launch on another auth route: a launch whose environment sets any of them to a non-empty value, `"0"` included, is not held for the sandbox login.
+- `keychain.service` (macOS) is the generic password item read for the host copy.
+- `login` runs `argv` with no shell in a helper container, `argv[0]` being the integration's `command`. `home_seed` names a host-owned seed, and `output_parser` a host-owned reader of the client's output (`claude` only).
+
+Only the bundled fallback's declaration is honoured; a `credential` for a tool without one never is. A reserved-namespace takeover inherits it by omitting `credential`, or restates it field for field; any difference ignores the takeover's `sandbox_mounts` and logs the differing field. Since `login.argv[0]` must be the integration's `command`, a takeover with another command can only omit `credential`. A plugin therefore cannot point the Keychain read at another item, rename the shared file, widen `max_days` or swap the login command. The shared file is writable from every sandbox, so the host treats its content as hostile: reads are capped at 1 MiB, a shared file over that cap is left as it is (delete it to log in again, and note that a host or Keychain credential over the cap is never seeded; a launch that needs it while the store's own copy is also over the cap is refused, see [the sandbox guide](guides/sandbox.md)), writes keep mode `0600` and never follow a link, and `max_days` keeps a planted far-future expiry from outranking every later login. Keychain output, tokens and pointer values never reach a log or an error.
 
 ### Report and reply files
 

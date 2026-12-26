@@ -398,16 +398,18 @@ impl Instance {
         &self,
         store: &dyn SessionStore,
         container: &DockerContainer,
+        planned: &container_config::LaunchDeclaration,
     ) -> Result<bool> {
         if container.is_running()? {
             return Ok(false);
         }
         store
-            .migrate_sandbox_store(&self.id, container.runtime())
+            .migrate_sandbox_store(&self.id, container.runtime(), Some(planned))
             .map_err(|error| {
                 if error.is::<crate::session::NativeStoreUnavailable>()
                     || error.is::<LifecycleReservationError>()
                     || error.is::<crate::migrations::SandboxMigrationError>()
+                    || error.is::<container_config::SeedConflict>()
                 {
                     error
                 } else {
@@ -457,8 +459,8 @@ impl Instance {
         &mut self,
         container: &containers::DockerContainer,
         config: &crate::containers::ContainerConfig,
-        command: &str,
         session_config: &crate::session::config::SessionConfig,
+        declaration: &container_config::LaunchDeclaration,
     ) -> Result<()> {
         self.identity_publisher_launched = self.identity_publisher_launched_from(
             config.identity_publisher_installed,
@@ -475,8 +477,7 @@ impl Instance {
         }
         self.reconcile_container_workdir(container);
         container_config::ensure_folder_trust_config_for_active_agent(
-            &self.tool,
-            Some(command),
+            container_config::ContainerAgentSelection::for_launch(declaration),
             session_config,
             &self.id,
             &self.container_workdir(),
@@ -513,6 +514,26 @@ impl Instance {
     }
 
     fn ensure_container_guarded(
+        &mut self,
+        store: &dyn SessionStore,
+        cancel: &tokio_util::sync::CancellationToken,
+        launch_generation: Option<u64>,
+        run_hook: impl BeforeStartHook,
+        acp_workspace_guard: bool,
+    ) -> Result<(containers::DockerContainer, bool)> {
+        let outer = self.launch_plan.clone();
+        let result = self.ensure_planned_container(
+            store,
+            cancel,
+            launch_generation,
+            run_hook,
+            acp_workspace_guard,
+        );
+        self.launch_plan = outer;
+        result
+    }
+
+    fn ensure_planned_container(
         &mut self,
         store: &dyn SessionStore,
         cancel: &tokio_util::sync::CancellationToken,
@@ -555,16 +576,90 @@ impl Instance {
             self.ensure_before_start_env(true, &launch_config, &mut run_hook)?;
             self.before_start_minted_for_launch = true;
         }
+        // Pulls only a missing image, aborting when the start is cancelled. A create
+        // that asks for the latest image force-pulls earlier, before its hooks.
+        let ensure_image = || -> Result<String> {
+            checkpoint()?;
+            let runtime =
+                containers::ContainerRuntime::from(global_config.sandbox.container_runtime);
+            let automatic = launch_config.sandbox().picks_automatic_image(&image);
+            let used = runtime.ensure_image(&image, automatic, cancel)?;
+            checkpoint()?;
+            Ok(used)
+        };
+        // Decide what moves on the disk row. A failed reload still permits reuse.
+        let present = container.exists()?;
+        let reloaded = if present {
+            self.try_reconcile_from_store(store)
+        } else {
+            Ok(true)
+        };
+        // One registry snapshot for the whole come-up: the store move below
+        // seeds a first copy from it, and the launch runs the plan it gives.
+        let plan = super::LaunchPlan::for_instance(self);
+        let _pin = crate::plugin::pin_registry(plan.registry.clone());
+        let mut ready_image = None;
         // Migration takes the transition lock exclusively, before the shared guard below.
         if self.sandbox_store_move_pending() {
-            // The move may reap a stopped container, so refuse a conflicting mount first.
-            if acp_workspace_guard && container.exists()? && !container.is_running()? {
-                self.ensure_planned_mount_is_project(&launch_config)?;
+            let running = present && container.is_running()?;
+            let wrong_tool = present
+                && container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false);
+            let mut moves = !running || wrong_tool;
+            if present && moves {
+                reloaded.context("cannot confirm the session before moving its sandbox store")?;
+                if self.terminal_destination_preflight && running {
+                    return Err(DestinationContainerDeferred.into());
+                }
+                if acp_workspace_guard {
+                    self.ensure_planned_mount_is_project(&launch_config)?;
+                }
+                self.check_planned_seeds(&plan.declaration, &profile_config.session)?;
+                // A switch to a tool without a store yet has nothing to move, so its
+                // container stays until the replacement is ready.
+                moves = !wrong_tool || self.store_must_move(&plan.declaration)?;
             }
-            if self.move_sandbox_store_in(store, &container)? {
+            if present && moves {
+                // The move removes the container: whatever can refuse without the
+                // moved store does so first.
+                self.ensure_before_start_env(true, &launch_config, &mut run_hook)?;
+                self.before_start_minted_for_launch =
+                    !profile_config.host_hooks.before_start.is_empty();
+                self.ensure_planned_agent(&plan)?;
+                self.container_config_pass(
+                    &launch_config,
+                    container_config::CredentialFold::Freshest,
+                    Some(&plan.declaration),
+                    container_config::ConfigPass::Check,
+                )?;
+                ready_image = Some(ensure_image()?);
+                if running {
+                    crate::migrations::ensure_sandbox_store_can_move(
+                        &self.id,
+                        store,
+                        container.runtime(),
+                        plan.declaration.tool(),
+                    )?;
+                }
+                // Also refuses a superseded launch.
+                let _launch_locks = launch_generation
+                    .map(|generation| {
+                        self.reacquire_launch_locks_after_hooks(store, generation, Ok(()))
+                    })
+                    .transpose()?;
+                self.ensure_planned_agent(&plan)?;
+                // Only stopped: the move removes it once nothing defers the move.
+                if container.is_running()?
+                    && container.agent_tool_matches(&self.container_agent_identity()?)?
+                        == Some(false)
+                {
+                    container.stop()?;
+                }
+            }
+            if moves && self.move_sandbox_store_in(store, &container, &plan.declaration)? {
                 self.reconcile_from_store(store)?;
             }
         }
+        let mut plan = plan;
         let mut launch_locks = launch_generation
             .map(|generation| self.reacquire_launch_locks_after_hooks(store, generation, Ok(())))
             .transpose()?;
@@ -574,16 +669,19 @@ impl Instance {
         // Decide on the disk row and a resolved profile: a stale in-memory copy
         // or a defaulted config would remove a valid container. A failed reload
         // still permits reuse, never removal.
+        let mut wrong_tool = false;
         if container.exists()? {
             let reloaded = self.try_reconcile_from_store(store);
-            if container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false) {
+            wrong_tool =
+                container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false);
+            if wrong_tool {
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;
                 tracing::info!(
                     target: "containers.runtime",
                     session = %self.id,
-                    "removing sandbox container built for another tool; it will be recreated"
+                    "sandbox container was built for another tool; it will be recreated"
                 );
                 if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
@@ -591,8 +689,6 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
-                checkpoint()?;
-                container.remove(true)?;
             } else if let Err(error) = reloaded {
                 tracing::warn!(
                     target: "session.store",
@@ -602,11 +698,27 @@ impl Instance {
                 );
             }
         }
-        // After every reload above, which may have replaced the tool.
-        let command = self.get_tool_command().into_owned();
+        // A reload above may have replaced the tool; it is planned from the
+        // same snapshot. Every step below runs this one value; a later reload
+        // applies to the next launch.
+        if !plan.plans(self) {
+            plan = super::LaunchPlan::for_instance(self);
+        }
+        self.planned_launch = Some(plan.clone());
+        self.launch_plan = Some(plan.clone());
+        let planned = plan;
+        let declaration = planned.declaration.clone();
+        let selection = container_config::ContainerAgentSelection::for_launch(&declaration);
+        let command = selection.command.unwrap_or_default();
+        // Before admission, which may already add an agent's files to the store.
+        self.check_planned_seeds(&declaration, &profile_config.session)?;
         // Fence native content around runtime effects, not reentrant hooks.
-        let mut content_admission =
-            Some(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(self)?);
+        let mut content_admission = Some(
+            crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(
+                self,
+                Some(&declaration),
+            )?,
+        );
         // Every lock is given up around the hook and taken back once the slot is free, after
         // the caller's own locks (which `run_hook` restores first): launch locks, content
         // admission, transition lock.
@@ -646,10 +758,12 @@ impl Instance {
                 if *failed {
                     return Ok(());
                 }
+                instance.ensure_planned_agent(&planned)?;
                 checkpoint()?;
                 **admission = Some(
-                    crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(
+                    crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(
                         instance,
+                        Some(&declaration),
                     )?,
                 );
                 **transition = instance.container_transition_lock()?;
@@ -657,7 +771,7 @@ impl Instance {
             },
         );
 
-        if container.is_running()? {
+        if !wrong_tool && container.is_running()? {
             if acp_workspace_guard {
                 self.ensure_container_mounts_project(&container)?;
             }
@@ -678,7 +792,7 @@ impl Instance {
                 return Ok((container, false));
             }
             // Still rotating the copy in its store.
-            if self.predates_shared_credential(&container, &command, &profile_config.session)? {
+            if self.predates_shared_credential(&container, command, &profile_config.session)? {
                 anyhow::bail!(
                     "running sandbox {} predates the shared credential file; stop it, then relaunch to rebuild it",
                     self.id
@@ -687,19 +801,24 @@ impl Instance {
             // Not a come-up: the credential file stays with the containers'
             // own rotation, and is only seeded when it holds none.
             let fold = container_config::CredentialFold::SeedOnly;
-            container_config::refresh_agent_configs_for_instance(
+            container_config::refresh_agent_configs_with(
                 profile_config,
                 &self.id,
-                &self.tool,
-                Some(command.as_str()),
+                selection,
                 fold,
                 (
                     global_config.skills.auto_propagate,
                     Path::new(&self.container_workdir()),
                 ),
             );
-            let config = self.build_container_config_with(&launch_config, fold)?;
-            self.finish_container_reuse(&container, &config, &command, &profile_config.session)?;
+            let config =
+                self.build_container_config_with(&launch_config, fold, Some(&declaration))?;
+            self.finish_container_reuse(
+                &container,
+                &config,
+                &profile_config.session,
+                &declaration,
+            )?;
             return Ok((container, false));
         }
 
@@ -710,82 +829,78 @@ impl Instance {
             );
         }
 
-        let mut recreate = false;
+        // The image of a container removed below, which goes only once nothing but
+        // its replacement's create is left to refuse.
+        let mut replacement = None;
         if container.exists()? {
-            if container.sandbox_store_generation_matches()? == Some(false) {
-                if acp_workspace_guard {
-                    self.ensure_planned_mount_is_project(&launch_config)?;
-                }
-                checkpoint()?;
-                container.remove(false)?;
-            } else {
-                // Restart of a stopped container is a come-up: refresh so a
-                // short-lived token is re-minted.
-                self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
-                container_config::refresh_agent_configs_for_instance(
+            let obsolete =
+                wrong_tool || container.sandbox_store_generation_matches()? == Some(false);
+            // Restart of a stopped container is a come-up: refresh so a
+            // short-lived token is re-minted.
+            self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+            if !obsolete {
+                container_config::refresh_agent_configs_with(
                     profile_config,
                     &self.id,
-                    &self.tool,
-                    Some(command.as_str()),
+                    selection,
                     container_config::CredentialFold::Freshest,
                     (
                         global_config.skills.auto_propagate,
                         Path::new(&self.container_workdir()),
                     ),
                 );
-                let config = self.build_container_config(&launch_config)?;
-                // Built before its agent shared a credential file, so it
-                // mounts only the store, whose copy the come-up no longer
-                // refreshes.
-                recreate = container.shared_credential_mounts_match(&config)? == Some(false);
-                if recreate {
-                    if acp_workspace_guard {
-                        self.ensure_config_mounts_project(&config)?;
-                    }
-                    checkpoint()?;
-                    container.remove(false)?;
-                } else {
-                    if acp_workspace_guard {
-                        self.ensure_container_mounts_project(&container)?;
-                    }
-                    container_config::place_shadowed_credential_mountpoints(&config);
-                    checkpoint()?;
-                    // Revoke before the start: its mounts are the old ones, and a
-                    // failed revocation must stop the reuse before anything runs.
-                    // The workdir comes from `docker inspect`, which needs no running
-                    // container.
-                    self.reconcile_container_workdir(&container);
-                    container_config::ensure_folder_trust_config_for_active_agent(
-                        &self.tool,
-                        Some(command.as_str()),
-                        &profile_config.session,
-                        &self.id,
-                        &self.container_workdir(),
-                        self.is_yolo_mode(),
-                    )?;
-                    container.start()?;
-                    self.finish_container_reuse(
-                        &container,
-                        &config,
-                        &command,
-                        &profile_config.session,
-                    )?;
-                    return Ok((container, false));
+            }
+            let config = self.build_container_config_with(
+                &launch_config,
+                container_config::CredentialFold::Freshest,
+                Some(&declaration),
+            )?;
+            // Built before its agent shared a credential file, so it
+            // mounts only the store, whose copy the come-up no longer
+            // refreshes.
+            if obsolete || container.shared_credential_mounts_match(&config)? == Some(false) {
+                if acp_workspace_guard {
+                    self.ensure_config_mounts_project(&config)?;
                 }
+                replacement = Some(ready_image.take().map_or_else(&ensure_image, Ok)?);
+                // Read again: the hook ran unlocked, and only a container of
+                // another tool may be running here.
+                let force = wrong_tool
+                    && container.agent_tool_matches(&self.container_agent_identity()?)?
+                        == Some(false);
+                checkpoint()?;
+                container.remove(force)?;
+            } else {
+                if acp_workspace_guard {
+                    self.ensure_container_mounts_project(&container)?;
+                }
+                container_config::place_shadowed_credential_mountpoints(&config);
+                checkpoint()?;
+                // Revoke before the start: its mounts are the old ones, and a
+                // failed revocation must stop the reuse before anything runs.
+                // The workdir comes from `docker inspect`, which needs no running
+                // container.
+                self.reconcile_container_workdir(&container);
+                container_config::ensure_folder_trust_config_for_active_agent(
+                    selection,
+                    &profile_config.session,
+                    &self.id,
+                    &self.container_workdir(),
+                    self.is_yolo_mode(),
+                )?;
+                container.start()?;
+                self.finish_container_reuse(
+                    &container,
+                    &config,
+                    &profile_config.session,
+                    &declaration,
+                )?;
+                return Ok((container, false));
             }
         }
 
-        // Pulls only a missing image, aborting when the start is cancelled. A create
-        // that asks for the latest image force-pulls earlier, before its hooks.
-        checkpoint()?;
-        let used_image =
-            containers::ContainerRuntime::from(global_config.sandbox.container_runtime)
-                .ensure_image(
-                    &image,
-                    launch_config.sandbox().picks_automatic_image(&image),
-                    cancel,
-                )?;
-        checkpoint()?;
+        let recreate = replacement.is_some();
+        let used_image = replacement.or(ready_image).map_or_else(ensure_image, Ok)?;
         // The automatic image may have fallen back to its minor tag; record
         // what the container actually runs.
         let container = if used_image == image {
@@ -803,7 +918,7 @@ impl Instance {
 
         // Mint before building the container config so the docker-run env also
         // carries the values (leak-safe via the inherit path in run_create).
-        // A container just removed for its credential mount was minted above.
+        // A container just removed was minted for above.
         if !recreate {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
@@ -814,12 +929,15 @@ impl Instance {
         }
         // No earlier container is left to mount a trust record this launch cannot clear.
         container_config::discard_staged_declared_trust(
-            &self.tool,
-            Some(command.as_str()),
+            selection,
             &profile_config.session,
             &self.id,
         );
-        let mut config = self.build_container_config(&launch_config)?;
+        let mut config = self.build_container_config_with(
+            &launch_config,
+            container_config::CredentialFold::Freshest,
+            Some(&declaration),
+        )?;
         // The profile `spawn_prepared_launch` gives `scope_prefix_for`, so the
         // container lands in its session's slice.
         config.cgroup_parent =
@@ -1636,7 +1754,7 @@ impl Instance {
         &self,
         config: &crate::session::LaunchConfig,
     ) -> Result<crate::containers::ContainerConfig> {
-        self.build_container_config_with(config, container_config::CredentialFold::Freshest)
+        self.build_container_config_with(config, container_config::CredentialFold::Freshest, None)
     }
 
     #[cfg(test)]
@@ -1651,12 +1769,30 @@ impl Instance {
     }
 
     /// [`Self::build_container_config`] with `fold` deciding what the build
-    /// may put in the credential file the agent's sandboxes share.
+    /// may put in the credential file the agent's sandboxes share, mounting
+    /// from the launch's `declaration` when it has resolved one.
     fn build_container_config_with(
         &self,
         config: &crate::session::LaunchConfig,
         fold: container_config::CredentialFold,
+        declaration: Option<&container_config::LaunchDeclaration>,
     ) -> Result<crate::containers::ContainerConfig> {
+        self.container_config_pass(
+            config,
+            fold,
+            declaration,
+            container_config::ConfigPass::Build,
+        )?
+        .context("the sandbox config was only checked")
+    }
+
+    fn container_config_pass(
+        &self,
+        config: &crate::session::LaunchConfig,
+        fold: container_config::CredentialFold,
+        declaration: Option<&container_config::LaunchDeclaration>,
+        pass: container_config::ConfigPass,
+    ) -> Result<Option<crate::containers::ContainerConfig>> {
         self.ensure_container_hook_mount_source();
 
         let sandbox = self
@@ -1674,21 +1810,39 @@ impl Instance {
             None
         };
 
+        // The route the login gate judged this launch on, with the hook environment the
+        // container is built with.
+        let admission = self.launch_admission.as_ref();
+        let auth = self.launch_auth(
+            config,
+            &self.effective_profile(),
+            None,
+            admission.and_then(|admission| admission.agent.as_deref()),
+            admission.map_or(&[], |admission| &admission.request_env),
+            sandbox.before_start_env.clone(),
+        );
+        let command;
+        let selection = match declaration {
+            Some(declaration) => container_config::ContainerAgentSelection::for_launch(declaration),
+            None => {
+                command = self.get_tool_command();
+                container_config::ContainerAgentSelection::new(&self.tool, Some(&command))
+            }
+        };
         container_config::build_container_config(
             &self.project_path,
             sandbox,
-            container_config::ContainerAgentSelection::new(
-                &self.tool,
-                Some(&self.get_tool_command()),
-            )
-            .with_selected_agent(selected_agent.as_deref())
-            .with_credential_fold(fold),
+            selection
+                .with_selected_agent(selected_agent.as_deref())
+                .with_credential_fold(fold)
+                .with_launch_auth(&auth),
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },
             &self.id,
             self.workspace_info.as_ref(),
             config,
+            pass,
         )
     }
 
@@ -1755,6 +1909,47 @@ impl Instance {
             &launch_config.sandbox().extra_volumes,
         )?;
         Ok(Self::workspace_mount_source(&volumes, &working_dir))
+    }
+
+    /// A reload must not split a launch's plan.
+    fn ensure_planned_agent(&self, plan: &super::LaunchPlan) -> Result<()> {
+        anyhow::ensure!(
+            plan.plans(self),
+            "session {} changed its agent during launch; relaunch it",
+            self.id
+        );
+        Ok(())
+    }
+
+    /// Whether admission waits for a store move, rather than filling the store
+    /// `declaration` launches with.
+    fn store_must_move(&self, declaration: &container_config::LaunchDeclaration) -> Result<bool> {
+        use crate::migrations::{v033_isolate_sandbox_content, SandboxMigrationError};
+        match v033_isolate_sandbox_content::admit_fresh_instance_with(self, Some(declaration)) {
+            Ok(_) => Ok(false),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<SandboxMigrationError>(),
+                    Some(SandboxMigrationError::Deferred)
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn check_planned_seeds(
+        &self,
+        declaration: &container_config::LaunchDeclaration,
+        session_config: &crate::session::config::SessionConfig,
+    ) -> Result<()> {
+        container_config::check_sandbox_seeds(
+            container_config::ContainerAgentSelection::for_launch(declaration),
+            session_config,
+            &self.id,
+            Path::new(&self.container_workdir()),
+        )
     }
 
     fn ensure_planned_mount_is_project(
@@ -2372,6 +2567,98 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_tracked_start_runs_the_declaration_its_store_move_seeded() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _env = crate::session::test_support::EnvGuard::unset(&["DOCKER_CONTEXT"])
+            .and_set("DOCKER_HOST", "unix:///var/run/docker.sock");
+        crate::session::config::update_config(|config| {
+            config.systemd.enabled = false;
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })?;
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        let docker = bin.join("docker");
+        std::fs::write(
+            &docker,
+            "#!/bin/sh\ncase \"$*\" in\n'image inspect'*) exit 0;;\n\
+            *inspect*) echo 'Error: No such container' >&2; exit 1;;\n\
+            run\\ *|create\\ *|start\\ *) exit 1;;\nesac\nexit 0\n",
+        )?;
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755))?;
+        let _path = crate::session::test_support::path_prepended(&bin);
+        // At the current schema, so the come-up's store move runs.
+        let version = crate::migrations::current_schema_version().to_string();
+        std::fs::write(
+            crate::session::get_app_dir()?.join(".schema_version"),
+            version,
+        )?;
+        let host = dirs::home_dir().unwrap().join(".claude");
+        std::fs::create_dir_all(&host)?;
+        std::fs::write(host.join("settings.json"), "{}")?;
+        std::fs::write(host.join("CLAUDE.md"), "notes")?;
+        let manifest = "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+            api_version = 75\ncapabilities = [\"session.integration\"]\n[[agent_integrations]]\n\
+            tool = \"claude\"\ncommand = \"claude-x\"\nprovider_versions = [\">=0.1.0\"]\n\
+            [agent_integrations.launch]\n[[agent_integrations.sandbox_mounts]]\n\
+            host_dir = \".claude\"\ncontainer_dir = \".claude\"\ncopy_files = [\"settings.json\"]\n";
+        crate::session::test_support::install_agent_plugin("aoe.claude", manifest);
+        let updated = manifest
+            .replace("claude-x", "claude-y")
+            .replace("settings.json", "CLAUDE.md");
+        // A profile override before the move and a declaration update after it.
+        let store = crate::session::test_support::MoveHookStore {
+            storage: Storage::new_unwatched("default")?,
+            hook: Box::new(move |moved| {
+                if moved {
+                    crate::session::test_support::install_agent_plugin("aoe.claude", &updated);
+                } else {
+                    crate::session::config::update_config(|config| {
+                        let overrides = &mut config.session.agent_command_override;
+                        overrides.insert("claude".into(), "claude-z".into());
+                    })
+                    .unwrap();
+                }
+            }),
+        };
+        let project = root.path().join("project");
+        std::fs::create_dir(&project)?;
+        let mut instance = Instance::new("tracked", project.to_str().unwrap());
+        instance.tool = "claude".into();
+        instance.source_profile = store.storage.profile().into();
+        instance.sandbox_info = Some(super::super::test_helpers::test_sandbox("tracked", None));
+        store.storage.update(|rows, _| {
+            *rows = vec![instance.clone()];
+            Ok(())
+        })?;
+        assert!(instance.sandbox_store_move_pending());
+        let token = tokio_util::sync::CancellationToken::new();
+        let hook = |_: &mut Instance, _: &crate::session::LaunchConfig| Ok(());
+        assert!(instance
+            .ensure_container_with_hook_in(&store, &token, None, hook)
+            .is_err());
+        let seeded = crate::migrations::v033_isolate_sandbox_content::instance_roots(&instance)?
+            .remove(0)
+            .path;
+        assert!(seeded.join("settings.json").exists() && !seeded.join("CLAUDE.md").exists());
+        let plan = instance
+            .planned_launch
+            .take()
+            .context("the come-up planned")?;
+        assert!(plan.plans(&instance));
+        let planned = plan
+            .declaration
+            .agent()
+            .context("the plan declares claude")?;
+        assert_eq!(planned.contribution().command.as_deref(), Some("claude-x"));
+        Ok(())
+    }
+
     #[test]
     #[serial_test::serial]
     fn superseded_launch_never_brings_up_a_container() -> Result<()> {
@@ -2897,6 +3184,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
              if [ \"$1\" = rm ]; then touch '{removed}'; exit 0; fi\n\
+             if [ \"$1\" = image ]; then exit 0; fi\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then\n\
              if [ -e '{removed}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
              if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
@@ -3105,6 +3393,163 @@ mod tests {
                     .agent_tool,
                 instance.container_agent_identity().unwrap(),
                 "{tool}/{detect_as}"
+            );
+        }
+    }
+
+    /// A container due for replacement goes only once its replacement can be created.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_refused_launch_leaves_the_container_it_would_replace() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let path = |name: &str| temp.path().join(name);
+        for dir in ["bin", "project", "shared"] {
+            std::fs::create_dir(path(dir)).unwrap();
+        }
+        // A container labelled as the files say; creating one always fails.
+        let script = format!(
+            "#!/bin/sh\ncd '{}'\necho \"$*\" >> calls\n\
+             case \"$*\" in\n\
+             rm*) touch removed; exit 0;;\n\
+             stop*) echo false > running; exit 0;;\n\
+             image*|pull*) [ ! -e no-image ] || {{ echo 'permission denied' >&2; exit 1; }}; exit 0;;\n\
+             container\\ inspect*) if [ -e removed ]; then echo 'Error: No such container: c' >&2; exit 1; fi;;\n\
+             *) echo 'permission denied' >&2; exit 1;;\n\
+             esac\n\
+             case \"$*\" in\n\
+             *agent-tool*) cat tool;;\n\
+             *sandbox-store-generation*) cat generation;;\n\
+             *State.Running*) case \"$*\" in *\"$(cat peer)\"*) echo true;; *) cat running;; esac;;\n\
+             *) [ \"$#\" -ne 3 ] || echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]';;\n\
+             esac\n",
+            temp.path().display()
+        );
+        for binary in ["docker", "podman", "container"] {
+            let binary = path("bin").join(binary);
+            std::fs::write(&binary, &script).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _path = crate::session::test_support::path_prepended(&path("bin"));
+        // At the current schema, so a pending store moves.
+        std::fs::write(
+            crate::session::get_app_dir()
+                .unwrap()
+                .join(".schema_version"),
+            crate::migrations::current_schema_version().to_string(),
+        )
+        .unwrap();
+        let wrong_tool = ("codex", "2", "false");
+        for (case, (tool, generation, running), removed) in [
+            ("shared root", wrong_tool, false),
+            ("shared root", ("codex", "2", "true"), false),
+            ("pending shared root", ("claude", "2", "false"), false),
+            ("pending hook", ("claude", "2", "false"), false),
+            ("pending hook", ("codex", "2", "true"), false),
+            ("pending image", ("claude", "2", "false"), false),
+            ("pending environment", ("claude", "2", "false"), false),
+            ("pending", ("claude", "2", "false"), true),
+            // Nothing else stops it, so waiting for that would wedge the session.
+            ("pending", ("codex", "2", "true"), true),
+            ("legacy hook", ("codex", "1", "true"), false),
+            ("legacy", ("codex", "1", "true"), true),
+            // A running session sharing the store defers the move.
+            ("legacy peer", ("codex", "1", "true"), false),
+            ("hook", wrong_tool, false),
+            ("hook", ("claude", "1", "false"), false),
+            ("image", wrong_tool, false),
+            ("none", wrong_tool, true),
+            ("none", ("codex", "2", "true"), true),
+        ] {
+            for stale in ["calls", "removed", "no-image"] {
+                let _ = std::fs::remove_file(path(stale));
+            }
+            for (file, value) in [
+                ("tool", tool),
+                ("generation", generation),
+                ("running", running),
+            ] {
+                std::fs::write(path(file), value).unwrap();
+            }
+            if case.ends_with("image") {
+                std::fs::write(path("no-image"), "").unwrap();
+            }
+            crate::session::config::update_config(|config| {
+                let hook = if case.ends_with("hook") {
+                    "false"
+                } else {
+                    "true"
+                };
+                config.host_hooks.before_start = vec![hook.into()];
+                config.sandbox.environment = match case {
+                    "pending environment" => vec!["HOME=/elsewhere".into()],
+                    _ => Vec::new(),
+                };
+                config.session.agent_config_dir.clear();
+                if case.ends_with("shared root") {
+                    // Bundled Claude and Antigravity seed one root differently.
+                    for tool in ["claude", "antigravity"] {
+                        let dir = path("shared").to_str().unwrap().to_owned();
+                        config.session.agent_config_dir.insert(tool.into(), dir);
+                    }
+                }
+            })
+            .unwrap();
+            let mut instance = Instance::new(case, path("project").to_str().unwrap());
+            instance.sandbox_info = Some(super::test_helpers::test_sandbox("replaced", None));
+            instance.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;
+            if case.starts_with("legacy") {
+                instance.sandbox_store_generation = 0;
+            } else if case.starts_with("pending") {
+                let root = if case.ends_with("shared root") {
+                    "shared"
+                } else {
+                    ".claude"
+                };
+                let store = path(root).join("sandbox-v2").join(&instance.id);
+                std::fs::create_dir_all(store).unwrap();
+            }
+            assert!(instance.sandbox_store_move_pending());
+            let mut rows_on_disk = vec![instance.clone()];
+            let mut peer_name = "no-peer".to_owned();
+            if case.ends_with("peer") {
+                let mut peer = Instance::new("peer", path("project").to_str().unwrap());
+                peer.sandbox_info = instance.sandbox_info.clone();
+                peer.sandbox_store_generation = 0;
+                peer_name = DockerContainer::generate_name(&peer.id);
+                rows_on_disk.push(peer);
+            }
+            std::fs::write(path("peer"), peer_name).unwrap();
+            let storage = Storage::new_unwatched(&instance.effective_profile()).unwrap();
+            storage
+                .update(|rows, _| {
+                    *rows = rows_on_disk.clone();
+                    Ok(())
+                })
+                .unwrap();
+
+            let error = instance.get_container_for_instance().err().unwrap();
+
+            let calls = std::fs::read_to_string(path("calls")).unwrap();
+            let case = format!("{case} {tool} {generation} {running}: {error:#}\n{calls}");
+            assert_eq!(path("removed").exists(), removed, "{case}");
+            let created = calls.lines().any(|call| call.starts_with("run "));
+            assert_eq!(created, removed, "{case}");
+            let stopped = calls.lines().any(|call| call.starts_with("stop"));
+            assert!(removed || !stopped, "{case}");
+            assert_eq!(
+                error.is::<crate::migrations::SandboxMigrationError>(),
+                case.starts_with("legacy peer"),
+                "{case}"
+            );
+            let conflict = case.contains("shared root ");
+            assert_eq!(
+                error.is::<container_config::SeedConflict>(),
+                conflict,
+                "{case}"
             );
         }
     }
