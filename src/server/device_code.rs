@@ -85,8 +85,8 @@ pub(super) enum Collect {
     Ended,
 }
 
-/// The live codes, one for each session that made one: its new code replaces its last, unless that
-/// one has signed its device in.
+/// The live codes. A session has one: its new code replaces its last, unless that one has signed its
+/// device in. The local owner has one for each open TUI view, and each view closes its own.
 #[derive(Default)]
 pub(super) struct DeviceCodes {
     codes: Mutex<Vec<DeviceCode>>,
@@ -112,7 +112,9 @@ impl DeviceCodes {
         let id = super::generate_token();
         let mut codes = self.live(now);
         codes.retain(|code| {
-            code.owner.as_deref() != owner || matches!(code.stage, Stage::SignedIn { .. })
+            code.owner.is_none()
+                || code.owner.as_deref() != owner
+                || matches!(code.stage, Stage::SignedIn { .. })
         });
         codes.push(DeviceCode {
             id: id.clone(),
@@ -703,6 +705,19 @@ mod tests {
         let after = now + CODE_LIFETIME;
         assert!(!codes.allow(&new.id, OWNER, after));
         assert_eq!(codes.collect(&PHONE, after), Collect::Ended);
+    }
+
+    #[test]
+    fn a_code_of_one_terminal_view_leaves_the_code_of_another_alone() {
+        let now = Instant::now();
+        let codes = DeviceCodes::default();
+        let first = codes.start(None, now);
+        let second = codes.start(None, now);
+        codes.claim(&first.code, &PHONE, "", ip(), now).unwrap();
+        codes.start(None, now);
+        assert!(codes.allow(&first.id, None, now));
+        assert_eq!(codes.collect(&PHONE, now), Collect::Allowed);
+        assert!(codes.claim(&second.code, &OTHER, "", ip(), now).is_some());
     }
 
     struct Dashboard {
