@@ -25,12 +25,15 @@ test.describe("jump to latest with a mouse", () => {
     const mock = await mockAcpSession(page, {
       initialEvents: [agentMessageChunk(Array.from({ length: 60 }, (_, i) => `line ${i}`).join("\n\n")), stopped()],
     });
+    await page.clock.install();
     await openStructuredSession(page, mock);
     await waitForComposerConnected(page);
 
     const viewport = page.getByTestId("acp-viewport");
     const button = page.getByTestId("acp-jump-to-bottom");
     await waitForInitialPin(viewport, "line 59");
+    // The composer's focus timers after mounting run out first; they would hide a missing handover.
+    await page.clock.runFor(1_000);
     await expect(button).toBeHidden();
     await viewport.hover();
     await page.mouse.wheel(0, -600);
