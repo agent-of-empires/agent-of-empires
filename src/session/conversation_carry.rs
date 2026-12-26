@@ -591,15 +591,20 @@ impl ConversationCarry {
     pub fn run_for(&self, instance: &mut Instance) -> Result<bool> {
         let destination = instance.attested_carry_destination()?;
         // A spent fork parent must neither refuse the carry nor stand in for the child.
-        instance.drop_spent_fork_parent();
+        let unwritten_fork = instance.unwritten_fork_parent().is_some();
         let mut bindings = [
-            instance.agent_session_binding.clone(),
+            instance
+                .agent_session_binding
+                .clone()
+                .filter(|_| !unwritten_fork),
             instance.resume_binding.clone(),
         ];
         let relocated = relocate_known_bindings(&destination, &mut bindings)?;
         if relocated {
             let [agent, resume] = bindings;
-            instance.agent_session_binding = agent;
+            if !unwritten_fork {
+                instance.agent_session_binding = agent;
+            }
             instance.resume_binding = resume;
         } else if !bindings.iter().flatten().any(|binding| binding.is_known()) {
             if self.required && !self.session_ids.is_empty() {

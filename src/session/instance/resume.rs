@@ -928,7 +928,7 @@ impl Instance {
         )
     }
 
-    pub(crate) fn drop_spent_fork_parent(&mut self) {
+    fn drop_spent_fork_parent(&mut self) {
         if !matches!(self.resume_intent, ResumeIntent::Default) || self.resume_binding.is_none() {
             return;
         }
@@ -943,11 +943,12 @@ impl Instance {
         }
     }
 
-    pub(super) fn restore_unwritten_fork(&mut self) -> Result<()> {
+    /// Drops a spent fork parent, and returns a pending one whose child is absent.
+    pub(crate) fn unwritten_fork_parent(&mut self) -> Option<ConversationBinding> {
         self.drop_spent_fork_parent();
         let (ResumeIntent::Default, Some(parent)) = (&self.resume_intent, &self.resume_binding)
         else {
-            return Ok(());
+            return None;
         };
         let reported_unwritten = self.unwritten_pin.as_ref().is_some_and(|pin| {
             self.agent_session_id.as_ref() == Some(&pin.session_id)
@@ -956,22 +957,28 @@ impl Instance {
                     .as_ref()
                     .is_some_and(|active| active.launch_id == pin.launch_id)
         });
-        if !reported_unwritten && self.fork_child_on_disk() != Some(false) {
+        (reported_unwritten || self.fork_child_on_disk() == Some(false)).then(|| parent.clone())
+    }
+
+    pub(super) fn restore_unwritten_fork(&mut self) -> Result<()> {
+        let Some(parent) = self.unwritten_fork_parent() else {
             return Ok(());
-        }
-        let from = parent.session_id.clone();
+        };
+        let from = parent.session_id;
         if let Some(store) = parent
             .execution
             .as_ref()
             .filter(|execution| execution.agent == "claude" && execution.filesystem == "host")
             .and_then(|execution| execution.stores.first())
         {
-            anyhow::ensure!(
-                !crate::session::conversation_carry::claude_transcript_missing_from(store, &from),
-                "this fork was never written and its parent conversation {from} is missing from {}; launch refused without replacing it; restore the parent, or start fresh with aoe session set-session-id {} \"\"",
-                store.display(),
-                self.id
-            );
+            if crate::session::conversation_carry::claude_transcript_missing_from(store, &from) {
+                return Err(anyhow::anyhow!(
+                    "this fork was never written and its parent conversation {from} is missing from {}; launch refused without replacing it; restore the parent, or start fresh with aoe session set-session-id {} \"\"",
+                    store.display(),
+                    self.id
+                )
+                .context(ManagedResumeRefused(ManagedResumeCause::ForkParentMissing)));
+            }
         }
         self.resume_intent = ResumeIntent::Fork { from };
         Ok(())
