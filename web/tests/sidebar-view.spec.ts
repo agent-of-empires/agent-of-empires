@@ -234,4 +234,54 @@ test.describe("shared sidebar view (#5896)", () => {
     await page.getByTestId("sidebar-view-group-group").click();
     await expect(page.getByTestId("sidebar-group-header").filter({ hasText: "ops" })).toBeVisible({ timeout: 8_000 });
   });
+
+  test("List options stays inside the window at the narrowest sidebar (#7924)", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("aoe-sidebar-width", "200"));
+    await open(page);
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    const box = (await menu.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(8);
+    // Nothing beside the sidebar clips or covers it: the scroll box, the resize handle or the main pane.
+    const covered = await menu.evaluate((m, b) => {
+      const xs = Array.from({ length: Math.floor(b.width / 4) }, (_, i) => b.x + 2 + i * 4);
+      return xs.filter((x) => !m.contains(document.elementFromPoint(x, b.y + 8)));
+    }, box);
+    expect(covered).toEqual([]);
+  });
+
+  test("List options scrolls inside a window too short for it", async ({ page }) => {
+    await open(page);
+    await page.setViewportSize({ width: 1280, height: 360 });
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    const box = (await menu.boundingBox())!;
+    expect(box.y + box.height).toBeLessThanOrEqual(352);
+    expect(await menu.evaluate((m) => m.scrollHeight > m.clientHeight)).toBe(true);
+    await page.keyboard.press("End");
+    await expect(menu.locator(":focus")).toBeInViewport({ ratio: 1 });
+  });
+
+  test("List options closes with the sidebar it opened from", async ({ page }) => {
+    await open(page);
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    await expect(menu).toBeVisible();
+    await page.keyboard.press("ControlOrMeta+b");
+    await expect(page.locator(TOGGLE)).toBeHidden();
+    await expect(menu).toBeHidden();
+  });
+
+  test("List options follows its button down when a banner opens above", async ({ page }) => {
+    await page.route("**/api/boom", (r) => r.fulfill({ status: 500, json: {} }));
+    await open(page);
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    const before = (await page.locator(TOGGLE).boundingBox())!;
+    await page.evaluate(() => fetch("/api/boom").then(() => {}));
+    await expect(page.getByTestId("error-line")).toBeVisible();
+    await expect.poll(async () => (await page.locator(TOGGLE).boundingBox())!.y).toBeGreaterThan(before.y);
+    const trigger = (await page.locator(TOGGLE).boundingBox())!;
+    await expect.poll(async () => (await menu.boundingBox())!.y).toBe(trigger.y + trigger.height + 4);
+  });
 });

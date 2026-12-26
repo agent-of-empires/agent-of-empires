@@ -1,6 +1,8 @@
-import { useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { SlidersHorizontal } from "lucide-react";
 
+import { clampMenuPosition } from "../../lib/menuPosition";
 import type { PluginSortSpec } from "../../lib/pluginUi";
 import {
   GROUP_BY_LABEL,
@@ -94,6 +96,40 @@ export function SidebarViewMenu({
   const reasonId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
+  // Portalled and fixed, so neither the sidebar's scroll box nor its stacking context cuts it off, and clamped to
+  // the window: 15rem can be wider than a narrow sidebar. Checked every frame while open, so it follows the trigger
+  // through a scroll, a resize or a banner above, and closes with the sidebar that hides it (Cmd/Ctrl+B). Its height
+  // stops at the window's bottom edge, so a long list scrolls inside it.
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    const anchor = anchorRef.current;
+    if (!open || !menu || !anchor) return;
+    let frame = 0;
+    const place = () => {
+      if (anchor.checkVisibility?.({ visibilityProperty: true }) === false) {
+        setOpen(false);
+        return;
+      }
+      const a = anchor.getBoundingClientRect();
+      const { width, height } = menu.getBoundingClientRect();
+      const { x } = clampMenuPosition({
+        x: a.right - width,
+        y: a.bottom,
+        menuWidth: width,
+        menuHeight: height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      });
+      const top = a.bottom + 4;
+      const maxHeight = Math.max(0, window.innerHeight - top - 8);
+      setPos((p) => (p?.left === x && p.top === top && p.maxHeight === maxHeight ? p : { left: x, top, maxHeight }));
+      frame = requestAnimationFrame(place);
+    };
+    place();
+    return () => cancelAnimationFrame(frame);
+  }, [open]);
   useOutsideDismiss(open, [triggerRef, menuRef], (e) => {
     setOpen(false);
     if (e.type === "keydown") triggerRef.current?.focus();
@@ -111,7 +147,7 @@ export function SidebarViewMenu({
     fn();
   };
   return (
-    <div className="relative">
+    <div ref={anchorRef} className="relative">
       <Tooltip text={name} multiline open={open ? false : undefined}>
         <button
           ref={triggerRef}
@@ -130,104 +166,110 @@ export function SidebarViewMenu({
           <SlidersHorizontal className="size-3.5" aria-hidden />
         </button>
       </Tooltip>
-      {open && (
-        <DropdownMenu
-          menuRef={menuRef}
-          initialFocus="checked"
-          label="List options"
-          describedBy={lockReason ? reasonId : undefined}
-          testId="sidebar-view-menu"
-          onKeyDown={(e) => {
-            // Tab leaves the menu rather than walking its options.
-            if (e.key === "Tab") {
-              e.preventDefault();
-              setOpen(false);
-              triggerRef.current?.focus();
-              return;
-            }
-            moveMenuFocus(e);
-          }}
-          className="absolute right-0 top-full mt-1 z-50 w-60 max-h-[calc(100vh-8rem)]"
-        >
-          {lockReason && (
-            <div
-              id={reasonId}
-              className="px-3 pt-1 pb-1.5 text-[12px] md:text-meta text-text-muted"
-              data-testid="sidebar-view-lock-reason"
-            >
-              {lockReason}
-            </div>
-          )}
-          <MenuHeading decorative>Group by</MenuHeading>
-          <div role="group" aria-label="Group by">
-            {GROUPINGS.map((value) => (
-              <Option
-                key={value}
-                role="menuitemradio"
-                checked={value === groupBy}
-                testId={`sidebar-view-group-${value}`}
-                label={GROUP_BY_LABEL[value]}
-                disabledBy={lockReason ? reasonId : undefined}
-                onSelect={(k) => choose(k, () => value !== groupBy && onGroupByChange(value))}
-              />
-            ))}
-          </div>
-          {/* Under Group by, past a divider, so it does not read as a third grouping. */}
-          <MenuSeparator />
-          <MenuItem
-            role="menuitem"
-            tabIndex={-1}
-            testId="sidebar-view-new-group"
-            disabled={newGroupDisabled && !(newGroupLocked && lockReason)}
-            disabledBy={newGroupLocked && lockReason ? reasonId : undefined}
-            // From the keyboard the trigger takes focus first, so the dialog hands it back there on close.
-            onClick={(e) => choose(e.detail === 0, onNewGroup)}
+      {open &&
+        createPortal(
+          <DropdownMenu
+            menuRef={menuRef}
+            initialFocus="checked"
+            label="List options"
+            describedBy={lockReason ? reasonId : undefined}
+            testId="sidebar-view-menu"
+            onKeyDown={(e) => {
+              // Tab leaves the menu rather than walking its options.
+              if (e.key === "Tab") {
+                e.preventDefault();
+                setOpen(false);
+                triggerRef.current?.focus();
+                return;
+              }
+              moveMenuFocus(e);
+            }}
+            className="fixed z-50 w-60"
+            style={pos ?? undefined}
           >
-            + New group…
-          </MenuItem>
-          <MenuSeparator />
-          <MenuHeading decorative>Sort by</MenuHeading>
-          <div role="group" aria-label="Sort by">
-            {SORTS.map((value) => (
-              <Option
-                key={value}
-                role="menuitemradio"
-                checked={!activePlugin && value === sort}
-                testId={`sidebar-view-sort-${value}`}
-                label={SORT_LABEL[value]}
-                hint={value === "custom" ? "drag to reorder" : undefined}
-                // Picking the shared sort back only drops this browser's plugin sort, which writes nothing.
-                disabledBy={lockReason && !(activePlugin && value === sort) ? reasonId : undefined}
-                onSelect={(k) => choose(k, () => (activePlugin || value !== sort) && onSortChange(value))}
-              />
-            ))}
-            {pluginSorts.map((spec) => {
-              const checked = activePlugin?.pluginId === spec.pluginId && activePlugin.entryId === spec.entryId;
-              return (
+            {lockReason && (
+              <div
+                id={reasonId}
+                className="px-3 pt-1 pb-1.5 text-[12px] md:text-meta text-text-muted"
+                data-testid="sidebar-view-lock-reason"
+              >
+                {lockReason}
+              </div>
+            )}
+            <MenuHeading decorative>Group by</MenuHeading>
+            <div role="group" aria-label="Group by">
+              {GROUPINGS.map((value) => (
                 <Option
-                  key={`${spec.pluginId}:${spec.entryId}`}
+                  key={value}
                   role="menuitemradio"
-                  checked={checked}
-                  testId={`sidebar-sort-option-plugin-${spec.entryId}`}
-                  label={spec.label}
-                  hint="this browser"
-                  onSelect={(k) =>
-                    choose(k, () => !checked && onPluginSortChange({ pluginId: spec.pluginId, entryId: spec.entryId }))
-                  }
+                  checked={value === groupBy}
+                  testId={`sidebar-view-group-${value}`}
+                  label={GROUP_BY_LABEL[value]}
+                  disabledBy={lockReason ? reasonId : undefined}
+                  onSelect={(k) => choose(k, () => value !== groupBy && onGroupByChange(value))}
                 />
-              );
-            })}
-          </div>
-          <MenuSeparator />
-          <Option
-            role="menuitemcheckbox"
-            checked={filterOpen}
-            testId="sidebar-filter-toggle"
-            label="Show filter bar"
-            onSelect={(k) => choose(k, onToggleFilter)}
-          />
-        </DropdownMenu>
-      )}
+              ))}
+            </div>
+            {/* Under Group by, past a divider, so it does not read as a third grouping. */}
+            <MenuSeparator />
+            <MenuItem
+              role="menuitem"
+              tabIndex={-1}
+              testId="sidebar-view-new-group"
+              disabled={newGroupDisabled && !(newGroupLocked && lockReason)}
+              disabledBy={newGroupLocked && lockReason ? reasonId : undefined}
+              // From the keyboard the trigger takes focus first, so the dialog hands it back there on close.
+              onClick={(e) => choose(e.detail === 0, onNewGroup)}
+            >
+              + New group…
+            </MenuItem>
+            <MenuSeparator />
+            <MenuHeading decorative>Sort by</MenuHeading>
+            <div role="group" aria-label="Sort by">
+              {SORTS.map((value) => (
+                <Option
+                  key={value}
+                  role="menuitemradio"
+                  checked={!activePlugin && value === sort}
+                  testId={`sidebar-view-sort-${value}`}
+                  label={SORT_LABEL[value]}
+                  hint={value === "custom" ? "drag to reorder" : undefined}
+                  // Picking the shared sort back only drops this browser's plugin sort, which writes nothing.
+                  disabledBy={lockReason && !(activePlugin && value === sort) ? reasonId : undefined}
+                  onSelect={(k) => choose(k, () => (activePlugin || value !== sort) && onSortChange(value))}
+                />
+              ))}
+              {pluginSorts.map((spec) => {
+                const checked = activePlugin?.pluginId === spec.pluginId && activePlugin.entryId === spec.entryId;
+                return (
+                  <Option
+                    key={`${spec.pluginId}:${spec.entryId}`}
+                    role="menuitemradio"
+                    checked={checked}
+                    testId={`sidebar-sort-option-plugin-${spec.entryId}`}
+                    label={spec.label}
+                    hint="this browser"
+                    onSelect={(k) =>
+                      choose(
+                        k,
+                        () => !checked && onPluginSortChange({ pluginId: spec.pluginId, entryId: spec.entryId }),
+                      )
+                    }
+                  />
+                );
+              })}
+            </div>
+            <MenuSeparator />
+            <Option
+              role="menuitemcheckbox"
+              checked={filterOpen}
+              testId="sidebar-filter-toggle"
+              label="Show filter bar"
+              onSelect={(k) => choose(k, onToggleFilter)}
+            />
+          </DropdownMenu>,
+          document.body,
+        )}
     </div>
   );
 }
