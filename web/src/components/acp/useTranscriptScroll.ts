@@ -269,7 +269,8 @@ export function useTranscriptScroll({
     }
 
     const saveScroll = () => {
-      saveScrollState(sessionId, { stuck: wasAtBottomRef.current, top: lastScrollTopRef.current });
+      const top = vp.clientHeight === 0 ? lastScrollTopRef.current : vp.scrollTop;
+      saveScrollState(sessionId, { stuck: wasAtBottomRef.current, top });
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") saveScroll();
@@ -289,7 +290,10 @@ export function useTranscriptScroll({
     // read position. Otherwise it grew at the bottom: follow if pinned.
     const contentRo = new ResizeObserver(() => {
       // Hidden under an open file or a maximized dock, the viewport measures 0 and would read as pinned.
-      if (vp.clientHeight === 0) return;
+      if (vp.clientHeight === 0) {
+        pendingScrollAnchorRef.current = null;
+        return;
+      }
       // Keep pre-fold anchors across a clamp; streamed content may provide the missing scroll range later.
       const resample = () => {
         toolAnchorsRef.current = sampleToolAnchors(vp);

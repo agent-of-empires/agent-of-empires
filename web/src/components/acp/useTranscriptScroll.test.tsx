@@ -172,11 +172,13 @@ it("keeps the reader's place while an open file or a maximized dock hides the vi
   const view = render(harness(false));
   const viewport = view.getByTestId("viewport") as HTMLDivElement;
   const observer = contentObserver(view.getByTestId("content"));
-  act(() => viewport.dispatchEvent(new Event("scroll")));
-  act(() => {
-    viewport.scrollTop = reading.scrollTop;
-    viewport.dispatchEvent(new Event("scroll"));
-  });
+  // Leaving the bottom saves 600, so a saved 240 can only come from the `pagehide` below.
+  for (const top of [1100, 600, reading.scrollTop]) {
+    act(() => {
+      viewport.scrollTop = top;
+      viewport.dispatchEvent(new Event("scroll"));
+    });
+  }
 
   // Without layout everything measures 0; the browser gives the scroll position back with the layout.
   Object.assign(metrics, { clientHeight: 0, scrollHeight: 0, scrollTop: 0 });
