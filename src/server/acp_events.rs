@@ -2086,15 +2086,6 @@ async fn persist_assignment(
     from_replay: bool,
     behind: Option<(String, u64)>,
 ) -> Option<(String, crate::time::Timestamp)> {
-    if frame.worker_generation.is_some_and(|issued| {
-        state
-            .acp_supervisor
-            .current_lease(&frame.session_id)
-            .is_some_and(|lease| lease.epoch() != issued)
-    }) {
-        settle_queued_assignment(state, frame, from_replay).await;
-        return None;
-    }
     // What the row holds once they landed, as the flush then drops the entry.
     let (landed, left) = state
         .unstored_session_changes
@@ -5287,19 +5278,29 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_dropped_assignment_does_not_return_after_a_crash() {
-        for (queued, reassigned) in [(true, false), (true, true), (false, false)] {
+        for (observed, reassigned) in [
+            ("queued", false),
+            ("queued", true),
+            // After its worker was replaced, before and after the clear lands.
+            ("kept", false),
+            ("landed", false),
+        ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let (state, id, epoch) = refused_clear_behind_a_worker().await;
             let frame = assigned(&id, 1, "new", epoch);
-            if queued {
-                persist_assigned_observation(&state, &frame, "new".into(), false).await;
+            let observe = || persist_assigned_observation(&state, &frame, "new".into(), false);
+            if observed == "queued" {
+                observe().await;
             }
             let journal = std::fs::read(journal_path().unwrap()).unwrap();
             state.acp_supervisor.test_respawn_worker(&id).await;
+            if observed == "kept" {
+                observe().await;
+            }
             *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
             retry_unstored_session_changes(&state).await;
-            if !queued {
-                persist_assigned_observation(&state, &frame, "new".into(), false).await;
+            if observed == "landed" {
+                observe().await;
             }
             assert!(state.unstored_session_changes.lock().unwrap().is_empty());
             drop(state);
@@ -5316,7 +5317,7 @@ mod tests {
             retry_unstored_session_changes(&state).await;
             let disk = test_support::load_instances_from_disk_for_test("default");
             let expected = reassigned.then_some("next");
-            assert_eq!(disk[0].acp_session_id.as_deref(), expected, "{queued}");
+            assert_eq!(disk[0].acp_session_id.as_deref(), expected, "{observed}");
             assert!(!journal_path().unwrap().exists());
         }
     }
