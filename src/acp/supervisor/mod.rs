@@ -1076,8 +1076,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.claim_switch(session_id, false)
     }
 
-    /// An agent switch also refuses a session with another switch in progress:
-    /// it would read the row between that switch's save and its restore.
+    /// An agent switch is exclusive: no other switch runs beside it.
     pub fn begin_agent_switch_request(
         &self,
         session_id: &str,
@@ -1094,7 +1093,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         if lock_recover(&self.restart_requests).contains_key(session_id) {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
         }
-        if exclusive && requests.switches.contains_key(session_id) {
+        let taken = requests.agent_switches.contains(session_id)
+            || exclusive && requests.switches.contains_key(session_id);
+        if taken {
             return Err(SupervisorError::SwitchInProgress(session_id.to_string()));
         }
         *requests.switches.entry(session_id.to_string()).or_default() += 1;
@@ -1519,6 +1520,10 @@ mod tests {
         let claim = sup.begin_agent_switch_request("s").unwrap();
         assert!(matches!(
             reserve().await,
+            Err(SupervisorError::SwitchInProgress(_))
+        ));
+        assert!(matches!(
+            sup.begin_switch_request("s"),
             Err(SupervisorError::SwitchInProgress(_))
         ));
         drop(claim);
