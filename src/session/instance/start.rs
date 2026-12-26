@@ -2248,14 +2248,7 @@ preassign = true
         write_reserved_claude_transcript(&restarted, FORK_CHILD);
         let projects = directory.path().join(".claude/projects");
         let launched_in = std::fs::read_dir(&projects).unwrap().next().unwrap();
-        let moved_to = projects.join("after-cd");
-        std::fs::create_dir(&moved_to).unwrap();
-        let transcript = format!("{FORK_CHILD}.jsonl");
-        std::fs::rename(
-            launched_in.unwrap().path().join(&transcript),
-            moved_to.join(&transcript),
-        )
-        .unwrap();
+        std::fs::rename(launched_in.unwrap().path(), projects.join("after-cd")).unwrap();
         let (resumed, written) = launch_and_reload(&mut restarted);
         assert!(
             resumed.contains(&format!("--resume {FORK_CHILD}")) && !resumed.contains(FORK_PARENT),

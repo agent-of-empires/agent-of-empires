@@ -277,11 +277,14 @@ impl Instance {
                     .ok(),
                 }
                 .is_some_and(|store| {
-                    let cwd = execution.map_or(self.project_path.as_str().into(), |execution| {
-                        execution.inputs.cwd.to_string_lossy()
-                    });
+                    let cwd = match execution {
+                        Some(execution) => execution.inputs.cwd.clone(),
+                        None => crate::session::capture::canonicalize_or_raw(&self.project_path),
+                    };
                     crate::session::capture::claude_transcript_lookup_in_store(
-                        &store, &cwd, &stored,
+                        &store,
+                        &cwd.to_string_lossy(),
+                        &stored,
                     ) == Some(false)
                 });
             if absent || reported_unwritten {

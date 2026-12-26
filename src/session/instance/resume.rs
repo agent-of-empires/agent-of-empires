@@ -929,11 +929,17 @@ impl Instance {
         std::mem::take(&mut self.force_fresh_next_launch) && self.resume_intent.is_default()
     }
 
-    fn fork_child_on_disk(&self) -> Option<bool> {
-        let execution = self.agent_session_binding.as_ref()?.execution.as_ref()?;
+    fn transcript_on_disk(execution: &crate::session::ExecutionBinding, sid: &str) -> Option<bool> {
         crate::session::capture::claude_transcript_lookup_in_store(
             execution.stores.first()?,
             &execution.cwd.to_string_lossy(),
+            sid,
+        )
+    }
+
+    fn fork_child_on_disk(&self) -> Option<bool> {
+        Self::transcript_on_disk(
+            self.agent_session_binding.as_ref()?.execution.as_ref()?,
             self.agent_session_id.as_deref()?,
         )
     }
@@ -975,26 +981,16 @@ impl Instance {
             return Ok(false);
         };
         let from = parent.session_id;
-        let execution = parent
-            .execution
-            .as_ref()
-            .filter(|execution| execution.filesystem == "host");
-        if let Some((execution, store)) =
-            execution.and_then(|execution| Some((execution, execution.stores.first()?)))
-        {
-            if crate::session::capture::claude_transcript_lookup_in_store(
-                store,
-                &execution.cwd.to_string_lossy(),
-                &from,
-            ) == Some(false)
-            {
-                return Err(anyhow::anyhow!(
-                    "this fork has no conversation of its own and its parent conversation {from} is missing from {}; launch refused without replacing it; restore the parent, or start fresh with aoe session set-session-id {} \"\"",
-                    store.display(),
-                    self.id
-                )
-                .context(ManagedResumeRefused(ManagedResumeCause::ForkParentMissing)));
-            }
+        if let Some(execution) = parent.execution.as_ref().filter(|execution| {
+            execution.filesystem == "host"
+                && Self::transcript_on_disk(execution, &from) == Some(false)
+        }) {
+            return Err(anyhow::anyhow!(
+                "this fork has no conversation of its own and its parent conversation {from} is missing from {}; launch refused without replacing it; restore the parent, or start fresh with aoe session set-session-id {} \"\"",
+                execution.stores[0].display(),
+                self.id
+            )
+            .context(ManagedResumeRefused(ManagedResumeCause::ForkParentMissing)));
         }
         self.resume_intent = ResumeIntent::Fork { from };
         Ok(true)
