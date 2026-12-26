@@ -2115,3 +2115,17 @@ it.each([
   expect(await api.mintPluginPageTicket("/api/plugins/a/pages/b")).toBe(address);
   expect(lastCall().url).toBe("/api/plugins/a/pages/b/ticket");
 });
+
+it("takes an empty answer for a removed Speech connection, in Safari too", async () => {
+  const empty = new Response(null, { status: 204 });
+  // Safari's error for a body that is not JSON.
+  empty.json = () => Promise.reject(new DOMException("", "SyntaxError"));
+  fetchSpy.mockResolvedValueOnce(empty);
+  expect(await api.forgetSpeech()).toEqual({ ok: true });
+});
+
+it("keeps the code of a Speech refusal whose body breaks off", async () => {
+  const cut = new ReadableStream({ pull: (body) => body.error(new TypeError("network error")) });
+  fetchSpy.mockResolvedValueOnce(new Response(cut, { status: 409, headers: { "AoE-Error-Code": "speech_changed" } }));
+  expect(await api.transcribeSpeech(new Blob(), [], "own")).toMatchObject({ ok: false, code: "speech_changed" });
+});
