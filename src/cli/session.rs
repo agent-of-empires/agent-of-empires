@@ -1002,7 +1002,13 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
         );
     } else if args.launch {
         for launch in outcome.launches {
-            if let Some(failure) = launch.failure {
+            if launch.unconfirmed {
+                eprintln!(
+                    "Warning: start unconfirmed for {} ({}); inspect this Session on the same Daemon before retrying",
+                    terminal_text(&launch.title),
+                    terminal_text(&launch.id),
+                );
+            } else if let Some(failure) = launch.failure {
                 eprintln!(
                     "Warning: failed to start {}: {}",
                     terminal_text(&launch.title),

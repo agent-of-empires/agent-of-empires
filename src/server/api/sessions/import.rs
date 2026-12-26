@@ -15,8 +15,6 @@ use crate::{
     },
     server::{
         api::{api_error_with_code_header, cityhall_block, read_only_block},
-        auth::{AuthenticatedBrowserSession, AuthenticatedTokenHash},
-        orphan_session_cleanup::{caller, denied},
         principal::Principal,
         session_store::NativeSessionStore,
         AppState,
@@ -49,25 +47,17 @@ pub async fn plan_session_import(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
-    login: Option<Extension<AuthenticatedBrowserSession>>,
-    token: Option<Extension<AuthenticatedTokenHash>>,
     Json(body): Json<SessionImportPlanBody>,
 ) -> Response {
     if let Some(response) = cityhall_block(&state) {
         return response;
     }
-    let Some(caller) = caller(&headers, principal, login, token) else {
-        return denied(&headers);
+    let caller = match maintenance::local_caller(&headers, principal) {
+        Ok(caller) => caller,
+        Err(response) => return response,
     };
-    // A read-only TCP listener does not expose transcripts outside AoE state.
-    if state.read_only && (body.prepare_apply || !caller.0.is_local_peer()) {
+    if state.read_only && body.prepare_apply {
         return crate::server::api::read_only_response();
-    }
-    if body.local_claude_config_dir.is_some() && !caller.0.is_local_peer() {
-        return api_error_with_code_header(
-            ApiErrorCode::AccessPolicyDenied,
-            "A Claude store override requires the local Daemon",
-        );
     }
     if body
         .roots
@@ -119,17 +109,15 @@ pub async fn apply_session_import(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
-    login: Option<Extension<AuthenticatedBrowserSession>>,
-    token: Option<Extension<AuthenticatedTokenHash>>,
     Json(body): Json<ApplyMaintenancePlanBody>,
 ) -> Response {
     if let Some(response) = read_only_block(&state).or_else(|| cityhall_block(&state)) {
         return response;
     }
-    let Some(caller) = caller(&headers, principal, login, token) else {
-        return denied(&headers);
+    let caller = match maintenance::local_caller(&headers, principal) {
+        Ok(caller) => caller,
+        Err(response) => return response,
     };
-    let local_owner = caller.0.is_local_peer();
     let Some(plan) = state
         .runtime
         .session_import_plans
@@ -166,17 +154,47 @@ pub async fn apply_session_import(
     for (id, identity) in launch {
         let title = identity.title.clone();
         let response =
-            start_imported_session(state.clone(), id, profile.clone(), identity, size).await;
-        let failure = launch_failure(response, local_owner).await;
-        outcome
-            .launches
-            .push(ImportedSessionLaunch { title, failure });
+            start_imported_session(state.clone(), id.clone(), profile.clone(), identity, size)
+                .await;
+        let unconfirmed = launch_unconfirmed(&response);
+        let failure = if unconfirmed {
+            Some(format!(
+                "Start unconfirmed; inspect Session {id} on the same Daemon before retrying"
+            ))
+        } else {
+            launch_failure(response).await
+        };
+        outcome.launches.push(ImportedSessionLaunch {
+            id,
+            title,
+            failure,
+            unconfirmed,
+        });
     }
 
     maintenance::receipt(&state, outcome).await
 }
 
-async fn launch_failure(response: Response, local_owner: bool) -> Option<String> {
+fn launch_unconfirmed(response: &Response) -> bool {
+    use axum::http::StatusCode;
+    let status = response.status();
+    let code = ApiErrorCode::from_headers(status, response.headers(), false);
+    matches!(
+        code,
+        Some(
+            ApiErrorCode::LaunchIndeterminate
+                | ApiErrorCode::OutcomeUnconfirmed
+                | ApiErrorCode::LifecycleSuperseded
+        )
+    ) || status == StatusCode::NOT_FOUND
+        || (status.is_server_error()
+            && !matches!(
+                code,
+                Some(ApiErrorCode::StartFailed | ApiErrorCode::BeforeStartHookFailed)
+            ))
+}
+
+async fn launch_failure(response: Response) -> Option<String> {
     let status = response.status();
     if status.is_success() {
         return None;
@@ -185,12 +203,10 @@ async fn launch_failure(response: Response, local_owner: bool) -> Option<String>
     if let Some(ApiErrorCode::ManagedResumeRefused(cause)) = code {
         return Some(cause.message().into());
     }
-    if local_owner
-        && matches!(
-            code,
-            Some(ApiErrorCode::StartFailed | ApiErrorCode::BeforeStartHookFailed)
-        )
-    {
+    if matches!(
+        code,
+        Some(ApiErrorCode::StartFailed | ApiErrorCode::BeforeStartHookFailed)
+    ) {
         if let Ok(bytes) = axum::body::to_bytes(response.into_body(), 8192).await {
             if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 if let Some(message) = body["message"].as_str() {
@@ -417,6 +433,25 @@ fn structured_import_refusal(registry: &crate::acp::AgentRegistry) -> Option<&'s
 mod import_tests {
     use super::*;
     use crate::session::Storage;
+
+    #[test]
+    fn distinguishes_unknown_start_outcomes_from_definite_failures() {
+        use axum::{http::StatusCode, response::IntoResponse};
+
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(launch_unconfirmed(&status.into_response()));
+        }
+        let response = |code| api_error_with_code_header(code, "fixture");
+        assert!(launch_unconfirmed(&response(
+            ApiErrorCode::LaunchIndeterminate
+        )));
+        assert!(!launch_unconfirmed(&response(ApiErrorCode::StartFailed)));
+        assert!(!launch_unconfirmed(&StatusCode::OK.into_response()));
+    }
 
     #[tokio::test]
     #[serial_test::serial]

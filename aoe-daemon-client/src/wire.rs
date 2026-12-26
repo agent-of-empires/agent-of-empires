@@ -521,8 +521,12 @@ pub struct SessionImportOutcome {
 
 #[derive(Serialize, Deserialize)]
 pub struct ImportedSessionLaunch {
+    #[serde(default)]
+    pub id: String,
     pub title: String,
     pub failure: Option<String>,
+    #[serde(default)]
+    pub unconfirmed: bool,
 }
 
 #[derive(Serialize, Deserialize)]

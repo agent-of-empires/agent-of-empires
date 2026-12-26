@@ -601,6 +601,21 @@ mod session_mutation_tests {
             let profile = format!("clear-sandbox-{tool}");
             let (storage, id) = seed(&profile, inst);
 
+            let before = std::fs::read(storage.sessions_path()).unwrap();
+            let refusal = set_session_id(
+                &profile,
+                SetSessionIdArgs {
+                    identifier: id.clone(),
+                    session_id: SID_B.into(),
+                    store: Some(transcript.clone()),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{refusal:#}")
+                .contains("sandbox recovery must use its managed mounted store"));
+            assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+
             set_session_id(
                 &profile,
                 SetSessionIdArgs {

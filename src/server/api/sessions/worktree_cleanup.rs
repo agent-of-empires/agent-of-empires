@@ -24,8 +24,7 @@ use crate::{
     },
     server::{
         api::{api_error_with_code_header, cityhall_block, read_only_block, read_only_response},
-        auth::{AuthenticatedBrowserSession, AuthenticatedTokenHash},
-        orphan_session_cleanup::{caller, denied, RowIdentity},
+        orphan_session_cleanup::RowIdentity,
         principal::Principal,
         session_store::NativeSessionStore,
         AppState,
@@ -81,8 +80,6 @@ pub async fn plan_worktree_cleanup(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
-    login: Option<Extension<AuthenticatedBrowserSession>>,
-    token: Option<Extension<AuthenticatedTokenHash>>,
     Json(body): Json<WorktreeCleanupPlanBody>,
 ) -> Response {
     if let Some(response) = cityhall_block(&state) {
@@ -91,8 +88,9 @@ pub async fn plan_worktree_cleanup(
     if state.read_only && body.prepare_apply {
         return read_only_response();
     }
-    let Some(caller) = caller(&headers, principal, login, token) else {
-        return denied(&headers);
+    let caller = match maintenance::local_caller(&headers, principal) {
+        Ok(caller) => caller,
+        Err(response) => return response,
     };
     if !body.directory.is_absolute() {
         return api_error_with_code_header(
@@ -130,15 +128,14 @@ pub async fn apply_worktree_cleanup(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
-    login: Option<Extension<AuthenticatedBrowserSession>>,
-    token: Option<Extension<AuthenticatedTokenHash>>,
     Json(body): Json<ApplyMaintenancePlanBody>,
 ) -> Response {
     if let Some(response) = read_only_block(&state).or_else(|| cityhall_block(&state)) {
         return response;
     }
-    let Some(caller) = caller(&headers, principal, login, token) else {
-        return denied(&headers);
+    let caller = match maintenance::local_caller(&headers, principal) {
+        Ok(caller) => caller,
+        Err(response) => return response,
     };
     let Some(mut plan) = state
         .runtime

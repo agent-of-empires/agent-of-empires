@@ -10,6 +10,23 @@ use crate::daemon::{ApiErrorCode, RuntimeHealth};
 use crate::server::{api::api_error_with_code_header, AppState};
 use crate::session::Storage;
 
+pub(super) fn local_caller(
+    headers: &axum::http::HeaderMap,
+    principal: Option<axum::Extension<crate::server::principal::Principal>>,
+) -> Result<crate::server::orphan_session_cleanup::Caller, Response> {
+    use crate::server::orphan_session_cleanup::{caller, denied};
+
+    if !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER) {
+        return Err(denied(headers));
+    }
+    caller(headers, principal, None, None).ok_or_else(|| {
+        api_error_with_code_header(
+            ApiErrorCode::LocalOwnerRequired,
+            "Run this command on the Daemon host through its local Unix socket",
+        )
+    })
+}
+
 pub(super) async fn profile(
     state: &AppState,
     requested: Option<String>,
@@ -96,4 +113,76 @@ pub(super) fn apply_failed(error: anyhow::Error) -> Response {
     }
     tracing::warn!(%error, "maintenance outcome unavailable");
     outcome_unconfirmed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::{
+        ApplyMaintenancePlanBody, SessionImportPlanBody, WorktreeCleanupPlanBody,
+        RUNTIME_EPOCH_HEADER,
+    };
+    use crate::server::principal::Principal;
+    use axum::{
+        extract::{Extension, State},
+        Json,
+    };
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn tcp_callers_cannot_preview_or_apply_host_maintenance() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        Storage::new_unwatched("default").unwrap();
+        let state =
+            State(crate::server::test_support::build_native_test_app_state(Vec::new()).await);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            RUNTIME_EPOCH_HEADER,
+            axum::http::HeaderValue::from_static("test"),
+        );
+        let peer = || Some(Extension(Principal::TokenHolder));
+        let apply = || {
+            Json(ApplyMaintenancePlanBody {
+                plan_id: uuid::Uuid::new_v4().to_string(),
+            })
+        };
+        let result = [
+            super::super::plan_session_import(
+                state.clone(),
+                headers.clone(),
+                peer(),
+                Json(SessionImportPlanBody {
+                    profile: None,
+                    roots: None,
+                    local_claude_config_dir: None,
+                    structured: false,
+                    group: None,
+                    prepare_apply: false,
+                    launch: false,
+                    size: None,
+                }),
+            )
+            .await,
+            super::super::apply_session_import(state.clone(), headers.clone(), peer(), apply())
+                .await,
+            super::super::plan_worktree_cleanup(
+                state.clone(),
+                headers.clone(),
+                peer(),
+                Json(WorktreeCleanupPlanBody {
+                    profile: None,
+                    directory: std::env::temp_dir(),
+                    prepare_apply: false,
+                }),
+            )
+            .await,
+            super::super::apply_worktree_cleanup(state, headers, peer(), apply()).await,
+        ];
+        for response in result {
+            assert_eq!(
+                ApiErrorCode::from_headers(response.status(), response.headers(), false),
+                Some(ApiErrorCode::LocalOwnerRequired)
+            );
+        }
+    }
 }

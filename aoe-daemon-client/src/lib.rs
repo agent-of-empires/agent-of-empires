@@ -180,6 +180,11 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     }
     match code {
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
+        Some(ApiErrorCode::LocalOwnerRequired) => "Run this command on the Daemon host through its local Unix socket.".into(),
+        Some(ApiErrorCode::ResumeTargetRefused) => rejection_message(body)
+            .unwrap_or_else(|| "Resume target refused; check the conversation ID and native store.".into()),
+        Some(ApiErrorCode::ImportRefused) => rejection_message(body)
+            .unwrap_or_else(|| "Session import refused; check the paths and import mode on the Daemon host.".into()),
         Some(ApiErrorCode::CleanupInventoryUnavailable) =>
             "The Daemon could not check the Session inventory; inspect Daemon health and try a fresh preview.".into(),
         Some(ApiErrorCode::CleanupPlanCapacity) =>

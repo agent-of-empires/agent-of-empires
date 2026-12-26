@@ -112,9 +112,10 @@ before taking further action.
 
 ## Importing a Claude Code conversation
 
-`aoe session import` scans the Daemon host's Claude Code store. Path filters refer
-to that host, too. Use `--all` to skip path filtering. With the local Unix socket,
-the CLI also honors a `CLAUDE_CONFIG_DIR` override from its environment.
+`aoe session import` requires the local Unix socket. It scans the Daemon host's
+Claude Code store and honors a `CLAUDE_CONFIG_DIR` override from the CLI
+environment. Use `--all` to skip path filtering. If `--launch` reports an
+unconfirmed start, inspect the named Session on that Daemon before retrying.
 
 ## Pinning or resetting a conversation
 
