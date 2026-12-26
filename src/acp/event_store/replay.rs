@@ -87,13 +87,13 @@ pub(in crate::acp) struct ControlReplay<'a> {
     pub switched_to: Option<String>,
     pub pruned: bool,
     store: &'a EventStore,
-    snapshot: Option<&'a rusqlite::Connection>,
+    snapshot: &'a rusqlite::Connection,
 }
 
 impl ControlReplay<'_> {
     pub fn page(&self, since: u64, through: u64) -> rusqlite::Result<Vec<(u64, Event)>> {
         self.store
-            .try_replay_through_on(self.snapshot, self.session_id, since, through)
+            .try_replay_through_on(Some(self.snapshot), self.session_id, since, through)
     }
 }
 
@@ -177,6 +177,8 @@ impl EventStore {
         Ok(decode_rows(session_id, rows, None).0)
     }
 
+    /// Keep all pages in one snapshot across retention and session clears.
+    /// On writer fallback, `fold` holds the writer lock and must not reacquire it.
     #[track_caller]
     pub(in crate::acp) fn with_control_replay<T>(
         &self,
@@ -197,23 +199,14 @@ impl EventStore {
                 since,
                 super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
             )?;
-        let replay = ControlReplay {
+        fold(ControlReplay {
             session_id,
             checkpoint,
             head,
             switched_to: self.try_last_switch(&conn, session_id, since)?,
             pruned,
             store: self,
-            snapshot: None,
-        };
-        if self.keeps_full_history() {
-            drop(snapshot);
-            drop(conn);
-            return fold(replay);
-        }
-        fold(ControlReplay {
-            snapshot: Some(&snapshot),
-            ..replay
+            snapshot: &snapshot,
         })
     }
 
@@ -629,6 +622,42 @@ mod tests {
             assert!(store.largest_read() <= CHECKPOINT_INTERVAL);
             assert_eq!([raced, resumed], [expected; 2]);
         }
+    }
+
+    #[test]
+    fn full_history_seed_keeps_the_checkpoint_tail_across_a_session_clear() {
+        use crate::acp::control_cache::{ControlStateCache, CHECKPOINT_INTERVAL};
+
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let cache = ControlStateCache::new();
+        let seed = || cache.seed(&store, "s", Default::default(), None).unwrap();
+        record_from(&store, "s", 1, [agent_chunk("x"), approval("a")]);
+        assert_eq!(seed().state.pending_approvals.len(), 1);
+        let checkpoint = store.load_checkpoint("s").unwrap().last_seq;
+        let through = checkpoint + CHECKPOINT_INTERVAL;
+        store
+            .record("s", checkpoint + 1, &agent_chunk("y"))
+            .unwrap();
+        store
+            .record("s", through + 1, &approval_resolved("a"))
+            .unwrap();
+
+        let fold = std::thread::scope(|scope| {
+            let (entered, release) =
+                gate_retained_read(&store, "s", RetainedReadStage::Through(through));
+            let reader = scope.spawn(seed);
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            store.delete_session("s");
+            cache.forget("s");
+            assert!(store.replay_from("s", 0).is_empty());
+            release.send(()).unwrap();
+            reader.join().unwrap()
+        });
+        assert!(fold.state.pending_approvals.is_empty());
+        assert_eq!(fold.last_seq, through + 1);
+        assert!(store.load_checkpoint("s").is_none());
     }
 
     #[test]
