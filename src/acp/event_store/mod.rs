@@ -758,23 +758,36 @@ impl EventStore {
         Ok(u64::try_from(seq)?)
     }
 
+    /// The last identity event in `(after, through]`; an undecodable one is an error.
     pub fn handoff_context_event(
         &self,
         session_id: &str,
         after: u64,
         through: u64,
     ) -> Result<Option<(u64, Event)>> {
-        let found: Option<(i64, String)> = self.conn().query_row(
-        &format!("SELECT seq, event_json FROM {} WHERE session_id = ?1 AND seq > ?2 AND seq <= ?3 AND discriminant IN ('AcpSessionAssigned', 'SessionContextReset', 'SessionCleared') ORDER BY seq DESC LIMIT 1", self.schema.events_table()),
-        rusqlite::params![session_id, i64::try_from(after)?, i64::try_from(through)?],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
-        found
-            .map(|(seq, json)| -> Result<_> {
-                Ok((u64::try_from(seq)?, serde_json::from_str(&json)?))
-            })
+        self.identity_event(session_id, after, through)?
+            .map(|(seq, _, event)| Ok((seq, event?)))
             .transpose()
     }
+
+    /// [`Self::handoff_context_event`] with the event's kind, which an undecodable payload
+    /// leaves known. The outer error is a failed read, which a retry can clear.
+    pub fn identity_event(
+        &self,
+        session_id: &str,
+        after: u64,
+        through: u64,
+    ) -> Result<Option<(u64, String, serde_json::Result<Event>)>> {
+        let found: Option<(i64, String, serde_json::Result<Event>)> = self.conn().query_row(
+        &format!("SELECT seq, discriminant, CAST(event_json AS BLOB) FROM {} WHERE session_id = ?1 AND seq > ?2 AND seq <= ?3 AND discriminant IN ('AcpSessionAssigned', 'SessionContextReset', 'SessionCleared') ORDER BY seq DESC LIMIT 1", self.schema.events_table()),
+        rusqlite::params![session_id, i64::try_from(after)?, i64::try_from(through)?],
+        |row| Ok((row.get(0)?, row.get(1)?, serde_json::from_slice(&row.get::<_, Vec<u8>>(2)?))),
+    ).optional()?;
+        found
+            .map(|(seq, kind, event)| Ok((u64::try_from(seq)?, kind, event)))
+            .transpose()
+    }
+
     pub fn delete_session_checked(&self, session_id: &str) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;

@@ -1123,14 +1123,14 @@ mod tests {
                 let service = &state.session_service;
                 build_spawn_request(service, &target, LaunchOrigin::Unattended, &cancelled)
             };
-            let edit_log = |json: &str| {
+            let rename_log = |from: &str, to: &str| {
                 let log = state.acp_event_store.hold_writer();
-                log.execute_batch(&format!("UPDATE acp_events SET event_json = {json}"))
+                log.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
                     .unwrap();
             };
-            edit_log("'x' || event_json");
+            rename_log("acp_events", "hidden");
             assert!(launch().await.is_err(), "{loaded_before}");
-            edit_log("substr(event_json, 2)");
+            rename_log("hidden", "acp_events");
             let req = launch().await.unwrap();
             assert_eq!(req.fork_from, None, "{loaded_before}");
             assert_eq!(req.stored_acp_session_id.as_deref(), Some("child"));

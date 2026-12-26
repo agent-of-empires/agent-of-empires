@@ -330,7 +330,7 @@ async fn launch_store_for(
 pub(crate) fn session_changes_unsaved_response() -> Response {
     crate::server::api::api_error_with_code_header(
         crate::daemon::ApiErrorCode::SessionChangesUnsaved,
-        "The session's cleared conversation is not saved yet; retry shortly",
+        "The session's conversation changes are not saved yet, or its event log cannot be read; retry shortly",
     )
 }
 

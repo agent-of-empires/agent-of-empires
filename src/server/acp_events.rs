@@ -460,6 +460,10 @@ async fn recover_after_lag(state: &Arc<AppState>, skipped: u64) {
     for id in retry_ids {
         recover_missed_retry_assignment(state, &id).await;
     }
+    // Any identity change may be among the skipped frames, so every row is matched again.
+    for row in state.instances.write().await.iter_mut() {
+        row.acp_log_matched = false;
+    }
     reassert_held_waiting(state).await;
     if recovered > 0 {
         tracing::info!(
@@ -1399,12 +1403,15 @@ fn keep_logged_changes_of(state: &AppState, row: &Instance) -> anyhow::Result<()
         Some(entry) if entry.assignment.is_some() || entry.replayed < entry.changes.len() => {
             return Ok(());
         }
-        Some(entry) => entry.changes.last().map(|(seq, _)| *seq),
+        Some(entry) => entry.changes.last().map(|(seq, _)| {
+            let held = conversation_after(&entry.changes, &entry.prior);
+            (*seq, row.fork_pending.is_some() && held.is_none())
+        }),
     };
     // A row that recorded the journal's last change or a later one is matched to the log.
-    let journaled = last.filter(|last| saved < Some(*last));
+    let journaled = last.filter(|(last, _)| saved < Some(*last));
     let changes = match (journaled, saved) {
-        (Some(last), _) => logged_changes(store, &row.id, last)?,
+        (Some((last, forking)), _) => logged_changes(store, &row.id, last, forking)?,
         (None, Some(saved)) => owed_changes(store, row, saved)?,
         (None, None) => Vec::new(),
     };
@@ -1441,19 +1448,42 @@ fn keep_logged_changes_of(state: &AppState, row: &Instance) -> anyhow::Result<()
     Ok(())
 }
 
-/// The identity changes logged after seq `after`, oldest first.
+/// The identity changes logged after seq `after`, oldest first. `forking`: the row still waits
+/// for its fork's first assignment there.
+///
+/// An undecodable event never decodes later, so its kind decides rather than an error. A clear or
+/// reset needs no payload. An assignment names an id nobody can read: a waiting fork already made
+/// that child, so it resets to a new conversation rather than fork twice; any other row keeps the
+/// conversation it holds, which nothing cleared.
 fn logged_changes(
     store: &crate::acp::event_store::EventStore,
     id: &str,
     after: u64,
+    mut forking: bool,
 ) -> anyhow::Result<Vec<KeptChange>> {
-    let mut changes = Vec::new();
+    let mut events = Vec::new();
     let mut through = i64::MAX as u64;
-    while let Some((seq, event)) = store.handoff_context_event(id, after, through)? {
-        changes.extend(derive_acp_session_change(&event).map(|change| (seq, change)));
-        through = seq - 1;
+    while let Some(event) = store.identity_event(id, after, through)? {
+        through = event.0 - 1;
+        events.push(event);
     }
-    changes.reverse();
+    let mut changes = Vec::with_capacity(events.len());
+    for (seq, kind, event) in events.into_iter().rev() {
+        let change = match event {
+            Ok(event) => derive_acp_session_change(&event),
+            Err(error) => {
+                tracing::warn!(target: "acp.event_listener", session = %id, seq, %kind, %error,
+                    "undecodable identity event in the event log; recovering by its kind");
+                Some(match kind.as_str() {
+                    "AcpSessionAssigned" if !forking => AcpSessionChange::Dropped,
+                    "SessionCleared" => AcpSessionChange::Cleared,
+                    _ => AcpSessionChange::Reset(format!("undecodable {kind} event")),
+                })
+            }
+        };
+        forking &= !matches!(change, Some(AcpSessionChange::Assigned(_)));
+        changes.extend(change.map(|change| (seq, change)));
+    }
     Ok(changes)
 }
 
@@ -1465,20 +1495,24 @@ fn owed_changes(
     row: &Instance,
     saved: u64,
 ) -> anyhow::Result<Vec<KeptChange>> {
-    let mut changes = logged_changes(store, &row.id, saved.saturating_sub(1))?;
-    let owed = match &row.acp_session_id {
-        None => changes.partition_point(|(seq, _)| *seq <= saved),
-        Some(held) => changes
-            .iter()
-            .rposition(|(_, change)| matches!(change, AcpSessionChange::Assigned(id) if id == held))
-            .map(|at| at + 1)
-            .or_else(|| {
-                changes.iter().position(|(seq, change)| {
-                    *seq > saved && !matches!(change, AcpSessionChange::Assigned(_))
-                })
-            })
-            .unwrap_or(changes.len()),
+    let Some(held) = &row.acp_session_id else {
+        return logged_changes(store, &row.id, saved, row.fork_pending.is_some());
     };
+    let mut changes = logged_changes(store, &row.id, saved.saturating_sub(1), false)?;
+    let owed = changes
+        .iter()
+        .rposition(|(_, change)| matches!(change, AcpSessionChange::Assigned(id) if id == held))
+        .map(|at| at + 1)
+        .or_else(|| {
+            changes.iter().position(|(seq, change)| {
+                *seq > saved
+                    && !matches!(
+                        change,
+                        AcpSessionChange::Assigned(_) | AcpSessionChange::Dropped
+                    )
+            })
+        })
+        .unwrap_or(changes.len());
     Ok(changes.split_off(owed))
 }
 
@@ -1834,7 +1868,7 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
 
 /// A launch refused because a change kept off disk for its session still does not land.
 #[derive(Debug, thiserror::Error)]
-#[error("the session's cleared conversation is not saved yet")]
+#[error("the session's conversation changes are not saved yet, or its event log cannot be read")]
 pub(crate) struct SessionChangesUnsaved;
 
 /// Land the changes kept for `id`, then the assignment queued behind them; true once nothing
@@ -5507,6 +5541,70 @@ mod tests {
         let disk = test_support::load_instances_from_disk_for_test("default");
         assert_eq!(disk[0].acp_session_id.as_deref(), Some("child"));
         assert!(disk[0].fork_pending.is_none());
+    }
+
+    /// An identity event nobody can decode never blocks a launch: a clear still clears, and an
+    /// assignment neither forks twice nor drops a conversation nothing cleared.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_undecodable_identity_event_recovers_by_its_kind() {
+        use crate::acp::Event;
+        let unread = |seq| assigned("", seq, "unread", 1).event;
+        let next = || assigned("", 2, "next", 1).event;
+        for (held, forking, logged, broken, expected) in [
+            (
+                Some("old"),
+                false,
+                vec![Arc::new(Event::SessionCleared)],
+                1,
+                None,
+            ),
+            (Some("old"), false, vec![unread(1)], 1, Some("old")),
+            (None, true, vec![unread(1)], 1, None),
+            (None, true, vec![unread(1), next()], 1, Some("next")),
+            // The child was assigned in full before the undecodable event.
+            (None, true, vec![next(), unread(2)], 2, Some("next")),
+        ] {
+            let case = format!("{held:?} {logged:?} {broken}");
+            let _home = crate::session::test_support::isolate_app_dir();
+            let mut row = Instance::new("broken log", "/tmp");
+            row.view = crate::session::View::Structured;
+            row.acp_session_id = held.map(Into::into);
+            row.fork_pending = forking.then(|| "parent".into());
+            row.acp_log_matched = false;
+            let id = row.id.clone();
+            let state = test_support::build_native_test_app_state(vec![row]).await;
+            let store = &state.acp_event_store;
+            for (seq, event) in (1..).zip(&logged) {
+                store.record(&id, seq, event).unwrap();
+            }
+            let broke = format!("UPDATE acp_events SET event_json = 'x' WHERE seq = {broken}");
+            store.hold_writer().execute_batch(&broke).unwrap();
+            let launch =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
+            assert!(launch.await.is_ok(), "{case}");
+            let disk = test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(disk[0].acp_session_id.as_deref(), expected, "{case}");
+            assert!(disk[0].fork_pending.is_none(), "{case}");
+        }
+    }
+
+    /// A clear among the frames a lagged listener skipped lands from the event log.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_clear_skipped_by_a_lagged_listener_lands_from_the_log() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("cleared", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("old".into());
+        let id = row.id.clone();
+        let state = test_support::build_native_test_app_state(vec![row]).await;
+        let cleared = crate::acp::Event::SessionCleared;
+        state.acp_event_store.record(&id, 1, &cleared).unwrap();
+        recover_after_lag(&state, 1).await;
+        retry_unstored_session_changes(&state).await;
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id, None);
     }
 
     /// A fork's first assignment whose save is refused lands from the event log although its row
