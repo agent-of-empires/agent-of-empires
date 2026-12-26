@@ -982,7 +982,11 @@ pub fn session_summary(i: &crate::session::Instance) -> Value {
             "managed_by_aoe": w.managed_by_aoe,
         });
     }
-    // The launch `session.capture.exists` checks a report against.
+    // What `session.capture.exists` checks a report against, for an agent that exited before its
+    // extension published either.
+    if let Some(sid) = &i.agent_session_id {
+        row["agent_session_id"] = json!(sid);
+    }
     if let Some(launch_id) = super::agent_integration::active_launch(i) {
         row["launch_id"] = json!(launch_id);
     }
@@ -2917,7 +2921,9 @@ method = "{tool}.session_id"
             "an Error row with no live pane"
         );
         assert_eq!(row(&stopped).unwritten_pin.unwrap().launch_id, "launch-1");
-        assert_eq!(session_summary(&row(&stopped))["launch_id"], "launch-1");
+        let summary = session_summary(&row(&stopped));
+        assert_eq!(summary["launch_id"], "launch-1");
+        assert_eq!(summary["agent_session_id"], "minted");
         assert!(session_summary(&row(&unbound)).get("launch_id").is_none());
         assert_eq!(
             report(&state, &stopped, "launch-0", true).unwrap(),

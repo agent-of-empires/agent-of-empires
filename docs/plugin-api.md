@@ -687,10 +687,11 @@ Writing a per-project value sends `plugin.settings.changed` with the usual `{ re
 | `workspace_repos` | array | One `{ source_path, branch, worktree_path }` per repo checkout of a multi-repo workspace; empty otherwise. `branch` is the branch recorded at workspace creation and can be stale; read `worktree_path` for the live checkout. |
 | `worktree` | object | `{ branch, main_repo_path, managed_by_aoe }`; present only for worktree sessions. |
 | `error` | object | `{ kind, message, hint }`, why the session's agent failed to start; present only when `status` is `Error` and the daemon recorded the failure since it started. `kind` is a stable identifier such as `incompatible_agent_version`, `sandbox_login_required` or `startup_failed` (no diagnosed cause); `hint`, when present, says how to fix it, usually a command to run. |
+| `agent_session_id` | string | The provider's id for the conversation the session holds, including one AoE minted that the agent has not written yet. Absent when it holds none. |
 | `launch_id` | string | The session's last terminal launch, kept after it stops; the `launch_id` a [`session.capture.exists`](#launch-detection-and-reply-fallback-declarations-api-21) report names. Absent when no launch recorded one. |
 | `suggestion` | object | `{ provider_id, provider_name, id, profile?, source_url? }` for a session started from a published suggestion, absent otherwise. `provider_name` is the provider's manifest name, or its id when the provider is unavailable. `source_url` is the item's own source, stamped by the host when it claimed the link, so a provider can bind the thing the session is about (a pull request, an issue) instead of inferring it from the checkout's branch. |
 
-`trashed`, `unread`, `workspace_repos` (and its `worktree_path` entries), `worktree`, `suggestion`, `launch_id` and `error` were added after the first release; they are additive RPC fields and do not change the manifest `api_version`. Treat a missing key as absent on an older host.
+`trashed`, `unread`, `workspace_repos` (and its `worktree_path` entries), `worktree`, `suggestion`, `agent_session_id`, `launch_id` and `error` were added after the first release; they are additive RPC fields and do not change the manifest `api_version`. Treat a missing key as absent on an older host.
 
 ## Session-driving RPCs
 
