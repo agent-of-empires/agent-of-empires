@@ -515,8 +515,9 @@ async fn deferred_enable_request(
     };
     if exclusion.occupied() {
         return Some(Err(EnableFailure::Other {
-            message: "the session's worker changed while this launch was prepared; retry"
-                .to_owned(),
+            message:
+                "the session's worker changed while this launch was prepared; restart the session"
+                    .to_owned(),
             cause: None,
         }));
     }

@@ -309,6 +309,8 @@ fn ensure_container_blocking(
         .as_ref()
         .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
     if worker_up && provider_swap {
+        // The Terminal launch after retirement plans its container from the recorded pick.
+        record_provider_pick(instance, &**store)?;
         return Err(crate::session::DestinationContainerDeferred.into());
     }
     instance.ensure_workspace_mount_is_project(&**store, false)?;
@@ -1439,6 +1441,51 @@ mod tests {
             assert_eq!(exclusion.occupied(), case != "own", "{case}");
             assert_eq!(old.join("layer").exists(), case != "own", "{case}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_deferred_terminal_preflight_records_the_provider_pick() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        instance.agent_provider = Some("bedrock".to_string());
+        let (state, store) = native(&instance).await;
+        let id = instance.id.clone();
+        let _reservation = state
+            .acp_supervisor
+            .reserve_spawn(
+                &id,
+                crate::acp::supervisor::ResumeKind::SpawnFirst,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap();
+        let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
+            .await
+            .unwrap();
+        instance.view = crate::session::View::Terminal;
+        instance.terminal_destination_preflight = true;
+        let error = ensure_container_for_session(store.clone(), instance, exclusion)
+            .await
+            .err()
+            .expect("the replacement is left to retirement");
+        assert!(
+            error.is::<crate::session::DestinationContainerDeferred>(),
+            "{error:#}"
+        );
+        let row =
+            tokio::task::spawn_blocking(move || SessionStore::load(&*store).unwrap().remove(0))
+                .await
+                .unwrap();
+        assert_eq!(
+            row.sandbox_info.unwrap().provider.as_deref(),
+            Some("bedrock")
+        );
     }
 
     #[cfg(unix)]

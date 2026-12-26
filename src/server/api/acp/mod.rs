@@ -332,7 +332,7 @@ async fn launch_store_for(
 fn container_occupied_response() -> Response {
     (
         StatusCode::CONFLICT,
-        "the session's worker changed while this launch was prepared; retry",
+        "the session's worker changed while this launch was prepared; restart the session",
     )
         .into_response()
 }
