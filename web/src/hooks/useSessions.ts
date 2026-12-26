@@ -535,7 +535,13 @@ export function useSessions() {
       if (document.visibilityState !== "visible") return;
       resumedAt = Date.now();
       // A read in flight across a network change may be hanging, so online always redials.
-      if (event !== "online" && Date.now() - lastReadStartedAt < RESUME_DIAL_GRACE_MS) {
+      // When the Daemon is marked down, the first resume redials even inside the grace window, but a probe it
+      // just started stays in flight: a later event in the same burst must not abort it and start another.
+      if (
+        event !== "online" &&
+        Date.now() - lastReadStartedAt < RESUME_DIAL_GRACE_MS &&
+        (!isServerDown() || controller !== undefined)
+      ) {
         logLifecycle("resume skip deduped");
         return;
       }

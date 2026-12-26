@@ -225,3 +225,149 @@ done
     assert_eq!(fs::read_to_string(receipt).unwrap(), expected);
     assert_eq!(daemon_title(&daemon, &read_only.epoch, &id).await, fresh);
 }
+
+#[tokio::test]
+#[parallel]
+async fn autostarted_daemon_outlives_last_tui() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("autostarted_daemon_outlives_tui");
+    h.remove_env("AOE_CITYHALL_MODE");
+    h.stop_daemon_on_drop();
+
+    let app = app_dir_in(h.home_path());
+    let pid_path = app.join("serve.pid");
+    let socket = app.join("daemon/api.sock");
+    assert!(
+        !pid_path.exists() && !socket.exists(),
+        "expected a cold TUI"
+    );
+    h.spawn_tui();
+    h.wait_for_runtime_ready();
+    let pid = fs::read_to_string(&pid_path).unwrap();
+    let started = local_unix_client(&socket)
+        .unwrap()
+        .runtime_info()
+        .await
+        .unwrap();
+
+    h.send_keys("q");
+    h.wait_for("Quit Agent of Empires");
+    h.send_keys_unfenced("y");
+    h.wait_for_exit(TIMEOUT);
+
+    let surviving = local_unix_client(&socket)
+        .unwrap()
+        .runtime_info()
+        .await
+        .unwrap();
+    assert_eq!(surviving.epoch, started.epoch, "Daemon was replaced");
+    assert_eq!(fs::read_to_string(pid_path).unwrap(), pid);
+}
+
+#[tokio::test]
+#[parallel]
+async fn read_only_replacement_refuses_new_handoff_without_revoking_existing_client() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("read_only_replacement_native_client");
+    h.remove_env("AOE_CITYHALL_MODE");
+    h.set_env("SHELL", "/bin/sh");
+    h.set_env("AOE_NO_AUTOSTART", "1");
+    h.stop_daemon_on_drop();
+    let receipt = h.home_path().join("native-input");
+    let bin = h.install_path_command("fake-agent");
+    write_executable(
+        &bin.join("fake-agent"),
+        &format!(
+            r#"#!/bin/sh
+printf 'NATIVE_HANDOFF_READY\n'
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> {}
+done
+"#,
+            shell_words::quote(receipt.to_str().unwrap())
+        ),
+    );
+
+    let app = app_dir_in(h.home_path());
+    let socket = app.join("daemon/api.sock");
+    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+    let writable = local_unix_client(&socket)
+        .unwrap()
+        .runtime_info()
+        .await
+        .unwrap();
+    let pid = fs::read_to_string(app.join("serve.pid")).unwrap();
+    let title = "Native Handoff";
+    let id = h.add_session(&[h.project_path().to_str().unwrap(), "-t", title]);
+    h.run_cli_ok(&["session", "start", &id]);
+    h.spawn_tui();
+    h.wait_for_runtime_ready();
+    h.wait_for("NATIVE_HANDOFF_READY");
+
+    let target = format!("={}", Session::generate_name(&id, title));
+    let clients = || {
+        tmux(
+            &h,
+            &[
+                "list-clients",
+                "-t",
+                &target,
+                "-F",
+                "#{client_pid} #{client_name}",
+            ],
+        )
+    };
+    let resume = h.terminal_resume_sequence();
+    h.send_keys_unfenced(ATTACH_KEY);
+    let attached = wait_until(TIMEOUT, POLL, || {
+        let clients = clients();
+        if clients.lines().count() == 1 {
+            Ok(clients)
+        } else {
+            Err(format!(
+                "expected one native client on {target}, got {clients:?}"
+            ))
+        }
+    });
+    let send_input = |line, expected| {
+        assert_eq!(clients(), attached);
+        h.send_keys_unfenced(line);
+        h.send_keys_unfenced("Enter");
+        wait_until(TIMEOUT, POLL, || {
+            let actual = fs::read_to_string(&receipt).map_err(|error| error.to_string())?;
+            (actual == expected).then_some(()).ok_or(actual)
+        });
+    };
+
+    let stopped = h.run_cli_ok(&["serve", "--stop"]);
+    assert!(
+        stopped.contains(&format!("Stopped aoe serve daemon (PID {})", pid.trim())),
+        "{stopped}"
+    );
+    send_input("after-stop", "after-stop\n");
+
+    h.run_cli_ok(&["serve", "--core-only", "--read-only", "--daemon"]);
+    let replacement = local_unix_client(&socket)
+        .unwrap()
+        .runtime_info()
+        .await
+        .unwrap();
+    assert_ne!(replacement.epoch, writable.epoch);
+    assert!(replacement.read_only && !replacement.interaction_capabilities.native_interaction);
+    send_input("after-replacement", "after-stop\nafter-replacement\n");
+
+    tmux(&h, &["detach-client", "-s", &target]);
+    h.wait_for_terminal_resume(resume);
+    h.wait_for("[ r Reconnect ]");
+    h.send_keys("r");
+    h.wait_for(title);
+    let resume = h.terminal_resume_sequence();
+    h.send_keys("T"); // Paired-terminal attach surfaces an explicit refusal.
+    h.wait_for("Attachment failed");
+    h.assert_screen_contains("Native interaction is unavailable");
+    assert!(
+        clients().is_empty(),
+        "read-only Daemon allowed a fresh handoff"
+    );
+    assert_eq!(h.terminal_resume_sequence(), resume);
+}

@@ -1554,6 +1554,46 @@ mod tests {
         }
     }
 
+    /// A purge keeps the session's guards until the resume it cancels drops its lease.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_purge_cancels_a_resume_that_waits_for_its_guards() {
+        use crate::daemon::{DeleteSessionBody, PurgeOutcome};
+        use crate::server::api::sessions::purge_session_artifacts;
+
+        let id = "s-purge-guards";
+        let (_home, state, _project) = test_state(id);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        crate::session::purge_owners::initialize(&app_dir).unwrap();
+        crate::tmux::tool_retirement::initialize(&app_dir).unwrap();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let row = state.instances.read().await[0].clone();
+        let _diag = crate::test_diag::on_panic("a purge that meets a waiting resume", || {
+            format!("events: {:?}", state.acp_event_store.replay_from(id, 0))
+        });
+        let _guard = state.instance_lock(id).await.lock_owned().await;
+        let tick = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { Tick::default().run(&state).await }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.acp_supervisor.worker_state(id).await != AcpWorkerState::Resuming {
+            assert!(Instant::now() < deadline, "the resume was never admitted");
+            tokio::task::yield_now().await;
+        }
+
+        let body = DeleteSessionBody::default();
+        let outcome = purge_session_artifacts(&state, id, row, &body, None, None, None)
+            .await
+            .unwrap();
+
+        let PurgeOutcome::Deleted { cleanup_errors, .. } = outcome else {
+            panic!("the purge kept the session");
+        };
+        assert!(cleanup_errors.is_empty(), "{cleanup_errors:?}");
+        tick.await.unwrap();
+    }
+
     /// An unreadable event log neither spawns nor pins the session: it stays
     /// eligible, uncharged, and resumes on the first pass after the log recovers.
     #[tokio::test]

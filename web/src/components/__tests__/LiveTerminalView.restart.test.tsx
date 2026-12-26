@@ -16,7 +16,7 @@ const { ensureSession, ensureTerminal, pasteImage, reportTelemetrySeen } = vi.ho
     message: null,
   })),
   ensureTerminal: vi.fn(async () => ({ ok: true })),
-  pasteImage: vi.fn<(id: string, file: File, canUpload: () => boolean) => Promise<string | null>>(),
+  pasteImage: vi.fn<typeof import("../../lib/api").pasteImage>(),
   reportTelemetrySeen: vi.fn(),
 }));
 
@@ -339,6 +339,42 @@ describe("read-only live consumers with the real socket and terminal", () => {
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    ["paste", "host", "container", 0],
+    ["drop", "container", "container", 1],
+  ] as const)("keeps a late image %s from reaching a different shell or tab", async (gesture, mode, next, index) => {
+    const response = Promise.withResolvers<Response>();
+    const upload = vi.fn<typeof fetch>(() => response.promise);
+    vi.stubGlobal("fetch", upload);
+    const session = makeSession({ id: "image-target", is_sandboxed: true });
+    const view = render(<PairedShellPane session={session} mode={mode} readOnly={false} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    const original = FakeWS.sockets[0]!;
+    original.open();
+    original.deliver({ type: "size_owner", is_owner: true });
+    const input = screen.getByLabelText("Live terminal input");
+    const file = new File(["hi"], "img.png", { type: "image/png" });
+    if (gesture === "paste") {
+      fireEvent.paste(input, {
+        clipboardData: { getData: () => "", items: [{ kind: "file", getAsFile: () => file }] },
+      });
+    } else {
+      fireEvent.drop(input.closest("[data-live-terminal]")!, { dataTransfer: { types: ["Files"], files: [file] } });
+    }
+    await waitFor(() => expect(upload).toHaveBeenCalledOnce());
+    expect(JSON.parse(upload.mock.calls[0]![1]!.body as string).surface).toBe(`paired-${mode}`);
+    view.rerender(<PairedShellPane session={session} mode={next} terminalIndex={index} readOnly={false} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
+    const replacement = FakeWS.sockets[1]!;
+    replacement.open();
+    replacement.deliver({ type: "size_owner", is_owner: true });
+    await act(async () => {
+      response.resolve(Response.json({ path: "/wt/late.png" }));
+      await pasteImage.mock.results[0]!.value;
+    });
+    expect(FakeWS.sockets.flatMap((socket) => socket.controls()).filter(({ type }) => type === "paste")).toEqual([]);
+  });
 
   // A status change isn't a revocation. Read-only, a Session held in Error, and another Session or surface (callers
   // key the view by both, so it unmounts) are.

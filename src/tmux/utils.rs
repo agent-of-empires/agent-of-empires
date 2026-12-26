@@ -1471,6 +1471,53 @@ pub(crate) fn pane_current_command_at(target: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub(crate) fn shell_pane_screen(
+    target: &str,
+    command_override: bool,
+    bare_prompt: bool,
+) -> Option<String> {
+    let header = format!(
+        "#{{pane_pid}}\t#{{pane_current_command}}\t#{{m:*{PANE_ENV_FILE_PREFIX}*,#{{pane_start_command}}}}"
+    );
+    let output = super::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
+        "display-message",
+        "-t",
+        target,
+        "-p",
+        &header,
+        ";",
+        "capture-pane",
+        "-t",
+        target,
+        "-p",
+        "-e",
+    ]))
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let (metadata, screen) = std::str::from_utf8(&output.stdout).ok()?.split_once('\n')?;
+    let mut fields = metadata.splitn(3, '\t');
+    let pid = fields.next()?;
+    let command = fields.next()?;
+    let protected = fields.next()? != "0";
+    if !is_shell_command(command) {
+        return None;
+    }
+    if command_override || protected {
+        let pid = pid.parse().ok()?;
+        if !bare_prompt
+            || crate::process::foreground_group_leader(pid)
+                .ok()
+                .flatten()?
+                == pid
+        {
+            return None;
+        }
+    }
+    Some(strip_ansi(screen))
+}
+
 /// How many rows the pane `target` shows.
 pub(crate) fn pane_height_at(target: &str) -> Option<usize> {
     crate::tmux::tmux_query_command()

@@ -46,7 +46,7 @@ import {
 } from "../lib/terminalFocus";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../lib/safeStorage";
 import { isSessionActive } from "../lib/session";
-import { publishLivePane } from "../lib/liveControl";
+import { publishLivePane, type LivePaneControl } from "../lib/liveControl";
 import { SEND_TERMINAL_KEYS_EVENT, type SendTerminalKeysDetail } from "../lib/terminalKeys";
 import { LiveControlStrip } from "./LiveControlStrip";
 import { PromptBlockedNote } from "./PromptBlockedNote";
@@ -56,7 +56,7 @@ interface Props {
   session: SessionResponse;
   active?: boolean;
   /** Which tmux surface this view renders. */
-  surface?: "agent" | "paired-host" | "paired-container";
+  surface?: LivePaneControl["surface"];
   /** Paired-terminal instance index for the tabbed terminal groups (#2437).
    *  Ignored for the agent surface; 0 is the primary paired shell. */
   terminalIndex?: number;
@@ -449,14 +449,14 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     async (file: File, canWrite: () => boolean) => {
       if (!canWrite()) return null;
       try {
-        return await pasteImage(session.id, file, canWrite);
+        return await pasteImage(session.id, file, surface, canWrite);
       } catch (e) {
         const reason = e instanceof PasteImageError ? e.reason : "failed";
         reportError(`${file.name || "Image"} not attached: ${UPLOAD_REFUSALS[reason]}`);
         return null;
       }
     },
-    [session.id],
+    [session.id, surface],
   );
 
   const focusSelf = useCallback(() => {

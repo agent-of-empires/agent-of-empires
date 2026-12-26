@@ -75,6 +75,10 @@ through its API (#2734, terms in `CONTEXT.md`). Build toward that:
 
 - Put a new Session state change or Daemon-read config write behind a Daemon
   endpoint, and have each Client call it.
+- A user-facing feature added to the TUI or the Web dashboard belongs in the
+  other one too. Build both in the same PR, or open an issue for the missing
+  side and link it in the PR. Leave one out only when it makes no sense there
+  (a phone gesture, a tmux key), and say so in the PR.
 - In a Client, tell errors apart by status and `AoE-Error-Code`; when a Client
   needs to name a refusal, add an `ApiErrorCode` on the Daemon.
 - Read ADRs [0003](docs/adr/0003-local-transport-uds-service-and-disk-fallback.md)

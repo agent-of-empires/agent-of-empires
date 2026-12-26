@@ -445,6 +445,10 @@ pub fn dispatch(
             ctx.require(CAP_NOTIFICATIONS)?;
             ui_notify(state, ctx, params)
         }
+        "ui.notify.clear" => {
+            ctx.require(CAP_NOTIFICATIONS)?;
+            ui_notify_clear(state, ctx, params)
+        }
         "ui.open_url" => {
             ctx.require(CAP_BROWSER_OPEN)?;
             ui_open_url(state, ctx, params)
@@ -1370,6 +1374,34 @@ fn ui_notify(
     Ok(reply)
 }
 
+fn ui_notify_clear(
+    state: &HostApiState,
+    ctx: &PluginRpcContext,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    let push_param = params
+        .get("push")
+        .ok_or_else(|| DispatchError::invalid_params("missing param \"push\""))?;
+    let tag = push_tag(Some(push_param))?
+        .ok_or_else(|| DispatchError::invalid_params("missing push tag"))?;
+    let session_id = optional_str_param(params, "session_id")?.map(str::to_string);
+    let target = match &session_id {
+        Some(id) => PushTarget::Session(id.clone()),
+        None => PushTarget::Dashboard,
+    };
+    let phone_push = PhonePush {
+        clear: true,
+        toast: false,
+        session_id: session_id.clone(),
+        ..PhonePush::new(&ctx.plugin_id, tag, "", None, target)
+    };
+    if !state.ui.is_current(&ctx.plugin_id, ctx.ui_generation) {
+        return Err(ui_dispatch_error(UiError::StaleWorker));
+    }
+    let queued = state.phone_pushes.request(phone_push);
+    Ok(json!({ "push": if queued { "queued" } else { "rate_limited" } }))
+}
+
 /// The `tag` of a notification's `push` `{ tag }`: what the notification is about.
 fn push_tag(push: Option<&Value>) -> Result<Option<&str>, DispatchError> {
     let push = match push {
@@ -2204,6 +2236,21 @@ pub(crate) mod tests {
         let notifs = state.ui_snapshot().notifications;
         assert_eq!(notifs.len(), 2);
         assert_eq!(notifs[1].href.as_deref(), Some("https://example.com/pr/1"));
+    }
+
+    #[test]
+    fn ui_notify_clear_retracts_with_a_queued_or_rate_limited_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ui_ctx(&state, &[CAP_NOTIFICATIONS], UiSlot::Notification, "n");
+        let mut sent = state.phone_pushes();
+        let params = json!({ "push": { "tag": "c-1" } });
+        let reply = dispatch(&state, &c, "ui.notify.clear", &params).unwrap();
+        assert_eq!(reply["push"], json!("queued"));
+        assert!(sent.try_recv().unwrap().clear);
+        // Missing push tag is invalid_params.
+        let err = dispatch(&state, &c, "ui.notify.clear", &json!({})).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::server::session_store::NativeSessionStore;
 use crate::session::{BeforeStartHook, Instance, Releasing, SessionStore};
 use anyhow::{Context, Result};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) struct LaunchExclusion {
     state: Arc<crate::server::AppState>,
@@ -13,6 +14,8 @@ pub(crate) struct LaunchExclusion {
     /// Set while the guards are given up for a hook run: whether the launch held the
     /// submission guard, which [`Self::reacquire`] takes back.
     released: Option<bool>,
+    /// Ends every wait for the guards, see [`Self::acquire_cancellable`].
+    cancelled: CancellationToken,
 }
 
 impl LaunchExclusion {
@@ -40,7 +43,26 @@ impl LaunchExclusion {
             instance: Some(instance),
             submission,
             released: None,
+            cancelled: CancellationToken::new(),
         })
+    }
+
+    /// [`Self::acquire`] for a launch that already holds its lease. A purge keeps the guards
+    /// until that lease is gone, so `cancelled` ends this wait and the one after a hook.
+    /// `None` when it did.
+    pub(crate) async fn acquire_cancellable(
+        state: Arc<crate::server::AppState>,
+        id: &str,
+        submission: bool,
+        cancelled: &CancellationToken,
+    ) -> Option<Result<Self>> {
+        let acquired = cancelled
+            .run_until_cancelled(Self::acquire(state, id, submission))
+            .await?;
+        Some(acquired.map(|exclusion| Self {
+            cancelled: cancelled.clone(),
+            ..exclusion
+        }))
     }
 
     /// Gives the guards up for a hook run, which holds the session's resolution slot. It
@@ -62,11 +84,13 @@ impl LaunchExclusion {
         let Some(submission) = self.released else {
             return Ok(());
         };
-        *self = tokio::runtime::Handle::current().block_on(Self::acquire(
+        let acquired = tokio::runtime::Handle::current().block_on(Self::acquire_cancellable(
             self.state.clone(),
             &instance.id,
             submission,
-        ))?;
+            &self.cancelled,
+        ));
+        *self = acquired.context("the launch was cancelled during its hook")??;
         validate_launch(store, instance)
     }
 

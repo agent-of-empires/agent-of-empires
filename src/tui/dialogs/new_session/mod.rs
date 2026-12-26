@@ -338,6 +338,10 @@ pub struct NewSessionDialog {
     /// Inline confirm for creating a missing directory; the bool is the
     /// Yes/No selection.
     pub(super) confirm_create_dir: Option<bool>,
+    /// A Structured view fork runs on the host although this path's sessions start sandboxed.
+    fork_leaves_sandbox: bool,
+    /// Inline confirm for that, with the Yes/No selection.
+    pub(super) confirm_host_fork: Option<bool>,
     /// Skips the path canonicalize/exists checks on submit: the server
     /// provisions the scratch directory. Mutually exclusive with worktree mode.
     pub(super) scratch: bool,
@@ -365,7 +369,7 @@ pub struct NewSessionDialog {
     /// Entry rows of the expanded, idle editable list in the open overlay,
     /// keyed by entry index.
     pub(super) list_entry_rects: Vec<(usize, ratatui::layout::Rect)>,
-    /// `[y]es` / `[N]o` of the create-directory prompt, keyed by the choice.
+    /// `[y]es` / `[N]o` of the open inline confirm, keyed by the choice.
     pub(super) confirm_create_rects: Vec<(bool, ratatui::layout::Rect)>,
     /// Rows the pointer can highlight on the visible panel, rebuilt per frame.
     pub(super) hover_rects: Vec<ratatui::layout::Rect>,
@@ -806,6 +810,8 @@ impl NewSessionDialog {
             path_ghost: None,
             group_ghost: None,
             confirm_create_dir: None,
+            fork_leaves_sandbox: false,
+            confirm_host_fork: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -906,6 +912,10 @@ impl NewSessionDialog {
         self.fork_seed = Some(seed);
         if self.terminal_fork() {
             self.structured_capable = false;
+        } else {
+            self.fork_leaves_sandbox = self.sandbox_enabled && !self.sandbox_required;
+            self.set_sandbox_enabled(false);
+            self.seed_defaults_for_path();
         }
         self.apply_structured_default();
     }
@@ -922,7 +932,7 @@ impl NewSessionDialog {
     /// A structured fork seeds the child through the ACP `session/fork` handshake; a
     /// terminal child would carry the parent's ACP id without that handshake, so the
     /// view follows the seed whatever the configured default.
-    fn structured_fork(&self) -> bool {
+    pub(super) fn structured_fork(&self) -> bool {
         matches!(
             self.fork_seed,
             Some(crate::session::ForkSeed::Structured { .. })
@@ -1043,7 +1053,7 @@ impl NewSessionDialog {
 
     /// Switch the sandbox, loading or dropping the environment that goes with it.
     fn set_sandbox_enabled(&mut self, enabled: bool) {
-        let enabled = enabled || self.sandbox_required;
+        let enabled = enabled || (self.sandbox_required && !self.structured_fork());
         self.sandbox_enabled = enabled;
         if enabled {
             let config = self.resolve_config_for_path(&self.profile);
@@ -1266,6 +1276,11 @@ impl NewSessionDialog {
             || overridden.unwrap_or(config.sandbox.enabled_by_default)
                 && self.docker_available
                 && !self.selected_tool_host_only();
+        if self.structured_fork() {
+            // With the sandbox required, the Daemon refuses the fork and names the setting.
+            self.fork_leaves_sandbox = on && !self.sandbox_required;
+            return;
+        }
         if on != self.sandbox_enabled {
             self.set_sandbox_enabled(on);
         }
@@ -1406,7 +1421,8 @@ impl NewSessionDialog {
             mcp_access: take(open),
             worktree: take(open && !is_host_only),
             sandbox: take(
-                open && (self.sandbox_required || (self.docker_available && !is_host_only)),
+                open && !self.structured_fork()
+                    && (self.sandbox_required || (self.docker_available && !is_host_only)),
             ),
             group: take(open),
             count: next,
@@ -1686,6 +1702,8 @@ impl NewSessionDialog {
             path_ghost: None,
             group_ghost: None,
             confirm_create_dir: None,
+            fork_leaves_sandbox: false,
+            confirm_host_fork: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -1788,6 +1806,8 @@ impl NewSessionDialog {
             path_ghost: None,
             group_ghost: None,
             confirm_create_dir: None,
+            fork_leaves_sandbox: false,
+            confirm_host_fork: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -1879,7 +1899,7 @@ impl NewSessionDialog {
         // The prompt's answers act like their `y` / `n` keys.
         if let Some(yes) = super::hit(&self.confirm_create_rects, col, row) {
             let key = if yes { 'y' } else { 'n' };
-            return Some(self.handle_confirm_create_dir_key(KeyEvent::from(KeyCode::Char(key))));
+            return Some(self.handle_key(KeyEvent::from(KeyCode::Char(key))));
         }
 
         let mut hit_field = super::hit(&self.focusable_rects, col, row)?;
@@ -2064,6 +2084,12 @@ impl NewSessionDialog {
         if self.confirm_create_dir.is_some() {
             return self.handle_confirm_create_dir_key(key);
         }
+        if self.confirm_host_fork.is_some() {
+            return match confirm_answer(&mut self.confirm_host_fork, key) {
+                Some(true) => self.check_path_and_submit(),
+                _ => DialogResult::Continue,
+            };
+        }
 
         if self.group_picker.is_active() {
             if let ListPickerResult::Selected(value) = self.group_picker.handle_key(key) {
@@ -2197,20 +2223,16 @@ impl NewSessionDialog {
                     self.focused_field = self.path_field();
                     return DialogResult::Continue;
                 }
-                // The server provisions the scratch dir, so no path check.
-                if !self.scratch {
-                    let path_str = self.path.value().trim().to_string();
-                    let resolved = path_input::expand_tilde(&path_str);
-                    if !std::path::Path::new(&resolved).exists() {
-                        self.confirm_create_dir = Some(false);
+                if self.structured_fork() {
+                    if self.submission_blocked_by_unresolved_overrides() {
+                        return DialogResult::Continue;
+                    }
+                    if self.fork_leaves_sandbox {
+                        self.confirm_host_fork = Some(false);
                         return DialogResult::Continue;
                     }
                 }
-                if !self.validate_structured() || self.submission_blocked_by_unresolved_overrides()
-                {
-                    return DialogResult::Continue;
-                }
-                self.build_submit_result()
+                self.check_path_and_submit()
             }
             KeyCode::Tab | KeyCode::Down => {
                 if self.focused_field == self.path_field() {
@@ -2914,6 +2936,9 @@ impl NewSessionDialog {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if self.confirm_create_dir.is_some() || self.confirm_host_fork.is_some() {
+            return;
+        }
         // An open picker is on top and owns typing, so it owns a paste too.
         for picker in [
             &mut self.group_picker,
@@ -3077,41 +3102,30 @@ impl NewSessionDialog {
         })
     }
 
+    fn check_path_and_submit(&mut self) -> DialogResult<NewSessionData> {
+        // The server provisions the scratch dir, so no path check.
+        if !self.scratch {
+            let path_str = self.path.value().trim().to_string();
+            let resolved = path_input::expand_tilde(&path_str);
+            if !std::path::Path::new(&resolved).exists() {
+                self.confirm_create_dir = Some(false);
+                return DialogResult::Continue;
+            }
+        }
+        if !self.validate_structured() || self.submission_blocked_by_unresolved_overrides() {
+            return DialogResult::Continue;
+        }
+        self.build_submit_result()
+    }
+
     fn handle_confirm_create_dir_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
-        let selected = self.confirm_create_dir.as_mut().unwrap();
-        match key.code {
-            KeyCode::Left | KeyCode::Char('h') => {
-                *selected = true;
-                DialogResult::Continue
-            }
-            KeyCode::Right | KeyCode::Char('l') => {
-                *selected = false;
-                DialogResult::Continue
-            }
-            KeyCode::Tab => {
-                *selected = !*selected;
-                DialogResult::Continue
-            }
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                self.confirm_create_dir = None;
-                self.try_create_dir_and_submit()
-            }
-            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-                self.confirm_create_dir = None;
+        match confirm_answer(&mut self.confirm_create_dir, key) {
+            Some(true) => self.try_create_dir_and_submit(),
+            Some(false) => {
                 self.focused_field = self.path_field();
                 DialogResult::Continue
             }
-            KeyCode::Enter => {
-                let yes = *selected;
-                self.confirm_create_dir = None;
-                if yes {
-                    self.try_create_dir_and_submit()
-                } else {
-                    self.focused_field = self.path_field();
-                    DialogResult::Continue
-                }
-            }
-            _ => DialogResult::Continue,
+            None => DialogResult::Continue,
         }
     }
 
@@ -3130,6 +3144,31 @@ impl NewSessionDialog {
             }
         }
     }
+}
+
+/// Feeds `key` to an open inline confirm, closing it once answered.
+fn confirm_answer(confirm: &mut Option<bool>, key: KeyEvent) -> Option<bool> {
+    let selected = confirm.as_mut()?;
+    let answer = match key.code {
+        KeyCode::Char('y') | KeyCode::Char('Y') => true,
+        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => false,
+        KeyCode::Enter => *selected,
+        KeyCode::Left | KeyCode::Char('h') => {
+            *selected = true;
+            return None;
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            *selected = false;
+            return None;
+        }
+        KeyCode::Tab => {
+            *selected = !*selected;
+            return None;
+        }
+        _ => return None,
+    };
+    *confirm = None;
+    Some(answer)
 }
 
 fn recent_picker() -> ListPicker {

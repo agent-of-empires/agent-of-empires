@@ -251,7 +251,7 @@ async fn acp_restart_requires_the_selected_daemons_ack_without_replay() {
 
 #[tokio::test]
 #[parallel]
-async fn acp_stop_worker_never_replays_or_uses_local_store() {
+async fn acp_stop_and_kill_worker_never_replay_or_use_local_store() {
     use axum::{
         extract::Path,
         http::StatusCode,
@@ -263,6 +263,8 @@ async fn acp_stop_worker_never_replays_or_uses_local_store() {
     use std::sync::{Arc, Mutex};
 
     let fixture = Fixture::new();
+    let sessions = fixture.app.join("profiles/main/sessions.json");
+    let session_bytes = std::fs::read(&sessions).unwrap();
     #[cfg(unix)]
     let (mut worker, record_path, record_bytes) = {
         use agent_of_empires::process::worker_registry::WorkerRecord;
@@ -302,7 +304,7 @@ async fn acp_stop_worker_never_replays_or_uses_local_store() {
             delete({
                 let seen = seen.clone();
                 move |Path(id): Path<String>| {
-                    seen.lock().unwrap().push((id, None));
+                    seen.lock().unwrap().push((id, None, None));
                     async { StatusCode::NO_CONTENT }
                 }
             }),
@@ -312,9 +314,12 @@ async fn acp_stop_worker_never_replays_or_uses_local_store() {
             post({
                 let seen = seen.clone();
                 move |Path(id): Path<String>, Json(body): Json<Value>| {
-                    seen.lock()
-                        .unwrap()
-                        .push((id.clone(), body["timeout_secs"].as_u64()));
+                    let worker_only = body["worker_only"].as_bool();
+                    seen.lock().unwrap().push((
+                        id.clone(),
+                        body["timeout_secs"].as_u64(),
+                        worker_only,
+                    ));
                     async move {
                         match id.as_str() {
                             "exact" => {
@@ -338,6 +343,9 @@ async fn acp_stop_worker_never_replays_or_uses_local_store() {
                                 json!({"outcome": "stopped", "session_id": "neighbor", "pid": 42}),
                             )
                             .into_response(),
+                            "legacy" if worker_only == Some(true) => {
+                                StatusCode::UNPROCESSABLE_ENTITY.into_response()
+                            }
                             _ => StatusCode::NOT_FOUND.into_response(),
                         }
                     }
@@ -348,15 +356,20 @@ async fn acp_stop_worker_never_replays_or_uses_local_store() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let cases = [
-        ("exact", None),
-        ("absent", Some(0)),
-        ("unbound", Some(1)),
-        ("pending", Some(2)),
-        ("uncertain", Some(u64::MAX)),
-        ("legacy", None),
+        ("stop", "exact", None),
+        ("stop", "absent", Some(0)),
+        ("stop", "unbound", Some(1)),
+        ("stop", "pending", Some(2)),
+        ("stop", "uncertain", Some(u64::MAX)),
+        ("stop", "legacy", None),
+        ("kill", "exact", None),
+        ("kill", "absent", None),
+        ("kill", "pending", None),
+        ("kill", "uncertain", None),
+        ("kill", "legacy", None),
     ];
-    for (id, timeout) in cases {
-        let mut command = fixture.command(&["--daemon-url", &url, "acp", "stop", id]);
+    for (verb, id, timeout) in cases {
+        let mut command = fixture.command(&["--daemon-url", &url, "acp", verb, id]);
         if let Some(timeout) = timeout {
             command.args(["--timeout-secs", &timeout.to_string()]);
         }
@@ -364,35 +377,58 @@ async fn acp_stop_worker_never_replays_or_uses_local_store() {
             .output()
             .await
             .unwrap();
-        match id {
-            "exact" | "absent" => {
-                let text = if id == "exact" {
-                    "Stopped agent worker for exact (PID 42).\n"
-                } else {
-                    "No matching agent workers.\n"
+        match (verb, id) {
+            (_, "exact") | ("stop", "absent") => {
+                let text = match (verb, id) {
+                    ("kill", _) => "Killed agent worker for exact (PID 42).\n",
+                    (_, "exact") => "Stopped agent worker for exact (PID 42).\n",
+                    _ => "No matching agent workers.\n",
                 };
                 assert!(output.status.success(), "{output:?}");
                 assert_eq!(output.stdout, text.as_bytes());
             }
-            "unbound" => {
+            ("kill", "absent") => assert_refused(
+                &output,
+                "No agent worker registry entry for session absent on the selected Daemon",
+            ),
+            (_, "unbound") => {
                 assert_refused(&output, "Worker identity could not be verified");
                 assert!(!String::from_utf8_lossy(&output.stderr).contains("stop committed"));
             }
-            "pending" => {
+            (_, "pending") => {
                 assert_refused(
                     &output,
-                    "ACP stop committed for pending; Worker retirement is pending",
+                    &format!("ACP {verb} committed for pending; Worker retirement is pending"),
                 );
                 assert!(String::from_utf8_lossy(&output.stderr).contains("before retrying"));
             }
-            "uncertain" => assert_refused(&output, "ACP stop outcome unknown"),
+            (_, "uncertain") => assert_refused(&output, &format!("ACP {verb} outcome unknown")),
             _ => assert_refused(&output, "upgrade and restart it on its host"),
         }
     }
     assert_eq!(
         *seen.lock().unwrap(),
-        cases.map(|(id, secs)| (id.into(), Some(secs.unwrap_or(5))))
+        cases.map(|(verb, id, secs)| {
+            let kill = verb == "kill";
+            (
+                id.into(),
+                Some(secs.unwrap_or(if kill { 0 } else { 5 })),
+                kill.then_some(true),
+            )
+        })
     );
+    let unused = tokio::net::TcpSocket::new_v4().unwrap();
+    unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", unused.local_addr().unwrap());
+    assert_refused(
+        &fixture.run(&["--daemon-url", &url, "acp", "kill", "absent"]),
+        "AOE_DAEMON_URL is set but the daemon at that URL is unreachable",
+    );
+    assert_refused(
+        &fixture.run(&["--no-autostart", "acp", "kill", "absent"]),
+        "aoe serve",
+    );
+    assert_eq!(std::fs::read(sessions).unwrap(), session_bytes);
     #[cfg(unix)]
     {
         assert!(worker.try_wait().unwrap().is_none());
