@@ -198,8 +198,11 @@ async fn spawn_acp_inner(
     if let Some(response) = refuse_if_stored_row_shelved(&state, &instance).await {
         return response;
     }
-    if let Err(refusal) = instance.require_resolved_acp_selection() {
-        return supervisor_error_response("spawn refused", &refusal.into());
+    let retry = instance.prepared_acp_retry().cloned().map(Arc::new);
+    if retry.is_none() {
+        if let Err(refusal) = instance.require_resolved_acp_selection() {
+            return supervisor_error_response("spawn refused", &refusal.into());
+        }
     }
     let quota = match rate_limit_resume_probe(&state, &id).await {
         Ok(quota) => quota,
@@ -317,7 +320,7 @@ async fn spawn_acp_inner(
     };
     let origin = retry_origin(&instance);
     let (instance, resume_reservation) = match Box::pin(
-        crate::server::api::sessions::resume_structured_stop(&state, instance, None),
+        crate::server::api::sessions::resume_structured_stop(&state, instance, retry.clone()),
     )
     .await
     {
@@ -350,7 +353,7 @@ async fn spawn_acp_inner(
     };
     let prepared = RetryStartingGuard::prepare(&state, &id, origin).await;
     let mut admission = crate::acp::supervisor::LaunchAdmission {
-        establishment: reservation.establishment.clone(),
+        establishment: reservation.establishment.clone().or(retry),
         store: native.clone(),
         generation: instance.lifecycle_generation,
         namespace: Some(state.profile_namespace.clone()),
@@ -607,8 +610,10 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             Err(response) => return response,
         }
     } else {
-        if let Err(refusal) = preflight_instance.require_resolved_acp_selection() {
-            return supervisor_error_response("restart refused", &refusal.into());
+        if preflight_instance.prepared_acp_retry().is_none() {
+            if let Err(refusal) = preflight_instance.require_resolved_acp_selection() {
+                return supervisor_error_response("restart refused", &refusal.into());
+            }
         }
         None
     };

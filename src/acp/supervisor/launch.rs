@@ -1098,8 +1098,16 @@ impl<S: BroadcastSink> Supervisor<S> {
                                 Some(projection) => {
                                     projection.seal_unissued_establishment(attempt, producer)
                                 }
-                                // The original constructor installs its projection before runner birth.
-                                None => lease.spawned_runner().is_none(),
+                                None => {
+                                    lease.spawned_runner().is_none()
+                                        && matches!(
+                                            error,
+                                            SupervisorError::Acp(
+                                                AcpError::ProjectPathMissing { .. }
+                                                    | AcpError::AgentCliMissing { .. }
+                                            )
+                                        )
+                                }
                             }
                         }));
                 if unissued {
@@ -3480,15 +3488,8 @@ async fn prepare_establishment(
 impl super::LaunchAdmission {
     /// Caller proves no RPC was issued. The store compares the exact source on commit.
     pub async fn release_unissued_selection(&self, producer: uuid::Uuid) {
-        use crate::acp::establishment::{CreationStage, EstablishmentOrigin};
         let Some(attempt) = self.establishment.as_ref().filter(|attempt| {
-            matches!(
-                attempt.origin,
-                EstablishmentOrigin::Selection
-                    | EstablishmentOrigin::Creation {
-                        stage: CreationStage::Admitted
-                    }
-            ) && attempt.producer.is_none_or(|bound| bound == producer)
+            attempt.can_retry_unissued() && attempt.producer.is_none_or(|bound| bound == producer)
         }) else {
             return;
         };

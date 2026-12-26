@@ -1285,7 +1285,14 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
         let id = "retry-gone";
-        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+        let missing = project.path().join("missing");
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = launches.clone();
+        let launcher = Arc::new(move |mut config: crate::acp::acp_client::SpawnConfig, id| {
+            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            config.cwd.clone_from(&missing);
+            crate::acp::acp_client::AcpClient::spawn(config, id)
+        });
         let state = errored_retry_state_with(project.path(), id, launcher, None).await;
         let mut changes = state.status_tx.subscribe();
         let (gate, preparing) = RevertGate::arm(&format!("{id}#prepare"));

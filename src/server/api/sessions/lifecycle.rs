@@ -2253,10 +2253,10 @@ struct PendingResume {
 pub(crate) async fn resume_structured_stop(
     state: &Arc<AppState>,
     expected: Instance,
-    kind: Option<crate::acp::supervisor::ResumeKind>,
+    establishment: Option<Arc<crate::acp::establishment::EstablishmentAttempt>>,
 ) -> Result<(Instance, Option<crate::acp::supervisor::ResumeReservation>), axum::response::Response>
 {
-    resume_structured_stop_with_restart(state, expected, kind, None, None, true).await
+    resume_structured_stop_with_restart(state, expected, None, None, establishment, true).await
 }
 
 pub(crate) async fn resume_structured_stop_with_restart(

@@ -2286,6 +2286,19 @@ impl EstablishmentAttempt {
             }
     }
 
+    pub(super) fn can_retry_unissued(&self) -> bool {
+        self.switch_source.is_none()
+            && matches!(
+                self.origin,
+                EstablishmentOrigin::Selection
+                    | EstablishmentOrigin::Same
+                    | EstablishmentOrigin::Fresh
+                    | EstablishmentOrigin::Creation {
+                        stage: CreationStage::Admitted,
+                    }
+            )
+    }
+
     fn awaits_creation_admission(&self) -> bool {
         self.producer.is_none()
             && matches!(
@@ -2293,6 +2306,17 @@ impl EstablishmentAttempt {
                 EstablishmentOrigin::Creation {
                     stage: CreationStage::Ready,
                 }
+            )
+    }
+
+    fn awaits_explicit_retry(&self) -> bool {
+        self.producer.is_none()
+            && self.switch_source.is_none()
+            && matches!(
+                self.origin,
+                EstablishmentOrigin::Selection
+                    | EstablishmentOrigin::Same
+                    | EstablishmentOrigin::Fresh
             )
     }
 
@@ -2456,6 +2480,18 @@ impl Instance {
         self.selected_acp_target().map(|_| ())
     }
 
+    /// An explicit launch may resume this unbound choice; prompt delivery may not.
+    pub fn prepared_acp_retry(&self) -> Option<&EstablishmentAttempt> {
+        match &self.acp_establishment {
+            Some(AcpEstablishment::Pending { attempt })
+                if self.launch_is_finalized() && attempt.awaits_explicit_retry() =>
+            {
+                Some(attempt)
+            }
+            _ => None,
+        }
+    }
+
     pub fn selected_acp_target(&self) -> Result<EstablishmentTarget, EstablishmentRefusal> {
         if let Some(parent) = self.fork_pending.as_ref().filter(|id| !id.is_empty()) {
             return Ok(EstablishmentTarget::Fork {
@@ -2496,7 +2532,8 @@ impl Instance {
     ) -> anyhow::Result<EstablishmentAttempt> {
         match self.acp_establishment.as_ref() {
             Some(AcpEstablishment::Pending { attempt })
-                if recovery.is_none() && attempt.awaits_creation_admission() =>
+                if recovery.is_none()
+                    && (attempt.awaits_creation_admission() || attempt.awaits_explicit_retry()) =>
             {
                 anyhow::ensure!(
                     self.launch_is_finalized() && attempt.matches_pending(self, storage)?,
@@ -2504,11 +2541,13 @@ impl Instance {
                 );
                 let Some(AcpEstablishment::Pending { attempt }) = self.acp_establishment.as_mut()
                 else {
-                    unreachable!("checked pending creation");
+                    unreachable!("checked pending launch");
                 };
-                attempt.origin = EstablishmentOrigin::Creation {
-                    stage: CreationStage::Admitted,
-                };
+                if matches!(attempt.origin, EstablishmentOrigin::Creation { .. }) {
+                    attempt.origin = EstablishmentOrigin::Creation {
+                        stage: CreationStage::Admitted,
+                    };
+                }
                 Ok(attempt.as_ref().clone())
             }
             _ => self.arm_establishment(storage, false, recovery),
@@ -2723,20 +2762,22 @@ impl Instance {
         if !unissued {
             return Ok(());
         }
-        if let EstablishmentOrigin::Creation {
-            stage: CreationStage::Admitted,
-        } = expected.origin
-        {
+        if !expected.can_retry_unissued() {
+            return Ok(());
+        }
+        if expected.origin != EstablishmentOrigin::Selection {
             let mut attempt = match self.acp_establishment.take() {
                 Some(
                     AcpEstablishment::Pending { attempt }
                     | AcpEstablishment::Blocked { attempt, .. },
                 ) => attempt,
-                _ => unreachable!("matched unissued creation"),
+                _ => unreachable!("matched unissued establishment"),
             };
-            attempt.origin = EstablishmentOrigin::Creation {
-                stage: CreationStage::Ready,
-            };
+            if matches!(attempt.origin, EstablishmentOrigin::Creation { .. }) {
+                attempt.origin = EstablishmentOrigin::Creation {
+                    stage: CreationStage::Ready,
+                };
+            }
             attempt.producer = None;
             attempt.destination.authority = Some(AuthorityKey {
                 id: attempt.id,
@@ -2747,8 +2788,7 @@ impl Instance {
         }
         let previous = expected.preimage.authority;
         anyhow::ensure!(
-            expected.origin == EstablishmentOrigin::Selection
-                && expected.preimage.selection_matches(self)
+            expected.preimage.selection_matches(self)
                 && previous.is_none_or(|key| key.phase == AuthorityPhase::Applied),
             EstablishmentRefusal::Superseded
         );
@@ -3289,6 +3329,55 @@ mod tests {
                 .and_then(AcpEstablishment::attempt),
             Some(&replacement)
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn launch_retries_unissued_fresh_without_replacing_its_consent() {
+        use super::*;
+        use crate::session::{Status, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("fresh-retry", home.path().to_str().unwrap());
+        row.view = View::Structured;
+        row.status = Status::Idle;
+        row.acp_session_id = Some("old-conversation".into());
+        let recovery = EstablishmentRecovery {
+            expected: EstablishmentExpected::capture(&row, &storage).unwrap(),
+            action: EstablishmentRecoveryAction::Fresh,
+        };
+        let initial = row
+            .arm_acp_establishment(&storage, Some(&recovery))
+            .unwrap();
+        let mut after_failed_stop: Instance =
+            serde_json::from_slice(&serde_json::to_vec(&row).unwrap()).unwrap();
+        assert_eq!(
+            after_failed_stop
+                .arm_acp_establishment(&storage, None)
+                .unwrap(),
+            initial
+        );
+
+        let original = row
+            .bind_acp_producer(&storage, &initial, Uuid::new_v4())
+            .unwrap();
+        assert!(row.arm_acp_establishment(&storage, None).is_err());
+        row.block_acp_establishment(&storage, &original, EstablishmentBlockReason::NotIssued)
+            .unwrap();
+        row.release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        assert!(row.require_resolved_acp_selection().is_err());
+        assert_eq!(row.prepared_acp_retry(), Some(&initial));
+        let resumed = row.arm_acp_establishment(&storage, None).unwrap();
+        assert_eq!(resumed, initial);
+        assert!(row.acp_session_id.is_none());
+        let replacement = row
+            .bind_acp_producer(&storage, &resumed, Uuid::new_v4())
+            .unwrap();
+        row.release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        assert!(replacement.matches_pending(&row, &storage).unwrap());
     }
 
     #[test]
