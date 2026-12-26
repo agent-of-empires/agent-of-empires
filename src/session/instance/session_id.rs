@@ -254,8 +254,16 @@ impl Instance {
                         })
                 });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
-            // a container's store counts only when it is a host directory.
-            let absent = backend == Some(crate::agents::SessionCaptureBackend::Claude)
+            // a container's store counts only when it is a host directory. The built-in reader also
+            // answers for an id core's own launch recorded, though a plugin launches it now.
+            let recorded_by = if preassigns && self.launch_declaration.is_none() {
+                crate::plugin::bundled_agents::definition(&self.tool)
+                    .and_then(|agent| agent.session_support?.capture)
+                    .map(|capture| capture.backend)
+            } else {
+                backend
+            };
+            let absent = recorded_by == Some(crate::agents::SessionCaptureBackend::Claude)
                 && execution.map_or_else(
                     || !self.is_sandboxed(),
                     |execution| {

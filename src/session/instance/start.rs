@@ -1997,6 +1997,21 @@ mod tests {
             inst.apply_prepared_launch_state(&mut prepared, None);
             assert_eq!(inst.agent_session_binding.unwrap().provenance, provenance);
         }
+
+        // Core still sees that an id its own launch recorded was never written, not the plugin's.
+        std::fs::remove_dir_all(recorded.join("projects")).unwrap();
+        let prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        let owner = prepared.launch_declaration.clone();
+        assert!(owner.is_some());
+        for (launched_by, resumes) in [(None, false), (owner, true)] {
+            inst.launch_declaration = launched_by;
+            assert_eq!(
+                inst.acquire_session_id_with(prepared.execution.as_ref(), &|_| None),
+                (Some(sid.into()), resumes)
+            );
+        }
     }
 
     /// A declaration updated to a resume-only flag after an accepted absence report resumes the
