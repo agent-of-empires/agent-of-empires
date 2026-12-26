@@ -485,7 +485,7 @@ fn load_external(
     load_errors: &mut Vec<String>,
     paused_sandbox_rewrites: &mut Vec<(String, ValidationState)>,
 ) -> Vec<LoadedPlugin> {
-    let mut unpinned = Vec::new();
+    let unpinned = Vec::new();
     let root = match super::plugins_dir() {
         Ok(root) => root,
         Err(e) => {
