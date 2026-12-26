@@ -24,6 +24,10 @@ YOLO sessions are unaffected by Auto. To keep Manual, set `mode = "default"` und
 
 ## Approvals
 
+An approval card appears when an agent wants to run a tool that needs your consent. What the card shows and how it clears depend on whether the Session runs as a Worker or a pane.
+
+### Worker sessions
+
 When the agent wants to run a tool that needs approval, a card appears. **Benign** tools (read, search, list) take a single tap. **Destructive** ones (`rm -rf`, `git push --force`, writes to system paths) take an 800 ms long-press with a confirmation ring, so a single tap is reserved for deny. The web card shows a one-line preview of the call in its header (the command, or the path); a benign approval starts collapsed and a destructive one expanded.
 
 ```toml
@@ -37,6 +41,12 @@ The card clears as soon as your decision is accepted, and resolving one that alr
 On a phone, a pending approval, plan or question also shows in a bar just above the composer, which stays while the composer is folded away. A new request never opens anything by itself. **Answer** opens a sheet on the oldest request, with the same buttons as its card (a destructive one keeps its hold), and its arrows step through the rest. **Show in chat**, Escape or a swipe down folds the sheet back to the bar and keeps what you had typed; Show in chat also scrolls to the request's card. On a plan, **Keep planning** declines it and puts the cursor in the composer for your reply.
 
 Some agents put a **question** in the permission options rather than an allow/deny vocabulary (pi's `ask_user_question` sends one `allow_once` option per answer). The daemon spots that (every option carries the same kind, so there is no allow/deny meaning to read) and renders the labels as one button each. **Dismiss** cancels the request rather than answering it, so the agent is never handed an answer you did not pick, and a destructive tool keeps its hold-to-confirm on every answer that would run it. Lists mixing kinds stay on the Allow / Always / Deny buttons.
+
+### Pane sessions
+
+A pane Session's structured surface shows an approval card when its agent plugin both feeds the transcript and declares a reply transport. The Daemon publishes the plugin's pending approval on the Session row, and the dashboard draws the card on the pane Session's own cards surface. The card shows the plugin's prompt title and target when the plugin provides one, and offers **Allow** and **Deny** only: there is no Always and no hold-to-confirm. A prompt whose options are answers rather than allow and deny leaves no card here.
+
+Answering the card writes the plugin's reply and sends its declared keys into the pane. A successful response confirms only that the Daemon delivered the reply; the card stays until the provider acknowledges the prompt by no longer reporting it. Until then the card offers **Retry Allow** or **Retry Deny** for the choice you already made, and each Retry sends a fresh reply with a new response id and wakes the pane again. The Daemon records one choice per prompt and refuses a different one, so a Retry always repeats that choice. If the reply could not be written or the pane could not be woken, the card shows the reason and offers the same Retry; any other refusal or unconfirmed answer is shown on the card and leaves it answerable. The card clears when the provider stops reporting the prompt. A pane plugin that declares no reply transport shows no approval card.
 
 ### Approving from the TUI home list
 

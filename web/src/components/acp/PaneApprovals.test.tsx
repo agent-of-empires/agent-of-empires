@@ -3,7 +3,7 @@
 // the endpoint answers it through the agent's plugin, so the POST body is the pin.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { PaneApprovals } from "./PaneApprovals";
 import type { PendingApprovalSummary } from "../../lib/types";
@@ -144,6 +144,36 @@ describe("PaneApprovals", () => {
     expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("that approval is no longer pending");
     expect(deny.getAttribute("aria-disabled")).toBeNull();
     expect(document.activeElement).toBe(deny);
+  });
+
+  it("associates each prompt's controls with its title and target through Retry", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(204));
+    render(
+      <PaneApprovals
+        sessionId="s-1"
+        approvals={[
+          makeApproval({ nonce: "pane-a", tool_name: "Allow edit?", target: "src/app.ts" }),
+          makeApproval({ nonce: "pane-b", tool_name: "Run command?" }),
+        ]}
+      />,
+    );
+    const [cardA, cardB] = screen.getAllByTestId("pane-approval");
+    const description = (control: HTMLElement) =>
+      (control.getAttribute("aria-describedby") ?? "")
+        .split(" ")
+        .map((id) => document.getElementById(id)?.textContent ?? null);
+    const allowA = within(cardA).getByRole("button", { name: /^Allow$/ });
+    const denyA = within(cardA).getByRole("button", { name: /^Deny$/ });
+    const allowB = within(cardB).getByRole("button", { name: /^Allow$/ });
+
+    expect(description(allowA)).toEqual(["Allow edit?", "src/app.ts"]);
+    expect(description(denyA)).toEqual(["Allow edit?", "src/app.ts"]);
+    expect(description(allowB)).toEqual(["Run command?"]);
+
+    fireEvent.click(allowA);
+
+    const retryA = await within(cardA).findByRole("button", { name: /Retry Allow/ });
+    expect(description(retryA)).toEqual(["Allow edit?", "src/app.ts"]);
   });
 
   it("drops a card whose prompt the daemon no longer holds", async () => {
