@@ -556,6 +556,7 @@ fn local_owner() -> Response {
 mod tests {
     use super::*;
     use crate::server::login::LoginManager;
+    use crate::server::push::{subscription_is_current, PushState};
     use crate::server::test_support;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -707,6 +708,7 @@ mod tests {
     impl Dashboard {
         fn new(passphrase: Option<&str>, origin: &str, read_only: bool) -> Self {
             let host = norm_host(&authority_from_url(origin).unwrap());
+            let push = PushState::init(&crate::session::get_app_dir().unwrap()).unwrap();
             let state = test_support::build_test_app_state_with_policy_configured(
                 Vec::new(),
                 vec![host],
@@ -715,6 +717,8 @@ mod tests {
                 |state| {
                     state.login_manager = Arc::new(restarted(passphrase));
                     state.read_only = read_only;
+                    state.push = Some(Arc::new(push));
+                    state.push_enabled = true;
                 },
             );
             let app = test_support::build_router_for_test(state.clone());
@@ -831,8 +835,25 @@ mod tests {
         let manager = &dash.state.login_manager;
         assert!(manager.validate_session(session, &PHONE).await);
         assert!(!manager.is_elevated(session).await);
+
+        let endpoint = "https://push.example.com/phone";
+        let subscribe = serde_json::json!({
+            "endpoint": endpoint,
+            "keys": { "p256dh": "key", "auth": "auth" },
+        });
+        let signed_in = Some((session.as_str(), &PHONE));
+        let (status, ..) = dash
+            .send("POST", "/api/push/subscribe", ORIGIN, signed_in, subscribe)
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let push = dash.state.push.as_ref().unwrap();
+        let bound = push.store.get(endpoint).await.unwrap();
+        assert_eq!(bound.login_session.as_ref(), Some(session));
+        assert!(subscription_is_current(push, manager, &bound).await);
+
         assert!(manager.revoke_session(session).await);
         assert!(!manager.session_live(session).await);
+        assert!(!subscription_is_current(push, manager, &bound).await);
         assert!(manager.session_live(&maker).await);
         let (status, ..) = dash.send("POST", COLLECT, ORIGIN, None, phone).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "revoked, so not again");
