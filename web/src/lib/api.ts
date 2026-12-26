@@ -37,7 +37,7 @@ import type {
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
 import type { LivePaneControl } from "./liveControl";
-import { forgetHomeShell, homeShellPane, rememberHomeShell } from "./homeShells";
+import { homeShellClosed, homeShellPane, rememberHomeShell } from "./homeShells";
 import { HOME_OWNER } from "./panes";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { scopeParam, type DiffScope } from "./diffScope";
@@ -640,11 +640,12 @@ export async function killTerminal(id: string, index: number): Promise<boolean> 
     if (id !== HOME_OWNER) return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
     await homeStarts.get(index);
     const pane = homeShellPane(index);
-    if (pane === null) return true;
-    const body = { input_pane: JSON.parse(pane) as unknown };
-    const ended = await fetchOk(`/api/home-terminal?index=${index}`, jsonInit("DELETE", body));
-    if (ended) forgetHomeShell(index);
-    return ended;
+    if (pane !== null) {
+      const body = { input_pane: JSON.parse(pane) as unknown };
+      if (!(await fetchOk(`/api/home-terminal?index=${index}`, jsonInit("DELETE", body)))) return false;
+    }
+    homeShellClosed(index);
+    return true;
   } catch {
     return false;
   }

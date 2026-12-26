@@ -89,12 +89,17 @@ test("a tab whose shell ended closes alone, and the switcher asks which shells r
 
 test("two quick clicks on + start two shells, and none starts while the running ones are unknown", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
-  const { list } = await boot(page, "/settings");
+  const { calls, list } = await boot(page, "/settings");
   await page.getByTestId("pane-toggle-terminal").click();
   const tabs = page.locator('[data-testid^="pane-tab-terminal:home:"]');
   await expect(tabs).toHaveCount(1);
   await page.getByRole("button", { name: "New terminal for This computer" }).dblclick();
   await expect(tabs).toHaveCount(3);
+  // A tab starts its shell once it is shown.
+  for (const index of [1, 2]) {
+    await page.getByTestId(`pane-tab-terminal:home:${index}`).click();
+    await expect.poll(() => calls).toContain(`POST?index=${index}`);
+  }
   list.fails = true;
   await page.getByRole("button", { name: "New terminal for This computer" }).click();
   await expect(page.getByRole("button", { name: /Could not open a new terminal/ })).toBeVisible();
