@@ -578,29 +578,21 @@ impl LoginManager {
     }
 
     /// Remove expired sessions. Returns when to call it again: a session ends on time, as its
-    /// open sockets do.
+    /// open sockets do. So this does not wait for a save; loading the store drops expired ones.
     pub async fn cleanup_expired(&self) -> Instant {
-        let before;
-        let after;
-        let next;
-        {
+        let next = {
             let mut sessions = self.sessions.write().await;
-            before = sessions.len();
             let now = Instant::now();
             sessions.retain(|_, s| now < s.expires_at);
-            after = sessions.len();
-            next = sessions
+            sessions
                 .values()
                 .map(|s| s.expires_at)
-                .fold(now + CLEANUP_INTERVAL, Instant::min);
-        }
+                .fold(now + CLEANUP_INTERVAL, Instant::min)
+        };
         self.page_tickets
             .write()
             .await
             .retain(|_, t| Instant::now() < t.expires_at);
-        if after != before {
-            self.persist().await;
-        }
         next
     }
 
