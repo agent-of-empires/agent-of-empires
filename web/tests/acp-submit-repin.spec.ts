@@ -55,7 +55,8 @@ test("neither the agent's own turn nor a reload moves a reader who scrolled up",
     document.addEventListener("scroll", record, true);
   });
   const takeTops = () => page.evaluate(() => (window as unknown as { takeTops: () => number[] }).takeTops());
-  const twoFrames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const twoFrames = () =>
+    page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   const { mock, viewport } = await openHistory(page, "story-keep-place");
   await viewport.evaluate((el) => {
     el.scrollTop = 400;
