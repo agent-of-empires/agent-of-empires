@@ -9,7 +9,7 @@ export function AgentPluginBanner({ hidden = false }: { hidden?: boolean }) {
   // Kept apart, since a read already on its way may still list a dismissed one.
   const [dismissed, setDismissed] = useState<string[]>([]);
 
-  // Read again when the user comes back, maybe from running the install command.
+  // Read again when the user comes back, maybe from running the install command, and every minute as the TUI does.
   useEffect(() => {
     if (hidden) return;
     let live = true;
@@ -20,10 +20,12 @@ export function AgentPluginBanner({ hidden = false }: { hidden?: boolean }) {
       });
     };
     read();
+    const timer = setInterval(read, 60_000);
     window.addEventListener("focus", read);
     document.addEventListener("visibilitychange", read);
     return () => {
       live = false;
+      clearInterval(timer);
       window.removeEventListener("focus", read);
       document.removeEventListener("visibilitychange", read);
     };
