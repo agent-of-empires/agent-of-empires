@@ -24,6 +24,8 @@ use crate::plugin::ui_state::{TerminalPage, UiSnapshot};
 
 /// The daemon revives, waits for readiness and delivers before it answers a terminal send.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// The plugins' answer waits for this one, so a slow tmux must not hold it up.
+const HOME_TERMINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// ACP restart waits for sandbox preparation, hooks and the adapter handshake.
 const ACP_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
@@ -615,7 +617,8 @@ impl HttpClient {
     /// predates it.
     pub async fn home_terminal_page(&self) -> Result<Option<TerminalPage>, HttpError> {
         let url = format!("{}/api/home-terminal", self.endpoint.base_url);
-        let res = self.execute(self.http.get(&url)).await?;
+        let request = self.http.get(&url).timeout(HOME_TERMINAL_TIMEOUT);
+        let res = self.execute(request).await?;
         if matches!(res.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
             return Ok(None);
         }
