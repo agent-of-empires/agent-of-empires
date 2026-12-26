@@ -473,7 +473,7 @@ function writeFakeAgentShims(binDir: string): void {
   }
   // A structured create refuses an adapter it can't find. These exit at once, so the
   // create passes and its spawn fails fast with nothing left running.
-  for (const name of ["claude-agent-acp", "codex-acp"]) {
+  for (const name of ["fake-agent-acp", "claude-agent-acp", "codex-acp"]) {
     const path = join(binDir, name);
     writeFileSync(path, "#!/bin/sh\nexit 1\n");
     chmodSync(path, 0o755);
@@ -499,7 +499,7 @@ function writeFakeAcpShim(
   for (const [key, value] of Object.entries(extraEnv ?? {})) {
     scriptLines.push(`export ${key}=${JSON.stringify(value)}`);
   }
-  for (const name of ["fake-agent", "claude", "claude-agent-acp", "opencode", "codex", "codex-acp"]) {
+  for (const name of ["fake-agent", "fake-agent-acp", "claude", "claude-agent-acp", "opencode", "codex", "codex-acp"]) {
     // The version gate keys off the binary name, so impersonate that agent's handshake. The native
     // `codex` shim makes the wizard offer codex even though the supervisor spawns `codex-acp`.
     const perName =

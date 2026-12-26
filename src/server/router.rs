@@ -759,6 +759,18 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/telemetry/structured-interaction",
             post(api::post_telemetry_structured_interaction).layer(read_only.clone()),
         )
+        // Under `/api/`, so its socket gets the 401 of a machine endpoint too.
+        .route(
+            "/api/home-terminal",
+            get(api::list_home_terminals)
+                .post(api::open_home_terminal)
+                .delete(api::close_home_terminal)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/home-terminal/live-ws",
+            get(live_ws::live_home_terminal_ws),
+        )
         // Terminal WebSockets (capture-streaming live view; the agent pane and
         // the paired host/container shells). The xterm PTY relay was removed.
         .route("/sessions/{id}/live-ws", get(live_ws::live_terminal_ws))

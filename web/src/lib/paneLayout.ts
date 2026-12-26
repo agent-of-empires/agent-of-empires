@@ -5,6 +5,7 @@ import { useLatestRef } from "../hooks/useLatestRef";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 import {
   BUILTIN_PANES,
+  HOME_OWNER,
   bindUnboundTerminalTabId,
   isTerminalTabId,
   paneRank,
@@ -52,6 +53,15 @@ interface LayoutStore {
   /** Terminal tabs every Session shows, as the last changed layout placed them; null until a change after an
    *  upgrade, so each Session keeps the terminals it had. */
   terminals: TerminalPlacement[] | null;
+  /** The terminal panel of the pages without a Session. */
+  page?: PagePanel;
+}
+
+/** Its tabs are the home terminal's, which stay out of the Sessions' docks, and every shared terminal tab. */
+export interface PagePanel {
+  open: boolean;
+  tabs: TabId[];
+  active: TabId | null;
 }
 
 const DOCKS: DockLocation[] = ["right", "bottom"];
@@ -335,6 +345,13 @@ function firstSharedTerminals(
   return placements;
 }
 
+/** The shared terminal set, or all the saved layouts hold when none was shared yet. */
+function sharedTerminals(s: LayoutStore): TerminalPlacement[] {
+  return s.terminals ?? firstSharedTerminals(s.sessions, "", emptyDockLayout(), emptyDockLayout());
+}
+
+const isHomeTab = (id: TabId) => parseTerminalTabId(id)?.sessionId === HOME_OWNER;
+
 /** The terminal tabs bound to `sessionId`'s shells. */
 export function sessionTerminals(layout: DockLayout, sessionId: string): TerminalPlacement[] {
   return terminalPlacements(layout).filter((t) => parseTerminalTabId(t.id)?.sessionId === sessionId);
@@ -472,6 +489,15 @@ function parseTerminals(v: unknown): TerminalPlacement[] | null {
   });
 }
 
+function parsePage(v: unknown): PagePanel | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const o = v as Record<string, unknown>;
+  const tabs = Array.isArray(o.tabs)
+    ? o.tabs.filter((t): t is string => typeof t === "string" && isTerminalTabId(t))
+    : [];
+  return { open: o.open === true, tabs: [...new Set(tabs)], active: typeof o.active === "string" ? o.active : null };
+}
+
 /** v4 if written, else v3, else the v2 layouts whose added terminals may still be live shells: keeping their tab
  *  ids and next index stops a new tab from reusing one. Other v2 layouts were seeds or simple toggles and are
  *  dropped. */
@@ -479,7 +505,12 @@ function loadStore(): LayoutStore {
   const raw = safeGetItem(LAYOUT_KEY);
   if (raw !== null) {
     const parsed = parseJson(raw, 4);
-    return { version: 4, sessions: parseSessions(parsed), terminals: parseTerminals(parsed?.terminals) };
+    return {
+      version: 4,
+      sessions: parseSessions(parsed),
+      terminals: parseTerminals(parsed?.terminals),
+      page: parsePage(parsed?.page),
+    };
   }
   const v3 = safeGetItem(V3_KEY);
   if (v3 !== null) return { version: 4, sessions: parseSessions(parseJson(v3, 3)), terminals: null };
@@ -535,7 +566,8 @@ function ownerLive(live: ReadonlySet<string>) {
 /** The Sessions with a stored layout or a stored terminal tab. */
 export function storedLayoutSessionIds(): string[] {
   const s = readStore();
-  const owners = (s.terminals ?? []).flatMap((t) => parseTerminalTabId(t.id)?.sessionId ?? []);
+  const tabs = [...(s.terminals ?? []).map((t) => t.id), ...(s.page?.tabs ?? [])];
+  const owners = tabs.flatMap((id) => parseTerminalTabId(id)?.sessionId ?? []);
   return [...Object.keys(s.sessions), ...owners];
 }
 
@@ -558,9 +590,79 @@ export function sweepOrphanPaneLayouts(live: ReadonlySet<string>): void {
     }
     const terminals = s.terminals?.filter((t) => kept(t.id)) ?? null;
     changed ||= (terminals?.length ?? 0) !== (s.terminals?.length ?? 0);
-    return changed ? { version: 4, sessions, terminals } : s;
+    const page = s.page && { ...s.page, tabs: s.page.tabs.filter(kept) };
+    changed ||= page?.tabs.length !== s.page?.tabs.length;
+    return changed ? { version: 4, sessions, terminals, page } : s;
   });
   if (safeGetItem(LAYOUT_KEY) !== null) for (const key of REPLACED_KEYS) safeRemoveItem(key);
+}
+
+function withoutPageTab(page: PagePanel, id: TabId): PagePanel {
+  const at = page.tabs.indexOf(id);
+  if (at < 0) return page;
+  const tabs = page.tabs.filter((t) => t !== id);
+  return { ...page, tabs, active: page.active === id ? (tabs[at] ?? tabs[tabs.length - 1] ?? null) : page.active };
+}
+
+/** `page` without the terminal tabs a Session closed, whose shells may have ended with them. */
+function withoutClosed(page: PagePanel, before: DockLayout, after: DockLayout): PagePanel {
+  const closed = terminalPlacements(before).filter((t) => !dockOf(after, t.id));
+  return closed.reduce((p, t) => withoutPageTab(p, t.id), page);
+}
+
+/** The page panel with the shared terminal tabs as they are now. */
+function shownPage(s: LayoutStore): PagePanel {
+  const page = s.page ?? { open: false, tabs: [], active: null };
+  if (!s.terminals) return page;
+  const shared = s.terminals.map((t) => t.id);
+  const own = page.tabs.filter((id) => isHomeTab(id) || shared.includes(id));
+  return { ...page, tabs: [...own, ...shared.filter((id) => !own.includes(id))] };
+}
+
+export interface PagePanelApi {
+  panel: PagePanel;
+  /** The panel's tabs now, also after an `await`. */
+  currentTabs: () => TabId[];
+  /** Shows the panel on `tabId`, adding the tab if it is new. A Session's tab opens in the Sessions' docks too. */
+  show: (tabId: TabId) => void;
+  hide: () => void;
+  /** Closes a tab here and in the Sessions' docks. */
+  closeTab: (tabId: TabId) => void;
+}
+
+const currentTabs = () => shownPage(readStore()).tabs;
+
+export function usePagePanel(): PagePanelApi {
+  const store = useSyncExternalStore(subscribe, readStore);
+  const panel = useMemo(() => shownPage(store), [store]);
+  const show = useCallback((tabId: TabId) => {
+    updateStore((s) => {
+      let { terminals } = s;
+      if (!isHomeTab(tabId)) {
+        terminals = sharedTerminals(s);
+        if (!terminals.some((t) => t.id === tabId))
+          terminals = [...terminals, { id: tabId, dock: terminals[0]?.dock ?? TERMINAL_DOCK }];
+      }
+      const { tabs } = shownPage({ ...s, terminals });
+      return {
+        ...s,
+        terminals,
+        page: { open: true, tabs: tabs.includes(tabId) ? tabs : [...tabs, tabId], active: tabId },
+      };
+    });
+  }, []);
+  const hide = useCallback(() => updateStore((s) => ({ ...s, page: { ...shownPage(s), open: false } })), []);
+  const closeTab = useCallback((tabId: TabId) => {
+    updateStore((s) => {
+      const page = withoutPageTab(shownPage(s), tabId);
+      return {
+        ...s,
+        terminals: (isHomeTab(tabId) ? s.terminals : sharedTerminals(s))?.filter((t) => t.id !== tabId) ?? null,
+        page: { ...page, open: page.open && page.tabs.length > 0 },
+      };
+    });
+  }, []);
+  return { panel, currentTabs, show, hide, closeTab };
 }
 
 export interface PaneLayoutApi {
@@ -637,6 +739,7 @@ export function usePaneLayout(
           terminals: s.terminals
             ? terminalPlacements(updated)
             : firstSharedTerminals(s.sessions, sessionId, current, updated),
+          page: s.page && withoutClosed(s.page, current, updated),
         };
       });
     },

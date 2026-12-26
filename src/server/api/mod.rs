@@ -10,6 +10,7 @@ mod client_log;
 mod file_provenance;
 mod git;
 mod groups;
+pub(crate) mod home_terminal;
 pub(crate) use groups::place_at_entering_edge;
 mod log_level;
 mod logs;
@@ -58,6 +59,7 @@ pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
 pub use client_log::post_client_log;
 pub use git::{is_git_repo, list_branches, list_worktrees};
 pub use groups::{collapse_group, create_group, delete_group, hide_group, move_group, reorder};
+pub use home_terminal::{close_home_terminal, list_home_terminals, open_home_terminal};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
 pub use mcp::{
@@ -788,6 +790,11 @@ mod tests {
             "agent_extensions.rs",
             include_str!("agent_extensions.rs"),
             &["decide_agent_extension"],
+        ),
+        (
+            "home_terminal.rs",
+            include_str!("home_terminal.rs"),
+            &["close_home_terminal", "open_home_terminal"],
         ),
         (
             "plugins.rs",
