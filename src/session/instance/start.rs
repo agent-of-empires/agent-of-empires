@@ -2402,6 +2402,9 @@ preassign = true
             let parent = row.resume_binding.as_mut().unwrap();
             parent.execution = None;
             parent.provenance = ConversationProvenance::Unknown;
+            let config = crate::session::get_app_dir().unwrap().join("config.toml");
+            let since_launch = std::fs::read_to_string(&config).unwrap() + "claude = \"~/new\"\n";
+            std::fs::write(config, since_launch).unwrap();
         });
         assert_eq!(carried, FORK_PARENT);
         assert_forks_parent(&launch.unwrap().command.unwrap());
