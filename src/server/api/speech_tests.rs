@@ -508,7 +508,7 @@ async fn a_replacement_saved_during_a_recording_counts_for_its_text() {
 }
 
 #[tokio::test]
-async fn my_words_are_not_shown_by_a_read_only_or_a_cityhall_daemon() {
+async fn my_words_and_suggestions_are_not_shown_by_a_read_only_or_a_cityhall_daemon() {
     let mut fixture = fixture();
     let modes: [fn(&mut AppState); 2] = [|s| s.read_only = true, |s| s.cityhall_mode = true];
     for mode in modes {
@@ -519,9 +519,65 @@ async fn my_words_are_not_shown_by_a_read_only_or_a_cityhall_daemon() {
             None,
             mode,
         ));
-        let (status, body) = fixture.call(Method::GET, "/api/speech/words", "", "").await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        for path in ["/api/speech/words", "/api/speech/suggestions"] {
+            let (status, body) = fixture.call(Method::GET, path, "", "").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        }
     }
+}
+
+#[test]
+fn a_fix_is_kept_as_two_texts_a_count_and_a_date_and_only_with_an_own_server() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fixture = runtime.block_on(async { fixture() });
+    let connect = |provider| {
+        let connection = Connection {
+            provider,
+            address: "http://127.0.0.1:9".into(),
+            model: "asr".into(),
+            sign_in: SignIn::None,
+        };
+        assert!(speech::save(&connection, speech::changes()).unwrap());
+    };
+    let path = "/api/speech/suggestions";
+    let file = crate::session::get_app_dir()
+        .unwrap()
+        .join("speech-fixes.json");
+    // A Client that sends more than the two texts must not get the rest stored.
+    let fix = json!({ "heard": "crown job", "wanted": "cron job", "message": "Fix the crown job" });
+    let send = || {
+        let body = json!({ "fixes": [&fix], "message": "Fix the crown job" }).to_string();
+        let (status, body) = runtime.block_on(fixture.call(Method::POST, path, "", body));
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    };
+
+    connect(Provider::Xai);
+    send();
+    assert!(!file.exists(), "a cloud provider is connected");
+    connect(Provider::Own);
+    let log = capture_log(|| {
+        send();
+        send();
+    });
+    assert!(!log.contains("crown") && !log.contains("cron"), "{log}");
+
+    let (_, body) = runtime.block_on(fixture.call(Method::GET, path, "", ""));
+    let shown: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let waiting = json!([{ "heard": "crown job", "wanted": "cron job", "times": 2 }]);
+    assert_eq!(
+        shown,
+        json!({ "on": true, "waiting": waiting, "dismissed": [] })
+    );
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert!(stored["fixes"][0]["last"].take().is_u64());
+    let kept = json!({
+        "heard": "crown job", "wanted": "cron job", "times": 2, "last": null, "dismissed": false,
+    });
+    assert_eq!(stored, json!({ "off": false, "fixes": [kept] }));
 }
 
 #[test]

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { NavigationType } from "react-router-dom";
 import { SettingsView } from "../SettingsView";
-import { fetchPlugins, fetchSettings, type PluginView } from "../../lib/api";
+import { fetchPlugins, fetchSettings, fetchSpeech, type PluginView } from "../../lib/api";
 
 const { SETTINGS } = vi.hoisted(() => ({
   SETTINGS: { sandbox: {}, updates: {}, acp: {}, session: {}, systemd: {}, logging: {}, theme: { name: "zinc" } },
@@ -31,6 +31,7 @@ const SCHEMA = [
 }));
 
 vi.mock("../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
   fetchDockerStatus: vi.fn(() => Promise.resolve({ available: false, runtime: null, runtime_name: null })),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchAgents: vi.fn(() => Promise.resolve(null)),
@@ -114,6 +115,18 @@ describe("SettingsView navigation", () => {
     await waitFor(() => expect(scroll.mock.contexts).toContain(row));
     expect(row.classList.contains("animate-settings-highlight")).toBe(true);
     scroll.mockRestore();
+  });
+
+  it("says at Speech how many suggested words wait", async () => {
+    const suggestions = { on: true, waiting: 3, phrases: [] };
+    vi.mocked(fetchSpeech).mockResolvedValueOnce({
+      connection: null,
+      local_server: null,
+      cloud_providers: [],
+      suggestions,
+    });
+    renderView("theme");
+    expect(await screen.findByRole("button", { name: "Speech 3 suggested" })).toBeTruthy();
   });
 
   it("reads the installed plugins again on return to their page, and not for another page", async () => {

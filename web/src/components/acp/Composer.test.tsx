@@ -192,6 +192,27 @@ describe("toolbar and send", () => {
     await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("waiting draft", undefined));
   });
 
+  it("counts a word fixed after dictating once the message is sent", async () => {
+    const suggestions = { on: true, waiting: 0, phrases: [] };
+    const fetched = vi.fn<typeof fetch>(async () =>
+      Response.json({ files: [], connection: { provider: "own", live_drafts: true }, suggestions }),
+    );
+    vi.stubGlobal("fetch", fetched);
+    vi.mocked(startRecorder).mockImplementation(async ({ policy }) => {
+      await policy();
+      return { levels: [], stop: () => async () => ({ ok: true, text: "Fix the crown job" }), cancel: () => {} };
+    });
+    const { textarea } = mount();
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    await waitFor(() => expect(textarea().value).toBe("Fix the crown job"));
+    fireEvent.change(textarea(), { target: { value: "Fix the cron job" } });
+    const posts = () => fetched.mock.calls.filter(([, init]) => init?.method === "POST").map(([, init]) => init!.body);
+    expect(posts()).toEqual([]);
+    fireEvent.click(await screen.findByRole("button", { name: "Send message" }));
+    expect(posts()).toEqual([JSON.stringify({ fixes: [{ heard: "crown", wanted: "cron" }] })]);
+  });
+
   it("offers another recording when nothing was heard at Stop", async () => {
     vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel: () => {} });
     mount();

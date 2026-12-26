@@ -307,7 +307,7 @@ export function Composer(props: Props) {
       clearScheduleAttempt(attempt);
       return false;
     }
-    if (clearConfirmed(attempt) && !dictation.unfinished(dictated)) dictation.sent();
+    if (clearConfirmed(attempt) && !dictation.unfinished(dictated)) dictation.sent(attempt.text);
     return true;
   };
   // Text the dictation left as it was is scheduled already: another Send would send it twice.
@@ -331,8 +331,9 @@ export function Composer(props: Props) {
 
   /** Try again goes with the text it belongs to; an empty box sends nothing, and leaving a queued message drops it. */
   const retireDictation = useCallback(() => {
-    if (!client.getState().text.trim() && attachments.supported.length === 0) return;
-    dictation.sent();
+    const { text } = client.getState();
+    if (!text.trim() && attachments.supported.length === 0) return;
+    dictation.sent(text);
     dictated.current = false;
   }, [client, attachments.supported, dictation]);
   const submitComposer = useCallback(() => {

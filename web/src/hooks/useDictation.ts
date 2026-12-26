@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchSpeech, type SpeechStatus, type SpeechText } from "../lib/api";
+import { fetchSpeech, sendSpeechFixes, type SpeechStatus, type SpeechText } from "../lib/api";
+import { dictate, fixesIn, NOTHING_DICTATED } from "../lib/speechFixes";
 import { microphoneInUse, NoSound, startRecorder, type Recorder } from "../lib/speechRecorder";
 
 /** The text box the words go into. */
@@ -64,6 +65,10 @@ export function useDictation(
   const final = useRef(false);
   /** The hints of the last start, for another one. */
   const wanted = useRef(hints);
+  /** Unset while fixes are not noticed: with a cloud provider, or switched off in Settings. */
+  const phrases = useRef<string[] | null>(null);
+  /** What dictation wrote into this text, to notice at Send what the user fixed. */
+  const dictated = useRef(NOTHING_DICTATED);
   /** What cancel brings back. */
   const original = useRef({ text: "", caret: 0 });
 
@@ -78,6 +83,8 @@ export function useDictation(
     learn(status);
     if (!status) return null;
     const connection = status === "refused" ? null : status.connection;
+    const suggestions = status === "refused" ? null : status.suggestions;
+    phrases.current = suggestions?.on ? suggestions.phrases : null;
     return { provider: connection?.provider ?? "none", live: !!connection?.live_drafts };
   };
 
@@ -93,6 +100,7 @@ export function useDictation(
     opening.current?.abort();
     recorder.current?.cancel();
     forget();
+    dictated.current = NOTHING_DICTATED;
     setProblem(null);
     enter("idle");
   };
@@ -151,6 +159,8 @@ export function useDictation(
     // First, as writing into the box can render at once: with "idle" the text is in.
     if (result.ok && result.text) {
       put(result.text);
+      const { before, draft, after } = placed.current;
+      if (phrases.current) dictated.current = dictate(dictated.current, before, draft, after);
       final.current = true;
     }
     enter("idle");
@@ -275,8 +285,11 @@ export function useDictation(
     /** Whether there are words still to come: one is under way, or failed since `latest` and can be tried again. */
     unfinished: (latest: object | null) =>
       now.current !== "idle" || ((!!transcribe.current || unheard.current) && attempt.current !== latest),
-    /** The text was sent: an old problem must not offer to write into the next one. */
-    sent: () => {
+    /** The text was sent: an old problem must not offer to write into the next one. With `text`, fixes in it count. */
+    sent: (text?: string) => {
+      const fixes = text && phrases.current && fixesIn(dictated.current, text, phrases.current);
+      if (fixes && fixes.length) void sendSpeechFixes(fixes);
+      dictated.current = NOTHING_DICTATED;
       transcribe.current = null;
       unheard.current = false;
       setProblem(null);

@@ -19,6 +19,7 @@ import { TerminalSettings } from "./TerminalSettings";
 import { FontSettings } from "./settings/FontSettings";
 import {
   fetchDevices,
+  fetchSpeech,
   fetchProfiles,
   fetchThemes,
   getSettingsSchema,
@@ -383,6 +384,12 @@ export function SettingsView({
     const nav = phoneList ? sectionListRef.current : sidebarRef.current;
     nav?.querySelector<HTMLElement>(`[data-settings-tab="${activeTab}"]`)?.focus();
   }, [hasSuggestionProviders, phoneList, activeTab]);
+  const [suggestedWords, setSuggestedWords] = useState(0);
+  const countSuggestedWords = () =>
+    void fetchSpeech().then((status) => {
+      if (status && status !== "refused") setSuggestedWords(status.suggestions?.waiting ?? 0);
+    });
+  useEffect(countSuggestedWords, []);
   const [deviceCount, setDeviceCount] = useState<number | null>(null);
   const [themeLabels, setThemeLabels] = useState<ReadonlyMap<string, string> | null>(null);
   useEffect(() => {
@@ -1041,7 +1048,7 @@ export function SettingsView({
       case "skills":
         return <SkillsManager readOnly={readOnly || cityhall} />;
       case "speech":
-        return <SpeechSetup readOnly={readOnly} />;
+        return <SpeechSetup readOnly={readOnly} onSuggested={countSuggestedWords} />;
       case "suggestions":
         return (
           <SuggestionsSettings
@@ -1063,6 +1070,7 @@ export function SettingsView({
     theme: typeof themeName === "string" ? themeLabels?.get(themeName) : undefined,
     profiles: profiles.length > 0 ? String(profiles.length) : undefined,
     devices: deviceCount === null ? undefined : String(deviceCount),
+    speech: suggestedWords ? String(suggestedWords) : undefined,
   };
   const showProfilePicker = !cityhall && profileScopedTabs.includes(activeTab);
   const showEveryProfile = !cityhall && showsEveryProfile(searchSchema, activeTab);
@@ -1166,7 +1174,13 @@ export function SettingsView({
                 }`}
               >
                 {item.icon}
-                {item.label}
+                {item.label}{" "}
+                {item.id === "speech" && listValues.speech && (
+                  <span className="ml-auto text-meta tabular-nums text-text-secondary">
+                    {listValues.speech}
+                    <span className="sr-only"> suggested</span>
+                  </span>
+                )}
               </button>
             ),
           )}

@@ -16,6 +16,7 @@ use crate::daemon::ApiErrorCode;
 use crate::util::secure_store::{check_path_security, write_private};
 
 mod providers;
+pub mod suggestions;
 pub mod words;
 pub use providers::{Cloud, Strategy};
 

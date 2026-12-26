@@ -1,11 +1,11 @@
 //! My words: the user's own list for their own Speech server. Its words go along as hints, and
 //! what the server often hears instead of one is replaced in the text.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{clean_hint, MAX_HINT_CHARS};
@@ -63,14 +63,14 @@ fn store_path() -> anyhow::Result<PathBuf> {
     Ok(crate::session::get_app_dir()?.join("speech-words.json"))
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
 }
 
 /// Stops at the first difference, since a request can hold a long text.
-fn same(a: &str, b: &str) -> bool {
+pub(super) fn same(a: &str, b: &str) -> bool {
     a.chars()
         .flat_map(char::to_lowercase)
         .eq(b.chars().flat_map(char::to_lowercase))
@@ -85,13 +85,16 @@ pub fn trouble() -> String {
 }
 
 pub fn load() -> anyhow::Result<MyWords> {
-    let path = store_path()?;
-    check_path_security(&path)?;
-    match std::fs::read(&path) {
+    read(&store_path()?)
+}
+
+pub(super) fn read<T: DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
+    check_path_security(path)?;
+    match std::fs::read(path) {
         // The error itself can quote a word, and it is logged.
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|e| anyhow!("{} is damaged at line {}", path.display(), e.line())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MyWords::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e.into()),
     }
 }
@@ -232,6 +235,18 @@ impl MyWords {
         Ok(())
     }
 
+    pub(super) fn all(&self) -> impl Iterator<Item = &str> {
+        self.words.iter().map(|word| word.word.as_str())
+    }
+
+    /// Whether `heard` is already replaced, or is itself another word of the list.
+    pub(super) fn settles(&self, heard: &str, wanted: &str) -> bool {
+        self.words.iter().any(|known| {
+            known.heard.iter().any(|text| same(text, heard))
+                || (same(&known.word, heard) && !same(&known.word, wanted))
+        })
+    }
+
     pub fn remove(&mut self, word: &str) {
         self.words.retain(|known| !same(&known.word, word));
     }
@@ -287,7 +302,7 @@ impl MyWords {
 }
 
 /// One line without extra spaces, short enough for a hint.
-fn clean(text: &str) -> Result<String, String> {
+pub(super) fn clean(text: &str) -> Result<String, String> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if !text.chars().any(char::is_alphanumeric) || text.chars().any(char::is_control) {
         return Err("A word needs a letter or a digit".into());

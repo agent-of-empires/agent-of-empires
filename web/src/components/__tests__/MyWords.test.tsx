@@ -8,7 +8,9 @@ import { setupServer } from "msw/node";
 import { toastBus } from "../../lib/toastBus";
 import { MyWords } from "../MyWords";
 
-const server = setupServer();
+const server = setupServer(
+  http.get("*/api/speech/suggestions", () => HttpResponse.json({ on: true, waiting: [], dismissed: [] })),
+);
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterEach(() => {
   cleanup();
@@ -94,7 +96,7 @@ it("leaves what the user moved on to alone when a late answer comes, and reports
   const answerAfterMovingOn = async (button: string, answer: Response) => {
     fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
     fireEvent.click(screen.getByRole("button", { name: button }));
-    fireEvent.click(screen.getByRole("button", { name: "Edit nginx" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Edit nginx/ }));
     fireEvent.change(heard(), { target: { value: "engine" } });
     await waitFor(() => expect(waiting).toHaveLength(1));
     waiting.pop()!(answer);
@@ -135,7 +137,7 @@ it("keeps what is typed in a reopened row when its rename is answered late", asy
   };
   await rename("merge", "rebase", async () => {
     fireEvent.change(await search(), { target: { value: "mer" } });
-    fireEvent.click(screen.getByRole("button", { name: "Edit merge" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit merge, not saved" }));
     fireEvent.change(field("Always write it for"), { target: { value: "re base" } });
     field("Always write it for").focus();
   });
@@ -151,6 +153,17 @@ it("keeps what is typed in a reopened row when its rename is answered late", asy
   });
   await screen.findByRole("button", { name: "Edit squash" });
   expect([field("Word").value, field("Always write it for").value]).toEqual(["nginx", "engine"]);
+
+  // Cancel drops the sent draft, so the next one starts with the old name.
+  await rename("squash", "fixup", async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Edit nginx, not saved" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit squash, not saved" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit squash" }));
+    fireEvent.change(field("Always write it for"), { target: { value: "fix up" } });
+  });
+  await waitFor(() => expect(field("Word").value).toBe("fixup"));
+  expect(field("Always write it for").value).toBe("fix up");
 });
 
 it("sends a change once the one before it is answered, so the newest list stays", async () => {
@@ -243,7 +256,7 @@ it("keeps what is typed in a row, and gives the focus back to the search field",
   fireEvent.click(screen.getByRole("button", { name: "Edit merge" }));
   expect(heard().value).toBe("");
   fireEvent.change(await search(), { target: { value: "ngi" } });
-  fireEvent.click(screen.getByRole("button", { name: "Edit nginx" }));
+  fireEvent.click(screen.getByRole("button", { name: "Edit nginx, not saved" }));
   expect(heard().value).toBe("engine x");
 
   fireEvent.click(screen.getByRole("button", { name: "Delete" }));
@@ -264,4 +277,53 @@ it.each([
   server.use(http.get("*/api/speech/words", answer));
   render(<MyWords />);
   expect(await screen.findByText(message)).toBeTruthy();
+});
+
+it("adds a suggested word to the one in the list, dismisses another, and takes both back", async () => {
+  const known = { word: "Ratatui", heard: ["rat a two ease"] };
+  const tooey = { heard: "rat a tooey", wanted: "ratatui", times: 3 };
+  const crown = { heard: "crown job", wanted: "cron job", times: 2 };
+  const settled = { heard: "Rat a two ease", wanted: "Ratatui", times: 2 };
+  const sent: unknown[] = [];
+  server.use(
+    listed(known),
+    http.put("*/api/speech/words", async ({ request }) => {
+      const { word, heard, replaces } = (await request.json()) as typeof known & { replaces: string };
+      sent.push({ word, heard, replaces });
+      return HttpResponse.json({ words: [{ word, heard }], hinted: 1 });
+    }),
+    http.get("*/api/speech/suggestions", () =>
+      HttpResponse.json({ on: true, waiting: [tooey, crown, settled], dismissed: [] }),
+    ),
+    http.patch("*/api/speech/suggestions", async ({ request }) => {
+      const change = (await request.json()) as object;
+      sent.push(change);
+      const away = "dismiss" in change;
+      return HttpResponse.json({ on: true, waiting: away ? [tooey] : [tooey, crown], dismissed: away ? [crown] : [] });
+    }),
+  );
+  const changed = vi.fn();
+  render(<MyWords onSuggested={changed} />);
+  const press = async (name: string) => fireEvent.click(await screen.findByRole("button", { name }));
+  await press("Suggested 2");
+  await press("Add ratatui");
+  await press("Dismiss cron job");
+  await press("Undo cron job");
+  await screen.findByRole("button", { name: "Suggested 1" });
+  await press("Undo Ratatui");
+  await screen.findByRole("button", { name: "Suggested 2" });
+  const { times: _, ...fix } = crown;
+  expect(sent).toEqual([
+    { word: "Ratatui", heard: ["rat a two ease", "rat a tooey"], replaces: "Ratatui" },
+    { dismiss: fix },
+    { bring_back: fix },
+    { ...known, replaces: "Ratatui" },
+  ]);
+  expect(changed).toHaveBeenCalledTimes(4);
+
+  fireEvent.change(await search(), { target: { value: "crown" } });
+  expect(screen.queryByRole("button", { name: "Add ratatui" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Add cron job" })).toBeTruthy();
+  await press("Add “crown”");
+  expect(screen.getByLabelText<HTMLInputElement>("Word").value).toBe("crown");
 });

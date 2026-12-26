@@ -4893,6 +4893,13 @@ export interface SpeechStatus {
   /** A Speech server that answered on the Daemon's own computer. */
   local_server: string | null;
   cloud_providers: SpeechCloudProvider[];
+  /** Correction suggestions. Unset without an own server, where none are made. */
+  suggestions?: {
+    on: boolean;
+    waiting: number;
+    /** Known words of more than one word, such as "pull request". */
+    phrases: string[];
+  } | null;
 }
 
 export type SpeechSignIn =
@@ -4966,17 +4973,40 @@ export const fetchSpeechWords = () => askWords({});
 
 let lastChange: Promise<unknown> = Promise.resolve();
 /** One change at a time: each answer is the whole list, so a late one would bring an old list back. */
-function changeWords(init: RequestInit) {
-  const change = lastChange.then(() => askWords(init));
+function inTurn<T>(ask: () => Promise<T>): Promise<T> {
+  const change = lastChange.then(ask);
   lastChange = change;
   return change;
 }
+const changeWords = (init: RequestInit) => inTurn(() => askWords(init));
 
 /** `replaces` is the word as it was before an edit. */
 export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
   changeWords(jsonInit("PUT", { ...entry, replaces }));
 
 export const deleteSpeechWord = (word: string) => changeWords(jsonInit("DELETE", { word }));
+
+/** What the server wrote, and what the user made of it. */
+export interface SpeechFix {
+  heard: string;
+  wanted: string;
+}
+
+export interface SpeechSuggestions {
+  on: boolean;
+  /** Made in at least two messages; `times` counts them. Most often first. */
+  waiting: (SpeechFix & { times: number })[];
+  dismissed: SpeechFix[];
+}
+
+export const fetchSpeechSuggestions = () => askSpeech<SpeechSuggestions>("/api/speech/suggestions", {});
+
+export const changeSpeechSuggestions = (change: { on: boolean } | { dismiss: SpeechFix } | { bring_back: SpeechFix }) =>
+  inTurn(() => askSpeech<SpeechSuggestions>("/api/speech/suggestions", jsonInit("PATCH", change)));
+
+/** The fixes in one sent message. A failure only means that they do not count. */
+export const sendSpeechFixes = (fixes: SpeechFix[]) =>
+  askSpeech<object>("/api/speech/suggestions", jsonInit("POST", { fixes }));
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 

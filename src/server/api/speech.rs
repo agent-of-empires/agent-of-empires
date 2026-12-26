@@ -13,6 +13,7 @@ use serde_json::json;
 use super::mutation_guard::ElevatedMutationGuard;
 use super::{api_error, api_error_with_code_header, cityhall_block, AppState};
 use crate::daemon::ApiErrorCode;
+use crate::server::speech::suggestions::{self, Change, Fix};
 use crate::server::speech::words::{self, SaveWord};
 use crate::server::speech::{self, ConnectRequest, Connection, SignIn, SpeechError};
 
@@ -36,6 +37,12 @@ async fn stored_words<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
     stored_or(words::trouble, work).await
+}
+
+async fn stored_suggestions<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Response> {
+    stored_or(suggestions::trouble, work).await
 }
 
 async fn stored_or<T: Send + 'static>(
@@ -88,8 +95,15 @@ pub async fn get_speech(State(state): State<Arc<AppState>>) -> Response {
         None if !state.read_only => speech::local_server().await,
         _ => None,
     };
+    let suggestions = match &connection {
+        Some(connection) if connection.strategy().my_words() && !state.read_only => {
+            stored_suggestions(suggestions::summary).await.ok()
+        }
+        _ => None,
+    };
     Json(json!({
         "connection": connection.as_ref().map(describe),
+        "suggestions": suggestions,
         "local_server": local,
         "cloud_providers": speech::cloud_providers(),
     }))
@@ -191,6 +205,44 @@ pub async fn delete_speech_word(Json(request): Json<DeleteWord>) -> Response {
         Ok(())
     })
     .await
+}
+
+pub async fn get_speech_suggestions(State(state): State<Arc<AppState>>) -> Response {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    match stored_suggestions(suggestions::shown).await {
+        Ok(shown) => Json(shown).into_response(),
+        Err(response) => response,
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct SentFixes {
+    fixes: Vec<Fix>,
+}
+
+/// Keeps nothing unless the user's own Speech server is connected.
+pub async fn post_speech_suggestions(Json(sent): Json<SentFixes>) -> Response {
+    match configured().await {
+        Ok(connection) if connection.strategy().my_words() => {}
+        Ok(_) => return StatusCode::NO_CONTENT.into_response(),
+        Err(response) => return response,
+    }
+    match stored_suggestions(move || suggestions::note(&sent.fixes)).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(response) => response,
+    }
+}
+
+pub async fn patch_speech_suggestions(Json(change): Json<Change>) -> Response {
+    match stored_suggestions(move || suggestions::change(change)).await {
+        Ok(shown) => Json(shown).into_response(),
+        Err(response) => response,
+    }
 }
 
 pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
