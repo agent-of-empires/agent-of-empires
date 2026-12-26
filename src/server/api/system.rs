@@ -1871,11 +1871,15 @@ pub async fn get_agent_plugin_notices(
         .map(|instance| (instance.effective_profile(), instance.tool.clone()))
         .collect();
     let offers = tokio::task::spawn_blocking(move || {
+        let featured = crate::plugin::featured::FeaturedIndex::load()?;
+        if featured.provided_agents().next().is_none() {
+            return Ok(Vec::new());
+        }
         let dismissed =
             crate::session::config::AppStateConfig::load()?.dismissed_agent_plugin_notices;
         let mut offers = fallback_plugin_offers(
             &crate::plugin::registry(),
-            &crate::plugin::featured::FeaturedIndex::load()?,
+            &featured,
             used.iter()
                 .filter(|(profile, tool)| !profile_launches_own_command(profile, tool))
                 .map(|(_, tool)| tool.as_str()),
@@ -1918,7 +1922,7 @@ pub async fn dismiss_agent_plugin_notice(
     let result = tokio::task::spawn_blocking(move || {
         if crate::plugin::featured::FeaturedIndex::load()?
             .get(&plugin_id)
-            .is_none()
+            .is_none_or(|entry| entry.provides_agents.is_empty())
         {
             return Ok(false);
         }
@@ -1935,7 +1939,7 @@ pub async fn dismiss_agent_plugin_notice(
         Ok(Ok(false)) => api_error(
             StatusCode::BAD_REQUEST,
             "unknown_plugin",
-            "No featured plugin has that id",
+            "No featured agent plugin has that id",
         ),
         Ok(Err(e)) => {
             tracing::warn!(target: "http.api.system", error = %e, "could not dismiss an agent plugin notice");
