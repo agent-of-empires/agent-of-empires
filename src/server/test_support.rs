@@ -15,6 +15,36 @@ use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
 
+#[cfg(test)]
+pub(crate) fn install_blocked_marker_plugin() -> crate::plugin::TestRegistryGuard {
+    let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+        r#"
+id = "acme.blocked"
+name = "Blocked"
+version = "1.0.0"
+api_version = 36
+[[agent_integrations]]
+tool = "blocked-helper"
+command = "blocked-helper"
+
+[agent_integrations.launch]
+ready_markers = ["ask anything"]
+blocked_markers = ["reached the concurrent session limit"]
+"#,
+    )
+    .unwrap();
+    crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+        manifest,
+        enabled: true,
+        trust: aoe_plugin_api::TrustLevel::Community,
+        validation: crate::plugin::registry::ValidationState::Local,
+        source: None,
+        dir: None,
+        manifest_hash: String::new(),
+        granted: true,
+    }])
+}
+
 /// Excludes environment changes; drop owned roots before this guard.
 pub struct RuntimeEnvGuard {
     previous: Option<OsString>,
