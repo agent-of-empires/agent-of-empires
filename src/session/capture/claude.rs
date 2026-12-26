@@ -111,16 +111,6 @@ pub fn claude_host_transcript_lookup(
     claude_transcript_lookup_in(&claude_home, &canonical.to_string_lossy(), session_id)
 }
 
-/// [`claude_host_transcript_confirmed_absent`] for a known store and the cwd as the agent sees it,
-/// which for a container is not a host path and so is not canonicalized here.
-pub fn claude_transcript_confirmed_absent_in(
-    store: &Path,
-    agent_cwd: &str,
-    session_id: &str,
-) -> bool {
-    claude_transcript_lookup_in(store, agent_cwd, session_id) == Some(false)
-}
-
 /// Whether `<store>/projects/<cwd>/<id>.jsonl` is a file. Only a lookup that reports it missing
 /// is `Some(false)`; one that can't tell (permissions, I/O, a link loop) is `None`, so neither a
 /// fresh launch nor a confirmation rests on it.
@@ -138,6 +128,26 @@ pub fn claude_transcript_lookup_in(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     }
+}
+
+/// [`claude_transcript_lookup_in`] over every project directory: `/cd` moves a transcript to another
+/// one, and `--resume` still finds it there. Follows links, as Claude does.
+pub fn claude_transcript_lookup_in_store(store: &Path, session_id: &str) -> Option<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let projects = match std::fs::read_dir(store.join("projects")) {
+        Ok(projects) => projects,
+        Err(error) => return (error.kind() == NotFound).then_some(false),
+    };
+    let leaf = format!("{session_id}.jsonl");
+    let mut unreadable = false;
+    for project in projects {
+        match project.and_then(|project| std::fs::metadata(project.path().join(&leaf))) {
+            Ok(metadata) if metadata.is_file() => return Some(true),
+            Ok(_) => {}
+            Err(error) => unreadable |= !matches!(error.kind(), NotFound | NotADirectory),
+        }
+    }
+    (!unreadable).then_some(false)
 }
 
 #[cfg(test)]
@@ -185,12 +195,14 @@ mod tests {
                 want,
                 "{case}"
             );
-            assert_eq!(
-                claude_transcript_confirmed_absent_in(store.path(), cwd, sid),
-                want == Some(false),
-                "{case}"
-            );
         }
+
+        let missing = "99999999-2222-4333-8444-555555555555";
+        let in_store = |sid| claude_transcript_lookup_in_store(store.path(), sid);
+        assert_eq!(in_store(sid), Some(true), "found despite the loop");
+        assert_eq!(in_store(missing), None, "the loop could hold it");
+        std::fs::remove_file(dir("/loop")).unwrap();
+        assert_eq!(in_store(missing), Some(false));
     }
 
     /// Absence is existence-only (an hour-old transcript still counts), and a declared

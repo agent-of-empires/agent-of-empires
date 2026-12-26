@@ -905,20 +905,6 @@ fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<(Vec<P
     Ok((found, capped))
 }
 
-/// Follows links, as Claude does. A lookup that can't tell isn't missing.
-pub(crate) fn claude_transcript_missing_from(store: &Path, session_id: &str) -> bool {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
-    let leaf = format!("{session_id}.jsonl");
-    match std::fs::read_dir(store.join("projects")) {
-        Ok(mut projects) => projects.all(|project| {
-            project
-                .and_then(|project| std::fs::metadata(project.path().join(&leaf)))
-                .is_err_and(|error| matches!(error.kind(), NotFound | NotADirectory))
-        }),
-        Err(error) => error.kind() == NotFound,
-    }
-}
-
 /// Copy `relative` from `source` to `target`.
 ///
 /// A destination copy at least as new as the source is left alone; a strictly
