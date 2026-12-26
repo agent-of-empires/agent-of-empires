@@ -9153,37 +9153,6 @@ ready_markers = ["ask anything"]
         );
     }
 
-    /// A plugin agent with a ready marker and a limit dialog it can draw over
-    /// that input box.
-    fn install_blocked_marker_plugin() -> crate::plugin::TestRegistryGuard {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
-            r#"
-id = "acme.blocked"
-name = "Blocked"
-version = "1.0.0"
-api_version = 36
-[[agent_integrations]]
-tool = "blocked-helper"
-command = "blocked-helper"
-
-[agent_integrations.launch]
-ready_markers = ["ask anything"]
-blocked_markers = ["reached the concurrent session limit"]
-"#,
-        )
-        .unwrap();
-        crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
-            manifest,
-            enabled: true,
-            trust: aoe_plugin_api::TrustLevel::Community,
-            validation: crate::plugin::registry::ValidationState::Local,
-            source: None,
-            dir: None,
-            manifest_hash: String::new(),
-            granted: true,
-        }])
-    }
-
     /// The same declaration refuses a live send, not only a first prompt: the
     /// message route waits on the ready marker, which the dialog does not hide.
     #[tokio::test(flavor = "multi_thread")]
@@ -9194,7 +9163,7 @@ blocked_markers = ["reached the concurrent session limit"]
         }
         let temp = tempfile::tempdir().unwrap();
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let _registry = install_blocked_marker_plugin();
+        let _registry = crate::server::test_support::install_blocked_marker_plugin();
 
         let mut inst = terminal_turn_instance("sess-blocked-send", "term-blocked-send", "unused");
         inst.project_path = temp.path().to_string_lossy().to_string();
