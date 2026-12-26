@@ -13,7 +13,8 @@ import {
   normalizeStructuredHistoryWindow,
 } from "../../lib/structuredHistoryWindow";
 import { FontSizeControl } from "./FontSizeControl";
-import { NumberRow, ToggleRow } from "./FormFields";
+import { ToggleRow } from "./FormFields";
+import { NumberRow } from "./UnitNumberField";
 import { rowInputProps } from "./rowLabel";
 import { PlainRow } from "./SettingRow";
 import { isImeComposing } from "../../lib/ime";
@@ -61,20 +62,23 @@ export function StructuredViewDisplaySettings() {
           placement="number"
         >
           {(row) => (
-            <input
-              type="number"
-              {...rowInputProps(row)}
-              min={MIN_STRUCTURED_HISTORY_WINDOW}
-              max={MAX_STRUCTURED_HISTORY_WINDOW}
-              step={1}
-              value={historyDraft ?? settings.structuredHistoryWindow}
-              onChange={(e) => setHistoryDraft(e.target.value)}
-              onBlur={commitHistory}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !isImeComposing(e)) commitHistory();
-              }}
-              className={`${INPUT} text-right tabular-nums`}
-            />
+            // The number cell has no width of its own, for numbers followed by a unit word; 88px as the others.
+            <div className="w-[5.5rem]">
+              <input
+                type="number"
+                {...rowInputProps(row)}
+                min={MIN_STRUCTURED_HISTORY_WINDOW}
+                max={MAX_STRUCTURED_HISTORY_WINDOW}
+                step={1}
+                value={historyDraft ?? settings.structuredHistoryWindow}
+                onChange={(e) => setHistoryDraft(e.target.value)}
+                onBlur={commitHistory}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !isImeComposing(e)) commitHistory();
+                }}
+                className={`${INPUT} text-right tabular-nums`}
+              />
+            </div>
           )}
         </PlainRow>
 

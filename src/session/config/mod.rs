@@ -709,7 +709,7 @@ pub struct AcpConfig {
         zero = "off",
         min = 0,
         web_tab = "idle-and-sleep",
-        summary = "In seconds; 0 never stops them. Stopping frees the Agent's memory, and it starts again when you send a message."
+        summary = "Stopping frees the Agent's memory, and it starts again when you send a message."
     )]
     pub auto_stop_idle_secs: u32,
     /// Opt-in auto-resume after a provider usage/rate-limit reset. When a
@@ -1299,7 +1299,7 @@ pub struct SessionConfig {
         validate = "range:0:1000",
         tui_only,
         global_only,
-        summary = "Window width in columns. Narrower terminal app windows stack the list over the preview. Values under 50 are raised to 50."
+        summary = "Narrower terminal app windows stack the list over the preview. Values under 50 are raised to 50."
     )]
     pub narrow_breakpoint: u16,
 
@@ -1330,7 +1330,7 @@ pub struct SessionConfig {
         validate = "range:0:1000",
         tui_only,
         global_only,
-        summary = "Window width in columns. A narrower terminal app window shows the preview without the paired terminal. 0 never hides it for width."
+        summary = "A narrower terminal app window shows the preview without the paired terminal."
     )]
     pub split_terminal_min_width: u16,
 
@@ -1346,7 +1346,7 @@ pub struct SessionConfig {
         validate = "range:0:1000",
         tui_only,
         global_only,
-        summary = "Window height in rows. A shorter terminal app window shows the preview without the paired terminal. 0 never hides it for height."
+        summary = "A shorter terminal app window shows the preview without the paired terminal."
     )]
     pub split_terminal_min_height: u16,
 
@@ -1790,7 +1790,7 @@ pub struct SessionConfig {
         min = 0,
         category = "Interaction",
         web_tab = "idle-and-sleep",
-        summary = "In seconds; 0 never stops them. A Session with a terminal attached is never stopped. Needs the Daemon running."
+        summary = "A Session with a terminal attached is never stopped. Needs the Daemon running."
     )]
     pub auto_stop_idle_secs: u32,
 
@@ -4102,8 +4102,9 @@ pub struct SystemdSettings {
     #[serde(default)]
     #[setting(
         label = "Limit processes per Session",
+        summary = "Each process and each of its threads counts as a task. With no limit set, systemd's default applies; turning the limit on fills in 4096.",
         widget = "number",
-        unit = "processes",
+        unit = "tasks",
         zero = "default",
         on_default = 4096,
         restart,

@@ -1,7 +1,10 @@
 // Settings layout at 1440px: a section is two columns (240px heading, 640px rows) 920px wide, so every card on a page
 // ends at one right edge, and with a mouse the config key never adds a line to a row, yet always has room to show its
 // copy button. Across 768px, focus on the Back that closes Settings moves to the other layout's Back. On a phone a
-// switch takes taps 44px tall. jsdom can't lay out, so this spec measures in a browser.
+// switch takes taps 44px tall. A unit picker, a zero switch go under their labels on a phone and beside them wider, a
+// plain number stays beside, and all end at one edge with the number box whole. jsdom can't lay out, so this spec
+// measures in a browser.
+
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
 import { SETTINGS_GROUPS, TRASH_FIELDS } from "../src/lib/generated/settingsLayout";
@@ -27,6 +30,19 @@ const SCHEMA = [
     web_tab: "idle-and-sleep",
     summary: IDLE_SUMMARY,
   },
+  ...(
+    [
+      ["trash_retention_minutes", "Purge after", { unit: "minutes", zero: "forever" }],
+      ["auto_stop_idle_secs", "Stop Idle Terminal view Sessions after", { unit: "seconds", zero: "off" }],
+      ["session_id_poller_max_threads", "Conversation lookup threads", {}],
+    ] as const
+  ).map(([field, label, widget]) => ({
+    section: "session",
+    field,
+    label,
+    widget: { kind: "number", min: 0, ...widget },
+    web_tab: "idle-and-sleep",
+  })),
 ].map((d) => ({
   category: d.section,
   description: "",
@@ -36,7 +52,10 @@ const SCHEMA = [
   web_write: { policy: "allow" },
   ...d,
 }));
-const SETTINGS = () => ({ session: {}, acp: { auto_stop_idle_secs: "1h" } });
+const SETTINGS = () => ({
+  session: { trash_retention_minutes: 1440, auto_stop_idle_secs: 0, session_id_poller_max_threads: 50 },
+  acp: { auto_stop_idle_secs: "1h" },
+});
 
 async function open(page: Page, tab: string, first: string) {
   await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
@@ -316,3 +335,58 @@ test.describe("every page", () => {
     });
   }
 });
+
+for (const width of [375, 1280]) {
+  test(`at ${width}px a unit picker, a zero switch and a plain number end at one edge, the box whole`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await open(page, "idle-and-sleep", "Purge after");
+    await expect(row(page, "session.trash_retention_minutes").getByLabel("Purge after unit")).toHaveValue("1440");
+    await expect(row(page, "session.auto_stop_idle_secs").getByRole("spinbutton")).toHaveCount(0);
+    const edges = [];
+    for (const key of ["trash_retention_minutes", "auto_stop_idle_secs", "session_id_poller_max_threads"]) {
+      const r = row(page, `session.${key}`);
+      const label = await box(r.locator(".col-start-1").first());
+      const control = await box(r.locator(".grid > *", { has: page.locator("[role=switch], input") }).first());
+      if (width < 640 && key !== "session_id_poller_max_threads")
+        expect(control.y, key).toBeGreaterThanOrEqual(label.y + label.height - 1);
+      else expect(control.y, key).toBeLessThan(label.y + label.height);
+      const input = r.getByRole("spinbutton");
+      if (await input.count()) {
+        expect((await box(input)).width, key).toBeGreaterThanOrEqual(60);
+        // Five digits fit: picking minutes on 30 days shows 43200.
+        // A span, not a canvas: the shorthand font is empty once tabular-nums is set.
+        const room = await input.evaluate((el: HTMLInputElement) => {
+          const css = getComputedStyle(el);
+          const probe = document.createElement("span");
+          for (const k of ["fontFamily", "fontSize", "fontWeight", "fontVariantNumeric", "letterSpacing"] as const)
+            probe.style[k] = css[k];
+          probe.style.position = "absolute";
+          probe.textContent = "43200";
+          document.body.append(probe);
+          const text = probe.getBoundingClientRect().width;
+          probe.remove();
+          return el.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight) - text;
+        });
+        expect(room, key).toBeGreaterThanOrEqual(0);
+      }
+      // The unit picker fits its longest unit, with room on the right for the native arrow.
+      const picker = r.locator("select");
+      if (await picker.count()) {
+        const fit = await picker.evaluate((el: HTMLSelectElement) => {
+          const css = getComputedStyle(el);
+          const ctx = document.createElement("canvas").getContext("2d")!;
+          ctx.font = css.font;
+          const words = Math.max(...Array.from(el.options, (o) => ctx.measureText(o.text).width));
+          const [left, right] = [parseFloat(css.paddingLeft), parseFloat(css.paddingRight)];
+          return { room: el.clientWidth - left - right - words, right };
+        });
+        expect(fit.room, key).toBeGreaterThanOrEqual(0);
+        expect(fit.right, key).toBeGreaterThanOrEqual(24);
+      }
+      edges.push(Math.round(control.x + control.width));
+    }
+    expect(new Set(edges).size, edges.join(",")).toBe(1);
+  });
+}
