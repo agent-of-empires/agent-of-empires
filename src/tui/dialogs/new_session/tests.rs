@@ -212,6 +212,8 @@ fn a_narrow_terminal_shows_the_whole_question_and_answers_where_they_are_clicked
             (48, "[y]es", true),
             (40, "[N]o", false),
             (40, "[y]es", true),
+            (30, "[N]o", false),
+            (30, "[y]es", true),
         ] {
             let mut dialog = single_tool_dialog();
             dialog.confirm_create_dir = create_dir;

@@ -164,7 +164,49 @@ pub(super) fn wrap_cells(line: &str, cols: usize) -> Vec<String> {
     rows
 }
 
+/// The open yes/no question, laid out for the hint area. The answers go on
+/// the question's last row.
+struct ConfirmPrompt {
+    question: Vec<Line<'static>>,
+    /// Choice, column and label of each answer.
+    answers: [(bool, u16, Span<'static>); 2],
+}
+
 impl NewSessionDialog {
+    fn confirm_prompt(&self, theme: &Theme, cols: u16) -> Option<ConfirmPrompt> {
+        let (text, selected) = match (self.confirm_create_dir, self.confirm_host_fork) {
+            (Some(selected), _) => ("⚠ Path does not exist. Create?", selected),
+            (None, Some(selected)) => ("⚠ Sandbox is your default. Fork on the host?", selected),
+            (None, None) => return None,
+        };
+        let answer = |choice: bool, label| {
+            let style = if choice == selected {
+                Style::default().fg(theme.accent).bold()
+            } else {
+                Style::default().fg(theme.dimmed)
+            };
+            Span::styled(label, style)
+        };
+        let (yes, no) = (answer(true, "[y]es"), answer(false, "[N]o"));
+        let [yes_width, no_width] = [&yes, &no].map(|span| span.width() as u16);
+        let mut question: Vec<Line> = wrap_prompt(text, cols as usize)
+            .into_iter()
+            .map(|(_, row)| Line::styled(row, Style::default().fg(theme.error)))
+            .collect();
+        let mut yes_x = match question.last().map_or(0, Line::width) as u16 {
+            0 => 0,
+            question_width => question_width + 1,
+        };
+        if yes_x > 0 && yes_x + yes_width + 1 + no_width > cols {
+            question.push(Line::default());
+            yes_x = 0;
+        }
+        Some(ConfirmPrompt {
+            question,
+            answers: [(true, yes_x, yes), (false, yes_x + yes_width + 1, no)],
+        })
+    }
+
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         // Rebuilt every frame: a layout change moves every later field, so a
         // stale rect points at the wrong row. Clearing here also empties them
@@ -240,7 +282,9 @@ impl NewSessionDialog {
         } else {
             2
         };
-        constraints.push(Constraint::Min(error_lines)); // Hints/errors
+        let confirm = self.confirm_prompt(theme, dialog_width.min(area.width).saturating_sub(4));
+        let confirm_lines = confirm.as_ref().map_or(0, |c| c.question.len() as u16);
+        constraints.push(Constraint::Min(error_lines.max(confirm_lines))); // Hints/errors
 
         let fields_height: u16 = constraints
             .iter()
@@ -543,47 +587,12 @@ impl NewSessionDialog {
 
         // Hints/errors (last chunk)
         let hint_chunk = ci;
-        let confirm = match (self.confirm_create_dir, self.confirm_host_fork) {
-            (Some(selected), _) => Some(("⚠ Path does not exist. Create?", selected)),
-            (None, Some(selected)) => {
-                Some(("⚠ Sandbox is your default. Fork on the host?", selected))
-            }
-            (None, None) => None,
-        };
-        if let Some((question, selected)) = confirm {
-            let yes_style = if selected {
-                Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-            let no_style = if !selected {
-                Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-            let yes = Span::styled("[y]es", yes_style);
-            let no = Span::styled("[N]o", no_style);
+        if let Some(ConfirmPrompt { question, answers }) = confirm {
             let row = chunks[hint_chunk];
-            let [yes_width, no_width] = [&yes, &no].map(|span| span.width() as u16);
-            let mut lines: Vec<Line> = wrap_prompt(question, row.width as usize)
-                .into_iter()
-                .map(|(_, text)| Line::styled(text, Style::default().fg(theme.error)))
-                .collect();
-            let mut yes_x = match lines.last().map_or(0, Line::width) as u16 {
-                0 => 0,
-                question_width => question_width + 1,
-            };
-            if yes_x > 0 && yes_x + yes_width + 1 + no_width > row.width {
-                lines.push(Line::default());
-                yes_x = 0;
-            }
-            let y = row.y + lines.len() as u16 - 1;
-            let no_x = yes_x + yes_width + 1;
-            frame.render_widget(Paragraph::new(lines), row);
-            for (choice, answer, x, width) in
-                [(true, yes, yes_x, yes_width), (false, no, no_x, no_width)]
-            {
-                let area = Rect::new(row.x + x, y, width, 1).intersection(row);
+            let y = row.y + question.len() as u16 - 1;
+            frame.render_widget(Paragraph::new(question), row);
+            for (choice, x, answer) in answers {
+                let area = Rect::new(row.x + x, y, answer.width() as u16, 1).intersection(row);
                 self.confirm_create_rects.push((choice, area));
                 frame.render_widget(Paragraph::new(answer), area);
             }
