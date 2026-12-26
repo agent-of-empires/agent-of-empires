@@ -4,7 +4,7 @@ use tracing::{trace, warn};
 
 use std::collections::HashMap;
 
-use super::EventStore;
+use super::{EventStore, StoredCheckpoint};
 use crate::acp::state::Event;
 use crate::events::{self, Order, SeqBound};
 use crate::time::Timestamp;
@@ -80,6 +80,23 @@ impl std::ops::Deref for ReplaySnapshot {
     }
 }
 
+pub(in crate::acp) struct ControlReplay<'a> {
+    pub session_id: &'a str,
+    pub checkpoint: Option<StoredCheckpoint>,
+    pub head: u64,
+    pub switched_to: Option<String>,
+    pub pruned: bool,
+    store: &'a EventStore,
+    snapshot: &'a rusqlite::Connection,
+}
+
+impl ControlReplay<'_> {
+    pub fn page(&self, since: u64, through: u64) -> rusqlite::Result<Vec<(u64, Event)>> {
+        self.store
+            .try_replay_through_on(Some(self.snapshot), self.session_id, since, through)
+    }
+}
+
 impl EventStore {
     /// All events with `seq < before`, oldest first.
     #[track_caller]
@@ -121,34 +138,84 @@ impl EventStore {
         since: u64,
         through: u64,
     ) -> rusqlite::Result<Vec<(u64, Event)>> {
+        self.try_replay_through_on(None, session_id, since, through)
+    }
+
+    #[track_caller]
+    fn try_replay_through_on(
+        &self,
+        snapshot: Option<&rusqlite::Connection>,
+        session_id: &str,
+        since: u64,
+        through: u64,
+    ) -> rusqlite::Result<Vec<(u64, Event)>> {
         #[cfg(any(test, debug_assertions))]
         if self.through_fails.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let rows = events::try_scan(
-            &self.reader(),
-            &self.schema,
-            session_id,
-            SeqBound::AfterThrough(since, through),
-            Order::Asc,
-            None,
-        )?;
+        let scan = |conn: &rusqlite::Connection| {
+            events::try_scan(
+                conn,
+                &self.schema,
+                session_id,
+                SeqBound::AfterThrough(since, through),
+                Order::Asc,
+                None,
+            )
+        };
+        let rows = match snapshot {
+            Some(conn) => scan(conn)?,
+            None => scan(&self.reader())?,
+        };
         #[cfg(any(test, debug_assertions))]
         self.count_read(rows.len());
+        #[cfg(test)]
+        self.pause_retained_read(
+            session_id,
+            super::test_support::RetainedReadStage::Through(through),
+        );
         Ok(decode_rows(session_id, rows, None).0)
     }
 
-    /// The highest seq stored and the agent the last decodable
-    /// `AgentSwitched` after `since` switched to, read in one snapshot.
+    /// Keep all pages in one snapshot across retention and session clears.
+    /// On writer fallback, `fold` holds the writer lock and must not reacquire it.
     #[track_caller]
-    pub(crate) fn try_head_and_last_switch(
+    pub(in crate::acp) fn with_control_replay<T>(
         &self,
         session_id: &str,
-        since: u64,
-    ) -> rusqlite::Result<(u64, Option<String>)> {
+        fold: impl FnOnce(ControlReplay<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
         let conn = self.reader();
-        let _snapshot = conn.unchecked_transaction()?;
+        let snapshot = conn.unchecked_transaction()?;
+        let checkpoint = Self::try_load_checkpoint(&conn, session_id)?;
+        let since = checkpoint.as_ref().map_or(0, |stored| stored.last_seq);
         let head = events::try_highest_seq(&conn, &self.schema, session_id)?;
+        let pruned = since > 0
+            && since < head
+            && events::try_pruned_past(
+                &conn,
+                &self.schema,
+                session_id,
+                since,
+                super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
+            )?;
+        fold(ControlReplay {
+            session_id,
+            checkpoint,
+            head,
+            switched_to: self.try_last_switch(&conn, session_id, since)?,
+            pruned,
+            store: self,
+            snapshot: &snapshot,
+        })
+    }
+
+    fn try_last_switch(
+        &self,
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        since: u64,
+    ) -> rusqlite::Result<Option<String>> {
         let mut statement = conn.prepare(&format!(
             "SELECT event_json FROM {} WHERE session_id = ?1 AND discriminant = 'AgentSwitched'
              AND seq > ?2 ORDER BY seq DESC",
@@ -162,10 +229,10 @@ impl EventStore {
             if let Ok(Event::AgentSwitched { to, .. }) =
                 serde_json::from_str(&row.get::<_, String>(0)?)
             {
-                return Ok((head, Some(to)));
+                return Ok(Some(to));
             }
         }
-        Ok((head, None))
+        Ok(None)
     }
 
     /// Up to `limit` events with `seq > since`, oldest first.
@@ -488,6 +555,109 @@ mod tests {
             .replay_page_with_floor(session_id, 0, Some(1))
             .unwrap();
         (snapshot.floor, snapshot.highest_seq)
+    }
+
+    #[test]
+    fn cold_replay_keeps_answers_across_a_paired_retention_sweep() {
+        use crate::acp::control_cache::{hydrate, CheckpointGate, CHECKPOINT_INTERVAL};
+        use crate::acp::state::AgentName;
+        use crate::session::Status;
+
+        for (answered, stale) in [(false, false), (true, false), (true, true)] {
+            let store = EventStore::temporary_for_test(2).unwrap();
+            let events = (1..=1023).map(|seq| match seq {
+                1..=996 => Event::AcpSessionAssigned {
+                    acp_session_id: "a".into(),
+                },
+                997 => approval("a"),
+                998 => elicitation("q"),
+                1001 if answered => approval_resolved("a"),
+                1002 if answered => elicitation_resolved("q"),
+                _ => agent_chunk("x"),
+            });
+            record_from(&store, "s", 1, events);
+            let gate = CheckpointGate::default();
+            let read = |agent: &str| {
+                let agent = AgentName(agent.into());
+                let (fold, _) = hydrate(&store, "s", agent, None, None, &gate);
+                let state = fold.state;
+                (
+                    state.sidebar_status(),
+                    state.pending_approvals.len(),
+                    state.pending_elicitations.len(),
+                )
+            };
+            let expected = if answered {
+                (Status::Running, 0, 0)
+            } else {
+                (Status::Waiting, 1, 1)
+            };
+            assert_eq!(read("old"), expected);
+            if !stale {
+                store.delete_checkpoint("s");
+            }
+            let raced = std::thread::scope(|scope| {
+                let (entered, release) = gate_retained_read(
+                    &store,
+                    "s",
+                    RetainedReadStage::Through(CHECKPOINT_INTERVAL),
+                );
+                let reader = scope.spawn(|| read("current"));
+                entered
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let pairs = || seqs(&store.try_replay_through("s", 996, 1002).unwrap());
+                if answered {
+                    assert_eq!(pairs(), [997, 998, 1001, 1002]);
+                }
+                store.record("s", 1024, &agent_chunk("x")).unwrap();
+                assert_eq!(pairs(), if answered { vec![] } else { vec![997, 998] });
+                release.send(()).unwrap();
+                reader.join().unwrap()
+            });
+            assert_eq!(store.load_checkpoint("s").unwrap().last_seq, 1023);
+            let before = store.rows_read();
+            let resumed = read("current");
+            assert_eq!(store.rows_read() - before, 1);
+            assert!(store.largest_read() <= CHECKPOINT_INTERVAL);
+            assert_eq!([raced, resumed], [expected; 2]);
+        }
+    }
+
+    #[test]
+    fn full_history_seed_keeps_the_checkpoint_tail_across_a_session_clear() {
+        use crate::acp::control_cache::{ControlStateCache, CHECKPOINT_INTERVAL};
+
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let cache = ControlStateCache::new();
+        let seed = || cache.seed(&store, "s", Default::default(), None).unwrap();
+        record_from(&store, "s", 1, [agent_chunk("x"), approval("a")]);
+        assert_eq!(seed().state.pending_approvals.len(), 1);
+        let checkpoint = store.load_checkpoint("s").unwrap().last_seq;
+        let through = checkpoint + CHECKPOINT_INTERVAL;
+        store
+            .record("s", checkpoint + 1, &agent_chunk("y"))
+            .unwrap();
+        store
+            .record("s", through + 1, &approval_resolved("a"))
+            .unwrap();
+
+        let fold = std::thread::scope(|scope| {
+            let (entered, release) =
+                gate_retained_read(&store, "s", RetainedReadStage::Through(through));
+            let reader = scope.spawn(seed);
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            store.delete_session("s");
+            cache.forget("s");
+            assert!(store.replay_from("s", 0).is_empty());
+            release.send(()).unwrap();
+            reader.join().unwrap()
+        });
+        assert!(fold.state.pending_approvals.is_empty());
+        assert_eq!(fold.last_seq, through + 1);
+        assert!(store.load_checkpoint("s").is_none());
     }
 
     #[test]
