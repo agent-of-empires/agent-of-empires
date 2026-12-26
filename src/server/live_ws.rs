@@ -4265,7 +4265,8 @@ mod tests {
         ));
     }
 
-    /// Every kind of socket, through the real router: the terminal's and those beside it.
+    /// The agent terminal, the structured view, and the status and runtime streams, through the real
+    /// router.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]

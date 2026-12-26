@@ -16,6 +16,8 @@ use tracing::{debug, warn};
 
 /// WebSocket close code 1001 ("going away").
 const CLOSE_CODE_GOING_AWAY: u16 = 1001;
+/// How long the last close frame may wait for a client that doesn't read.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
 use super::login::SocketStop;
 use super::pane::CLOSE_CODE_TRY_AGAIN_LATER;
@@ -109,6 +111,7 @@ pub async fn acp_ws(
         .into_response()
 }
 
+/// Serves the socket until `stop`, which also ends a replay or a send the client doesn't read.
 async fn handle(
     mut socket: WebSocket,
     session_id: String,
@@ -116,6 +119,24 @@ async fn handle(
     stop: tokio_util::sync::CancellationToken,
     q: AcpWsQuery,
 ) {
+    select! {
+        biased;
+        _ = stop.cancelled() => {}
+        _ = serve(&mut socket, session_id.clone(), state.clone(), q) => return,
+    }
+    debug!(target: "acp.ws", session = %session_id, "shutdown or login end signaled, closing");
+    let close = CloseFrame {
+        code: CLOSE_CODE_GOING_AWAY,
+        reason: if state.shutdown.is_cancelled() {
+            "server shutdown".into()
+        } else {
+            "login ended".into()
+        },
+    };
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Close(Some(close)))).await;
+}
+
+async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>, q: AcpWsQuery) {
     let since = q.since.unwrap_or(0);
     let forward_frames = q.frames.unwrap_or(1) != 0;
     let bounded = q.bounded.unwrap_or(1) != 0;
@@ -164,7 +185,7 @@ async fn handle(
     drain.bounded = bounded;
     drain.handoffs = handoffs;
     let Some(replay_count) =
-        drain_replay_into_socket(&mut socket, drain, &mut folds, &state.session_service).await
+        drain_replay_into_socket(socket, drain, &mut folds, &state.session_service).await
     else {
         let _ = socket
             .send(Message::Close(Some(replay_incomplete_close())))
@@ -189,15 +210,9 @@ async fn handle(
     ping_interval.tick().await;
     let mut last_pong_at = Instant::now();
 
-    let mut stopped = false;
     let mut replay_incomplete = false;
     loop {
         select! {
-            _ = stop.cancelled() => {
-                debug!(target: "acp.ws", session = %session_id, "shutdown or login end signaled, closing");
-                stopped = true;
-                break;
-            }
             client_msg = socket.recv() => {
                 match client_msg {
                     Some(Ok(Message::Close(_))) | None => break,
@@ -267,7 +282,7 @@ async fn handle(
                             let _ = reduced.apply_event(frame.seq, (*frame.event).clone());
                         }
                         if projects_control_state(&frame.event)
-                            && !send_reduced_state(&mut socket, &session_id, last_applied_seq, &reduced, &mut cold).await
+                            && !send_reduced_state(socket, &session_id, last_applied_seq, &reduced, &mut cold).await
                         {
                             break;
                         }
@@ -277,7 +292,7 @@ async fn handle(
                             transcript.apply_recorded_event(frame.seq, &frame.event, frame.recorded_at);
                         let mut socket_dead = false;
                         for delta in &deltas {
-                            if !send_transcript_delta(&mut socket, &session_id, frame.seq, delta)
+                            if !send_transcript_delta(socket, &session_id, frame.seq, delta)
                                 .await
                             {
                                 socket_dead = true;
@@ -341,7 +356,7 @@ async fn handle(
                         // The cold-field cache still describes what this socket
                         // holds, so an unchanged command list stays omitted.
                         if !send_reduced_state(
-                            &mut socket,
+                            socket,
                             &session_id,
                             highest,
                             &reduced,
@@ -352,7 +367,7 @@ async fn handle(
                             break;
                         }
                         if !send_transcript_snapshot(
-                            &mut socket,
+                            socket,
                             &session_id,
                             highest,
                             base_seq,
@@ -371,20 +386,7 @@ async fn handle(
     }
 
     debug!(target: "acp.ws", session = %session_id, "agent ws disconnected");
-    let close_frame = if stopped {
-        Some(CloseFrame {
-            code: CLOSE_CODE_GOING_AWAY,
-            reason: if state.shutdown.is_cancelled() {
-                "server shutdown".into()
-            } else {
-                "login ended".into()
-            },
-        })
-    } else if replay_incomplete {
-        Some(replay_incomplete_close())
-    } else {
-        None
-    };
+    let close_frame = replay_incomplete.then(replay_incomplete_close);
     let _ = socket.send(Message::Close(close_frame)).await;
 }
 
@@ -2921,6 +2923,50 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    /// The client reads nothing, so the replay waits in a send when its login ends.
+    #[tokio::test]
+    async fn a_login_that_ends_stops_a_replay_in_progress() {
+        use futures_util::StreamExt;
+        const EVENTS: u64 = 32;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let text = "x".repeat(1 << 20);
+        for seq in 1..=EVENTS {
+            let event = crate::acp::state::test_support::prompt(&text);
+            store.record("s-1", seq, &event).unwrap();
+        }
+        let state = state_with_store(store);
+        let logins = state.login_manager.clone();
+        let id = logins.create_session(&[7; 32], "127.0.0.1", "").await;
+        let login = crate::server::auth::AuthenticatedBrowserSession(id.clone());
+        let router = axum::Router::new()
+            .route("/{id}", axum::routing::get(acp_ws))
+            .layer(axum::Extension(login))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/s-1?since=0&bounded=0&protocol={RUNTIME_PROTOCOL_VERSION}"
+        ))
+        .await
+        .unwrap();
+        receive_kind(&mut socket, "UserPromptSent").await;
+
+        assert!(logins.revoke_session(&id).await);
+        let rest = async {
+            let mut events = 1;
+            while let Some(Ok(message)) = socket.next().await {
+                events += u64::from(message.is_text());
+            }
+            events
+        };
+        let limit = std::time::Duration::from_secs(10);
+        let events = tokio::time::timeout(limit, rest).await.expect("closed");
+        assert!(events < EVENTS, "the whole history was sent");
+        server.abort();
     }
 
     /// A failed seed read closes the socket for a retry and sends no snapshot.
