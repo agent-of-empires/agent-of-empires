@@ -9,6 +9,7 @@ import {
   chunk,
   spawnAcpAgentAndWait,
   endTurn,
+  openSession,
   openStructuredView,
   postAcp,
   releaseTurn,
@@ -297,92 +298,105 @@ test("a steered ID runs once and Send now can still consume an edited row", asyn
 });
 
 for (const fault of ["malformed", "conflicting", "exit"]) {
-  test(`an uncertain reset keeps follow-ups queued after restart (${fault})`, async ({ spawnServe }) => {
-    const { serve, sessionId } = await startAcpSession(spawnServe, {
-      title: "unconfirmed-reset-with-follow-up",
-      tool: "claude",
-      fakeAcpScript: script(endTurn(chunk("held before reset"), HOLD)),
-      extraEnv: { FAKE_ACP_RESET_REPLY: fault },
-    });
-    const api = driver(serve, sessionId);
-    expect((await api.prompt({ prompt_id: "start", text: "start" })).status).toBe(202);
-    await waitForReplayContains(serve.baseUrl, sessionId, "held before reset");
-    const reset = { prompt_id: "reset", text: "/clear" };
-    expect((await api.enqueue(reset.prompt_id, reset.text)).status).toBe(200);
-    expect((await api.enqueue("after", "after the reset")).status).toBe(200);
-    releaseTurn(serve);
-    await expect
-      .poll(async () => (await (await api.prompt(reset)).json()).outcome, { timeout: 8_000 })
-      .toBe("delivery_unknown");
-    const sendNow = { prompt_id: "after", queued_prompt_id: "after", text: "after the reset" };
-    const blocked = await api.prompt(sendNow);
-    expect(blocked.status).toBe(409);
-    expect(await blocked.text()).toMatch(/remove/i);
-    const edit = await api.edit("reset", "replacement text");
-    expect(edit.status).toBe(409);
-    expect(await edit.text()).toMatch(/remove/i);
-    expect(await api.queue()).toMatchObject([
-      { id: "reset", text: "/clear" },
-      { id: "after", text: "after the reset" },
-    ]);
-
-    if (fault === "malformed") {
-      // A surviving worker does not prove which conversation the adapter selected.
-      const fresh = await api.prompt({ prompt_id: "fresh", text: "explicit prompt in the current context" });
-      expect(fresh.status).toBe(409);
-      expect(await fresh.text()).toMatch(/Conversation establishment is unresolved/i);
-    }
-
-    await serve.restart();
-    expect(await (await api.prompt(reset)).json()).toMatchObject({
-      disposition: "replayed",
-      outcome: "delivery_unknown",
-    });
-    const reopened = await api.queue();
-    expect(reopened).toMatchObject([{ id: "reset", text: "/clear", held: true }, { id: "after" }]);
-    expect(reopened[1]).not.toHaveProperty("held");
-    expect(agentPrompts(serve)).toEqual(["start"]);
-
-    expect((await api.remove("reset")).status).toBe(204);
-    const sentPrompts = async () =>
-      (await replayFrames(serve.baseUrl, sessionId)).flatMap((frame) => {
-        if (!frame || typeof frame !== "object" || !("event" in frame)) return [];
-        const event = frame.event;
-        if (!event || typeof event !== "object" || !("UserPromptSent" in event)) return [];
-        const prompt = event.UserPromptSent;
-        if (!prompt || typeof prompt !== "object" || !("prompt_id" in prompt)) return [undefined];
-        return [prompt.prompt_id];
+  const scenario = fault === "exit" ? recordedTest : test;
+  scenario(
+    `an uncertain reset keeps follow-ups queued after restart (${fault})`,
+    async ({ page, spawnServe }, info) => {
+      const { serve, sessionId } = await startAcpSession(spawnServe, {
+        title: "unconfirmed-reset-with-follow-up",
+        tool: "claude",
+        fakeAcpScript: script(endTurn(chunk("held before reset"), HOLD)),
+        extraEnv: { FAKE_ACP_RESET_REPLY: fault },
       });
-    const sentBefore = await sentPrompts();
-    expect(sentBefore).toContain("start");
-    expect(sentBefore).not.toContain("after");
+      const api = driver(serve, sessionId);
+      if (fault === "exit") await openStructuredView(page, serve, sessionId);
+      expect((await api.prompt({ prompt_id: "start", text: "start" })).status).toBe(202);
+      await waitForReplayContains(serve.baseUrl, sessionId, "held before reset");
+      const reset = { prompt_id: "reset", text: "/clear" };
+      expect((await api.enqueue(reset.prompt_id, reset.text)).status).toBe(200);
+      expect((await api.enqueue("after", "after the reset")).status).toBe(200);
+      releaseTurn(serve);
+      await expect
+        .poll(async () => (await (await api.prompt(reset)).json()).outcome, { timeout: 8_000 })
+        .toBe("delivery_unknown");
+      const sendNow = { prompt_id: "after", queued_prompt_id: "after", text: "after the reset" };
+      const blocked = await api.prompt(sendNow);
+      expect(blocked.status).toBe(409);
+      expect(await blocked.text()).toMatch(/remove/i);
+      const edit = await api.edit("reset", "replacement text");
+      expect(edit.status).toBe(409);
+      expect(await edit.text()).toMatch(/remove/i);
+      expect(await api.queue()).toMatchObject([
+        { id: "reset", text: "/clear" },
+        { id: "after", text: "after the reset" },
+      ]);
 
-    // Removing the held prompt retires its ID, not the uncertain native request.
-    const stillBlocked = await api.prompt(sendNow);
-    expect(stillBlocked.status).toBe(409);
-    const remaining = await api.queue();
-    expect(remaining).toMatchObject([{ id: "after", text: "after the reset" }]);
-    expect(remaining[0]).not.toHaveProperty("held");
-    expect(await sentPrompts()).toEqual(sentBefore);
-    expect(await (await api.enqueue("reset", "/clear")).json()).toEqual({ id: "reset", delivery_unknown: true });
-    expect(agentPrompts(serve)).toEqual(["start"]);
-    const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
-    expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
-    expect(log).not.toMatch(/handleRequest method=session\/load id=/);
+      if (fault === "malformed") {
+        // A surviving worker does not prove which conversation the adapter selected.
+        const fresh = await api.prompt({ prompt_id: "fresh", text: "explicit prompt in the current context" });
+        expect(fresh.status).toBe(409);
+        expect(await fresh.text()).toMatch(/Conversation establishment is unresolved/i);
+      }
 
-    if (fault === "exit") {
-      expect(await stillBlocked.json()).toMatchObject({
-        disposition: "unavailable",
-        unavailability: { source: "native", cause: "stdout_eof" },
+      await serve.restart();
+      expect(await (await api.prompt(reset)).json()).toMatchObject({
+        disposition: "replayed",
+        outcome: "delivery_unknown",
       });
-    } else if (fault === "conflicting" && stillBlocked.headers.get("content-type")?.includes("application/json")) {
-      // The restarted Daemon checks retained runner authority before durable conversation selection.
-      expect(await stillBlocked.json()).toEqual({
-        disposition: "unavailable",
-        unavailability: { source: "runner_record", cause: "ownership_unconfirmed", phase: "establishing" },
-      });
-    } else {
-      expect(await stillBlocked.text()).toMatch(/Conversation establishment is unresolved/i);
-    }
-  });
+      const reopened = await api.queue();
+      expect(reopened).toMatchObject([{ id: "reset", text: "/clear", held: true }, { id: "after" }]);
+      expect(reopened[1]).not.toHaveProperty("held");
+      expect(agentPrompts(serve)).toEqual(["start"]);
+
+      expect((await api.remove("reset")).status).toBe(204);
+      const sentPrompts = async () =>
+        (await replayFrames(serve.baseUrl, sessionId)).flatMap((frame) => {
+          if (!frame || typeof frame !== "object" || !("event" in frame)) return [];
+          const event = frame.event;
+          if (!event || typeof event !== "object" || !("UserPromptSent" in event)) return [];
+          const prompt = event.UserPromptSent;
+          if (!prompt || typeof prompt !== "object" || !("prompt_id" in prompt)) return [undefined];
+          return [prompt.prompt_id];
+        });
+      const sentBefore = await sentPrompts();
+      expect(sentBefore).toContain("start");
+      expect(sentBefore).not.toContain("after");
+
+      // Removing the held prompt retires its ID, not the uncertain native request.
+      const stillBlocked = await api.prompt(sendNow);
+      expect(stillBlocked.status).toBe(409);
+      const remaining = await api.queue();
+      expect(remaining).toMatchObject([{ id: "after", text: "after the reset" }]);
+      expect(remaining[0]).not.toHaveProperty("held");
+      expect(await sentPrompts()).toEqual(sentBefore);
+      expect(await (await api.enqueue("reset", "/clear")).json()).toEqual({ id: "reset", delivery_unknown: true });
+      expect(agentPrompts(serve)).toEqual(["start"]);
+      const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
+      expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
+      expect(log).not.toMatch(/handleRequest method=session\/load id=/);
+
+      if (fault === "exit") {
+        expect(await stillBlocked.json()).toMatchObject({
+          disposition: "unavailable",
+          unavailability: { source: "native", cause: "stdout_eof" },
+        });
+        await openSession(page, serve, sessionId);
+        const banner = page.getByTestId("native-channel-unavailable");
+        await expect(banner).toContainText("Native input unavailable");
+        await expect(banner).toContainText("stdout eof (native;");
+        await expect(page.getByText("held before reset", { exact: true })).toBeVisible();
+        const capture = info.outputPath("native-input-unavailable.png");
+        await page.screenshot({ path: capture, fullPage: true, animations: "disabled" });
+        await info.attach("native-input-unavailable", { path: capture, contentType: "image/png" });
+      } else if (fault === "conflicting" && stillBlocked.headers.get("content-type")?.includes("application/json")) {
+        // The restarted Daemon checks retained runner authority before durable conversation selection.
+        expect(await stillBlocked.json()).toEqual({
+          disposition: "unavailable",
+          unavailability: { source: "runner_record", cause: "ownership_unconfirmed", phase: "establishing" },
+        });
+      } else {
+        expect(await stillBlocked.text()).toMatch(/Conversation establishment is unresolved/i);
+      }
+    },
+  );
 }
