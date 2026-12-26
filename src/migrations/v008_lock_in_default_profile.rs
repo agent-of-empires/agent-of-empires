@@ -22,6 +22,11 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
         debug!("no profiles/default/ directory, nothing to lock in");
         return Ok(());
     }
+    // Only v021 and later write it, so the schema marker was lost, and empty means the first profile.
+    if app_dir.join("state.toml").exists() {
+        debug!("state.toml exists, not a pre-v008 install, skipping");
+        return Ok(());
+    }
 
     let global_config = app_dir.join("config.toml");
     let content = if global_config.exists() {
@@ -72,7 +77,10 @@ mod tests {
         let other = "[other]\nkey = \"value\"\n";
         let with_dir = |path: &Path| {
             let app_dir = path.parent().unwrap();
-            fs::create_dir_all(app_dir.join("profiles").join("default"))?;
+            // "alpha" sorts first, so an unset default would resolve to it.
+            for profile in ["alpha", "default"] {
+                fs::create_dir_all(app_dir.join("profiles").join(profile))?;
+            }
             run_in(app_dir)
         };
         let explicit = "default_profile = \"mzai\"\n";
