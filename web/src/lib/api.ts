@@ -1545,10 +1545,11 @@ export async function invokePluginAction(
   params: Record<string, unknown> = {},
 ): Promise<PluginActionAccepted | null> {
   try {
-    const res = await fetch(
-      `/api/plugins/${encodeURIComponent(pluginId)}/action`,
-      jsonInit("POST", { method, params, session_id: sessionId ?? null }),
-    );
+    // The Daemon answers without waiting for the worker, so a slow action never runs into this.
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/action`, {
+      ...jsonInit("POST", { method, params, session_id: sessionId ?? null }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
     if (!res.ok) return null;
     const payload = (await res.json().catch(() => null)) as Payload | null;
     // A missing baseline is a sentinel, not revision 0, which would wedge the spinner.
