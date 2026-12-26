@@ -1825,13 +1825,12 @@ fn seed_content_roles(
 }
 
 /// Refuse a resource named by the configuration of `roles` that another role
-/// of the root seeds differently, before `store` is written. An `owned` store
-/// keeps every document it has.
+/// of the root seeds differently, before `store` is written.
 pub(crate) fn check_configured_resources(
     seeds: &SeedRows,
     roles: &[String],
     host: &Path,
-    (store, owned): (&Path, bool),
+    store: &Path,
     home: &Path,
     session: &super::SessionConfig,
     workspace: &Path,
@@ -1847,14 +1846,9 @@ pub(crate) fn check_configured_resources(
     let store = if store.is_dir() { store } else { &empty };
     let rows = seeds.rows().iter();
     for mount in rows.filter(|row| roles.contains(&row.container_suffix)) {
-        let keep = if owned {
-            &mount.copy_files
-        } else {
-            &mount.preserve_files
-        };
         seed::retry_source_change(|| {
             let boundary = NativeStateBoundary::new(host, mount, home, session, &empty)?;
-            let pass = seed::ResourcePass::Check { seeds, keep };
+            let pass = seed::ResourcePass::Check(seeds);
             seed::seed_configured_resources(mount, host, store, home, workspace, &boundary, pass)
         })?;
     }
@@ -1872,15 +1866,7 @@ fn check_mount(
 ) -> Result<SeedRows> {
     let seeds = SeedRows::for_mount(mount, host, store, home, session)?;
     let roles = std::slice::from_ref(&mount.container_suffix);
-    check_configured_resources(
-        &seeds,
-        roles,
-        host,
-        (store, false),
-        home,
-        session,
-        workspace,
-    )?;
+    check_configured_resources(&seeds, roles, host, store, home, session, workspace)?;
     Ok(seeds)
 }
 

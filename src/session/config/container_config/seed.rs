@@ -1812,7 +1812,7 @@ pub(super) fn seed_configured_resources(
                 }
             }
         }
-        "hermes" if !matches!(pass, ResourcePass::Check { .. }) => {
+        "hermes" if !matches!(pass, ResourcePass::Check(_)) => {
             // Native Hermes configuration lives beside conversation state, so
             // only the declared projections and authored collections cross.
             if let Some(scope) = boundary.hermes.source {
@@ -1866,24 +1866,22 @@ struct ResourceSeed<'a> {
 /// What a walk of the resources a configuration names does with each.
 #[derive(Clone, Copy)]
 pub(super) enum ResourcePass<'a> {
-    /// Refuse a conflict, writing nothing. Every copied document is read as the
-    /// seeding would leave it: `keep` names those a store's own copy survives.
-    Check {
-        seeds: &'a SeedRows,
-        keep: &'a [String],
-    },
+    /// Refuse a conflict, writing nothing. Every document is read as the
+    /// launch's refresh would leave it.
+    Check(&'a SeedRows),
     /// Seed them; `None` carries a stopped original.
     Write(Option<&'a SeedRows>),
 }
 
 impl ResourceSeed<'_> {
-    /// A document as the store holds it, or will once seeded.
-    fn document(&self, relative: &Path) -> Result<Option<Vec<u8>>> {
+    /// A document as the store holds it, or will once seeded. `imported` says
+    /// the walk itself seeds it.
+    fn document(&self, relative: &Path, imported: bool) -> Result<Option<Vec<u8>>> {
         let stored = || {
             self.destination
                 .read_regular(relative, MAX_STORE_DOCUMENT_BYTES)
         };
-        let ResourcePass::Check { keep, .. } = self.pass else {
+        let ResourcePass::Check(_) = self.pass else {
             return stored();
         };
         let named = |list: &[String]| list.iter().any(|name| Path::new(name) == relative);
@@ -1891,7 +1889,12 @@ impl ResourceSeed<'_> {
             .parent()
             .is_none_or(|parent| self.destination.path().join(parent).is_dir());
         let stored = if has_parent { stored()? } else { None };
-        if stored.is_some() && (named(keep) || !named(&self.mount.copy_files)) {
+        let copied = if stored.is_some() {
+            named(&self.mount.copy_files) && !named(&self.mount.preserve_files)
+        } else {
+            imported || named(&self.mount.copy_files)
+        };
+        if !copied {
             return Ok(stored);
         }
         Ok(self.host_document(relative)?.or(stored))
@@ -1918,7 +1921,7 @@ impl ResourceSeed<'_> {
     }
 
     fn read_document(&self, relative: &Path, yaml: bool) -> Result<Option<serde_json::Value>> {
-        let Some(bytes) = self.document(relative)? else {
+        let Some(bytes) = self.document(relative, false)? else {
             return Ok(None);
         };
         let Ok(text) = String::from_utf8(bytes) else {
@@ -1984,11 +1987,12 @@ impl ResourceSeed<'_> {
     fn seed(&self, relative: &Path, directory_allowed: bool) -> Result<()> {
         let input = self.source.join(relative);
         match self.pass {
-            ResourcePass::Check { seeds, .. } => {
+            ResourcePass::Check(seeds) => {
                 return seeds.admit_resource(self.mount, relative, &input);
             }
-            // Checked before the first write, so only a host edit since then
-            // conflicts here: leave it to the next start's refusal.
+            // Checked before the first write, so what conflicts here is a host
+            // edit since then, which the next start refuses, or named only by a
+            // stored document the launch is about to refresh.
             ResourcePass::Write(Some(seeds)) => {
                 if let Err(error) = seeds.admit_resource(self.mount, relative, &input) {
                     tracing::warn!(target: "session.profile", %error, "Skipping a configured resource");
@@ -2041,7 +2045,7 @@ impl ResourceSeed<'_> {
         if depth >= 5 || !visited.insert(relative.to_path_buf()) {
             return Ok(());
         }
-        let Some(bytes) = self.document(relative)? else {
+        let Some(bytes) = self.document(relative, depth > 0)? else {
             return Ok(());
         };
         let Ok(content) = String::from_utf8(bytes) else {

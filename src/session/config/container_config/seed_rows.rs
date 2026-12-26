@@ -358,8 +358,9 @@ mod tests {
     use super::*;
     use crate::migrations::v033_isolate_sandbox_content::ensure_fresh_content;
     use crate::session::config::container_config::{
-        check_sandbox_seeds, refresh_agent_configs_for_instance, sandbox_content_roots,
-        ContainerAgentSelection, CredentialFold,
+        agent_config_mounts, check_configured_resources, check_sandbox_seeds,
+        refresh_agent_configs_for_instance, sandbox_content_roots, ContainerAgentSelection,
+        CredentialFold,
     };
 
     const NO_REWRITE: &str = "rewrite_home_paths = { files = [], keys = [] }\n";
@@ -612,5 +613,69 @@ mod tests {
         let read = |name: &str| std::fs::read_to_string(store.join(name)).unwrap();
         assert_eq!([read("settings.json"), read("CLAUDE.md")], ["local", "v1"]);
         assert!(!store.join("notes.md").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_import_only_the_stored_document_names_refuses_nothing() {
+        // Claude, which follows it, is certified already or added by the launch.
+        for (certified, added) in [("claude", "antigravity"), ("antigravity", "claude")] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let lists = "copy_files = [\"CLAUDE.md\"]\nfollow_imports_in = [\"CLAUDE.md\"]\n";
+            take_over("claude", ".claude", &format!("{lists}{NO_REWRITE}"));
+            let files = [
+                ("CLAUDE.md", "clean"),
+                ("antigravity-oauth-token", "secret"),
+            ];
+            let (_, both) = share(&home, "antigravity", &files);
+            let mut alone = both.clone();
+            alone.session.agent_config_dir.remove(added);
+            let store = launch(&home, certified, &alone).unwrap();
+            std::fs::write(store.join("CLAUDE.md"), "@antigravity-oauth-token").unwrap();
+            launch(&home, added, &both).unwrap_or_else(|error| panic!("{added}: {error:#}"));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_host_document_seeding_never_copies_refuses_nothing() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let settings = r#"{"extensions":["~/.omp/agent/ext"]}"#;
+        let files = [
+            ("agent/settings.json", settings),
+            ("agent/ext/a.json", "{}"),
+        ];
+        let (host, config) = share(&home, "omp", &files);
+        let row = |tool: &str| {
+            let mut rows = agent_config_mounts().iter();
+            rows.find(|row| row.tool_name == tool).unwrap().clone()
+        };
+        for copied in [true, false] {
+            let (mut omp, mut claude) = (row("omp"), row("claude"));
+            omp.copy_files.retain(|_| copied);
+            claude.copy_files = vec!["agent/ext/a.json".into()];
+            let roles = [omp.container_suffix.clone()];
+            let rows = vec![omp, claude];
+            let seeds = SeedRows {
+                host: host.clone(),
+                rows,
+            };
+            let store = home.join("absent");
+            let checked = check_configured_resources(
+                &seeds,
+                &roles,
+                &host,
+                &store,
+                &home,
+                &config.session,
+                &home,
+            );
+            assert_eq!(checked.is_err(), copied, "{checked:?}");
+        }
     }
 }
