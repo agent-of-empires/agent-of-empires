@@ -3368,14 +3368,18 @@ export type DeviceCodeStatus =
 
 type DeviceCodeRefusal = { ok: false; code: string | null; error: string };
 
+/** Asking again only starts once the last question ended, so one that hangs is given up. */
+const DEVICE_POLL_DEADLINE_MS = 10_000;
+
 async function deviceCodeCall<T>(
   path: string,
   method: string,
   body?: unknown,
 ): Promise<{ ok: true; value: T } | DeviceCodeRefusal> {
   try {
-    const { ok, status, payload } = await send(path, method === "GET" ? undefined : jsonInit(method, body));
-    if (ok) return { ok: true, value: payload as T };
+    const init = method === "GET" ? { signal: AbortSignal.timeout(DEVICE_POLL_DEADLINE_MS) } : jsonInit(method, body);
+    const { ok, status, payload } = await send(path, init);
+    if (ok && payload) return { ok: true, value: payload as T };
     const code = typeof payload?.error === "string" ? payload.error : null;
     return {
       ok: false,
@@ -3417,9 +3421,10 @@ export function claimDeviceCode(code: string): Promise<{ ok: true; number: numbe
  *  as when a phone sleeps, keeps it waiting: only the Daemon's own refusal ends the wait. */
 export function collectDeviceSignIn(): Promise<{ ok: boolean; waiting?: boolean; error?: string }> {
   return withBindingSecret("Could not access device binding for this browser", async (secret) => {
-    const reply = await send("/api/login/device/collect", jsonInit("POST", { device_binding_secret: secret })).catch(
-      () => null,
-    );
+    const reply = await send("/api/login/device/collect", {
+      ...jsonInit("POST", { device_binding_secret: secret }),
+      signal: AbortSignal.timeout(DEVICE_POLL_DEADLINE_MS),
+    }).catch(() => null);
     if (!reply) return { ok: false, waiting: true };
     const { ok, status, payload } = reply;
     if (status === 202) return { ok: false, waiting: true };

@@ -285,7 +285,8 @@ function Body({ phase }: { phase: Phase }) {
           {phase.confirm && <p className={`${NOTE_TEXT} mt-3`}>Confirm your passphrase, then choose Allow.</p>}
           {phase.lost && (
             <p ref={takeFocus} tabIndex={-1} className={`${NOTE_TEXT} mt-3 outline-none`}>
-              No answer from the Daemon. If nothing changes here, choose Allow again.
+              No answer from the Daemon. If nothing changes here, choose Allow again. The device may be signed in
+              already; look in Settings, Devices &amp; passkeys.
             </p>
           )}
         </>

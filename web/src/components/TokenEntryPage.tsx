@@ -88,7 +88,7 @@ export function TokenEntryPage({ onSuccess, onCode }: Props) {
           autoComplete="off"
           spellCheck={false}
           className={`${LOCK_INPUT} font-mono`}
-          placeholder="Type a code or paste a URL"
+          placeholder="Code, token or URL"
         />
       }
       error={error}

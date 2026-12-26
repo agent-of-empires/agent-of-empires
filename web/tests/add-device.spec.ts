@@ -54,7 +54,9 @@ for (const size of [
   });
 }
 
-test("a scanned code leaves the address bar, shows its number and signs the phone in after Allow", async ({ page }) => {
+test("a scanned code leaves the address bar and signs the phone in after Allow, past an answer that hangs", async ({
+  page,
+}) => {
   await page.setViewportSize({ width: 390, height: 664 });
   await mockStaticApis(page);
   await mockSettingsApis(page);
@@ -66,9 +68,12 @@ test("a scanned code leaves the address bar, shows its number and signs the phon
     }),
   );
   await page.route("**/api/login/device/claim", (r) => r.fulfill({ json: { number: 47 } }));
-  await page.route("**/api/login/device/collect", (r) =>
-    r.fulfill(allowed ? { json: { ok: true } } : { status: 202, json: { ok: false } }),
-  );
+  let hung = false;
+  await page.route("**/api/login/device/collect", (r) => {
+    if (!allowed) return r.fulfill({ status: 202, json: { ok: false } });
+    if (hung) return r.fulfill({ json: { ok: true } });
+    hung = true;
+  });
   const claim = page.waitForRequest("**/api/login/device/claim");
   await page.goto(`/login#code=${CODE}`);
   expect((await claim).postDataJSON().code).toBe("BCDFGHJK");
@@ -76,7 +81,7 @@ test("a scanned code leaves the address bar, shows its number and signs the phon
   expect(new URL(page.url()).hash).toBe("");
 
   allowed = true;
-  await expect(page.locator("header").first()).toBeVisible();
+  await expect(page.locator("header").first()).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId("device-number")).toBeHidden();
 });
 
@@ -93,6 +98,6 @@ test("a scanned code is dropped in a browser that is signed in, also after it si
   await page.goto(`/login#code=${CODE}`);
   await page.getByRole("button", { name: "More options" }).first().click();
   await page.getByRole("menuitem", { name: /sign out|log out/i }).click();
-  await expect(page.getByLabel("Passphrase")).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Passphrase" })).toBeVisible();
   expect(claims).toBe(0);
 });
