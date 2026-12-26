@@ -2247,13 +2247,9 @@ preassign = true
             .join(format!("{FORK_PARENT}.jsonl"));
         std::fs::remove_file(parent_transcript).unwrap();
 
-        let preflight = stopped
-            .preflight_resume_launch()
-            .map_err(|error| format!("{error:#}"));
-        assert!(
-            matches!(&preflight, Err(error) if error.contains(FORK_PARENT)),
-            "{preflight:?}"
-        );
+        let error = stopped.preflight_resume_launch().unwrap_err();
+        assert!(error.is::<ManagedResumeRefused>(), "{error:#}");
+        assert!(format!("{error:#}").contains(FORK_PARENT), "{error:#}");
         let parent = stopped.resume_binding.map(|binding| binding.session_id);
         assert_eq!(parent.as_deref(), Some(FORK_PARENT));
     }
@@ -2305,6 +2301,8 @@ preassign = true
         super::super::test_helpers::seed_claude_transcript(&mut row, FORK_PARENT);
         seed_pending_fork(&mut row);
         let (_, mut stopped) = launch_and_reload(&mut row);
+        stopped.agent_session_binding.as_mut().unwrap().provenance =
+            ConversationProvenance::Observed;
 
         let ToolSwap::KeepConversation(Some(carry)) =
             classify(&stopped, &stopped.source_profile, "other")
