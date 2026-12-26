@@ -59,10 +59,13 @@ export function actionParams(block: Obj): Obj | undefined {
   return isObject(block.params) ? block.params : undefined;
 }
 
+const sortKeys = (_: string, value: unknown) =>
+  isObject(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))) : value;
+
 /** What pressing a block does; undefined when it is no control. */
 export function blockAction(block: Obj): string | undefined {
   const method = str(block, "method");
-  return method ? JSON.stringify([method, actionParams(block) ?? {}]) : str(block, "href");
+  return method ? JSON.stringify([method, actionParams(block) ?? {}], sortKeys) : str(block, "href");
 }
 
 /** Keys siblings by what they do, so a control never turns into another item's, and the rest by their order within

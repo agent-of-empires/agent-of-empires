@@ -367,6 +367,7 @@ describe("pane actions", () => {
     ["an action's link", { href: "https://example.com/1" }, { href: "https://example.com/2" }],
     ["the way to say no params", { params: undefined }, { params: {} }],
     ["null for no params", { params: null }, { params: {} }],
+    ["the order of the params", { params: { id: 12, at: { x: 1, y: 2 } } }, { params: { at: { y: 2, x: 1 }, id: 12 } }],
   ])("a refresh that changes only %s while the action is sent does not let it be sent twice", (_, before, after) => {
     invokeMock.mockReturnValue(new Promise(() => {}));
     const { rerender } = renderBlocks({ ...action(12), ...before });
