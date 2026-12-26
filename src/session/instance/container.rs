@@ -1055,7 +1055,7 @@ impl Instance {
     pub(crate) fn test_launch_config(&self) -> crate::session::LaunchConfig {
         crate::session::storage::local_launch_configuration(
             &self.effective_profile(),
-            Path::new(&self.project_path),
+            self.repo_config_path(),
         )
     }
 

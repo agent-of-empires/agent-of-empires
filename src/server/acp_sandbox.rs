@@ -310,7 +310,7 @@ fn ensure_container_blocking(
         .as_ref()
         .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
     // A preflight attests the conversation in a running container, which it never
-    // replaces. It could only start a stopped one by discarding it under the coming worker.
+    // replaces. It may discard a stopped one under the coming worker.
     if coming_up
         && !crate::containers::DockerContainer::from_session_id(&instance.id).is_running()?
     {

@@ -839,6 +839,52 @@ mod tests {
     use super::super::test_fixtures::{structured_instance, test_state};
     use super::*;
 
+    /// The container was left to another worker, so no request spawns into it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_resume_does_not_spawn_into_another_workers_container() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("occupied", "/tmp/aoe-occupied");
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.tool = "bash".into();
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test".into(),
+            container_name: "aoe-occupied".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
+            container_workdir: None,
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let _other = state
+            .acp_supervisor
+            .reserve_spawn(
+                &row.id,
+                crate::acp::supervisor::ResumeKind::SpawnFirst,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap();
+
+        let request = build_spawn_request(
+            &state.session_service,
+            &ResumeTarget::from_instance(&row),
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(matches!(request, Err(PrepFailure::Raced)));
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn build_spawn_request_reads_live_session_fields() {
