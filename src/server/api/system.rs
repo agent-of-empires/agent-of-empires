@@ -1857,7 +1857,7 @@ pub async fn set_show_tips(
 }
 
 /// Plugins that would take over a bundled agent some session uses, minus those the user
-/// dismissed. An unreadable state file offers nothing: a dismissal may be in it.
+/// dismissed. An unreadable state file is an error: a dismissal may be in it.
 pub async fn get_agent_plugin_notices(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<crate::plugin::agent_integration::AgentPluginOffer>>, StatusCode> {

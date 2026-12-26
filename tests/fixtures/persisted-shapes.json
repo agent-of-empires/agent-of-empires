@@ -4,6 +4,9 @@
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
       "diff_file_list_width": "number",
+      "dismissed_agent_plugin_notices": [
+        "string"
+      ],
       "dismissed_image_digest": "string",
       "dismissed_update_version": "string",
       "group_by": "string",
