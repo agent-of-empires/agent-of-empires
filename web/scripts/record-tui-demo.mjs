@@ -42,7 +42,7 @@
 //          -t fontSize=15 --writable "$AOE" -p demo
 //   6. Run this script.
 // Status detection in live mode relies on the agent hooks; accept the
-// one-time prompt (this script presses `y`) or pre-enable `agent_hooks`.
+// one-time prompt (this script presses `y`) or run `$CLEAN "$AOE" hooks approve` first.
 
 import { chromium } from "@playwright/test";
 import { spawnSync } from "node:child_process";
