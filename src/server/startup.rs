@@ -1289,7 +1289,7 @@ pub(crate) async fn start_server(
     let app = build_router(state.clone());
 
     if !state.read_only {
-        super::acp_events::recover_logged_clears(&state).await;
+        super::acp_events::recover_logged_changes(&state).await;
     }
 
     // Maintenance starts persisted ACP workers, including later CLI additions.
