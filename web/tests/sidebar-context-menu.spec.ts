@@ -442,3 +442,26 @@ test("Escape closes a group menu before clearing the focused sidebar filter", as
   await expect(groupMenu).toBeHidden();
   await expect(filter).toHaveValue("repo");
 });
+
+test("a held Escape keeps the row menu when the palette returns focus to the row", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  const row = rows(page).first();
+  await row.click({ button: "right" });
+  await expect(menu(page)).toBeVisible();
+  await row.focus();
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette.getByRole("combobox")).toBeFocused();
+
+  await page.keyboard.down("Escape");
+  await expect(palette).toBeHidden();
+  await expect(row).toBeFocused();
+  // A second keydown without a keyup is a repeat.
+  await page.keyboard.down("Escape");
+  await page.keyboard.up("Escape");
+  await expect(menu(page)).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(menu(page)).toBeHidden();
+});

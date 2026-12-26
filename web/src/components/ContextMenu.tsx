@@ -86,6 +86,13 @@ export function ContextMenu({
     if (modal || !onClose) return;
     const closeOnEscape = (e: globalThis.KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // A held key closes one surface only: each needs its own press. Stopped before the yields below,
+      // or the handler of a focused row would close this menu on the repeat.
+      if (e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       // A surface in front of the menu takes Escape first: a dialog, even one that left focus behind (Help),
       // an open dropdown, even after focus tabbed out of it (the terminal switcher), or the popover holding
       // focus. A text field behind the menu, such as the sidebar filter, waits its turn.
@@ -96,8 +103,6 @@ export function ContextMenu({
       if ([...document.querySelectorAll('[aria-modal="true"]')].some((d) => !dialogsBehind.has(d))) return;
       e.preventDefault();
       e.stopPropagation();
-      // A held key closes one surface only: each needs its own press.
-      if (e.repeat) return;
       // Some callers focus their opener on close; focus already outside the menu stays put.
       const active = document.activeElement;
       const outside = active instanceof HTMLElement && active !== document.body && !menuRef.current?.contains(active);
