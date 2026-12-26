@@ -120,12 +120,16 @@ describe("SessionConfigControls", () => {
 });
 
 describe("provider picker", () => {
-  it("keeps the picker closed until its pending request settles", () => {
+  it("offers the declared providers and stays closed until its pending request settles", () => {
     const onSet = vi.fn();
     const props = {
       configOptions: [],
       pendingConfigOption: null,
       onSetConfigOption: vi.fn(),
+      providers: [
+        { id: "api", label: "Anthropic API" },
+        { id: "cloud", label: "Cloud", description: "From the host" },
+      ],
       provider: "api",
       onSetProvider: onSet,
     };
@@ -136,8 +140,29 @@ describe("provider picker", () => {
     expect(onSet).not.toHaveBeenCalled();
     rerender(<SessionConfigControls {...props} />);
     fireEvent.click(screen.getByTestId("config-option-aoe-provider"));
-    fireEvent.click(screen.getByTestId("config-option-aoe-provider-value-vertex"));
-    expect(onSet).toHaveBeenCalledWith("vertex");
+    expect(screen.getByTestId("config-option-aoe-provider-value-cloud").textContent).toContain("Cloud");
+    expect(screen.queryByTestId("config-option-aoe-provider-value-vertex")).toBeNull();
+    fireEvent.click(screen.getByTestId("config-option-aoe-provider-value-cloud"));
+    expect(onSet).toHaveBeenCalledWith("cloud");
+  });
+
+  it("shows Host default for a pick the agent no longer declares, and never sends it", () => {
+    const onSet = vi.fn();
+    render(
+      <SessionConfigControls
+        configOptions={[]}
+        pendingConfigOption={null}
+        onSetConfigOption={vi.fn()}
+        providers={[{ id: "api", label: "Anthropic API" }]}
+        provider="removed"
+        onSetProvider={onSet}
+      />,
+    );
+    const trigger = screen.getByTestId("config-option-aoe-provider");
+    expect(trigger.textContent).toContain("Host default");
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByTestId("config-option-aoe-provider-value-"));
+    expect(onSet).not.toHaveBeenCalled();
   });
 });
 

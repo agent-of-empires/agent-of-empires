@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SettingsView } from "../SettingsView";
 import * as api from "../../lib/api";
+import { refreshAgents } from "../../lib/agentDisplayName";
 
 const PROFILES = [{ name: "main", is_default: true }];
 
@@ -25,7 +26,13 @@ const SESSION_SCHEMA = [
   descriptor("acp", "acp_defaults", "Structured View Defaults", { kind: "custom", id: "acp-defaults" }),
   descriptor("session", "smart_rename", "Smart Session Rename", { kind: "toggle" }),
   descriptor("session", "delete_to_trash", "Delete to Trash", { kind: "toggle" }),
+  descriptor("session", "agent_detect_as", "Treat as", { kind: "list" }),
 ];
+
+vi.mock("../../lib/agentDisplayName", async (actual) => ({
+  ...(await actual<typeof import("../../lib/agentDisplayName")>()),
+  refreshAgents: vi.fn(),
+}));
 
 vi.mock("../../lib/api", () => ({
   fetchDevices: vi.fn(() => Promise.resolve(null)),
@@ -84,6 +91,18 @@ describe("Session tab", () => {
     const { container } = await renderTab("defaults", { smart_rename: true }, "Smart Session Rename");
     fireEvent.click(toggleByLabel(container, "Smart Session Rename"));
     await expectSaved({ session: { smart_rename: false } });
+  });
+
+  it("refetches the agents' providers once a custom agent's base is saved", async () => {
+    const { container } = await renderTab("defaults", {}, "Treat as");
+    expect(refreshAgents).not.toHaveBeenCalled();
+    const row = container.querySelector<HTMLElement>('[data-settings-field="session.agent_detect_as"]')!;
+    fireEvent.click(within(row).getByText("+ Add"));
+    const input = within(row).getByRole("textbox");
+    fireEvent.change(input, { target: { value: "work=claude" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await expectSaved({ session: { agent_detect_as: ["work=claude"] } });
+    await waitFor(() => expect(refreshAgents).toHaveBeenCalledTimes(1));
   });
 
   it("saves CityHall's trash toggles through the profile endpoint its boundary allows", async () => {

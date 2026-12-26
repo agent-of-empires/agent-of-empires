@@ -8,6 +8,7 @@ import { ChevronDown, ChevronUp, ShieldCheck } from "lucide-react";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { useSwipeToClose } from "../../hooks/useSwipeToClose";
 import type { AcpState, ConfigOptionDescriptor } from "../../lib/acpTypes";
+import type { AgentProviderInfo } from "../../lib/types";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { resolveModeChannel, type ModeChannel } from "../../lib/modeChannel";
 import { BACKDROP, MENU_OPTION_ROW, SHEET, SHEET_HANDLE } from "../../lib/surfaces";
@@ -33,6 +34,8 @@ interface Props {
   configOptions: AcpState["configOptions"];
   pendingConfigOption: AcpState["pendingConfigOption"];
   setConfigOption: (configId: string, value: string) => void | Promise<void>;
+  /** The providers the session's agent declares. */
+  providers: AgentProviderInfo[];
   provider: string | null;
   providerPending: string | null;
   onSetProvider?: (provider: string) => void | Promise<void>;
@@ -393,6 +396,7 @@ export function MobileComposerControls({
   configOptions,
   pendingConfigOption,
   setConfigOption,
+  providers,
   provider,
   providerPending,
   onSetProvider,
@@ -415,11 +419,12 @@ export function MobileComposerControls({
     () =>
       buildMobileOptionRows({
         configOptions,
+        providers,
         provider,
         includeProvider: !!onSetProvider,
         providerLockedReason: providerLockedReason ?? null,
       }),
-    [configOptions, provider, onSetProvider, providerLockedReason],
+    [configOptions, providers, provider, onSetProvider, providerLockedReason],
   );
   const baseline = sessionOptionBaseline(sessionId, rows);
   const changed = hasChangedMobileOption(rows, baseline);

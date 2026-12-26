@@ -469,13 +469,41 @@ impl AgentRegistry {
         if let Some(agent) = self.builtin_row(name) {
             return Some(agent);
         }
-        if session.agent_acp_cmd.contains_key(name) {
+        if acp_cmd_override(session, name).is_some() {
             return None;
         }
-        if let Some(base) = self.inherited_base(name, &session.agent_detect_as) {
-            return self.resolved(&base);
+        self.row_or_base(name, &session.agent_detect_as)
+    }
+
+    /// Whether a spawn of `name` runs Claude's bundled adapter, through the row its launch
+    /// runs: a takeover that keeps that adapter behind its proxy does, one with its own
+    /// adapter or the user's `agent_acp_cmd` does not.
+    pub fn launches_claude_adapter(
+        &self,
+        name: &str,
+        session: &crate::session::config::SessionConfig,
+    ) -> bool {
+        let bundled = Self::builtin();
+        let (Some(row), Some(claude)) = (
+            self.launched_row(name, session),
+            bundled.builtin_row("claude"),
+        ) else {
+            return false;
+        };
+        row.spec.command == claude.spec.command && row.spec.args == claude.spec.args
+    }
+
+    /// The row a spawn of `name` without its own command runs: its `agent_detect_as`
+    /// base's when it inherits one, else its own.
+    pub fn row_or_base(
+        &self,
+        name: &str,
+        agent_detect_as: &HashMap<String, String>,
+    ) -> Option<&ResolvedAcpAgent> {
+        match self.inherited_base(name, agent_detect_as) {
+            Some(base) => self.resolved(&base),
+            None => self.resolved(name),
         }
-        self.resolved(name)
     }
 
     /// What a spawn of `name` runs. A built-in row wins, then the user's `agent_acp_cmd` and
@@ -494,7 +522,7 @@ impl AgentRegistry {
         if let Some(agent) = self.builtin_row(name) {
             return Ok(Some(from_registry(&agent.spec, None)));
         }
-        if let Some(cmd) = session.agent_acp_cmd.get(name) {
+        if let Some(cmd) = acp_cmd_override(session, name) {
             return AgentSpec::from_acp_cmd(name, cmd).map(|spec| {
                 Some(SpawnSpec {
                     spec,
@@ -534,6 +562,16 @@ impl AgentRegistry {
         entries.sort_by_key(|(n, _)| n.as_str());
         entries
     }
+}
+
+/// The user's `agent_acp_cmd` entry for `name`, blank included: unless a built-in row owns
+/// `name`, a launch runs it, or fails on one [`AgentSpec::from_acp_cmd`] rejects, instead of
+/// any registry row.
+pub fn acp_cmd_override<'a>(
+    session: &'a crate::session::config::SessionConfig,
+    name: &str,
+) -> Option<&'a str> {
+    session.agent_acp_cmd.get(name).map(String::as_str)
 }
 
 /// The built-in base `tool` inherits via `agent_detect_as`, when that base has an ACP adapter.
@@ -597,7 +635,7 @@ pub fn pick_acp_agent_name(
     )
 }
 
-pub(crate) fn pick_acp_agent_name_with_default(
+pub fn pick_acp_agent_name_with_default(
     registry: &AgentRegistry,
     session: &crate::session::config::SessionConfig,
     default_agent: &str,
@@ -649,6 +687,26 @@ pub(crate) fn pick_own_acp_agent_name(
             .inherited_base(&agent.id, &session.agent_detect_as)
             .is_some();
     Some(if diverted { tool } else { &agent.id }.to_string())
+}
+
+/// The agent whose provider grants (forwarded variables, mounts) a launch of `agent` for a
+/// session of `tool` takes: `agent`, unless it is the one `merged` derives from `tool`; then
+/// the one the profile's `profile` alone derives, none for the default agent. A repository's
+/// `agent_detect_as` or `agent_acp_cmd` can route a launch but never choose its grants. A
+/// stored or requested name that the repository also derives counts as derived, since a
+/// client can echo the derived agent back.
+pub(crate) fn granting_acp_agent_name(
+    registry: &AgentRegistry,
+    merged: &crate::session::config::SessionConfig,
+    default_agent: &str,
+    profile: &crate::session::config::SessionConfig,
+    tool: &str,
+    agent: &str,
+) -> Option<String> {
+    if agent != pick_acp_agent_name_with_default(registry, merged, default_agent, tool, None) {
+        return Some(agent.to_string());
+    }
+    pick_own_acp_agent_name(registry, profile, tool, None)
 }
 
 /// The model pinned for the agent `tool` spawns as, if any.

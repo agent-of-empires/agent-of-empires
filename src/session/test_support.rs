@@ -266,7 +266,7 @@ pub fn existing_container_runtime(
     fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; esac\n"
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; *provider-inputs*) exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; esac\n"
         ),
     )
 }
@@ -699,14 +699,18 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
         .as_ref()
         .and_then(crate::plugin::agent_integration::fixture_takeover_policy);
     let (capabilities, run_files) = parsed
+        .as_ref()
         .map(|parsed| {
             let capabilities = parsed.capabilities.iter();
             (
                 capabilities.map(|c| c.as_str().to_owned()).collect(),
-                crate::plugin::run_files::read(&dir, &parsed).unwrap(),
+                crate::plugin::run_files::read(&dir, parsed).unwrap(),
             )
         })
         .unwrap_or_default();
+    let env_policy = parsed.as_ref().and_then(|parsed| {
+        crate::plugin::agent_integration::inherited_env_policy(id, &parsed.agent_integrations)
+    });
     let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
         .unwrap()
         .is_reserved_namespace();
@@ -719,7 +723,7 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
                 grant: Some(crate::session::CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities,
-                    env_policy: None,
+                    env_policy,
                     run_files,
                     takeover_policy,
                     adapter_digests: Default::default(),

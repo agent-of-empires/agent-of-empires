@@ -242,6 +242,7 @@ test("a logged-out phone reaches the sign-in steps from the Options sheet in one
 test("an auth-only phone keeps sign-in and usage in the footer with no Options chip", async ({ page }) => {
   const mock = await mockAcpSession(page, {
     title: "phone-auth-only",
+    sessionFields: { acp_providers: [] },
     initialEvents: [
       { AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } },
       usageUpdated({ used: 100_000, size: 200_000, cost: null }),

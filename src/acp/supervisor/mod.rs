@@ -584,8 +584,8 @@ pub struct SpawnRequest {
     pub config_path: PathBuf,
     pub additional_dirs: Vec<PathBuf>,
     pub provider_env: Vec<(String, String)>,
-    /// LLM backend pinned on the session row, one of
-    /// `session::environment::AGENT_PROVIDERS`; `None` defers to the host.
+    /// LLM backend pinned on the session row; `None`, or an id the agent does
+    /// not declare, defers to the host.
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -929,6 +929,16 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     pub fn current_lease(&self, session_id: &str) -> Option<Lease> {
         lock_recover(&self.lifecycle).current_lease(session_id)
+    }
+
+    /// The session's lease and worker phase, read together, so a caller that gave its launch
+    /// guards up can tell whether another launch took the worker meanwhile.
+    pub fn worker_owner(&self, session_id: &str) -> (Option<Lease>, WorkerPhase) {
+        let lifecycle = lock_recover(&self.lifecycle);
+        (
+            lifecycle.current_lease(session_id),
+            lifecycle.phase(session_id),
+        )
     }
 
     /// The running epoch, for a caller that must stop only that epoch.

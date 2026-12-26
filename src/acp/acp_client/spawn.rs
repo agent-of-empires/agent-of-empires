@@ -107,12 +107,15 @@ pub struct SpawnConfig {
     pub claude_store_pin: Option<crate::session::capture::ClaudeStorePin>,
     /// Trusted environment before the current hook overlay or Claude routing.
     pub base_host_environment: Vec<(String, String)>,
-    /// Claude routing flags for the session's provider pick, from
-    /// `session::environment::provider_override_env`. Its own field
+    /// Routing flags for the session's provider pick, from
+    /// `session::environment::provider_routing`. Its own field
     /// rather than an entry in `provider_env` or `host_environment`: it has to
     /// outrank both, and a respawn that re-derives `host_environment` from
     /// `base_host_environment` must not drop it.
     pub provider_routing: Vec<(String, String)>,
+    /// The providers the session's agent declares, from
+    /// `plugin::agent_integration::launch_agent_providers`.
+    pub agent_providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
     /// `(variable, credential)` pairs the agent's MCP entries reference as `${variable}`.
     /// Recomputed on every launch, and applied only to the agent process environment, which
     /// other local users cannot read, unlike the command line the entries end up on.

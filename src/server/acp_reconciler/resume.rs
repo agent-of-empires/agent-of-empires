@@ -240,7 +240,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     let instances = state.instances.read().await;
                     instances.iter().find(|i| i.id == id).and_then(|i| {
                         let config_path = i.repo_config_path().to_path_buf();
-                        i.sandbox_info.clone().map(|info| (info, config_path))
+                        i.sandbox_info
+                            .clone()
+                            .map(|info| (info, config_path, i.tool.clone()))
                     })
                 };
                 let attach = state.acp_supervisor.attach_inner(
@@ -566,13 +568,15 @@ async fn build_spawn_request(
     .await
     .map_err(|_| PrepFailure::Raced)?;
     let account = super::launch_account(&instance);
-    let (sandbox_info, _exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
+    let ensured = crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
         native.clone(),
         instance,
         exclusion,
+        Some(agent.clone()),
+        Vec::new(),
     )
-    .await
-    {
+    .await;
+    let (sandbox_info, _exclusion) = match ensured {
         Ok(info) => info,
         // A stop that won during preparation is a cancellation, whatever the preparation returned.
         Err(_) if cancelled.is_cancelled() => return Err(PrepFailure::Cancelled),

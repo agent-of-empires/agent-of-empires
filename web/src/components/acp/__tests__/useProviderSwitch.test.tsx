@@ -13,8 +13,10 @@ vi.mock("../../../lib/toastBus", () => ({ reportError }));
 import { useProviderSwitch } from "../useProviderSwitch";
 import type { SwitchProviderResponse } from "../../../lib/api";
 
+const PROVIDERS = [{ id: "api", label: "API" }];
+
 function setup(server: string | null) {
-  return renderHook(({ server }) => useProviderSwitch("s-1", "claude", server), {
+  return renderHook(({ server }) => useProviderSwitch("s-1", PROVIDERS, server), {
     initialProps: { server },
   });
 }
@@ -55,7 +57,7 @@ describe("provider request ownership", () => {
     switchAcpProvider.mockImplementation((id: string, provider: string) =>
       id === "s1" ? old.promise : Promise.resolve(response(id, provider)),
     );
-    const { result, rerender } = renderHook(({ id }) => useProviderSwitch(id, "claude", "api"), {
+    const { result, rerender } = renderHook(({ id }) => useProviderSwitch(id, PROVIDERS, "api"), {
       initialProps: { id: "s1" },
     });
     let request!: Promise<void>;

@@ -165,6 +165,8 @@ export interface SessionResponse {
   acp_agent?: string;
   /** Pinned LLM backend ("api" | "bedrock" | "vertex"); absent means the host decides. */
   acp_provider?: string;
+  /** Providers a switch accepts, resolved for this Session's agent and project; absent when none. */
+  acp_providers?: AgentProviderInfo[];
   /** Switching views preserves the conversation (server-computed). */
   keeps_context?: boolean;
   /** The agent's capabilities and classifier data; absent from an older daemon. */
@@ -420,6 +422,17 @@ export interface AgentInfo {
   lifecycle?: AgentLifecycleInfo;
   /** Installs the missing ACP adapter, when known. */
   acp_install_command?: string;
+  /** LLM backends a structured Session of this agent can switch between; absent when it declares none. */
+  providers?: AgentProviderInfo[];
+  /** A plugin agent's ACP id and aliases, which share its `providers`. */
+  acp_names?: string[];
+}
+
+/** A provider an agent declares, without its routing env, keys or mounts. */
+export interface AgentProviderInfo {
+  id: string;
+  label: string;
+  description?: string;
 }
 
 export interface ProfileInfo {

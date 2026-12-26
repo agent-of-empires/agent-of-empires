@@ -148,6 +148,28 @@ pub struct AgentInfo {
     /// selectable (not installed, or its plugin is missing).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
+    /// The LLM backends a structured session of this agent can switch between.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<AgentProviderInfo>,
+    /// The ACP agent id and aliases a structured session of this plugin agent runs
+    /// under, which share its `providers`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub acp_names: Vec<String>,
+}
+
+pub use crate::daemon::AgentProviderInfo;
+
+pub(crate) fn provider_infos(
+    providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
+) -> Vec<AgentProviderInfo> {
+    providers
+        .into_iter()
+        .map(|provider| AgentProviderInfo {
+            id: provider.id,
+            label: provider.label,
+            description: provider.description,
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -204,6 +226,8 @@ fn unavailable_agent_infos<'a>(
                     install_hint,
                 }),
                 default: false,
+                providers: Vec::new(),
+                acp_names: Vec::new(),
             })
         })
         .collect()
@@ -246,6 +270,8 @@ fn remote_held_agent_infos<'a>(
         held_by_remote: true,
         unavailable: None,
         default: false,
+        providers: Vec::new(),
+        acp_names: Vec::new(),
     })
     .collect()
 }
@@ -345,6 +371,9 @@ fn build_custom_agent_infos(
                 held_by_remote: false,
                 unavailable: None,
                 default: false,
+                // Set by `list_agents`, from the config a provider switch checks.
+                providers: Vec::new(),
+                acp_names: Vec::new(),
             }
         })
         .collect();
@@ -356,7 +385,8 @@ fn build_custom_agent_infos(
 pub struct AgentsQuery {
     profile: Option<String>,
     /// The create's project `path`, whose repository config and hooks `acp_create_ready`
-    /// then counts as that create would. CityHall uses the operator's project instead.
+    /// then counts as that create would, and whose config a custom agent's `providers`
+    /// follow as a provider switch does. CityHall uses the operator's project instead.
     path: Option<String>,
     /// A scratch create has no repository, so `path` is ignored.
     #[serde(default)]
@@ -443,6 +473,8 @@ pub async fn list_agents(
                     held_by_remote: false,
                     unavailable: None,
                     default: false,
+                    providers: Vec::new(),
+                    acp_names: Vec::new(),
                 }
             })
             .collect::<Vec<_>>();
@@ -521,6 +553,14 @@ pub async fn list_agents(
                 held_by_remote: false,
                 unavailable: None,
                 default: false,
+                providers: Vec::new(),
+                acp_names: paired.map_or_else(Vec::new, |agent| {
+                    std::iter::once(&agent.id)
+                        .chain(&agent.aliases)
+                        .filter(|name| *name != integration.tool)
+                        .cloned()
+                        .collect()
+                }),
             });
         }
         agents.extend(build_custom_agent_infos(
@@ -548,6 +588,13 @@ pub async fn list_agents(
             }
         };
         for agent in agents.iter_mut() {
+            agent.providers = provider_infos(
+                crate::plugin::agent_integration::structured_agent_providers(
+                    &acp_registry,
+                    create_config.as_ref().unwrap_or(&config),
+                    &agent.name,
+                ),
+            );
             if agent.acp_capable {
                 agent.acp_installed =
                     adapter_installed(&agent.name, &config, &host_environment, &|| false);
@@ -895,6 +942,8 @@ pub async fn update_settings(
     if !body.is_object() {
         return bad_request("A settings patch must be a JSON object");
     }
+    // Session rows carry what these settings decide, such as an agent's providers.
+    let session_changed = body.get("session").is_some() || body.get("acp").is_some();
     // An explicit machine-wide save writes the whole body machine-wide, so a
     // profile-overridable field sets the inherited value on purpose. A save
     // addressed at a profile splits, and each leaf lands where a plain read of
@@ -907,7 +956,7 @@ pub async fn update_settings(
         SettingsLayer::Profile(name) => Some(name),
         SettingsLayer::Machine => None,
     };
-    save_settings_patch(
+    let response = save_settings_patch(
         state.clone(),
         namespace,
         profile,
@@ -916,7 +965,12 @@ pub async fn update_settings(
         loopback,
         WriteStamp::from_headers(&headers),
     )
-    .await
+    .await;
+    // Also after a failed later step, which can follow a layer already committed.
+    if session_changed {
+        state.runtime.request_publish();
+    }
+    response
 }
 
 /// Removes `telemetry.enabled` from a machine patch, dropping an emptied section. A null
@@ -4661,14 +4715,14 @@ mod tests {
             std::fs::write(
                 crate::session::config::profile_config::get_profile_config_path(profile).unwrap(),
                 format!(
-                    "[session.custom_agents]\nwrapper = \"{base}\"\n\n[session.agent_detect_as]\nwrapper = \"{base}\"\n"
+                    "[session.custom_agents]\nwrapper = \"{base}\"\nrelay = \"work-relay\"\n\n[session.agent_detect_as]\nwrapper = \"{base}\"\n"
                 ),
             )
             .unwrap();
         }
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        for (profile, always_yolo) in [("alpha", true), ("beta", false)] {
+        for (profile, always_yolo, routed) in [("alpha", true, false), ("beta", false, true)] {
             let query = AgentsQuery {
                 profile: Some(profile.into()),
                 ..Default::default()
@@ -4680,7 +4734,40 @@ mod tests {
             };
             let wrapper = agents.iter().find(|a| a.name == "wrapper").unwrap();
             assert_eq!(wrapper.always_yolo, always_yolo, "{profile}");
+            assert_eq!(!wrapper.providers.is_empty(), routed, "{profile}");
         }
+        // A repository alias routes alpha's relay, which runs no known binary, in the list
+        // as in a switch's check.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            repo.path().join(".agent-of-empires/config.toml"),
+            "[session.agent_detect_as]\nrelay = \"claude\"\n",
+        )
+        .unwrap();
+        let query = AgentsQuery {
+            profile: Some("alpha".into()),
+            path: Some(repo.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let Ok(Json(agents)) = list_agents(State(state.clone()), axum::extract::Query(query)).await
+        else {
+            panic!("alpha with a repository: list_agents failed");
+        };
+        let listed: Vec<String> = agents
+            .iter()
+            .find(|a| a.name == "relay")
+            .unwrap()
+            .providers
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        let claude: Vec<String> = crate::plugin::agent_integration::agent_providers("claude")
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert!(!listed.is_empty());
+        assert_eq!(listed, claude);
         let unknown = AgentsQuery {
             profile: Some("gone".into()),
             ..Default::default()

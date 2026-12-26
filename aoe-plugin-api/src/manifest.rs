@@ -1008,16 +1008,28 @@ fn validate_config_dir_var(
         ),
     );
     check(
-        !integration
-            .launch
-            .as_ref()
-            .is_some_and(|launch| launch.env.contains_key(var)),
+        !launch_env_sets(integration, var),
         format!(
             "agent_integrations[{i}].{table}.config_dir_env_var must not also be a launch.env \
-             key; launch.env would move the directory the host writes hooks, trust and \
-             extension files under"
+             key or a provider env key; either would move the directory the host writes hooks, \
+             trust and extension files under"
         ),
     );
+}
+
+/// Whether `launch.env` or any provider's `env` sets `var` at launch.
+fn launch_env_sets(
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    var: &str,
+) -> bool {
+    integration
+        .launch
+        .as_ref()
+        .is_some_and(|launch| launch.env.contains_key(var))
+        || integration
+            .providers
+            .iter()
+            .any(|provider| provider.env.contains_key(var))
 }
 
 /// A reset or compact alias: `/` then ASCII letters, digits, `-` or `_`, one token.
@@ -2014,12 +2026,9 @@ fn validate_agent_extension(
             ),
         );
         check(
-            !integration
-                .launch
-                .as_ref()
-                .is_some_and(|launch| launch.env.contains_key(var)),
+            !launch_env_sets(integration, var),
             format!(
-                "agent_integrations[{i}].extension.config_dir_env_var must not also be a launch.env key"
+                "agent_integrations[{i}].extension.config_dir_env_var must not also be a launch.env key or a provider env key"
             ),
         );
     }
@@ -2208,6 +2217,107 @@ fn validate_agent_sandbox_mounts(
     }
 }
 
+/// Providers name environment keys through the ACP denylist and plain home-relative
+/// paths, and agree on one set of routing keys so any pick overrides the host's values.
+fn validate_agent_providers(
+    i: usize,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{
+        AGENT_PROFILE_STRING_MAX, AGENT_PROVIDERS_MAX, AGENT_PROVIDER_LIST_MAX,
+    };
+    let providers = &integration.providers;
+    check(
+        providers.len() <= AGENT_PROVIDERS_MAX,
+        format!("agent_integrations[{i}].providers must declare at most {AGENT_PROVIDERS_MAX} providers"),
+    );
+    // A bundled tool's entry is active only with a launch table, and the manifest cannot tell
+    // which tools are bundled, so every entry with providers needs one.
+    check(
+        providers.is_empty() || integration.launch.is_some(),
+        format!("agent_integrations[{i}].providers requires a launch table"),
+    );
+    for (j, provider) in providers.iter().enumerate() {
+        let at = format!("agent_integrations[{i}].providers[{j}]");
+        check(
+            acp_id_ok(&provider.id)
+                && !providers[..j]
+                    .iter()
+                    .any(|earlier| earlier.id == provider.id),
+            format!("{at}.id must be a unique lowercase id"),
+        );
+        for (field, text) in [
+            ("label", Some(&provider.label)),
+            ("description", provider.description.as_ref()),
+        ] {
+            if let Some(text) = text {
+                check(
+                    !text.trim().is_empty()
+                        && text.chars().count() <= AGENT_PROFILE_STRING_MAX
+                        && text.chars().all(declaration_character_ok),
+                    format!(
+                        "{at}.{field} must be 1..={AGENT_PROFILE_STRING_MAX} printable characters"
+                    ),
+                );
+            }
+        }
+        check(
+            provider.env.keys().eq(providers[0].env.keys()),
+            format!("{at}.env must declare the same keys as providers[0].env"),
+        );
+        for (key, value) in &provider.env {
+            check(
+                acp_env_name_ok(key) && declaration_value_ok(value),
+                format!("{at}.env key {key:?} must be an allowed environment variable with a printable value"),
+            );
+        }
+        let keys = provider.active_when.iter().chain(&provider.forward).chain(
+            provider
+                .mounts
+                .iter()
+                .filter_map(|mount| mount.host_path_env.as_ref()),
+        );
+        for key in keys {
+            check(
+                acp_env_name_ok(key),
+                format!("{at} names {key:?}, which is not an allowed environment variable"),
+            );
+        }
+        check(
+            provider.env.len() <= AGENT_PROVIDER_LIST_MAX
+                && provider.forward.len() <= AGENT_PROVIDER_LIST_MAX
+                && provider.mounts.len() <= AGENT_PROVIDER_LIST_MAX,
+            format!(
+                "{at}.env, forward and mounts must each hold at most {AGENT_PROVIDER_LIST_MAX} entries"
+            ),
+        );
+        check(
+            provider
+                .forward
+                .iter()
+                .enumerate()
+                .all(|(k, key)| !provider.forward[..k].contains(key)),
+            format!("{at}.forward entries must be unique"),
+        );
+        for (k, mount) in provider.mounts.iter().enumerate() {
+            let rel_ok = |path: &str| declaration_rel_path_ok(path) && path.is_ascii();
+            check(
+                (mount.host_path_env.is_some() || mount.host_path.is_some())
+                    && mount.host_path.as_deref().is_none_or(rel_ok)
+                    && rel_ok(&mount.container_path)
+                    && !provider.mounts[..k]
+                        .iter()
+                        .any(|earlier| earlier.container_path == mount.container_path),
+                format!(
+                    "{at}.mounts[{k}] must name host_path_env or host_path, and use unique ASCII \
+                     relative paths with no `.` or `..` segment"
+                ),
+            );
+        }
+    }
+}
+
 fn validate_agent_declaration(
     i: usize,
     integration: &crate::agent_integration::AgentIntegrationContribution,
@@ -2256,6 +2366,7 @@ fn validate_agent_declaration(
         && integration.extension.is_none()
         && integration.sandbox_mounts.is_empty()
         && integration.store.is_none()
+        && integration.providers.is_empty()
     {
         return;
     }
@@ -2279,6 +2390,7 @@ fn validate_agent_declaration(
     if let Some(store) = &integration.store {
         validate_agent_store(i, store, integration, check);
     }
+    validate_agent_providers(i, integration, check);
     check(
         !integration.hooks_and_trust_overlap(),
         format!(
@@ -2976,7 +3088,8 @@ impl PluginManifest {
                         && integration.trust.is_none()
                         && integration.extension.is_none()
                         && integration.sandbox_mounts.is_empty()
-                        && integration.store.is_none()),
+                        && integration.store.is_none()
+                        && integration.providers.is_empty()),
                 format!("agent_integrations[{i}] declarations require api_version >= 21"),
             );
             check(
@@ -3054,6 +3167,10 @@ impl PluginManifest {
             check(
                 self.api_version >= 68 || integration.store.is_none(),
                 format!("agent_integrations[{i}].store requires api_version >= 68"),
+            );
+            check(
+                self.api_version >= 75 || integration.providers.is_empty(),
+                format!("agent_integrations[{i}].providers requires api_version >= 75"),
             );
             if let Some(profile) = &integration.profile {
                 check(

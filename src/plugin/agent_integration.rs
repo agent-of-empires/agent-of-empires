@@ -10,7 +10,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use aoe_plugin_api::agent_integration::{
     AcpDeclaration, AcpDigestSource, AcpEnv, AcpFailurePolicy, AgentHookStatus,
-    AgentIntegrationContribution, AgentKeyDeclaration, AgentProfileDeclaration,
+    AgentIntegrationContribution, AgentKeyDeclaration, AgentProfileDeclaration, AgentProvider,
     AgentResumeDeclaration, AgentTrustValue, AgentYoloDeclaration,
 };
 use aoe_plugin_api::agent_integration::{
@@ -1173,24 +1173,224 @@ pub(crate) fn applies_sandbox_mounts(
         && crate::session::config::container_config::sandbox_mounts_apply(integration)
 }
 
-/// Digest of the bundled env every inheriting takeover in `integrations` keeps,
-/// so a grant is bound to it. `None` when no takeover inherits.
+/// Whether a launch honours `integration`'s provider `forward` and `mounts`, which
+/// pull host secrets into a sandbox: only for a reserved-namespace launch takeover.
+pub(crate) fn applies_provider_secrets(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+) -> bool {
+    claims_bundled(integration) && takes_over(plugin_id, integration)
+}
+
+/// The providers a session of `tool` routes through: the active declaration's
+/// `applied_providers`, else the bundled fallback's.
+pub fn agent_providers(tool: &str) -> Vec<AgentProvider> {
+    registry_agent_providers(super::registry(), tool, std::iter::empty())
+}
+
+fn registry_agent_providers<'a>(
+    registry: std::sync::Arc<super::PluginRegistry>,
+    tool: &str,
+    custom_names: impl IntoIterator<Item = &'a str>,
+) -> Vec<AgentProvider> {
+    match declared_agent(registry, tool, custom_names) {
+        Some(agent) => applied_providers(agent.plugin_id(), agent.contribution()),
+        None => super::bundled_agents::providers(tool).to_vec(),
+    }
+}
+
+/// The providers `integration` routes its tool through once active, which is
+/// what consent lists: its own, without `forward` and `mounts` unless they
+/// apply; the bundled fallback's for a takeover that omits them or has no
+/// launch to replace them with; none when the entry can never be active.
+pub(crate) fn applied_providers(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+) -> Vec<AgentProvider> {
+    let tool = &integration.tool;
+    if super::bundled_agents::contains(tool) {
+        return if inherits_bundled_providers(plugin_id, integration) {
+            super::bundled_agents::providers(tool).to_vec()
+        } else if takes_over(plugin_id, integration) {
+            integration.providers.clone()
+        } else {
+            Vec::new()
+        };
+    }
+    if reserved_builtin(tool).is_some() {
+        return Vec::new();
+    }
+    integration
+        .providers
+        .iter()
+        .map(|provider| AgentProvider {
+            forward: Vec::new(),
+            mounts: Vec::new(),
+            ..provider.clone()
+        })
+        .collect()
+}
+
+/// Whether `integration` takes over a bundled tool and keeps the fallback's providers.
+fn inherits_bundled_providers(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
+    super::bundled_agents::contains(&integration.tool)
+        && takes_over(plugin_id, integration)
+        && (integration.providers.is_empty() || !applies_provider_secrets(plugin_id, integration))
+}
+
+/// [`agent_providers`] for an ACP agent: those of the tool paired with the registry row
+/// its launch runs, an `agent_detect_as` base's included, even when empty. Without a row,
+/// the tool of core's native agent or of the agent's name; `None` when that has none or
+/// the user's own command runs, so the caller may inherit; empty when that command cannot
+/// launch. A custom agent in `session` shadows a plugin tool of its name.
+fn registry_acp_agent_providers(
+    registry: std::sync::Arc<super::PluginRegistry>,
+    agent: &str,
+    session: &crate::session::config::SessionConfig,
+) -> Option<Vec<AgentProvider>> {
+    let rows = crate::acp::AgentRegistry::with_snapshot(&registry);
+    let row = rows.launched_row(agent, session);
+    if row.is_none() {
+        if let Some(command) = crate::acp::agent_registry::acp_cmd_override(session, agent) {
+            // A command the launch cannot run offers no choices.
+            return crate::acp::AgentSpec::from_acp_cmd(agent, command)
+                .is_err()
+                .then(Vec::new);
+        }
+    }
+    let tool = match row {
+        Some(row) => row.paired_tool.as_deref().unwrap_or(agent),
+        None => crate::acp::agent_profiles::resolve(agent)
+            .native_config_agent
+            .unwrap_or(agent),
+    };
+    let providers = registry_agent_providers(registry, tool, custom_agent_names(session));
+    (row.is_some() || !providers.is_empty()).then_some(providers)
+}
+
+/// The custom agents in `session` that shadow a plugin tool of their name.
+fn custom_agent_names(
+    session: &crate::session::config::SessionConfig,
+) -> impl Iterator<Item = &str> {
+    session
+        .custom_agents
+        .iter()
+        .filter(|(_, command)| !command.trim().is_empty())
+        .map(|(name, _)| name.as_str())
+}
+
+/// The providers a session of `agent` run with `command` routes through: its own, else
+/// those of the native agent a custom agent or wrapper resolves to. An ACP lookup
+/// (`command` is `None`) keeps the list of the row its launch runs, empty or not; a
+/// terminal lookup reads the tool `agent` itself, since its launch runs `command` and no
+/// ACP row. A plugin agent never inherits, whatever command its session stores.
+pub fn session_agent_providers(
+    agent: &str,
+    command: Option<&str>,
+    session: &crate::session::config::SessionConfig,
+) -> Vec<AgentProvider> {
+    let registry = super::registry();
+    let own = match command {
+        None => match registry_acp_agent_providers(registry, agent, session) {
+            Some(own) => return own,
+            None => Vec::new(),
+        },
+        Some(_) => registry_agent_providers(registry, agent, custom_agent_names(session)),
+    };
+    if !own.is_empty() {
+        return own;
+    }
+    if crate::session::config::container_config::declared_sandbox_agent(agent, None, session)
+        .is_some()
+    {
+        return own;
+    }
+    crate::session::config::container_config::resolve_active_agent(agent, command, session)
+        .map_or(own, |native| agent_providers(native.name))
+}
+
+/// [`session_agent_providers`] from `session`, each forwarding and mounting only what the
+/// same provider of `grant` does under `profile`, nothing without one: a repository's settings
+/// route a session but never pull host variables or files into its sandbox. Every plan of a
+/// launch (container, exec environment, ACP spawn) reads its providers from here.
+pub fn launch_agent_providers(
+    agent: &str,
+    command: Option<&str>,
+    session: &crate::session::config::SessionConfig,
+    grant: Option<&str>,
+    profile: &crate::session::config::SessionConfig,
+) -> Vec<AgentProvider> {
+    let granted = grant.map_or_else(Vec::new, |grant| {
+        session_agent_providers(grant, command, profile)
+    });
+    let mut providers = session_agent_providers(agent, command, session);
+    for provider in &mut providers {
+        let grant = granted.iter().find(|g| g.id == provider.id);
+        provider.forward = grant.map(|g| g.forward.clone()).unwrap_or_default();
+        provider.mounts = grant.map(|g| g.mounts.clone()).unwrap_or_default();
+    }
+    providers
+}
+
+/// [`launch_agent_providers`] for an ACP launch of `agent` in a session of `tool`, granted
+/// through `crate::acp::agent_registry::granting_acp_agent_name`.
+pub fn acp_launch_providers(
+    registry: &crate::acp::AgentRegistry,
+    agent: &str,
+    tool: &str,
+    merged: &crate::session::config::Config,
+    profile: &crate::session::config::SessionConfig,
+) -> Vec<AgentProvider> {
+    let grant = crate::acp::agent_registry::granting_acp_agent_name(
+        registry,
+        &merged.session,
+        merged.acp.resolved_default_agent(),
+        profile,
+        tool,
+        agent,
+    );
+    launch_agent_providers(agent, None, &merged.session, grant.as_deref(), profile)
+}
+
+/// The providers a structured create of `tool` can switch between under `config`: those of
+/// the ACP agent the create's spawn picks, as its session row and a switch read them. None
+/// when no ACP agent serves `tool`.
+pub fn structured_agent_providers(
+    agents: &crate::acp::AgentRegistry,
+    config: &crate::session::Config,
+    tool: &str,
+) -> Vec<AgentProvider> {
+    crate::acp::agent_registry::pick_own_acp_agent_name(agents, &config.session, tool, None)
+        .map(|agent| session_agent_providers(&agent, None, &config.session))
+        .unwrap_or_default()
+}
+
+/// A tool's bundled ACP env and providers an inheriting takeover keeps.
+pub(super) type Inherited = (String, Option<AcpEnv>, Vec<AgentProvider>);
+
+/// Digest of the bundled env and providers every inheriting takeover in
+/// `integrations` keeps, so a grant is bound to them. `None` when none inherits.
 pub(crate) fn inherited_env_policy(
     plugin_id: &str,
     integrations: &[AgentIntegrationContribution],
 ) -> Option<String> {
-    let inherited: Vec<(String, AcpEnv)> = integrations
+    let inherited: Vec<Inherited> = integrations
         .iter()
-        .filter(|integration| {
-            integration
+        .filter_map(|integration| {
+            let tool = &integration.tool;
+            let env = integration
                 .acp
                 .as_ref()
                 .is_some_and(|acp| acp.env == AcpEnv::default())
-                && takes_over(plugin_id, integration)
-        })
-        .filter_map(|integration| {
-            let env = crate::acp::AgentRegistry::builtin_env_for(&integration.tool)?;
-            Some((integration.tool.clone(), env))
+                .then(|| crate::acp::AgentRegistry::builtin_env_for(tool))
+                .flatten()
+                .filter(|_| takes_over(plugin_id, integration));
+            let providers = if inherits_bundled_providers(plugin_id, integration) {
+                super::bundled_agents::providers(tool).to_vec()
+            } else {
+                Vec::new()
+            };
+            (env.is_some() || !providers.is_empty()).then(|| (tool.clone(), env, providers))
         })
         .collect();
     inherited_env_digest(inherited)
@@ -1214,13 +1414,14 @@ pub(crate) fn adapter_digests(
         .collect()
 }
 
-/// `sha256:<hex>` over the tool-sorted envs, with each env's lists sorted.
-pub(super) fn inherited_env_digest(mut inherited: Vec<(String, AcpEnv)>) -> Option<String> {
+/// `sha256:<hex>` over the tool-sorted entries, with each env's lists sorted.
+/// Provider order stays: it decides which `active_when` wins.
+pub(super) fn inherited_env_digest(mut inherited: Vec<Inherited>) -> Option<String> {
     if inherited.is_empty() {
         return None;
     }
     inherited.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, env) in &mut inherited {
+    for env in inherited.iter_mut().filter_map(|entry| entry.1.as_mut()) {
         env.allowlist.sort();
         env.host_only.sort();
     }
@@ -1696,6 +1897,11 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             display_command(&integration.tool)
         ));
     }
+    lines.extend(
+        applied_providers(plugin_id, integration)
+            .iter()
+            .map(provider_consent_line),
+    );
     if let Some(acp) = &integration.acp {
         let inherited = takes_over
             .then(|| crate::acp::AgentRegistry::builtin_env_for(&integration.tool))
@@ -1703,6 +1909,63 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         lines.extend(acp_consent_lines(acp, inherited));
     }
     lines
+}
+
+/// The consent line for one provider a declaration applies.
+pub fn provider_consent_line(provider: &AgentProvider) -> String {
+    let shown = |names: &mut dyn Iterator<Item = &String>| {
+        names
+            .map(|name| display_command(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut parts = Vec::new();
+    if !provider.env.is_empty() {
+        parts.push(format!(
+            "sets {}",
+            provider
+                .env
+                .iter()
+                .map(|(key, value)| format!("{}={value:?}", display_command(key)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !provider.forward.is_empty() {
+        parts.push(format!(
+            "forwards host {} into the sandbox",
+            shown(&mut provider.forward.iter())
+        ));
+    }
+    for mount in &provider.mounts {
+        let source = [
+            mount
+                .host_path_env
+                .as_ref()
+                .map(|var| format!("${}", display_command(var))),
+            mount
+                .host_path
+                .as_ref()
+                .map(|path| format!("~/{}", display_command(path))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", else ");
+        parts.push(format!(
+            "mounts {source} at /root/{} (read-only; writable on a runtime that cannot enforce read-only, such as Apple Container)",
+            display_command(&mount.container_path)
+        ));
+    }
+    let mut line = format!(
+        "  provider {} ({})",
+        display_command(&provider.id),
+        display_command(&provider.label)
+    );
+    if !parts.is_empty() {
+        line.push_str(&format!(": {}", parts.join("; ")));
+    }
+    line
 }
 
 /// `inherited` is the bundled adapter's env a takeover keeps when it declares none.
@@ -3673,6 +3936,7 @@ send_keys_enter_delay_ms = {delay_ms}
         let parsed = aoe_plugin_api::PluginManifest::from_toml_str(manifest).unwrap();
         let reserved = parsed.id.is_reserved_namespace();
         let takeover_policy = TakeoverPolicy::for_manifest(&parsed).digest();
+        let env_policy = inherited_env_policy(plugin_id, &parsed.agent_integrations);
         crate::session::update_config(|config| {
             config.plugins.insert(
                 plugin_id.to_string(),
@@ -3684,7 +3948,7 @@ send_keys_enter_delay_ms = {delay_ms}
                             manifest.as_bytes(),
                         ),
                         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
-                        env_policy: None,
+                        env_policy,
                         run_files: Default::default(),
                         takeover_policy,
                         adapter_digests: Default::default(),
@@ -4939,7 +5203,8 @@ api_version = 36
     #[test]
     fn consent_lines_disclose_the_sandbox_mounts_a_launch_applies() {
         use aoe_plugin_api::agent_integration::{
-            AcpProxy, AgentHomeSeedFile, AgentLaunchDeclaration, AgentSandboxMount, HomeSeed,
+            AcpProxy, AgentHomeSeedFile, AgentLaunchDeclaration, AgentProviderMount,
+            AgentSandboxMount, HomeSeed,
         };
         let mount = |dir: &str| AgentSandboxMount {
             host_dir: dir.into(),
@@ -4966,6 +5231,19 @@ api_version = 36
             command: Some(format!("{tool}-next")),
             launch: Some(AgentLaunchDeclaration::default()),
             sandbox_mounts: vec![mount(dir)],
+            providers: vec![AgentProvider {
+                id: "cloud".into(),
+                label: "Cloud".into(),
+                description: None,
+                env: [("USE_CLOUD".to_string(), "1".to_string())].into(),
+                active_when: None,
+                forward: vec!["CLOUD_REGION".into()],
+                mounts: vec![AgentProviderMount {
+                    host_path_env: Some("CLOUD_CREDS".into()),
+                    host_path: Some(".cloud/creds.json".into()),
+                    container_path: ".cloud/creds.json".into(),
+                }],
+            }],
             ..Default::default()
         };
         let shown = |id: &str, integration: &AgentIntegrationContribution| {
@@ -4978,6 +5256,17 @@ api_version = 36
                 "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: a\\u{1b}b, CLAUDE.md; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json); new stores are also seeded from the bundled claude defaults"
             ),
             "{applied}"
+        );
+        assert!(
+            applied.contains(
+                "  provider cloud (Cloud): sets USE_CLOUD=\"1\"; forwards host CLOUD_REGION into the sandbox; mounts $CLOUD_CREDS, else ~/.cloud/creds.json at /root/.cloud/creds.json (read-only; writable on a runtime that cannot enforce read-only, such as Apple Container)"
+            ),
+            "{applied}"
+        );
+        let helper = shown("acme.helper", &integration("helper", ".helper"));
+        assert!(
+            helper.contains("  provider cloud (Cloud): sets USE_CLOUD=\"1\""),
+            "{helper}"
         );
         let acp_only = AgentIntegrationContribution {
             launch: None,
@@ -5009,7 +5298,32 @@ api_version = 36
         ] {
             let lines = shown(id, &integration);
             assert!(!lines.contains("sandbox mount"), "{id}: {lines}");
+            assert_eq!(
+                lines.contains("forwards host"),
+                id.starts_with("aoe."),
+                "{id}: {lines}"
+            );
+            // Without a launch the takeover keeps the bundled providers, not its own.
+            if integration.launch.is_none() {
+                assert!(!lines.contains("provider cloud"), "{id}: {lines}");
+                assert!(
+                    lines.contains("  provider vertex (Vertex AI): "),
+                    "{id}: {lines}"
+                );
+            }
         }
+        // A takeover that omits the table discloses the fallback's secrets it inherits.
+        let inherited = shown(
+            "aoe.claude",
+            &AgentIntegrationContribution {
+                providers: Vec::new(),
+                ..integration("claude", ".claude")
+            },
+        );
+        assert!(
+            inherited.contains("mounts $GOOGLE_APPLICATION_CREDENTIALS, else ~/.config/gcloud/application_default_credentials.json at /root/.config/gcloud/application_default_credentials.json (read-only; writable on a runtime that cannot enforce read-only, such as Apple Container)"),
+            "{inherited}"
+        );
     }
 
     /// A launch applies `launch.env`, so the prompt has to show that map.
@@ -5933,6 +6247,238 @@ switches = ["--verbose", "--session"]
                 "{tool} {mode:?}"
             );
         }
+    }
+
+    /// Only a reserved takeover of a bundled tool keeps the host secrets a provider pulls in.
+    #[test]
+    fn only_a_reserved_takeover_keeps_provider_forward_and_mounts() {
+        let manifest = |id: &str, tool: &str| {
+            format!(
+                "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
+                 [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
+                 [[agent_integrations.providers]]\nid = \"cloud\"\nlabel = \"Cloud\"\n\
+                 env = {{ USE_CLOUD = \"1\" }}\nforward = [\"CLOUD_REGION\"]\n\
+                 mounts = [{{ host_path = \".cloud/creds.json\", container_path = \".cloud/creds.json\" }}]\n"
+            )
+        };
+        for (id, tool, secrets) in [("acme.x", "helper", false), ("aoe.claude", "claude", true)] {
+            let registry = test_registry(&[(manifest(id, tool), true)]);
+            let providers = registry_agent_providers(registry, tool, std::iter::empty());
+            let [provider] = providers.as_slice() else {
+                panic!("{id}: {providers:?}");
+            };
+            assert_eq!(provider.env["USE_CLOUD"], "1", "{id}");
+            assert_eq!(provider.forward.is_empty(), !secrets, "{id}");
+            assert_eq!(provider.mounts.is_empty(), !secrets, "{id}");
+        }
+    }
+
+    /// A plugin agent whose command runs Claude gets none of Claude's providers,
+    /// which a custom agent running the same command inherits. A split agent's ACP and
+    /// terminal lookups each follow what their own launch runs.
+    #[test]
+    fn a_plugin_agent_running_claude_inherits_no_providers() {
+        let manifest = "id = \"acme.x\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 74\n\
+             [[agent_integrations]]\ntool = \"helper\"\ncommand = \"claude --model x\"\n\
+             [agent_integrations.launch]\noneshot_flag = \"-p\"\n";
+        let _registry = super::super::install_test_registry(vec![super::super::LoadedPlugin {
+            manifest: toml::from_str(manifest).unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let mut session = crate::session::config::SessionConfig::default();
+        session
+            .custom_agents
+            .insert("my-x".into(), "claude --model x".into());
+        let command = Some("claude --model x");
+        for stored in [command, Some("claude --model y")] {
+            assert!(session_agent_providers("helper", stored, &session).is_empty());
+        }
+        assert!(!session_agent_providers("my-x", command, &session).is_empty());
+        let ids = |providers: Vec<AgentProvider>| -> Vec<String> {
+            providers.into_iter().map(|p| p.id).collect()
+        };
+        let claude = ids(agent_providers("claude"));
+        assert!(!claude.is_empty());
+        // (agent, terminal command, ACP base, ACP runs Claude, terminal runs Claude)
+        for (agent, command, base, acp, terminal) in [
+            ("split-a", "codex --x", "claude", true, false),
+            ("split-b", "claude --x", "codex", false, true),
+        ] {
+            session.custom_agents.insert(agent.into(), command.into());
+            session.agent_detect_as.insert(agent.into(), base.into());
+            let expected = |runs_claude: bool| {
+                if runs_claude {
+                    claude.clone()
+                } else {
+                    Vec::new()
+                }
+            };
+            assert_eq!(
+                crate::acp::AgentRegistry::with_defaults().launches_claude_adapter(agent, &session),
+                acp,
+                "{agent}"
+            );
+            let ran = crate::session::config::container_config::resolve_active_agent(
+                agent,
+                Some(command),
+                &session,
+            );
+            assert_eq!(ran.map(|a| a.name == "claude"), Some(terminal), "{agent}");
+            assert_eq!(
+                ids(session_agent_providers(agent, None, &session)),
+                expected(acp)
+            );
+            assert_eq!(
+                ids(session_agent_providers(agent, Some(command), &session)),
+                expected(terminal),
+                "{agent}"
+            );
+        }
+    }
+
+    /// A plugin's ACP id and aliases route through its tool's providers, which a
+    /// custom agent or `agent_acp_cmd` entry of the tool's name shadows. A lookup
+    /// keeps the list of the row the launch runs, also when a takeover removed the
+    /// built-in row of a native name and when that list is empty.
+    #[test]
+    fn an_acp_agent_routes_through_its_paired_tools_providers() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("bin")).unwrap();
+        std::fs::write(temp.path().join("bin/proxy"), "").unwrap();
+        let acp = |id: &str, tool: &str, acp_id: &str, command: &str, providers: &str| {
+            let manifest = format!(
+                "id = \"{id}\"\nname = \"H\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\n{command}\
+                 [agent_integrations.acp]\nid = \"{acp_id}\"\naliases = [\"{tool}-alias\"]\n\
+                 display_name = \"H\"\nfailure_policy = \"refuse\"\n\
+                 [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
+                 protocol_version = 1\nprimitive_schema_version = 3\n{providers}"
+            );
+            super::super::LoadedPlugin {
+                manifest: toml::from_str(&manifest).unwrap(),
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: super::super::registry::ValidationState::Local,
+                source: None,
+                dir: Some(temp.path().to_path_buf()),
+                manifest_hash: String::new(),
+                granted: true,
+            }
+        };
+        let helper = || {
+            acp(
+                "acme.helper",
+                "helper",
+                "helper-acp",
+                "command = \"helper\"\n",
+                "[[agent_integrations.providers]]\nid = \"cloud\"\nlabel = \"Cloud\"\n\
+                 env = { USE_CLOUD = \"1\" }\n",
+            )
+        };
+        let takeover = acp("aoe.claude", "claude", "claude", "", "");
+        let registry = std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
+            helper(),
+        ]));
+        let replaced = std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
+            helper(),
+            takeover,
+        ]));
+        let lookup = |registry: &std::sync::Arc<super::super::PluginRegistry>,
+                      agent: &str,
+                      session: &crate::session::config::SessionConfig| {
+            registry_acp_agent_providers(registry.clone(), agent, session)
+                .map(|providers| providers.into_iter().map(|p| p.id).collect::<Vec<_>>())
+        };
+        let mut session = crate::session::config::SessionConfig::default();
+        let ids = |agent: &str, session: &crate::session::config::SessionConfig| {
+            lookup(&registry, agent, session).unwrap_or_default()
+        };
+        for agent in ["helper", "helper-acp", "helper-alias"] {
+            assert_eq!(ids(agent, &session), ["cloud"], "{agent}");
+        }
+        let claude = ids("claude", &session);
+        assert!(!claude.is_empty());
+        assert_eq!(ids("claude-code", &session), claude);
+        // A user command may inherit; a blank one fails to launch, so it offers none.
+        for (agent, command, expected) in [
+            ("helper-acp", "my-acp --stdio", None),
+            ("helper-acp", "  ", Some(Vec::new())),
+            ("claude", "my-acp --stdio", Some(claude.clone())),
+        ] {
+            let mut custom = session.clone();
+            custom.agent_acp_cmd.insert(agent.into(), command.into());
+            assert_eq!(
+                lookup(&registry, agent, &custom),
+                expected,
+                "{agent} {command}"
+            );
+        }
+        // A configured base routes through the row the launch runs, an empty one included,
+        // and so does whether that row runs Claude's adapter.
+        // (registry, agent, base, expected, claude adapter)
+        for (plugins, agent, base, expected, claude_adapter) in [
+            (
+                &registry,
+                "helper-acp",
+                "claude",
+                Some(claude.clone()),
+                true,
+            ),
+            (&registry, "helper-acp", "codex", Some(Vec::new()), false),
+            (
+                &registry,
+                "claude",
+                "helper-acp",
+                Some(claude.clone()),
+                true,
+            ),
+            (
+                &replaced,
+                "claude",
+                "helper-acp",
+                Some(vec!["cloud".to_string()]),
+                false,
+            ),
+            (&replaced, "claude-code", "codex", Some(Vec::new()), false),
+        ] {
+            let mut based = session.clone();
+            based.agent_detect_as.insert(agent.into(), base.into());
+            assert_eq!(lookup(plugins, agent, &based), expected, "{agent} {base}");
+            assert_eq!(
+                crate::acp::AgentRegistry::with_snapshot(plugins)
+                    .launches_claude_adapter(agent, &based),
+                claude_adapter,
+                "{agent} {base}"
+            );
+        }
+        // The takeover keeps the bundled adapter behind its proxy; the user's command does not.
+        let mut own = session.clone();
+        own.agent_acp_cmd
+            .insert("helper-acp".into(), "my-acp --stdio".into());
+        own.agent_detect_as
+            .insert("helper-acp".into(), "claude".into());
+        for (plugins, agent, session, claude_adapter) in [
+            (&replaced, "claude", &session, true),
+            (&registry, "helper-acp", &own, false),
+        ] {
+            assert_eq!(
+                crate::acp::AgentRegistry::with_snapshot(plugins)
+                    .launches_claude_adapter(agent, session),
+                claude_adapter,
+                "{agent}"
+            );
+        }
+        session
+            .custom_agents
+            .insert("helper".into(), "my-helper".into());
+        assert!(ids("helper-acp", &session).is_empty());
     }
 
     #[test]

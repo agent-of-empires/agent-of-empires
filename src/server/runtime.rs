@@ -480,6 +480,20 @@ impl NativeRuntime {
         self.wake.notify_one();
     }
 
+    /// A subscription to the published snapshots, as a dashboard holds one.
+    #[cfg(test)]
+    pub(crate) fn subscribe_snapshots(&self) -> watch::Receiver<Option<Arc<PublishedSnapshot>>> {
+        self.snapshots.subscribe()
+    }
+
+    /// Whether a publish was requested since the last call, consuming the request.
+    #[cfg(test)]
+    pub(crate) async fn take_publish_request(&self) -> bool {
+        tokio::time::timeout(Duration::ZERO, self.wake.notified())
+            .await
+            .is_ok()
+    }
+
     pub(super) async fn wait_for_terminal_subscriber(&self) {
         self.terminal_wake.notified().await;
     }

@@ -1,6 +1,7 @@
 // The phone's compact run-options model: which rows a Session offers, and which differ from the first value seen in this page load.
 
 import type { ConfigOptionChoice, ConfigOptionDescriptor } from "../../lib/acpTypes";
+import type { AgentProviderInfo } from "../../lib/types";
 import {
   findByCategory,
   isModelConfigToggle,
@@ -36,6 +37,8 @@ export interface MobileOptionsBaseline {
 
 export interface BuildMobileOptionRowsArgs {
   configOptions: ConfigOptionDescriptor[];
+  /** The providers the session's agent declares. */
+  providers?: AgentProviderInfo[];
   provider: string | null;
   includeProvider: boolean;
   providerLockedReason?: string | null;
@@ -55,6 +58,7 @@ function choiceRow(option: ConfigOptionDescriptor, lockedReason?: string | null)
 
 export function buildMobileOptionRows({
   configOptions,
+  providers = [],
   provider,
   includeProvider,
   providerLockedReason,
@@ -75,7 +79,7 @@ export function buildMobileOptionRows({
     });
   }
   if (includeProvider) {
-    const descriptor = providerDescriptor(provider);
+    const descriptor = providerDescriptor(provider, providers);
     rows.push({
       ...choiceRow(descriptor, providerLockedReason),
       id: PROVIDER_OPTION_ID,

@@ -81,14 +81,14 @@ Prime 0.10.0 does not advertise ACP `session/load`: reattachment preserves a liv
 
 ### Switching provider
 
-A Claude session can be moved between the direct API, Bedrock, and Vertex without losing its transcript, from the provider picker next to the model picker or with `aoe acp switch-provider <session> <api|bedrock|vertex>`.
+A session whose agent declares [providers](plugin-api.md#provider-routing-api-75) can be moved between them without losing its transcript, from the provider picker next to the model picker or with `aoe acp switch-provider <session> <provider>`. Claude declares `api` (the direct API), `bedrock` and `vertex`; other built-in agents declare none.
 
-The pick only sets `CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VERTEX`, and it outranks both the host environment and the `environment` list. Credentials are not provisioned by it: the target provider's own variables (`ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for Vertex, the AWS credential chain for Bedrock) must already be present where `aoe serve` runs, or the next turn fails on authentication.
+For Claude the pick only sets `CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VERTEX`, and it outranks both the host environment and the `environment` list. Credentials are not provisioned by it: the target provider's own variables (`ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for Vertex, the AWS credential chain for Bedrock) must already be present where `aoe serve` runs, or the next turn fails on authentication.
 
 Two further effects are worth knowing before you switch:
 
-- The model is reset to the new provider's default, because model ids differ between providers and a resumed conversation would otherwise stay on the model it last ran. Pick a model again afterwards if you had one pinned.
-- A sandboxed session's container is recreated, since the GCP credential mount is decided when the container is built. Anything written inside the container but outside the workspace volume is lost.
+- The model the session chose is reset, because model ids differ between providers and a resumed conversation would otherwise stay on the model it last ran. Claude moves to the new provider's default; for another agent, the adapter's configured default or a model pin can still decide the next model. Pick a model again afterwards if you want another.
+- A sandboxed session's container is recreated when the new provider changes the variables or credential files it gets, as every Claude pick does, since those are fixed when the container is built. Anything written inside the container but outside the workspace volume is lost.
 
 The switch is refused while a turn or a background agent is running, since it restarts the worker. Once idle, the worker restarts and resumes the same conversation.
 

@@ -2876,6 +2876,10 @@ pub(crate) struct ContainerAgentSelection<'a> {
     selected_agent: Option<&'a str>,
     /// How the launch treats the credential file the agent's sandboxes share.
     credential_fold: CredentialFold,
+    /// The providers the launch resolved (see
+    /// [`crate::plugin::agent_integration::launch_agent_providers`]), kept as resolved even
+    /// when they grant nothing; `None` applies the tool's own.
+    providers: Option<&'a [aoe_plugin_api::agent_integration::AgentProvider]>,
 }
 
 impl<'a> ContainerAgentSelection<'a> {
@@ -2885,7 +2889,17 @@ impl<'a> ContainerAgentSelection<'a> {
             command,
             selected_agent: None,
             credential_fold: CredentialFold::Freshest,
+            providers: None,
         }
+    }
+
+    /// Set the providers the launch resolved (see [`Self::providers`]).
+    pub(crate) fn with_providers(
+        mut self,
+        providers: &'a [aoe_plugin_api::agent_integration::AgentProvider],
+    ) -> Self {
+        self.providers = Some(providers);
+        self
     }
 
     /// Set how the launch treats the shared credential file (see
@@ -2900,6 +2914,36 @@ impl<'a> ContainerAgentSelection<'a> {
         self.selected_agent = selected_agent;
         self
     }
+
+    /// The providers a container of this selection applies; `session` is the profile's.
+    fn resolved_providers(
+        &self,
+        session: &super::SessionConfig,
+    ) -> std::borrow::Cow<'a, [aoe_plugin_api::agent_integration::AgentProvider]> {
+        match self.providers {
+            Some(providers) => providers.into(),
+            None => crate::plugin::agent_integration::session_agent_providers(
+                self.tool,
+                self.command,
+                session,
+            )
+            .into(),
+        }
+    }
+}
+
+/// The variables and container paths `providers` can set or mount, whichever is in effect
+/// (see [`ContainerConfig::provider_inputs`]).
+fn provider_input_names(
+    providers: &[aoe_plugin_api::agent_integration::AgentProvider],
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for provider in providers {
+        names.extend(provider.env.keys().chain(&provider.forward).cloned());
+        let mounts = provider.mounts.iter();
+        names.extend(mounts.map(|m| format!("{CONTAINER_HOME}/{}", m.container_path)));
+    }
+    names
 }
 
 /// A `volume_ignores` entry containing glob metacharacters is expanded against the
@@ -3213,9 +3257,56 @@ fn mount_hook_status_dir(
     }
 }
 
+/// The files `provider` mounts, read-only where the runtime can (`read_only_volumes`). A set
+/// variable naming a missing file mounts nothing rather than the home fallback.
+pub(crate) fn provider_mounts<'a>(
+    provider: Option<&'a aoe_plugin_api::agent_integration::AgentProvider>,
+    home: &Path,
+    read_only_volumes: bool,
+) -> Vec<(
+    &'a aoe_plugin_api::agent_integration::AgentProviderMount,
+    VolumeMount,
+)> {
+    let mut volumes = Vec::new();
+    for mount in provider.map_or(&[][..], |provider| &provider.mounts) {
+        let Some(host_path) = provider_mount_source(mount, home) else {
+            if let Some(key) = mount
+                .host_path_env
+                .as_deref()
+                .filter(|key| std::env::var(key).is_ok())
+            {
+                tracing::warn!(target: "session.profile", key, "credential file named by the variable does not exist; not mounting it");
+            }
+            continue;
+        };
+        volumes.push((
+            mount,
+            VolumeMount {
+                host_path: host_path.to_string_lossy().to_string(),
+                container_path: format!("{CONTAINER_HOME}/{}", mount.container_path),
+                read_only: read_only_volumes,
+            },
+        ));
+    }
+    volumes
+}
+
+/// The host file `mount` reads now: the one its variable names when set, else `host_path`
+/// under `home`; `None` when that file is missing.
+fn provider_mount_source(
+    mount: &aoe_plugin_api::agent_integration::AgentProviderMount,
+    home: &Path,
+) -> Option<PathBuf> {
+    match mount.host_path_env.as_deref().map(std::env::var) {
+        Some(Ok(path)) => Some(PathBuf::from(path)),
+        _ => mount.host_path.as_deref().map(|rel| home.join(rel)),
+    }
+    .filter(|path| path.is_file())
+}
+
 /// The active plugin declaration that runs `tool` in a sandbox when no built-in or
 /// bundled agent covers it.
-fn declared_sandbox_agent(
+pub(crate) fn declared_sandbox_agent(
     tool: &str,
     command: Option<&str>,
     session_config: &super::SessionConfig,
@@ -3629,7 +3720,8 @@ pub(crate) fn build_container_config(
 
     let sandbox_config = launch_config.sandbox();
 
-    let mut environment = collect_environment(sandbox_config, sandbox_info);
+    let providers = agent_selection.resolved_providers(profile_session_config);
+    let mut environment = collect_environment(sandbox_config, sandbox_info, &providers);
     // Pin the home used to place agent hooks. Container images may declare a
     // different ENV HOME, so absence is not proof that `/root` is effective.
     if !environment.iter().any(|entry| entry.key() == "HOME") {
@@ -3705,42 +3797,19 @@ pub(crate) fn build_container_config(
         }
     }
 
-    // Mount GCP credentials at the well-known ADC path for Claude+Vertex.
-    // `CLAUDE_CODE_USE_VERTEX` is Claude-specific, so a globally exported flag
-    // must not hand GCP creds to other agents. `GOOGLE_APPLICATION_CREDENTIALS`
-    // is not forwarded: client libraries find the well-known path themselves.
-    if agent_selection.tool == "claude"
-        && crate::session::environment::vertex_enabled(sandbox_info.provider.as_deref())
-    {
-        let container_cred_path = format!(
-            "{}/.config/gcloud/application_default_credentials.json",
-            CONTAINER_HOME
-        );
-        if let Ok(cred_path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-            let cred_file = std::path::Path::new(&cred_path);
-            if cred_file.exists() {
-                volumes.push(VolumeMount {
-                    host_path: cred_path.clone(),
-                    container_path: container_cred_path,
-                    read_only: true,
-                });
-            } else {
-                tracing::warn!(target: "session.profile",
-                    "GOOGLE_APPLICATION_CREDENTIALS points to non-existent file: {}",
-                    cred_path
-                );
-            }
-        } else {
-            let adc_path = home.join(".config/gcloud/application_default_credentials.json");
-            if adc_path.exists() {
-                volumes.push(VolumeMount {
-                    host_path: adc_path.to_string_lossy().to_string(),
-                    container_path: container_cred_path,
-                    read_only: true,
-                });
-            }
-        }
-    }
+    let provider = crate::session::environment::effective_provider(
+        &providers,
+        sandbox_info.provider.as_deref(),
+    );
+    volumes.extend(
+        provider_mounts(
+            provider.map(|(provider, _)| provider),
+            &home,
+            crate::containers::get_container_runtime().supports_read_only_volumes(),
+        )
+        .into_iter()
+        .map(|(_, volume)| volume),
+    );
 
     // Bind only the resolved agent's config, including declared custom roots.
     let declared_config_dir =
@@ -4300,6 +4369,7 @@ pub(crate) fn build_container_config(
         identity_publisher_installed,
         shared_credential_mounts,
         agent_tool: agent_identity(agent_selection.tool, config_tool),
+        provider_inputs: provider_input_names(&providers),
         workspace_root_identity: None,
         run_policy: RunPolicy {
             privileged: sandbox_config.privileged,
@@ -8499,16 +8569,21 @@ volume_ignores = ["target", "node_modules"]
 
     fn run_build_for_vertex_test(
         tool: &str,
+        providers: Option<&[aoe_plugin_api::agent_integration::AgentProvider]>,
         provider: Option<&str>,
         project_dir: &std::path::Path,
     ) -> ContainerConfig {
         git2::Repository::init(project_dir).unwrap();
         let mut info = build_minimal_sandbox_info();
         info.provider = provider.map(str::to_owned);
+        let selection = ContainerAgentSelection::new(tool, None);
         build_container_config(
             project_dir.to_str().unwrap(),
             &info,
-            ContainerAgentSelection::new(tool, None),
+            match providers {
+                Some(providers) => selection.with_providers(providers),
+                None => selection,
+            },
             SandboxYolo { enabled: false },
             "test-instance-id",
             None,
@@ -8558,7 +8633,7 @@ volume_ignores = ["target", "node_modules"]
             }
 
             let project_dir = TempDir::new().unwrap();
-            let config = run_build_for_vertex_test(tool, provider, project_dir.path());
+            let config = run_build_for_vertex_test(tool, None, provider, project_dir.path());
             let mount = config.volumes.iter().find(|v| v.container_path == TARGET);
             assert_eq!(mount.is_some(), mounted, "{label}");
             if let Some(mount) = mount {
@@ -8568,6 +8643,35 @@ volume_ignores = ["target", "node_modules"]
             }
             std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
             std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+        }
+
+        // A structured session switched to another agent gets that agent's providers.
+        let temp_home = TempDir::new().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
+        write_adc_at(temp_home.path());
+        for (agent, mounted) in [("codex", false), ("claude", true)] {
+            let project_dir = TempDir::new().unwrap();
+            let providers = crate::plugin::bundled_agents::providers(agent);
+            let config = run_build_for_vertex_test(
+                "claude",
+                Some(providers),
+                Some("vertex"),
+                project_dir.path(),
+            );
+            let mount = config.volumes.iter().any(|v| v.container_path == TARGET);
+            assert_eq!(mount, mounted, "{agent}");
+        }
+
+        // A runtime that cannot mount read-only still gets the file, writable.
+        let providers = crate::plugin::bundled_agents::providers("claude");
+        let vertex = providers.iter().find(|p| p.id == "vertex");
+        for read_only_volumes in [true, false] {
+            let mounts = provider_mounts(vertex, temp_home.path(), read_only_volumes);
+            let (_, mount) = mounts
+                .iter()
+                .find(|(_, v)| v.container_path == TARGET)
+                .unwrap();
+            assert_eq!(mount.read_only, read_only_volumes);
         }
     }
 

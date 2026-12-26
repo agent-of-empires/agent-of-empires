@@ -497,6 +497,7 @@ impl Instance {
             let env_info = build_docker_env_args_with_managed_codex_home(
                 config.sandbox(),
                 sandbox,
+                &self.launch_providers(&config.profile),
                 managed_codex_home.as_deref(),
             );
             let env_part = if env_info.docker_args.is_empty() {

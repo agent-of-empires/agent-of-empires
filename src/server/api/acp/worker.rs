@@ -674,10 +674,12 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     let ensured = match preparation_fault(&id) {
         Some(fault) => Err(fault),
         None => {
-            crate::server::acp_sandbox::ensure_container_for_session(
+            crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
                 native.clone(),
                 instance.clone(),
                 exclusion,
+                Some(agent.clone()),
+                Vec::new(),
             )
             .await
         }
@@ -1372,47 +1374,15 @@ pub async fn switch_acp_agent(
         Ok(store) => store,
         Err(response) => return response,
     };
-    // Sandbox login admission of the launch below, which runs `target`: refused here, a
-    // switch leaves the running worker alone. The container ensure after the stop checks
-    // again, on the same target. It resolves a `before_start` hook the cheap decision cannot
-    // see, once per session (the resolution is the session's, not this copy's), so the
-    // launch below reuses it.
-    let exclusion = match crate::server::acp_sandbox::admit_sandbox_launch(
-        native.clone(),
-        instance.clone(),
-        exclusion,
-        Some(target.clone()),
-        Vec::new(),
-    )
-    .await
-    {
-        Ok(exclusion) => exclusion,
-        Err(e) => return launch_error_response("sandbox login admission", &e),
-    };
-    let before_seq = state.acp_event_store.highest_seq(&id);
-
-    if let Err(e) = state
-        .acp_supervisor
-        .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
-        .await
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("shutdown failed before agent switch: {e}"),
-        )
-            .into_response();
-    }
-    {
-        let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-            inst.acp_load_session_capable = None;
-        }
-    }
-
-    // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
-    // changes only after the spawn, in `persist_agent_switch`.
-    let (sandbox_info, exclusion) =
-        match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
+    // Admitting `target` stores it on the row: a failure below leaves the row's agent the
+    // outgoing one, so the admission must not keep steering its container to the target.
+    let response = async {
+        // Sandbox login admission of the launch below, which runs `target`: refused here, a
+        // switch leaves the running worker alone. The container ensure after the stop checks
+        // again, on the same target. It resolves a `before_start` hook the cheap decision cannot
+        // see, once per session (the resolution is the session's, not this copy's), so the
+        // launch below reuses it.
+        let exclusion = match crate::server::acp_sandbox::admit_sandbox_launch(
             native.clone(),
             instance.clone(),
             exclusion,
@@ -1421,65 +1391,106 @@ pub async fn switch_acp_agent(
         )
         .await
         {
-            Ok(info) => info,
-            Err(e) => return launch_error_response("sandbox container ensure", &e),
+            Ok(exclusion) => exclusion,
+            Err(e) => return launch_error_response("sandbox login admission", &e),
         };
+        let before_seq = state.acp_event_store.highest_seq(&id);
 
-    let model = req.model.clone();
-    let mut switched = instance.clone();
-    switched.agent_name = Some(target.clone());
+        if let Err(e) = state
+            .acp_supervisor
+            .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
+            .await
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("shutdown failed before agent switch: {e}"),
+            )
+                .into_response();
+        }
+        {
+            let mut instances = state.instances.write().await;
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+                inst.acp_load_session_capable = None;
+            }
+        }
 
-    // A new backend starts a fresh session. Effort and mode vocabularies are
-    // adapter-specific, so the old picks are dropped too. A yolo session keeps
-    // its mode: clearing it would fall back to the new agent's bypass mode.
-    let request = SpawnRequest {
-        account: crate::server::acp_reconciler::launch_account(&switched),
-        launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
-            store: native.clone(),
-            generation: instance.lifecycle_generation,
-            namespace: Some(state.profile_namespace.clone()),
-        }),
-        model: model.clone(),
-        effort: None,
-        effort_explicit: false,
-        acp_mode_id: if instance.yolo_mode {
-            instance.acp_mode_id.clone()
-        } else {
-            None
-        },
-        model_config: Default::default(),
-        stored_acp_session_id: None,
-        fork_from: None,
-        seed_history_replay: false,
-        prior_conversation: false,
-        sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Fresh,
-        claude_store_pin: None,
-        proxy: None,
-        ..spawn_request_for(&instance, target.clone(), sandbox_info)
-    };
-    if let Some(resp) = refuse_if_stored_row_shelved(&state, &instance).await {
-        return resp;
-    }
-    let reservation = match state
-        .acp_supervisor
-        .reserve_spawn(
+        // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
+        // changes only after the spawn, in `persist_agent_switch`.
+        let (sandbox_info, exclusion) =
+            match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
+                native.clone(),
+                instance.clone(),
+                exclusion,
+                Some(target.clone()),
+                Vec::new(),
+            )
+            .await
+            {
+                Ok(info) => info,
+                Err(e) => return launch_error_response("sandbox container ensure", &e),
+            };
+
+        let model = req.model.clone();
+        let mut switched = instance.clone();
+        switched.agent_name = Some(target.clone());
+
+        // A new backend starts a fresh session. Effort and mode vocabularies are
+        // adapter-specific, so the old picks are dropped too. A yolo session keeps
+        // its mode: clearing it would fall back to the new agent's bypass mode.
+        let request = SpawnRequest {
+            account: crate::server::acp_reconciler::launch_account(&switched),
+            launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
+                store: native.clone(),
+                generation: instance.lifecycle_generation,
+                namespace: Some(state.profile_namespace.clone()),
+            }),
+            model: model.clone(),
+            effort: None,
+            effort_explicit: false,
+            acp_mode_id: if instance.yolo_mode {
+                instance.acp_mode_id.clone()
+            } else {
+                None
+            },
+            model_config: Default::default(),
+            stored_acp_session_id: None,
+            fork_from: None,
+            seed_history_replay: false,
+            prior_conversation: false,
+            sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Fresh,
+            claude_store_pin: None,
+            proxy: None,
+            ..spawn_request_for(&instance, target.clone(), sandbox_info)
+        };
+        if let Some(resp) = refuse_if_stored_row_shelved(&state, &instance).await {
+            return resp;
+        }
+        let reservation = match state
+            .acp_supervisor
+            .reserve_spawn(
+                &id,
+                crate::acp::supervisor::ResumeKind::SpawnFirst,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+        {
+            Ok(reservation) => reservation,
+            Err(e) => return supervisor_error_response("spawn failed", &e),
+        };
+        let launch_epoch = reservation.lease().epoch();
+        drop(exclusion);
+        if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
+            return supervisor_error_response("spawn failed", &e);
+        }
+        let _exclusion = match complete_agent_switch(
+            &state,
+            native,
             &id,
-            crate::acp::supervisor::ResumeKind::SpawnFirst,
-            crate::process::worker_registry::ResumeAuthority::Explicit,
+            &target,
+            model.as_deref(),
+            launch_epoch,
         )
         .await
-    {
-        Ok(reservation) => reservation,
-        Err(e) => return supervisor_error_response("spawn failed", &e),
-    };
-    let launch_epoch = reservation.lease().epoch();
-    drop(exclusion);
-    if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        return supervisor_error_response("spawn failed", &e);
-    }
-    let _exclusion =
-        match complete_agent_switch(&state, native, &id, &target, model.as_deref(), launch_epoch)
-            .await
         {
             Ok(exclusion) => exclusion,
             Err(error) if is_store_write_failure(&error) => {
@@ -1487,48 +1498,78 @@ pub async fn switch_acp_agent(
             }
             Err(error) => return launch_error_response("agent switch completion", &error),
         };
-    crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
+        crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
 
-    let reason = req
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .unwrap_or("manual")
-        .to_string();
-    tracing::info!(
-        target: "acp.switch",
-        session = %id,
-        from = %from_agent,
-        to = %target,
-        reason = %reason,
-        "agent switched"
-    );
-    let switch_seq =
-        state
-            .acp_supervisor
-            .publish_agent_switched(&id, from_agent, target.clone(), reason);
+        let reason = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("manual")
+            .to_string();
+        tracing::info!(
+            target: "acp.switch",
+            session = %id,
+            from = %from_agent,
+            to = %target,
+            reason = %reason,
+            "agent switched"
+        );
+        let switch_seq =
+            state
+                .acp_supervisor
+                .publish_agent_switched(&id, from_agent, target.clone(), reason);
 
-    Json(SwitchAgentResponse {
-        session_id: id,
-        agent: target,
-        before_seq,
-        switch_seq,
-        status: "running".to_string(),
-    })
-    .into_response()
+        Json(SwitchAgentResponse {
+            session_id: id.clone(),
+            agent: target.clone(),
+            before_seq,
+            switch_seq,
+            status: "running".to_string(),
+        })
+        .into_response()
+    }
+    .await;
+    if !response.status().is_success() {
+        if let Some(inst) = state
+            .instances
+            .write()
+            .await
+            .iter_mut()
+            .find(|i| i.id == id)
+        {
+            inst.forget_switch_admission(&target);
+        }
+    }
+    response
 }
 
-/// The adapter's always-present model entry, which the CLI resolves to the
+/// Claude's adapter's always-present model entry, which the CLI resolves to the
 /// running provider's own default.
 const PROVIDER_DEFAULT_MODEL: &str = "default";
 
-/// Pin the provider default explicitly so a loaded transcript cannot restore
-/// a model id that belongs to the previous provider.
+/// The model a provider switch stores for `agent` under `session`, by the adapter its
+/// launch runs. The switch resets only the session's own choice: Claude's adapter gets
+/// its default entry, since it re-applies a settings pin on load; any other adapter may
+/// lack that entry, so its pick is cleared and the adapter's configured default or a pin
+/// can still choose the next model.
+fn provider_default_model(
+    agents: &crate::acp::AgentRegistry,
+    agent: &str,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static str> {
+    agents
+        .launches_claude_adapter(agent, session)
+        .then_some(PROVIDER_DEFAULT_MODEL)
+}
+
+/// Pins `model` so a loaded transcript cannot restore a model id that belongs
+/// to the previous provider.
 async fn persist_provider_switch(
     store: Arc<crate::server::session_store::NativeSessionStore>,
     expected: &crate::session::Instance,
     provider: &str,
+    model: Option<&'static str>,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     use crate::session::SessionStore;
@@ -1554,12 +1595,39 @@ async fn persist_provider_switch(
             );
             row.ensure_startable()?;
             row.agent_provider = Some(provider.clone());
-            row.agent_model = Some(PROVIDER_DEFAULT_MODEL.to_owned());
+            row.agent_model = model.map(str::to_owned);
             Ok(())
         })?;
         Ok(exclusion)
     })
     .await?
+}
+
+/// Refuses `provider` unless it is one of `providers`, those `agent` declares.
+fn check_declared_provider(
+    agent: &str,
+    provider: &str,
+    providers: &[aoe_plugin_api::agent_integration::AgentProvider],
+) -> Result<(), axum::response::Response> {
+    if providers.is_empty() {
+        return Err(super::super::api_error(
+            StatusCode::CONFLICT,
+            "provider_switch_unsupported",
+            format!("{agent} declares no providers to switch between"),
+        ));
+    }
+    if !providers.iter().any(|declared| declared.id == provider) {
+        let ids: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+        return Err(super::super::api_error(
+            StatusCode::BAD_REQUEST,
+            "unknown_provider",
+            format!(
+                "unknown provider {provider:?}; expected one of {}",
+                ids.join(", ")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Re-route a structured session to another LLM provider, keeping the
@@ -1587,16 +1655,6 @@ pub async fn switch_acp_provider(
         Err(rej) => return rej.into_response(),
     };
     let provider = req.provider.trim().to_string();
-    if !crate::session::environment::AGENT_PROVIDERS.contains(&provider.as_str()) {
-        return super::super::api_error(
-            StatusCode::BAD_REQUEST,
-            "unknown_provider",
-            format!(
-                "unknown provider {provider:?}; expected one of {}",
-                crate::session::environment::AGENT_PROVIDERS.join(", ")
-            ),
-        );
-    }
     let _switch_request = match state.acp_supervisor.begin_switch_request(&id) {
         Ok(request) => request,
         Err(error) => return supervisor_error_response("provider switch failed", &error),
@@ -1634,14 +1692,24 @@ pub async fn switch_acp_provider(
             "The structured session launch is not finalized",
         );
     }
-    let agent = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
-    // The routing flags are Claude-specific; no other adapter reads them.
-    if !matches!(agent.as_str(), "claude" | "claude-code") {
-        return super::super::api_error(
-            StatusCode::CONFLICT,
-            "provider_switch_unsupported",
-            format!("provider switching is Claude-only; this session runs {agent}"),
-        );
+    // One resolved config picks the agent and its providers, as the session row does.
+    let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+        &instance.source_profile,
+        instance.repo_config_path(),
+    );
+    let agents = crate::acp::AgentRegistry::with_defaults();
+    let agent = crate::acp::pick_acp_agent_name(
+        &agents,
+        &config.session,
+        &config.acp,
+        &instance.tool,
+        instance.agent_name.as_deref(),
+    );
+    let session = config.session;
+    let providers =
+        crate::plugin::agent_integration::session_agent_providers(&agent, None, &session);
+    if let Err(response) = check_declared_provider(&agent, &provider, &providers) {
+        return response;
     }
     if instance.agent_provider.as_deref() == Some(provider.as_str()) {
         return super::super::api_error(
@@ -1697,12 +1765,11 @@ pub async fn switch_acp_provider(
         );
     }
 
-    let model_cleared = instance
-        .agent_model
-        .as_deref()
-        .is_some_and(|model| model != PROVIDER_DEFAULT_MODEL);
+    let model = provider_default_model(&agents, &agent, &session);
+    let model_cleared = instance.agent_model.is_some() && instance.agent_model.as_deref() != model;
     let exclusion =
-        match persist_provider_switch(native.clone(), &instance, &provider, exclusion).await {
+        match persist_provider_switch(native.clone(), &instance, &provider, model, exclusion).await
+        {
             Ok(exclusion) => exclusion,
             Err(error) => {
                 if is_store_write_failure(&error) {
@@ -1723,17 +1790,23 @@ pub async fn switch_acp_provider(
         Ok(store) => store,
         Err(response) => return response,
     };
-    let (sandbox_info, exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
-        native.clone(),
-        updated.clone(),
-        exclusion,
-    )
-    .await
-    {
-        Ok(info) => info,
-        Err(e) => return launch_error_response("sandbox container ensure", &e),
-    };
+    let (sandbox_info, exclusion) =
+        match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
+            native.clone(),
+            updated.clone(),
+            exclusion,
+            Some(agent.clone()),
+            Vec::new(),
+        )
+        .await
+        {
+            Ok(info) => info,
+            Err(e) => return launch_error_response("sandbox container ensure", &e),
+        };
 
+    // A session that never started a conversation has none to lose.
+    let context_reset =
+        updated.acp_session_id.is_some() && updated.acp_load_session_capable == Some(false);
     let request = SpawnRequest {
         launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
             store: native,
@@ -1766,6 +1839,7 @@ pub async fn switch_acp_provider(
         session = %id,
         provider = %provider,
         model_cleared,
+        context_reset,
         "provider switched"
     );
 
@@ -1774,6 +1848,7 @@ pub async fn switch_acp_provider(
         provider,
         model_cleared,
         status: "running".to_string(),
+        context_reset,
     })
     .into_response()
 }
@@ -2676,11 +2751,7 @@ mod tests {
             .try_begin_restart_with_reason(&id)
             .await
             .unwrap();
-        let provider = crate::session::environment::AGENT_PROVIDERS
-            .iter()
-            .find(|provider| **provider != "anthropic")
-            .unwrap()
-            .to_string();
+        let provider = "vertex".to_string();
         let spawn = spawn_acp(
             State(state.clone()),
             Path(id.clone()),
@@ -3519,7 +3590,10 @@ mod tests {
         use crate::session::test_support::isolate_app_dir;
         let profile = "default";
 
-        for provider in crate::session::environment::AGENT_PROVIDERS {
+        for provider in crate::plugin::bundled_agents::providers("claude")
+            .iter()
+            .map(|provider| provider.id.as_str())
+        {
             let _tmp = isolate_app_dir();
             let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-provider");
             inst.source_profile = profile.into();
@@ -3544,15 +3618,25 @@ mod tests {
             let (native, exclusion) = launch_store_for(&state, &expected, exclusion)
                 .await
                 .unwrap();
-            persist_provider_switch(native, &expected, provider, exclusion)
-                .await
-                .expect("persisting the pick");
+            persist_provider_switch(
+                native,
+                &expected,
+                provider,
+                provider_default_model(
+                    &crate::acp::AgentRegistry::with_defaults(),
+                    "claude",
+                    &crate::session::config::SessionConfig::default(),
+                ),
+                exclusion,
+            )
+            .await
+            .expect("persisting the pick");
 
             let on_disk = crate::server::test_support::load_instances_from_disk_for_test(profile);
             let stored = on_disk.iter().find(|i| i.id == id).expect("seeded row");
             assert_eq!(
                 stored.agent_provider.as_deref(),
-                Some(*provider),
+                Some(provider),
                 "the disk row is what a restart reads"
             );
             assert_eq!(stored.agent_model.as_deref(), Some(PROVIDER_DEFAULT_MODEL));
@@ -3561,8 +3645,59 @@ mod tests {
 
             let memory = state.instances.read().await;
             let live = memory.iter().find(|i| i.id == id).expect("instance");
-            assert_eq!(live.agent_provider.as_deref(), Some(*provider));
+            assert_eq!(live.agent_provider.as_deref(), Some(provider));
             assert_eq!(live.agent_model.as_deref(), Some(PROVIDER_DEFAULT_MODEL));
+        }
+    }
+
+    /// A switch names a provider the session's agent declares, a wrapper's through
+    /// its base as its launch routes; an agent that declares none cannot switch.
+    #[tokio::test]
+    async fn a_provider_switch_accepts_only_a_declared_provider() {
+        let mut session = crate::session::config::SessionConfig::default();
+        session
+            .custom_agents
+            .insert("work-claude".into(), "claude".into());
+        session
+            .agent_detect_as
+            .insert("work-claude".into(), "claude".into());
+        session
+            .agent_acp_cmd
+            .insert("work-claude".into(), "work-claude-acp".into());
+        for (agent, provider, refusal) in [
+            ("claude", "vertex", None),
+            ("claude-code", "bedrock", None),
+            ("work-claude", "vertex", None),
+            (
+                "claude",
+                "anthropic",
+                Some((StatusCode::BAD_REQUEST, "unknown_provider")),
+            ),
+            (
+                "codex",
+                "vertex",
+                Some((StatusCode::CONFLICT, "provider_switch_unsupported")),
+            ),
+        ] {
+            let providers =
+                crate::plugin::agent_integration::session_agent_providers(agent, None, &session);
+            let Err(response) = check_declared_provider(agent, provider, &providers) else {
+                assert_eq!(refusal, None, "{agent} {provider}");
+                continue;
+            };
+            let (status, code) = refusal.expect("an accepted provider");
+            assert_eq!(response.status(), status, "{agent} {provider}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], code, "{agent} {provider}");
+            if code == "unknown_provider" {
+                assert!(body["message"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("api, bedrock, vertex"));
+            }
         }
     }
 

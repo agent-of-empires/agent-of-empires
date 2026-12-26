@@ -14,6 +14,11 @@ pub(crate) struct LaunchExclusion {
     /// Set while the guards are given up for a hook run: whether the launch held the
     /// submission guard, which [`Self::reacquire`] takes back.
     released: Option<bool>,
+    /// The session's worker owner when the guards were given up.
+    owner: Option<(
+        Option<crate::acp::runner_lifecycle::Lease>,
+        crate::acp::runner_lifecycle::WorkerPhase,
+    )>,
     /// Ends every wait for the guards, see [`Self::acquire_cancellable`].
     cancelled: CancellationToken,
 }
@@ -43,6 +48,7 @@ impl LaunchExclusion {
             instance: Some(instance),
             submission,
             released: None,
+            owner: None,
             cancelled: CancellationToken::new(),
         })
     }
@@ -69,21 +75,26 @@ impl LaunchExclusion {
     /// never waits for them while it holds the slot: they are taken back by
     /// [`Self::reacquire`] once the slot is free, so every caller takes the guards first and
     /// the slot second.
-    fn release_for_hook(&mut self) {
+    fn release_for_hook(&mut self, id: &str) {
         let submission = self.submission.is_some();
         self.released.get_or_insert(submission);
+        let owner = self.state.acp_supervisor.worker_owner(id);
+        self.owner.get_or_insert(owner);
         self.instance.take();
         self.submission.take();
         self.namespace.take();
     }
 
     /// Takes back what [`Self::release_for_hook`] gave up, then re-validates the launch: the
-    /// session may have been deleted, trashed or restarted while the guards were out. Does
+    /// session may have been deleted, trashed or restarted while the guards were out, and
+    /// another launch may have reserved, started or respawned its worker, which then owns
+    /// the container: that supersedes this launch before it can discard anything. Does
     /// nothing when the guards were not released.
     fn reacquire(&mut self, instance: &Instance, store: &NativeSessionStore) -> Result<()> {
         let Some(submission) = self.released else {
             return Ok(());
         };
+        let owner = self.owner.take();
         let acquired = tokio::runtime::Handle::current().block_on(Self::acquire_cancellable(
             self.state.clone(),
             &instance.id,
@@ -91,7 +102,15 @@ impl LaunchExclusion {
             &self.cancelled,
         ));
         *self = acquired.context("the launch was cancelled during its hook")??;
-        validate_launch(store, instance)
+        validate_launch(store, instance)?;
+        let now = self.state.acp_supervisor.worker_owner(&instance.id);
+        use crate::acp::runner_lifecycle::WorkerPhase;
+        if owner.is_some_and(|before| before != now)
+            && matches!(now.1, WorkerPhase::Resuming | WorkerPhase::Running)
+        {
+            return Err(crate::session::LifecycleReservationError::Superseded.into());
+        }
+        Ok(())
     }
 
     pub(crate) fn take_submission(&mut self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -109,7 +128,7 @@ impl LaunchExclusion {
             |exclusion: &mut &mut Self,
              instance: &mut Instance,
              config: &crate::session::LaunchConfig| {
-                exclusion.release_for_hook();
+                exclusion.release_for_hook(&instance.id);
                 instance.mint_before_start_env(config)
             },
             move |exclusion: &mut &mut Self, instance: &mut Instance| {
@@ -175,9 +194,9 @@ pub(crate) async fn ensure_container_for_session(
 /// [`ensure_container_for_session`] for a launch that carries a request's `provider_env` and
 /// the agent the request selected. The sandbox login admission counts a credential the
 /// request supplies for this launch, as the launch forwards it, and reads the allowlist of
-/// `launch_agent`'s adapter, the one the launch forwards host variables by (`None` is the
-/// stored agent). Both live in memory for the check only: they are neither stored nor
-/// logged, and a later launch without the request is admitted on what is stored.
+/// `launch_agent`'s adapter, the one the launch forwards host variables by and the container
+/// is built for (`None` is the stored agent). Neither is stored or logged, and a later
+/// launch without the request is admitted on what is stored.
 pub(crate) async fn ensure_container_for_session_with_request_env(
     store: Arc<NativeSessionStore>,
     mut instance: Instance,
@@ -196,21 +215,29 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             &request_env,
             &mut exclusion.before_start_hook(&store),
         )?;
+        // A worker that is up owns its container: `reserve_spawn` refuses this launch, and a
+        // Terminal preflight leaves a replacement to retirement.
+        let worker_up = exclusion
+            .state
+            .acp_supervisor
+            .running_lease(&instance.id)
+            .is_some();
+        if worker_up && !instance.terminal_destination_preflight {
+            return Ok((instance.sandbox_info, exclusion));
+        }
         let provider_swap = instance
             .sandbox_info
             .as_ref()
             .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
-        instance.ensure_workspace_mount_is_project(&*store, provider_swap)?;
-        reconcile_provider_container_with(&mut instance, &*store, |id| {
-            crate::containers::DockerContainer::from_session_id(id).discard()
-        })?;
+        if worker_up && provider_swap {
+            return Err(crate::session::DestinationContainerDeferred.into());
+        }
+        instance.ensure_workspace_mount_is_project(&*store, false)?;
+        record_provider_pick(&mut instance, &*store)?;
+        // The one place that decides whether the container is kept. A hook run gives the
+        // guards up; taking them back refuses the launch if another one took the worker.
         let (container, created) = instance
-            .ensure_container_with_hook_in(
-                &*store,
-                &tokio_util::sync::CancellationToken::new(),
-                None,
-                exclusion.before_start_hook(&store),
-            )
+            .ensure_structured_agent_container_in(&*store, exclusion.before_start_hook(&store))
             .context("ensuring sandbox container")?;
         publish_built_sandbox(&store, &instance, &container, created)?;
         Ok((instance.sandbox_info, exclusion))
@@ -289,28 +316,18 @@ fn record_built_sandbox(store: &NativeSessionStore, instance: &Instance) -> Resu
         .context(crate::session::SessionCommitApplied)
 }
 
-/// Discard first, persist the new mount stamp second, then build. A failed
-/// discard retains the old stamp; a failed build can retry the new mounts.
-fn reconcile_provider_container_with(
-    instance: &mut Instance,
-    store: &dyn SessionStore,
-    discard: impl FnOnce(&str) -> crate::containers::Teardown,
-) -> Result<bool> {
+/// Makes the session's pick the one the container is planned with. It decides nothing about
+/// an existing container, which is compared with that plan on every launch.
+fn record_provider_pick(instance: &mut Instance, store: &dyn SessionStore) -> Result<()> {
     let _lifecycle = store
         .storage()
         .acquire_instance_lifecycle_lock(&instance.id)?;
     validate_launch(store, instance)?;
     let Some(sandbox) = instance.sandbox_info.as_ref() else {
-        return Ok(false);
+        return Ok(());
     };
     if sandbox.provider == instance.agent_provider {
-        return Ok(false);
-    }
-    if let crate::containers::Teardown::Failed(error) = discard(&instance.id) {
-        anyhow::bail!(
-            "failed to remove sandbox container {} built for a different provider: {error}",
-            instance.id
-        );
+        return Ok(());
     }
     store
         .commit_metadata(&mut |rows, _| {
@@ -331,9 +348,9 @@ fn reconcile_provider_container_with(
             sandbox.provider = instance.agent_provider.clone();
             Ok(())
         })
-        .context("recording the provider the sandbox container is rebuilt for")?;
+        .context("recording the provider the sandbox container is planned for")?;
     instance.sandbox_info.as_mut().unwrap().provider = instance.agent_provider.clone();
-    Ok(true)
+    Ok(())
 }
 
 /// A fake `docker` on `PATH` whose containers are directories, for sandbox construction tests.
@@ -376,21 +393,27 @@ find_resource() {
     return 1
 }
 case "$1" in
-    image) [ "$2" = inspect ]; exit 0 ;;
+    image)
+        [ "$2" = inspect ]
+        case "$*" in *Config.Env*) echo null ;; esac ;;
     volume) [ "$2" = ls ]; exit 0 ;;
     exec) exit 1 ;;
     run)
         shift
-        name= workdir= generation= agent= fingerprint=
+        name= workdir= generation= agent= fingerprint= providers=
+        : > "$root/run-env"
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --name) name=$2; shift 2 ;;
+                -e) printf '%s=%s\n' "$2" "$(printenv "$2" || :)" >> "$root/run-env"; shift 2 ;;
+                --env-file) cat "$2" >> "$root/run-env"; shift 2 ;;
                 -w) workdir=$2; shift 2 ;;
                 --label)
                     case "$2" in
                         com.agent-of-empires.sandbox-store-generation=*) generation=${2#*=} ;;
                         com.agent-of-empires.agent-tool=*) agent=${2#*=} ;;
                         com.agent-of-empires.mount-fingerprint=*) fingerprint=${2#*=} ;;
+                        com.agent-of-empires.provider-inputs=*) providers=${2#*=} ;;
                         com.agent-of-empires.workspace-root=*) wsroot=${2#*=} ;;
                     esac
                     shift 2 ;;
@@ -410,6 +433,8 @@ case "$1" in
         printf '%s' "$generation" > "$resource/generation"
         printf '%s' "$agent" > "$resource/agent"
         printf '%s' "$fingerprint" > "$resource/fingerprint"
+        printf '%s' "$providers" > "$resource/providers"
+        mv "$root/run-env" "$resource/env"
         if [ -n "${wsroot+x}" ]; then printf '%s' "$wsroot" > "$resource/root"; fi
         printf '%s' true > "$resource/running"
         printf '%s\n' "$id"
@@ -431,6 +456,17 @@ case "$1" in
                 *agent-tool*) cat "$resource/agent" ;;
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
                 *shared-credential-mounts*) cat "$resource/shared" 2>/dev/null || true ;;
+                *provider-inputs*) cat "$resource/providers" 2>/dev/null || true ;;
+                '{{.Image}}') echo image-id ;;
+                '{{json .Config.Env}}')
+                    if [ ! -e "$resource/env" ]; then echo null; exit 0; fi
+                    sep=
+                    printf '['
+                    while IFS= read -r line; do
+                        printf '%s"%s"' "$sep" "$(printf '%s' "$line" | sed 's/[\\"]/\\&/g')"
+                        sep=,
+                    done < "$resource/env"
+                    printf ']\n' ;;
                 '{{json .Config.Labels}}')
                     if [ -e "$resource/root" ]; then
                         printf '{"com.agent-of-empires.workspace-root":"%s"}\n' "$(cat "$resource/root")"
@@ -475,7 +511,6 @@ mod tests {
     #[cfg(unix)]
     use super::test_support::{construction_runtime, ConstructionHookCleanup};
     use super::*;
-    use crate::containers::Teardown;
     use crate::session::SandboxInfo;
     use std::sync::atomic::Ordering;
 
@@ -913,6 +948,257 @@ mod tests {
         preflight(instance.clone(), store.clone()).await.unwrap();
         assert!(launch(instance, store).await.unwrap());
         assert!(!resource.exists());
+    }
+
+    /// Every launch after a Daemon restart, which empties the row's `before_start` result,
+    /// keeps the container and its writable layer exactly while the environment it was
+    /// created with is what a new one would get. The hook runs once per launch.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_switch_after_a_daemon_restart_resolves_the_hook_before_it_discards() {
+        const PROJECT: &str = "ANTHROPIC_VERTEX_PROJECT_ID";
+        let _env = crate::session::test_support::EnvGuard::unset(&[
+            PROJECT,
+            "CLAUDE_CODE_USE_BEDROCK",
+            "ANTHROPIC_VERTEX_REGION",
+            "CLOUD_ML_REGION",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ])
+        .and_set("CLAUDE_CODE_USE_VERTEX", "1")
+        .and_set("SHELL", "/bin/sh");
+        const PROJ: &str = "ANTHROPIC_VERTEX_PROJECT_ID=proj";
+        const PROJ2: &str = "ANTHROPIC_VERTEX_PROJECT_ID=proj2";
+        const MOVED: &str = "CLAUDE_CODE_USE_VERTEX=1 ANTHROPIC_VERTEX_PROJECT_ID=proj";
+        let (vertex, proj, proj2) = (Some("vertex"), Some("proj"), Some("proj2"));
+        // (agent, pick, host value and hook lines at creation, the same at the launch, kept).
+        // The comment is what c48bc969a7 did where it was wrong.
+        let rows = [
+            ("work-claude", vertex, (proj, PROJ), (proj, PROJ), true),
+            ("work-claude", vertex, (proj, PROJ), (proj, PROJ2), true),
+            ("work-claude", vertex, (proj, PROJ), (proj2, PROJ), false),
+            // Kept it: each side's hook equals its forward, so the labels were equal.
+            ("work-claude", vertex, (proj, PROJ), (proj2, PROJ2), false),
+            ("work-claude", vertex, (proj, ""), (None, PROJ), true),
+            // Replaced it: the provider's values moved into the hook, under another policy.
+            ("codex", None, (proj, ""), (None, MOVED), true),
+            // Kept both: the same agent's policy was unchanged.
+            ("claude", vertex, (proj, ""), (proj2, ""), false),
+            ("claude", vertex, (proj, ""), (None, ""), false),
+        ];
+        for (row, running) in rows.iter().flat_map(|row| [(row, false), (row, true)]) {
+            let &(agent, pick, (host_then, hook_then), (host_now, hook_now), kept) = row;
+            let case = format!("{row:?} running={running}");
+            let set_host = |value: Option<&str>| match value {
+                Some(value) => std::env::set_var(PROJECT, value),
+                None => std::env::remove_var(PROJECT),
+            };
+            set_host(host_then);
+            let app = crate::session::test_support::isolate_app_dir();
+            let counter = app.path().join("hook-runs");
+            let hook = |lines: &str| {
+                let counter = crate::session::environment::shell_escape(&counter.to_string_lossy());
+                vec![format!(
+                    "echo x >> {counter}; for line in {lines}; do echo $line; done"
+                )]
+            };
+            crate::session::config::update_config(|c| {
+                c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                let detect_as = &mut c.session.agent_detect_as;
+                detect_as.insert("work-claude".into(), "claude".into());
+                c.host_hooks.before_start = hook(hook_then);
+            })
+            .unwrap();
+            let claude = app.path().join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            let credential =
+                crate::session::sandbox_login::claude::fixtures::credential(u64::MAX / 2);
+            std::fs::write(claude.join(".credentials.json"), credential).unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            (instance.tool, instance.agent_name) = ("claude".into(), Some("claude".into()));
+            instance.agent_provider = pick.map(String::from);
+            instance.sandbox_info.as_mut().unwrap().provider = pick.map(String::from);
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let (_state, store) = native(&instance).await;
+            let (mut built, _, created) = construct_for_test(store.clone(), instance).await;
+            assert!(created, "{case}");
+            let resource = runtime.path().join("resources/built-original");
+            std::fs::write(resource.join("running"), running.to_string()).unwrap();
+            std::fs::write(resource.join("shared"), "/root/.claude/.credentials.json").unwrap();
+            std::fs::write(resource.join("layer"), "").unwrap();
+            crate::session::config::update_config(|c| c.host_hooks.before_start = hook(hook_now))
+                .unwrap();
+            set_host(host_now);
+            let sandbox = built.sandbox_info.as_mut().unwrap();
+            sandbox.before_start_env.clear();
+            tokio::task::spawn_blocking(move || {
+                let hook = &mut Instance::mint_before_start_env;
+                built.ensure_sandbox_launchable_for(&*store, Some(agent), &[], hook)?;
+                built.ensure_structured_agent_container_in(&*store, hook)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(resource.join("layer").exists(), kept, "{case}");
+            let runs = std::fs::read_to_string(&counter).unwrap().lines().count();
+            assert_eq!(runs, 2, "{case}: creation and this launch");
+        }
+    }
+
+    /// A result resolved before a running container is replaced, after the admitted one
+    /// expired, is gated as the admission gates it.
+    /// Here the gate refuses it, so the writable layer stays. Not a row of the restart test:
+    /// its Vertex pick passes the login gate whatever the hook emits.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_hook_result_resolved_before_a_discard_is_gated_first() {
+        let app = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::EnvGuard::unset(&[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+        ])
+        .and_set("SHELL", "/bin/sh");
+        let hook = |line: &str| {
+            crate::session::config::update_config(|c| {
+                c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                c.sandbox.shared_credential =
+                    crate::session::config::SharedCredentialMode::SeparateLogin;
+                c.host_hooks.before_start = vec![format!("echo {line}")];
+            })
+            .unwrap()
+        };
+        hook("ANTHROPIC_API_KEY=sk-hook");
+        let store_dir = app.path().join(".claude/sandbox-v2");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(store_dir.join(".credentials.json"), "{}").unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        (instance.tool, instance.agent_name) = ("claude".into(), Some("claude".into()));
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let (_state, store) = native(&instance).await;
+        let (mut built, _, _) = construct_for_test(store.clone(), instance).await;
+        // Holds an old agent's variable, so the launch would replace it.
+        let resource = runtime.path().join("resources/built-original");
+        std::fs::write(resource.join("providers"), r#"["AOE_TEST_OLD"]"#).unwrap();
+        std::fs::write(resource.join("env"), "AOE_TEST_OLD=1\n").unwrap();
+        std::fs::write(resource.join("shared"), "/root/.claude/.credentials.json").unwrap();
+        std::fs::write(resource.join("layer"), "").unwrap();
+        let error = tokio::task::spawn_blocking(move || {
+            let run = &mut Instance::mint_before_start_env;
+            built.ensure_sandbox_launchable_for(&*store, None, &[], run)?;
+            // A changed hook drops the admitted result, as its expiry would.
+            hook("FOO=bar");
+            built.ensure_structured_agent_container_in(&*store, run)
+        })
+        .await
+        .unwrap()
+        .err()
+        .expect("the gate refuses the replacement");
+        assert!(
+            error.is::<crate::session::SandboxLoginRequired>(),
+            "{error:#}"
+        );
+        assert!(resource.join("layer").exists());
+    }
+
+    /// The hook runs with the launch guards given up, so another launch can reserve the
+    /// session's worker meanwhile; the old code then discarded the container under it. Its
+    /// own test: the hook is held open on a FIFO while the test reserves the worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_worker_reserved_during_the_hook_keeps_the_container() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let app = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::EnvGuard::unset(&[]).and_set("SHELL", "/bin/sh");
+        let (up, go) = (app.path().join("hook-up"), app.path().join("hook-go"));
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&go)
+            .status()
+            .unwrap()
+            .success());
+        // Held read-write, so the hook's open never blocks and its read waits for the line.
+        let mut go_fifo = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&go)
+            .unwrap();
+        let quoted = |path: &std::path::Path| {
+            crate::session::environment::shell_escape(&path.to_string_lossy())
+        };
+        let hook = format!("touch {}; read line < {}", quoted(&up), quoted(&go));
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            c.host_hooks.before_start = vec![hook];
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let instance = construction_instance(&project);
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let name = &instance.sandbox_info.as_ref().unwrap().container_name;
+        seed_running_resource(runtime.path(), "old", name);
+        let old = runtime.path().join("resources/old");
+        // Another agent's, so the launch would replace it.
+        std::fs::write(old.join("agent"), "another-tool").unwrap();
+        std::fs::write(old.join("running"), "false").unwrap();
+        std::fs::write(old.join("layer"), "").unwrap();
+        let (state, store) = native(&instance).await;
+        let id = instance.id.clone();
+        let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
+            .await
+            .unwrap();
+        let launch = tokio::spawn(ensure_container_for_session_with_request_env(
+            store,
+            instance,
+            exclusion,
+            None,
+            Vec::new(),
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !up.exists() {
+            assert!(
+                !launch.is_finished(),
+                "the launch ended before its hook ran"
+            );
+            assert!(std::time::Instant::now() < deadline, "the hook never ran");
+            tokio::task::yield_now().await;
+        }
+        let _reservation = state
+            .acp_supervisor
+            .reserve_spawn(
+                &id,
+                crate::acp::supervisor::ResumeKind::SpawnFirst,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap();
+        std::io::Write::write_all(&mut go_fifo, b"go\n").unwrap();
+        let error = launch
+            .await
+            .unwrap()
+            .err()
+            .expect("the replacement is refused");
+        assert_eq!(
+            error.downcast_ref::<crate::session::LifecycleReservationError>(),
+            Some(&crate::session::LifecycleReservationError::Superseded),
+            "{error:#}"
+        );
+        assert!(old.join("layer").exists());
     }
 
     #[cfg(unix)]
@@ -1399,48 +1685,18 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_rebuild_is_recorded_on_disk_before_it_runs() {
-        for (case, outcome, rebuilt) in [
-            ("removed", Teardown::Removed, true),
-            ("already gone", Teardown::AlreadyGone, true),
-            (
-                "discard failed",
-                Teardown::Failed(crate::containers::error::DockerError::DaemonNotRunning),
-                false,
-            ),
-        ] {
-            let _tmp = crate::session::test_support::isolate_app_dir();
-            let mut instance = sandboxed(None);
-            let (state, store) = native(&instance).await;
-            tokio::task::spawn_blocking(move || {
-                let mut discards = 0;
-                let result = reconcile_provider_container_with(&mut instance, &*store, |_| {
-                    discards += 1;
-                    outcome
-                });
-                assert_eq!(result.is_ok(), rebuilt, "{case}: {result:?}");
-                let disk = store.load().unwrap();
-                assert_eq!(
-                    disk[0].sandbox_info.as_ref().unwrap().provider.as_deref(),
-                    rebuilt.then_some("vertex"),
-                    "{case}"
-                );
-                if rebuilt {
-                    let again = reconcile_provider_container_with(&mut instance, &*store, |_| {
-                        discards += 1;
-                        Teardown::Removed
-                    });
-                    assert!(
-                        !again.unwrap(),
-                        "{case}: the rebuilt container must survive"
-                    );
-                }
-                assert_eq!(discards, 1, "{case}");
-            })
-            .await
-            .unwrap();
-            drop(state);
-        }
+    async fn a_provider_pick_is_recorded_on_disk_before_the_container_is_planned() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let mut instance = sandboxed(None);
+        let (_state, store) = native(&instance).await;
+        tokio::task::spawn_blocking(move || {
+            record_provider_pick(&mut instance, &*store).unwrap();
+            let disk = store.load().unwrap();
+            let sandbox = disk[0].sandbox_info.as_ref().unwrap();
+            assert_eq!(sandbox.provider.as_deref(), Some("vertex"));
+        })
+        .await
+        .unwrap();
     }
 
     /// Two overlapping admissions of one session, through the real launch guards (profile

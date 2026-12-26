@@ -282,6 +282,11 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
         : {}),
       ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
       agent_profile: profileFor(agent),
+      acp_providers: [
+        { id: "api", label: "Anthropic API", description: "Direct api.anthropic.com" },
+        { id: "bedrock", label: "Bedrock", description: "AWS credentials from the host" },
+        { id: "vertex", label: "Vertex AI", description: "GCP credentials from the host" },
+      ],
       ...opts.sessionFields,
     };
     return r.fulfill({

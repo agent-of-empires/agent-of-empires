@@ -1395,6 +1395,8 @@ pub async fn set_plugin_enabled(
             if let Some(host) = state.plugin_host.clone() {
                 host.reconcile(&crate::plugin::registry()).await;
             }
+            // Session rows carry what plugin agents declare, such as their providers.
+            state.runtime.request_publish();
             list_plugins(State(state)).await
         }
         Ok(Err(e)) if e.is::<crate::daemon::lifecycle::TransactionBusy>() => {
@@ -1489,6 +1491,8 @@ pub async fn restart_plugin_worker(
     if let Some(host) = state.plugin_host.clone() {
         host.restart_worker(&id, &registry).await;
     }
+    // The reload may pick up a manifest changed on disk.
+    state.runtime.request_publish();
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
@@ -1629,6 +1633,7 @@ where
     };
     let jobs = state.plugin_jobs.clone();
     let id = job_id.clone();
+    let published = state.clone();
     state.runtime.work.spawn("server.plugin_job", async move {
         let result = std::panic::AssertUnwindSafe(async {
             let log = OperationLog::file(&log_path)?;
@@ -1648,6 +1653,10 @@ where
                 std::panic::resume_unwind(payload);
             }
         };
+        // Session rows carry what plugin agents declare, such as their providers.
+        if result.is_ok() {
+            published.runtime.request_publish();
+        }
         jobs.finish(&id, result);
     });
     (StatusCode::ACCEPTED, Json(PluginJobAccepted { job_id })).into_response()
@@ -2197,6 +2206,69 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// A finished lifecycle job republishes the session rows only when it changed the
+    /// plugins, so an idle dashboard drops the provider choices an uninstall removed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_successful_plugin_job_republishes_session_rows() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let route = |c: &mut crate::session::Config| {
+            let detect_as = &mut c.session.agent_detect_as;
+            detect_as.insert("work-claude".into(), "claude".into());
+        };
+        crate::session::config::update_config(route).unwrap();
+        let mut row = crate::session::Instance::new("routed", "/repo");
+        row.view = crate::session::View::Structured;
+        row.agent_name = Some("work-claude".into());
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let providers = |snapshot: &crate::server::runtime::PublishedSnapshot| {
+            snapshot.value.contents.sessions[0].acp_providers.len()
+        };
+        assert!(providers(&state.runtime.publish(&state).await.unwrap()) > 0);
+        let mut dashboard = state.runtime.subscribe_snapshots();
+        let mut publisher = None;
+        for succeeds in [false, true] {
+            state.runtime.take_publish_request().await;
+            if succeeds {
+                let publish = crate::server::runtime::publish_loop(state.clone());
+                publisher = Some(tokio::spawn(publish));
+            }
+            let response = start_job(
+                state.clone(),
+                PluginJobKind::Uninstall,
+                "acme.gone".into(),
+                move |_| async move {
+                    anyhow::ensure!(succeeds, "uninstall refused");
+                    // Stands in for the agent declaration the uninstall takes away.
+                    crate::session::config::update_config(|c| {
+                        c.session.agent_detect_as.remove("work-claude")
+                    })?;
+                    Ok(())
+                },
+            )
+            .await;
+            finish(&state, response).await;
+            if !succeeds {
+                assert!(!state.runtime.take_publish_request().await);
+            }
+        }
+        // The idle dashboard gets the row without the providers, with no session activity.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !dashboard
+                .borrow_and_update()
+                .as_ref()
+                .is_some_and(|snapshot| providers(snapshot) == 0)
+            {
+                dashboard.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        state.shutdown.cancel();
+        publisher.unwrap().await.unwrap();
+        state.runtime.work.drain().await;
+    }
+
     async fn finish(state: &AppState, response: Response) -> PluginJob {
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let accepted: PluginJobAccepted = decode(response).await;

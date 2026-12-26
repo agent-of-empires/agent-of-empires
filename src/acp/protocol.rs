@@ -386,7 +386,7 @@ pub struct SwitchAgentResponse {
 /// `POST /api/sessions/{id}/acp/switch-provider` body.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SwitchProviderRequest {
-    /// One of `crate::session::environment::AGENT_PROVIDERS`.
+    /// The id of a provider the session's agent declares.
     pub provider: String,
 }
 
@@ -399,6 +399,12 @@ pub struct SwitchProviderResponse {
     /// new provider's default, because model ids are provider-specific.
     pub model_cleared: bool,
     pub status: String,
+    /// Whether the new provider starts over without the session's conversation, known before
+    /// it starts: its adapter reported it cannot load one. `false` does not prove a resume:
+    /// a load the provider refuses after the response also resets the conversation, which
+    /// the transcript then shows as a context reset.
+    #[serde(default)]
+    pub context_reset: bool,
 }
 
 #[cfg(test)]

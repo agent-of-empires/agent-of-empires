@@ -2899,6 +2899,7 @@ function AppContent({
                           acpAgent={session.acp_agent ?? null}
                           startedBefore={hasStartedBefore(session)}
                           acpProvider={session.acp_provider ?? null}
+                          acpProviders={session.acp_providers}
                           agentProfile={session.agent_profile}
                           onStartSession={() => void handleStartSession(session.id)}
                           archivedAt={session.archived_at ?? null}

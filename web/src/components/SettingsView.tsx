@@ -34,6 +34,7 @@ import { claimThemeWrite, confirmThemeWrite, isLatestThemeWrite } from "../lib/t
 import { dispatchThemePickerChanged } from "../hooks/useResolvedTheme";
 import { loadSettings, saveField, useProfileSettings } from "../lib/settingsStore";
 import type { ProfileInfo, SettingsFieldDescriptor } from "../lib/types";
+import { refreshAgents } from "../lib/agentDisplayName";
 import { SchemaSection } from "./settings/SchemaSection";
 import { SettingsFolds, SettingsFoldsOutlet } from "./settings/SettingsFolds";
 import { SettingsGroup } from "./settings/SettingsGroup";
@@ -249,6 +250,9 @@ function PluginHeading({ name, onClose }: { name: string; onClose?: () => void }
     </div>
   );
 }
+
+/** Session fields that decide which agent, and so which providers, a custom agent runs. */
+const AGENT_ROUTING_FIELDS = new Set(["custom_agents", "agent_detect_as", "agent_execution_as", "agent_acp_cmd"]);
 
 export function SettingsView({
   banner,
@@ -523,16 +527,18 @@ export function SettingsView({
         const patch = { [section]: { [field]: toSave } };
         return cityhall ? updateProfileSettings(selectedProfile, patch) : updateSettings(patch, selectedProfile);
       };
-      // The login row and the runtime badge re-read once the change is on the server: when the save commits, or when
-      // a fetch confirms an uncertain one.
+      // The login row, the runtime badge and the agents' providers re-read once the change is on the server: when the
+      // save commits, or when a fetch confirms an uncertain one.
       const reread =
-        section !== "sandbox"
-          ? undefined
-          : field === "shared_credential"
-            ? () => setCredentialSaves((n) => n + 1)
-            : field === "container_runtime"
-              ? () => setRuntimeSaves((n) => n + 1)
-              : undefined;
+        section === "session" && AGENT_ROUTING_FIELDS.has(field)
+          ? refreshAgents
+          : section !== "sandbox"
+            ? undefined
+            : field === "shared_credential"
+              ? () => setCredentialSaves((n) => n + 1)
+              : field === "container_runtime"
+                ? () => setRuntimeSaves((n) => n + 1)
+                : undefined;
       return saveField(selectedProfile, section, field, value, send, 0, reread).then((ok) => {
         if (ok) reread?.();
         return ok;
@@ -938,7 +944,10 @@ export function SettingsView({
             pluginId={pluginId}
             onOpenPlugin={(p) => onOpenPlugin?.(p.id, p.name)}
             onClosePlugin={() => onClosePlugin?.()}
-            onPluginsChanged={refreshSchema}
+            onPluginsChanged={() => {
+              refreshSchema();
+              refreshAgents();
+            }}
             renderSettings={
               cityhall
                 ? undefined

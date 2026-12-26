@@ -25,8 +25,9 @@
 //!   hook is given). Anything else is dropped and overwritten when found.
 //!   The come-up consumes it; an already-running container attaches with it without
 //!   consuming it, and forwards that fresh resolution rather than an older row cache.
-//! - A come-up that has to mint again gates again, with the admission's agent and request
-//!   environment kept on the row ([`LaunchAdmission`]), before any destructive step.
+//! - A come-up gates the environment it comes up with again, consumed or minted, with the
+//!   admission's agent and request environment kept on the row ([`LaunchAdmission`]), before
+//!   any destructive step. Replacing a running container is a come-up too.
 //! - A restart resolves the hook first, before the title and lifecycle locks and before it
 //!   stops or discards anything, wanting [`RESTART_RESOLUTION_MARGIN`] of life left. Under the
 //!   locks it re-checks strictly and runs no hook.
@@ -508,18 +509,33 @@ impl Instance {
         launch_generation: Option<u64>,
         run_hook: impl BeforeStartHook,
     ) -> Result<(containers::DockerContainer, bool)> {
-        let guard = self.is_structured();
-        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, guard)
+        // Any other caller (a paired shell, a create hook) may find the agent running in it.
+        let agent_launch = launch_generation.is_some();
+        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, agent_launch)
     }
 
+    /// [`Self::ensure_container_with_hook_in`] for a structured agent's launch, which holds
+    /// its own guards and no launch generation.
+    pub fn ensure_structured_agent_container_in(
+        &mut self,
+        store: &dyn SessionStore,
+        run_hook: impl BeforeStartHook,
+    ) -> Result<(containers::DockerContainer, bool)> {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.ensure_container_guarded(store, &cancel, None, run_hook, true)
+    }
+
+    /// `agent_launch` starts the agent, so a running container that does not hold its
+    /// provider inputs is replaced; without it a running container is always reused.
     fn ensure_container_guarded(
         &mut self,
         store: &dyn SessionStore,
         cancel: &tokio_util::sync::CancellationToken,
         launch_generation: Option<u64>,
         mut run_hook: impl BeforeStartHook,
-        acp_workspace_guard: bool,
+        agent_launch: bool,
     ) -> Result<(containers::DockerContainer, bool)> {
+        let acp_workspace_guard = self.is_structured();
         let launch_config = store.launch_configuration(self.repo_config_path())?;
         let global_config = &launch_config.global;
         let profile_config = &launch_config.profile;
@@ -604,7 +620,8 @@ impl Instance {
         }
         // After every reload above, which may have replaced the tool.
         let command = self.get_tool_command().into_owned();
-        // Fence native content around runtime effects, not reentrant hooks.
+        // Fence native content around runtime effects, not reentrant hooks. Refuses a row
+        // whose store move is pending, so no container is reused for one.
         let mut content_admission =
             Some(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(self)?);
         // Every lock is given up around the hook and taken back once the slot is free, after
@@ -657,6 +674,7 @@ impl Instance {
             },
         );
 
+        let mut recreate = false;
         if container.is_running()? {
             if acp_workspace_guard {
                 self.ensure_container_mounts_project(&container)?;
@@ -669,14 +687,16 @@ impl Instance {
                     self.id
                 );
             }
+            let unfilled = (self.sandbox_info.as_ref())
+                .is_some_and(|sandbox| sandbox.before_start_env.is_empty());
+            if agent_launch && unfilled {
+                // Into the slot, so a replacement below comes up with this run.
+                let fresh = std::time::Duration::ZERO;
+                self.resolve_before_start_in_slot(&launch_config, fresh, &mut scoped_hook)?;
+            }
             // Already up: not a come-up, so don't re-mint. Fill lazily only if a
             // fresh process attached to a running container with no values yet.
             self.ensure_before_start_env(false, &launch_config, &mut scoped_hook)?;
-            if self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION {
-                self.refresh_container_id(&container)?;
-                self.reconcile_container_workdir(&container);
-                return Ok((container, false));
-            }
             // Still rotating the copy in its store.
             if self.predates_shared_credential(&container, &command, &profile_config.session)? {
                 anyhow::bail!(
@@ -698,9 +718,33 @@ impl Instance {
                     Path::new(&self.container_workdir()),
                 ),
             );
-            let config = self.build_container_config_with(&launch_config, fold)?;
-            self.finish_container_reuse(&container, &config, &command, &profile_config.session)?;
-            return Ok((container, false));
+            let mut config = self.build_container_config_with(&launch_config, fold)?;
+            let mut reused = !agent_launch || container.provider_inputs_match(&config)?;
+            if !reused {
+                if self.terminal_destination_preflight {
+                    return Err(DestinationContainerDeferred.into());
+                }
+                // Decided again on the hook values a replacement comes up with, which the
+                // admission's gate may refuse before anything is removed.
+                self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+                config = self.build_container_config_with(&launch_config, fold)?;
+                reused = container.provider_inputs_match(&config)?;
+            }
+            if reused {
+                self.finish_container_reuse(
+                    &container,
+                    &config,
+                    &command,
+                    &profile_config.session,
+                )?;
+                return Ok((container, false));
+            }
+            if acp_workspace_guard {
+                self.ensure_config_mounts_project(&config)?;
+            }
+            checkpoint()?;
+            container.remove(true)?;
+            recreate = true;
         }
 
         if self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION {
@@ -710,7 +754,6 @@ impl Instance {
             );
         }
 
-        let mut recreate = false;
         if container.exists()? {
             if container.sandbox_store_generation_matches()? == Some(false) {
                 if acp_workspace_guard {
@@ -736,8 +779,9 @@ impl Instance {
                 let config = self.build_container_config(&launch_config)?;
                 // Built before its agent shared a credential file, so it
                 // mounts only the store, whose copy the come-up no longer
-                // refreshes.
-                recreate = container.shared_credential_mounts_match(&config)? == Some(false);
+                // refreshes; or holding other provider inputs.
+                recreate = container.shared_credential_mounts_match(&config)? == Some(false)
+                    || !container.provider_inputs_match(&config)?;
                 if recreate {
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
@@ -803,7 +847,7 @@ impl Instance {
 
         // Mint before building the container config so the docker-run env also
         // carries the values (leak-safe via the inherit path in run_create).
-        // A container just removed for its credential mount was minted above.
+        // A container just removed for its credential mount or provider inputs was minted above.
         if !recreate {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
@@ -1518,30 +1562,69 @@ impl Instance {
             before_start_env: hook_env,
             ..sandbox.clone()
         };
-        let mut env =
-            crate::session::environment::collect_environment(launch_config.sandbox(), &sandbox);
+        let structured = self.view == View::Structured;
+        // A structured launch resolves profile and repository settings, so admission does too.
+        let resolved;
+        let session = match (structured, repo_session) {
+            (false, _) => &launch_config.profile.session,
+            (true, Some(session)) => session,
+            (true, None) => {
+                resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                    profile,
+                    std::path::Path::new(&self.project_path),
+                )
+                .session;
+                &resolved
+            }
+        };
+        // The agent the spawn runs: the admitted one, else the spawn's own pick.
+        let structured_agent = structured.then(|| match launch_agent {
+            Some(agent) => agent.to_string(),
+            None => crate::acp::agent_registry::pick_acp_agent_name_with_default(
+                &crate::acp::AgentRegistry::with_defaults(),
+                session,
+                launch_config.profile.acp.resolved_default_agent(),
+                &self.tool,
+                self.agent_name.as_deref(),
+            ),
+        });
+        let structured_agent = structured_agent.as_deref();
+        let tool_command = self.get_tool_command();
+        let profile_session = &launch_config.profile.session;
+        let providers = match structured_agent {
+            Some(agent) => crate::plugin::agent_integration::launch_agent_providers(
+                agent,
+                None,
+                session,
+                crate::acp::agent_registry::granting_acp_agent_name(
+                    &crate::acp::AgentRegistry::with_defaults(),
+                    session,
+                    launch_config.profile.acp.resolved_default_agent(),
+                    profile_session,
+                    &self.tool,
+                    agent,
+                )
+                .as_deref(),
+                profile_session,
+            ),
+            None => crate::plugin::agent_integration::launch_agent_providers(
+                &self.tool,
+                Some(&tool_command),
+                session,
+                Some(&self.tool),
+                profile_session,
+            ),
+        };
+        let mut env = crate::session::environment::collect_environment(
+            launch_config.sandbox(),
+            &sandbox,
+            &providers,
+        );
         // A structured launch also forwards the request's `provider_env` and the adapter's
         // allowlisted host variables (an API key or token the daemon has set), after the
         // sandbox environment has claimed its own; the launch's own resolution decides which
         // of them cross, so this sees what the launch will run with.
-        if self.view == View::Structured {
-            let agent = launch_agent
-                .or(self.agent_name.as_deref())
-                .unwrap_or(&self.tool);
-            // The launch resolves profile and repository settings, so admission does too.
-            let resolved;
-            let session = match repo_session {
-                Some(session) => session,
-                None => {
-                    resolved =
-                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                            profile,
-                            std::path::Path::new(&self.project_path),
-                        )
-                        .session;
-                    &resolved
-                }
-            };
+        if let Some(agent) = structured_agent {
             env = crate::acp::launch_env::effective_launch_env(agent, session, &env, request_env);
         }
         LaunchAuth::from_env(&env)
@@ -1650,6 +1733,61 @@ impl Instance {
         self.build_container_config(&config)
     }
 
+    fn admitted_agent(&self) -> Option<&str> {
+        self.launch_admission
+            .as_ref()
+            .and_then(|a| a.agent.as_deref())
+    }
+
+    /// The providers every plan of this session's launch applies (container, exec
+    /// environment, ACP spawn), under this row's profile and repository settings. A
+    /// Structured session takes the grant of the agent it runs, the admitted one else the one
+    /// a spawn picks, and keeps an empty grant empty; any other view takes the tool's own.
+    pub(super) fn launch_providers(
+        &self,
+        profile: &crate::session::Config,
+    ) -> Vec<aoe_plugin_api::agent_integration::AgentProvider> {
+        let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &self.effective_profile(),
+            self.repo_config_path(),
+        );
+        if self.view != View::Structured {
+            return crate::plugin::agent_integration::launch_agent_providers(
+                &self.tool,
+                Some(&self.get_tool_command()),
+                &merged.session,
+                Some(&self.tool),
+                &profile.session,
+            );
+        }
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let agent = match self.admitted_agent() {
+            Some(admitted) => admitted.to_string(),
+            None => crate::acp::agent_registry::pick_acp_agent_name_with_default(
+                &registry,
+                &merged.session,
+                merged.acp.resolved_default_agent(),
+                &self.tool,
+                self.agent_name.as_deref(),
+            ),
+        };
+        crate::plugin::agent_integration::acp_launch_providers(
+            &registry,
+            &agent,
+            &self.tool,
+            &merged,
+            &profile.session,
+        )
+    }
+
+    /// Forgets an admission for a switch to `target` that the row never adopted, so a container
+    /// built later follows the stored agent again. Another launch's admission is kept.
+    pub fn forget_switch_admission(&mut self, target: &str) {
+        if self.admitted_agent() == Some(target) && self.agent_name.as_deref() != Some(target) {
+            self.launch_admission = None;
+        }
+    }
+
     /// [`Self::build_container_config`] with `fold` deciding what the build
     /// may put in the credential file the agent's sandboxes share.
     fn build_container_config_with(
@@ -1674,6 +1812,7 @@ impl Instance {
             None
         };
 
+        let providers = self.launch_providers(&config.profile);
         container_config::build_container_config(
             &self.project_path,
             sandbox,
@@ -1681,6 +1820,7 @@ impl Instance {
                 &self.tool,
                 Some(&self.get_tool_command()),
             )
+            .with_providers(&providers)
             .with_selected_agent(selected_agent.as_deref())
             .with_credential_fold(fold),
             container_config::SandboxYolo {
@@ -1909,7 +2049,8 @@ impl Instance {
         self.settled(run_hook, backfilled)
     }
 
-    /// The come-up's values: the consumed resolution, or a mint gated again.
+    /// The come-up's values: the consumed resolution or a mint, gated again either way, since
+    /// a resolution a pre-flight left may postdate the admission.
     fn come_up_before_start_env(
         &mut self,
         config: &crate::session::LaunchConfig,
@@ -1925,30 +2066,42 @@ impl Instance {
                         sandbox.before_start_env.clone_from(&resolved.env);
                     }
                     scrub(&mut resolved.env);
-                    return Ok(());
                 }
-                Some(mut stale) => scrub(&mut stale.env),
-                None => {}
+                stale => {
+                    if let Some(mut stale) = stale {
+                        scrub(&mut stale.env);
+                    }
+                    run_hook.run(this, config)?;
+                }
             }
-            run_hook.run(this, config)?;
-            if let Some(admission) = this.launch_admission.clone() {
-                let minted = this
-                    .sandbox_info
-                    .as_ref()
-                    .map(|sandbox| sandbox.before_start_env.clone())
-                    .unwrap_or_default();
-                let gate = this.sandbox_login_gate_with(
-                    config,
-                    None,
-                    admission.agent.as_deref(),
-                    &admission.request_env,
-                    minted,
-                );
-                this.admission_result(gate)?;
-            }
-            Ok(())
+            let env = this
+                .sandbox_info
+                .as_ref()
+                .map(|sandbox| sandbox.before_start_env.clone())
+                .unwrap_or_default();
+            this.gate_before_start_env(config, env)
         });
         self.settled(run_hook, come_up)
+    }
+
+    /// The admission's gate on `env`, with the agent and request environment the launch was
+    /// admitted with; a launch without an admission is not gated.
+    fn gate_before_start_env(
+        &self,
+        config: &crate::session::LaunchConfig,
+        env: Vec<(String, String)>,
+    ) -> Result<()> {
+        let Some(admission) = self.launch_admission.as_ref() else {
+            return Ok(());
+        };
+        let gate = self.sandbox_login_gate_with(
+            config,
+            None,
+            admission.agent.as_deref(),
+            &admission.request_env,
+            env,
+        );
+        self.admission_result(gate)
     }
 
     /// Runs the configured `before_start` hooks now, all commands under one deadline
@@ -2087,6 +2240,289 @@ impl Instance {
 mod tests {
     use super::*;
     use crate::session::config::SharedCredentialMode;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_reload_keeps_the_admitted_agent_for_the_container_providers() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let mut stored = sandboxed_instance("claude");
+        stored.view = View::Structured;
+        let mut profile = crate::session::Config::default();
+        let detect_as = &mut profile.session.agent_detect_as;
+        detect_as.insert("work-claude".into(), "claude".into());
+        crate::session::config::update_config(|c| c.session = profile.session.clone()).unwrap();
+        let granted = |inst: &Instance| {
+            let providers = inst.launch_providers(&profile);
+            providers.iter().any(|p| !p.forward.is_empty())
+        };
+        // Without a stored agent, the one a spawn picks: here the base it inherits. A tool
+        // the profile serves with no ACP agent gets no grant, not the default agent's.
+        stored.tool = "work-claude".to_string();
+        assert!(granted(&stored));
+        stored.tool = "work-other".to_string();
+        assert!(!granted(&stored));
+        stored.agent_name = Some("codex".to_string());
+        assert!(!granted(&stored));
+        let mut switching = stored.clone();
+        switching.launch_admission = Some(LaunchAdmission {
+            agent: Some("claude".to_string()),
+            request_env: Vec::new(),
+        });
+        // A reload replaces the row with the stored one, still naming the outgoing agent.
+        stored.inherit_runtime(switching, true);
+        assert_eq!(stored.agent_name.as_deref(), Some("codex"));
+        assert!(granted(&stored));
+        // #7726: a failed switch gives the container back to the stored agent.
+        stored.forget_switch_admission("claude");
+        assert!(!granted(&stored));
+    }
+
+    /// #7723: a switch's container gets the providers of the agent it was admitted for.
+    #[test]
+    #[serial_test::serial]
+    fn a_switch_builds_its_container_for_the_target_agents_provider() {
+        const ADC: &str = ".config/gcloud/application_default_credentials.json";
+        let app = crate::session::test_support::isolate_app_dir();
+        std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+        let home = dirs::home_dir().unwrap();
+        std::fs::create_dir_all(home.join(".config/gcloud")).unwrap();
+        std::fs::write(home.join(ADC), "{}").unwrap();
+        let project = app.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        for (stored, target, mounted) in [("codex", "claude", true), ("claude", "codex", false)] {
+            let mut inst = sandboxed_instance("claude");
+            inst.project_path = project.to_string_lossy().into_owned();
+            inst.view = View::Structured;
+            inst.agent_name = Some(stored.to_string());
+            inst.sandbox_info.as_mut().unwrap().provider = Some("vertex".to_string());
+            inst.launch_admission = Some(LaunchAdmission {
+                agent: Some(target.to_string()),
+                request_env: Vec::new(),
+            });
+            let config = inst.build_container_config_for_test().unwrap();
+            let adc = format!("{}/{ADC}", container_config::CONTAINER_HOME);
+            let mount = config.volumes.iter().any(|v| v.container_path == adc);
+            assert_eq!(mount, mounted, "{stored} -> {target}");
+            // A launch of the outgoing agent refuses the container built for the target.
+            inst.forget_switch_admission(target);
+            let outgoing = inst.build_container_config_for_test().unwrap();
+            assert!(
+                !outgoing.reuses_container_of(&config),
+                "{stored} -> {target}"
+            );
+        }
+        // Without a pick, any launch reuses a container only with what the target gets under
+        // the host flag now.
+        // `cred` is what GOOGLE_APPLICATION_CREDENTIALS names for the target's build.
+        let reused_with = |stored: &str,
+                           target: &str,
+                           built_flag: bool,
+                           flag: bool,
+                           cred: Option<&std::path::Path>| {
+            let set_flag = |on: bool| {
+                if on {
+                    std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1")
+                } else {
+                    std::env::remove_var("CLAUDE_CODE_USE_VERTEX")
+                }
+            };
+            let mut inst = sandboxed_instance("claude");
+            inst.project_path = project.to_string_lossy().into_owned();
+            inst.view = View::Structured;
+            inst.agent_name = Some(stored.to_string());
+            set_flag(built_flag);
+            let built = inst.build_container_config_for_test().unwrap();
+            inst.launch_admission = Some(LaunchAdmission {
+                agent: Some(target.to_string()),
+                request_env: Vec::new(),
+            });
+            set_flag(flag);
+            if let Some(cred) = cred {
+                std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", cred);
+            }
+            let accepted = inst.build_container_config_for_test().unwrap();
+            set_flag(false);
+            std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+            accepted.reuses_container_of(&built)
+        };
+        let reused = |stored: &str, target: &str, built_flag: bool, flag: bool| {
+            reused_with(stored, target, built_flag, flag, None)
+        };
+        for (stored, target, built_flag, flag, kept) in [
+            ("codex", "claude", true, true, false),
+            ("codex", "claude", false, false, true),
+            ("claude", "codex", true, true, false),
+            ("claude", "claude", true, false, false),
+            // A resume, restart or view enable keeps it when nothing effective changed.
+            ("claude", "claude", true, true, true),
+            ("claude", "claude", false, false, true),
+        ] {
+            let case = format!("{stored} -> {target}, flag {built_flag} -> {flag}");
+            assert_eq!(reused(stored, target, built_flag, flag), kept, "{case}");
+        }
+        // A custom agent inherits Claude's mount and forwarded keys through the profile's
+        // `agent_detect_as`, never through a repository's, which still routes it.
+        std::fs::create_dir_all(project.join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            project.join(".agent-of-empires/config.toml"),
+            "[session]\nagent_detect_as = { work-claude = \"claude\" }\n",
+        )
+        .unwrap();
+        let mut inst = sandboxed_instance("claude");
+        inst.project_path = project.to_string_lossy().into_owned();
+        inst.view = View::Structured;
+        inst.agent_name = Some("work-claude".to_string());
+        inst.sandbox_info.as_mut().unwrap().provider = Some("vertex".to_string());
+        let adc = format!("{}/{ADC}", container_config::CONTAINER_HOME);
+        std::env::set_var("ANTHROPIC_VERTEX_PROJECT_ID", "proj");
+        let name = inst.effective_profile();
+        let granted = || {
+            let config = inst.build_container_config_for_test().unwrap();
+            let profile = crate::session::config::profile_config::resolve_config_or_warn(&name);
+            let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                &name, &project,
+            );
+            let providers = crate::plugin::agent_integration::acp_launch_providers(
+                &crate::acp::AgentRegistry::with_defaults(),
+                "work-claude",
+                &inst.tool,
+                &merged,
+                &profile.session,
+            );
+            let sandbox = inst.sandbox_info.as_ref().unwrap();
+            let env = crate::session::environment::collect_environment(
+                &profile.sandbox,
+                sandbox,
+                &providers,
+            );
+            let has = |key: &str| env.iter().any(|e| e.key() == key);
+            assert!(has("CLAUDE_CODE_USE_VERTEX"), "{env:?}");
+            let mounted = config.volumes.iter().any(|v| v.container_path == adc);
+            (mounted, has("ANTHROPIC_VERTEX_PROJECT_ID"))
+        };
+        assert_eq!(granted(), (false, false), "repository");
+        crate::session::config::update_config(|c| {
+            let detect_as = &mut c.session.agent_detect_as;
+            detect_as.insert("work-claude".to_string(), "claude".to_string())
+        })
+        .unwrap();
+        assert_eq!(granted(), (true, true), "profile");
+        // A switch to an agent with the same grants keeps the container.
+        assert!(reused("claude", "work-claude", true, true), "same grants");
+        // The variable naming the file the mount binds keeps the container, another file
+        // replaces it.
+        let other_key = app.path().join("key.json");
+        std::fs::write(&other_key, "{}").unwrap();
+        for (cred, kept) in [
+            (
+                home.join(".config//gcloud/application_default_credentials.json"),
+                true,
+            ),
+            (other_key, false),
+        ] {
+            let kept_now = reused_with("claude", "work-claude", true, true, Some(&cred));
+            assert_eq!(kept_now, kept, "{}", cred.display());
+        }
+
+        // The repository routes `work-codex` to Claude, the profile to Codex: the launch runs
+        // Claude but takes Codex's grants, even with the host flag set.
+        std::fs::write(
+            project.join(".agent-of-empires/config.toml"),
+            "[session]\nagent_detect_as = { work-codex = \"claude\" }\n",
+        )
+        .unwrap();
+        crate::session::config::update_config(|c| {
+            let detect_as = &mut c.session.agent_detect_as;
+            detect_as.insert("work-codex".to_string(), "codex".to_string())
+        })
+        .unwrap();
+        std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1");
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let merged =
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(&name, &project);
+        let profile = crate::session::config::profile_config::resolve_config_or_warn(&name);
+        let agent = crate::acp::pick_acp_agent_name(
+            &registry,
+            &merged.session,
+            &merged.acp,
+            "work-codex",
+            None,
+        );
+        assert_eq!(agent, "claude");
+        inst.tool = "work-codex".to_string();
+        inst.agent_name = None;
+        inst.sandbox_info.as_mut().unwrap().provider = None;
+        let mounted = |inst: &Instance| {
+            let config = inst.build_container_config_for_test().unwrap();
+            config.volumes.iter().any(|v| v.container_path == adc)
+        };
+        // A create builds for the stored row; a resume, restart or view enable admits the
+        // agent the spawn picks.
+        assert!(!mounted(&inst), "create");
+        inst.launch_admission = Some(LaunchAdmission {
+            agent: Some(agent.clone()),
+            request_env: Vec::new(),
+        });
+        assert!(!mounted(&inst), "resume");
+        let providers = crate::plugin::agent_integration::acp_launch_providers(
+            &registry,
+            &agent,
+            &inst.tool,
+            &merged,
+            &profile.session,
+        );
+        let env = crate::session::environment::collect_environment(
+            &profile.sandbox,
+            inst.sandbox_info.as_ref().unwrap(),
+            &providers,
+        );
+        assert!(
+            !env.iter().any(|e| e.key() == "ANTHROPIC_VERTEX_PROJECT_ID"),
+            "{env:?}"
+        );
+        // Without the repository's route, the same admission is an explicit switch to Claude.
+        std::fs::write(project.join(".agent-of-empires/config.toml"), "").unwrap();
+        assert!(mounted(&inst), "explicit switch");
+
+        // A launch only the repository routes to Claude gets no grant, which sandbox
+        // preparation keeps rather than taking the grant of the tool's command (`claude`); the
+        // container and the exec environment read the same grant either way.
+        std::fs::write(
+            project.join(".agent-of-empires/config.toml"),
+            "[session]\nagent_detect_as = { work-other = \"claude\" }\n",
+        )
+        .unwrap();
+        inst.tool = "work-other".to_string();
+        inst.command = "claude".to_string();
+        inst.launch_admission = None;
+        inst.sandbox_info.as_mut().unwrap().provider = Some("vertex".to_string());
+        for granted in [false, true] {
+            if granted {
+                crate::session::config::update_config(|c| {
+                    let detect_as = &mut c.session.agent_detect_as;
+                    detect_as.insert("work-other".to_string(), "claude".to_string())
+                })
+                .unwrap();
+            }
+            let config = inst.build_container_config_for_test().unwrap();
+            let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                &name, &project,
+            );
+            let exec = inst
+                .sandbox_launch_environment(None, None, &name, None, &merged, &[])
+                .unwrap()
+                .env;
+            const KEY: &str = "ANTHROPIC_VERTEX_PROJECT_ID";
+            let plans = (
+                config.volumes.iter().any(|v| v.container_path == adc),
+                config.environment.iter().any(|e| e.key() == KEY),
+                exec.iter().any(|(key, _)| key == KEY),
+            );
+            assert_eq!(plans, (granted, granted, granted), "granted {granted}");
+        }
+        std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
+        std::env::remove_var("ANTHROPIC_VERTEX_PROJECT_ID");
+    }
 
     fn sandboxed_instance(tool: &str) -> Instance {
         let mut inst = Instance::new("login gate", "/tmp/aoe-login-gate");
