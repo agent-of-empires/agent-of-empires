@@ -1066,6 +1066,23 @@ it("callPluginWorker gives up on a reply whose body stalls, later than any decla
   expect(deadlineMs).toBeGreaterThan(60_000);
 });
 
+it("invokePluginAction gives up on a Daemon that never answers", async () => {
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  fetchSpy.mockImplementationOnce(
+    (_url, { signal } = {}) =>
+      new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason))),
+  );
+  try {
+    const call = api.invokePluginAction("p", "m", "s1");
+    expect(timeout).toHaveBeenCalledWith(api.WRITE_RECEIPT_DEADLINE_MS);
+    deadline.abort();
+    expect(await call).toBeNull();
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
 describe("queue answers that are not the Daemon's", () => {
   const page = (status: number) =>
     new Response("<!doctype html>", { status, headers: { "Content-Type": "text/html" } });
@@ -1877,7 +1894,18 @@ describe("plugin results", () => {
   });
 });
 
-it("a device code whose claim hangs is given up, so the screen can go back", { timeout: 1000 }, async () => {
+it("a device code's end is told by its header when the body can't be read", async () => {
+  fetchSpy.mockResolvedValueOnce(
+    new Response("cut off", { status: 404, headers: { "AoE-Error-Code": "device_code_ended" } }),
+  );
+  expect(await api.fetchDeviceCodeStatus("one")).toMatchObject({ ok: false, code: "device_code_ended" });
+});
+
+it.each([
+  ["making a device code", () => api.createDeviceCode()],
+  ["allowing a device", () => api.allowDevice("one")],
+  ["using a device code", () => api.claimDeviceCode("BCDFGHJK")],
+])("%s is given up when it hangs, so the screen can go on", { timeout: 1000 }, async (_, ask) => {
   const stalls = new AbortController();
   const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
   try {
@@ -1885,10 +1913,10 @@ it("a device code whose claim hangs is given up, so the screen can go back", { t
       (_, init) =>
         new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("timeout")))),
     );
-    const claim = api.claimDeviceCode("BCDFGHJK");
+    const answer = ask();
     await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
     stalls.abort();
-    expect(await claim).toEqual({ ok: false, error: "Network error" });
+    expect(await answer).toMatchObject({ ok: false, error: "Network error" });
   } finally {
     timeout.mockRestore();
   }

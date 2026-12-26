@@ -1533,10 +1533,11 @@ export async function invokePluginAction(
   params: Record<string, unknown> = {},
 ): Promise<PluginActionAccepted | null> {
   try {
-    const res = await fetch(
-      `/api/plugins/${encodeURIComponent(pluginId)}/action`,
-      jsonInit("POST", { method, params, session_id: sessionId ?? null }),
-    );
+    // The Daemon answers without waiting for the worker, so a slow action never runs into this.
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/action`, {
+      ...jsonInit("POST", { method, params, session_id: sessionId ?? null }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
     if (!res.ok) return null;
     const payload = (await res.json().catch(() => null)) as Payload | null;
     // A missing baseline is a sentinel, not revision 0, which would wedge the spinner.
@@ -3385,17 +3386,20 @@ export type DeviceCodeStatus =
 type DeviceCodeRefusal = { ok: false; code: string | null; error: string };
 
 /** For a question whose answer the screen cannot go on without: one that hangs is given up. */
-const withDeadline = (init: RequestInit = {}): RequestInit => ({ ...init, signal: AbortSignal.timeout(10_000) });
+const withDeadline = (init: RequestInit): RequestInit => ({ ...init, signal: AbortSignal.timeout(10_000) });
 
-async function deviceCodeCall<T>(path: string, init: RequestInit): Promise<{ ok: true; value: T } | DeviceCodeRefusal> {
+async function deviceCodeCall<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<{ ok: true; value: T } | DeviceCodeRefusal> {
   try {
-    const { ok, status, payload } = await send(path, init);
-    if (ok && payload) return { ok: true, value: payload as T };
-    const code = typeof payload?.error === "string" ? payload.error : null;
+    const res = await fetch(path, withDeadline(init));
+    const payload = (await res.json().catch(() => null)) as Payload | null;
+    if (res.ok && payload) return { ok: true, value: payload as T };
     return {
       ok: false,
-      code,
-      error: rawMessage(payload) ?? `The Daemon answered ${status}`,
+      code: res.headers.get("AoE-Error-Code") ?? stringField(payload, "error") ?? null,
+      error: rawMessage(payload) ?? `The Daemon answered ${res.status}`,
     };
   } catch {
     return { ok: false, code: null, error: "Network error" };
@@ -3406,7 +3410,7 @@ async function deviceCodeCall<T>(path: string, init: RequestInit): Promise<{ ok:
 export const createDeviceCode = () => deviceCodeCall<NewDeviceCode>("/api/login/device-codes", jsonInit("POST"));
 
 export const fetchDeviceCodeStatus = (id: string) =>
-  deviceCodeCall<DeviceCodeStatus>(`/api/login/device-codes/${encodeURIComponent(id)}`, withDeadline());
+  deviceCodeCall<DeviceCodeStatus>(`/api/login/device-codes/${encodeURIComponent(id)}`);
 
 /** Sign in the device that used the code. Elevation-gated, like making the code. */
 export const allowDevice = (id: string) =>
@@ -3420,7 +3424,7 @@ export function claimDeviceCode(code: string): Promise<{ ok: true; number: numbe
   return withBindingSecret("Could not create device binding for this browser", async (secret) => {
     const claimed = await deviceCodeCall<{ number: number }>(
       "/api/login/device/claim",
-      withDeadline(jsonInit("POST", { code, device_binding_secret: secret })),
+      jsonInit("POST", { code, device_binding_secret: secret }),
     );
     return claimed.ok
       ? { ok: true as const, number: claimed.value.number }
