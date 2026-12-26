@@ -464,19 +464,25 @@ describe("eviction on quota (#1345)", () => {
   });
 
   it.each([
-    ["saves", "chooses again", () => writeEntry("sess-old", undefined, Date.now() + 1), "sess-old"],
-    ["removes", "removes no other", () => localStorage.removeItem(key("sess-old")), "sess-new"],
+    ["saves", "chooses again", [() => writeEntry("sess-old", undefined, Date.now() + 1)], ["sess-old"]],
+    [
+      "removes",
+      "removes none, not even that one when it is saved again",
+      [() => localStorage.removeItem(key("sess-old")), () => writeEntry("sess-old")],
+      ["sess-new", "sess-old"],
+    ],
   ])("when another tab %s the oldest entry meanwhile, %s", (_does, _then, otherTab, left) => {
     writeEntry("sess-old", undefined, Date.now() - DAY_MS);
     writeEntry("sess-new");
     const { getItem } = Storage.prototype;
-    vi.spyOn(Storage.prototype, "getItem").mockImplementationOnce(function (this: Storage, k) {
+    // The other tab acts right after each time the entry is read.
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, k) {
       const raw = getItem.call(this, k);
-      otherTab();
+      if (k === key("sess-old")) otherTab.shift()?.();
       return raw;
     });
     expect(evictOldestPersistedAcpState(CURRENT)).toBe(true);
-    expect(Object.keys(localStorage)).toEqual([key(left)]);
+    expect(Object.keys(localStorage).sort()).toEqual(left.map(key));
   });
 });
 
