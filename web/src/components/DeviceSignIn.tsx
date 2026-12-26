@@ -1,7 +1,7 @@
 // The new device's side of a one-time code: use it, show the number, and wait for Allow on the other device.
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { claimDeviceCode, collectDeviceSignIn } from "../lib/api";
+import { claimDeviceCode, collectDeviceSignIn, logout } from "../lib/api";
 import { DEVICE_CODE_HINT, parseDeviceCode } from "../lib/deviceCode";
 import { BUTTON_SECONDARY } from "../lib/surfaces";
 import { Spinner } from "./Dialog";
@@ -18,7 +18,7 @@ interface Props {
 
 export function DeviceSignIn({ code: given, onSuccess, onCancel }: Props) {
   const [code, setCode] = useState(given);
-  if (code) return <WaitForAllow code={code} onSuccess={onSuccess} onCancel={onCancel} />;
+  if (code) return <WaitForAllow code={code} onSuccess={onSuccess} onBack={() => setCode(null)} onCancel={onCancel} />;
   return <CodeEntry onCode={setCode} onCancel={onCancel} />;
 }
 
@@ -67,12 +67,23 @@ function CodeEntry({ onCode, onCancel }: { onCode: (code: string) => void; onCan
   );
 }
 
-function WaitForAllow({ code, onSuccess, onCancel }: { code: string; onSuccess: () => void; onCancel: () => void }) {
+function WaitForAllow({
+  code,
+  onSuccess,
+  onBack,
+  onCancel,
+}: {
+  code: string;
+  onSuccess: () => void;
+  onBack: () => void;
+  onCancel: () => void;
+}) {
   const [number, setNumber] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
   useEffect(() => (error ? backRef : cardRef).current?.focus(), [error]);
+  const wentBack = useRef(false);
   const done = useRef(onSuccess);
   useEffect(() => {
     done.current = onSuccess;
@@ -83,6 +94,8 @@ function WaitForAllow({ code, onSuccess, onCancel }: { code: string; onSuccess: 
     let timer: ReturnType<typeof setTimeout>;
     const ask = async () => {
       const answer = await collectDeviceSignIn(code);
+      // Asked before Back and allowed since: end the login that nobody waits for.
+      if (wentBack.current && answer.ok) void logout();
       if (!live) return;
       if (answer.ok) done.current();
       else if (answer.waiting) timer = setTimeout(() => void ask(), POLL_MS);
@@ -99,6 +112,19 @@ function WaitForAllow({ code, onSuccess, onCancel }: { code: string; onSuccess: 
       clearTimeout(timer);
     };
   }, [code]);
+
+  const back = (
+    <button
+      type="button"
+      onClick={() => {
+        wentBack.current = true;
+        onBack();
+      }}
+      className={`${BUTTON_SECONDARY} mt-6 w-full phone-landscape:mt-3`}
+    >
+      Back
+    </button>
+  );
 
   return (
     <div className="h-(--app-height) flex items-center justify-center bg-surface-900 p-4 safe-area-inset">
@@ -117,9 +143,12 @@ function WaitForAllow({ code, onSuccess, onCancel }: { code: string; onSuccess: 
             </button>
           </>
         ) : number === null ? (
-          <p className="flex items-center justify-center gap-2">
-            <Spinner /> Checking the code…
-          </p>
+          <>
+            <p className="flex items-center justify-center gap-2">
+              <Spinner /> Checking the code…
+            </p>
+            {back}
+          </>
         ) : (
           <>
             <h1 className="text-lg font-semibold">Almost there</h1>
@@ -132,6 +161,7 @@ function WaitForAllow({ code, onSuccess, onCancel }: { code: string; onSuccess: 
             <p className="mt-6 flex items-center justify-center gap-2 text-text-secondary phone-landscape:mt-3">
               <Spinner /> Waiting for Allow…
             </p>
+            {back}
           </>
         )}
       </div>
