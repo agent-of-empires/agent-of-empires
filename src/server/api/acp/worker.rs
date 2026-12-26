@@ -3528,6 +3528,7 @@ mod tests {
                         State(state.clone()),
                         Path(id.clone()),
                         Ok(Json(SpawnAcpRequest {
+                            recovery: None,
                             agent: Some("claude".into()),
                             model: None,
                             additional_dirs: Vec::new(),
