@@ -39,8 +39,10 @@ type Phase =
   | { kind: "refused"; code: string | null; message: string };
 
 const TEXT = "text-[15px] md:text-body leading-normal text-text-primary";
-/** For what a step shows first: the button that had the focus is gone or disabled by then. */
-const takeFocus = (el: HTMLElement | null) => el?.focus();
+/** For what a step shows first, when the button that had the focus is gone or disabled. */
+const takeFocus = (el: HTMLElement | null) => {
+  if (!document.activeElement || document.activeElement === document.body) el?.focus();
+};
 const clock = (secs: number) => `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
 
 interface Props {
@@ -57,6 +59,7 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
   const openCode = useRef<string | null>(null);
   const mounted = useRef(false);
   useFocusTrap(() => rootRef.current, { restoreFocus: true, opener });
+  useEffect(() => takeFocus(closeRef.current), [phase.kind]);
 
   const start = useCallback(async () => {
     setPhase({ kind: "starting" });
@@ -300,7 +303,8 @@ function Body({ phase }: { phase: Phase }) {
       );
     case "signed_in":
       return (
-        <p className={TEXT}>
+        // A key, so this is not the paragraph above that holds the focus.
+        <p key="signed-in" className={TEXT}>
           <strong className="font-semibold">{parseUserAgent(phase.device.user_agent)}</strong> is signed in. You can
           sign it out in Settings, Devices &amp; passkeys.
         </p>

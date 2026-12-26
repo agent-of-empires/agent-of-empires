@@ -215,14 +215,12 @@ impl DeviceCodes {
             .retain(|code| !code.is(id, owner) || code.is_allowed());
     }
 
-    /// Ends the code made by `session`, and the one that signed it in, now that it has signed out.
+    /// Ends the open code of `session`, and the code that signed it in, now that it has signed out.
+    /// A device its code has signed in may still ask again for that login, which lives on.
     pub fn close_for_session(&self, session: &str) {
-        self.live(Instant::now()).retain(|code| {
-            let signed_in = matches!(
-                &code.stage,
-                Stage::SignedIn { login, .. } if login == session
-            );
-            code.owner.as_deref() != Some(session) && !signed_in
+        self.live(Instant::now()).retain(|code| match &code.stage {
+            Stage::SignedIn { login, .. } => login != session,
+            _ => code.owner.as_deref() != Some(session),
         });
     }
 
@@ -636,7 +634,8 @@ mod tests {
             login: login.clone(),
             first: false,
         };
-        assert_eq!(collect(&PHONE, late), again);
+        codes.close_for_session("owner");
+        assert_eq!(collect(&PHONE, late), again, "whoever allowed it left");
         assert_eq!(collect(&PHONE, now + COLLECT_GRACE), Collect::Ended);
         codes.close_for_session(&login);
         assert_eq!(collect(&PHONE, late), Collect::Ended, "revoked");

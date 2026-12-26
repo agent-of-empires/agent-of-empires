@@ -66,7 +66,9 @@ it("goes from the passphrase to a code, the number, Allow and signed in", async 
   await tick(1000);
   expect(screen.getByTestId("add-device-number").textContent).toBe("47");
   expect(allowDevice).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  const allow = screen.getByRole("button", { name: "Allow" });
+  allow.focus();
+  fireEvent.click(allow);
   await tick();
   await confirmPassphrase();
   expect(allowDevice).toHaveBeenCalledTimes(2);
@@ -86,7 +88,8 @@ it("keeps asking after an Allow without an answer, and says the device is signed
   await tick();
   await tick(1000);
   vi.mocked(allowDevice).mockResolvedValue({ ok: false, code: null, error: "Network error" });
-  screen.getByRole("button", { name: "Allow" }).focus();
+  // A browser takes the focus from a button that is disabled while it works.
+  screen.getByRole("button", { name: "Close" }).blur();
   fireEvent.click(screen.getByRole("button", { name: "Allow" }));
   await tick();
   expect(document.activeElement).toBe(screen.getByText(/No answer from the Daemon/));
@@ -142,9 +145,14 @@ it("offers a new code when one has ended, and says when wrong codes ended it", a
   });
   await tick(1000);
   expect(screen.queryByText(MADE.code)).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Get a new code" }));
+  const close = screen.getByRole("button", { name: "Close" });
+  expect(document.activeElement, "left where it was").toBe(close);
+  const again = screen.getByRole("button", { name: "Get a new code" });
+  again.focus();
+  fireEvent.click(again);
   await tick();
   screen.getByText(MADE.code);
+  expect(document.activeElement, "its button is gone").toBe(close);
   vi.mocked(fetchDeviceCodeStatus).mockResolvedValue({ ok: true, value: { state: "too_many_guesses" } });
   await tick(1000);
   screen.getByText(/Too many wrong codes/);
