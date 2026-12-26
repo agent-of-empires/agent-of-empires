@@ -415,6 +415,7 @@ pub(crate) fn build_test_app_state_with_event_capacity(
         mcp_callback_base: None,
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: None,
+        push_login_gate: tokio::sync::Mutex::new(()),
         push_enabled: false,
         web_config: crate::session::config::WebConfig::default(),
         mcp_config: crate::session::config::McpConfig::default(),

@@ -1566,6 +1566,8 @@ Clicking an `action` block, or a `row` carrying a `method`, POSTs to `/api/plugi
   "method": "github.select_pr", "params": { "pr": "o/r#3231" } }
 ```
 
+Across refreshes the web dashboard recognises a control by its `method` and `params` (by its `href` when it has no `method`). Name the item in `params` and leave out values that change on every push, such as a timestamp; otherwise the control loses the keyboard focus at each refresh.
+
 The host merges in the authoritative `session_id` (a plugin cannot spoof it) and delivers the call as a **fire-and-forget JSON-RPC notification**: no reply, no return value. The worker does its work and re-pushes its UI state, and the clicked control spins until the plugin's UI revision moves, with a 15s timeout. Actions are read-write-mode only and are not passphrase gated, so treat every method as reachable by anyone who can use the dashboard.
 
 The host also sets `params.origin`, overwriting any client value. It is session provenance, not proof of human intent:

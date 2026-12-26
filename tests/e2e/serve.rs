@@ -2483,6 +2483,46 @@ fn cli_serve_restart_replays_the_recorded_passphrase_gate() {
     assert_original_passphrase_login(&h, "e2e-cli-restart-gate");
 }
 
+/// #7909: a foreign route on :443 refuses the restart while the predecessor keeps running.
+#[test]
+#[parallel]
+fn cli_tailnet_restart_with_a_foreign_route_keeps_the_daemon_running() {
+    let mut h = TuiTestHarness::new("serve_tailnet_restart_refused");
+    h.stop_daemon_on_drop();
+    let bin = h.home_path().join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    crate::harness::write_executable(
+        &bin.join("tailscale"),
+        r#"#!/bin/sh
+route() { printf '{"TCP":{"443":{"HTTPS":true}},"Web":{"fixture.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"%s"}}}}}' "$1"; }
+case "$*" in
+  "status --json") echo '{"Self":{"DNSName":"fixture.tailnet.ts.net."}}' ;;
+  "serve status --json") cat "$AOE_TEST_SERVE_STATE" 2>/dev/null || echo '{}' ;;
+  "serve --bg "*) route "$4" > "$AOE_TEST_SERVE_STATE" ;;
+  "serve --https=443 off") echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
+esac
+"#,
+    );
+    h.add_path_dir(&bin);
+    let state = h.home_path().join("serve.json");
+    h.set_env("AOE_TEST_SERVE_STATE", &state);
+    let port = pick_free_port();
+    h.run_cli_ok(&["serve", "--tailnet", "--port", &port.to_string()]);
+    let before = daemon_pid(&h).expect("serve.pid missing");
+
+    let foreign = std::fs::read_to_string(&state)
+        .unwrap()
+        .replace(&port.to_string(), "9");
+    std::fs::write(&state, foreign).unwrap();
+
+    let restart = h.run_cli(&["serve", "--restart"]);
+    let stderr = String::from_utf8_lossy(&restart.stderr);
+    assert!(!restart.status.success(), "{stderr}");
+    assert!(stderr.contains("left untouched"), "{stderr}");
+    assert_eq!(daemon_pid(&h), Some(before));
+    assert!(wait_for_port(port, Duration::from_secs(10)));
+}
+
 /// Answer one CityHall bundle request and report its head.
 fn serve_one_bundle() -> (String, std::sync::mpsc::Receiver<String>) {
     use std::io::{Read, Write};
