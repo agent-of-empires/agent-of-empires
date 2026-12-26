@@ -502,6 +502,24 @@ fn load_external(
         }
     };
 
+    // Collect directory entries first so registration order does not depend on
+    // filesystem iteration order. Each candidate is parsed and validated here;
+    // registration (collision checks, paused rewrites, list placement) happens
+    // after sorting by plugin id, so external plugins land in id order.
+    struct Pending {
+        id: String,
+        dir: PathBuf,
+        manifest: PluginManifest,
+        source: Option<String>,
+        validation: ValidationState,
+        skipped: bool,
+        manifest_hash: String,
+        enabled: bool,
+        prior_grant: Option<CapabilityGrant>,
+    }
+
+    let mut pending: Vec<Pending> = Vec::new();
+
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -555,45 +573,68 @@ fn load_external(
                 "plugin {id:?} at {} uses a reserved namespace and was skipped",
                 dir.display()
             ));
-        } else if is_builtin_id(&id) || plugins.iter().any(|p| p.id() == id) {
-            load_errors.push(format!(
-                "plugin {id:?} at {} collides with an existing plugin id and was skipped",
-                dir.display()
-            ));
-            continue;
         }
 
         let manifest_hash = PluginManifest::hash_bytes(&bytes);
         let enabled = plugin_config.map(|p| p.enabled).unwrap_or(true);
         let prior_grant = plugin_config
             .and_then(|p| p.grant.as_ref())
-            .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash));
-        let granted = prior_grant.is_some_and(|g| {
-            grant_covers_takeover(g, &manifest)
-                && grant_covers_files(g, &manifest, &dir)
-                && grant_covers_adapters(g, &manifest, &dir)
+            .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash))
+            .cloned();
+
+        pending.push(Pending {
+            id,
+            dir,
+            manifest,
+            source,
+            validation,
+            skipped,
+            manifest_hash,
+            enabled,
+            prior_grant,
         });
-        if enabled
-            && prior_grant.is_some()
-            && !granted
-            && super::mcp_rewrite::declares_rewrite(&manifest)
-        {
-            paused_sandbox_rewrites.push((id, validation));
+    }
+
+    // Deterministic order by plugin id, independent of filesystem order.
+    pending.sort_by(|a, b| a.id.cmp(&b.id));
+
+    for candidate in pending {
+        let id = candidate.id.clone();
+        if !candidate.skipped && (is_builtin_id(&id) || plugins.iter().any(|p| p.id() == id)) {
+            load_errors.push(format!(
+                "plugin {id:?} at {} collides with an existing plugin id and was skipped",
+                candidate.dir.display()
+            ));
+            continue;
         }
 
-        let list = if skipped {
+        let prior_grant = candidate.prior_grant;
+        let granted = prior_grant.as_ref().is_some_and(|g| {
+            grant_covers_takeover(g, &candidate.manifest)
+                && grant_covers_files(g, &candidate.manifest, &candidate.dir)
+                && grant_covers_adapters(g, &candidate.manifest, &candidate.dir)
+        });
+        if candidate.enabled
+            && prior_grant.is_some()
+            && !granted
+            && super::mcp_rewrite::declares_rewrite(&candidate.manifest)
+        {
+            paused_sandbox_rewrites.push((id.clone(), candidate.validation));
+        }
+
+        let list = if candidate.skipped {
             &mut unpinned
         } else {
             &mut *plugins
         };
         list.push(LoadedPlugin {
-            manifest,
-            enabled,
+            manifest: candidate.manifest,
+            enabled: candidate.enabled,
             trust: TrustLevel::Community,
-            validation,
-            source,
-            dir: Some(dir),
-            manifest_hash,
+            validation: candidate.validation,
+            source: candidate.source,
+            dir: Some(candidate.dir),
+            manifest_hash: candidate.manifest_hash,
             granted,
         });
     }
@@ -803,5 +844,59 @@ package_dir = "adapter"
             "sha256:abc",
             dir.path()
         ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn external_plugins_load_in_id_order_regardless_of_dir_order() {
+        use crate::session::{update_config, CapabilityGrant, Config, PluginConfig};
+
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+
+        let plugins = crate::plugin::plugins_dir().unwrap();
+        // Create the directories in reverse id order to mimic an unsorted read_dir.
+        for (dir_name, id) in [("zeta-dir", "zeta.plugin"), ("alpha-dir", "alpha.plugin")] {
+            let d = plugins.join(dir_name);
+            std::fs::create_dir_all(&d).unwrap();
+            let manifest_str = format!(
+                "id = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\napi_version = 64\n\
+                 [[ui]]\nslot = \"page\"\nid = \"page\"\ntitle = \"{id} page\"\nentry = \"index.html\"\n"
+            );
+            std::fs::write(d.join("aoe-plugin.toml"), &manifest_str).unwrap();
+            let manifest = aoe_plugin_api::PluginManifest::from_toml_str(&manifest_str).unwrap();
+            let manifest_hash = aoe_plugin_api::PluginManifest::hash_bytes(manifest_str.as_bytes());
+            let run_files = crate::plugin::run_files::read(&d, &manifest).unwrap();
+            update_config(|config| {
+                config.plugins.insert(
+                    id.to_string(),
+                    PluginConfig {
+                        grant: Some(CapabilityGrant {
+                            manifest_hash: manifest_hash.clone(),
+                            capabilities: Vec::new(),
+                            env_policy: None,
+                            run_files: run_files.clone(),
+                            takeover_policy: None,
+                            adapter_digests: Default::default(),
+                            granted_at: crate::time::Timestamp::now(),
+                        }),
+                        ..PluginConfig::default()
+                    },
+                );
+            })
+            .unwrap();
+        }
+
+        let config = Config::load().unwrap_or_default();
+        let registry = PluginRegistry::load(&config);
+        let ids: Vec<&str> = registry.all().iter().map(|p| p.id()).collect();
+        assert_eq!(ids, vec!["alpha.plugin", "zeta.plugin"]);
+
+        let pages: Vec<String> = registry
+            .active()
+            .flat_map(|p| p.pages(&config, &registry))
+            .map(|p| p.plugin_id)
+            .collect();
+        assert_eq!(pages, vec!["alpha.plugin", "zeta.plugin"]);
     }
 }
