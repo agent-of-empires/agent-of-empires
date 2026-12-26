@@ -3,12 +3,15 @@
 //! The two session types have nearly identical lifecycles, so the
 //! implementation lives in [`PairedTerminal`] and the public types are thin
 //! wrappers that fix the tmux name prefix and the log-message label.
+//! [`super::home_terminal`] starts its host shells through it too.
 
 use anyhow::{bail, Result};
 
 use super::session::{launch_script_env, EphemeralEnvFile};
 use super::utils::{append_session_setup_args, is_pane_dead, sanitize_session_name};
-use super::{refresh_session_cache, CONTAINER_TERMINAL_PREFIX, TERMINAL_PREFIX};
+use super::{
+    refresh_session_cache, CONTAINER_TERMINAL_PREFIX, HOME_TERMINAL_PREFIX, TERMINAL_PREFIX,
+};
 use crate::process;
 use crate::session::environment::{login_shell_command, user_shell};
 use crate::util::truncate_id;
@@ -19,6 +22,8 @@ use crate::util::truncate_id;
 enum TerminalKind {
     Host,
     Container,
+    /// A host shell of no Session.
+    Home,
 }
 
 impl TerminalKind {
@@ -26,6 +31,7 @@ impl TerminalKind {
         match self {
             TerminalKind::Host => TERMINAL_PREFIX,
             TerminalKind::Container => CONTAINER_TERMINAL_PREFIX,
+            TerminalKind::Home => HOME_TERMINAL_PREFIX,
         }
     }
 
@@ -33,6 +39,7 @@ impl TerminalKind {
         match self {
             TerminalKind::Host => crate::tmux::SessionKind::Terminal,
             TerminalKind::Container => crate::tmux::SessionKind::ContainerTerminal,
+            TerminalKind::Home => crate::tmux::SessionKind::HomeTerminal,
         }
     }
 
@@ -40,7 +47,12 @@ impl TerminalKind {
         match self {
             TerminalKind::Host => "terminal session",
             TerminalKind::Container => "container terminal session",
+            TerminalKind::Home => "home terminal session",
         }
+    }
+
+    fn on_host(self) -> bool {
+        !matches!(self, TerminalKind::Container)
     }
 }
 
@@ -102,12 +114,24 @@ fn absolute_shell_in(shell: &str, paths: Option<&std::ffi::OsStr>) -> Option<Str
 /// Shared implementation of the paired-terminal lifecycle. Not exposed; the
 /// public [`TerminalSession`] and [`ContainerTerminalSession`] wrap one of
 /// these with a fixed [`TerminalKind`].
-struct PairedTerminal {
+pub(super) struct PairedTerminal {
     name: String,
     kind: TerminalKind,
 }
 
 impl PairedTerminal {
+    /// A home terminal shell under its own `name`, which no Session title or id derives.
+    pub(super) fn home(name: String) -> Self {
+        Self {
+            name,
+            kind: TerminalKind::Home,
+        }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
     fn generate_name(kind: TerminalKind, id: &str, title: &str, index: u32) -> String {
         let safe_title = sanitize_session_name(title);
         let base = format!("{}{}_{}", kind.prefix(), safe_title, truncate_id(id, 8));
@@ -219,7 +243,7 @@ impl PairedTerminal {
         is_pane_dead(&self.name)
     }
 
-    fn create_with_size(
+    pub(super) fn create_with_size(
         &self,
         working_dir: &str,
         command: Option<&str>,
@@ -247,7 +271,7 @@ impl PairedTerminal {
         // only then so tmux never fails `new-session` on an unusable shell. The
         // pane's SHELL env and login command prefer that resolved path but fall
         // back to the raw name so a pane still launches when it cannot resolve.
-        let host_shell = matches!(self.kind, TerminalKind::Host).then(user_shell);
+        let host_shell = self.kind.on_host().then(user_shell);
         let default_shell = host_shell.as_deref().and_then(absolute_shell);
         let shell_for_pane = default_shell.as_deref().or(host_shell.as_deref());
         let home = std::env::var("HOME").unwrap_or_default();
@@ -261,7 +285,7 @@ impl PairedTerminal {
         // The pinned pairs must stay last: a later export wins, and under
         // passthrough the inherited layer carries HOME/PATH too, which would
         // otherwise reintroduce #2608.
-        let mut env_pairs = if matches!(self.kind, TerminalKind::Host) {
+        let mut env_pairs = if self.kind.on_host() {
             crate::session::environment::inherited_host_env(profile)
         } else {
             Vec::new()
@@ -317,7 +341,7 @@ impl PairedTerminal {
         Ok(())
     }
 
-    fn kill(&self) -> Result<()> {
+    pub(super) fn kill(&self) -> Result<()> {
         if let Some(pane_pid) = self.get_pane_pid() {
             process::kill_process_tree(pane_pid);
         }

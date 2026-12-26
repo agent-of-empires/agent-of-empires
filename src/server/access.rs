@@ -500,6 +500,8 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/terminal"),
     ("DELETE", "/api/sessions/{id}/terminal"),
     ("POST", "/api/sessions/{id}/container-terminal"),
+    ("POST", "/api/home-terminal"),
+    ("DELETE", "/api/home-terminal"),
     // Files pane editor.
     ("PUT", "/api/sessions/{id}/file"),
     ("POST", "/api/sessions/{id}/files"),
@@ -1902,6 +1904,8 @@ mod tests {
         ("POST", "/api/daemon/replaced-binary", Elevation::NotElevated, "{}"),
         ("POST", "/api/daemon/restart", Elevation::Elevated, "{}"),
         ("PATCH", "/api/default-profile", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/home-terminal", Elevation::NotElevated, "{}"),
+        ("POST", "/api/home-terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/hooks/approve", Elevation::Elevated, "{}"),
         ("DELETE", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("DELETE", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
