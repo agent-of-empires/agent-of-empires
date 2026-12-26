@@ -1,0 +1,102 @@
+// Files pane project tree: drag and drop on desktop, long-press actions on a phone.
+
+import { test, expect } from "./helpers/mockedTest";
+import { mockTerminalApis } from "./helpers/terminal-mocks";
+import { openPanelsByDefault } from "./helpers/apiMocks";
+import { pickPhoneView } from "./helpers/phoneViews";
+import { iPhone13 } from "./helpers/viewports";
+
+test("dragging a file onto a folder moves it into that folder, and .git rows refuse the drop", async ({ page }) => {
+  await mockTerminalApis(page);
+  await openPanelsByDefault(page);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.addInitScript(() =>
+    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true })),
+  );
+  const listings: Record<string, { name: string; kind: string }[]> = {
+    "": [
+      { name: ".git", kind: "dir" },
+      { name: "docs", kind: "dir" },
+      { name: "src", kind: "dir" },
+      { name: "wt", kind: "dir" },
+    ],
+    src: [{ name: "a.rs", kind: "file" }],
+    // A linked worktree's `.git` is a file; dropping on it must not mean its folder.
+    wt: [{ name: ".git", kind: "file" }],
+  };
+  await page.route("**/api/sessions/*/files?*", (r) => {
+    const path = new URL(r.request().url()).searchParams.get("path") ?? "";
+    return r.fulfill({ json: { entries: listings[path] ?? [], truncated: false } });
+  });
+  const moved = new Promise<unknown>((resolve) => {
+    void page.route("**/api/sessions/*/files/move", async (r) => {
+      resolve(r.request().postDataJSON());
+      await r.fulfill({ status: 204 });
+    });
+  });
+
+  await page.goto("/session/pinch-test");
+  await page.getByTestId("pane-menu-toggle").click();
+  await page.getByTestId("pane-toggle-files").click();
+  await page.getByRole("button", { name: "src", exact: true }).click();
+  await page.getByRole("button", { name: "wt", exact: true }).click();
+  const file = page.getByRole("button", { name: "a.rs", exact: true });
+  // Not through to the folder behind the row: the first move must be the one onto docs.
+  await file.dragTo(page.locator('[data-path=".git"]'));
+  await file.dragTo(page.locator('[data-path="wt/.git"]'));
+  await file.dragTo(page.getByRole("button", { name: "docs", exact: true }));
+
+  expect(await moved).toEqual({ from: "src/a.rs", to: "docs/a.rs" });
+});
+
+test("Back from a file opened in the desktop Files sheet reopens the sheet on its row", async ({ page }) => {
+  await mockTerminalApis(page);
+  // Between the phone and inline widths the right dock is a sheet over the main area.
+  await page.setViewportSize({ width: 1000, height: 720 });
+  const listings: Record<string, { name: string; kind: string }[]> = {
+    "": [{ name: "src", kind: "dir" }],
+    src: [{ name: "a.rs", kind: "file" }],
+  };
+  await page.route("**/api/sessions/*/files?*", (r) => {
+    const path = new URL(r.request().url()).searchParams.get("path") ?? "";
+    return r.fulfill({ json: { entries: listings[path] ?? [], truncated: false } });
+  });
+  await page.route("**/api/sessions/*/file?*", (r) =>
+    r.fulfill({ json: { content: "fn main() {}\n", version: "v1", is_binary: false, truncated: false } }),
+  );
+
+  await page.goto("/session/pinch-test");
+  await page.getByTestId("pane-menu-toggle").click();
+  await page.getByTestId("pane-toggle-files").click();
+  await page.getByRole("button", { name: "src", exact: true }).click();
+  await page.getByRole("button", { name: "a.rs", exact: true }).click();
+  await expect(page.getByRole("button", { name: "a.rs", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: /Back/ }).click();
+
+  await expect(page.getByRole("button", { name: "a.rs", exact: true })).toBeFocused();
+});
+
+test.describe("phone", () => {
+  test.use(iPhone13);
+
+  // iOS fires no contextmenu on a touch hold, and Chromium's emulation fires none either.
+  test("a long-press on a row opens its actions", async ({ page }) => {
+    await mockTerminalApis(page);
+    await page.addInitScript(() =>
+      window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true })),
+    );
+    const entries = [{ name: "notes.md", kind: "file" }];
+    await page.route("**/api/sessions/*/files?*", (r) => r.fulfill({ json: { entries, truncated: false } }));
+
+    await page.goto("/session/pinch-test");
+    await pickPhoneView(page, "Files");
+    const box = (await page.getByRole("button", { name: "notes.md", exact: true }).boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    const touch = { x: box.x + 30, y: box.y + box.height / 2, id: 1 };
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [touch] });
+    await expect(page.getByRole("menuitem", { name: "Rename" })).toBeVisible();
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    // The hold must not also open the file.
+    await expect(page.getByRole("button", { name: /Back/ })).toHaveCount(0);
+  });
+});

@@ -137,8 +137,12 @@ const requestCases: RequestCase[] = [
     () => api.saveSessionFile("s1", "a.ts", "v1", "updated"),
     {
       body: { path: "a.ts", version: "v1", content: "updated" },
-      respond: new Response(null, { status: 204 }),
-      result: { ok: true, status: 204, error: undefined },
+      // The refusal's code comes from its AoE-Error-Code, not the body.
+      respond: new Response(JSON.stringify({ error: "conflict", message: "Session is archived" }), {
+        status: 409,
+        headers: { "AoE-Error-Code": "session_archived" },
+      }),
+      result: { ok: false, status: 409, code: "session_archived", error: "Session is archived" },
     },
   ],
   ["GET /api/settings", () => api.fetchSettings()],

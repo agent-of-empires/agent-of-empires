@@ -642,11 +642,19 @@ export interface SessionFileResponse {
   truncated: boolean;
   version?: string | null;
   edit_disabled_reason?: string | null;
+  /** The path in the Files tree with symlinks resolved; null outside the session root. */
+  tree_path?: string | null;
 }
 
 export async function saveSessionFile(id: string, path: string, version: string, content: string) {
-  const response = await send(`/api/sessions/${id}/file`, jsonInit("PUT", { path, version, content }));
-  return { ok: response.ok, status: response.status, error: stringField(response.payload, "message") };
+  const res = await fetch(`/api/sessions/${id}/file`, jsonInit("PUT", { path, version, content }));
+  const payload = (await res.json().catch(() => null)) as Payload | null;
+  return {
+    ok: res.ok,
+    status: res.status,
+    code: res.headers.get("AoE-Error-Code") ?? undefined,
+    error: stringField(payload, "message"),
+  };
 }
 
 /**
@@ -669,6 +677,46 @@ export function getSessionFile(
 export function sessionRawFileUrl(id: string, filePath: string): string {
   const params = new URLSearchParams({ path: filePath });
   return `/api/sessions/${id}/file/raw?${params.toString()}`;
+}
+
+export interface DirEntry {
+  name: string;
+  kind: "dir" | "file" | "symlink";
+}
+
+export interface DirListing {
+  entries: DirEntry[];
+  truncated: boolean;
+}
+
+/** One folder of the session's project tree. Paths are relative to the session root; "" is the root. */
+export function listSessionDir(id: string, path: string): Promise<DirListing | null> {
+  return fetchJson<DirListing>(`/api/sessions/${id}/files?${new URLSearchParams({ path }).toString()}`);
+}
+
+/** A project tree change; `error` carries the Daemon's refusal. */
+async function treeWrite(url: string, init: RequestInit): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const response = await send(url, init);
+    return { ok: response.ok, error: stringField(response.payload, "message") };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function createSessionEntry(id: string, path: string, kind: "file" | "dir") {
+  return treeWrite(`/api/sessions/${id}/files`, jsonInit("POST", { path, kind }));
+}
+
+export function moveSessionEntry(id: string, from: string, to: string) {
+  return treeWrite(`/api/sessions/${id}/files/move`, jsonInit("POST", { from, to }));
+}
+
+/** `kind` is the entry the user confirmed; the Daemon keeps a replacement of another kind. */
+export function deleteSessionEntry(id: string, path: string, kind: DirEntry["kind"]) {
+  return treeWrite(`/api/sessions/${id}/files?${new URLSearchParams({ path, kind }).toString()}`, {
+    method: "DELETE",
+  });
 }
 
 // --- Settings ---

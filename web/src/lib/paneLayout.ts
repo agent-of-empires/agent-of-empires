@@ -1,6 +1,5 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
-import { confirmFileEditPanes } from "./fileEditGuard";
 import { useLatestRef } from "../hooks/useLatestRef";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 import {
@@ -112,18 +111,6 @@ export function renderedGroups(
       return { group, tabs, active };
     })
     .filter((g) => g.tabs.length > 0);
-}
-
-/** Tabs shown before a change that are hidden or remounted after it: Dock instances are keyed by dock and group. */
-function leftTabs(before: DockLayout, after: DockLayout, tabAvailable: (id: TabId) => boolean): TabId[] {
-  const shown = (layout: DockLayout) =>
-    DOCKS.flatMap((dock) =>
-      isDockCollapsed(layout, dock)
-        ? []
-        : renderedGroups(layout, dock, tabAvailable).map((g) => ({ id: g.active, at: `${dock}:${g.group}` })),
-    );
-  const next = new Set(shown(after).map(({ id, at }) => `${at}:${id}`));
-  return shown(before).flatMap(({ id, at }) => (id && !next.has(`${at}:${id}`) ? [id] : []));
 }
 
 function clone(layout: DockLayout): DockLayout {
@@ -606,7 +593,6 @@ export function usePaneLayout(
   outsideRepository: boolean | null,
   prefs: SeedPrefs,
   autoPlugins: readonly AutoPane[],
-  tabAvailable: (id: TabId) => boolean = () => true,
 ): PaneLayoutApi {
   const store = useSyncExternalStore(subscribe, readStore);
   const seedDiff = prefs.diff && outsideRepository === false;
@@ -622,7 +608,6 @@ export function usePaneLayout(
   );
   const layout = useMemo(() => derive(store), [store, derive]);
 
-  const shownRef = useLatestRef({ layout, tabAvailable });
   const deriveRef = useLatestRef(derive);
   const mutate = useCallback(
     (fn: (l: DockLayout) => DockLayout, derive = deriveRef.current) => {
@@ -643,65 +628,51 @@ export function usePaneLayout(
     [sessionId, deriveRef],
   );
 
-  const confirmLeaving = useCallback(
-    (fn: (l: DockLayout) => DockLayout) => {
-      const { layout: current, tabAvailable: available } = shownRef.current;
-      return confirmFileEditPanes(leftTabs(current, fn(current), available));
-    },
-    [shownRef],
-  );
-  const guardedMutate = useCallback(
-    (fn: (l: DockLayout) => DockLayout) => {
-      if (confirmLeaving(fn)) mutate(fn);
-    },
-    [mutate, confirmLeaving],
-  );
   const openTab = useCallback(
-    (tabId: TabId, dock: DockLocation) => guardedMutate((l) => openOrRevealTab(l, tabId, dock)),
-    [guardedMutate],
+    (tabId: TabId, dock: DockLocation) => mutate((l) => openOrRevealTab(l, tabId, dock)),
+    [mutate],
   );
   const addTerminalCb = useCallback(
     (dock: DockLocation, minIndex?: number) => {
-      if (sessionId) guardedMutate((l) => revealDock(addTerminal(l, dock, sessionId, minIndex).layout, dock));
+      if (sessionId) mutate((l) => revealDock(addTerminal(l, dock, sessionId, minIndex).layout, dock));
     },
-    [guardedMutate, sessionId],
+    [mutate, sessionId],
   );
   const closeTab = useCallback(
     (tabId: TabId, before?: () => Promise<boolean>) => {
       const close = (l: DockLayout) => removeTab(l, tabId);
-      if (!before) return guardedMutate(close);
-      if (!confirmLeaving(close)) return;
+      if (!before) return mutate(close);
       // A switch during the kill must not derive another Session's defaults into this one.
       const derive = deriveRef.current;
       void before().then((ok) => {
         if (ok) mutate(close, derive);
       });
     },
-    [mutate, guardedMutate, confirmLeaving, deriveRef],
+    [mutate, deriveRef],
   );
   const activateTab = useCallback(
-    (dock: DockLocation, tabId: TabId) => guardedMutate((l) => activateOrRevealTab(l, dock, tabId)),
-    [guardedMutate],
+    (dock: DockLocation, tabId: TabId) => mutate((l) => activateOrRevealTab(l, dock, tabId)),
+    [mutate],
   );
   const moveTabCb = useCallback(
     (tabId: TabId, toDock: DockLocation) =>
-      guardedMutate((l) => {
+      mutate((l) => {
         const next = moveTab(l, tabId, toDock);
         return dockOf(next, tabId) === toDock ? revealDock(next, toDock) : next;
       }),
-    [guardedMutate],
+    [mutate],
   );
   const placeTabCb = useCallback(
     (tabId: TabId, target: PlaceTarget) =>
-      guardedMutate((l) => {
+      mutate((l) => {
         const next = placeTab(l, tabId, target);
         return dockOf(next, tabId) === target.dock ? revealDock(next, target.dock) : next;
       }),
-    [guardedMutate],
+    [mutate],
   );
   const toggleKind = useCallback(
     (kind: "diff" | "terminal" | "agents" | "files", defaultDock: DockLocation) =>
-      guardedMutate((l) => {
+      mutate((l) => {
         // Single-instance panes toggle their tab; terminals toggle this Session's, leaving other Sessions' tabs.
         if (kind === "diff" || kind === "agents" || kind === "files") {
           const at = findTab(l, kind);
@@ -715,20 +686,20 @@ export function usePaneLayout(
         const first = terminals[0]!;
         return activateOrRevealTab(l, first.dock, first.id);
       }),
-    [guardedMutate, sessionId],
+    [mutate, sessionId],
   );
   const togglePlugin = useCallback(
     (id: TabId, defaultDock: DockLocation) =>
-      guardedMutate((l) => {
+      mutate((l) => {
         const at = findTab(l, id);
         if (at) return isDockCollapsed(l, at.dock) ? openOrRevealTab(l, id, defaultDock) : removeTab(l, id);
         return openOrRevealTab(l, id, defaultDock);
       }),
-    [guardedMutate],
+    [mutate],
   );
   const setDockCollapsedCb = useCallback(
-    (dock: DockLocation, collapsed: boolean) => guardedMutate((l) => setDockCollapsed(l, dock, collapsed)),
-    [guardedMutate],
+    (dock: DockLocation, collapsed: boolean) => mutate((l) => setDockCollapsed(l, dock, collapsed)),
+    [mutate],
   );
 
   return {

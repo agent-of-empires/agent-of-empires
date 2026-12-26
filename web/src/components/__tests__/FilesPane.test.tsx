@@ -1,58 +1,394 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { FilesPane } from "../FilesPane";
 import * as api from "../../lib/api";
+import { toastBus, type ToastApi } from "../../lib/toastBus";
+import { fileDraftKey, getFileDraft, setFileDraft } from "../../lib/fileEditGuard";
 
-const filesMock = vi.hoisted(() => ({
-  files: ["docs/plan.md", "src/main.rs", "notes.md"],
-  loading: false,
-  error: false,
-  reload: vi.fn(),
-}));
-
-vi.mock("../acp/useFilesIndex", () => ({
-  useFilesIndex: () => filesMock,
-  fuzzyFilter: <T,>(items: T[]) => items,
-}));
-
-vi.mock("../../hooks/useShikiTheme", () => ({
-  useShikiTheme: () => ({ theme: "github-dark", appearance: "dark" }),
-}));
-vi.mock("../../lib/snippetHighlighter", () => ({
-  peekHighlight: () => undefined,
-  highlightSnippet: vi.fn().mockResolvedValue(null),
-}));
+const listing = (entries: api.DirEntry[]): api.DirListing => ({ entries, truncated: false });
+/** The project index the filter searches for folders not opened yet; a test may change it, as the agent would. */
+let indexed: string[] = [];
+const indexResponse = () => new Response(JSON.stringify({ files: indexed }));
+/** An unsaved edit of `path`, as the editor leaves it, open or not; `treePath` is the file it resolved to. */
+const draft = (session: string, path: string, treePath: string | null = path) => {
+  const key = fileDraftKey(session, path);
+  setFileDraft(key, {
+    original: { content: "", version: "v1", is_binary: false, truncated: false, tree_path: treePath },
+    text: "unsaved",
+    pendingSave: null,
+  });
+  return key;
+};
 
 beforeEach(() => {
   window.localStorage.clear();
+  vi.spyOn(api, "listSessionDir").mockImplementation(async (_id, path) =>
+    path === ""
+      ? listing([
+          { name: "src", kind: "dir" },
+          { name: ".env", kind: "file" },
+        ])
+      : listing([{ name: "main.rs", kind: "file" }]),
+  );
+  indexed = ["docs/guide.md", "src/new.rs"];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async () => indexResponse());
 });
 afterEach(() => {
   vi.restoreAllMocks();
+  toastBus.handler = null;
 });
 
+const editingOn = () => window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true }));
+
+// Each case uses its own session: expanded folders are remembered per session for the page load.
 describe("FilesPane", () => {
-  // Preload the lazy markdown view so the first case does not race a cold import against waitFor's timeout.
-  beforeAll(() => import("../diff/MarkdownFileView"));
+  it("loads folders as they expand and opens files in the main area", async () => {
+    const onOpenFile = vi.fn();
+    render(<FilesPane sessionId="s1" onOpenFile={onOpenFile} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    fireEvent.click(await screen.findByRole("button", { name: "main.rs" }));
 
-  it("opens a file in the viewer and returns focus to its row on close", async () => {
-    vi.spyOn(api, "getSessionFile").mockResolvedValue({
-      content: "# Plan",
-      is_binary: false,
-      truncated: false,
-    });
-    const { container } = render(<FilesPane sessionId="s1" />);
-    fireEvent.click(screen.getByRole("button", { name: "docs/plan.md" }));
-    await waitFor(() => {
-      expect(container.querySelector("h1")?.textContent).toBe("Plan");
-    });
-    expect(api.getSessionFile).toHaveBeenCalledWith("s1", "docs/plan.md", { editing: false });
+    expect(api.listSessionDir).toHaveBeenCalledWith("s1", "src");
+    expect(onOpenFile).toHaveBeenCalledWith("src/main.rs");
 
-    fireEvent.click(screen.getByRole("button", { name: "Back to files" }));
-    // The row the user opened regains focus, not the top of the pane.
-    await waitFor(() => {
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "docs/plan.md" }));
+    // The filter also finds files in folders not opened yet, and, once Refresh reloads the index, ones added to a
+    // folder opened and closed before.
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
+    expect(await screen.findByRole("button", { name: "docs/guide.md" })).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "new" } });
+    expect(await screen.findByRole("button", { name: "src/new.rs" })).toBeTruthy();
+  });
+
+  it("offers changes only with editing on, and renames through the Daemon", async () => {
+    const { unmount } = render(<FilesPane sessionId="s2" onOpenFile={vi.fn()} />);
+    fireEvent.contextMenu(await screen.findByRole("button", { name: ".env" }));
+    expect(screen.queryByRole("menuitem", { name: "Rename" })).toBeNull();
+    unmount();
+
+    editingOn();
+    const move = vi.spyOn(api, "moveSessionEntry").mockResolvedValue({ ok: true });
+    const onEntryMoved = vi.fn();
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    vi.mocked(api.listSessionDir).mockImplementation(async (id, path) => {
+      const shown = await base(id, path);
+      return path === "" ? listing([...shown!.entries, { name: "notes ", kind: "file" }]) : shown;
     });
+    render(<FilesPane sessionId="s2" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
+    fireEvent.contextMenu(await screen.findByRole("button", { name: ".env" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    const input = screen.getByRole("textbox", { name: "New name" });
+    fireEvent.change(input, { target: { value: ".env.local" } });
+    // Enter that confirms an IME candidate is not the user submitting the name.
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(move).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", ".env.local"));
+    expect(move).toHaveBeenCalledWith("s2", ".env", ".env.local");
+    // A leading "/" names the project root too.
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    fireEvent.keyDown(await screen.findByRole("button", { name: "main.rs" }), { key: "F2" });
+    fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "/main.rs" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    await waitFor(() => expect(move).toHaveBeenCalledWith("s2", "src/main.rs", "main.rs"));
+
+    // A name left as it was is no rename, even one the trimming would change.
+    fireEvent.keyDown(screen.getByRole("button", { name: "notes" }), { key: "F2" });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    expect(move).toHaveBeenCalledTimes(2);
+
+    // A trailing "/" is a slip, not a path from the root.
+    fireEvent.keyDown(screen.getByRole("button", { name: "main.rs" }), { key: "F2" });
+    fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "lib.rs/" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    await waitFor(() => expect(move).toHaveBeenCalledWith("s2", "src/main.rs", "src/lib.rs"));
+  });
+
+  it("asks again for edits typed while a move is in flight, and keeps them when declined", async () => {
+    editingOn();
+    const move = vi.spyOn(api, "moveSessionEntry");
+    const onEntryMoved = vi.fn();
+    render(<FilesPane sessionId="s13" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
+    // Consent covers the text confirmed, not what is typed while the move is in flight: declining keeps that.
+    let settle!: (result: { ok: boolean }) => void;
+    move.mockReturnValueOnce(new Promise((r) => (settle = r)));
+    vi.spyOn(window, "confirm").mockReturnValueOnce(true).mockReturnValueOnce(false);
+    const key = draft("s13", ".env");
+    fireEvent.keyDown(await screen.findByRole("button", { name: ".env" }), { key: "F2" });
+    fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "moved" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    setFileDraft(key, { ...getFileDraft(key)!, text: "typed meanwhile" });
+    settle({ ok: true });
+    await waitFor(() => expect(window.confirm).toHaveBeenCalledTimes(2));
+    expect(getFileDraft(key)?.text).toBe("typed meanwhile");
+    expect(onEntryMoved).not.toHaveBeenCalled();
+    setFileDraft(key, null);
+  });
+
+  it("creates in the folder a typed path names, and asks before a change loses unsaved edits", async () => {
+    editingOn();
+    const create = vi.spyOn(api, "createSessionEntry").mockResolvedValue({ ok: true });
+    const move = vi.spyOn(api, "moveSessionEntry").mockResolvedValue({ ok: true });
+    const del = vi.spyOn(api, "deleteSessionEntry").mockResolvedValue({ ok: true });
+    const onOpenFile = vi.fn();
+    const onEntryDeleted = vi.fn();
+    render(<FilesPane sessionId="s4" onOpenFile={onOpenFile} onEntryDeleted={onEntryDeleted} />);
+    fireEvent.click(await screen.findByRole("button", { name: "New file" }));
+    const input = screen.getByRole("textbox", { name: "File name" });
+    fireEvent.change(input, { target: { value: "src//lib.rs" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onOpenFile).toHaveBeenCalledWith("src/lib.rs"));
+    expect(create).toHaveBeenCalledWith("s4", "src/lib.rs", "file");
+    // The new file's own folder reloads, not the one the input sat in.
+    expect(api.listSessionDir).toHaveBeenCalledWith("s4", "src");
+
+    const key = draft("s4", ".env");
+    vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.keyDown(screen.getByRole("button", { name: ".env" }), { key: "F2" });
+    const rename = screen.getByRole("textbox", { name: "New name" });
+    fireEvent.change(rename, { target: { value: ".env.local" } });
+    fireEvent.keyDown(rename, { key: "Enter" });
+    expect(window.confirm).toHaveBeenCalledOnce();
+    expect(move).not.toHaveBeenCalled();
+    expect(getFileDraft(key)).toBeDefined();
+
+    // The delete dialog says the edits go too, and they go only once the Daemon deleted the file.
+    // Cmd+Backspace too, since a Mac laptop's delete key sends Backspace.
+    // Drafts opened under another spelling or through a symlinked folder are the same file.
+    const aliases = [draft("s4", ".//.env", null), draft("s4", "link/env", ".env")];
+    const outside = draft("s4", "/.env/notes.md", "docs/notes.md");
+    fireEvent.keyDown(screen.getByRole("button", { name: ".env" }), { key: "Backspace", metaKey: true });
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/Unsaved changes to its files are discarded too/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(onEntryDeleted).toHaveBeenCalledWith(".env"));
+    expect(del).toHaveBeenCalledWith("s4", ".env", "file");
+    for (const k of [key, ...aliases]) expect(getFileDraft(k)).toBeUndefined();
+    // An absolute path's first folder is not the tree's entry of that name.
+    expect(getFileDraft(outside)).toBeDefined();
+    setFileDraft(outside, null);
+  });
+
+  it("drops an index match that a folder listed after the index no longer has", async () => {
+    indexed = ["src/old.rs", "src/gone/old.rs", "docs/guide.md"];
+    render(<FilesPane sessionId="s15" onOpenFile={vi.fn()} />);
+    const filter = await screen.findByRole("textbox", { name: "Filter files" });
+    fireEvent.change(filter, { target: { value: "old" } });
+    // Before `src` is listed, only the index knows it.
+    await screen.findByRole("button", { name: "src/old.rs" });
+
+    // The agent deleted them since: the newer listing of `src` answers for it and for the `gone` it lacks.
+    fireEvent.change(filter, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    await screen.findByRole("button", { name: "main.rs" });
+    fireEvent.change(filter, { target: { value: "old" } });
+    expect(screen.getByText("No matching files")).toBeTruthy();
+  });
+
+  it("never changes a file found only through the project index", async () => {
+    editingOn();
+    render(<FilesPane sessionId="s14" onOpenFile={vi.fn()} />);
+    await screen.findByRole("button", { name: ".env" });
+    // The index may carry a lossy name, so a file found only through it is never changed.
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
+    const found = await screen.findByRole("button", { name: "docs/guide.md" });
+    fireEvent.keyDown(found, { key: "Delete" });
+    fireEvent.contextMenu(found);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Delete" })).toBeNull();
+  });
+
+  it("drops a listing that arrives after its folder was deleted", async () => {
+    editingOn();
+    vi.spyOn(api, "deleteSessionEntry").mockResolvedValue({ ok: true });
+    const onEntryDeleted = vi.fn();
+    render(<FilesPane sessionId="s8" onOpenFile={vi.fn()} onEntryDeleted={onEntryDeleted} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    await screen.findByRole("button", { name: "main.rs" });
+
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    let late!: (listing: api.DirListing) => void;
+    vi.mocked(api.listSessionDir).mockImplementation((id, path) =>
+      path === "src" ? new Promise((r) => (late = r)) : base(id, path),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "src" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(onEntryDeleted).toHaveBeenCalledWith("src"));
+
+    await act(async () => late(listing([{ name: "ghost.rs", kind: "file" }])));
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "ghost" } });
+    expect(screen.getByText("No matching files")).toBeTruthy();
+  });
+
+  it("updates the tree mounted when a change lands, not the one that started it", async () => {
+    editingOn();
+    let settle!: (result: { ok: boolean }) => void;
+    vi.spyOn(api, "deleteSessionEntry").mockReturnValue(new Promise((r) => (settle = r)));
+    const { unmount } = render(<FilesPane sessionId="s16" onOpenFile={vi.fn()} />);
+    fireEvent.keyDown(await screen.findByRole("button", { name: ".env" }), { key: "Delete" });
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+
+    // The sheet closes and reopens while the Daemon works; the new tree lists the file before it goes.
+    unmount();
+    render(<FilesPane sessionId="s16" onOpenFile={vi.fn()} />);
+    await screen.findByRole("button", { name: ".env" });
+    vi.mocked(api.listSessionDir).mockResolvedValue(listing([{ name: "src", kind: "dir" }]));
+    await act(async () => settle({ ok: true }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: ".env" })).toBeNull());
+  });
+
+  it("drops a listing still loading for a folder a refresh closed", async () => {
+    render(<FilesPane sessionId="s10" onOpenFile={vi.fn()} />);
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    let late!: (listing: api.DirListing) => void;
+    vi.mocked(api.listSessionDir).mockImplementation((id, path) =>
+      path === "src" ? new Promise((r) => (late = r)) : base(id, path),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+    await act(async () => late(listing([{ name: "ghost.rs", kind: "file" }])));
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "ghost" } });
+    expect(screen.getByText("No matching files")).toBeTruthy();
+  });
+
+  it("drops a closed subfolder's cached files once its parent lists it gone", async () => {
+    const tree: Record<string, api.DirEntry[]> = {
+      "": [{ name: "src", kind: "dir" }],
+      src: [{ name: "lib", kind: "dir" }],
+      "src/lib": [{ name: "x.ts", kind: "file" }],
+    };
+    vi.mocked(api.listSessionDir).mockImplementation(async (_id, path) => listing(tree[path] ?? []));
+    render(<FilesPane sessionId="s17" onOpenFile={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    fireEvent.click(await screen.findByRole("button", { name: "lib" }));
+    await screen.findByRole("button", { name: "x.ts" });
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+
+    // The agent moves `src/lib` away; reopening `src` lists it without `lib`.
+    tree.src = [];
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "lib" })).toBeNull());
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "x.ts" } });
+    expect(await screen.findByText("No matching files")).toBeTruthy();
+
+    // Recreated later, it comes back closed rather than open on a listing nobody requests.
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "" } });
+    tree.src = [{ name: "lib", kind: "dir" }];
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    expect((await screen.findByRole("button", { name: "lib" })).getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("focuses the row App names once it is listed, or the filter when it is gone", async () => {
+    const onFocused = vi.fn();
+    const { rerender } = render(
+      <FilesPane sessionId="s9" onOpenFile={vi.fn()} focusPath=".env" onFocused={onFocused} />,
+    );
+    const row = await screen.findByRole("button", { name: ".env" });
+    await waitFor(() => expect(document.activeElement).toBe(row));
+    expect(onFocused).toHaveBeenCalledOnce();
+
+    row.blur();
+    rerender(<FilesPane sessionId="s9" onOpenFile={vi.fn()} focusPath="gone.txt" onFocused={onFocused} />);
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Filter files" }));
+  });
+
+  it("waits for every open folder above the row, not only its parent", async () => {
+    const tree: Record<string, api.DirEntry[]> = {
+      "": [{ name: "src", kind: "dir" }],
+      src: [{ name: "lib", kind: "dir" }],
+      "src/lib": [{ name: "x.ts", kind: "file" }],
+    };
+    vi.mocked(api.listSessionDir).mockImplementation(async (_id, path) => listing(tree[path] ?? []));
+    const { unmount } = render(<FilesPane sessionId="s11" onOpenFile={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    fireEvent.click(await screen.findByRole("button", { name: "lib" }));
+    await screen.findByRole("button", { name: "x.ts" });
+    unmount();
+
+    // Remounted, as a reopened sheet is: the root lists first while `src` is still on its way.
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    let src!: () => void;
+    vi.mocked(api.listSessionDir).mockImplementation((id, path) =>
+      path === "src" ? new Promise((r) => (src = () => r(base(id, path) as never))) : base(id, path),
+    );
+    render(<FilesPane sessionId="s11" onOpenFile={vi.fn()} focusPath="src/lib/x.ts" />);
+    await screen.findByRole("button", { name: "src" });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => src());
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "x.ts" })));
+  });
+
+  it("moves only an entry this page started dragging, whatever a drop's payload names", async () => {
+    editingOn();
+    const move = vi.spyOn(api, "moveSessionEntry").mockResolvedValue({ ok: true });
+    render(<FilesPane sessionId="s12" onOpenFile={vi.fn()} />);
+    const folder = await screen.findByRole("button", { name: "src" });
+    // Another page can set the tree's drag type and name any entry of this Session.
+    const forged = { types: ["application/x-aoe-project-path"], getData: () => '{"sessionId":"s12","path":".env"}' };
+    fireEvent.dragOver(folder, { dataTransfer: forged });
+    fireEvent.drop(folder, { dataTransfer: forged });
+    expect(move).not.toHaveBeenCalled();
+
+    const own = { types: forged.types, getData: () => ".env", setData: vi.fn(), effectAllowed: "" };
+    fireEvent.dragStart(screen.getByRole("button", { name: ".env" }), { dataTransfer: own });
+    fireEvent.drop(folder, { dataTransfer: own });
+    await waitFor(() => expect(move).toHaveBeenCalledWith("s12", ".env", "src/.env"));
+  });
+
+  it("shows the Daemon's refusal and keeps the unsaved edits", async () => {
+    editingOn();
+    const error = vi.fn();
+    toastBus.handler = { error } as unknown as ToastApi;
+    vi.mocked(globalThis.fetch).mockImplementation(async (url) =>
+      String(url).endsWith("/acp/files")
+        ? indexResponse()
+        : new Response(JSON.stringify({ message: "Cannot change a .git folder" }), { status: 403 }),
+    );
+    const key = draft("s5", ".env");
+    render(<FilesPane sessionId="s5" onOpenFile={vi.fn()} />);
+    fireEvent.contextMenu(await screen.findByRole("button", { name: ".env" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(error).toHaveBeenCalledWith("Couldn't delete .env: Cannot change a .git folder"));
+    expect(getFileDraft(key)).toBeDefined();
+    setFileDraft(key, null);
+  });
+
+  it("marks a folder that failed to load, retries it, and says when it is capped", async () => {
+    vi.mocked(api.listSessionDir).mockImplementation(async (_id, path) =>
+      path === "" ? listing([{ name: "src", kind: "dir" }]) : null,
+    );
+    render(<FilesPane sessionId="s7" onOpenFile={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    expect(await screen.findByText("Could not load this folder")).toBeTruthy();
+
+    vi.mocked(api.listSessionDir).mockResolvedValue({ entries: [{ name: "a.rs", kind: "file" }], truncated: true });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Showing the first 5,000 entries")).toBeTruthy();
+  });
+
+  it("distinguishes a failed fetch from an empty project, and retries", async () => {
+    vi.mocked(api.listSessionDir).mockResolvedValueOnce(null).mockResolvedValueOnce(listing([]));
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(null, { status: 500 }));
+    render(<FilesPane sessionId="s3" onOpenFile={vi.fn()} />);
+
+    // Must not read as "this session has no files".
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("No files in this session")).toBeTruthy();
+
+    // Nor a failed project index as no match in the folders not opened yet.
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
+    expect(screen.getByText("Could not search unopened folders")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "docs/guide.md" })).toBeTruthy();
   });
 });

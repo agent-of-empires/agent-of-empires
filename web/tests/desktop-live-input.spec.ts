@@ -24,6 +24,8 @@ async function openSessionWhileStarting(page: Page) {
 test.describe("Desktop live terminal input", () => {
   test.use({ viewport: { width: 1280, height: 800 }, hasTouch: false });
 
+  // The opened file covers the Agent terminal, so this case cannot reach the #7888 focus latch race;
+  // terminalFocus.test.ts covers the latch.
   test("late session startup leaves typed text in the file editor, not in the terminal", async ({ page }) => {
     const handle = await mockTerminalApis(page);
     await page.route("**/api/app-state/web-ui-state", (route) =>
@@ -33,6 +35,9 @@ test.describe("Desktop live terminal input", () => {
     );
     await page.route("**/api/sessions/pinch-test/acp/files", (route) =>
       route.fulfill({ json: { files: ["notes.txt"] } }),
+    );
+    await page.route("**/api/sessions/pinch-test/files?*", (route) =>
+      route.fulfill({ json: { entries: [{ name: "notes.txt", kind: "file" }], truncated: false } }),
     );
     await page.route("**/api/sessions/pinch-test/file?*", (route) =>
       route.fulfill({ json: { content: "", version: "v1", is_binary: false, truncated: false } }),
@@ -45,7 +50,8 @@ test.describe("Desktop live terminal input", () => {
     const editor = page.getByRole("textbox", { name: "Edit notes.txt" });
     await expect(editor).toBeFocused();
     release();
-    await handle.waitForLiveReady();
+    // The file covers the main area, so the hidden terminal attaches without a size to report.
+    await expect(page.locator("[data-live-content]").first()).toContainText("$ ready");
 
     await page.keyboard.type("keep this edit");
     await expect.soft(editor).toHaveValue("keep this edit");

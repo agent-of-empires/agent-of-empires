@@ -82,6 +82,34 @@ describe("FileContentViewer", () => {
     expect(save).toHaveBeenCalledWith("s1", "/repo/a.ts", "v1", "parked draft");
   });
 
+  it("keeps a draft on screen read-only when the Session turns read-only, and opens no new editor", async () => {
+    vi.spyOn(api, "getSessionFile").mockResolvedValue({
+      content: "a",
+      version: "v1",
+      is_binary: false,
+      truncated: false,
+    });
+    const settings = renderHook(() => useWebSettings());
+    act(() => settings.result.current.update({ fileEditing: true }));
+    const { rerender } = render(<FileContentViewer sessionId="s1" filePath="/repo/a.ts" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit", exact: true }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "typed before archiving" } });
+
+    // Archived meanwhile: the text stays on screen, read-only, to copy or save once restored.
+    rerender(<FileContentViewer sessionId="s1" filePath="/repo/a.ts" readOnly="Archived" />);
+    const shown = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect([shown().value, shown().readOnly]).toEqual(["typed before archiving", true]);
+    expect(screen.getByRole("button", { name: "Save", exact: true }).hasAttribute("disabled")).toBe(true);
+    // A viewer mounted later on the parked draft shows it the same way.
+    cleanup();
+    const { rerender: again } = render(<FileContentViewer sessionId="s1" filePath="/repo/a.ts" readOnly="Archived" />);
+    expect([shown().value, shown().readOnly]).toEqual(["typed before archiving", true]);
+
+    setFileDraft(fileDraftKey("s1", "/repo/a.ts"), null);
+    again(<FileContentViewer sessionId="s1" filePath="/repo/b.ts" readOnly="Archived" />);
+    expect((await screen.findByRole("button", { name: "Edit", exact: true })).hasAttribute("disabled")).toBe(true);
+  });
+
   it("uses a late parked draft's opened version instead of the viewer's newer snapshot", async () => {
     const original = { content: "original", version: "v1", is_binary: false, truncated: false };
     vi.spyOn(api, "getSessionFile").mockResolvedValue({ ...original, content: "new disk content", version: "v2" });

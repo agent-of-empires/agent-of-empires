@@ -26,16 +26,25 @@ export function fuzzyFilter<T extends { label: string; description?: string }>(
 /** The session's workspace file list, fetched once per session. */
 export function useFilesIndex(sessionId: string): {
   files: string[];
+  /** The Daemon listed only the first files. */
+  truncated: boolean;
+  /** When the last list arrived. */
+  at: number;
   loading: boolean;
   /** The last fetch failed, as opposed to an empty list. */
   error: boolean;
   reload: () => void;
 } {
   const [files, setFiles] = useState<string[]>([]);
+  const [truncated, setTruncated] = useState(false);
+  const [at, setAt] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const reload = useCallback(() => setAttempt((n) => n + 1), []);
+  const reload = useCallback(() => {
+    setAttempt((n) => n + 1);
+    setLoading(true);
+  }, []);
   const [trackedSessionId, setTrackedSessionId] = useState(sessionId);
   if (sessionId !== trackedSessionId) {
     setTrackedSessionId(sessionId);
@@ -48,14 +57,17 @@ export function useFilesIndex(sessionId: string): {
         if (!r.ok) throw new Error(`files list failed: ${r.status}`);
         return r.json();
       })
-      .then((data: { files?: string[] }) => {
+      .then((data: { files?: string[]; truncated?: boolean }) => {
         if (cancelled) return;
         setFiles(data.files ?? []);
+        setTruncated(!!data.truncated);
+        setAt(Date.now());
         setError(false);
       })
       .catch(() => {
         if (cancelled) return;
         setFiles([]);
+        setTruncated(false);
         setError(true);
       })
       .finally(() => {
@@ -65,5 +77,8 @@ export function useFilesIndex(sessionId: string): {
       cancelled = true;
     };
   }, [sessionId, attempt]);
-  return useMemo(() => ({ files, loading, error, reload }), [files, loading, error, reload]);
+  return useMemo(
+    () => ({ files, truncated, at, loading, error, reload }),
+    [files, truncated, at, loading, error, reload],
+  );
 }

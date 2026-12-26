@@ -28,7 +28,7 @@ import {
 } from "lucide-react";
 import {
   confirmFileEditNavigation,
-  confirmFileEditPanes,
+  confirmOpenFileEdits,
   confirmFileEditRemoval,
   isFileEditorOpen,
   rememberFileEditLocation,
@@ -327,7 +327,9 @@ import { visibleToFullIndex, type DropTarget } from "./components/paneDnd";
 import type { AgentFocus } from "./components/acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./components/acp/startupWait";
 import { DiffPane } from "./components/DiffPane";
-import { FilesPane } from "./components/FilesPane";
+import { FilesPane, type FileTreeProps } from "./components/FilesPane";
+import { isWithin } from "./lib/treePath";
+import { movedSelection, reopenedSelection, repoFolder, treePathOf } from "./components/files/treeSelection";
 import { FileContentViewer } from "./components/diff/FileContentViewer";
 import { MainViewTabs } from "./components/MainViewTabs";
 import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/OverflowMenu";
@@ -836,15 +838,18 @@ function AppContent({
      *  file may have no diff against the base (full-file fallback, #1810), so
      *  it must not be auto-cleared for being absent from the diff list. */
     cited?: boolean;
-    /** An absolute path OUTSIDE the session's repo roots that the agent
-     *  touched this session (a cited `/tmp/plan.md`, `~/.claude/x.md`). Read
-     *  via the provenance-confined `/file` endpoint and rendered by
-     *  FileContentViewer instead of the git-diff viewer. See #3088. */
+    /** Read via the provenance-confined `/file` endpoint and rendered by
+     *  FileContentViewer instead of the git-diff viewer: a Files tree path, or
+     *  an absolute path outside the repo roots the agent touched (#3088). */
     external?: boolean;
+    /** Opened from the Files tree; a phone shows it over Files, not Diff. */
+    fromTree?: boolean;
   } | null>(null);
   const selectedFilePath = selectedFile?.path ?? null;
   // The open file the user stepped back from to the Agent tab; picking another file shows that one.
   const [agentTabFor, setAgentTabFor] = useState<typeof selectedFile>(null);
+  // The tree row of the file Back closed: it takes focus once the tree shows it, a reopened sheet included.
+  const [treeFocusPath, setTreeFocusPath] = useState<string | null>(null);
   const fileShown = selectedFile !== null && agentTabFor !== selectedFile;
   const selectedFileExternal = selectedFile?.external ?? false;
   const selectedRepoName = selectedFile?.repoName;
@@ -891,7 +896,7 @@ function AppContent({
     toggleKind,
     togglePlugin,
     setDockCollapsed,
-  } = usePaneLayout(activeSessionId, activeOutsideRepository, panelDefaults, autoPlugins, tabAvailable);
+  } = usePaneLayout(activeSessionId, activeOutsideRepository, panelDefaults, autoPlugins);
 
   // One-shot lookup from plugin id to its manifest identity (icon name +
   // icon_asset URL), so a pane gets a real identity glyph, up to the plugin's
@@ -1274,6 +1279,7 @@ function AppContent({
     setMobileShell(null);
     setRightMaximized(false);
     setSelectedFile(null);
+    setTreeFocusPath(null);
   }
 
   // Inline derivation for diffFiles validation: clear a stale diff-list
@@ -2114,7 +2120,7 @@ function AppContent({
 
   const handlePickView = useCallback(
     (view: RightPanelView) => {
-      if (view !== rightPanelView && !confirmFileEditPanes([null])) return;
+      if (view !== rightPanelView && !confirmOpenFileEdits()) return;
       if (view === "files") reportFeatureUse("files_pane");
       if (view === "agents") reportFeatureUse("agents_pane");
       transitionKeyboardProxy(activeSessionId, view, surface);
@@ -2132,16 +2138,118 @@ function AppContent({
     else handlePickView(rightPanelView === "diff" ? "agent" : "diff");
   }, [isMdUp, toggleKind, handlePickView, rightPanelView]);
 
-  const handleSelectFile = useCallback(
-    (path: string, repoName?: string, line?: number) => {
-      if (!confirmFileEditPanes([null])) return;
-      setSelectedFile({ path, repoName, line });
-      // The file opens in the main area: a sheet over it closes and a maximized dock makes room.
-      setRightMaximized(false);
-      if (rightDockSheet) setDockCollapsed("right", true);
+  // The file shows in the main area: a sheet over it closes and a maximized dock makes room.
+  const revealMain = useCallback(() => {
+    setRightMaximized(false);
+    if (rightDockSheet) setDockCollapsed("right", true);
+  }, [rightDockSheet, setDockCollapsed]);
+
+  const openInMain = useCallback(
+    (file: NonNullable<typeof selectedFile>) => {
+      if (!confirmOpenFileEdits()) return false;
+      setSelectedFile(file);
+      setTreeFocusPath(null);
+      revealMain();
+      return true;
     },
-    [rightDockSheet, setDockCollapsed],
+    [revealMain],
   );
+
+  const handleSelectFile = useCallback(
+    (path: string, repoName?: string, line?: number) => void openInMain({ path, repoName, line }),
+    [openInMain],
+  );
+
+  // A tree request that settles after a Session switch must not touch the new Session's file.
+  const treeSessionId = activeSessionId;
+  const treeSessionActive = useCallback(
+    () => activeSessionIdRef.current === treeSessionId,
+    [activeSessionIdRef, treeSessionId],
+  );
+
+  const treeFolderOf = useCallback((repoName: string) => repoFolder(activeSession, repoName), [activeSession]);
+  const selectedTreePath = selectedFile && treePathOf(selectedFile, treeFolderOf);
+
+  // The tree file whose opening closed the Files sheet, so Back on it reopens the sheet.
+  const sheetClosedFor = useRef<string | null>(null);
+  const clearTreeFocus = useCallback(() => setTreeFocusPath(null), []);
+
+  // The `/file` viewer resolves tree paths against the session root.
+  const handleOpenProjectFile = useCallback(
+    (path: string) => {
+      if (!treeSessionActive()) return;
+      const closesSheet = rightDockSheet && !rightDockCollapsed && dockOf(paneLayout, "files") === "right";
+      // The open file's own row returns to its tab and keeps its edits.
+      const reopened = reopenedSelection(selectedFile, path, treeFolderOf);
+      if (reopened) {
+        if (reopened === "tree") {
+          // A transcript reference to the same file becomes the tree's, so a phone shows it over Files.
+          setSelectedFile((file) => (file && !file.fromTree ? { ...file, fromTree: true } : file));
+        } else if (!isMdUp) {
+          // A Diff pick stays in Diff, which a phone shows in its own view.
+          setRightPanelView("diff");
+        }
+        setAgentTabFor(null);
+        setTreeFocusPath(null);
+        revealMain();
+      } else if (!openInMain({ path, cited: true, external: true, fromTree: true })) return;
+      sheetClosedFor.current = closesSheet ? path : null;
+    },
+    [
+      openInMain,
+      revealMain,
+      selectedFile,
+      treeFolderOf,
+      treeSessionActive,
+      rightDockSheet,
+      rightDockCollapsed,
+      paneLayout,
+      isMdUp,
+    ],
+  );
+
+  const handleTreeEntryMoved = useCallback(
+    (from: string, to: string) => {
+      if (!treeSessionActive()) return;
+      // One moved copy per file keeps the Agent tab's identity check with the selection.
+      const moved = new Map<object, NonNullable<typeof selectedFile>>();
+      const follow = (file: typeof selectedFile) => {
+        if (!file) return file;
+        if (!moved.has(file)) moved.set(file, movedSelection(file, from, to, treeFolderOf));
+        return moved.get(file)!;
+      };
+      setSelectedFile(follow);
+      setAgentTabFor(follow);
+    },
+    [treeSessionActive, treeFolderOf],
+  );
+
+  const handleTreeEntryDeleted = useCallback(
+    (path: string) => {
+      if (treeSessionActive())
+        setSelectedFile((file) => {
+          const treePath = file && treePathOf(file, treeFolderOf);
+          return treePath !== null && isWithin(path, treePath) ? null : file;
+        });
+    },
+    [treeSessionActive, treeFolderOf],
+  );
+
+  const filesReadOnly = caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at;
+  const viewerReadOnly = caps.readOnly
+    ? "The dashboard is read-only"
+    : filesReadOnly
+      ? "Archived and trashed Sessions are read-only"
+      : undefined;
+  const fileTreeProps: FileTreeProps = {
+    readOnly: filesReadOnly,
+    selectedPath: selectedTreePath,
+    focusPath: treeFocusPath,
+    onFocused: clearTreeFocus,
+    onOpenFile: handleOpenProjectFile,
+    onEntryMoved: handleTreeEntryMoved,
+    onEntryDeleted: handleTreeEntryDeleted,
+  };
 
   // Open a local file reference cited in an acp transcript (Codex
   // `path:line` markdown links). Resolve the absolute path back to a
@@ -2159,7 +2267,7 @@ function AppContent({
       // provenance-confined /file viewer, as does any out-of-repo absolute path
       // the agent touched this session (a plan in /tmp, ~/.claude, etc.). #3088.
       if (resolved && !activeSession.scratch) {
-        if (!confirmFileEditPanes([null])) return;
+        if (!confirmOpenFileEdits()) return;
         setSelectedFile({
           path: resolved.relativePath,
           repoName: resolved.repoName,
@@ -2169,7 +2277,7 @@ function AppContent({
         return;
       }
       if (resolved || isAbsolutePath(ref.path)) {
-        if (!confirmFileEditPanes([null])) return;
+        if (!confirmOpenFileEdits()) return;
         setSelectedFile({
           path: resolved?.relativePath ?? ref.path,
           line: ref.line,
@@ -2184,9 +2292,13 @@ function AppContent({
   );
 
   const handleCloseFile = useCallback(() => {
-    if (!confirmFileEditPanes([null])) return;
+    if (!confirmOpenFileEdits()) return;
+    // Back returns to the Files sheet the file was opened from, whose row then takes focus.
+    if (selectedFile?.fromTree && sheetClosedFor.current === selectedTreePath) setDockCollapsed("right", false);
+    sheetClosedFor.current = null;
+    setTreeFocusPath(selectedFile?.fromTree ? selectedTreePath : null);
     setSelectedFile(null);
-  }, []);
+  }, [selectedFile, selectedTreePath, setDockCollapsed]);
 
   const handleGoDashboard = useCallback(() => {
     navigate("/");
@@ -2428,7 +2540,7 @@ function AppContent({
       return;
     }
     if (singlePane) {
-      if (!confirmFileEditPanes([null])) return;
+      if (!confirmOpenFileEdits()) return;
       setRightPanelView("agent");
       requestAnimationFrame(() => dispatchFocusTerminal("agent"));
       return;
@@ -2781,16 +2893,8 @@ function AppContent({
         );
       }
       if (id === "files") {
-        // Remount on session switch so the selected file (and any in-flight
-        // read) resets instead of requesting the old path from the new
-        // session. See #3088 review.
-        return (
-          <FilesPane
-            key={activeSessionId ?? "none"}
-            sessionId={activeSessionId}
-            structured={activeSession?.view === "structured"}
-          />
-        );
+        // Remount on session switch so the tree resets instead of showing the old session's folders.
+        return <FilesPane key={activeSessionId ?? "none"} sessionId={activeSessionId} {...fileTreeProps} />;
       }
       if (id === "diff") {
         return (
@@ -2955,6 +3059,7 @@ function AppContent({
                         structured={activeSession?.view === "structured"}
                         sessionId={activeSessionId}
                         filePath={selectedFilePath}
+                        readOnly={viewerReadOnly}
                         onBack={handleCloseFile}
                       />
                     ) : (
@@ -3265,6 +3370,8 @@ function AppContent({
           webSettings={webSettings}
           selectedFilePath={selectedFilePath}
           selectedFileExternal={selectedFileExternal}
+          selectedFileFromTree={selectedFile?.fromTree ?? false}
+          viewerReadOnly={viewerReadOnly}
           selectedRepoName={selectedRepoName}
           selectedFileLine={selectedFileLine}
           revision={openFileRevision}
@@ -3275,6 +3382,7 @@ function AppContent({
           onSelectFile={handleSelectFile}
           onOpenFileRef={handleOpenFileRef}
           onCloseFile={handleCloseFile}
+          fileTree={fileTreeProps}
           onDiffRefresh={refreshDiffFiles}
           commentsEnabled={commentsEnabled}
           commentSendEnabled={commentSendEnabled}

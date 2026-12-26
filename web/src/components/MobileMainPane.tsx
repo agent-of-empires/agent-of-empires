@@ -8,7 +8,7 @@ import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./acp/startupWait";
 import { recreateContainer } from "./sidebar/sessionActionTargets";
 import type { NewSessionLike } from "./acp/ContainerGoneCard";
-import { FilesPane } from "./FilesPane";
+import { FilesPane, type FileTreeProps } from "./FilesPane";
 import { DiffFileList } from "./diff/DiffFileList";
 import { FileContentViewer } from "./diff/FileContentViewer";
 import { CommentsBanner } from "./diff/comments/CommentsBanner";
@@ -78,6 +78,10 @@ interface Props {
   >;
   selectedFilePath: string | null;
   selectedFileExternal?: boolean;
+  /** The open file came from the Files tree, so it shows over Files rather than Diff. */
+  selectedFileFromTree: boolean;
+  /** Why the open file cannot be edited, when the Daemon would not say (see FileContentViewer). */
+  viewerReadOnly?: string;
   selectedRepoName: string | undefined;
   selectedFileLine: number | undefined;
   revision: FileRevision;
@@ -88,6 +92,7 @@ interface Props {
   onSelectFile: (path: string, repoName?: string) => void;
   onOpenFileRef: (ref: FileRef) => void;
   onCloseFile: () => void;
+  fileTree: FileTreeProps;
   onDiffRefresh: () => void;
   commentsEnabled: boolean;
   commentSendEnabled: boolean;
@@ -138,6 +143,8 @@ export function MobileMainPane({
   webSettings,
   selectedFilePath,
   selectedFileExternal,
+  selectedFileFromTree,
+  viewerReadOnly,
   selectedRepoName,
   selectedFileLine,
   revision,
@@ -148,6 +155,7 @@ export function MobileMainPane({
   onSelectFile,
   onOpenFileRef,
   onCloseFile,
+  fileTree,
   onDiffRefresh,
   commentsEnabled,
   commentSendEnabled,
@@ -161,6 +169,7 @@ export function MobileMainPane({
   serverAbout,
   onOpenSettings,
 }: Props) {
+  const treeFileOpen = selectedFileFromTree && !!selectedFilePath && !!activeSessionId;
   const activePluginPane = isPluginPaneId(view) ? (pluginPanes.find((p) => p.id === view) ?? null) : null;
   return (
     <div className="flex-1 flex flex-col min-h-0">
@@ -281,12 +290,13 @@ export function MobileMainPane({
             className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900"
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
-            {selectedFilePath && activeSessionId ? (
+            {selectedFilePath && activeSessionId && !selectedFileFromTree ? (
               selectedFileExternal ? (
                 <FileContentViewer
                   sessionId={activeSessionId}
                   filePath={selectedFilePath}
                   structured={activeSession?.view === "structured"}
+                  readOnly={viewerReadOnly}
                   onBack={onCloseFile}
                 />
               ) : (
@@ -350,11 +360,22 @@ export function MobileMainPane({
             className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900"
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
-            <FilesPane
-              key={activeSessionId ?? "none"}
-              sessionId={activeSessionId}
-              structured={activeSession?.view === "structured"}
-            />
+            {/* A phone has no main area beside the tree, so the opened file covers it until Back. The tree
+                stays mounted underneath, keeping its filter and scroll. */}
+            <div className="flex-1 flex flex-col min-h-0" inert={treeFileOpen}>
+              <FilesPane key={activeSessionId ?? "none"} sessionId={activeSessionId} {...fileTree} />
+            </div>
+            {treeFileOpen && (
+              <div className="absolute inset-0 flex flex-col bg-surface-900">
+                <FileContentViewer
+                  sessionId={activeSessionId}
+                  filePath={selectedFilePath}
+                  structured={activeSession?.view === "structured"}
+                  readOnly={viewerReadOnly}
+                  onBack={onCloseFile}
+                />
+              </div>
+            )}
           </div>
         )}
 
