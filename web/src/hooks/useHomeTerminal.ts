@@ -24,6 +24,8 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
   const { panel, currentTabs, show, hide, closeTab } = usePagePanel();
   const [running, setRunning] = useState<number[]>([]);
   const mounted = useRef(true);
+  const closing = useRef(new Set<string>());
+  const toggleRef = useRef<HTMLButtonElement>(null);
   const refresh = useCallback(async () => {
     const shells = await fetchHomeTerminals();
     if (shells && mounted.current) setRunning(shells);
@@ -46,12 +48,13 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
   const active = panel.active && tabs.includes(panel.active) ? panel.active : (tabs[0] ?? null);
   const shown = enabled && onPage && panel.open && tabs.length > 0;
 
-  /** Shows and focuses `tabId`; without one, the tab shown last, once "This computer" is among them. */
-  const open = (tabId?: string) => {
+  /** Shows and focuses `tabId`; without one, the tab shown last, once "This computer" is among them. A shell that
+   *  `remounts` takes focus once it is back. */
+  const open = (tabId?: string, remounts = false) => {
     const hasHome = tabs.some((id) => parseTerminalTabId(id)?.sessionId === HOME_OWNER);
     const target = tabId ?? (hasHome && active ? active : homeTabId());
     const { sessionId, index } = parseTerminalTabId(target)!;
-    if (shown && active === target) {
+    if (shown && active === target && !remounts) {
       dispatchFocusTerminal("paired", index, sessionId);
       return;
     }
@@ -67,10 +70,15 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
     shown,
     open,
     toggle: () => (shown ? hide() : open()),
-    /** The terminal shortcut: opens the panel and focuses it, or hides it when focus is already inside. */
+    /** The top bar's button for `toggle`. */
+    toggleRef,
+    /** The terminal shortcut: opens the panel and focuses it, or hides it when focus is already inside, which then
+     *  goes to the top bar's button. */
     toggleFocus: () => {
-      if (shown && document.activeElement?.closest(`[${PAGE_PANEL_ATTR}]`)) hide();
-      else open();
+      if (shown && document.activeElement?.closest(`[${PAGE_PANEL_ATTR}]`)) {
+        toggleRef.current?.focus();
+        hide();
+      } else open();
     },
     /** Starts another shell. Asks the Daemon first, since another browser may have one this one never saw. */
     openNew: async () => {
@@ -90,9 +98,12 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
     },
     /** Shell 0 of any owner only hides; the others end with their tab, which stays if the Daemon refuses. */
     close: async (tabId: string) => {
+      // A second answer could close a new tab that took the number.
+      if (closing.current.has(tabId)) return;
+      closing.current.add(tabId);
       const { sessionId, index } = parseTerminalTabId(tabId)!;
-      if (index >= 1 && !(await killTerminal(sessionId, index))) return;
-      closeTab(tabId);
+      if (index === 0 || (await killTerminal(sessionId, index))) closeTab(tabId);
+      closing.current.delete(tabId);
     },
     activate: show,
   };
