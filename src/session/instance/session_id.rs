@@ -1673,6 +1673,7 @@ mod tests {
         for (args, selector) in [
             ("--system-prompt --continue", None),
             ("--append-system-prompt --resume", None),
+            ("--system-prompt '--agent' --continue", Some("--continue")),
             ("--system-prompt x --continue", Some("--continue")),
             ("--system-prompt=x --resume y", Some("--resume")),
         ] {
@@ -1681,6 +1682,42 @@ mod tests {
                 super::session_selector(claude, &words).as_deref(),
                 selector,
                 "{args}"
+            );
+        }
+    }
+
+    /// A plugin's declared selector follows the same rule as a bundled one.
+    #[test]
+    fn an_option_value_is_not_read_as_a_declared_selector() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(
+                "id = \"aoe.zeta\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 [[agent_integrations]]\ntool = \"zeta\"\ncommand = \"zeta\"\n\
+                 [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--pick\"\n\
+                 [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+                 host = \"pane_scoped\"\nsandbox = \"unsupported\"\n",
+            )
+            .unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        for (command, selector) in [
+            ("zeta --system-prompt --pick", None),
+            ("zeta --system-prompt x --pick y", Some("--pick")),
+        ] {
+            let mut instance = Instance::new("t", "/tmp");
+            instance.tool = "zeta".into();
+            instance.command = command.into();
+            assert_eq!(
+                instance.command_session_selector().as_deref(),
+                selector,
+                "{command}"
             );
         }
     }
