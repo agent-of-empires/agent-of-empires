@@ -162,7 +162,7 @@ fn resolve_shell_stale_status(pane_content: &str, tool: &str) -> Status {
     }
 }
 
-fn pane_looks_like_bare_shell_prompt(raw_content: &str) -> bool {
+pub(super) fn pane_looks_like_bare_shell_prompt(raw_content: &str) -> bool {
     let clean = crate::tmux::utils::strip_ansi(raw_content);
     let Some(last) = clean.lines().rev().find(|l| !l.trim().is_empty()) else {
         return false;
