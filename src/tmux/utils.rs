@@ -1471,6 +1471,39 @@ pub(crate) fn pane_current_command_at(target: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub(crate) fn shell_pane_height(
+    target: &str,
+    command_override: bool,
+    bare_prompt: bool,
+) -> Option<usize> {
+    let output = super::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
+        "display-message",
+        "-t",
+        target,
+        "-p",
+        "#{pane_height}\t#{pane_pid}\t#{pane_current_command}\t#{pane_start_command}",
+    ]))
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut fields = std::str::from_utf8(&output.stdout).ok()?.splitn(4, '\t');
+    let height = fields.next()?.parse().ok()?;
+    let pid = fields.next()?.parse().ok()?;
+    let command = fields.next()?;
+    let protected = fields.next()?.contains(PANE_ENV_FILE_PREFIX);
+    if !command_override && is_pane_running_shell_command(command, protected) {
+        return Some(height);
+    }
+    if !bare_prompt || !is_shell_command(command) {
+        return None;
+    }
+    let foreground = crate::process::foreground_group_leader(pid)
+        .ok()
+        .flatten()?;
+    (foreground != pid).then_some(height)
+}
+
 /// How many rows the pane `target` shows.
 pub(crate) fn pane_height_at(target: &str) -> Option<usize> {
     crate::tmux::tmux_query_command()

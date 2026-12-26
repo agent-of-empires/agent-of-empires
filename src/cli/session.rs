@@ -1755,8 +1755,10 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
     let (content, status) = if !tmux_session.exists() {
         (String::new(), "stopped".to_string())
     } else {
-        let raw = tmux_session.capture_pane(args.lines)?;
-        let status = captured_status(profile, inst, &tmux_session, &raw, args.lines);
+        let (pane, raw) = tmux_session
+            .capture_pane_with_id(args.lines)?
+            .unwrap_or_default();
+        let status = captured_status(profile, inst, &tmux_session, &raw, args.lines, &pane);
         let content = if args.strip_ansi {
             crate::tmux::utils::strip_ansi(&raw)
         } else {
@@ -1790,10 +1792,14 @@ fn captured_status(
     session: &crate::tmux::Session,
     raw: &str,
     lines: usize,
+    pane: &str,
 ) -> Status {
-    let status = if let Some((status, _)) =
-        inst.detect_pane_now(profile, session, Some((raw, lines)), None)
-    {
+    let status = if let Some((status, _)) = inst.detect_pane_now(
+        profile,
+        session,
+        Some((raw, lines)),
+        (!pane.is_empty()).then_some(pane),
+    ) {
         status.unwrap_or(inst.status)
     } else {
         let rules_tool =
@@ -3156,7 +3162,13 @@ mod dead_pane_tests {
                 std::fs::write(dir.join("status"), "running").unwrap();
             }
             let raw = session.capture_pane(50).unwrap();
-            let captured = captured_status("default", &inst, &session, &raw, 50);
+            let captured = captured_status("default", &inst, &session, &raw, 50, &pane);
+            if tool == "hookprobe" && dead {
+                let (direct, _) = inst
+                    .detect_pane_now("default", &session, Some((&raw, 50)), Some(&pane))
+                    .unwrap();
+                assert_eq!(direct, Some(Status::Error));
+            }
             inst.update_status_with_metadata(None, Some(session.name()));
             crate::hooks::cleanup_hook_status_dir(&inst.id);
             assert_eq!((inst.status, captured), (want, want), "{case}: {raw}");
