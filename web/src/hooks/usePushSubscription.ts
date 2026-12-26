@@ -58,6 +58,8 @@ async function currentSubscription(): Promise<PushSubscription | null> {
 interface PushStatus {
   enabled: boolean;
   public_key?: string;
+  /** Whether the daemon has a passphrase login, and so needs each row bound to one. */
+  login_required?: boolean;
   subscription?: ServerSubscriptionStatus;
 }
 
@@ -87,6 +89,8 @@ async function testFailureMessage(resp: Response): Promise<string | null> {
       return "The push service rejected this device's key. Enable notifications again.";
     case "gone":
       return "This device's subscription has expired. Enable notifications again.";
+    case "ineligible":
+      return "This device is not registered for notifications with your current login. Enable notifications again.";
     default:
       return `The push service did not deliver the test (${result.reason}).`;
   }
@@ -178,11 +182,23 @@ async function refresh() {
       keyMatches: sub && status.public_key ? keyMatches(sub, status.public_key) : null,
       server: status.subscription ?? null,
     });
-    // Re-binds the sub to the current token (#3386) or restores one the server dropped.
-    if (sub && perm === "granted" && (next === "server-forgot" || (next === "healthy" && !status.subscription))) {
+    // Re-binds the sub to the current token (#3386), restores one the server dropped, or
+    // saves a row the server has not persisted (session_bound false), including a legacy row
+    // a passphrase daemon cannot give notification buttons until it re-registers.
+    const unbound = status.subscription?.session_bound === false;
+    if (
+      sub &&
+      perm === "granted" &&
+      (next === "server-forgot" || (next === "healthy" && !status.subscription) || unbound)
+    ) {
       const post = postPush("subscribe", subscribeBody(sub)).catch(() => null);
       registration = Promise.all([registration, post]);
-      if ((await post)?.ok) next = "healthy";
+      // Re-posting only restores the server binding; it does not fix a browser key mismatch
+      // or a permanent delivery failure, so those health states must survive a successful POST.
+      // A failed POST must not leave a missing or unbound row looking healthy.
+      const ok = (await post)?.ok === true;
+      if (ok && (next === "server-forgot" || next === "healthy")) next = "healthy";
+      else if (!ok && next === "healthy") next = "server-forgot";
     }
     if (perm === "denied") publish(gen, { health: next, state: { kind: "denied" } });
     else publish(gen, { health: next, state: perm === "granted" && sub ? { kind: "enabled" } : { kind: "off" } });

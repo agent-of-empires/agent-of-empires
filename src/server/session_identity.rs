@@ -721,6 +721,7 @@ mod tests {
     fn a_walk_verdict_is_dropped_when_the_execution_moved_under_it() {
         let execution = |id: &str| {
             Some(crate::session::ActiveExecution {
+                capture_plugin: None,
                 launch_id: id.to_string(),
                 binding: crate::session::ExecutionBinding {
                     agent: "claude".into(),

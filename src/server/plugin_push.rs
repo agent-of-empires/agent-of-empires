@@ -378,6 +378,8 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example".into(),
+            login_session: None,
+            registration: "reg-1".into(),
             client: None,
         }
     }
@@ -388,7 +390,19 @@ mod tests {
         let app_dir = crate::session::get_app_dir().unwrap();
         let push = PushState::init(&app_dir).unwrap();
         push.store
-            .upsert(sub("https://push.example/a"))
+            .upsert(Subscription {
+                endpoint: "https://push.example/a".into(),
+                p256dh: "pk".into(),
+                auth: "auth".into(),
+                owner_token_hash: [1; 32],
+                user_agent: "UA".into(),
+                created_at: crate::time::Timestamp::now(),
+                generation: 0,
+                origin: "https://aoe.example".into(),
+                login_session: None,
+                registration: "reg-1".into(),
+                client: None,
+            })
             .await
             .unwrap();
         let session = Instance::new("Build", "/tmp");
