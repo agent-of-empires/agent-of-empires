@@ -287,7 +287,7 @@ fn acp_explicit_retry_after_daemon_exit_reuses_only_the_unissued_attempt() {
         std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
             .is_err()
             .then_some(())
-            .ok_or("the original Daemon still accepts connections")
+            .ok_or_else(|| "the original Daemon still accepts connections".to_owned())
     });
     std::fs::write(h.home_path().join("agent.json.initialize-release"), "").unwrap();
     let port = start_daemon(&h);

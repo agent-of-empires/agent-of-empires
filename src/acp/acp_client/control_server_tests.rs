@@ -693,6 +693,32 @@ async fn managed_duplicate_local_prompt_preserves_the_real_first_waiter() {
                 .requests()
                 .iter()
                 .any(|method| method == "session/cancel"));
+
+            // A NUL takes six bytes on the JSON wire.
+            let text = "\0".repeat(control_protocol::MAX_CONTROL_FRAME_BYTES as usize / 6 + 1);
+            let mut oversized = request["params"].clone();
+            oversized["prompt"] = serde_json::json!([{ "type": "text" }]);
+            oversized["prompt"][0]["text"] = serde_json::Value::String(text);
+            let refused = control.prompt(oversized, pending_scope).await;
+            assert!(matches!(
+                refused,
+                Err(AcpError::Protocol(message)) if message == "prompt exceeds runner control capacity"
+            ));
+            let before = fixture.store.highest_seq(&fixture.client.id).unwrap();
+            let next = fixture.start_prompt("valid input after the size refusal").await;
+            let (next_scope, next_window) = real_pending_scope(&control, &next).await;
+            fixture.complete(&next, "end_turn").await;
+            real_events_until_stopped(&mut fixture, "prompt_complete").await;
+            assert_one_real_stopped(&fixture, before, &next, &next_scope, next_window);
+            assert_eq!(
+                fixture
+                    .native
+                    .requests()
+                    .iter()
+                    .filter(|method| *method == "session/prompt")
+                    .count(),
+                2
+            );
             fixture.client.shutdown().await.unwrap();
         })
     })
