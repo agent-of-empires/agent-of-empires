@@ -410,46 +410,18 @@ describe("pending queued rows", () => {
     spy.mockRestore();
   });
 
-  it("evicts a transcript down to its pending rows and the dismissed labels only it holds", async () => {
+  it("never evicts a transcript with the only copy of a pending row or a dismissed label", () => {
+    const state = { ...withRows(row("a"), row("b")), dismissedLabels: ["d"] };
+    // Leaves "a" and "d" an entry of their own, and "b" a terminal mark.
+    cacheSet("pr-copies", state);
+    cacheSet("pr-copies", { ...state, queuedPrompts: [row("a")] });
+    writeEntry("pr-copies", state);
+    writeEntry("pr-row", { ...withRows(row("a")) });
+    writeEntry("pr-label", { ...withRows(), dismissedLabels: ["d"] });
     writeEntry("pr-malformed", { queuedPrompts: [null] });
-    cacheSet("pr-only", { ...withRows(), dismissedLabels: ["own entry"] });
-    vi.setSystemTime(T + 6 * DAY_MS);
-    const rows = withRows(row("a"), row("b", { pending: false }));
-    writeEntry("pr-only", { ...rows, dismissedLabels: ["d", "own entry"], lastError: "x".repeat(1000) });
     while (evictOldestPersistedAcpState(""));
-    const { queuedPrompts, dismissedLabels } = JSON.parse(localStorage.getItem(key("pr-only"))!).state;
-    expect([queuedPrompts, dismissedLabels]).toEqual([[row("a")], ["d"]]);
-    expect(localStorage.getItem(key("pr-malformed"))).toBeNull();
-    // Past the first expiry of the label's own entry, but not of the transcript.
-    vi.setSystemTime(T + 8 * DAY_MS);
-    vi.resetModules();
-    const reloaded = await import("./stateCache");
-    reloaded.sweepExpiredStorage();
-    expect(reloaded.loadPersistedState("pr-only")).toMatchObject({
-      queuedPrompts,
-      dismissedLabels: ["d", "own entry"],
-    });
-  });
-
-  const notSent = { id: "n", kind: "user_prompt", text: "n", at: "2026-01-01T00:00:00.000Z", notSent: true } as const;
-  it.each([
-    ["a removal", withRows(row("a")), ["a"]],
-    ["an edit", withRows(row("a"), row("b", { text: "b, edited" })), ["a", "b, edited"]],
-    ["a Not sent row", { ...withRows(row("a"), row("b")), optimisticRows: [notSent] }, ["a", "b", "n"]],
-    ["a dismissal", { ...withRows(row("a"), row("b")), dismissedLabels: ["d"] }, ["a", "b", "d"]],
-  ])("evicts its own transcript to store %s when storage is full", async (_, next, reloaded) => {
-    cacheSet("pr-full", withRows(row("a"), row("b")));
-    flushPersist("pr-full");
-    const setItem = Storage.prototype.setItem;
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k, v) {
-      if (localStorage.getItem(key("pr-full")) !== null) throw quotaError();
-      setItem.call(this, k, v);
-    });
-    cacheSet("pr-full", next);
-    vi.resetModules();
-    const state = (await import("./stateCache")).loadPersistedState("pr-full")!;
-    const texts = [...state.queuedPrompts, ...state.optimisticRows].map((r) => r.text);
-    expect([...texts, ...state.dismissedLabels]).toEqual(reloaded);
+    const left = Object.keys(localStorage).filter((k) => k.startsWith(STORAGE_KEY_PREFIX));
+    expect(left.sort()).toEqual([key("pr-label"), key("pr-row")]);
   });
 
   it("never stores attachment rows, and clearAcpCache removes the entries", () => {

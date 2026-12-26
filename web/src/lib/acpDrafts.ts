@@ -2,7 +2,7 @@
 
 import { useMemo, useSyncExternalStore } from "react";
 
-import { setAuthoritativeItem } from "../hooks/acpSession/stateCache";
+import { evictOldestPersistedAcpState } from "../hooks/acpSession/stateCache";
 import type { PromptAttachmentInput } from "./acpTypes";
 import {
   clearAttachments,
@@ -16,7 +16,7 @@ import {
   deleteLegacyDatabase,
   type Revision,
 } from "./attachmentStore";
-import { safeGetItem, safeRemoveItem } from "./safeStorage";
+import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 import { toastBus } from "./toastBus";
 
 const DRAFT_KEY_PREFIX = "acp:draft:";
@@ -47,13 +47,21 @@ function readMarker(sessionId: string): AttachmentMarker | null {
   return parseMarker(safeGetItem(attachmentKey(sessionId)));
 }
 
+/** Evicts saved transcripts, oldest first, until the write fits: the Daemon can rebuild those, but not a draft. */
+function storeDraftItem(key: string, value: string): boolean {
+  while (!safeSetItem(key, value)) {
+    if (!evictOldestPersistedAcpState(key)) return false;
+  }
+  return true;
+}
+
 /** Writes the marker unless a newer one is there. The read and the write are separate storage calls,
  *  so another tab can slip in between; `reconcileMarker` repairs that. False only when the write failed. */
 function writeMarker(sessionId: string, saved: boolean, rev: Revision): boolean {
   const current = readMarker(sessionId);
   if (current && compareRevisions(current.rev, rev) > 0) return true;
   const value = `${saved ? "S" : "C"}:${rev[0]}:${rev[1]}`;
-  if (setAuthoritativeItem(attachmentKey(sessionId), value)) return true;
+  if (storeDraftItem(attachmentKey(sessionId), value)) return true;
   // Storage refused the write; a leftover saved marker would resurrect the draft, so drop it.
   if (!saved) safeRemoveItem(attachmentKey(sessionId));
   return false;
@@ -125,7 +133,7 @@ const yielded = new Map<string, string>();
 /** Whether storage took the write. */
 export function setDraft(sessionId: string, text: string): boolean {
   // A refused removal isn't "storage full", so only a refused write toasts.
-  const ok = text.length === 0 || setAuthoritativeItem(draftKey(sessionId), text);
+  const ok = text.length === 0 || storeDraftItem(draftKey(sessionId), text);
   const stored = text.length === 0 ? safeRemoveItem(draftKey(sessionId)) : ok;
   if (!ok) {
     // Surface one toast per session so the user knows unsent text is at risk.
@@ -230,7 +238,7 @@ export function useScheduleAttempt(sessionId: string): ScheduleAttempt | undefin
 export function saveScheduleAttempt(attempt: ScheduleAttempt): boolean {
   const { sessionId, text } = attempt;
   if (getDraft(sessionId) !== text && !setDraft(sessionId, text)) return false;
-  if (!setAuthoritativeItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`, JSON.stringify(attempt))) {
+  if (!storeDraftItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`, JSON.stringify(attempt))) {
     notifyDraftPersistFailure(sessionId);
     return false;
   }

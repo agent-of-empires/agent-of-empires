@@ -60,22 +60,17 @@ function keysWithPrefix(prefix: string): string[] {
 
 const persistedKeys = () => keysWithPrefix(STORAGE_KEY_PREFIX);
 
-/** What an evicted transcript leaves in its place, since the Daemon can't rebuild it: its pending rows, and the dismissed
- *  labels with no entry of their own. */
-function evictedRemains(
-  key: string,
-  { savedAt, state }: PersistedEntry,
-  hasOwnEntry: (key: string) => boolean = isDismissal,
-): string | null {
+/** Whether a transcript has the only copy of a pending row or a dismissed label, which the Daemon can't give back. */
+function holdsOnlyCopy(key: string, { state }: PersistedEntry): boolean {
+  const sessionId = key.slice(STORAGE_KEY_PREFIX.length);
   try {
-    const sessionId = key.slice(STORAGE_KEY_PREFIX.length);
-    const queuedPrompts = state.queuedPrompts.filter((q) => q.pending);
-    const dismissedLabels = (state.dismissedLabels ?? []).filter((id) => !hasOwnEntry(labelledKey(sessionId, id)));
-    if (queuedPrompts.length + dismissedLabels.length === 0) return null;
-    return JSON.stringify({ savedAt, state: { lastSeq: 0, activity: [], queuedPrompts, dismissedLabels } });
+    return (
+      state.queuedPrompts.some((q) => q.pending && !isDurable(sessionId, q.id)) ||
+      (state.dismissedLabels ?? []).some((id) => !isDismissal(labelledKey(sessionId, id)))
+    );
   } catch {
-    // Malformed: nothing to keep.
-    return null;
+    // Malformed, so it doesn't load either.
+    return false;
   }
 }
 
@@ -84,7 +79,7 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
   if (typeof window === "undefined") return false;
   try {
     let oldestKey: string | null = null;
-    let oldest: PersistedEntry | null = null;
+    let oldestTime = Infinity;
     let firstCorruptKey: string | null = null;
     for (const k of persistedKeys()) {
       if (k === currentKey) continue;
@@ -92,33 +87,18 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
       if (raw === null) continue;
       const parsed = parseEntry(raw);
       if (!parsed) firstCorruptKey ??= k;
-      else if (!oldest || parsed.savedAt < oldest.savedAt) {
-        // Evicted before: nothing more to free.
-        if ((evictedRemains(k, parsed)?.length ?? 0) >= raw.length) continue;
+      else if (parsed.savedAt < oldestTime && !holdsOnlyCopy(k, parsed)) {
+        oldestTime = parsed.savedAt;
         oldestKey = k;
-        oldest = parsed;
       }
     }
     const victim = firstCorruptKey ?? oldestKey;
     if (!victim) return false;
-    const before = window.localStorage.getItem(victim);
-    const remains = oldest && victim === oldestKey ? evictedRemains(victim, oldest, renewDismissal) : null;
-    if (remains) safeSetItem(victim, remains);
-    else window.localStorage.removeItem(victim);
-    // Only a real change counts, so a caller that evicts until its write fits always ends.
-    return window.localStorage.getItem(victim) !== before;
+    window.localStorage.removeItem(victim);
+    return true;
   } catch {
     return false;
   }
-}
-
-/** Stores what the Daemon can't rebuild, evicting saved transcripts, oldest first, until it fits. False only once none
- *  is left to evict. */
-export function setAuthoritativeItem(key: string, value: string): boolean {
-  while (!safeSetItem(key, value)) {
-    if (!evictOldestPersistedAcpState(key)) return false;
-  }
-  return true;
 }
 
 // Optimistic rows and in-flight ids are ephemeral, and attachment bytes would blow the quota
@@ -201,7 +181,10 @@ function removeQueueClearPauses(sessionId: string, keys: string[]): void {
 export function persistQueueClearPause(sessionId: string, ids: readonly string[]): (() => void) | null {
   const key = clearPausePrefix(sessionId) + newRandomId();
   const pause: QueueClearPause = { savedAt: Date.now(), ids: [...ids] };
-  if (!setAuthoritativeItem(key, JSON.stringify(pause))) return null;
+  const body = JSON.stringify(pause);
+  const saved =
+    safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
+  if (!saved) return null;
 
   const pauses = pageQueueClearPauses.get(sessionId) ?? new Map<string, QueueClearPause>();
   pauses.set(key, pause);
@@ -227,6 +210,9 @@ function hasStored(key: string): boolean {
     return false;
   }
 }
+
+const isDurable = (sessionId: string, id: string) =>
+  hasStored(pendingPrefix(sessionId) + id) || hasStored(donePrefix(sessionId) + id);
 
 function readPendingRows(sessionId: string): QueuedPrompt[] {
   const rows: QueuedPrompt[] = [];
@@ -279,7 +265,7 @@ const writtenPendingText = new Map<string, Map<string, string>>();
 function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
   const key = pendingPrefix(sessionId) + row.id;
   const body = JSON.stringify({ savedAt: Date.now(), row } satisfies PendingEntry);
-  const ok = setAuthoritativeItem(key, body);
+  const ok = safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
   if (ok) {
     const written = writtenPendingText.get(sessionId) ?? new Map<string, string>();
     written.set(row.id, row.text);
@@ -289,7 +275,9 @@ function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
 }
 
 function writeDoneMark(sessionId: string, id: string): boolean {
-  return setAuthoritativeItem(donePrefix(sessionId) + id, JSON.stringify({ savedAt: Date.now() }));
+  const key = donePrefix(sessionId) + id;
+  const body = JSON.stringify({ savedAt: Date.now() });
+  return safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
 }
 
 function syncPendingRows(sessionId: string, state: AcpState): void {
@@ -445,7 +433,10 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
         const savedAt = old?.savedAt ?? Date.now();
         const body = JSON.stringify({ savedAt, row: storedLabelledRow(row) } satisfies LabelledEntry);
         // Not tracked as stored when the write fails, so the next sync retries it.
-        if (!setAuthoritativeItem(key, body)) {
+        if (!(
+          safeSetItem(key, body) ||
+          (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body))
+        )) {
           if (before) labels.set(row.id, before);
           continue;
         }
@@ -462,10 +453,7 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
 
 const storedDismissals = new Map<string, readonly string[]>();
 
-const dismissal = () => JSON.stringify({ savedAt: Date.now(), dismissed: true });
-const storeDismissal = (key: string) => setAuthoritativeItem(key, dismissal());
-/** Whether `key` holds a dismissal, renewed so that it lasts at least as long as the transcript being evicted would. */
-const renewDismissal = (key: string) => isDismissal(key) && safeSetItem(key, dismissal());
+const storeDismissal = (key: string) => safeSetItem(key, JSON.stringify({ savedAt: Date.now(), dismissed: true }));
 
 function syncDismissedLabels(sessionId: string, labels: readonly string[]): void {
   const before = storedDismissals.get(sessionId) ?? [];
@@ -534,7 +522,7 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
 
 export function persistState(sessionId: string, state: AcpState, savedAt = Date.now()): void {
   const key = storageKey(sessionId);
-  const durable = (id: string) => hasStored(pendingPrefix(sessionId) + id) || hasStored(donePrefix(sessionId) + id);
+  const durable = (id: string) => isDurable(sessionId, id);
   const body = JSON.stringify({ savedAt, state: toPersistedState(state, durable) } satisfies PersistedEntry);
   // On a quota failure evict one entry and retry once; the cache is best effort.
   if (!safeSetItem(key, body) && evictOldestPersistedAcpState(key)) safeSetItem(key, body);
