@@ -1,6 +1,7 @@
 //! What a new container would get for one variable or container path: AoE's own arguments,
 //! `sandbox.extra_run_args` and the image, combined the way each runtime combines them.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::container_interface::{docker_env_args, ContainerConfig, RuntimeEnvArgs};
@@ -135,12 +136,51 @@ fn run_flags(args: &[String]) -> std::result::Result<Vec<(&str, &str)>, Unknown>
     Ok(flags)
 }
 
-/// The `field=value` list of a `--mount` or `--secret`, keys in lower case.
+/// The `field=value` list of a `--secret`, keys in lower case.
 fn csv_fields(value: &str) -> impl Iterator<Item = (String, &str)> {
-    value.split(',').map(|field| {
-        let (key, value) = field.split_once('=').unwrap_or((field, ""));
-        (key.to_ascii_lowercase(), value)
-    })
+    value.split(',').map(key_value)
+}
+
+fn key_value(field: &str) -> (String, &str) {
+    let (key, value) = field.split_once('=').unwrap_or((field, ""));
+    (key.to_ascii_lowercase(), value)
+}
+
+/// The fields of a `--mount` as Go's `encoding/csv` reads them, or `None` when it would not.
+fn csv_record(value: &str) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut rest = value;
+    loop {
+        let mut field = String::new();
+        if let Some(mut quoted) = rest.strip_prefix('"') {
+            loop {
+                let (text, after) = quoted.split_once('"')?;
+                field.push_str(text);
+                match after.strip_prefix('"') {
+                    Some(after) => {
+                        field.push('"');
+                        quoted = after;
+                    }
+                    None => {
+                        rest = after;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let end = rest.find(',').unwrap_or(rest.len());
+            field.push_str(&rest[..end]);
+            rest = &rest[end..];
+            if field.contains('"') {
+                return None;
+            }
+        }
+        fields.push(field);
+        if rest.is_empty() {
+            return Some(fields);
+        }
+        rest = rest.strip_prefix(',')?;
+    }
 }
 
 fn is_on(value: &str) -> bool {
@@ -229,6 +269,10 @@ pub(super) enum MountSource {
     Unknown(Unknown),
 }
 
+/// What a runtime puts in a container no argument asks for anything: its `KEY=value` list
+/// and its mounts, the image's included.
+pub(super) type Defaults = (Vec<String>, Vec<Mounted>);
+
 /// Which of the plan's sources adds a mount. Podman's `containers.conf` volumes give way
 /// only to the first at the same path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,7 +322,9 @@ impl Mounted {
             MountSource::Host(path) => MountSource::Host(canonical(Path::new(path))),
             other => other.clone(),
         };
-        self.read_only == other.read_only && resolved(self) == resolved(other)
+        self.read_only == other.read_only
+            && self.within == other.within
+            && resolved(self) == resolved(other)
     }
 }
 
@@ -298,6 +344,34 @@ pub(super) fn same_delivery(planned: &Delivered, held: &Delivered) -> bool {
     let anonymous =
         matches!(held, Some((MountSource::Named(name), ..)) if is_generated_volume_name(name));
     planned == held || planned.is_none() && anonymous
+}
+
+/// Whether the two hold the same file, one of them through a bind without the mounts below
+/// it: what the host has mounted there decides whether they read the same.
+pub(super) fn differ_in_depth(planned: &Delivered, held: &Delivered) -> bool {
+    use MountSource::{Host, Shallow};
+    match (planned, held) {
+        (Some((Host(a), _, new)), Some((Shallow(b), _, old)))
+        | (Some((Shallow(a), _, new)), Some((Host(b), _, old))) => a == b && new == old,
+        _ => false,
+    }
+}
+
+/// The part of a volume a `--mount` or an inspect names.
+pub(super) fn subpath(value: &str) -> PathBuf {
+    let path = lexical_normalize(&Path::new("/").join(value.trim_start_matches('/')));
+    path.strip_prefix("/").unwrap_or(&path).to_path_buf()
+}
+
+/// An unnamed volume by the driver and options that fill it, or `None` when it starts empty.
+/// Options can hold a password: keep it in memory.
+pub(super) fn driven_volume(
+    driver: &str,
+    options: &BTreeMap<String, String>,
+) -> Option<MountSource> {
+    let empty = options.is_empty() && matches!(driver, "" | "local");
+    // No volume's name holds a space.
+    (!empty).then(|| MountSource::Named(format!("driver {driver} {options:?}")))
 }
 
 /// Whether the runtime made up the volume name `name`, as it does for an anonymous volume:
@@ -386,10 +460,26 @@ fn volume_mount(value: &str) -> Mounted {
 
 /// The mount of a `--mount`, or why it cannot be read.
 fn flag_mount(value: &str, kind: RuntimeKind) -> Mounted {
-    let (mut kind_name, mut source, mut path, mut read_only, mut plain) =
-        (None, "", "/", false, !value.contains('"'));
-    let (mut shallow, mut driven) = (false, false);
-    for (key, field) in csv_fields(value) {
+    let podman = kind == RuntimeKind::Podman;
+    let fields = match kind {
+        RuntimeKind::AppleContainer if value.contains('"') => None,
+        RuntimeKind::AppleContainer => Some(value.split(',').map(String::from).collect()),
+        _ => csv_record(value),
+    };
+    let incomparable = |path: &str| {
+        MountSource::Unknown(format!(
+            "sandbox.extra_run_args has a `--mount` at {path:?} that AoE cannot compare; \
+             use a plain bind or volume, or remove it"
+        ))
+    };
+    let Some(fields): Option<Vec<String>> = fields else {
+        // It can be anywhere.
+        return Mounted::new("/", incomparable("/"), false);
+    };
+    let (mut kind_name, mut source, mut path, mut read_only) = (None, "", "/", false);
+    let (mut shallow, mut within, mut driver) = (false, None, "");
+    let mut options = BTreeMap::new();
+    for (key, field) in fields.iter().map(|field| key_value(field)) {
         match key.as_str() {
             "type" => kind_name = Some(field),
             "src" | "source" => source = field,
@@ -397,30 +487,38 @@ fn flag_mount(value: &str, kind: RuntimeKind) -> Mounted {
             "ro" | "readonly" => {
                 read_only = kind == RuntimeKind::AppleContainer || is_on(field);
             }
-            "bind-nonrecursive" => shallow = is_on(field),
+            "rw" => read_only = !is_on(field),
+            // Podman does not read its value.
+            "bind-nonrecursive" => shallow = podman || is_on(field),
             "bind-recursive" => shallow = field == "disabled",
-            // They say what a new volume holds; a named one keeps what it has.
-            "volume-opt" | "volume-driver" => driven = true,
-            key if key.ends_with("subpath") => plain = false,
+            "volume-subpath" | "subpath" => within = Some(subpath(field)),
+            "volume-driver" => driver = field,
+            "volume-opt" => {
+                let (key, value) = field.split_once('=').unwrap_or((field, ""));
+                options.insert(key.to_string(), value.to_string());
+            }
             _ => {}
         }
     }
-    if value.contains('"') {
-        // Quoted CSV: the fields above may be wrong, so it can be anywhere.
-        path = "/";
-    }
-    plain &= !(driven && source.is_empty());
-    let source = match kind_name {
-        Some("tmpfs") if plain => MountSource::Empty,
-        None | Some("bind" | "virtiofs" | "volume") if plain => {
-            bind_depth(volume_source(source), shallow)
+    let source = match (kind_name, volume_source(source)) {
+        (Some("tmpfs"), _) => MountSource::Empty,
+        // The options say what a new volume holds; a named one keeps what it has.
+        (None | Some("volume"), MountSource::Empty) => match driven_volume(driver, &options) {
+            // Podman does not report them.
+            Some(_) if podman => incomparable(path),
+            // A new volume has no part to mount.
+            None if within.is_some() => incomparable(path),
+            driven => driven.unwrap_or(MountSource::Empty),
+        },
+        (None | Some("volume"), named @ MountSource::Named(_)) => named,
+        (None | Some("bind" | "virtiofs" | "volume"), source) if within.is_none() => {
+            bind_depth(source, shallow)
         }
-        _ => MountSource::Unknown(format!(
-            "sandbox.extra_run_args has a `--mount` at {path:?} that AoE cannot compare; \
-             use a plain bind or volume, or remove it"
-        )),
+        _ => incomparable(path),
     };
-    Mounted::new(path, source, read_only)
+    let mut mount = Mounted::new(path, source, read_only);
+    mount.within = within.unwrap_or_default();
+    mount
 }
 
 fn unseen_mount_reason(held: &Mounted) -> Unknown {
@@ -664,37 +762,19 @@ impl<'a> FreshInputs<'a> {
     }
 
     /// Why a new container may hold at `path` what the existing one does, though the plan
-    /// differs: a source AoE does not read is at work. `None` when a new one gets the plan.
-    ///
-    /// `known` tells whether a mount of the container came from a source AoE reads.
-    /// `declared` tells whether the image the container was created from declares a volume.
+    /// differs: a source AoE does not read gave the container its mount. `None` when `known`
+    /// says one AoE reads did, or when the plan's own argument outranks it.
     pub(super) fn unseen_mount(
-        &self,
         path: &str,
         planned: &[Mounted],
         held: &[Mounted],
         known: impl FnOnce(&Mounted) -> std::result::Result<bool, Unknown>,
-        declared: impl FnOnce(&Path) -> std::result::Result<bool, Unknown>,
     ) -> std::result::Result<Option<Unknown>, Unknown> {
         let (new, old) = (covering(planned, path), covering(held, path));
         let old_depth = old.map(Mounted::depth);
         if let Some(new) = new {
-            let deeper = Some(new.depth()) > old_depth;
-            if deeper && new.origin == MountOrigin::Image {
-                let stated = self.values("image-volume").next().is_some();
-                // One a newer image declares is an ordinary change.
-                let ignored = !stated && declared(&new.path)?;
-                return Ok(ignored.then(|| {
-                    format!(
-                        "the image declares a volume at {:?} that the container lacks, as with \
-                         `image_volume_mode` in Podman's containers.conf; state the mode with \
-                         `--image-volume=<mode>` in sandbox.extra_run_args",
-                        new.path
-                    )
-                }));
-            }
             let level = Some(new.depth()) == old_depth;
-            if deeper || level && new.origin == MountOrigin::Argument {
+            if Some(new.depth()) > old_depth || level && new.origin == MountOrigin::Argument {
                 return Ok(None);
             }
             if level && new.origin == MountOrigin::VolumesFrom {
@@ -705,6 +785,56 @@ impl<'a> FreshInputs<'a> {
             Some(old) if !known(old)? => Ok(Some(unseen_mount_reason(old))),
             _ => Ok(None),
         }
+    }
+
+    /// Whether `planned` may not be what a new container gets at `path`: Podman's
+    /// `containers.conf` can add a mount under an argument's or drop the image's volumes, also
+    /// where Podman answers for Docker. An argument that mounts `path` itself is final.
+    pub(super) fn needs_defaults(&self, path: &str, planned: &[Mounted]) -> bool {
+        let new = covering(planned, path);
+        let own =
+            |new: &Mounted| new.origin == MountOrigin::Argument && new.path == Path::new(path);
+        match self.kind {
+            RuntimeKind::Podman => !new.is_some_and(own),
+            _ => new.is_some_and(|new| new.origin == MountOrigin::Image),
+        }
+    }
+
+    /// The arguments that change what the runtime adds on its own.
+    pub(super) fn default_args(&self) -> Vec<String> {
+        const FLAGS: &[&str] = &[
+            "env-host",
+            "http-proxy",
+            "image-volume",
+            "unsetenv",
+            "unsetenv-all",
+        ];
+        let flags = self.flags.iter().filter(|(flag, _)| FLAGS.contains(flag));
+        flags
+            .map(|(flag, value)| format!("--{flag}={value}"))
+            .collect()
+    }
+
+    /// `planned` with the mounts of [`Defaults`] in place of the image's volumes.
+    pub(super) fn with_defaults(planned: &[Mounted], defaults: &[Mounted]) -> Vec<Mounted> {
+        let asked = planned.iter().filter(|m| m.origin != MountOrigin::Image);
+        let mut mounts: Vec<_> = asked.cloned().collect();
+        for default in defaults {
+            // Only an image's volume gives way to `--volumes-from`.
+            let taken = |mount: &Mounted| {
+                let gives_way = mount.origin == MountOrigin::Argument || default.is_empty();
+                mount.path == default.path && gives_way
+            };
+            if mounts.iter().any(taken) {
+                continue;
+            }
+            let mut default = default.clone();
+            if default.is_empty() {
+                default.source = MountSource::Empty;
+            }
+            mounts.push(default);
+        }
+        mounts
     }
 
     /// Whether the container has a mount over `path` that its runtime does not report, a
@@ -750,9 +880,15 @@ impl<'a> FreshInputs<'a> {
             for mut mount in mounts_of(container)? {
                 mount.read_only = read_only || mount.read_only && !replaces;
                 mount.origin = MountOrigin::VolumesFrom;
-                // Docker does not report these for the container that takes them over.
                 let shallow = matches!(mount.source, MountSource::Shallow(_));
-                if shallow || !mount.within.as_os_str().is_empty() {
+                if self.kind == RuntimeKind::Podman {
+                    // Podman takes the whole volume over, and with a mode a plain bind.
+                    mount.within = PathBuf::new();
+                    if let (MountSource::Shallow(host), true) = (&mount.source, replaces) {
+                        mount.source = MountSource::Host(host.clone());
+                    }
+                } else if shallow || !mount.within.as_os_str().is_empty() {
+                    // Docker does not report these for the container that takes them over.
                     mount.source = MountSource::Unknown(format!(
                         "`--volumes-from` in sandbox.extra_run_args mounts a volume's subpath or \
                          a non-recursive bind at {:?}, which AoE cannot compare; remove it",

@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use super::container_interface::{
-    ContainerConfig, CreatedFor, ImageOf, InspectedContainer, InspectedMount, ProviderSources,
-    VolumeMount,
+    docker_env_args, ContainerConfig, CreatedFor, ImageOf, InspectedContainer, InspectedMount,
+    ProviderSources, VolumeMount,
 };
-use super::error::{DockerError, Result};
-use super::fresh_inputs::{FreshImage, MountSource, Mounted};
+use super::error::{sanitize_stderr, DockerError, Result};
+use super::fresh_inputs::{self, Defaults, FreshImage, MountSource, Mounted};
 use super::image_pull;
 use super::image_update::LocalDigest;
 use super::runtime_base::RuntimeBase;
@@ -909,7 +909,45 @@ impl ContainerRuntime {
                 Some(other) => self.mounted(other, false),
             },
             |asked| self.podman_forwards_proxies(asked),
+            |args| self.defaults(name, image, config, args),
         )
+    }
+
+    /// What this runtime puts in a container from `image` when only `args` ask for anything:
+    /// read from one that is created beside the container `name`, never started, and removed.
+    /// Nothing else tells what `containers.conf` adds, above all that of a remote service.
+    fn defaults(
+        &self,
+        name: &str,
+        image: &str,
+        config: &ContainerConfig,
+        args: Vec<String>,
+    ) -> Result<Defaults> {
+        // Not under the prefix AoE lists its sandboxes by.
+        let probe = format!("aoe-probe-{name}");
+        // One a killed AoE left behind.
+        let _ = self.base.remove(&probe, true);
+        let mut create = self.base.command();
+        create.args(["create", "--name", &probe, "--pull=never"]);
+        create.args(args).args([image, "true"]);
+        // As the container's own `run` would have them, for `env_host`.
+        create.envs(docker_env_args(&config.environment).inherit);
+        let created = self.base.probe_output(&mut create).and_then(|output| {
+            if output.status.success() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(DockerError::CreateFailed(sanitize_stderr(&stderr)))
+        });
+        let read =
+            created.and_then(|()| Ok((self.inspect_env(&probe)?, self.mounted(&probe, true)?)));
+        match self.base.remove(&probe, true) {
+            Ok(()) | Err(DockerError::ContainerNotFound(_)) => {}
+            Err(error) => {
+                tracing::warn!(target: "containers.runtime", %probe, %error, "leftover container");
+            }
+        }
+        read
     }
 
     /// `ContainerConfig::sources_at_create` for this runtime.
@@ -947,16 +985,17 @@ impl ContainerRuntime {
     }
 
     /// What the container `name` has mounted, volumes by name whatever their driver binds,
-    /// since that is how a plan names them. With `tmpfs`, also its `--tmpfs`, which Docker
-    /// and Podman leave out of `Mounts`.
-    fn mounted(&self, name: &str, tmpfs: bool) -> Result<Vec<Mounted>> {
+    /// since that is how a plan names them. With `own`, as its own arguments made them: its
+    /// `--tmpfs` too, which Docker and Podman leave out of `Mounts`, and an unnamed volume by
+    /// the options that fill it.
+    fn mounted(&self, name: &str, own: bool) -> Result<Vec<Mounted>> {
         let docker = self.kind != RuntimeKind::AppleContainer;
         let args = ["container", "inspect", name];
         let value = self.inspect_json(if docker { &args } else { &args[1..] })?;
-        Self::reported_mounts(&value, docker, tmpfs)
+        Self::reported_mounts(&value, docker, own)
     }
 
-    fn reported_mounts(value: &Value, docker: bool, tmpfs: bool) -> Result<Vec<Mounted>> {
+    fn reported_mounts(value: &Value, docker: bool, own: bool) -> Result<Vec<Mounted>> {
         let inspected = if docker {
             Self::parse_inspected_container(value)?
         } else {
@@ -982,7 +1021,7 @@ impl ContainerRuntime {
         let tmpfs = value
             .pointer("/0/HostConfig/Tmpfs")
             .and_then(Value::as_object)
-            .filter(|_| tmpfs);
+            .filter(|_| own);
         let tmpfs = tmpfs.into_iter().flat_map(serde_json::Map::keys);
         let tmpfs = tmpfs.map(|path| Mounted::new(path, MountSource::Empty, false));
         let mut mounts: Vec<_> = binds.chain(others).chain(tmpfs).collect();
@@ -1004,13 +1043,31 @@ impl ContainerRuntime {
                 let subpath = entry.get("SubPath");
                 let subpath = subpath.or_else(|| entry.pointer("/VolumeOptions/Subpath"));
                 if let Some(subpath) = subpath.and_then(Value::as_str) {
-                    mount.within = subpath.trim_start_matches('/').into();
+                    mount.within = fresh_inputs::subpath(subpath);
                 }
                 let options = entry.get("Options").and_then(Value::as_array);
                 let shallow = options.is_some_and(|options| options.iter().any(|o| o == "bind"))
                     || entry.pointer("/BindOptions/NonRecursive") == Some(&Value::Bool(true));
                 if let (true, MountSource::Host(host)) = (shallow, &mount.source) {
                     mount.source = MountSource::Shallow(host.clone());
+                }
+                let source = entry.get("Source").and_then(Value::as_str);
+                let driver = entry.pointer("/VolumeOptions/DriverConfig");
+                if let (true, "", Some(driver)) = (own, source.unwrap_or_default(), driver) {
+                    let name = driver.get("Name").and_then(Value::as_str);
+                    let options = driver.get("Options").cloned().unwrap_or_default();
+                    let options = serde_json::from_value::<Option<_>>(options).map_err(|_| {
+                        DockerError::InspectFailed(
+                            "container inspect returned malformed volume options".into(),
+                        )
+                    })?;
+                    let driven = fresh_inputs::driven_volume(
+                        name.unwrap_or_default(),
+                        &options.unwrap_or_default(),
+                    );
+                    if let Some(driven) = driven {
+                        mount.source = driven;
+                    }
                 }
             }
         }
@@ -1511,11 +1568,13 @@ mod tests {
         );
     }
 
-    /// Each runtime reports the part of a source it mounted in its own place.
+    /// Each runtime reports the part of a source it mounted in its own place, and a plan from
+    /// the same `--mount` is the same delivery, one from another `--mount` is not.
     #[test]
-    fn a_reported_mount_tells_which_part_of_its_source_it_holds() {
-        use crate::containers::fresh_inputs::delivered;
+    fn an_unchanged_mount_matches_what_the_runtime_reports() {
+        use crate::containers::fresh_inputs::{delivered, same_delivery, FreshInputs};
         use serde_json::json;
+        use RuntimeKind::{Docker, Podman};
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("key"), "").unwrap();
         let source = dir.path().to_string_lossy().into_owned();
@@ -1527,43 +1586,63 @@ mod tests {
             mount[key] = value;
             mount
         };
+        let unnamed = with(&volume, "Name", json!("f".repeat(64)));
         let asked = |options: Value| json!([with(&options, "Target", json!("/root/"))]);
-        // (the mount in `Mounts`, `HostConfig.Mounts`, the path inside the volume, whether a
-        // bind leaves out what is mounted below it)
+        let options = json!({"DriverConfig": {"Options": {"o": "addr=1,ro", "type": "nfs"}}});
+        // (runtime, the mount in `Mounts`, `HostConfig.Mounts`, the `--mount` it comes from
+        // without its target, another one). e6bc56225b refused all but the plain ones.
         let rows = [
-            (volume.clone(), Value::Null, "key", false),
             (
+                Docker,
                 volume.clone(),
-                asked(json!({"VolumeOptions": {"Subpath": "sub"}})),
-                "sub/key",
-                false,
+                Value::Null,
+                "src=gcloud",
+                "src=other",
             ),
             (
+                Docker,
+                volume.clone(),
+                asked(json!({"Source": "gcloud", "VolumeOptions": {"Subpath": "sub/dir"}})),
+                "src=gcloud,volume-subpath=sub/dir",
+                "src=gcloud,volume-subpath=sub",
+            ),
+            (
+                Podman,
                 with(&volume, "SubPath", json!("/sub")),
                 Value::Null,
-                "sub/key",
-                false,
+                "src=gcloud,subpath=/sub",
+                "src=gcloud",
             ),
             (
+                Podman,
                 with(&bind, "Options", json!(["rbind"])),
                 Value::Null,
-                "",
-                false,
+                "type=bind,src=@",
+                "type=bind,src=@,bind-nonrecursive",
             ),
             (
+                Podman,
                 with(&bind, "Options", json!(["bind"])),
                 Value::Null,
-                "",
-                true,
+                "type=bind,src=@,bind-nonrecursive",
+                "type=bind,src=@",
             ),
             (
+                Docker,
                 bind.clone(),
-                asked(json!({"BindOptions": {"NonRecursive": true}})),
-                "",
-                true,
+                asked(json!({"Source": "@", "BindOptions": {"NonRecursive": true}})),
+                "type=bind,src=@,bind-recursive=disabled",
+                "type=bind,src=@",
+            ),
+            (
+                Docker,
+                unnamed,
+                asked(json!({"VolumeOptions": options})),
+                "volume-opt=type=nfs,\"volume-opt=o=addr=1,ro\"",
+                "volume-opt=type=nfs,\"volume-opt=o=addr=2,ro\"",
             ),
         ];
-        for (mount, asked, within, shallow) in rows {
+        for (kind, mount, asked, arg, other) in rows {
             let inspected = json!([{
                 "Id": "id",
                 "State": {"Running": true},
@@ -1571,12 +1650,25 @@ mod tests {
                 "HostConfig": {"Mounts": asked},
             }]);
             let held = ContainerRuntime::reported_mounts(&inspected, true, true).unwrap();
-            let (source, inside, _) = delivered(&held, "/root/key").unwrap().unwrap();
-            assert_eq!(inside, std::path::Path::new(within), "{inspected}");
-            assert_eq!(
-                matches!(source, MountSource::Shallow(_)),
-                shallow,
-                "{inspected}"
+            let held = delivered(&held, "/root/key").unwrap();
+            assert!(held.is_some(), "{inspected}");
+            let planned = |arg: &str| {
+                let kind_of = if arg.starts_with("type=") {
+                    ""
+                } else {
+                    "type=volume,"
+                };
+                let mount = format!("{kind_of}{},dst=/root", arg.replace('@', &source));
+                let mut config = ContainerConfig::default();
+                config.run_policy.extra_run_args = vec!["--mount".into(), mount];
+                let fresh = FreshInputs::new(&config, kind).unwrap();
+                let mounts = fresh.mounts(&config, |_| Ok(Vec::new())).unwrap();
+                delivered(&mounts, "/root/key").unwrap()
+            };
+            assert!(same_delivery(&planned(arg), &held), "{arg} {inspected}");
+            assert!(
+                !same_delivery(&planned(other), &held),
+                "{other} {inspected}"
             );
         }
     }

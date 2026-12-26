@@ -403,8 +403,19 @@ set_env() {
 case "$1" in
     image)
         [ "$2" = inspect ]
-        case "$*" in *Config.Env*) echo '[null,null]' ;; esac ;;
+        case "$*" in *Config.Env*) cat "$root/image-config" 2>/dev/null || echo '[null,null]' ;; esac ;;
     volume) [ "$2" = ls ]; exit 0 ;;
+    # Only what `containers.conf` adds, which here leaves out the volumes of an image.
+    create)
+        [ "$2" = --name ]
+        resource="$root/resources/probe"
+        mkdir "$resource"
+        printf '%s' "$3" > "$resource/name"
+        printf '%s' false > "$resource/running"
+        if [ -e "$root/unseen-env" ]; then cp "$root/unseen-env" "$resource/env"; fi
+        if [ -e "$root/unseen-mounts" ]; then cp "$root/unseen-mounts" "$resource/mounts"; fi
+        echo probe
+        ;;
     exec) exit 1 ;;
     run)
         shift
@@ -1019,6 +1030,7 @@ mod tests {
         ];
         const UNSEEN: &str = "OTHER=1\nANTHROPIC_VERTEX_PROJECT_ID=unseen\n";
         const UNSEEN_MOUNT: &str = r#"[{"Type":"bind","Source":"/etc/hosts","Destination":"/root/.config/gcloud/application_default_credentials.json","RW":false}]"#;
+        const IGNORED: &str = "ignored-image-volume";
         // What the runtime adds to each container unasked. 411a641a40 replaced the refused.
         #[rustfmt::skip]
         let unseen = [
@@ -1026,6 +1038,9 @@ mod tests {
             ("unseen-env", UNSEEN, ("claude", vertex, (None, "", OTHER), (None, "", UNSEEN), kept)),
             ("unseen-env", UNSEEN, ("claude", vertex, (proj, "", ""), (proj, "", ""), kept)),
             ("unseen-mounts", UNSEEN_MOUNT, ("claude", vertex, (None, "", ""), (None, "", ""), refused)),
+            // On Podman with `image_volume_mode = "ignore"`, the image now declares a volume
+            // under a mount of the user's. e6bc56225b replaced it.
+            (IGNORED, "", ("claude", vertex, (None, "", ""), (None, "", ""), kept)),
         ];
         let rows = rows.into_iter().map(|row| ("", "", row)).chain(unseen);
         for (row, running) in rows.flat_map(|row| [(row, false), (row, true)]) {
@@ -1040,6 +1055,8 @@ mod tests {
             let app = crate::session::test_support::isolate_app_dir();
             let counter = app.path().join("hook-runs");
             let env_file = app.path().join("user.env");
+            let user_config = app.path().join("user-config");
+            let ignored = added == IGNORED;
             let hook = |lines: &str| {
                 let counter = crate::session::environment::shell_escape(&counter.to_string_lossy());
                 vec![format!(
@@ -1048,6 +1065,11 @@ mod tests {
             };
             crate::session::config::update_config(|c| {
                 c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                if ignored {
+                    c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Podman;
+                    let volume = format!("{}:/root/.config", user_config.display());
+                    c.sandbox.extra_volumes = vec![volume];
+                }
                 let detect_as = &mut c.session.agent_detect_as;
                 detect_as.insert("work-claude".into(), "claude".into());
                 c.host_hooks.before_start = hook(hook_then);
@@ -1064,7 +1086,13 @@ mod tests {
                 crate::session::sandbox_login::claude::fixtures::credential(u64::MAX / 2);
             std::fs::write(claude.join(".credentials.json"), credential).unwrap();
             let (runtime, _path) = construction_runtime();
-            if !added.is_empty() {
+            if ignored {
+                let bin = runtime.path().join("bin");
+                std::os::unix::fs::symlink(bin.join("docker"), bin.join("podman")).unwrap();
+                std::fs::create_dir_all(user_config.join("gcloud")).unwrap();
+                let file = "gcloud/application_default_credentials.json";
+                std::fs::write(user_config.join(file), "").unwrap();
+            } else if !added.is_empty() {
                 std::fs::write(runtime.path().join(added), content).unwrap();
             }
             let project = runtime.path().join("project");
@@ -1081,6 +1109,14 @@ mod tests {
             std::fs::write(resource.join("running"), running.to_string()).unwrap();
             std::fs::write(resource.join("shared"), "/root/.claude/.credentials.json").unwrap();
             std::fs::write(resource.join("layer"), "").unwrap();
+            if ignored {
+                let mount = serde_json::json!([{
+                    "Type": "bind", "Source": user_config, "Destination": "/root/.config", "RW": true,
+                }]);
+                std::fs::write(resource.join("mounts"), mount.to_string()).unwrap();
+                let image = r#"[null,{"/root/.config/gcloud":{}}]"#;
+                std::fs::write(runtime.path().join("image-config"), image).unwrap();
+            }
             crate::session::config::update_config(|c| c.host_hooks.before_start = hook(hook_now))
                 .unwrap();
             set_host(host_now);
