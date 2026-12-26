@@ -109,35 +109,38 @@ pub fn change(
     Ok(Ok(list.shown()))
 }
 
-/// Replaces what the server heard instead of a word, and remembers which words were used.
-pub fn apply(text: &str) -> anyhow::Result<String> {
+/// Replaces what the server heard instead of a word. Also returns the words for [`mark_used`].
+pub fn apply(text: &str) -> anyhow::Result<(String, Vec<String>)> {
     // Without the lock, since a long text takes a while.
     let list = load()?;
     let (text, used) = list.replace(text);
     let now = now();
-    let stale: Vec<&str> = used
+    let stale = used
         .into_iter()
         .map(|index| &list.words[index])
         .filter(|word| now.saturating_sub(word.used) >= USED_STEP_SECS)
-        .map(|word| word.word.as_str())
+        .map(|word| word.word.clone())
         .collect();
-    if !stale.is_empty() {
-        if let Err(e) = mark_used(&stale, now) {
-            tracing::warn!(target: "http.api.speech", "last use of My words: {e:#}");
-        }
-    }
-    Ok(text)
+    Ok((text, stale))
 }
 
-fn mark_used(words: &[&str], now: u64) -> anyhow::Result<()> {
-    let _list = LIST.lock();
-    let mut list = load()?;
-    for word in &mut list.words {
-        if words.contains(&word.word.as_str()) {
-            word.used = now;
+/// Does nothing while the list is being saved, so slow saves cannot pile up; the next use counts too.
+pub fn mark_used(words: &[String]) {
+    let Some(_list) = LIST.try_lock() else {
+        return;
+    };
+    let marked = load().and_then(|mut list| {
+        let now = now();
+        for word in &mut list.words {
+            if words.contains(&word.word) {
+                word.used = now;
+            }
         }
+        list.save()
+    });
+    if let Err(e) = marked {
+        tracing::warn!(target: "http.api.speech", "last use of My words: {e:#}");
     }
-    list.save()
 }
 
 impl MyWords {
@@ -244,6 +247,10 @@ impl MyWords {
             wanted.extend(word.heard.iter().map(|heard| (heard.as_str(), index, true)));
             wanted.push((word.word.as_str(), index, false));
         }
+        // Only a damaged file has empty texts, and those would match everywhere.
+        wanted.retain(|(looked_for, index, _)| {
+            !looked_for.is_empty() && !self.words[*index].word.is_empty()
+        });
         wanted.sort_by_key(|(looked_for, _, replaced)| {
             std::cmp::Reverse((looked_for.chars().count(), *replaced))
         });
@@ -425,6 +432,12 @@ mod tests {
             list.replace(&format!("{marked}clippie clippie")).0,
             format!("{marked}clippie Clippy")
         );
+        let damaged: MyWords = serde_json::from_value(serde_json::json!({ "words": [
+            { "word": "kubectl", "heard": ["", "cube control"], "used": 0 },
+            { "word": "", "heard": ["run"], "used": 0 },
+        ] }))
+        .unwrap();
+        assert_eq!(damaged.replace("run cube control").0, "run kubectl");
     }
 
     #[test]

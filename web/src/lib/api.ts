@@ -4962,21 +4962,22 @@ async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords)
   return { ok: false, code: "no_words", message: "This Daemon does not have My words." };
 }
 
-export const fetchSpeechWords = () => askWords({});
-
-let lastChange: Promise<unknown> = Promise.resolve();
-/** One change at a time: each answer is the whole list, so a late one would bring an old list back. */
-function changeWords(init: RequestInit) {
-  const change = lastChange.then(() => askWords(init));
-  lastChange = change;
-  return change;
+let lastAsked: Promise<unknown> = Promise.resolve();
+/** One at a time: each answer is the whole list, so a late one would bring an old list back. */
+function askWordsInTurn(init: RequestInit) {
+  // With a deadline, so that one without an answer cannot hold back the rest.
+  const asked = lastAsked.then(() => askWords({ ...init, signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) }));
+  lastAsked = asked;
+  return asked;
 }
+
+export const fetchSpeechWords = () => askWordsInTurn({});
 
 /** `replaces` is the word as it was before an edit. */
 export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
-  changeWords(jsonInit("PUT", { ...entry, replaces }));
+  askWordsInTurn(jsonInit("PUT", { ...entry, replaces }));
 
-export const deleteSpeechWord = (word: string) => changeWords(jsonInit("DELETE", { word }));
+export const deleteSpeechWord = (word: string) => askWordsInTurn(jsonInit("DELETE", { word }));
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 

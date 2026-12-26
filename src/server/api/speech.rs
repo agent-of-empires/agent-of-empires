@@ -233,9 +233,16 @@ pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
     };
     let text = if use_my_words {
         let heard = text.clone();
-        stored_words(move || words::apply(&heard))
-            .await
-            .unwrap_or(text)
+        match stored_words(move || words::apply(&heard)).await {
+            Ok((text, used)) => {
+                if !used.is_empty() {
+                    // Not waited for: a slow disk must not hold the text back.
+                    tokio::task::spawn_blocking(move || words::mark_used(&used));
+                }
+                text
+            }
+            Err(_) => text,
+        }
     } else {
         text
     };

@@ -14,6 +14,7 @@ afterEach(() => {
   cleanup();
   server.resetHandlers();
   toastBus.handler = null;
+  vi.restoreAllMocks();
 });
 afterAll(() => server.close());
 
@@ -134,12 +135,13 @@ it("keeps what is typed in a reopened row when its rename is answered late", asy
     waiting.pop()!(HttpResponse.json({ words: [{ word: to, heard: [] }, words[1]], hinted: 2 }));
   };
   await rename("merge", "rebase", async () => {
-    fireEvent.change(await search(), { target: { value: "mer" } });
+    fireEvent.change(await search(), { target: { value: "merge" } });
     fireEvent.click(screen.getByRole("button", { name: "Edit merge" }));
     fireEvent.change(field("Always write it for"), { target: { value: "re base" } });
     field("Always write it for").focus();
   });
-  await waitFor(() => expect(rows()).toEqual([]));
+  // Offered once the answer took "merge" out of the list.
+  await screen.findByRole("button", { name: "Add “merge”" });
   expect(document.activeElement).toBe(field("Always write it for"));
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(sent.at(-1)).toEqual({ word: "rebase", heard: ["re base"], replaces: "rebase" }));
@@ -151,6 +153,17 @@ it("keeps what is typed in a reopened row when its rename is answered late", asy
   });
   await screen.findByRole("button", { name: "Edit squash" });
   expect([field("Word").value, field("Always write it for").value]).toEqual(["nginx", "engine"]);
+
+  // Cancel drops the sent draft, so the next one starts with the old name.
+  await rename("squash", "fixup", async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Edit nginx" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit squash" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit squash" }));
+    fireEvent.change(field("Always write it for"), { target: { value: "fix up" } });
+  });
+  await waitFor(() => expect(field("Word").value).toBe("fixup"));
+  expect(field("Always write it for").value).toBe("fix up");
 });
 
 it("sends a change once the one before it is answered, so the newest list stays", async () => {
@@ -168,10 +181,13 @@ it("sends a change once the one before it is answered, so the newest list stays"
   fireEvent.click(screen.getByRole("button", { name: "Delete" }));
   await waitFor(() => expect(rows()).toEqual(["Edit nginx"]));
 
+  const fetched = vi.spyOn(window, "fetch");
   fireEvent.click(screen.getByRole("button", { name: "Edit nginx" }));
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   undo();
   await waitFor(() => expect(waiting).toHaveLength(1));
+  // Undo asked too, but its request waits.
+  expect(fetched).toHaveBeenCalledOnce();
   waiting[0]!(HttpResponse.json({ words: [nginx], hinted: 1 }));
   await waitFor(() => expect(waiting).toHaveLength(2));
   waiting[1]!(HttpResponse.json({ words: [merge, nginx], hinted: 2 }));
@@ -264,4 +280,138 @@ it.each([
   server.use(http.get("*/api/speech/words", answer));
   render(<MyWords />);
   expect(await screen.findByText(message)).toBeTruthy();
+});
+
+/** Answers each change only when the test says so. */
+const slowly = (sent: unknown[] = []) => {
+  const waiting: ((answer: Response) => void)[] = [];
+  const later = async ({ request }: { request: Request }) => {
+    sent.push(await request.json());
+    return new Promise<Response>((resolve) => waiting.push(resolve));
+  };
+  server.use(http.put("*/api/speech/words", later), http.delete("*/api/speech/words", later));
+  return async (...words: { word: string; heard: string[] }[]) => {
+    await waitFor(() => expect(waiting).toHaveLength(1));
+    waiting.pop()!(HttpResponse.json({ words, hinted: words.length }));
+  };
+};
+const press = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
+const heardField = () => screen.getByLabelText<HTMLInputElement>("Always write it for");
+
+it("goes on as an edit when a word is added while its form is open again", async () => {
+  const sent: unknown[] = [];
+  server.use(listed());
+  const answer = slowly(sent);
+  render(<MyWords />);
+  fireEvent.change(await search(), { target: { value: "zsh" } });
+  press("Add “zsh”");
+  press("Add");
+  fireEvent.change(await search(), { target: { value: "zs" } });
+  fireEvent.change(await search(), { target: { value: "zsh" } });
+  press("Add “zsh”");
+  fireEvent.change(heardField(), { target: { value: "z shell" } });
+  heardField().focus();
+  await answer({ word: "zsh", heard: [] });
+  await screen.findByRole("button", { name: "Save" });
+  expect([heardField().value, document.activeElement]).toEqual(["z shell", heardField()]);
+  expect(rows()).toEqual([]);
+  press("Save");
+  await answer({ word: "zsh", heard: ["z shell"] });
+  await waitFor(() => expect(rows()).toEqual(["Edit zsh, always written for z shell"]));
+  expect(sent.at(-1)).toEqual({ word: "zsh", heard: ["z shell"], replaces: "zsh" });
+});
+
+it("leaves the focus where the user put it while a change was on its way", async () => {
+  const words = ["merge", "nginx"].map((word) => ({ word, heard: [] as string[] }));
+  server.use(listed(...words));
+  const answer = slowly();
+  render(<MyWords />);
+  for (const [button, left] of [
+    ["Save", words],
+    ["Delete", words.slice(1)],
+  ] as const) {
+    fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
+    press(button);
+    const filter = screen.getByRole("button", { name: /^Replacing/ });
+    filter.focus();
+    await answer(...left);
+    await waitFor(() => expect(screen.queryByLabelText("Word")).toBeNull());
+    expect(document.activeElement).toBe(filter);
+  }
+});
+
+it("keeps an open row under Replacing when an earlier save takes its last replacement", async () => {
+  const words = [
+    { word: "merge", heard: ["murge, twice"] },
+    { word: "nginx", heard: ["engine x"] },
+  ];
+  const sent: unknown[] = [];
+  server.use(listed(...words));
+  const answer = slowly(sent);
+  render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: "Replacing 2" }));
+  press(/^Edit merge/);
+  // A text with a comma, which only another Client can save, stays one text.
+  press("Save");
+  await answer(...words);
+  await waitFor(() => expect(screen.queryByLabelText("Word")).toBeNull());
+  expect(sent).toEqual([{ ...words[0], replaces: "merge" }]);
+
+  press(/^Edit merge/);
+  fireEvent.change(heardField(), { target: { value: "" } });
+  press("Save");
+  press(/^Edit nginx/);
+  press(/^Edit merge/);
+  fireEvent.change(heardField(), { target: { value: "mersh" } });
+  await answer({ word: "merge", heard: [] }, words[1]!);
+  await screen.findByRole("button", { name: "Replacing 1" });
+  expect(heardField().value).toBe("mersh");
+});
+
+it("shows a change that is answered after the list was closed and opened again, and an Undo from before", async () => {
+  const [merge, nginx] = ["merge", "nginx"].map((word) => ({ word, heard: [] as string[] }));
+  let words = [merge!, nginx!];
+  server.use(http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: 2 })));
+  const answer = slowly();
+  let undo: () => unknown = () => {};
+  toastBus.handler = { error: vi.fn(), info: vi.fn(), infoAction: (_, __, act) => ((undo = act), () => {}) };
+  const first = render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
+  const fetched = vi.spyOn(window, "fetch");
+  press("Delete");
+  first.unmount();
+  render(<MyWords />);
+  await waitFor(() => expect(fetched).toHaveBeenCalled());
+  // The list is read after the change, not beside it.
+  expect(fetched).toHaveBeenCalledOnce();
+  await answer(...(words = [nginx!]));
+  await waitFor(() => expect(rows()).toEqual(["Edit nginx"]));
+  undo();
+  await answer(merge!, nginx!);
+  await waitFor(() => expect(rows()).toEqual(["Edit merge", "Edit nginx"]));
+});
+
+it("moves the focus to the first new row on Show all", async () => {
+  server.use(listed(...Array.from({ length: 14 }, (_, n) => ({ word: `term${n + 10}`, heard: [] }))));
+  render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: "Show all 14" }));
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit term22" }));
+});
+
+it("gives up on a change without an answer, and lets the next one through", async () => {
+  const words = [{ word: "merge", heard: [] }];
+  server.use(listed(...words));
+  const answer = slowly();
+  render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
+  const deadline = new AbortController();
+  vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  press("Save");
+  await screen.findByRole("group");
+  await waitFor(() => expect(AbortSignal.timeout).toHaveBeenCalled());
+  deadline.abort();
+  expect((await screen.findByRole("alert")).textContent).toBe("Could not reach the Daemon.");
+  press("Save");
+  await answer(...words);
+  await waitFor(() => expect(screen.queryByLabelText("Word")).toBeNull());
 });
