@@ -4525,8 +4525,7 @@ preassign = true
             resume_contract(&binding("omp", store), false, "omp", None),
             (true, omp)
         );
-        // A sidecar launch records no store, so it answers with the
-        // declaration's backend: there is nothing for the built-in reader.
+        // Without a recorded store there is nothing for the built-in reader.
         assert_eq!(
             resume_contract(
                 &binding("omp", &[]),
