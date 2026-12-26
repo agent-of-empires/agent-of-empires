@@ -615,9 +615,7 @@ impl ConversationCarry {
                     "could not carry the fork's parent conversation {} to the new account",
                     parent.session_id
                 );
-                return Ok(relocated);
-            }
-            if self.required && !self.session_ids.is_empty() {
+            } else if self.required && !self.session_ids.is_empty() {
                 self.execute()
                     .context("could not carry the conversation to the new account")?;
             } else {

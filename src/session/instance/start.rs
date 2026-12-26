@@ -2207,6 +2207,12 @@ preassign = true
         assert!(command.contains(&fork), "{command}");
     }
 
+    fn fork_refusals(row: &mut Instance) -> [anyhow::Error; 2] {
+        let live_pane = row.preflight_resume_launch().unwrap_err();
+        let launch = row.prepare_launch_command(row.conversation_state());
+        [live_pane, launch.err().unwrap()]
+    }
+
     #[test]
     #[serial_test::serial]
     fn an_unwritten_claude_fork_forks_again_until_its_child_is_written() {
@@ -2263,12 +2269,7 @@ preassign = true
         stopped.preflight_resume_launch().unwrap();
 
         std::fs::remove_dir_all(&shared).unwrap();
-        let live_pane = stopped.preflight_resume_launch().unwrap_err();
-        let launch = stopped
-            .prepare_launch_command(stopped.conversation_state())
-            .err()
-            .unwrap();
-        for error in [live_pane, launch] {
+        for error in fork_refusals(&mut stopped) {
             let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
             assert_eq!(refusal.0, ManagedResumeCause::ForkParentMissing);
             assert!(format!("{error:#}").contains(FORK_PARENT), "{error:#}");
@@ -2291,12 +2292,7 @@ preassign = true
         std::fs::create_dir(&moved).unwrap();
         stopped.project_path = moved.to_str().unwrap().into();
 
-        let live_pane = stopped.preflight_resume_launch().unwrap_err();
-        let launch = stopped
-            .prepare_launch_command(stopped.conversation_state())
-            .err()
-            .unwrap();
-        for error in [live_pane, launch] {
+        for error in fork_refusals(&mut stopped) {
             let refusal = error.downcast_ref::<ManagedResumeRefused>();
             let cause = refusal.map(|refusal| refusal.0);
             assert_eq!(

@@ -970,7 +970,6 @@ impl Instance {
         self.resume_binding.clone().filter(|_| absent)
     }
 
-    /// Returns whether an unwritten fork was restored.
     pub(super) fn restore_unwritten_fork(&mut self) -> Result<bool> {
         let Some(parent) = self.unwritten_fork_parent() else {
             return Ok(false);

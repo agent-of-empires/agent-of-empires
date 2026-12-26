@@ -3418,8 +3418,7 @@ impl ConversationState {
         matches!(self.intent, ResumeIntent::Fork { .. }) && self.session_id.is_none()
     }
 
-    /// Whether a launch spends this intent, in which case the durable state falls back to
-    /// `Default`.
+    /// Falls back to `Default` if a launch spends this intent; returns whether it did.
     pub(crate) fn promote_on_launch(&mut self, has_publisher: bool) -> bool {
         let is_fork = matches!(self.intent, ResumeIntent::Fork { .. });
         let promotes = matches!(self.intent, ResumeIntent::Cleared)
@@ -3445,7 +3444,7 @@ impl ConversationState {
                 .as_ref()
                 .is_some_and(|minted| minted.session_id == child)
             && crate::agents::native_definition(&execution.agent).is_some_and(|agent| {
-                matches!(agent.fork_strategy, crate::agents::ForkStrategy::ClaudeFork)
+                agent.fork_strategy == crate::agents::ForkStrategy::ClaudeFork
             })
             && execution.filesystem == "host"
             && execution.cwd_filesystem == "host";
