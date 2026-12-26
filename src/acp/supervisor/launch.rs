@@ -8032,6 +8032,13 @@ time.sleep(60)
         let launches = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed_launches = launches.clone();
         let supervisor = Supervisor::new(VecSink::new())
+            .with_launcher(Arc::new(move |config, _| {
+                observed_launches
+                    .lock()
+                    .unwrap()
+                    .push(config.stored_acp_session_id);
+                Box::pin(async { Err(AcpError::Spawn("observed retry launch".into())) })
+            }))
             .with_adapter_installer(Arc::new(move |_| {
                 let first = observed_setups.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                 Box::pin(async move {
@@ -8041,13 +8048,6 @@ time.sleep(60)
                         Ok(())
                     }
                 })
-            }))
-            .with_launcher(Arc::new(move |config, _| {
-                observed_launches
-                    .lock()
-                    .unwrap()
-                    .push(config.stored_acp_session_id);
-                Box::pin(async { Err(AcpError::Spawn("observed retry launch".into())) })
             }));
         let new_request = || SpawnRequest {
             source_profile: Some(row.source_profile.clone()),

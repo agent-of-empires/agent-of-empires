@@ -2460,7 +2460,7 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
         let unknown = matches!(
             outcome,
             Err(SupervisorError::Acp(
-                crate::acp::acp_client::AcpError::ResetOutcomeUnknown(_)
+                crate::acp::acp_client::AcpError::ResetOutcomeUnknown
             ))
         );
         // After the stop above, which lands only while the prompt is the latest event.
@@ -2475,7 +2475,12 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                     } else {
                         PromptHandoffOutcome::Refused
                     },
-                    reason: error.to_string(),
+                    reason: match error {
+                        SupervisorError::Acp(
+                            error @ crate::acp::acp_client::AcpError::ResetOutcomeUnknown,
+                        ) => error.to_string(),
+                        error => error.to_string(),
+                    },
                     attempt: seq,
                 },
             );

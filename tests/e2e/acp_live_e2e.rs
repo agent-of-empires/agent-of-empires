@@ -199,7 +199,7 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
             String::from_utf8_lossy(&h.run_cli(&["acp", "logs", "--session", &session_id]).stdout)
         );
         if status == reqwest::StatusCode::CONFLICT
-            && body.contains("Conversation establishment is unresolved")
+            && body.contains("We could not confirm which conversation can receive messages")
         {
             Ok(body)
         } else {
@@ -583,7 +583,7 @@ fn assert_selected_claude_store_survives_stop_and_respawn(hold_load: bool) {
                     .text()
                     .await
                     .unwrap()
-                    .contains("Conversation establishment is unresolved"),
+                    .contains("We could not confirm which conversation can receive messages"),
                 "a stopped Load without a result must require explicit recovery",
             );
 

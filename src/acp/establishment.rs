@@ -2253,7 +2253,7 @@ impl NativeEstablishmentReceipt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EstablishmentRefusal {
     #[error(
-        "Conversation establishment is unresolved; choose Retry same or Start fresh explicitly"
+        "We could not confirm which conversation can receive messages. Choose a recovery option before sending again."
     )]
     Unresolved,
     #[error("No retained conversation or fresh-start consent was selected")]

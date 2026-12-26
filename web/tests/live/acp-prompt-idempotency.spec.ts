@@ -335,7 +335,7 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
         // A surviving worker does not prove which conversation the adapter selected.
         const fresh = await api.prompt({ prompt_id: "fresh", text: "explicit prompt in the current context" });
         expect(fresh.status).toBe(409);
-        expect(await fresh.text()).toMatch(/Conversation establishment is unresolved/i);
+        expect(await fresh.text()).toContain("We could not confirm which conversation can receive messages.");
       }
 
       await serve.restart();
@@ -390,6 +390,9 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
         await expect(page.getByRole("dialog")).toContainText("Your saved messages stay visible");
         await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
         await expect(page.getByText("held before reset", { exact: true })).toBeVisible();
+        await expect(page.getByTestId("user-message-send-failure")).toHaveText(
+          "The agent may have started a new conversation. Your saved messages are still available.",
+        );
         const capture = info.outputPath("native-input-unavailable.png");
         await page.screenshot({ path: capture, fullPage: true, animations: "disabled" });
         await info.attach("native-input-unavailable", { path: capture, contentType: "image/png" });
@@ -408,7 +411,7 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
           unavailability: { source: "runner_record", cause: "ownership_unconfirmed", phase: "establishing" },
         });
       } else {
-        expect(await stillBlocked.text()).toMatch(/Conversation establishment is unresolved/i);
+        expect(await stillBlocked.text()).toContain("We could not confirm which conversation can receive messages.");
       }
     },
   );

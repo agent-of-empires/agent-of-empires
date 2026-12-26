@@ -484,7 +484,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(SupervisorError::Acp(AcpError::ResetFailed(message)));
             }
             ResetSessionOutcome::Unknown { message } => {
-                return Err(SupervisorError::Acp(AcpError::ResetOutcomeUnknown(message)));
+                warn!(target: "acp.establishment", session = %session_id, %message, "conversation reset not confirmed");
+                return Err(SupervisorError::Acp(AcpError::ResetOutcomeUnknown));
             }
         }
         // An explicit persisted mode wins over the yolo bool, as on spawn.

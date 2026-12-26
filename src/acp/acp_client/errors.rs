@@ -80,8 +80,10 @@ pub enum AcpError {
     /// The reset did not establish a durably confirmed replacement.
     #[error("conversation reset failed: {0}")]
     ResetFailed(String),
-    #[error("conversation reset outcome is unknown: {0}")]
-    ResetOutcomeUnknown(String),
+    #[error(
+        "The agent may have started a new conversation. Your saved messages are still available."
+    )]
+    ResetOutcomeUnknown,
     /// The adapter refused the mode or does not advertise it, or the host does not admit it.
     /// A connection lost before the answer is `AgentExited`, not a refusal.
     #[error("mode not applied: {0}")]

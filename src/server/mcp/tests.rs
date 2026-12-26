@@ -1930,9 +1930,10 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
         );
         assert_eq!(created["prompt_sent"], false, "{case}: {created}");
         assert!(
-            created["prompt_error"].as_str().is_some_and(
-                |message| message.contains("Conversation establishment is unresolved")
-            ),
+            created["prompt_error"]
+                .as_str()
+                .is_some_and(|message| message
+                    .contains("We could not confirm which conversation can receive messages")),
             "{case}: {created}"
         );
         assert!(
