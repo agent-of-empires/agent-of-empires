@@ -1278,6 +1278,7 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
             continue;
         };
         let payload = super::push_send::PushPayload {
+            kind: None,
             title: title.clone(),
             body: body.clone(),
             url,

@@ -11,6 +11,7 @@ use aoe_plugin_api::agent_integration::{
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use crate::acp::resolved_agent::Provenance;
 use crate::json_probe::JsonProbe;
@@ -294,6 +295,9 @@ pub struct AgentProfile {
     pub oneshot_gate: Option<&'static str>,
     /// Case-insensitive line regexes of the startup banner dropped from a one-shot capture.
     pub oneshot_strip_patterns: &'static [&'static str],
+    /// Shortest silent-orphan grace, for an agent that can work for minutes without reporting
+    /// anything. Zero leaves the configured grace alone. Never sent to clients.
+    pub silent_orphan_grace_floor: Duration,
     /// Core has reviewed the agent's mode taxonomy. Read only through
     /// [`SessionProfile::reviewed`], which also requires a trusted provenance.
     taxonomy_reviewed: bool,
@@ -473,6 +477,7 @@ impl AgentProfile {
             fullscreen_probe: None,
             oneshot_gate: None,
             oneshot_strip_patterns: &[],
+            silent_orphan_grace_floor: Duration::ZERO,
             taxonomy_reviewed: false,
         }
     }
@@ -692,6 +697,8 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
             .into();
         p.oneshot_gate = Some("claude code");
         p.oneshot_strip_patterns = CLAUDE_BANNER_PATTERNS;
+        // Some models send thinking only once it ends; the longest block timed took 444s (#7378).
+        p.silent_orphan_grace_floor = Duration::from_secs(480);
         p.taxonomy_reviewed = true;
     })
 });
@@ -745,6 +752,8 @@ pub static CODEX: CoreProfile = LazyLock::new(|| {
             read: strs(&["view_file", "read_file", "read"]),
             ..CardAliases::default()
         };
+        // Sends a tool call only once it is written; the longest wait for one was 194s (#7378).
+        p.silent_orphan_grace_floor = Duration::from_secs(300);
         p.taxonomy_reviewed = true;
     })
 });

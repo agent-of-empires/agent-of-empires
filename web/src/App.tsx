@@ -52,7 +52,7 @@ import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
 import { useConnectionRetry } from "./hooks/useConnectionRetry";
 import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
-import { useLatestRef } from "./hooks/useLatestRef";
+import { useLatestReader, useLatestRef } from "./hooks/useLatestRef";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
 import { createToasts, focusNavigation, noticedSessions, withFocusMode } from "./lib/focusMode";
@@ -81,8 +81,24 @@ import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
-import { useDeviceSurface } from "./hooks/useSessionSurfaces";
-import { selectionRaisesKeyboard, structuredCandidates, unopenedSurface, type Surface } from "./lib/sessionSurface";
+import {
+  publishSessionSurfaces,
+  sessionSurfaceIdentity,
+  useDeviceSurface,
+  useSurfaceCapabilityReader,
+} from "./hooks/useSessionSurfaces";
+import { useSwitchViewSeq } from "./hooks/useSwitchViewSeq";
+import {
+  selectionRaisesKeyboard,
+  sessionRuntime,
+  structuredCandidates,
+  surfaceSwitchIsDeviceLocal,
+  switchOffer,
+  unopenedSurface,
+  type Surface,
+  type SurfacePreference,
+} from "./lib/sessionSurface";
+import { preferenceFor, readSurfacePreference } from "./lib/surfacePreference";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { usePrefetchWhen } from "./hooks/usePrefetchWhen";
@@ -127,6 +143,8 @@ import {
   stopSession,
   startSession,
   acpEnable,
+  fetchSessionSurfaces,
+  type SessionSurfaces,
   fetchAbout,
   fetchSettings,
   reportTelemetrySeen,
@@ -534,6 +552,9 @@ function isInsideEditable(target: EventTarget | null): boolean {
   return false;
 }
 
+const SWITCH_VIEW_SURFACES_DEADLINE_MS = 5_000;
+const SWITCH_VIEW_SURFACES_RETRIES = 2;
+
 const noop = (): void => {};
 
 // "snooze" opens the picker, counted when a duration is picked; trash and restore are core.
@@ -744,6 +765,7 @@ function AppContent({
   useOrphanSweep(sessions, sessionsLoaded, error, sessionsIncomplete, trashedCount);
 
   const pluginUiEntries = usePluginUiEntries();
+  const readSurfaceCapability = useSurfaceCapabilityReader();
   const openPluginPage = pluginPageMatch
     ? pluginPages?.find(
         (p) => p.plugin_id === pluginPageMatch.params.pluginId && p.id === pluginPageMatch.params.pageId,
@@ -1070,12 +1092,16 @@ function AppContent({
   const activeSession = activeWorkspace?.sessions.find((s) => s.id === activeSessionId);
   // Read when a create that outlived the wizard finishes.
   const activeSessionIdRef = useLatestRef(activeSessionId);
+  const readSessions = useLatestReader(sessions);
   const focusSession = useFocusSession(focusSessionId, activeSession, openedSessionSettled);
   const view = activeSession?.view;
   // What this browser draws for the Session, which is not the runtime: a pane runtime serves a
   // terminal and, where its plugin feeds one, a structured surface.
   const deviceSurface = useDeviceSurface(activeSession ?? null);
+  const setSurfacePreference = deviceSurface.setPreference;
   const surface = deviceSurface.surface;
+  const { canChoose: canChooseSurface, choose: chooseSurface } = deviceSurface;
+  const { begin: beginSwitchView, supersede: supersedeSwitchView, isCurrent: isCurrentSwitchView } = useSwitchViewSeq();
   // The views the panel keeps mounted: every worker's, plus the pane Sessions this device has
   // drawn as cards, so another Session becoming active does not unmount their feeds.
   const structuredSessions = useMemo(
@@ -1084,8 +1110,17 @@ function AppContent({
   );
   // Offered only where the runtime serves both, so the choice has something to change.
   const surfaceChoice = useMemo(
-    () => (deviceSurface.canChoose ? { surface, choose: deviceSurface.choose } : null),
-    [deviceSurface.canChoose, deviceSurface.choose, surface],
+    () =>
+      canChooseSurface
+        ? {
+            surface,
+            choose: (next: Surface) => {
+              supersedeSwitchView();
+              chooseSurface(next);
+            },
+          }
+        : null,
+    [canChooseSurface, chooseSurface, surface, supersedeSwitchView],
   );
   // The surface this device draws for a Session: the resolved one for the open Session, whose
   // document this dashboard reads, and for one it has not opened the surface it will actually
@@ -1482,7 +1517,11 @@ function AppContent({
   const { wizardRestore, reopenFailure, clearRestore } = useWizardReopen(showSessionWizard, setShowSessionWizard);
   const [deletingSessions, setDeletingSessions] = useState<SessionResponse[]>([]);
   const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
-  const [switchViewTarget, setSwitchViewTarget] = useState<{ sessionId: string; toStructured: boolean } | null>(null);
+  const [switchViewTarget, setSwitchViewTarget] = useState<{
+    sessionId: string;
+    toStructured: boolean;
+    preferenceAtOpen: SurfacePreference;
+  } | null>(null);
   // `serverAbout === null` conflates "not fetched yet" with "fetch failed", so
   // the tips auto-pop gates on an explicit loaded flag instead.
   const [serverAboutLoaded, setServerAboutLoaded] = useState(false);
@@ -1770,9 +1809,85 @@ function AppContent({
     ? (workspaces.flatMap((w) => w.sessions).find((s) => s.id === switchViewTarget.sessionId) ?? null)
     : null;
 
-  const handleSwitchView = useCallback((sessionId: string, toStructured: boolean) => {
-    setSwitchViewTarget({ sessionId, toStructured });
-  }, []);
+  const handleSwitchView = useCallback(
+    async (sessionId: string, toStructured: boolean, expectedDeviceLocal?: boolean) => {
+      const target: Surface = toStructured ? "structured" : "terminal";
+      const seq = beginSwitchView();
+      let session = readSessions().find((s) => s.id === sessionId);
+      if (!session) return;
+      const preferenceAtStart = readSurfacePreference();
+      // A Worker never serves a terminal, so switching a known Worker to the terminal is always a
+      // conversion. Skip the read and let the switch dialog run its terminal precheck.
+      if (target === "terminal" && sessionRuntime(session) === "structured") {
+        // The displayed action must have been a conversion for this to be safe to run.
+        if (expectedDeviceLocal === true) {
+          toastBus.handler?.error("That session changed. Please try again.");
+          return;
+        }
+        setSwitchViewTarget({ sessionId, toStructured: false, preferenceAtOpen: readSurfacePreference() });
+        return;
+      }
+      let capability = readSurfaceCapability();
+      let identity = sessionSurfaceIdentity(session);
+      let surfaces: SessionSurfaces | null = null;
+      let settled = false;
+      for (let attempt = 0; attempt <= SWITCH_VIEW_SURFACES_RETRIES; attempt++) {
+        surfaces = await fetchSessionSurfaces(sessionId, AbortSignal.timeout(SWITCH_VIEW_SURFACES_DEADLINE_MS));
+        if (!isCurrentSwitchView(seq)) return;
+        const latest = readSessions().find((s) => s.id === sessionId);
+        if (!latest) return;
+        const latestIdentity = sessionSurfaceIdentity(latest);
+        const latestCapability = readSurfaceCapability();
+        session = latest;
+        if (latestIdentity !== identity || latestCapability !== capability) {
+          identity = latestIdentity;
+          capability = latestCapability;
+          // The row moved while this read was in flight; give React a tick to commit it before re-reading.
+          // This is not a poll wait: a row that has not updated by the last attempt is a stale read.
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          continue;
+        }
+        // A surfaces document whose runtime disagrees with this row is a stale row (for example after
+        // a conversion from another device); retry a few times, then report a recoverable error.
+        const expectedRuntime = sessionRuntime(session) === "structured" ? "worker" : "pane";
+        if (surfaces && surfaces.runtime !== expectedRuntime) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          continue;
+        }
+        if (surfaces) {
+          settled = true;
+          break;
+        }
+        // A failed or timed-out read: wait briefly too, so three of them do not fire back to back.
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if (!settled) {
+        toastBus.handler?.error("Couldn't read this Session's view options. Please try again.");
+        return;
+      }
+      const actualDeviceLocal = surfaces ? surfaceSwitchIsDeviceLocal(session, surfaces, target) : false;
+      // The surfaces read at click time must agree with the action the menu advertised; a provider
+      // change in between leaves the displayed choice stale, so ask for a new selection instead.
+      if (expectedDeviceLocal !== undefined && expectedDeviceLocal !== actualDeviceLocal) {
+        toastBus.handler?.error("That session changed. Please try again.");
+        return;
+      }
+      if (surfaces && actualDeviceLocal) {
+        // Another tab changed the shared preference while this read was in flight: keep that
+        // newer choice instead of overwriting it with this older action.
+        if (readSurfacePreference() !== preferenceAtStart) return;
+        publishSessionSurfaces(session, surfaces, capability);
+        const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";
+        setSurfacePreference(preferenceFor(target, runtimeView));
+        toastBus.handler?.info(
+          target === "structured" ? "Showing structured view on this device" : "Showing terminal on this device",
+        );
+        return;
+      }
+      setSwitchViewTarget({ sessionId, toStructured, preferenceAtOpen: readSurfacePreference() });
+    },
+    [setSurfacePreference, beginSwitchView, isCurrentSwitchView, readSurfaceCapability, readSessions],
+  );
   // The startup error banner's way out, where the server allows the switch. Each
   // mounted Structured view switches its own Session.
   const canSwitchToTerminal = !caps.readOnly && caps.canUseTerminal;
@@ -1781,6 +1896,7 @@ function AppContent({
 
   const handleConfirmSwitchView = useCallback(async () => {
     if (!switchViewTarget) return;
+    supersedeSwitchView();
     // Keep the dialog mounted through the request so its "Switching..." spinner
     // shows; close it once the switch resolves.
     const enabled = await acpEnable(switchViewTarget.sessionId);
@@ -1790,14 +1906,21 @@ function AppContent({
       return;
     }
     toastBus.handler?.info("Switched to structured view");
-  }, [switchViewTarget]);
+  }, [switchViewTarget, supersedeSwitchView]);
 
   // The dialog runs the switch to terminal itself and stays open on a refusal.
   // A stale dialog's late success must not close a dialog retargeted to another session.
-  const handleSwitchedToTerminal = useCallback((sessionId: string) => {
-    setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
-    toastBus.handler?.info("Switched to terminal");
-  }, []);
+  const handleSwitchedToTerminal = useCallback(
+    (sessionId: string, preferenceAtOpen: SurfacePreference) => {
+      supersedeSwitchView();
+      if (readSurfacePreference() === preferenceAtOpen) {
+        setSurfacePreference(preferenceFor("terminal", "terminal"));
+      }
+      setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
+      toastBus.handler?.info("Switched to terminal");
+    },
+    [setSurfacePreference, supersedeSwitchView],
+  );
 
   const handleStartSession = useCallback(
     async (sessionId: string) => {
@@ -2503,6 +2626,32 @@ function AppContent({
           void writeClipboard(branch).then((ok) => (ok ? reportInfo("Branch copied") : reportError("Couldn't copy"))),
       });
     }
+    if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
+      // A pane (terminal runtime) waits for the surfaces read before offering, so a pending read
+      // does not label a device-local switch as a runtime conversion.
+      if (!(sessionRuntime(s) === "terminal" && deviceSurface.read === "pending")) {
+        const offer = switchOffer(surface);
+        const deviceLocal = surfaceSwitchIsDeviceLocal(s, deviceSurface.document, offer);
+        // Archived rows keep the no-launch Worker-to-Terminal conversion; trashed rows and
+        // archived Pane-to-Worker conversions stay blocked, since the Daemon refuses them.
+        const archivedConversion = !deviceLocal && (s.trashed_at || (s.archived_at && offer !== "terminal"));
+        // A Terminal conversion needs the terminal capability; a writable CityHall client has none.
+        if (!archivedConversion && !(offer === "terminal" && !deviceLocal && !caps.canUseTerminal)) {
+          items.push({
+            id: `switch-view:${s.id}`,
+            label: deviceLocal
+              ? offer === "structured"
+                ? "Show structured view on this device"
+                : "Show terminal on this device"
+              : offer === "structured"
+                ? "Switch to structured view…"
+                : "Switch to terminal…",
+            icon: offer === "structured" ? Sparkles : SquareTerminal,
+            onClick: () => void handleSwitchView(s.id, offer === "structured", deviceLocal),
+          });
+        }
+      }
+    }
     items.push(
       s.pinned_at != null
         ? { label: "Unpin", icon: PinOff, onClick: () => void handleSessionStateAction(s.id, "unpin") }
@@ -2523,7 +2672,21 @@ function AppContent({
     // Cycle mode is the agent's, a group of its own above the Session's actions.
     if (cycle && items[1]) items[1] = { ...items[1], separated: true };
     return items;
-  }, [singlePane, activeSession, caps.readOnly, rightPanelView, cycleTap, handleSessionStateAction, handleStopSession]);
+  }, [
+    singlePane,
+    activeSession,
+    caps.readOnly,
+    caps.canUseTerminal,
+    rightPanelView,
+    cycleTap,
+    handleSessionStateAction,
+    handleStopSession,
+    deviceSurface.canChoose,
+    deviceSurface.document,
+    deviceSurface.read,
+    surface,
+    handleSwitchView,
+  ]);
 
   const commandActions = useCommandActions({
     sessions,
@@ -3664,7 +3827,8 @@ function AppContent({
                     : {
                         toStructured: false as const,
                         sessionId: switchViewTarget.sessionId,
-                        onSwitched: () => handleSwitchedToTerminal(switchViewTarget.sessionId),
+                        onSwitched: () =>
+                          handleSwitchedToTerminal(switchViewTarget.sessionId, switchViewTarget.preferenceAtOpen),
                       })}
                   sessionTitle={switchViewSession.title}
                   onCancel={() => setSwitchViewTarget(null)}

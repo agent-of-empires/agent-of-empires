@@ -164,7 +164,49 @@ pub(super) fn wrap_cells(line: &str, cols: usize) -> Vec<String> {
     rows
 }
 
+/// The open yes/no question, laid out for the hint area. The answers go on
+/// the question's last row.
+struct ConfirmPrompt {
+    question: Vec<Line<'static>>,
+    /// Choice, column and label of each answer.
+    answers: [(bool, u16, Span<'static>); 2],
+}
+
 impl NewSessionDialog {
+    fn confirm_prompt(&self, theme: &Theme, cols: u16) -> Option<ConfirmPrompt> {
+        let (text, selected) = match (self.confirm_create_dir, self.confirm_host_fork) {
+            (Some(selected), _) => ("⚠ Path does not exist. Create?", selected),
+            (None, Some(selected)) => ("⚠ Sandbox is your default. Fork on the host?", selected),
+            (None, None) => return None,
+        };
+        let answer = |choice: bool, label| {
+            let style = if choice == selected {
+                Style::default().fg(theme.accent).bold()
+            } else {
+                Style::default().fg(theme.dimmed)
+            };
+            Span::styled(label, style)
+        };
+        let (yes, no) = (answer(true, "[y]es"), answer(false, "[N]o"));
+        let [yes_width, no_width] = [&yes, &no].map(|span| span.width() as u16);
+        let mut question: Vec<Line> = wrap_prompt(text, cols as usize)
+            .into_iter()
+            .map(|(_, row)| Line::styled(row, Style::default().fg(theme.error)))
+            .collect();
+        let mut yes_x = match question.last().map_or(0, Line::width) as u16 {
+            0 => 0,
+            question_width => question_width + 1,
+        };
+        if yes_x > 0 && yes_x + yes_width + 1 + no_width > cols {
+            question.push(Line::default());
+            yes_x = 0;
+        }
+        Some(ConfirmPrompt {
+            question,
+            answers: [(true, yes_x, yes), (false, yes_x + yes_width + 1, no)],
+        })
+    }
+
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         // Rebuilt every frame: a layout change moves every later field, so a
         // stale rect points at the wrong row. Clearing here also empties them
@@ -240,7 +282,9 @@ impl NewSessionDialog {
         } else {
             2
         };
-        constraints.push(Constraint::Min(error_lines)); // Hints/errors
+        let confirm = self.confirm_prompt(theme, dialog_width.min(area.width).saturating_sub(4));
+        let confirm_lines = confirm.as_ref().map_or(0, |c| c.question.len() as u16);
+        constraints.push(Constraint::Min(error_lines.max(confirm_lines))); // Hints/errors
 
         let fields_height: u16 = constraints
             .iter()
@@ -543,34 +587,15 @@ impl NewSessionDialog {
 
         // Hints/errors (last chunk)
         let hint_chunk = ci;
-        if self.confirm_create_dir.is_some() {
-            let selected = self.confirm_create_dir.unwrap_or(false);
-            let yes_style = if selected {
-                Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-            let no_style = if !selected {
-                Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-            let prompt = Span::styled(
-                "⚠ Path does not exist. Create? ",
-                Style::default().fg(theme.error),
-            );
-            let yes = Span::styled("[y]es", yes_style);
-            let no = Span::styled("[N]o", no_style);
+        if let Some(ConfirmPrompt { question, answers }) = confirm {
             let row = chunks[hint_chunk];
-            let yes_x = row.x + prompt.width() as u16;
-            let no_x = yes_x + yes.width() as u16 + 1;
-            for (choice, x, width) in [(true, yes_x, yes.width()), (false, no_x, no.width())] {
-                let width = (width as u16).min(row.right().saturating_sub(x));
-                self.confirm_create_rects
-                    .push((choice, Rect::new(x, row.y, width, 1)));
+            let y = row.y + question.len() as u16 - 1;
+            frame.render_widget(Paragraph::new(question), row);
+            for (choice, x, answer) in answers {
+                let area = Rect::new(row.x + x, y, answer.width() as u16, 1).intersection(row);
+                self.confirm_create_rects.push((choice, area));
+                frame.render_widget(Paragraph::new(answer), area);
             }
-            let line = Line::from(vec![prompt, yes, Span::raw(" "), no]);
-            frame.render_widget(Paragraph::new(line), row);
         } else if let Some(waiting) = &self.waiting_message {
             frame.render_widget(
                 Paragraph::new(waiting.as_str())
@@ -1527,7 +1552,7 @@ impl NewSessionDialog {
 
     fn render_help_overlay(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let has_tool_selection = self.available_tools.len() > 1;
-        let has_sandbox = self.docker_available;
+        let has_sandbox = self.docker_available && !self.structured_fork();
         let show_sandbox_options_help = has_sandbox && self.sandbox_enabled;
 
         let dialog_width: u16 = HELP_DIALOG_WIDTH;

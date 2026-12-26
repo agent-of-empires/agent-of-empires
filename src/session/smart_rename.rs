@@ -1261,14 +1261,17 @@ fn prepare_terminal_rename(
     let tmux = crate::tmux::Session::new(session_id, &instance.title)?;
     let detect_tool =
         crate::tmux::status_rules::detection_tool(profile, &instance.tool, &instance.detect_as);
-    // The poller's plan, so a hook or a declared rule reads as it does there; a tool without a
-    // manifest keeps the pane-only read.
+    let pane_running = |content: String| {
+        crate::tmux::detect_status_from_content_for(&instance, profile, &content, &detect_tool)
+            == crate::session::Status::Running
+    };
     let running = match instance.detect_pane_now(profile, &tmux, None, None) {
-        Some((status, _)) => status == Some(crate::session::Status::Running),
-        None => tmux.capture_pane(50).is_ok_and(|content| {
-            crate::tmux::detect_status_from_content_for(&instance, profile, &content, &detect_tool)
-                == crate::session::Status::Running
-        }),
+        Some((Some(crate::session::Status::Running), _)) => true,
+        Some((_, crate::session::Instance::HOOK_RULE)) => {
+            tmux.try_capture_pane(50).map_or(true, pane_running)
+        }
+        None => tmux.capture_pane(50).is_ok_and(pane_running),
+        _ => false,
     };
     if running {
         return Ok(None);
@@ -2165,6 +2168,53 @@ claude = "repo-wrapper"
     }
 
     // ---- Terminal (non-ACP) smart rename ----
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_rename_refuses_a_running_pane_despite_an_idle_hook() {
+        use crate::session::{Instance, Status, Storage};
+        use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+        crate::tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|config| config.session.smart_rename_agent = "claude".into())
+            .unwrap();
+        let _registry = crate::plugin::install_test_registry(Vec::new());
+        let mut inst = Instance::new("Vikings", "/tmp");
+        inst.tool = "hookprobe".into();
+        inst.view = crate::session::View::Terminal;
+        let id = inst.id.clone();
+        let session = inst.tmux_session().unwrap();
+        let _guard = TmuxTestSession::from_name(session.name());
+        session
+            .create("/tmp", Some("echo 'work in progress'; exec cat"), "default")
+            .unwrap();
+        wait_for_pane_command(&only_pane_id(session.name()), "cat");
+        crate::tmux::refresh_session_cache();
+        Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(inst);
+                Ok(())
+            })
+            .unwrap();
+        let dir = crate::hooks::ensure_instance_dir_path(&id).unwrap();
+        std::fs::write(dir.join("status"), "idle").unwrap();
+        assert!(prepare_terminal_rename("default", &id, true)
+            .unwrap()
+            .is_some());
+        crate::tmux::detect::install_declared_pane_rules(vec![(
+            "hookprobe".into(),
+            "test.hookprobe".into(),
+            vec![crate::tmux::detect::DeclaredRule {
+                status: Status::Running,
+                contains: Some("work in progress".into()),
+                regex: None,
+            }],
+        )]);
+        let work = prepare_terminal_rename("default", &id, true).unwrap();
+        crate::hooks::cleanup_hook_status_dir(&id);
+        assert!(work.is_none());
+    }
 
     #[test]
     fn terminal_context_helpers() {
