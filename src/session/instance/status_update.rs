@@ -868,13 +868,15 @@ impl Instance {
         if self.expects_shell() {
             return None;
         }
-        let height = tmux::utils::shell_pane_height(
+        let visible = tmux::utils::shell_pane_screen(
             pane?,
             self.has_command_override(),
             pane_status::pane_looks_like_bare_shell_prompt(clean),
         )?;
-        let visible = visible_rows(clean, height);
-        let read = plan.detect(visible, &tmux::Observation::new("", None, true));
+        if !clean.ends_with(&visible) {
+            return None;
+        }
+        let read = plan.detect(&visible, &tmux::Observation::new("", None, true));
         let status = read.status?;
         if status == Status::Waiting {
             return None;
@@ -1842,6 +1844,34 @@ contains = "task failed"
 
     #[test]
     #[serial_test::serial]
+    fn shrinking_a_pane_after_capture_keeps_a_visible_question_waiting() {
+        tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (_registry, inst) = hooked_pane_plugin();
+        let session = inst.tmux_session().unwrap();
+        let _pane = spawn_pane(
+            session.name(),
+            "echo 'proceed?'; printf 'shell$ '; read reply",
+        );
+        assert!(wait_for_pane(session.name(), "shell$"));
+        let (pane, frame) = session.capture_pane_with_id(50).unwrap().unwrap();
+        assert!(tmux::tmux_command()
+            .args(["resize-window", "-t", &pane, "-y", "10"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(session
+            .capture_pane_at(&pane, 0)
+            .unwrap()
+            .contains("proceed?"));
+        let (status, _) = inst
+            .detect_pane_now("default", &session, Some((&frame, 50)), Some(&pane))
+            .unwrap();
+        assert_eq!(status, Some(Status::Waiting));
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn visible_plugin_rules_replace_a_wait_in_shell_scrollback() {
         tmux::test_helpers::require_tmux!();
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1853,7 +1883,9 @@ contains = "task failed"
             let session = inst.tmux_session().unwrap();
             let _pane = spawn_pane(
                 session.name(),
-                &format!("echo 'proceed?'; seq 45; echo '{message}'; read last"),
+                &format!(
+                    r"echo 'proceed?'; seq 45; printf '\033[32m{message} \033[0m\n'; read last"
+                ),
             );
             assert!(wait_for_pane(session.name(), message));
             assert!(session.capture_pane(50).unwrap().contains("proceed?"));
