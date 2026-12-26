@@ -327,6 +327,16 @@ async fn launch_store_for(
     .map_err(|error| launch_error_response("session launch preflight", &error))
 }
 
+/// A reservation that succeeded after the container was left to another worker: that worker
+/// ended meanwhile, so nothing prepared the container for this launch.
+fn container_occupied_response() -> Response {
+    (
+        StatusCode::CONFLICT,
+        "the session's worker changed while this launch was prepared; retry",
+    )
+        .into_response()
+}
+
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         return crate::server::api::start_blocked_response(*blocked);

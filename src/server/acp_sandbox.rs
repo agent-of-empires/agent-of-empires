@@ -1,5 +1,6 @@
 //! Sandbox container lifecycle for structured view sessions.
 
+use crate::acp::runner_lifecycle::WorkerPhase;
 use crate::server::session_store::NativeSessionStore;
 use crate::session::{BeforeStartHook, Instance, Releasing, SessionStore};
 use anyhow::{Context, Result};
@@ -21,6 +22,10 @@ pub(crate) struct LaunchExclusion {
     )>,
     /// Ends every wait for the guards, see [`Self::acquire_cancellable`].
     cancelled: CancellationToken,
+    /// The worker lease this launch already holds, see [`Self::holding`].
+    lease: Option<crate::acp::runner_lifecycle::Lease>,
+    /// See [`Self::occupied`].
+    occupied: bool,
 }
 
 impl LaunchExclusion {
@@ -50,6 +55,8 @@ impl LaunchExclusion {
             released: None,
             owner: None,
             cancelled: CancellationToken::new(),
+            lease: None,
+            occupied: false,
         })
     }
 
@@ -69,6 +76,18 @@ impl LaunchExclusion {
             cancelled: cancelled.clone(),
             ..exclusion
         }))
+    }
+
+    /// Records the worker lease this launch already holds, so it is not taken for another's.
+    pub(crate) fn holding(mut self, lease: crate::acp::runner_lifecycle::Lease) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+
+    /// Whether the come-up left the container alone because another launch owns the worker.
+    /// A caller that can still reserve the worker afterwards must not spawn into it.
+    pub(crate) fn occupied(&self) -> bool {
+        self.occupied
     }
 
     /// Gives the guards up for a hook run, which holds the session's resolution slot. It
@@ -101,10 +120,11 @@ impl LaunchExclusion {
             submission,
             &self.cancelled,
         ));
+        let lease = self.lease.take();
         *self = acquired.context("the launch was cancelled during its hook")??;
+        self.lease = lease;
         validate_launch(store, instance)?;
         let now = self.state.acp_supervisor.worker_owner(&instance.id);
-        use crate::acp::runner_lifecycle::WorkerPhase;
         if owner.is_some_and(|before| before != now)
             && matches!(now.1, WorkerPhase::Resuming | WorkerPhase::Running)
         {
@@ -275,14 +295,13 @@ fn ensure_container_blocking(
         request_env,
         &mut exclusion.before_start_hook(store),
     )?;
-    // A worker that is up owns its container: `reserve_spawn` refuses this launch, and a
-    // Terminal preflight leaves a replacement to retirement.
-    let worker_up = exclusion
-        .state
-        .acp_supervisor
-        .running_lease(&instance.id)
-        .is_some();
+    // A worker that is up or coming up owns its container: `reserve_spawn` refuses this
+    // launch, and a Terminal preflight leaves a replacement to retirement.
+    let (owner, phase) = exclusion.state.acp_supervisor.worker_owner(&instance.id);
+    let worker_up =
+        owner != exclusion.lease && matches!(phase, WorkerPhase::Resuming | WorkerPhase::Running);
     if worker_up && !instance.terminal_destination_preflight {
+        exclusion.occupied = true;
         return Ok(instance.sandbox_info.clone());
     }
     let provider_swap = instance
@@ -1364,6 +1383,62 @@ mod tests {
             "{error:#}"
         );
         assert!(old.join("layer").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn only_the_launch_that_owns_a_coming_up_worker_replaces_its_container() {
+        for case in ["starting", "respawning", "own"] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|c| {
+                c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let instance = construction_instance(&project);
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let name = &instance.sandbox_info.as_ref().unwrap().container_name;
+            seed_running_resource(runtime.path(), "old", name);
+            let old = runtime.path().join("resources/old");
+            // Another agent's and stopped, so a launch that may touch it replaces it.
+            std::fs::write(old.join("agent"), "another-tool").unwrap();
+            std::fs::write(old.join("running"), "false").unwrap();
+            std::fs::write(old.join("layer"), "").unwrap();
+            let (state, store) = native(&instance).await;
+            let id = instance.id.clone();
+            let supervisor = &state.acp_supervisor;
+            let reservation = if case == "respawning" {
+                supervisor.test_insert_worker(&id).await;
+                supervisor.test_begin_respawn(&id).await;
+                None
+            } else {
+                Some(
+                    supervisor
+                        .reserve_spawn(
+                            &id,
+                            crate::acp::supervisor::ResumeKind::SpawnFirst,
+                            crate::process::worker_registry::ResumeAuthority::Explicit,
+                        )
+                        .await
+                        .unwrap(),
+                )
+            };
+            let mut exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
+                .await
+                .unwrap();
+            if case == "own" {
+                exclusion = exclusion.holding(reservation.as_ref().unwrap().lease().clone());
+            }
+            let (_, exclusion) = ensure_container_for_session(store, instance, exclusion)
+                .await
+                .unwrap();
+            assert_eq!(exclusion.occupied(), case != "own", "{case}");
+            assert_eq!(old.join("layer").exists(), case != "own", "{case}");
+        }
     }
 
     #[cfg(unix)]

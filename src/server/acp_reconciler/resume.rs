@@ -476,7 +476,14 @@ async fn prepare_launch(
     origin: LaunchOrigin,
     reservation: &ResumeReservation,
 ) -> Result<SpawnRequest, PrepFailure> {
-    let prepared = build_spawn_request(service, target, origin, reservation.cancellation()).await;
+    let prepared = build_spawn_request(
+        service,
+        target,
+        origin,
+        reservation.cancellation(),
+        Some(reservation.lease()),
+    )
+    .await;
     if prepared.is_err() {
         service
             .acp_supervisor
@@ -493,6 +500,7 @@ async fn build_spawn_request(
     target: &ResumeTarget,
     origin: LaunchOrigin,
     cancelled: &CancellationToken,
+    lease: Option<&crate::acp::runner_lifecycle::Lease>,
 ) -> Result<SpawnRequest, PrepFailure> {
     let state = service.native_state().map_err(|_| PrepFailure::Raced)?;
     let exclusion =
@@ -500,6 +508,10 @@ async fn build_spawn_request(
             .await
             .ok_or(PrepFailure::Cancelled)?
             .map_err(|_| PrepFailure::Raced)?;
+    let exclusion = match lease {
+        Some(lease) => exclusion.holding(lease.clone()),
+        None => exclusion,
+    };
     let supervisor = &service.acp_supervisor;
 
     // Re-read under the session lock, for two reasons. A worktree rename holds
@@ -576,7 +588,7 @@ async fn build_spawn_request(
         Vec::new(),
     )
     .await;
-    let (sandbox_info, _exclusion) = match ensured {
+    let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         // A stop that won during preparation is a cancellation, whatever the preparation returned.
         Err(_) if cancelled.is_cancelled() => return Err(PrepFailure::Cancelled),
@@ -620,6 +632,11 @@ async fn build_spawn_request(
             });
         }
     };
+
+    // Another worker took the session, so the container was not prepared for this lease.
+    if exclusion.occupied() {
+        return Err(PrepFailure::Raced);
+    }
 
     Ok(SpawnRequest {
         launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
@@ -852,6 +869,7 @@ mod tests {
             &target,
             LaunchOrigin::Unattended,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -863,6 +881,7 @@ mod tests {
             &ResumeTarget::from_instance(&unpinned),
             LaunchOrigin::Unattended,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -885,6 +904,7 @@ mod tests {
             &target,
             LaunchOrigin::Unattended,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -917,6 +937,7 @@ mod tests {
                 &ResumeTarget::from_instance(&inst),
                 LaunchOrigin::Unattended,
                 &CancellationToken::new(),
+                None,
             )
             .await
             .unwrap();
@@ -946,6 +967,7 @@ mod tests {
             &target,
             LaunchOrigin::Unattended,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1004,6 +1026,7 @@ mod tests {
             &target,
             LaunchOrigin::Unattended,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();

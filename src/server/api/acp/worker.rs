@@ -270,6 +270,9 @@ pub async fn spawn_acp(
         Err(SupervisorError::AlreadyRunning(_)) if rate_limit_resume_resets_at.is_some() => None,
         Err(e) => return supervisor_error_response("spawn failed", &e),
     };
+    if reservation.is_some() && exclusion.occupied() {
+        return container_occupied_response();
+    }
     if spawn_request.cancellation().is_cancelled() {
         drop(reservation);
         return supervisor_error_response(
@@ -1521,6 +1524,9 @@ pub async fn switch_acp_agent(
             Ok(reservation) => reservation,
             Err(e) => return supervisor_error_response("spawn failed", &e),
         };
+        if exclusion.occupied() {
+            return container_occupied_response();
+        }
         let launch_epoch = reservation.lease().epoch();
         drop(exclusion);
         if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
@@ -1874,6 +1880,9 @@ pub async fn switch_acp_provider(
         Ok(reservation) => reservation,
         Err(e) => return supervisor_error_response("spawn failed after provider switch", &e),
     };
+    if exclusion.occupied() {
+        return container_occupied_response();
+    }
     drop(exclusion);
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
         return supervisor_error_response("spawn failed after provider switch", &e);
