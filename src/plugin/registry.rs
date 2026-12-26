@@ -857,7 +857,10 @@ package_dir = "adapter"
         let plugins = crate::plugin::plugins_dir().unwrap();
         // Directory names sort opposite to the ids, so neither read_dir order nor a
         // sort by directory name yields id order: only sorting by id passes.
-        for (dir_name, id) in [("aaa-zeta-dir", "zeta.plugin"), ("zzz-alpha-dir", "alpha.plugin")] {
+        for (dir_name, id) in [
+            ("aaa-zeta-dir", "zeta.plugin"),
+            ("zzz-alpha-dir", "alpha.plugin"),
+        ] {
             let d = plugins.join(dir_name);
             std::fs::create_dir_all(&d).unwrap();
             let manifest_str = format!(
