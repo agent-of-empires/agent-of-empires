@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use aoe_plugin_api::agent_integration::TranscriptLayout;
 use serde::{Deserialize, Serialize};
 
 use super::Held;
@@ -198,42 +199,40 @@ pub(crate) fn attest_observed_default_store(
     true
 }
 
-/// A Claude `--store` must be the config root holding the transcript. When it
-/// does not, a `projects` directory (or `projects/<encoded cwd>`) is the likely
+/// `--store` must be the config root holding the transcript. When it does not, a
+/// directory inside it (the layout's, or one working directory's) is the likely
 /// mistake, so the error names the root to use instead.
 fn ensure_claude_store_root(
+    layout: TranscriptLayout,
     store: &std::path::Path,
     cwd: &std::path::Path,
     sid: &str,
 ) -> Result<()> {
     let store = crate::session::capture::canonicalize_or_raw(store);
     let store = store.as_path();
-    if !crate::session::capture::claude_host_transcript_confirmed_absent(
-        &cwd.to_string_lossy(),
-        sid,
-        &[],
-        Some(store),
-    ) {
+    let cwd = crate::session::capture::canonicalize_or_raw(cwd);
+    if crate::session::capture::store::transcript_lookup(layout, store, &cwd.to_string_lossy(), sid)
+        != Some(false)
+    {
         return Ok(());
     }
-    let named_projects = |p: Option<&std::path::Path>| {
-        p.and_then(std::path::Path::file_name)
-            .is_some_and(|n| n == "projects")
+    let directory = layout.directory;
+    let root_above = |path: &std::path::Path| {
+        path.ends_with(directory)
+            .then(|| {
+                path.ancestors()
+                    .nth(std::path::Path::new(directory).components().count())
+                    .map(std::path::Path::to_path_buf)
+            })
+            .flatten()
     };
-    let root = if named_projects(Some(store)) {
-        store.parent()
-    } else if named_projects(store.parent()) {
-        store.parent().and_then(std::path::Path::parent)
-    } else {
-        None
-    };
-    match root {
+    match root_above(store).or_else(|| store.parent().and_then(root_above)) {
         Some(root) => anyhow::bail!(
-            "--store must be the Claude config root (the directory containing projects/), not a projects subdirectory; use {}",
+            "--store must be the agent's config root (the directory containing {directory}/), not a directory inside it; use {}",
             root.display()
         ),
         None => anyhow::bail!(
-            "no transcript for this conversation under {}/projects; --store must be the Claude config root (the directory containing projects/)",
+            "no transcript for this conversation under {}/{directory}; --store must be the agent's config root (the directory containing {directory}/)",
             store.display()
         ),
     }
@@ -3171,8 +3170,9 @@ impl Instance {
     pub fn attested_carry_destination(&self) -> Result<ExecutionBinding> {
         let native = self.resolve_native_execution(None)?;
         anyhow::ensure!(
-            native.binding.agent == "claude" && native.binding.filesystem == "host",
-            "conversation carry requires a host Claude launch destination"
+            crate::session::capture::store::transcript_layout(&native.binding.agent).is_some()
+                && native.binding.filesystem == "host",
+            "conversation carry requires a host launch of an agent with a declared transcript"
         );
         Ok(native.binding)
     }
@@ -3712,10 +3712,10 @@ impl Instance {
                 .to_path_buf();
             transcript_path = Some(file);
         } else if let Some(store) = store {
-            anyhow::ensure!(
-                capture_backend == Some(crate::agents::SessionCaptureBackend::Claude),
-                "--store routing is only supported for Claude; other agents resolve their store from configuration"
-            );
+            let (declared_store, layout) =
+                crate::session::capture::store::declared_store(&execution.agent)
+                    .and_then(|declared| Some((declared, declared.transcript_layout()?)))
+                    .context("--store routing needs an agent with a declared transcript; other agents resolve their store from configuration")?;
             let primary = execution
                 .stores
                 .first_mut()
@@ -3724,7 +3724,7 @@ impl Instance {
                 store.is_absolute(),
                 "--store must be an absolute native store path"
             );
-            ensure_claude_store_root(store, &execution.cwd, sid)?;
+            ensure_claude_store_root(layout, store, &execution.cwd, sid)?;
             *primary = crate::session::capture::canonicalize_or_raw(
                 store.to_str().context("store path must be UTF-8")?,
             );
@@ -3732,8 +3732,14 @@ impl Instance {
                 .context("native HOME is unavailable")?;
             execution.exported_default_store = Some(
                 crate::git::template::lexical_normalize(store)
-                    != crate::git::template::lexical_normalize(&selected_home.join(".claude"))
-                    && crate::session::capture::is_default_claude_store(primary, &selected_home),
+                    != crate::git::template::lexical_normalize(
+                        &selected_home.join(&declared_store.default_dir),
+                    )
+                    && crate::session::capture::store::is_default(
+                        declared_store,
+                        primary,
+                        &selected_home,
+                    ),
             );
         }
         Ok(ConversationBinding {
@@ -3869,7 +3875,9 @@ mod tests {
         let canonical = crate::session::capture::canonicalize_or_raw(root.path());
         let projects = root.path().join("projects");
         let project_dir = projects.join(&encoded);
-        let check = |store: &std::path::Path| ensure_claude_store_root(store, cwd.path(), sid);
+        let layout = crate::session::capture::store::transcript_layout("claude").unwrap();
+        let check =
+            |store: &std::path::Path| ensure_claude_store_root(layout, store, cwd.path(), sid);
 
         let missing = check(root.path()).unwrap_err().to_string();
         assert!(missing.contains("no transcript"), "{missing}");
@@ -3903,6 +3911,39 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join(format!("{sid}.jsonl")), "{}\n").unwrap();
         check(&project_dir).unwrap();
+    }
+
+    #[test]
+    fn a_declared_layout_drives_the_store_root_check() {
+        let layout = TranscriptLayout {
+            directory: "state/threads",
+            suffix: ".log",
+        };
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let canonical_cwd = crate::session::capture::canonicalize_or_raw(cwd.path());
+        let path = crate::session::capture::store::transcript_path(
+            layout,
+            root.path(),
+            &canonical_cwd.to_string_lossy(),
+            "sid",
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "x\n").unwrap();
+        let check =
+            |store: &std::path::Path| ensure_claude_store_root(layout, store, cwd.path(), "sid");
+        check(root.path()).unwrap();
+        let canonical = crate::session::capture::canonicalize_or_raw(root.path());
+        for wrong in [
+            root.path().join("state/threads"),
+            path.parent().unwrap().into(),
+        ] {
+            let err = check(&wrong).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("use {}", canonical.display())),
+                "{err}"
+            );
+        }
     }
 
     #[cfg(unix)]

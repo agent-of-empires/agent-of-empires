@@ -1856,10 +1856,16 @@ pub fn terminal_tool_for_acp_agent(agent: &str) -> Option<&'static str> {
     native_definition(tool).map(|def| def.name)
 }
 
-/// Only claude qualifies: claude-agent-acp's session id is the id `claude --resume` reads.
+/// Whether `acp_agent`'s session id is the one `execution_agent`'s CLI resumes.
 /// `execution_agent` is the native identity the session runs as, not its tool name.
-pub fn acp_transcript_cli_resumable(execution_agent: &str, acp_agent: &str) -> bool {
-    execution_agent == "claude" && matches!(acp_agent, "claude" | "claude-code")
+pub fn acp_transcript_cli_resumable(
+    registry: &crate::acp::AgentRegistry,
+    execution_agent: &str,
+    acp_agent: &str,
+) -> bool {
+    registry.resolved(acp_agent).is_some_and(|agent| {
+        agent.transcript_shared_with_cli && agent.paired_tool.as_deref() == Some(execution_agent)
+    })
 }
 
 fn configured_status_map<'a>(
@@ -2629,11 +2635,14 @@ mod tests {
 
     #[test]
     fn acp_transcript_cli_resumable_only_for_claude_pairings() {
-        assert!(acp_transcript_cli_resumable("claude", "claude"));
-        assert!(acp_transcript_cli_resumable("claude", "claude-code"));
-        assert!(!acp_transcript_cli_resumable("claude", "codex"));
-        assert!(!acp_transcript_cli_resumable("claude", "aoe-agent"));
-        assert!(!acp_transcript_cli_resumable("codex", "codex"));
+        let plugins = crate::plugin::PluginRegistry::from_test_plugins(Vec::new());
+        let registry = crate::acp::agent_registry::AgentRegistry::with_snapshot(&plugins);
+        let resumable = |execution, acp| acp_transcript_cli_resumable(&registry, execution, acp);
+        assert!(resumable("claude", "claude"));
+        assert!(resumable("claude", "claude-code"));
+        assert!(!resumable("claude", "codex"));
+        assert!(!resumable("claude", "aoe-agent"));
+        assert!(!resumable("codex", "codex"));
     }
 
     #[test]

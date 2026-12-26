@@ -3286,7 +3286,7 @@ pub(super) fn account_swap_refusal(
     match crate::session::conversation_carry::classify(row, target_profile, tool) {
         // The launch later attests its destination; one whose retained command or arguments
         // name another agent fails there, after the worker stopped, so attest the swapped row now.
-        crate::session::conversation_carry::ToolSwap::KeepConversation(_) => {
+        crate::session::conversation_carry::ToolSwap::KeepConversation(carry) => {
             let launched = crate::session::conversation_carry::launched_account(row).is_some();
             let mut swapped = row.clone();
             swapped.source_profile = target_profile.to_owned();
@@ -3294,7 +3294,11 @@ pub(super) fn account_swap_refusal(
             if let Some(extra_args) = &body.extra_args {
                 swapped.extra_args.clone_from(extra_args);
             }
-            swapped.attested_carry_destination().err().map(|error| {
+            let destination = match carry {
+                Some(carry) => carry.attested_destination(&swapped),
+                None => swapped.attested_carry_destination(),
+            };
+            destination.err().map(|error| {
                 format!(
                     "Cannot switch to '{tool}': this session's launch cannot carry the \
                      conversation ({error:#}). Nothing changed."

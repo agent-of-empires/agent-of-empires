@@ -326,22 +326,40 @@ impl Instance {
     }
 
     /// Whether structured view can carry this terminal transcript to `acp_agent`.
-    /// Resolves config only for a non-claude tool paired with a claude agent.
-    pub fn acp_transcript_cli_resumable(&self, acp_agent: &str) -> bool {
+    /// Resolves config only for another tool paired with a transcript-sharing agent.
+    pub fn acp_transcript_cli_resumable(
+        &self,
+        registry: &crate::acp::AgentRegistry,
+        acp_agent: &str,
+    ) -> bool {
         crate::agents::acp_transcript_cli_resumable(
-            &self.execution_identity_name(acp_agent),
+            registry,
+            &self.execution_identity_name(registry, acp_agent),
             acp_agent,
         )
+    }
+
+    /// Whether `acp_agent` shares a transcript with a CLI other than this tool's name,
+    /// which only the native execution identity can then match.
+    pub fn needs_execution_identity(
+        &self,
+        registry: &crate::acp::AgentRegistry,
+        acp_agent: &str,
+    ) -> bool {
+        registry.resolved(acp_agent).is_some_and(|agent| {
+            agent.transcript_shared_with_cli
+                && agent.paired_tool.as_deref() != Some(self.tool.as_str())
+        })
     }
 
     /// As [`Self::acp_transcript_cli_resumable`], with the caller's resolved `config`.
     pub fn acp_transcript_cli_resumable_with(
         &self,
+        registry: &crate::acp::AgentRegistry,
         acp_agent: &str,
         config: &crate::session::config::SessionConfig,
     ) -> bool {
-        let identity = if self.tool == "claude"
-            || !matches!(acp_agent, "claude" | "claude-code")
+        let identity = if !self.needs_execution_identity(registry, acp_agent)
             || self.declared_agent_in(config).is_some()
         {
             self.tool.clone()
@@ -356,7 +374,7 @@ impl Instance {
             Self::execution_agent_for(&self.tool, &command, config)
                 .map_or_else(|_| self.tool.clone(), |agent| agent.name.to_string())
         };
-        crate::agents::acp_transcript_cli_resumable(&identity, acp_agent)
+        crate::agents::acp_transcript_cli_resumable(registry, &identity, acp_agent)
     }
 
     /// The ACP agent a structured switch launches; resolves config at the repo
@@ -403,8 +421,12 @@ impl Instance {
 
     /// Name of the native agent this session executes as, so a custom tool with
     /// `agent_execution_as = "claude"` counts as claude. Falls back to the tool.
-    pub fn execution_identity_name(&self, acp_agent: &str) -> String {
-        if self.tool == "claude" || !matches!(acp_agent, "claude" | "claude-code") {
+    pub fn execution_identity_name(
+        &self,
+        registry: &crate::acp::AgentRegistry,
+        acp_agent: &str,
+    ) -> String {
+        if !self.needs_execution_identity(registry, acp_agent) {
             return self.tool.clone();
         }
         self.resolved_agent()
@@ -1286,10 +1308,10 @@ impl Instance {
                 matches!(&self.resume_intent, ResumeIntent::Use(target) if target == &sid)
                     && binding.session_id == sid
                     && binding.provenance == ConversationProvenance::Asserted
-                    && binding
-                        .execution
-                        .as_ref()
-                        .is_some_and(|execution| execution.agent == "claude")
+                    && binding.execution.as_ref().is_some_and(|execution| {
+                        crate::session::capture::store::transcript_layout(&execution.agent)
+                            .is_some()
+                    })
             })
             .cloned();
         let unresolved = UNBOUND_STORE_HINT;
@@ -1325,7 +1347,9 @@ impl Instance {
             return None;
         }
         let execution = binding.execution.as_ref()?;
-        (execution.agent == "claude" && execution.filesystem == "host").then_some((sid, execution))
+        (crate::session::capture::store::transcript_layout(&execution.agent).is_some()
+            && execution.filesystem == "host")
+            .then_some((sid, execution))
     }
 
     /// Legacy route markers follow current launch configuration so alias changes stay visible.
@@ -1353,18 +1377,20 @@ impl Instance {
         Some(pin)
     }
 
-    /// Whether Claude's transcript for `sid` is where this session's agent reads it; `None`
+    /// Whether `agent`'s transcript for `sid` is where this session's agent reads it; `None`
     /// when that can't be told.
-    pub fn claude_transcript_on_disk(&self, sid: &str) -> Option<bool> {
+    pub fn claude_transcript_on_disk(&self, agent: &str, sid: &str) -> Option<bool> {
         if self.is_sandboxed() {
-            return crate::session::capture::claude_transcript_lookup_in(
+            return crate::session::capture::store::transcript_lookup(
+                crate::session::capture::store::transcript_layout(agent)?,
                 &self.sandbox_capture_store_dir()?,
                 &self.container_workdir(),
                 sid,
             );
         }
         let pin = self.selected_claude_store_pin();
-        crate::session::capture::claude_host_transcript_lookup(
+        crate::session::capture::store::host_transcript_lookup(
+            agent,
             &self.project_path,
             sid,
             &self.resolved_host_environment(),
@@ -1406,8 +1432,10 @@ impl Instance {
         sid: &str,
         observed: Option<&ExecutionBinding>,
     ) -> bool {
-        let Some(observed) = observed.filter(|o| o.agent == "claude" && o.filesystem == "host")
-        else {
+        let Some(observed) = observed.filter(|o| {
+            crate::session::capture::store::transcript_layout(&o.agent).is_some()
+                && o.filesystem == "host"
+        }) else {
             return false;
         };
         if self.is_sandboxed()
@@ -1443,14 +1471,14 @@ impl Instance {
         let [store] = execution.stores.as_slice() else {
             return None;
         };
-        store
-            .join("projects")
-            .join(crate::session::capture::encode_claude_project_path(
-                &execution.cwd.to_string_lossy(),
-            ))
-            .join(format!("{sid}.jsonl"))
-            .is_file()
-            .then_some(execution)
+        crate::session::capture::store::transcript_path(
+            crate::session::capture::store::transcript_layout(&execution.agent)?,
+            store,
+            &execution.cwd.to_string_lossy(),
+            sid,
+        )
+        .is_file()
+        .then_some(execution)
     }
 
     fn resolved_handoff_binding(
@@ -1458,7 +1486,10 @@ impl Instance {
         sid: &str,
         worker: &ExecutionBinding,
     ) -> Result<Option<ConversationBinding>> {
-        if worker.agent != "claude" || self.is_sandboxed() || worker.filesystem != "host" {
+        if crate::session::capture::store::transcript_layout(&worker.agent).is_none()
+            || self.is_sandboxed()
+            || worker.filesystem != "host"
+        {
             return Ok(None);
         }
         let binding = ConversationBinding {
@@ -1496,6 +1527,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn custom_tool_executing_as_claude_is_transcript_resumable() {
+        let resumable = |inst: &Instance, acp| {
+            inst.acp_transcript_cli_resumable(&crate::acp::AgentRegistry::with_defaults(), acp)
+        };
         let home = tempfile::tempdir().unwrap();
         let _isolation = crate::session::test_support::isolate_app_dir_at(home.path());
         const PROFILE: &str = "custom-claude-resumable-test";
@@ -1503,12 +1537,12 @@ mod tests {
         inst.source_profile = PROFILE.to_string();
         inst.tool = "corp-claude".to_string();
         inst.command = "corp-wrapper --serve".to_string();
-        assert!(!inst.acp_transcript_cli_resumable("claude"));
+        assert!(!resumable(&inst, "claude"));
 
         declare_execution_aliases(PROFILE, &[("corp-claude", "claude")], home.path());
-        assert!(inst.acp_transcript_cli_resumable("claude"));
-        assert!(inst.acp_transcript_cli_resumable("claude-code"));
-        assert!(!inst.acp_transcript_cli_resumable("codex"));
+        assert!(resumable(&inst, "claude"));
+        assert!(resumable(&inst, "claude-code"));
+        assert!(!resumable(&inst, "codex"));
     }
 
     /// A session stored with the fallback's own command keeps its capture after
