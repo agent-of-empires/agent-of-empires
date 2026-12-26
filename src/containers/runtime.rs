@@ -865,27 +865,8 @@ impl ContainerRuntime {
         )?;
         config.provider_inputs_match(
             label.as_deref(),
-            || match self.kind {
-                RuntimeKind::Docker | RuntimeKind::Podman => self.inspect_env("container", name),
-                RuntimeKind::AppleContainer => {
-                    Self::apple_container_env(&self.inspect_json(&["inspect", name])?)
-                }
-            },
-            || {
-                if self.kind == RuntimeKind::AppleContainer {
-                    let container = self.inspect_json(&["inspect", name])?;
-                    let image = container
-                        .pointer("/0/configuration/image/reference")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            DockerError::InspectFailed("Apple inspect returned no image".into())
-                        })?;
-                    let image = self.inspect_json(&["image", "inspect", image])?;
-                    return Self::apple_image_env(&container, &image);
-                }
-                let image = self.inspect_format("container", "{{.Image}}", name)?;
-                self.inspect_env("image", String::from_utf8_lossy(&image).trim())
-            },
+            || self.container_env(name),
+            || self.container_image_env(name),
             || {
                 let inspected = self.inspect_container(name)?;
                 let mut binds = inspected.map_or_else(Vec::new, |inspected| inspected.bind_mounts);
@@ -901,6 +882,36 @@ impl ContainerRuntime {
                 Ok(binds)
             },
         )
+    }
+
+    fn container_env(&self, name: &str) -> Result<Vec<String>> {
+        match self.kind {
+            RuntimeKind::Docker | RuntimeKind::Podman => self.inspect_env("container", name),
+            RuntimeKind::AppleContainer => {
+                Self::apple_container_env(&self.inspect_json(&["inspect", name])?)
+            }
+        }
+    }
+
+    /// The environment of the image the container `name` runs.
+    fn container_image_env(&self, name: &str) -> Result<Vec<String>> {
+        match self.kind {
+            RuntimeKind::Docker | RuntimeKind::Podman => {
+                let image = self.inspect_format("container", "{{.Image}}", name)?;
+                self.inspect_env("image", String::from_utf8_lossy(&image).trim())
+            }
+            RuntimeKind::AppleContainer => {
+                let container = self.inspect_json(&["inspect", name])?;
+                let image = container
+                    .pointer("/0/configuration/image/reference")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        DockerError::InspectFailed("Apple inspect returned no image".into())
+                    })?;
+                let image = self.inspect_json(&["image", "inspect", image])?;
+                Self::apple_image_env(&container, &image)
+            }
+        }
     }
 
     /// The `KEY=value` environment of a container or image. Errors never carry a value.
