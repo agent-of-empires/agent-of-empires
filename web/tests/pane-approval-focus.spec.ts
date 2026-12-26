@@ -194,3 +194,39 @@ for (const decision of ["Allow", "Deny"] as const) {
     await expect(page.getByTestId("pane-approval")).toHaveCount(0, { timeout: ROW_POLL_TIMEOUT });
   });
 }
+
+test("a control replaced by Retry does not take focus the user left at the body", async ({ page }) => {
+  const requests: PaneRequest[] = [];
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => (release = resolve));
+  let started!: () => void;
+  const requestStarted = new Promise<void>((resolve) => (started = resolve));
+  const mock = await openPaneCards(page, [paneApproval("pane-blurred", "Allow edit?")], async (request) => {
+    requests.push(request);
+    started();
+    await hold;
+    return { status: 204 };
+  });
+  const card = page.getByTestId("pane-approval");
+  const allow = card.getByRole("button", { name: "Allow", exact: true });
+  await allow.focus();
+  await allow.click();
+  await requestStarted;
+
+  // The user moves focus out of the card to the body while the answer is in flight.
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.());
+  await expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(true);
+
+  // The row poll replaces the Allow control with Retry for the same decision before the 204 lands.
+  mock.setSessionFields({
+    pending_approvals: [{ ...paneApproval("pane-blurred", "Allow edit?"), retry: true, accepted_decision: "Allow" }],
+  });
+  await expect(allow).toHaveCount(0);
+  release();
+
+  await expect(card.getByRole("button", { name: /Retry Allow/ })).toBeVisible();
+  await page.waitForTimeout(400);
+  await expect(page.locator("body")).toBeFocused();
+  await page.keyboard.press("Enter");
+  expect(requests.length).toBe(1);
+});

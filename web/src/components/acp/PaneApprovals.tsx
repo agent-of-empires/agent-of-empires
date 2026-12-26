@@ -48,6 +48,8 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
   /** The card that last held focus, so its removal can pick the next one. */
   const focusedCard = useRef<string | null>(null);
   const focusedElement = useRef<HTMLElement | null>(null);
+  /** The user moved focus out of the card themselves (blurred to the body). */
+  const focusLeftCard = useRef(false);
   const idPrefix = useId();
 
   // A choice's options are answers, not allow and deny, and the endpoint answers with
@@ -65,6 +67,12 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
   useEffect(() => {
     const tracked = focusedCard.current;
     if (!tracked) return;
+    if (focusLeftCard.current) {
+      focusedCard.current = null;
+      focusedElement.current = null;
+      focusLeftCard.current = false;
+      return;
+    }
     const active = document.activeElement;
     if (active && active !== document.body) return;
     const el = focusedElement.current;
@@ -137,6 +145,15 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
             onFocus={(e) => {
               focusedCard.current = approval.nonce;
               focusedElement.current = e.target;
+              focusLeftCard.current = false;
+            }}
+            onBlur={(e) => {
+              // A blur while the control is still in the document means the user moved
+              // focus away; a control removed by React does not blur it.
+              const next = e.relatedTarget;
+              if (e.currentTarget.isConnected && !(next instanceof Node && e.currentTarget.contains(next))) {
+                focusLeftCard.current = true;
+              }
             }}
             data-testid="pane-approval"
             className={`${PROMPT_CARD} border-surface-600 bg-surface-850 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500`}
