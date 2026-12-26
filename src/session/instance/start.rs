@@ -2038,6 +2038,34 @@ mod tests {
         }
     }
 
+    /// A takeover that mints no id drops the unwritten one, since no launch of it could resume.
+    #[test]
+    #[serial_test::serial]
+    fn a_sidecar_takeover_without_preassign_drops_an_unwritten_fallback_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().canonicalize().unwrap();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let (_reload, _home, _path, _env, mut inst) = sidecar_takeover(tmp.path(), &store, sid);
+        std::fs::remove_dir_all(store.join("projects")).unwrap();
+        let path = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("aoe.capture/aoe-plugin.toml");
+        let manifest = std::fs::read_to_string(path).unwrap();
+        crate::plugin::host_api::tests::install_plugin_manifest(
+            "aoe.capture",
+            &manifest.replace("preassign = true", "preassign = false"),
+        );
+
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        assert!(!prepared.is_existing);
+        assert!(!prepared.command.as_ref().unwrap().contains(sid));
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        assert!(inst.launch_declaration.is_some());
+        assert_eq!(inst.agent_session_id, None);
+    }
+
     /// A declaration updated to a resume-only flag after an accepted absence report resumes the
     /// id, so a failed launch keeps resume recovery and records no new mint.
     #[test]

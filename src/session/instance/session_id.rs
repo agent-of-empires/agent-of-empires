@@ -236,10 +236,13 @@ impl Instance {
             // A plugin's absence report for the last launch's minted id; commit clears it.
             // It covers only that launch's store, so an unverifiable destination keeps resume, and
             // the launch's own declaration must still preassign, else the id resumes with its only flag.
-            let preassigns = execution.is_some_and(|execution| {
-                matches!(&execution.agent, super::execution::NativeAgent::Declared(declared)
-                    if declared.preassigns_in(execution.inputs.container.is_some()))
+            let declared_preassigns = execution.and_then(|execution| match &execution.agent {
+                super::execution::NativeAgent::Declared(declared) => {
+                    Some(declared.preassigns_in(execution.inputs.container.is_some()))
+                }
+                super::execution::NativeAgent::Builtin(_) => None,
             });
+            let preassigns = declared_preassigns == Some(true);
             let reported_unwritten = preassigns
                 && self.unwritten_pin.as_ref().is_some_and(|pin| {
                     pin.session_id == stored
@@ -255,8 +258,9 @@ impl Instance {
                 });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
             // a container's store counts only when it is a host directory. The built-in reader also
-            // answers for an id core's own launch recorded, though a plugin launches it now.
-            let recorded_by = if preassigns && self.launch_declaration.is_none() {
+            // answers a plugin launch while no plugin is on record as the last one to launch the tool.
+            let recorded_by = if declared_preassigns.is_some() && self.launch_declaration.is_none()
+            {
                 crate::plugin::bundled_agents::definition(&self.tool)
                     .and_then(|agent| agent.session_support?.capture)
                     .map(|capture| capture.backend)
@@ -310,9 +314,13 @@ impl Instance {
                     target: "session.store",
                     sid = %stored,
                     "stored sid has no conversation on disk; launching fresh \
-                     under the same id instead of resuming to avoid a certain \
-                     resume failure"
+                     instead of resuming to avoid a certain resume failure"
                 );
+                if declared_preassigns == Some(false) {
+                    // This declaration lets the agent make its own id.
+                    self.set_agent_conversation(None, None, None);
+                    return (None, false);
+                }
                 return (Some(stored), false);
             }
             return (Some(stored), true);
