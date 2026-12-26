@@ -1250,6 +1250,19 @@ fn seed_directory(
     result.map(|_| ())
 }
 
+/// Where a directory entry leads, when it may be copied.
+fn admit_entry(
+    spelling: &Path,
+    boundary: &NativeStateBoundary,
+    access: ReadAccess<'_>,
+) -> Result<Option<PathBuf>> {
+    let mut markers = boundary.host_process_markers.iter();
+    if markers.any(|marker| spelling.file_name() == Some(marker.as_ref())) {
+        return Ok(None);
+    }
+    canonical_source(spelling, boundary, false, access)
+}
+
 struct ResourceCopy<'a> {
     guard: guard::ReadGuard<'a>,
     ancestors: HashSet<(libc::dev_t, libc::ino_t)>,
@@ -1300,19 +1313,8 @@ impl ResourceCopy<'_> {
         discovery_links: bool,
     ) -> Result<()> {
         for name in entries {
-            if self
-                .guard
-                .boundary
-                .host_process_markers
-                .iter()
-                .any(|marker| name == marker.as_str())
-            {
-                continue;
-            }
-            let input = relative.join(&name);
-            let spelling = source.path().join(&input);
-            let Some(canonical) =
-                canonical_source(&spelling, self.guard.boundary, false, self.guard.access)?
+            let spelling = source.path().join(relative).join(&name);
+            let Some(canonical) = admit_entry(&spelling, self.guard.boundary, self.guard.access)?
             else {
                 continue;
             };
@@ -1995,10 +1997,20 @@ impl ResourceSeed<'_> {
         if admit_source_file(input, self.boundary, access, None)?.is_some() {
             return Ok(Some(SeedKind::Resource));
         }
-        let directory = directory_allowed
-            && input.is_dir()
-            && admit_source_directory(input, self.boundary, access)?.is_some();
-        Ok(directory.then_some(SeedKind::Dir { links: false }))
+        if !directory_allowed || !input.is_dir() {
+            return Ok(None);
+        }
+        let Some(directory) = admit_source_directory(input, self.boundary, access)? else {
+            return Ok(None);
+        };
+        // Without a link out of it, the copy equals one that follows links.
+        let root = directory.source.path();
+        let mut links = true;
+        for name in &directory.entries {
+            let entry = admit_entry(&root.join(name), self.boundary, access)?;
+            links &= entry.is_none_or(|canonical| canonical.starts_with(root));
+        }
+        Ok(Some(SeedKind::Dir { links }))
     }
 
     /// Record the files a role added to the store would keep there unrewritten.
@@ -2110,6 +2122,10 @@ impl ResourceSeed<'_> {
         let directory = matches!(kind, SeedKind::Dir { .. });
         match self.pass {
             ResourcePass::Check(seeds, named) => {
+                // A role that left the root writes nothing more.
+                if seeds.left(self.mount) && !self.holds(relative)? {
+                    return Ok(());
+                }
                 seeds.admit_resource(self.mount, relative, kind)?;
                 let unlisted = named.admit(seeds, self.mount, relative, kind)?;
                 let stale = if directory {

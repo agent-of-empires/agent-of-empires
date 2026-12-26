@@ -45,7 +45,8 @@ pub(super) enum SeedKind {
     File {
         preserve: bool,
     },
-    /// Copied once. `links` follows a top-level link out of the directory.
+    /// Copied once. Without `links`, a top-level link out of the directory is
+    /// left out.
     Dir {
         links: bool,
     },
@@ -163,10 +164,9 @@ impl Claims {
         Self { paths, rewrites }
     }
 
-    /// The one path `mount`'s configuration names at `relative`; `None` when its
-    /// row lists that path.
-    fn named(mount: &AgentConfigMount, relative: &Path, kind: SeedKind) -> Option<Self> {
-        let mut own = Self::of(mount);
+    /// `own`, a row's claims, narrowed to the one path its configuration names
+    /// at `relative`; `None` when the row lists that path.
+    fn named(mut own: Self, relative: &Path, kind: SeedKind) -> Option<Self> {
         let name = relative.to_string_lossy().into_owned();
         if own.covers(&fold(&name)) {
             return None;
@@ -423,7 +423,7 @@ impl SeedRows {
         relative: &Path,
         kind: SeedKind,
     ) -> Result<()> {
-        let Some(own) = Claims::named(mount, relative, kind) else {
+        let Some(own) = Claims::named(self.claims(mount), relative, kind) else {
             return Ok(());
         };
         for other in self.rows.iter().filter(|row| self.compared(mount, row)) {
@@ -495,7 +495,7 @@ impl NamedResources {
         relative: &Path,
         kind: SeedKind,
     ) -> Result<bool> {
-        let Some(own) = Claims::named(mount, relative, kind) else {
+        let Some(own) = Claims::named(seeds.claims(mount), relative, kind) else {
             return Ok(false);
         };
         let mut named = self.claims.borrow_mut();
@@ -947,41 +947,106 @@ mod tests {
         let config = ("config.toml", "");
         let context = r#"{"context":{"fileName":"QWEN.md"}}"#;
         let hooks = r#"{"extensions":["~/.pi/agent/hooks"]}"#;
-        for (first, second, files, path) in [
-            ("codex", "vibe", [config, config], "config.toml"),
-            ("codex", "kimi", [config, config], "config.toml"),
+        let hooks = [("agent/settings.json", hooks), ("agent/hooks/a", "")];
+        // (first, second, files, path, a link in it leads out, refused)
+        for (first, second, files, path, linked, refused) in [
+            (
+                "codex",
+                "vibe",
+                [config, config],
+                "config.toml",
+                false,
+                true,
+            ),
+            (
+                "codex",
+                "kimi",
+                [config, config],
+                "config.toml",
+                false,
+                true,
+            ),
             (
                 "claude",
                 "codex",
                 [("CLAUDE.md", "@AGENTS.md"), ("AGENTS.md", "")],
                 "AGENTS.md",
+                false,
+                true,
             ),
             (
                 "gemini",
                 "qwen",
                 [("settings.json", context), ("QWEN.md", "")],
                 "QWEN.md",
+                false,
+                true,
             ),
-            (
-                "pi",
-                "omp",
-                [("agent/settings.json", hooks), ("agent/hooks/a", "")],
-                "agent/hooks",
-            ),
+            ("pi", "omp", hooks, "agent/hooks", true, true),
+            ("pi", "omp", hooks, "agent/hooks", false, false),
         ] {
             let temporary = tempfile::tempdir().unwrap();
             let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
             let home = dirs::home_dir().unwrap();
             let (host, mut config) = share(&home, first, &files);
+            if linked {
+                std::fs::write(home.join("outside"), "").unwrap();
+                std::os::unix::fs::symlink(home.join("outside"), host.join(path).join("b"))
+                    .unwrap();
+            }
             config.session.agent_config_dir.clear();
             launch(&home, first, &config).unwrap();
             for tool in [first, second] {
                 let dir = host.to_str().unwrap().to_owned();
                 config.session.agent_config_dir.insert(tool.into(), dir);
             }
-            let error = launch(&home, second, &config).expect_err(path);
-            let found = error.downcast_ref::<SeedConflict>().unwrap();
-            assert_eq!(found.path, path, "{found}");
+            let launched = launch(&home, second, &config);
+            assert_eq!(launched.is_err(), refused, "{path}: {launched:?}");
+            if let Err(error) = launched {
+                let found = error.downcast_ref::<SeedConflict>().unwrap();
+                assert_eq!(found.path, path, "{found}");
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_role_that_left_claims_only_what_the_store_holds() {
+        const IMPORT: &str = "@AGENTS.md";
+        const CONTEXT: &str = r#"{"context":{"fileName":"AGENTS.md"}}"#;
+        let rewrite = "rewrite_home_paths = { files = [\"AGENTS.md\"], keys = [\"p\"] }\n";
+        // (role that leaves, role added, host file present from the start, refused)
+        for (left, added, present, refused) in [
+            ("claude", "codex", false, false),
+            ("claude", "codex", true, true),
+            ("codex", "claude", false, false),
+            ("claude", "qwen", false, false),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let lists = "copy_files = [\"CLAUDE.md\"]\nfollow_imports_in = [\"CLAUDE.md\"]\n";
+            take_over("claude", ".claude", &format!("{lists}{rewrite}"));
+            let files = [("CLAUDE.md", IMPORT), ("settings.json", CONTEXT)];
+            let (host, mut config) = share(&home, left, &files);
+            let dir = host.to_str().unwrap().to_owned();
+            config.session.agent_config_dir.clear();
+            config
+                .session
+                .agent_config_dir
+                .insert(left.into(), dir.clone());
+            let agents = host.join("AGENTS.md");
+            if present {
+                std::fs::write(&agents, "v1").unwrap();
+            }
+            let store = launch(&home, left, &config).unwrap();
+            std::fs::write(&agents, "v1").unwrap();
+            config.session.agent_config_dir.clear();
+            config.session.agent_config_dir.insert(added.into(), dir);
+            let launched = launch(&home, added, &config);
+            assert_eq!(launched.is_err(), refused, "{left} {added}: {launched:?}");
+            assert!(store.join("AGENTS.md").exists());
         }
     }
 
