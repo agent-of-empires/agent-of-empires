@@ -2328,6 +2328,10 @@ async fn replay_managed_launch(
             preflight_funnel_port(port.number()).await?;
         }
     }
+    if args.tailnet {
+        let running = launch.tailnet.then_some(launch.port);
+        crate::server::tunnel::preflight_tailnet_port(running).await?;
+    }
     retain_rollback_launch(&transaction, &launch, predecessor_passphrase.as_deref())?;
 
     if announce {
