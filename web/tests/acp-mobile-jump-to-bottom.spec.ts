@@ -21,8 +21,9 @@ async function userScroll(viewport: Locator, top: number) {
 test.describe("jump to latest with a mouse", () => {
   test.use(DESKTOP);
 
-  test("appears while scrolled up, and a click goes back to the end and to the composer", async ({ page }) => {
+  test("appears while scrolled up, under the menus; a click goes to the end and the composer", async ({ page }) => {
     const mock = await mockAcpSession(page, {
+      agent: "claude",
       initialEvents: [agentMessageChunk(Array.from({ length: 60 }, (_, i) => `line ${i}`).join("\n\n")), stopped()],
     });
     await page.clock.install();
@@ -31,6 +32,7 @@ test.describe("jump to latest with a mouse", () => {
 
     const viewport = page.getByTestId("acp-viewport");
     const button = page.getByTestId("acp-jump-to-bottom");
+    const composer = page.getByRole("textbox").first();
     await waitForInitialPin(viewport, "line 59");
     // The composer's focus timers after mounting run out first; they would hide a missing handover.
     await page.clock.runFor(1_000);
@@ -39,12 +41,18 @@ test.describe("jump to latest with a mouse", () => {
     await page.mouse.wheel(0, -600);
     await expect(button).toBeVisible();
 
+    const { x, y, width, height } = (await button.boundingBox())!;
+    await composer.fill("/");
+    await expect(page.getByRole("option", { name: "/clear" })).toBeVisible();
+    await page.mouse.click(x + width / 2, y + height / 2);
+    await expect(composer).toHaveValue("/clear ");
+
     await button.click();
     await expect(button).toBeHidden();
     await expect
       .poll(() => viewport.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 16))
       .toBe(true);
-    await expect(page.getByRole("textbox").first()).toBeFocused();
+    await expect(composer).toBeFocused();
   });
 });
 
