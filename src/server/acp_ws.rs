@@ -17,6 +17,7 @@ use tracing::{debug, warn};
 /// WebSocket close code 1001 ("going away").
 const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 
+use super::login::SocketStop;
 use super::pane::CLOSE_CODE_TRY_AGAIN_LATER;
 use super::session_service::SessionService;
 use super::{AcpBroadcastFrame, AppState};
@@ -77,6 +78,7 @@ pub async fn acp_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<AcpWsQuery>,
+    SocketStop(stop): SocketStop,
 ) -> axum::response::Response {
     if let Some(resp) =
         crate::server::api::sessions::cityhall_block_non_structured(&state, &id).await
@@ -92,32 +94,17 @@ pub async fn acp_ws(
         );
     }
     // Logged at DEBUG so we can prove the route was reached even when the upgrade fails.
-    let since = q.since.unwrap_or(0);
-    let forward_frames = q.frames.unwrap_or(1) != 0;
-    let bounded = q.bounded.unwrap_or(1) != 0;
-    let handoffs = q.handoffs == Some(1);
     debug!(
         target: "acp.ws",
         session = %id,
-        since,
-        forward_frames,
-        bounded,
+        query = ?q,
         "agent ws route entered, beginning upgrade"
     );
     let session_for_handler = id.clone();
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| async move {
             debug!(target: "acp.ws", session = %session_for_handler, "agent ws upgrade complete");
-            handle(
-                socket,
-                session_for_handler,
-                state,
-                since,
-                forward_frames,
-                bounded,
-                handoffs,
-            )
-            .await
+            handle(socket, session_for_handler, state, stop, q).await
         })
         .into_response()
 }
@@ -126,15 +113,13 @@ async fn handle(
     mut socket: WebSocket,
     session_id: String,
     state: Arc<AppState>,
-    since: u64,
-    forward_frames: bool,
-    bounded: bool,
-    handoffs: bool,
+    stop: tokio_util::sync::CancellationToken,
+    q: AcpWsQuery,
 ) {
-    // Clone the shutdown token so this handler exits promptly when the daemon receives
-    // SIGINT/SIGTERM/SIGHUP, instead of holding axum's graceful drain open until the
-    // browser tab decides to disconnect.
-    let shutdown = state.shutdown.clone();
+    let since = q.since.unwrap_or(0);
+    let forward_frames = q.frames.unwrap_or(1) != 0;
+    let bounded = q.bounded.unwrap_or(1) != 0;
+    let handoffs = q.handoffs == Some(1);
 
     if socket
         .send(Message::Text(protocol_frame().into()))
@@ -204,13 +189,13 @@ async fn handle(
     ping_interval.tick().await;
     let mut last_pong_at = Instant::now();
 
-    let mut shutting_down = false;
+    let mut stopped = false;
     let mut replay_incomplete = false;
     loop {
         select! {
-            _ = shutdown.cancelled() => {
-                debug!(target: "acp.ws", session = %session_id, "shutdown signaled, closing");
-                shutting_down = true;
+            _ = stop.cancelled() => {
+                debug!(target: "acp.ws", session = %session_id, "shutdown or login end signaled, closing");
+                stopped = true;
                 break;
             }
             client_msg = socket.recv() => {
@@ -386,10 +371,14 @@ async fn handle(
     }
 
     debug!(target: "acp.ws", session = %session_id, "agent ws disconnected");
-    let close_frame = if shutting_down {
+    let close_frame = if stopped {
         Some(CloseFrame {
             code: CLOSE_CODE_GOING_AWAY,
-            reason: "server shutdown".into(),
+            reason: if state.shutdown.is_cancelled() {
+                "server shutdown".into()
+            } else {
+                "login ended".into()
+            },
         })
     } else if replay_incomplete {
         Some(replay_incomplete_close())

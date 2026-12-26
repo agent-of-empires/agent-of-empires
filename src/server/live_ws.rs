@@ -111,6 +111,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tracing::{debug, warn};
 
+use super::login::SocketStop;
 use super::pane::{
     close_early, wait_for_tmux_ready, PaneReadiness, CLOSE_CODE_GOING_AWAY, CLOSE_CODE_PTY_DEAD,
     CLOSE_CODE_TRY_AGAIN_LATER,
@@ -814,6 +815,7 @@ pub async fn live_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    stop: SocketStop,
 ) -> impl IntoResponse {
     debug!(target: "terminal.ws", session = %id, kind = "live", "ws route entered");
     if let Some(resp) = super::api::cityhall_block(&state) {
@@ -836,7 +838,6 @@ pub async fn live_terminal_ws(
     });
 
     let daemon_read_only = state.read_only;
-    let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
 
     match target {
@@ -861,7 +862,7 @@ pub async fn live_terminal_ws(
                                 selected: (!read_only).then_some(InputSelection::Agent(instance)),
                                 kind,
                             },
-                            shutdown,
+                            stop,
                             LiveTransport::Grid,
                             enter_delay_ms,
                         ),
@@ -892,10 +893,12 @@ pub async fn live_paired_terminal_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<TerminalIndexQuery>,
+    stop: SocketStop,
 ) -> impl IntoResponse {
     live_shell_ws(
         ws,
         state,
+        stop,
         id,
         q.index,
         "paired-live",
@@ -912,10 +915,12 @@ pub async fn live_container_terminal_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<TerminalIndexQuery>,
+    stop: SocketStop,
 ) -> impl IntoResponse {
     live_shell_ws(
         ws,
         state,
+        stop,
         id,
         q.index,
         "container-live",
@@ -940,6 +945,7 @@ type RespawnFn = for<'a> fn(
 async fn live_shell_ws(
     ws: WebSocketUpgrade,
     state: Arc<AppState>,
+    stop: SocketStop,
     id: String,
     index: u32,
     kind: &'static str,
@@ -1013,7 +1019,6 @@ async fn live_shell_ws(
         }
         None => None,
     };
-    let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
     let wake = Some((state.clone(), id.clone()));
     ws.protocols(["aoe-auth"])
@@ -1030,7 +1035,7 @@ async fn live_shell_ws(
                             selected,
                             kind: LiveKind::Shell,
                         },
-                        shutdown,
+                        stop,
                         LiveTransport::Snapshot,
                         0,
                     ),
@@ -1184,7 +1189,7 @@ async fn handle_live_ws(
     socket: WebSocket,
     tmux_name: String,
     input: LiveInput,
-    shutdown: tokio_util::sync::CancellationToken,
+    SocketStop(shutdown): SocketStop,
     transport: LiveTransport,
     enter_delay_ms: u64,
 ) {
@@ -4258,6 +4263,102 @@ mod tests {
                 .await;
             },
         ));
+    }
+
+    /// Every kind of socket, through the real router: the terminal's and those beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_login_that_ends_closes_its_own_open_sockets() {
+        use crate::server::login::LoginManager;
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as Ws};
+        crate::tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("signed out", "/tmp");
+        row.archive();
+        let name = crate::tmux::Session::generate_name(&row.id, &row.title);
+        let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        let session = crate::tmux::Session::from_name(pane.name());
+        session.create("/tmp", Some("exec cat"), "default").unwrap();
+        let paths = [
+            format!("/sessions/{}/live-ws", row.id),
+            format!(
+                "/sessions/{}/acp/ws?protocol={}",
+                row.id,
+                crate::daemon::RUNTIME_PROTOCOL_VERSION
+            ),
+            "/api/sessions/status/ws".into(),
+            "/api/runtime/ws".into(),
+        ];
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            vec![row],
+            vec!["127.0.0.1".into()],
+            Vec::new(),
+            None,
+            |state| state.login_manager = Arc::new(LoginManager::new(Some("example"))),
+        );
+        let logins = &state.login_manager;
+        let app = crate::server::test_support::build_router_for_test(state.clone())
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let limit = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+        let mut open = Vec::new();
+        for device in 0..4u8 {
+            let id = logins.create_session(&[device; 32], "127.0.0.1", "").await;
+            let binding = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                [device; 32],
+            );
+            let mut sockets = Vec::new();
+            for path in &paths {
+                let mut request = format!("ws://{address}{path}")
+                    .into_client_request()
+                    .unwrap();
+                let headers = request.headers_mut();
+                headers.insert("cookie", format!("aoe_session={id}").parse().unwrap());
+                headers.insert("x-aoe-device-binding", binding.parse().unwrap());
+                let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+                until(&mut socket, limit, path, |_| true).await;
+                sockets.push(socket);
+            }
+            open.push((id, sockets));
+        }
+        // One device revoked, one signed out, then all that are left.
+        for step in 0..3 {
+            match step {
+                0 => assert!(logins.revoke_session(&open[0].0).await),
+                1 => logins.invalidate_session(&open[0].0).await,
+                _ => assert_eq!(logins.logout_all().await, 2),
+            }
+            for (_, sockets) in open.drain(..if step == 2 { 2 } else { 1 }) {
+                for (mut socket, path) in sockets.into_iter().zip(&paths) {
+                    let ended = async {
+                        while let Some(Ok(message)) = socket.next().await {
+                            if matches!(message, Ws::Close(_)) {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::time::timeout(limit, ended).await.expect(path);
+                }
+            }
+            for (_, sockets) in &mut open {
+                for (socket, path) in sockets.iter_mut().zip(&paths) {
+                    socket.send(Ws::Ping("alive".into())).await.unwrap();
+                    let answered = async {
+                        while !matches!(socket.next().await.expect(path).expect(path), Ws::Pong(_))
+                        {
+                        }
+                    };
+                    tokio::time::timeout(limit, answered).await.expect(path);
+                }
+            }
+        }
+        state.shutdown.cancel();
+        server.abort();
     }
 
     #[cfg(unix)]

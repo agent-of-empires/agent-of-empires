@@ -15,8 +15,10 @@ use axum::{
     Extension, Json,
 };
 use tokio::sync::{watch, Mutex, Notify};
+use tokio_util::sync::CancellationToken;
 
 use super::{
+    login::SocketStop,
     principal::{authorize, Capability, Principal},
     AppState,
 };
@@ -757,15 +759,16 @@ pub(crate) async fn runtime_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     local: Option<Extension<Principal>>,
+    SocketStop(stop): SocketStop,
 ) -> Response {
     ws.max_message_size(1024)
         .max_frame_size(1024)
-        .on_upgrade(move |socket| follow_runtime(socket, state, local.map(|local| local.0)))
+        .on_upgrade(move |socket| follow_runtime(socket, state, local.map(|local| local.0), stop))
 }
 
-async fn send_frame(socket: &mut WebSocket, state: &AppState, frame: Message) -> bool {
+async fn send_frame(socket: &mut WebSocket, stop: &CancellationToken, frame: Message) -> bool {
     tokio::select! {
-        _ = state.shutdown.cancelled() => false,
+        _ = stop.cancelled() => false,
         result = tokio::time::timeout(Duration::from_secs(15), socket.send(frame)) => matches!(result, Ok(Ok(()))),
     }
 }
@@ -773,7 +776,7 @@ async fn send_frame(socket: &mut WebSocket, state: &AppState, frame: Message) ->
 /// Encode and send one creation-progress frame; false when the socket is gone.
 async fn send_creation_progress(
     socket: &mut WebSocket,
-    state: &AppState,
+    stop: &CancellationToken,
     progress: &Arc<Vec<CreationProgress>>,
 ) -> bool {
     // One copy is inherent: the frame owns its payload. The caller's second
@@ -783,7 +786,7 @@ async fn send_creation_progress(
     let Ok(frame) = serde_json::to_string(&frame) else {
         return false;
     };
-    send_frame(socket, state, Message::Text(frame.into())).await
+    send_frame(socket, stop, Message::Text(frame.into())).await
 }
 
 /// Creation progress carries hook output, which is the documented secret
@@ -794,7 +797,12 @@ fn creation_progress_granted(local: Option<&Principal>) -> bool {
     authorize(local, Capability::CreationProgress)
 }
 
-async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Option<Principal>) {
+async fn follow_runtime(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    local: Option<Principal>,
+    stop: CancellationToken,
+) {
     let first_subscriber = !state.runtime.has_subscribers();
     let mut snapshots = state.runtime.snapshots.subscribe();
     let progress_granted = creation_progress_granted(local.as_ref());
@@ -819,14 +827,14 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
     let Ok(hello) = serde_json::to_string(&hello) else {
         return;
     };
-    if !send_frame(&mut socket, &state, Message::Text(hello.into())).await
-        || !send_frame(&mut socket, &state, initial.frame.clone()).await
+    if !send_frame(&mut socket, &stop, Message::Text(hello.into())).await
+        || !send_frame(&mut socket, &stop, initial.frame.clone()).await
     {
         return;
     }
     if progress_granted {
         let current = creation_progress.borrow_and_update().clone();
-        if !send_creation_progress(&mut socket, &state, &current).await {
+        if !send_creation_progress(&mut socket, &stop, &current).await {
             return;
         }
     }
@@ -838,7 +846,7 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
         let Ok(frame) = serde_json::to_string(&frame) else {
             return;
         };
-        if !send_frame(&mut socket, &state, Message::Text(frame.into())).await {
+        if !send_frame(&mut socket, &stop, Message::Text(frame.into())).await {
             return;
         }
     }
@@ -851,7 +859,7 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
         let Ok(frame) = serde_json::to_string(&frame) else {
             return;
         };
-        if !send_frame(&mut socket, &state, Message::Text(frame.into())).await {
+        if !send_frame(&mut socket, &stop, Message::Text(frame.into())).await {
             return;
         }
     }
@@ -860,25 +868,25 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
     let mut last_pong = tokio::time::Instant::now();
     loop {
         tokio::select! {
-            _ = state.shutdown.cancelled() => break,
+            _ = stop.cancelled() => break,
             changed = snapshots.changed() => {
                 if changed.is_err() { break; }
                 let snapshot = snapshots.borrow_and_update().clone();
                 if let Some(snapshot) = snapshot {
-                    if !send_frame(&mut socket, &state, snapshot.frame.clone()).await { break; }
+                    if !send_frame(&mut socket, &stop, snapshot.frame.clone()).await { break; }
                 }
             }
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Pong(_))) => last_pong = tokio::time::Instant::now(),
                 Some(Ok(Message::Ping(payload))) => {
-                    if !send_frame(&mut socket, &state, Message::Pong(payload)).await { break; }
+                    if !send_frame(&mut socket, &stop, Message::Pong(payload)).await { break; }
                 }
                 _ => break,
             },
             changed = creation_progress.changed(), if progress_granted => {
                 if changed.is_err() { break; }
                 let current = creation_progress.borrow_and_update().clone();
-                if !send_creation_progress(&mut socket, &state, &current).await { break; }
+                if !send_creation_progress(&mut socket, &stop, &current).await { break; }
             }
             changed = sandbox_progress.changed(), if progress_granted => {
                 if changed.is_err() { break; }
@@ -887,7 +895,7 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
                     progress: sandbox_progress.borrow_and_update().clone(),
                 };
                 let Ok(frame) = serde_json::to_string(&frame) else { break; };
-                if !send_frame(&mut socket, &state, Message::Text(frame.into())).await { break; }
+                if !send_frame(&mut socket, &stop, Message::Text(frame.into())).await { break; }
             }
             changed = owner_diagnostics.changed(), if progress_granted => {
                 if changed.is_err() { break; }
@@ -896,11 +904,11 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
                     epoch: state.runtime.epoch.clone(), diagnostics: current.as_ref().clone(),
                 };
                 let Ok(frame) = serde_json::to_string(&frame) else { break; };
-                if !send_frame(&mut socket, &state, Message::Text(frame.into())).await { break; }
+                if !send_frame(&mut socket, &stop, Message::Text(frame.into())).await { break; }
             }
             _ = heartbeat.tick() => {
                 if last_pong.elapsed() >= Duration::from_secs(90)
-                    || !send_frame(&mut socket, &state, Message::Ping(Vec::new().into())).await { break; }
+                    || !send_frame(&mut socket, &stop, Message::Ping(Vec::new().into())).await { break; }
             }
         }
     }

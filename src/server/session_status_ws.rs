@@ -15,9 +15,11 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::daemon::RuntimeCursor;
 
+use super::login::SocketStop;
 use super::push::{NotificationEvent, StatusChange};
 use super::runtime::PublishedSnapshot;
 use super::sound_cues::Dwells;
@@ -30,9 +32,10 @@ const PONG_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 pub async fn session_status_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    SocketStop(stop): SocketStop,
 ) -> Response {
     ws.protocols(["aoe-auth"])
-        .on_upgrade(move |socket| serve(socket, state))
+        .on_upgrade(move |socket| serve(socket, state, stop))
         .into_response()
 }
 
@@ -135,7 +138,7 @@ async fn next_frames(
     }
 }
 
-async fn serve(mut socket: WebSocket, state: Arc<AppState>) {
+async fn serve(mut socket: WebSocket, state: Arc<AppState>, stop: CancellationToken) {
     // Subscribe before `ready` so the client's resync fetch cannot miss a move.
     let mut rx = state.status_tx.subscribe();
     if !send(
@@ -155,7 +158,7 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>) {
 
     loop {
         let next = tokio::select! {
-            _ = state.shutdown.cancelled() => break,
+            _ = stop.cancelled() => break,
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(Message::Pong(_))) => {
