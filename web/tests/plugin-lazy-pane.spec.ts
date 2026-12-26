@@ -106,6 +106,25 @@ test.describe("Lazy plugin panes", () => {
     await expect(button).toBeVisible();
     expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
   });
+
+  test("Tab reaches a long pane without controls, and Page Down scrolls it", async ({ page }) => {
+    await mockLazyStub(page);
+    const blocks = [{ kind: "note", text: "Example text. ".repeat(2000) }];
+    const pane = { ...UI_STATE.entries[0], lazy: false, payload: { title: "Long", default_location: "right", blocks } };
+    await page.route("**/api/plugins/ui-state", (route) =>
+      route.fulfill({ json: { entries: [pane], notifications: [] } }),
+    );
+    await page.goto(`/session/${SESSION}`);
+    await page.getByTestId("pane-menu-toggle").click();
+    await page.locator(PANE_TOGGLE).click();
+    const body = page.getByTestId("plugin-pane-body");
+    await expect(body.getByText("Example text.")).toBeVisible();
+
+    await page.getByRole("button", { name: "Maximize panel" }).focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("PageDown");
+    await expect.poll(() => body.locator(":focus").evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  });
 });
 
 test.describe("Plugin pane buttons", () => {

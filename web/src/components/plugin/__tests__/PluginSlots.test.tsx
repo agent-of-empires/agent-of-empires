@@ -347,7 +347,7 @@ describe("pane actions", () => {
     screen.getAllByText("Merge 12")[1]!.focus();
     rerender(entry(after));
     const focused = document.activeElement as HTMLElement;
-    if (expected === "pane") expect(focused.tabIndex).toBe(-1);
+    if (expected === "pane") expect(focused.getAttribute("tabindex")).toBe("-1");
     else expect(focused.dataset.paneAction).toContain('"id":12');
   });
 
