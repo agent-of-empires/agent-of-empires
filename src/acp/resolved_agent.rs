@@ -71,6 +71,9 @@ pub struct ResolvedAcpAgent {
     /// `crate::acp::agent_profiles::resolve_session` for when its execution fields apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_profile: Option<aoe_plugin_api::agent_integration::AgentProfileDeclaration>,
+    /// The adapter supports ACP `session/fork`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_fork: bool,
 }
 
 impl ResolvedAcpAgent {
@@ -88,6 +91,9 @@ impl ResolvedAcpAgent {
             "claude-code" => (crate::acp::display_name_for(id), Some("claude")),
             _ => (crate::acp::display_name_for(id), Some(id)),
         };
+        let structured_fork = paired_tool
+            .and_then(crate::agents::native_definition)
+            .is_some_and(|def| def.structured_fork);
         ResolvedAcpAgent {
             id: id.into(),
             aliases: Vec::new(),
@@ -115,6 +121,7 @@ impl ResolvedAcpAgent {
             proxy: None,
             unavailable: None,
             declared_profile: None,
+            structured_fork,
         }
     }
 
@@ -224,6 +231,7 @@ impl ResolvedAcpAgent {
             }),
             unavailable: None,
             declared_profile: None,
+            structured_fork: false,
         })
     }
 

@@ -250,33 +250,6 @@ pub(crate) fn acp_declaration_applies(
     reserved.is_none() && takeover_keeps_builtin_id(entry)
 }
 
-/// Whether the one active plugin that supplies ACP agent `acp_agent` says its adapter
-/// forks. `None` when no plugin supplies it, or its takeover declares no fork, so the
-/// native definition answers.
-pub(crate) fn declared_structured_fork(
-    registry: &super::PluginRegistry,
-    acp_agent: &str,
-) -> Option<bool> {
-    let native_tool = crate::agents::terminal_tool_for_acp_agent(acp_agent);
-    let mut providers = registry.active().flat_map(|plugin| {
-        plugin
-            .manifest
-            .agent_integrations
-            .iter()
-            .filter(move |entry| {
-                entry.acp.as_ref().is_some_and(|acp| {
-                    acp.id == acp_agent || acp.aliases.iter().any(|alias| alias == acp_agent)
-                }) && native_tool.is_none_or(|tool| entry.tool == tool)
-                    && acp_declaration_applies(plugin, entry)
-            })
-    });
-    let entry = providers.next()?;
-    if providers.next().is_some() {
-        return None;
-    }
-    Some(entry.launch.as_ref()?.fork.as_ref()?.structured)
-}
-
 /// A takeover of a bundled tool keeps the built-in id, because sessions, profiles and pins
 /// key on it. An `acp` table on any other tool is not a takeover.
 pub(crate) fn takeover_keeps_builtin_id(entry: &AgentIntegrationContribution) -> bool {
@@ -5963,24 +5936,6 @@ sandbox = "unsupported"
         }
     }
 
-    /// A declaration speaks for the ACP adapter it supplies, never for a built-in one
-    /// whose id it copies.
-    #[test]
-    fn a_declared_structured_fork_covers_only_its_own_acp_agent() {
-        let manifest = |acp_id: &str| {
-            bundled_manifest("acme.x", 75, "helper", "launch command")
-                + "[agent_integrations.launch.fork]\nargs = \"--fork {parent}\"\nstructured = true\n"
-                + &format!(
-                    "[agent_integrations.acp]\nid = \"{acp_id}\"\ndisplay_name = \"Helper\"\nfailure_policy = \"refuse\"\n\
-                     [agent_integrations.acp.proxy]\ncommand = \"proxy\"\nprotocol_version = 2\nprimitive_schema_version = 4\n"
-                )
-        };
-        let own = test_registry(&[(manifest("helper"), true)]);
-        assert_eq!(declared_structured_fork(&own, "helper"), Some(true));
-        let copied = test_registry(&[(manifest("codex"), true)]);
-        assert_eq!(declared_structured_fork(&copied, "codex"), None);
-    }
-
     #[test]
     fn antigravity_with_omp_capture_keeps_omp_selectors_out_of_managed_options() {
         let declared = antigravity_with_omp_capture(
@@ -6436,10 +6391,8 @@ switches = ["--verbose", "--session"]
     /// the plugin out, and a wrapper that only inherits the identity through
     /// `agent_detect_as` keeps the native fallback with or without a takeover.
     ///
-    /// The declaration cannot yet carry Claude capture, `ClaudeFork`, ready
-    /// markers or the trust table (#5312 to #5314), so a wrapper keeps the
-    /// native identity for mounts, stores, trust and capture. Status and
-    /// display name already resolve through the plugin. Follow-up on #5310.
+    /// The wrapper keeps the native identity for mounts, stores, trust and
+    /// capture. Status and display name already resolve through the plugin.
     #[test]
     #[serial_test::serial]
     fn custom_agents_and_detect_as_resolve_the_fallback_around_a_takeover() {

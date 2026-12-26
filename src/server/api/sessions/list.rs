@@ -206,16 +206,25 @@ pub(crate) async fn project_sessions(
             .unwrap_or(&inst.tool);
         let needs_identity = inst.tool != "claude"
             && matches!(resp.acp_agent.as_deref(), Some("claude" | "claude-code"));
-        if !resp.acp_capable || needs_identity {
+        // Config can replace a plugin's adapter, never a built-in one.
+        let plugin_fork = resp.acp_can_fork && acp_registry.builtin_row(agent_key).is_none();
+        if !resp.acp_capable || needs_identity || plugin_fork {
             let cfg = session_cfg_cache.resolve(
                 &inst.source_profile,
                 &inst.repo_config_path().to_string_lossy(),
             );
-            if !resp.acp_capable {
-                resp.acp_capable = custom_agent_acp_capable(&acp_registry, cfg, agent_key);
+            if !resp.acp_capable || plugin_fork {
                 resp.acp_can_fork = inst.is_structured()
                     && !inst.is_sandboxed()
-                    && crate::session::fork::custom_structured_fork_capable(agent_key, None, cfg);
+                    && crate::session::fork::configured_structured_fork_capable(
+                        &acp_registry,
+                        agent_key,
+                        None,
+                        cfg,
+                    );
+            }
+            if !resp.acp_capable {
+                resp.acp_capable = custom_agent_acp_capable(&acp_registry, cfg, agent_key);
             }
             resp.keeps_context =
                 inst.acp_transcript_cli_resumable_with(&inst.effective_acp_agent_with(|| cfg), cfg);

@@ -229,6 +229,10 @@ impl AgentRegistry {
                     entry.tool.as_str(),
                     entry.acp.as_ref()?,
                     entry.profile.as_ref(),
+                    entry
+                        .launch
+                        .as_ref()
+                        .and_then(|launch| launch.fork.as_ref()),
                 ))
             })
             .collect();
@@ -271,7 +275,7 @@ impl AgentRegistry {
         };
         let claims = |name: &str, plugin: &crate::plugin::LoadedPlugin| {
             rivals(plugin)
-                .filter(|(_, (_, tool, acp, _))| {
+                .filter(|(_, (_, tool, acp, ..))| {
                     (acp.id == name || acp.aliases.iter().any(|a| a == name))
                         && (!reserved.contains(name)
                             || owners.contains(&(tool.to_string(), name.to_string())))
@@ -284,16 +288,16 @@ impl AgentRegistry {
                 .find(|name| reserved.contains(*name) && !replaced.contains(name))
                 .cloned()
         };
-        for (index, (plugin, tool, acp, profile)) in candidates.iter().enumerate() {
+        for (index, (plugin, tool, acp, profile, fork)) in candidates.iter().enumerate() {
             let ambiguous = std::iter::once(&acp.id)
                 .chain(&acp.aliases)
                 .any(|name| claims(name, plugin) > 1)
                 || rivals(plugin)
-                    .filter(|(_, (_, other, _, _))| other == tool)
+                    .filter(|(_, (_, other, ..))| other == tool)
                     .count()
                     > 1
                 || rivals(plugin).filter(|(other, _)| *other != index).any(
-                    |(_, (_, other_tool, other, _))| {
+                    |(_, (_, other_tool, other, ..))| {
                         (!reserved.contains(*tool)
                             && (other.id == *tool || other.aliases.iter().any(|a| a == tool)))
                             || (!reserved.contains(*other_tool)
@@ -367,6 +371,16 @@ impl AgentRegistry {
             }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
+            // A takeover that declares no fork keeps the bundled agent's.
+            agent.structured_fork = fork.map_or_else(
+                || {
+                    replaced
+                        .iter()
+                        .filter_map(|id| self.agents.get(id))
+                        .any(|bundled| bundled.structured_fork)
+                },
+                |fork| fork.structured,
+            );
             if profile.is_some_and(|declared| {
                 SessionProfile::trusted(agent.provenance)
                     && resolve(&agent.id).execution.merged(declared).is_none()
@@ -933,6 +947,51 @@ mod tests {
             .agents
             .values()
             .all(|a| a.source == AcpAgentSource::Builtin));
+    }
+
+    /// The bit follows the adapter a session launches, whichever name the session records, and
+    /// the user's own command is not the plugin's adapter.
+    #[test]
+    fn a_declared_structured_fork_follows_the_row_a_session_launches() {
+        use crate::session::fork::{configured_structured_fork_capable, structured_fork_capable};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        let row = |plugin: &str, tool: &str, id: &str, structured: Option<bool>| {
+            let mut loaded = acp_plugin(plugin, tool, id, &[], &dir);
+            if let Some(structured) = structured {
+                let fork = format!(
+                    "[agent_integrations.launch.fork]\nargs = \"--fork {{parent}}\"\nstructured = {structured}\n"
+                );
+                loaded.manifest =
+                    toml::from_str(&(acp_manifest(plugin, tool, id, &[]) + &fork)).unwrap();
+            }
+            registry_of(vec![loaded])
+        };
+        let zeta = row("acme.zeta", "zzzeta", "zeta-acp", Some(true));
+        let mut session = crate::session::config::SessionConfig::default();
+        for name in ["zzzeta", "zeta-acp"] {
+            assert!(configured_structured_fork_capable(
+                &zeta, name, None, &session
+            ));
+        }
+        session
+            .agent_acp_cmd
+            .insert("zzzeta".into(), "my-adapter".into());
+        assert!(!configured_structured_fork_capable(
+            &zeta, "zzzeta", None, &session
+        ));
+
+        // A takeover that declares no fork keeps the bundled agent's.
+        for (declared, forks) in [(None, true), (Some(false), false)] {
+            let claude = row("aoe.claude", "claude", "claude", declared);
+            for name in ["claude", "claude-code"] {
+                assert_eq!(
+                    structured_fork_capable(&claude, name, None),
+                    forks,
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

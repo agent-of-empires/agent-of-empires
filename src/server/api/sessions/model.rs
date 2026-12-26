@@ -247,6 +247,7 @@ pub(super) fn session_response_from_instance_with_plan(
         acp_can_fork: inst.is_structured()
             && !inst.is_sandboxed()
             && crate::session::fork::structured_fork_capable(
+                registry,
                 &inst.tool,
                 inst.agent_name.as_deref(),
             ),
