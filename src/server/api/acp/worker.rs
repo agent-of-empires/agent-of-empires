@@ -1369,6 +1369,33 @@ async fn persist_agent_switch(
     .await?
 }
 
+/// The conversation to restore for a row that held `stored`. The listener can lag a `/clear`
+/// or a reset, so an id the log assigned and then cleared gives way to the one assigned since.
+/// An id the log never assigned, as a view switch or import records, is kept.
+fn uncleared_conversation(
+    events: &crate::acp::event_store::EventStore,
+    id: &str,
+    stored: String,
+) -> anyhow::Result<Option<String>> {
+    let mut through = events.highest_seq_checked(id)?;
+    let (mut newer, mut cleared) = (None, false);
+    while let Some((seq, event)) = events.handoff_context_event(id, 0, through)? {
+        match event {
+            crate::acp::Event::AcpSessionAssigned { acp_session_id } => {
+                if acp_session_id == stored {
+                    return Ok(if cleared { newer } else { Some(stored) });
+                }
+                if !cleared {
+                    newer = Some(acp_session_id);
+                }
+            }
+            _ => cleared = true,
+        }
+        through = seq.saturating_sub(1);
+    }
+    Ok(Some(stored))
+}
+
 /// Undo the switch commit after a failed launch, while the row is still as the
 /// commit left it. The switch claim keeps other launches out.
 async fn restore_previous_agent(
@@ -1602,7 +1629,7 @@ async fn switch_acp_agent_inner(
         Err(e) => return supervisor_error_response("spawn failed", &e),
     };
     // Saved before the launch, so nothing the target reports is overwritten.
-    let (previous, exclusion) =
+    let (mut previous, exclusion) =
         match persist_agent_switch(native, &id, &target, model.as_deref(), exclusion).await {
             Ok(saved) => saved,
             Err(error) => {
@@ -1613,6 +1640,23 @@ async fn switch_acp_agent_inner(
                 return launch_error_response("agent switch", &error);
             }
         };
+    // The old worker is stopped, so its log is complete.
+    if let Some(stored) = previous.acp_session_id.clone() {
+        let found = crate::server::acp_reconciler::query_flushed(
+            &state.acp_supervisor,
+            &state.acp_event_store,
+            &id,
+            "cleared conversation",
+            move |events, id| uncleared_conversation(events, id, stored),
+        )
+        .await;
+        match found {
+            Some(Ok(conversation)) => previous.acp_session_id = conversation,
+            Some(Err(error)) => tracing::warn!(target: "acp.switch", session = %id,
+                "could not check the log for a cleared conversation: {error:#}"),
+            None => {}
+        }
+    }
     drop(exclusion);
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
         match restore_previous_agent(&state, &instance, &target, previous).await {
@@ -3925,6 +3969,43 @@ mod tests {
         drop(exclusion);
         let resp = within("switch returns", switch).await.unwrap();
         assert!(resp.status().is_success());
+    }
+
+    /// The listener may not have applied a `/clear` when the switch saves, so the
+    /// failed switch restores what the log says, not the cleared id.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_agent_switch_does_not_restore_a_cleared_conversation() {
+        use crate::acp::Event;
+        let assigned = |id: &str| Event::AcpSessionAssigned {
+            acp_session_id: id.into(),
+        };
+        let cleared = |old: &str, new: Option<&str>| {
+            let reset = Event::SessionContextReset {
+                reason: "cleared".into(),
+            };
+            let mut log = vec![assigned(old), Event::SessionCleared, reset];
+            log.extend(new.map(assigned));
+            log
+        };
+        for (log, restored) in [
+            (cleared("acp-old", Some("acp-new")), Some("acp-new")),
+            (cleared("acp-old", None), None),
+            // `acp-old` was recorded without an assignment, as a view switch or import does.
+            (cleared("acp-before", Some("acp-after")), Some("acp-old")),
+        ] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
+                Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+            });
+            let (_project, state, id) = switch_fixture(launcher).await;
+            for (seq, event) in (1..).zip(&log) {
+                state.acp_event_store.record(&id, seq, event).unwrap();
+            }
+            switch_to_codex(state, id).await;
+
+            assert_eq!(stored_pick(), pick("claude", restored));
+        }
     }
 
     /// The stored write fails on a valid row: the caller gets the 500, no target
