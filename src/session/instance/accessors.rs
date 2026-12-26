@@ -1482,6 +1482,7 @@ mod tests {
         instance.tool = "omp".into();
         instance.command = "omp-next".into();
         instance.active_execution = Some(crate::session::instance::execution::ActiveExecution {
+            capture_plugin: None,
             launch_id: "fixture-launch".into(),
             binding: crate::session::instance::execution::ExecutionBinding {
                 agent: "omp".into(),

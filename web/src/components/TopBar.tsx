@@ -33,7 +33,7 @@ interface Props {
   activeSession: SessionResponse | null;
   onToggleSidebar: () => void;
   onOpenPalette: () => void;
-  /** The terminal toggle; omitted where the Session cannot open one. */
+  /** The terminal toggle: the open Session's, or the page panel's. Omitted where none can open. */
   terminal?: { open: boolean; onToggle: () => void };
   /** The open Session's actions for the overflow menu (a phone's only way to them); omitted on desktop. */
   sessionItems?: OverflowItem[];
@@ -401,13 +401,9 @@ export function TopBar({
         )}
         {liveUpdatesDelayed && <LiveUpdatesStatus {...liveUpdatesDelayed} fullPage={!!page} />}
 
-        {activeWorkspace && activeSession && (
-          <>
-            {/* Desktop: the terminal, then the review panel with its pane menu. */}
-            {terminal && <TerminalToggle {...terminal} />}
-            {panels && <PanelControl {...panels} />}
-          </>
-        )}
+        {/* Desktop: the terminal on every page, then a Session's review panel with its pane menu. */}
+        {terminal && <TerminalToggle {...terminal} />}
+        {activeWorkspace && activeSession && panels && <PanelControl {...panels} />}
 
         <ErrorCount />
         <OverflowMenu

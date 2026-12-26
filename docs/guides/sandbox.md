@@ -71,6 +71,7 @@ When the session's agent declares [model providers](../plugin-api.md#provider-ro
 - a Podman `--secret` or `--env-merge` that sets a provider variable: pass that variable with `-e` or `environment` instead;
 - a mount of a provider's credential path that AoE also mounts, or one the runtime does not report in a form AoE can compare, such as a Podman overlay (`:O`) or a `--mount` of type `image`: remove it;
 - a directory bind over that path that gains or loses `bind-nonrecursive`: undo that, or recreate the container;
+- a bind over a parent of that path that is added, changed or removed while AoE cannot see the files the runtime binds, as with a remote engine, a Docker socket AoE does not recognize, a source that exists only in the VM of Docker Desktop, OrbStack, Rancher Desktop, Colima or a Podman machine, a source outside the home directory on Colima, or Docker Desktop or Rancher Desktop used from a WSL distribution: undo that, or recreate the container;
 - a provider variable nothing sets while the session's image is not present locally, so the image may set it: pull the image;
 - a proxy variable a provider declares that Docker's `config.json` sets for some daemons only, or that a remote Podman may forward: set it with `-e`;
 - a provider variable the container holds that no source AoE reads set when it was created, such as `[containers] env` or `env_host` in Podman's `containers.conf`: set it with `environment` or `-e`, or take it out of that file and recreate the container, which still holds it;
@@ -81,6 +82,8 @@ When the session's agent declares [model providers](../plugin-api.md#provider-ro
 To recreate a container, choose **More > Recreate container** in the session's context menu in the web dashboard. The TUI and the CLI have no such action: there, remove the container with the runtime's own command and start the session again. Either way, what was written outside its mounts is lost.
 
 A Podman container created before AoE recorded these sources is also kept when it holds a provider variable or mount that a new one would not get: recreate it once. On Docker and Apple Container AoE replaces it.
+
+AoE recognizes an unchanged bind by a digest of its source that it records at creation, because an engine can report another path than the one it was given. A container without that record keeps a bind when Docker Desktop or Rancher Desktop reports a path of its own making for it, as they do in a WSL distribution: recreate the container if you changed that source.
 
 If `containers.conf` also supplies a value or mount that you withdraw from AoE, or that an updated image drops, AoE replaces the container once and then refuses the next launch, because the new container holds it with no source AoE reads.
 

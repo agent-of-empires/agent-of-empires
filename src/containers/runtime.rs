@@ -9,7 +9,7 @@ use super::container_interface::{
     VolumeMount, RECREATE,
 };
 use super::error::{DockerError, Result};
-use super::fresh_inputs::{self, FreshImage, MountSource, Mounted};
+use super::fresh_inputs::{self, FreshImage, HostFiles, MountSource, Mounted};
 use super::image_pull;
 use super::image_update::LocalDigest;
 use super::runtime_base::RuntimeBase;
@@ -908,7 +908,44 @@ impl ContainerRuntime {
                 Some(other) => self.mounted(other, false),
             },
             |asked| self.podman_forwards_proxies(asked),
+            || self.host_files(),
+            |volume| self.is_anonymous_volume(volume),
         )
+    }
+
+    fn host_files(&self) -> HostFiles {
+        let Ok(engine) = super::execution::RuntimeExecutionSnapshot::capture(self) else {
+            return HostFiles::Unseen;
+        };
+        match self.kind {
+            RuntimeKind::Docker => {
+                let home = dirs::home_dir().unwrap_or_default();
+                docker_host_files(&engine.endpoint, &home, engine.local_mounts)
+            }
+            _ if engine.local_mounts => HostFiles::Same,
+            _ => {
+                let args = ["system", "connection", "list", "--format", "json"];
+                let connections = self.inspect_json(&args).unwrap_or_default();
+                let machine = connections.as_array().is_some_and(|connections| {
+                    connections.iter().any(|connection| {
+                        connection["URI"] == engine.endpoint.as_str()
+                            && connection["IsMachine"] == true
+                    })
+                });
+                if machine {
+                    HostFiles::Shared
+                } else {
+                    HostFiles::Unseen
+                }
+            }
+        }
+    }
+
+    /// Whether the runtime made the volume `name` for a container that asked for an unnamed
+    /// one. Only Podman says so.
+    fn is_anonymous_volume(&self, name: &str) -> bool {
+        let volume = self.inspect_json(&["volume", "inspect", name]);
+        volume.is_ok_and(|volume| volume[0]["Anonymous"] == true)
     }
 
     /// `ContainerConfig::sources_at_create` for this runtime.
@@ -1336,6 +1373,27 @@ impl ContainerState {
     }
 }
 
+/// What a Docker engine at `endpoint` reads of this machine's files. `local` is for a socket at
+/// one of Docker's own places. Docker Desktop, OrbStack, Rancher Desktop and Colima run it in a
+/// VM on this machine, each behind a socket of its own under `home`; Colima's shares only the
+/// home directory unless configured otherwise.
+fn docker_host_files(endpoint: &str, home: &std::path::Path, local: bool) -> HostFiles {
+    let socket = endpoint.strip_prefix("unix://").unwrap_or_default();
+    let below = std::path::Path::new(socket).strip_prefix(home);
+    let below = below.ok().and_then(|below| below.to_str());
+    match below.unwrap_or_default().split('/').collect::<Vec<_>>()[..] {
+        [".colima", "docker.sock"]
+        | [".colima", _, "docker.sock"]
+        | [".config", "colima", _, "docker.sock"] => HostFiles::SharedHome,
+        [".docker", "run" | "desktop", "docker.sock"]
+        | [".orbstack", "run", "docker.sock"]
+        | [".rd", "docker.sock"] => HostFiles::Shared,
+        _ if local && cfg!(target_os = "macos") => HostFiles::Shared,
+        _ if local => HostFiles::Same,
+        _ => HostFiles::Unseen,
+    }
+}
+
 /// The host path of a bind source as `docker inspect` reports it. Docker Desktop
 /// for macOS reports host paths under its VM's `/host_mnt`, sometimes with a
 /// trailing slash.
@@ -1529,11 +1587,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_docker_vm_on_this_machine_shares_its_files() {
+        let shared = [
+            ".docker/run/docker.sock",
+            ".docker/desktop/docker.sock",
+            ".orbstack/run/docker.sock",
+            ".rd/docker.sock",
+        ];
+        let home_only = [
+            ".colima/docker.sock",
+            ".colima/work/docker.sock",
+            ".config/colima/default/docker.sock",
+        ];
+        let shared = shared.map(|socket| (format!("unix:///home/me/{socket}"), HostFiles::Shared));
+        let unseen = [
+            "tcp://127.0.0.1:2375",
+            "ssh://me@host",
+            "unix:///home/me/forwarded.sock",
+            "unix:///home/other/.rd/docker.sock",
+        ];
+        let unseen = unseen.map(|endpoint| (endpoint.to_string(), HostFiles::Unseen));
+        let home_only =
+            home_only.map(|socket| (format!("unix:///home/me/{socket}"), HostFiles::SharedHome));
+        for (endpoint, files) in shared.into_iter().chain(home_only).chain(unseen) {
+            let home = std::path::Path::new("/home/me");
+            assert_eq!(
+                docker_host_files(&endpoint, home, false),
+                files,
+                "{endpoint}"
+            );
+        }
+    }
+
     /// Each runtime reports the part of a source it mounted in its own place, and a plan from
     /// the same `--mount` is the same delivery, one from another `--mount` is not.
     #[test]
     fn an_unchanged_mount_matches_what_the_runtime_reports() {
-        use crate::containers::fresh_inputs::{delivered, same_delivery, FreshInputs};
+        use crate::containers::fresh_inputs::{delivered, FreshInputs};
         use serde_json::json;
         use RuntimeKind::{Docker, Podman};
         let dir = tempfile::tempdir().unwrap();
@@ -1626,11 +1717,8 @@ mod tests {
                 let mounts = fresh.mounts(&config, |_| Ok(Vec::new())).unwrap();
                 delivered(&mounts, "/root/key").unwrap()
             };
-            assert!(same_delivery(&planned(arg), &held), "{arg} {inspected}");
-            assert!(
-                !same_delivery(&planned(other), &held),
-                "{other} {inspected}"
-            );
+            assert_eq!(planned(arg), held, "{arg} {inspected}");
+            assert_ne!(planned(other), held, "{other} {inspected}");
         }
     }
 

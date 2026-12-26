@@ -95,6 +95,7 @@ pub use instance::resume_profile_config;
 pub use instance::test_helpers::publish_host_pi_transcript;
 #[cfg(any(test, debug_assertions))]
 pub use instance::ActiveExecution;
+pub(crate) use instance::CaptureContext;
 pub use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::MintedLaunch;

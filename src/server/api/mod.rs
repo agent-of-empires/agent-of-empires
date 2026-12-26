@@ -10,6 +10,7 @@ mod client_log;
 mod file_provenance;
 mod git;
 mod groups;
+pub(crate) mod home_terminal;
 pub(crate) use groups::place_at_entering_edge;
 mod log_level;
 mod logs;
@@ -58,6 +59,7 @@ pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
 pub use client_log::post_client_log;
 pub use git::{is_git_repo, list_branches, list_worktrees};
 pub use groups::{collapse_group, create_group, delete_group, hide_group, move_group, reorder};
+pub use home_terminal::{close_home_terminal, list_home_terminals, open_home_terminal};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
 pub use mcp::{
@@ -129,7 +131,10 @@ pub use suggestions::{
 };
 pub(crate) use suggestions::{push_agent_suggestion, spawn_auto_start};
 
-pub use speech::{delete_speech, get_speech, get_speech_models, put_speech, transcribe_speech};
+pub use speech::{
+    delete_speech, delete_speech_word, get_speech, get_speech_models, get_speech_words, put_speech,
+    put_speech_word, transcribe_speech,
+};
 pub use system::{
     apply_cityhall_bundle, browse_filesystem, create_profile, default_profile, delete_profile,
     dismiss_update, docker_status, filesystem_home, get_about, get_agent_default_model,
@@ -761,7 +766,12 @@ mod tests {
         (
             "push.rs",
             include_str!("../push.rs"),
-            &["push::subscribe", "push::test", "push::unsubscribe"],
+            &[
+                "push::action",
+                "push::subscribe",
+                "push::test",
+                "push::unsubscribe",
+            ],
         ),
         (
             "telemetry.rs",
@@ -778,6 +788,11 @@ mod tests {
             "agent_extensions.rs",
             include_str!("agent_extensions.rs"),
             &["decide_agent_extension"],
+        ),
+        (
+            "home_terminal.rs",
+            include_str!("home_terminal.rs"),
+            &["close_home_terminal", "open_home_terminal"],
         ),
         (
             "plugins.rs",
@@ -831,7 +846,13 @@ mod tests {
         (
             "speech.rs",
             include_str!("speech.rs"),
-            &["delete_speech", "put_speech", "transcribe_speech"],
+            &[
+                "delete_speech",
+                "delete_speech_word",
+                "put_speech",
+                "put_speech_word",
+                "transcribe_speech",
+            ],
         ),
         (
             "groups.rs",

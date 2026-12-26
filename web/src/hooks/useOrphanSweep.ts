@@ -6,6 +6,7 @@ import { storedLayoutSessionIds, sweepOrphanPaneLayouts } from "../lib/paneLayou
 import { storedDiffScopeSessionIds, sweepOrphanDiffScopes } from "../lib/diffScope";
 import { storedComposeDraftSessionIds, sweepOrphanComposeDrafts } from "../lib/terminalComposeDrafts";
 import { storedAcpSessionIds, sweepOrphanAcpState } from "./acpSession/stateCache";
+import { HOME_OWNER } from "../lib/panes";
 import type { SessionResponse } from "../lib/types";
 
 const storedSessionIds = () =>
@@ -66,7 +67,7 @@ export function useOrphanSweep(
         inventory.push(...all.sessions.map((s) => s.id));
       }
       if (!latest.current.good) return;
-      const listed = [...latest.current.sessions.map((s) => s.id), ...inventory];
+      const listed = [HOME_OWNER, ...latest.current.sessions.map((s) => s.id), ...inventory];
       // Kept: listed, or first stored after the record (all of them if it was never taken).
       const ids = new Set([...listed, ...[...storedSessionIds()].filter((id) => !storedBeforeList?.has(id))]);
       sweepOrphanDrafts(ids, recordedAt);
