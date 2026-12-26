@@ -153,7 +153,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 }
 
-struct Drain<S> {
+pub(super) struct Drain<S> {
     session_id: String,
     identity_only: bool,
     history_scope: Option<crate::acp::state::NativeObservationScope>,
@@ -2668,7 +2668,7 @@ impl<S: BroadcastSink> Drain<S> {
 
     /// Re-resolve what may have changed since the first launch: model pins,
     /// host hook env, and MCP servers.
-    async fn refresh_launch_env(
+    pub(super) async fn refresh_launch_env(
         session_id: &str,
         config: &mut SpawnConfig,
         runtime: crate::acp::mcp_rewrite::RuntimeUse,
