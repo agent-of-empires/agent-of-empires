@@ -22,11 +22,18 @@ import { openTranscript } from "../../lib/sendFailure";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
-import type { AccessRequest, McpAccessChoice, PoolExhausted, PluginPrompt } from "../../lib/types";
+import type {
+  AccessRequest,
+  McpAccessChoice,
+  PendingApprovalSummary,
+  PluginPrompt,
+  PoolExhausted,
+} from "../../lib/types";
 import type { SessionMutation } from "../../lib/api";
 import { AccessRequestCard } from "./AccessRequestCard";
 import { PluginPromptCard } from "./PluginPromptCard";
 import { ApprovalCard } from "./ApprovalCard";
+import { PaneApprovals } from "./PaneApprovals";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 import { AttentionChime } from "./AttentionChime";
@@ -135,6 +142,13 @@ interface Props {
    * chrome. The Daemon queues every prompt to a pane, so there is no composer to draw here.
    */
   feedOnly?: boolean;
+  /**
+   * A pane Session's approval, which the Daemon publishes on the row and answers
+   * through the agent's plugin. A pane has no control stream, so only its own fed
+   * surface draws the card; a worker's row carries the same list for the cards the
+   * stream answers.
+   */
+  paneApprovals?: PendingApprovalSummary[];
   /** Shows this Session's paired shell; omitted where the terminal can't be used. */
   onOpenTerminal?: (mode: ShellMode) => void;
   /** Whether the server lets the dashboard restart the Agent. */
@@ -482,6 +496,17 @@ function AcpChrome({
                 ) : null}
               </ThreadPrimitive.If>
 
+              {/* A pane's own fed surface draws its published approval; a worker's row
+                  carries the same list for the cards the control stream answers. Kept
+                  mounted with nothing pending so the last card can hand focus on. */}
+              {feedOnly ? (
+                <PaneApprovals
+                  sessionId={view.sessionId}
+                  approvals={view.paneApprovals ?? []}
+                  readOnly={readOnly || !!view.serverReadOnly}
+                  focusFallback={viewportRef}
+                />
+              ) : null}
               {view.accessRequest && (
                 <AccessRequestCard
                   key={view.accessRequest.id}
