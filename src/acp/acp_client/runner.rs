@@ -626,6 +626,10 @@ pub(super) async fn spawn_runner_detached(
     let admission = lease.as_ref().and_then(|lease| lease.admission());
     let generation = config.generation;
     let pid = crate::acp::supervisor::with_durable_launch(admission, session_id, move || {
+        // Before the birth lock: it reads the lifecycle table.
+        if let Some(lease) = &lease {
+            lease.ensure_conversation_current()?;
+        }
         let mut birth = lease.as_ref().map(|lease| lease.lock_birth());
         if lease
             .as_ref()
@@ -634,9 +638,6 @@ pub(super) async fn spawn_runner_detached(
             return Err(AcpError::Spawn(
                 "launch cancelled before physical spawn".into(),
             ));
-        }
-        if let Some(lease) = &lease {
-            lease.ensure_conversation_current()?;
         }
         if let Some(scopes) = birth.as_mut() {
             if !scopes.contains(&scope) {

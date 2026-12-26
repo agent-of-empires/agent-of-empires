@@ -492,6 +492,7 @@ async fn listen_to_acp_events(
     mut rx: tokio::sync::broadcast::Receiver<super::AcpBroadcastFrame>,
 ) {
     loop {
+        state.unstored_session_changes.note_handled();
         let received = tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => return,
@@ -499,7 +500,7 @@ async fn listen_to_acp_events(
         };
         let frame = match received {
             Ok(f) => {
-                state.unstored_session_changes.note_received();
+                state.unstored_session_changes.note_received(&f);
                 f
             }
             // Unread is edge-triggered; replay missed durable turn ends.
@@ -942,10 +943,12 @@ async fn listen_to_acp_events(
             canonical_changed |= old_status != inst.status;
             let unread = should_mark_acp_unread(inst, old_status, crate::session::unread_enabled());
             let prior = inst.acp_session_id.clone();
+            // An admission that ran ahead of this listener recorded it from the event log.
+            let unrecorded = inst.acp_change_seq < Some(frame.seq);
             let profile_to_save = apply_acp_session_change(
                 inst,
                 &frame.session_id,
-                acp_change.as_ref(),
+                acp_change.as_ref().filter(|_| unrecorded),
                 false,
                 live_worker,
             );
@@ -1191,15 +1194,63 @@ pub(crate) struct UnstoredSessionChanges {
 /// How far the event listener is behind the broadcast channel.
 #[derive(Default)]
 struct ListenerFeed {
-    /// Subscribed with the listener and never read, so its length counts every frame sent since,
-    /// and how many the channel holds.
+    /// Subscribed with the listener and read only by [`Self::unread`], and how many frames the
+    /// channel holds.
     sent: Option<(
         tokio::sync::broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
         usize,
     )>,
+    /// Frames taken from `sent`, and the identity changes among them with their positions.
+    seen: u64,
+    changes: Vec<(u64, UnreadChange)>,
     /// Frames the listener took or was told it skipped.
     received: u64,
     skipped: u64,
+    /// The identity change the listener is applying, which can wait for the session's lock.
+    handling: Option<UnreadChange>,
+}
+
+/// An identity change in the event log that the listener has not applied yet.
+#[derive(Clone)]
+struct UnreadChange {
+    id: String,
+    seq: u64,
+    assigned: bool,
+    worker_generation: Option<u64>,
+}
+
+impl UnreadChange {
+    fn of(frame: &crate::acp::protocol::AcpBroadcastFrame) -> Option<Self> {
+        derive_acp_session_change(&frame.event).map(|change| Self {
+            assigned: matches!(change, AcpSessionChange::Assigned(_)),
+            id: frame.session_id.clone(),
+            seq: frame.seq,
+            worker_generation: frame.worker_generation,
+        })
+    }
+}
+
+impl ListenerFeed {
+    fn unread(&mut self, id: &str) -> Vec<UnreadChange> {
+        use tokio::sync::broadcast::error::TryRecvError;
+        while let Some((sent, _)) = &mut self.sent {
+            match sent.try_recv() {
+                Ok(frame) => {
+                    let change = UnreadChange::of(&frame).map(|change| (self.seen, change));
+                    self.changes.extend(change);
+                    self.seen += 1;
+                }
+                // Lost to the listener too, or already taken by it.
+                Err(TryRecvError::Lagged(skipped)) => self.seen += skipped,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        let received = self.received;
+        self.changes.retain(|(at, _)| *at >= received);
+        let queued = self.changes.iter().map(|(_, change)| change);
+        let unread = self.handling.iter().chain(queued);
+        unread.filter(|change| change.id == id).cloned().collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1374,12 +1425,31 @@ impl UnstoredSessionChanges {
         capacity: usize,
     ) {
         let mut feed = self.feed();
-        feed.sent = Some((sent, capacity));
-        feed.received = 0;
+        *feed = ListenerFeed {
+            sent: Some((sent, capacity)),
+            skipped: feed.skipped,
+            ..Default::default()
+        };
     }
 
-    fn note_received(&self) {
-        self.feed().received += 1;
+    fn note_received(&self, frame: &crate::acp::protocol::AcpBroadcastFrame) {
+        let mut feed = self.feed();
+        feed.received += 1;
+        feed.handling = UnreadChange::of(frame);
+    }
+
+    fn note_handled(&self) {
+        self.feed().handling = None;
+    }
+
+    /// The identity changes `row` does not record that the listener has not applied yet.
+    fn unread(&self, row: &Instance) -> Vec<UnreadChange> {
+        if !row.is_structured() {
+            return Vec::new();
+        }
+        let mut unread = self.feed().unread(&row.id);
+        unread.retain(|change| row.acp_change_seq < Some(change.seq));
+        unread
     }
 
     fn note_lag(&self, skipped: u64) {
@@ -1393,7 +1463,7 @@ impl UnstoredSessionChanges {
     fn lost(&self) -> u64 {
         let feed = self.feed();
         let overwritten = feed.sent.as_ref().map_or(0, |(sent, capacity)| {
-            (sent.len() as u64).saturating_sub(feed.received + *capacity as u64)
+            (feed.seen + sent.len() as u64).saturating_sub(feed.received + *capacity as u64)
         });
         feed.skipped + overwritten
     }
@@ -1418,9 +1488,21 @@ static JOURNAL_WRITES_FAIL: std::sync::atomic::AtomicBool =
 /// Daemon loads. The event log is written before anything acts on an event, so it holds every
 /// change a crash, or a profile that could not be read, left owed. On `Err` the log was not
 /// read and the row still owes the check. The caller holds the session's instance lock.
-async fn keep_logged_changes(state: &Arc<AppState>, id: &str) -> anyhow::Result<()> {
+///
+/// An `admission` also reads the log when the listener has not applied an identity change of the
+/// row yet. It cannot wait for the listener, which waits for that lock.
+async fn keep_logged_changes(
+    state: &Arc<AppState>,
+    id: &str,
+    admission: bool,
+) -> anyhow::Result<()> {
+    let unstored = &state.unstored_session_changes;
     let row = match state.instances.read().await.iter().find(|row| row.id == id) {
-        Some(row) if state.unstored_session_changes.owes_log_match(row) => row.clone(),
+        Some(row)
+            if unstored.owes_log_match(row) || (admission && !unstored.unread(row).is_empty()) =>
+        {
+            row.clone()
+        }
         _ => return Ok(()),
     };
     let owner = state.clone();
@@ -1445,6 +1527,8 @@ fn keep_logged_changes_of(state: &AppState, row: &Instance) -> anyhow::Result<()
     let store = &state.acp_event_store;
     let unstored = &state.unstored_session_changes;
     let saved = row.acp_change_seq;
+    let unread = unstored.unread(row);
+    let replaced = replaced_assignments(state, &unread);
     let kept = unstored
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1459,9 +1543,8 @@ fn keep_logged_changes_of(state: &AppState, row: &Instance) -> anyhow::Result<()
     // A row that recorded the journal's last change or a later one is matched to the log.
     let behind = kept.filter(|(last, _, live)| *live || saved < Some(*last));
     let changes = match (behind, saved) {
-        (Some((last, forking, _)), _) => logged_changes(store, &row.id, last, forking)?,
-        (None, Some(saved)) => owed_changes(store, row, saved)?,
-        (None, None) => Vec::new(),
+        (Some((last, forking, _)), _) => logged_changes(store, &row.id, last, forking, &replaced)?,
+        (None, _) => owed_changes(store, row, &unread, &replaced)?,
     };
     {
         let mut kept = unstored.lock().unwrap_or_else(|e| e.into_inner());
@@ -1520,6 +1603,7 @@ fn logged_changes(
     id: &str,
     after: u64,
     mut forking: bool,
+    replaced: &[u64],
 ) -> anyhow::Result<Vec<KeptChange>> {
     let mut events = Vec::new();
     let mut through = i64::MAX as u64;
@@ -1530,6 +1614,7 @@ fn logged_changes(
     let mut changes = Vec::with_capacity(events.len());
     for (seq, kind, event) in events.into_iter().rev() {
         let change = match event {
+            Ok(_) if replaced.contains(&seq) => Some(AcpSessionChange::Dropped),
             Ok(event) => derive_acp_session_change(&event),
             Err(error) => {
                 tracing::warn!(target: "acp.event_listener", session = %id, seq, %kind, %error,
@@ -1547,18 +1632,46 @@ fn logged_changes(
     Ok(changes)
 }
 
-/// The changes logged after `saved` that `row` does not reflect. A row that holds a conversation
+/// The unread assignments of a worker another one replaced, which the listener drops. The event
+/// log does not say which worker reported them.
+fn replaced_assignments(state: &AppState, unread: &[UnreadChange]) -> Vec<u64> {
+    let lease = unread
+        .first()
+        .and_then(|change| state.acp_supervisor.current_lease(&change.id));
+    let Some(epoch) = lease.map(|lease| lease.epoch()) else {
+        return Vec::new();
+    };
+    unread
+        .iter()
+        .filter(|change| {
+            change.assigned
+                && change
+                    .worker_generation
+                    .is_some_and(|issued| issued != epoch)
+        })
+        .map(|change| change.seq)
+        .collect()
+}
+
+/// The logged changes that `row` does not reflect: those after the last one it recorded, or, for
+/// a row that never recorded one, from the first `unread` one. A row that holds a conversation
 /// owes what follows its last logged assignment, or, when that is not in the log since `saved`,
 /// the first clear and what follows it.
 fn owed_changes(
     store: &crate::acp::event_store::EventStore,
     row: &Instance,
-    saved: u64,
+    unread: &[UnreadChange],
+    replaced: &[u64],
 ) -> anyhow::Result<Vec<KeptChange>> {
-    let Some(held) = &row.acp_session_id else {
-        return logged_changes(store, &row.id, saved, row.fork_pending.is_some());
+    let first_unread = unread.iter().map(|change| change.seq.saturating_sub(1));
+    let Some(saved) = row.acp_change_seq.or(first_unread.min()) else {
+        return Ok(Vec::new());
     };
-    let mut changes = logged_changes(store, &row.id, saved.saturating_sub(1), false)?;
+    let Some(held) = &row.acp_session_id else {
+        let forking = row.fork_pending.is_some();
+        return logged_changes(store, &row.id, saved, forking, replaced);
+    };
+    let mut changes = logged_changes(store, &row.id, saved.saturating_sub(1), false, replaced)?;
     let owed = changes
         .iter()
         .rposition(|(_, change)| matches!(change, AcpSessionChange::Assigned(id) if id == held))
@@ -1594,10 +1707,40 @@ async fn held_back(state: &AppState, id: &str) -> bool {
         .any(|row| row.id == id && (unstored.owes_log_match(row) || unstored.holds_back(row)))
 }
 
+/// Whether the event log holds a change that ends the conversation of `row`.
+fn log_ends_conversation(state: &AppState, row: &Instance) -> anyhow::Result<bool> {
+    let unread = state.unstored_session_changes.unread(row);
+    let replaced = replaced_assignments(state, &unread);
+    let owed = owed_changes(&state.acp_event_store, row, &unread, &replaced)?;
+    Ok(owed
+        .iter()
+        .any(|(_, change)| !matches!(change, AcpSessionChange::Dropped)))
+}
+
+/// Whether an admission of `id` must read the event log first: its row is [`held_back`], or the
+/// listener has yet to apply a change the row does not reflect.
+async fn owes_admission_read(state: &Arc<AppState>, id: &str) -> bool {
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id && !state.unstored_session_changes.unread(row).is_empty())
+        .cloned();
+    if let Some(row) = row {
+        let owner = state.clone();
+        let ends = tokio::task::spawn_blocking(move || log_ends_conversation(&owner, &row)).await;
+        if !matches!(ends, Ok(Ok(false))) {
+            return true;
+        }
+    }
+    held_back(state, id).await
+}
+
 /// Whether the row of `id` reflects every identity change there is. Only the answer after the
 /// last await counts, as a lag can be noted during any of them.
-pub(crate) async fn session_changes_settled(state: &AppState, id: &str) -> bool {
-    !held_back(state, id).await
+pub(crate) async fn session_changes_settled(state: &Arc<AppState>, id: &str) -> bool {
+    !owes_admission_read(state, id).await
         && !state
             .unstored_session_changes
             .lock()
@@ -1624,7 +1767,8 @@ impl ReadConversation {
 
 /// Refuse to act on the conversation `read` from the row of `id` once a change ended it. A launch
 /// prepares for minutes after its admission, so this runs where the conversation is used. It
-/// reads the event log only for a row that is not matched.
+/// reads the event log only for a row that is not matched or has a change the listener has not
+/// applied.
 pub(crate) fn ensure_conversation_current(
     state: &AppState,
     id: &str,
@@ -1647,9 +1791,8 @@ pub(crate) fn ensure_conversation_current(
         && (row.acp_change_seq == read.change_seq
             || (row.acp_session_id == read.acp_session_id
                 && row.fork_pending == read.fork_pending));
-    let recorded = row.acp_change_seq;
-    if let Some(saved) = recorded.filter(|_| current && unstored.owes_log_match(&row)) {
-        current = owed_changes(&state.acp_event_store, &row, saved)?.is_empty();
+    if current && (unstored.owes_log_match(&row) || !unstored.unread(&row).is_empty()) {
+        current = !log_ends_conversation(state, &row)?;
     }
     anyhow::ensure!(current, SessionChangesUnsaved);
     Ok(())
@@ -1852,12 +1995,17 @@ impl Drop for WriteDone<'_> {
 /// session's instance lock and keeps a profile rename out, through the profile namespace or the
 /// profile's retirement lane.
 pub(crate) async fn flush_unstored_session_changes(state: &Arc<AppState>, id: &str) -> bool {
-    if let Err(error) = keep_logged_changes(state, id).await {
+    flush_kept_and_logged(state, id, true).await;
+    session_changes_settled(state, id).await
+}
+
+async fn flush_kept_and_logged(state: &Arc<AppState>, id: &str, admission: bool) {
+    if let Err(error) = keep_logged_changes(state, id, admission).await {
         tracing::warn!(target: "acp.event_listener", session = %id,
             "could not look for unsaved changes in the event log: {error:#}");
     }
     if held_back(state, id).await {
-        return false;
+        return;
     }
     // A queued assignment left alone is retried by its own write.
     let kept = state
@@ -1877,7 +2025,6 @@ pub(crate) async fn flush_unstored_session_changes(state: &Arc<AppState>, id: &s
         })
         .await;
     }
-    session_changes_settled(state, id).await
 }
 
 /// Retry every kept change whose row still holds the same launch; drop the others. A row not yet
@@ -1925,7 +2072,7 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
         let Ok(_identity) = lock.try_lock() else {
             continue;
         };
-        if let Err(error) = keep_logged_changes(state, &id).await {
+        if let Err(error) = keep_logged_changes(state, &id, false).await {
             tracing::debug!(target: "acp.event_listener", session = %id,
                 "could not look for unsaved changes in the event log: {error:#}");
             continue;
@@ -2000,8 +2147,9 @@ pub(crate) struct SessionChangesUnsaved;
 /// is left. The caller holds the profile namespace read guard and the session's instance lock.
 pub(crate) async fn drain_unstored_session_changes(state: &Arc<AppState>, id: &str) -> bool {
     drain_kept_and_logged(state, id).await;
-    // A lag noted meanwhile, or the assignment just saved, leaves the row to match once more.
-    if held_back(state, id).await {
+    // A lag noted or a change logged meanwhile, or the assignment just saved, leaves the row to
+    // match once more.
+    if owes_admission_read(state, id).await {
         drain_kept_and_logged(state, id).await;
     }
     session_changes_settled(state, id).await
@@ -2306,7 +2454,7 @@ async fn persist_assigned_held(
     from_replay: bool,
 ) -> Option<(String, crate::time::Timestamp)> {
     // The flush below retries a failure.
-    let _ = keep_logged_changes(state, &frame.session_id).await;
+    let _ = keep_logged_changes(state, &frame.session_id, false).await;
     let behind = state
         .unstored_session_changes
         .lock()
@@ -2348,7 +2496,7 @@ async fn persist_assignment(
             )
         });
     // A kept clear must land before this assignment, or its retry would erase it.
-    flush_unstored_session_changes(state, &frame.session_id).await;
+    flush_kept_and_logged(state, &frame.session_id, false).await;
     let save = 'queue: {
         let mut kept = state
             .unstored_session_changes
@@ -5924,6 +6072,67 @@ mod tests {
         assert!(launch.await.is_ok());
         assert_eq!(state.instances.read().await[0].acp_session_id, None);
         listener.abort();
+    }
+
+    /// An admission reads a clear the listener has not applied yet, still queued or already taken,
+    /// without waiting for it. A replaced worker's queued assignment is dropped, as the listener
+    /// drops it, and frames of other sessions cost no read.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_admission_ahead_of_the_listener_lands_the_unread_clear() {
+        for (busy, replaced) in [(true, false), (false, false), (true, true)] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let mut row = Instance::new("cleared", "/tmp");
+            row.view = crate::session::View::Structured;
+            row.acp_session_id = Some("old".into());
+            let id = row.id.clone();
+            let state = test_support::build_native_test_app_state(vec![row]).await;
+            let epoch = state.acp_supervisor.test_insert_worker(&id).await;
+            let gate = busy.then(|| pause_assignment_listener_for_test("busy", 1));
+            // Held as an admission holds it, so the listener waits here with the clear it took.
+            let admission = state.instance_lock(&id).await.lock_owned().await;
+            let listener = tokio::spawn(acp_event_listener(state.clone()));
+            let send = |frame| state.acp_events_tx.send(frame).unwrap();
+            if busy {
+                send(assigned("busy", 1, "other", 1));
+            }
+            let unstored = &state.unstored_session_changes;
+            let read = state.instances.read().await[0].clone();
+            assert!(unstored.unread(&read).is_empty());
+            let mut frame = assigned(&id, 1, "replaced", epoch + 1);
+            if !replaced {
+                frame.event = Arc::new(crate::acp::Event::SessionCleared);
+                frame.worker_generation = Some(epoch);
+            }
+            state.acp_event_store.record(&id, 1, &frame.event).unwrap();
+            send(frame);
+            let release = match gate {
+                Some(gate) => {
+                    gate.arrived.await.unwrap();
+                    Some(gate.release)
+                }
+                None => {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while unstored.feed().handling.is_none() {
+                        assert!(tokio::time::Instant::now() < deadline, "never taken");
+                        tokio::task::yield_now().await;
+                    }
+                    None
+                }
+            };
+
+            let (owner, wanted) = (state.clone(), id.clone());
+            let used = tokio::task::spawn_blocking(move || {
+                ensure_conversation_current(&owner, &wanted, &ReadConversation::of(&read))
+            });
+            assert_eq!(used.await.unwrap().is_ok(), replaced, "{busy}");
+            assert!(drain_unstored_session_changes(&state, &id).await);
+            let held = replaced.then_some("old");
+            let disk = test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(disk[0].acp_session_id.as_deref(), held, "{busy}");
+            listener.abort();
+            drop((admission, release));
+        }
     }
 
     /// A clear among the frames a lagged listener skipped lands from the event log.
