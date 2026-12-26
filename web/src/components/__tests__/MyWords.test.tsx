@@ -78,3 +78,67 @@ it("keeps the form with the reason when the Daemon refuses a word", async () => 
   expect((await screen.findByRole("alert")).textContent).toBe(message);
   expect(screen.getByLabelText<HTMLInputElement>("Always write it for").value).toBe("pool request");
 });
+
+const search = () => screen.findByLabelText<HTMLInputElement>("Search or add a word");
+const listed = (...words: { word: string; heard: string[] }[]) =>
+  http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: words.length }));
+
+it("shows a known word typed under Replacing, and the row just saved wherever it is", async () => {
+  const words = Array.from({ length: 13 }, (_, n) => ({ word: `term${n + 10}`, heard: n ? [] : ["turm"] }));
+  server.use(
+    listed(...words),
+    http.put("*/api/speech/words", async ({ request }) => {
+      const entry = (await request.json()) as (typeof words)[number];
+      return HttpResponse.json({ words: [entry, ...words], hinted: 14 });
+    }),
+  );
+  render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: "Replacing 1" }));
+  fireEvent.change(await search(), { target: { value: "term12" } });
+  expect(rows()).toEqual(["Edit term12"]);
+
+  fireEvent.change(await search(), { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: /Newest first/ }));
+  fireEvent.change(await search(), { target: { value: "zsh" } });
+  fireEvent.click(screen.getByRole("button", { name: "Replacing 1" }));
+  fireEvent.keyDown(await search(), { key: "Enter" });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  const row = await screen.findByRole("button", { name: "Edit zsh" });
+  expect(document.activeElement).toBe(row);
+  expect(rows()).toHaveLength(13);
+});
+
+it("keeps what is typed in a row, and gives the focus back to the search field", async () => {
+  const merge = { word: "merge", heard: [] };
+  server.use(
+    listed({ word: "nginx", heard: [] }, merge),
+    http.delete("*/api/speech/words", () => HttpResponse.json({ words: [merge], hinted: 1 })),
+  );
+  render(<MyWords />);
+  const heard = () => screen.getByLabelText<HTMLInputElement>("Always write it for");
+  fireEvent.click(await screen.findByRole("button", { name: "Edit nginx" }));
+  fireEvent.change(heard(), { target: { value: "engine x" } });
+  fireEvent.click(screen.getByRole("button", { name: "Edit merge" }));
+  expect(heard().value).toBe("");
+  fireEvent.change(await search(), { target: { value: "ngi" } });
+  fireEvent.click(screen.getByRole("button", { name: "Edit nginx" }));
+  expect(heard().value).toBe("engine x");
+
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(rows()).toEqual(["Edit merge"]));
+  expect(document.activeElement).toBe(await search());
+  fireEvent.change(await search(), { target: { value: "zsh" } });
+  fireEvent.keyDown(await search(), { key: "Enter" });
+  heard().focus();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(document.activeElement).toBe(await search());
+});
+
+it("says what is wrong when the list cannot be read", async () => {
+  const message = "My words cannot be read or saved. Check /home/me/speech-words.json";
+  server.use(
+    http.get("*/api/speech/words", () => HttpResponse.json({ error: "speech_store_failed", message }, { status: 500 })),
+  );
+  render(<MyWords />);
+  expect(await screen.findByText(message)).toBeTruthy();
+});

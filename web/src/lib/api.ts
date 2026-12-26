@@ -4955,8 +4955,8 @@ export interface SpeechWords {
   hinted: number;
 }
 
-export function fetchSpeechWords(): Promise<SpeechWords | null> {
-  return fetchJson<SpeechWords>("/api/speech/words");
+export function fetchSpeechWords(): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
+  return askSpeech("/api/speech/words", {});
 }
 
 /** `replaces` is the word as it was before an edit. */

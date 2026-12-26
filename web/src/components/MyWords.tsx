@@ -1,6 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Plus, Search } from "lucide-react";
 
+import { useBusy } from "../hooks/useBusy";
 import {
   deleteSpeechWord,
   explainSpeech,
@@ -30,20 +31,30 @@ const FILTER =
 
 const contains = (text: string, part: string) => text.toLowerCase().includes(part.toLowerCase());
 
+/** What is typed in a row that is not saved yet. */
+type Draft = { word: string; heard: string };
+
 function Edit({
   entry,
   isNew,
+  draft = { word: entry.word, heard: entry.heard.join(", ") },
+  onType,
   onSaved,
+  onDeleted,
+  onRestored,
   onCancel,
 }: {
   entry: SpeechWord;
   isNew: boolean;
-  onSaved: (list: SpeechWords, word: string | null) => void;
+  draft: Draft | undefined;
+  onType: (draft: Draft) => void;
+  onSaved: (list: SpeechWords, word: string) => void;
+  onDeleted: (list: SpeechWords) => void;
+  onRestored: (list: SpeechWords) => void;
   onCancel: () => void;
 }) {
-  const [word, setWord] = useState(entry.word);
-  const [heard, setHeard] = useState(entry.heard.join(", "));
-  const [busy, setBusy] = useState(false);
+  const { word, heard } = draft;
+  const [busy, setBusy] = useBusy();
   const [error, setError] = useState<string | null>(null);
 
   const submit = async (e: FormEvent) => {
@@ -53,7 +64,7 @@ function Edit({
     const texts = heard.split(",").filter((text) => text.trim());
     const result = await saveSpeechWord({ word, heard: texts }, isNew ? undefined : entry.word);
     setBusy(false);
-    if (result.ok) onSaved(result, word.trim());
+    if (result.ok) onSaved(result, word.trim().replace(/\s+/g, " "));
     else setError(explainSpeech(result));
   };
   const remove = async () => {
@@ -61,10 +72,10 @@ function Edit({
     const result = await deleteSpeechWord(entry.word);
     setBusy(false);
     if (!result.ok) return setError(explainSpeech(result));
-    onSaved(result, null);
+    onDeleted(result);
     toastBus.handler?.infoAction(`Deleted ${entry.word}`, "Undo", () => {
       void saveSpeechWord(entry).then((back) => {
-        if (back.ok) onSaved(back, null);
+        if (back.ok) onRestored(back);
         else reportError(explainSpeech(back));
       });
     });
@@ -90,7 +101,7 @@ function Edit({
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
-              onChange={(e) => setWord(e.target.value)}
+              onChange={(e) => onType({ word: e.target.value, heard })}
             />
           </label>
           <label>
@@ -102,7 +113,7 @@ function Edit({
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
-              onChange={(e) => setHeard(e.target.value)}
+              onChange={(e) => onType({ word, heard: e.target.value })}
             />
           </label>
         </div>
@@ -139,6 +150,9 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
   const [open, setOpen] = useState<{ word: string } | { adding: true } | null>(null);
   /** The row that gets the keyboard focus back. */
   const [closed, setClosed] = useState<string | null>(null);
+  /** Kept while another row is open or the search changes. */
+  const [drafts, setDrafts] = useState<Record<string, Draft | undefined>>({});
+  const search = useRef<HTMLInputElement>(null);
 
   const { words } = list;
   const typed = query.trim();
@@ -152,21 +166,39 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
   const sorted = byName
     ? found.toSorted((a, b) => a.word.localeCompare(b.word, undefined, { sensitivity: "base" }))
     : found;
-  const shown = all || typed ? sorted : sorted.slice(0, FIRST);
+  const shown =
+    all || typed ? sorted : sorted.filter((entry, index) => index < FIRST || entry.word === (editing ?? closed));
+  const key = adding ? `add ${typed}` : `edit ${editing}`;
 
   const edit = (word: string) => {
     setOpen({ word });
     setClosed(null);
   };
-  const saved = (next: SpeechWords, word: string | null) => {
-    onChange(next);
+  const type = (draft: Draft | undefined) => setDrafts((old) => ({ ...old, [key]: draft }));
+  const close = (word: string | null) => {
+    type(undefined);
     setOpen(null);
     setClosed(word);
+    if (word === null) search.current?.focus();
+  };
+  const saved = (next: SpeechWords, word: string) => {
+    onChange(next);
+    close(word);
+    setQuery("");
+    if (!next.words.some((entry) => entry.word === word && entry.heard.length > 0)) setOnlyReplacing(false);
+  };
+  const deleted = (next: SpeechWords) => {
+    onChange(next);
+    close(null);
     setQuery("");
   };
-  const cancel = () => {
-    setOpen(null);
-    setClosed(editing);
+  const form = {
+    draft: drafts[key],
+    onType: type,
+    onSaved: saved,
+    onDeleted: deleted,
+    onRestored: onChange,
+    onCancel: () => close(editing),
   };
 
   return (
@@ -180,6 +212,7 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
               className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-text-dim"
             />
             <input
+              ref={search}
               className={`${INPUT} pl-9!`}
               aria-label="Search or add a word"
               placeholder="Search or add a word"
@@ -189,14 +222,17 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
               spellCheck={false}
               onChange={(e) => {
                 setQuery(e.target.value);
+                if (e.target.value.trim()) setOnlyReplacing(false);
                 setOpen(null);
                 setClosed(null);
               }}
               onKeyDown={(e) => {
                 if (e.key !== "Enter" || e.nativeEvent.isComposing || !typed) return;
                 e.preventDefault();
-                if (known) edit(known.word);
-                else setOpen({ adding: true });
+                if (known) {
+                  setOnlyReplacing(false);
+                  edit(known.word);
+                } else setOpen({ adding: true });
               }}
             />
           </div>
@@ -236,7 +272,7 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
             <span className="truncate">Add “{typed}”</span>
           </button>
         )}
-        {adding && <Edit entry={{ word: typed, heard: [] }} isNew onSaved={saved} onCancel={cancel} />}
+        {adding && <Edit entry={{ word: typed, heard: [] }} isNew {...form} />}
         {shown.some((entry) => entry.word !== editing) && (
           <div className={`${ROW} min-h-7! max-md:min-h-8! text-[12px]! md:text-meta! text-text-secondary`} aria-hidden>
             <span>Word</span>
@@ -247,7 +283,7 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
           {shown.map((entry) => (
             <li key={entry.word}>
               {editing === entry.word ? (
-                <Edit entry={entry} isNew={false} onSaved={saved} onCancel={cancel} />
+                <Edit entry={entry} isNew={false} {...form} />
               ) : (
                 <button
                   type="button"
@@ -294,14 +330,14 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
 /** Words the user's own Speech server should know, and what to write instead of what it hears. */
 export function MyWords() {
   const [list, setList] = useState<SpeechWords | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
     void fetchSpeechWords().then((next) => {
       if (!live) return;
-      setList(next);
-      setFailed(!next);
+      if (next.ok) setList(next);
+      else setFailed(explainSpeech(next));
     });
     return () => {
       live = false;
@@ -318,9 +354,7 @@ export function MyWords() {
       {list ? (
         <List list={list} onChange={setList} />
       ) : (
-        <p className="px-1 text-sm text-text-secondary md:px-0">
-          {failed ? "Could not load your words." : "Loading..."}
-        </p>
+        <p className="px-1 text-sm break-words text-text-secondary md:px-0">{failed ?? "Loading..."}</p>
       )}
     </section>
   );

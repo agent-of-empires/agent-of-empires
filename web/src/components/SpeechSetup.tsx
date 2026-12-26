@@ -1,5 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { flushSync } from "react-dom";
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
 import { Check, ChevronRight } from "lucide-react";
 
 import {
@@ -13,6 +12,7 @@ import {
   type SpeechSignIn,
   type SpeechStatus,
 } from "../lib/api";
+import { useBusy } from "../hooks/useBusy";
 import { writeClipboard } from "../lib/clipboard";
 import {
   BUTTON_DANGER_GHOST_SM,
@@ -129,18 +129,6 @@ function RunGuide() {
       </button>
     </div>
   );
-}
-
-/** A locked form drops the keyboard focus; this puts it back once the form is open again. */
-function useBusy() {
-  const [busy, setBusy] = useState(false);
-  const focused = useRef<HTMLElement | null>(null);
-  const change = (next: boolean) => {
-    if (next) focused.current = document.activeElement as HTMLElement | null;
-    flushSync(() => setBusy(next));
-    if (!next && document.activeElement === document.body) focused.current?.focus();
-  };
-  return [busy, change] as const;
 }
 
 const shortAddress = (address: string) => address.replace(/^https?:\/\//, "");
