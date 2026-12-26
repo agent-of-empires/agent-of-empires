@@ -51,7 +51,10 @@ test.describe("on a computer", () => {
     await expect(viewport).toBeFocused();
     expect(await page.locator("[data-session-composer]").boundingBox()).toEqual(composer);
 
+    // A wheel turned while the page still scrolls can get lost.
+    const paged = viewport.evaluate((el) => new Promise<void>((done) => (el.onscrollend = () => done())));
     await page.keyboard.press("PageUp");
+    await paged;
     await expect(bar).toContainText("First question");
     await bar.hover();
     await page.mouse.wheel(0, 2000);
@@ -73,6 +76,7 @@ test.describe("on a phone", () => {
   test("the bar goes while the keyboard is open, and nothing pulls the reader back from the prompt", async ({
     page,
   }) => {
+    await page.clock.install();
     const { mock, viewport, bar, prompt } = await openTwoTurns(page);
     await bar.getByRole("button", { name: "Go to this prompt" }).tap();
     await expect(prompt).toBeInViewport({ ratio: 1 });
@@ -85,9 +89,14 @@ test.describe("on a phone", () => {
     await page.locator("[data-session-composer] textarea").focus();
     await setKeyboard(page, 336);
     await expect(bar).toBeHidden();
-    // The conversation is still being held at its end when the keyboard has just closed.
+    // When the keyboard closes or the composer folds, the conversation is held at its end for half a second.
+    await page.clock.pauseAt(new Date(Date.now() + 60_000));
     await setKeyboard(page, 0);
+    await page.clock.runFor(100);
     await bar.getByRole("button", { name: "Go to this prompt" }).tap();
+    await page.clock.runFor(600);
+    await page.getByTestId("composer-collapse-toggle").tap();
+    await page.clock.runFor(600);
     await expect(prompt).toBeInViewport({ ratio: 1 });
   });
 });

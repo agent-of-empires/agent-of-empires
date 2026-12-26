@@ -57,9 +57,11 @@ function promptText({ content, metadata }: ThreadMessage): string {
 export function PromptBar({
   viewportRef,
   contentRef,
+  onGo,
 }: {
   viewportRef: RefObject<HTMLElement | null>;
   contentRef: RefObject<HTMLElement | null>;
+  onGo: (messageId: string) => void;
 }) {
   const stripRef = useRef<HTMLDivElement>(null);
   const [top, setTop] = useState<TopMessage | null>(null);
@@ -93,13 +95,6 @@ export function PromptBar({
     return messages[i] ?? null;
   });
   const text = prompt ? promptText(prompt) : "";
-  const goToPrompt = () => {
-    const viewport = viewportRef.current;
-    const message = prompt && viewport?.querySelector(`[data-message-id="${CSS.escape(prompt.id)}"]`);
-    if (!viewport || !message) return;
-    // Not scrollIntoView, which moves the page around the viewport as well.
-    viewport.scrollTop += message.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 8;
-  };
   return (
     // What the closed bar covers, also while no bar shows. Its margin takes the height back. Cards that stack their own
     // parts higher isolate them, or those would lie over the bar.
@@ -108,7 +103,7 @@ export function PromptBar({
       className="pointer-events-none sticky top-0 z-[5] -mb-(--acp-prompt-line) h-(--acp-prompt-line)"
     >
       {prompt && text && (
-        <PromptLine key={prompt.id} text={text} room={room} viewportRef={viewportRef} onGo={goToPrompt} />
+        <PromptLine key={prompt.id} text={text} room={room} viewportRef={viewportRef} onGo={() => onGo(prompt.id)} />
       )}
     </div>
   );
@@ -180,7 +175,7 @@ function PromptLine({
           // Not STAYS_ON_FOCUS: with a margin below too, focus would scroll the text to its end.
           className={`min-w-0 flex-1 py-1.5 pointer-coarse:py-3 ${
             open
-              ? "-scroll-mt-(--acp-prompt-bar) overflow-y-auto whitespace-pre-wrap break-words text-(length:--acp-conversation-font-size) leading-normal text-text-primary"
+              ? "-scroll-mt-(--acp-prompt-bar) overflow-y-auto whitespace-pre-wrap break-words text-(length:--acp-conversation-font-size) leading-relaxed text-text-primary"
               : "truncate text-text-secondary"
           }`}
           style={open ? { maxHeight: room / 2 } : undefined}

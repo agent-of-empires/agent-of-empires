@@ -71,6 +71,19 @@ export function useTranscriptScroll({
   }, []);
   const scrollToBottom = useCallback(() => pinToBottom("instant"), [pinToBottom]);
 
+  /** The opposite: the reader goes back to a message, and no transition under way may hold them at the end. */
+  const scrollToMessage = useCallback((id: string) => {
+    const vp = viewportRef.current;
+    const message = vp?.querySelector(`[data-message-id="${CSS.escape(id)}"]`);
+    if (!vp || !message) return;
+    wasAtBottomRef.current = false;
+    anchorIntentRef.current = false;
+    lastAtBottomAtRef.current = -Infinity;
+    setAtBottom(false);
+    // Not scrollIntoView, which moves the page around the viewport as well.
+    vp.scrollTop += message.getBoundingClientRect().top - vp.getBoundingClientRect().top - 8;
+  }, []);
+
   // A new prompt re-engages stick-to-bottom, as the CLI does: on a fine pointer
   // the composer growing while typing can drop the pinned intent. See
   // `promptRepinDecision` for why replayed prompts do not count.
@@ -420,17 +433,13 @@ export function useTranscriptScroll({
     let raf = 0;
     const start = performance.now();
     const pin = () => {
+      // The reader went to a message meanwhile.
+      if (lastAtBottomAtRef.current < 0) return;
       pinToBottom("instant");
       if (performance.now() - start < 500) raf = requestAnimationFrame(pin);
     };
     raf = requestAnimationFrame(pin);
-    // Until a touch, whose scroll or jump it would undo.
-    const stop = () => cancelAnimationFrame(raf);
-    vp.addEventListener("pointerdown", stop, { passive: true });
-    return () => {
-      stop();
-      vp.removeEventListener("pointerdown", stop);
-    };
+    return () => cancelAnimationFrame(raf);
   }, [keyboardOpen, composerCollapsed, pinToBottom]);
 
   return {
@@ -441,6 +450,7 @@ export function useTranscriptScroll({
     isCoarse,
     keyboardOpen,
     scrollToBottom,
+    scrollToMessage,
     requestEarlierHistory,
   };
 }
