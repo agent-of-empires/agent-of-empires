@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "./api";
 import { reportError } from "./logger";
@@ -2061,4 +2061,25 @@ it.each([
   fetchSpy.mockResolvedValueOnce(reply());
   expect(await api.mintPluginPageTicket("/api/plugins/a/pages/b")).toBe(address);
   expect(lastCall().url).toBe("/api/plugins/a/pages/b/ticket");
+});
+
+it.each([
+  ["", () => {}],
+  [
+    " when storage refuses its pane",
+    () => vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => assert.fail()),
+  ],
+])("closing a home tab before its shell answered ends that shell%s", async (_name, arrange) => {
+  arrange();
+  let answer!: (response: Response) => void;
+  fetchSpy.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  void api.ensureHomeTerminal(3);
+  const closed = api.killTerminal("home", 3);
+  answer(json({ input_pane: "%3" }));
+  expect(await closed).toBe(true);
+  expect(lastCall().url).toBe("/api/home-terminal?index=3");
+  expect(lastCall().init?.method).toBe("DELETE");
+  expect(bodyOf(lastCall().init)).toEqual({ input_pane: "%3" });
+  vi.restoreAllMocks();
 });

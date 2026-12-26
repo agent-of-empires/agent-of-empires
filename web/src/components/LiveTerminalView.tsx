@@ -514,7 +514,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       surface === "agent"
         ? ensureSession(session.id, controller.signal)
         : surface === "home"
-          ? ensureHomeTerminal(terminalIndex, controller.signal)
+          ? ensureHomeTerminal(terminalIndex)
           : ensureTerminal(session.id, terminalIndex, surface === "paired-container", controller.signal);
     return ensure
       .then((res) => {
