@@ -2365,6 +2365,19 @@ impl RunnerProcessGuard {
     }
 }
 
+/// Snapshot of `pid` and its descendants, as seen by the OS process table.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn collect_pid_tree(pid: u32) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::collect_pid_tree(pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::collect_pid_tree(pid)
+    }
+}
+
 /// False once `pid` has exited, including while it waits unreaped as a zombie, which
 /// `kill(pid, 0)` still reports as present.
 pub(crate) fn process_executing(pid: u32) -> anyhow::Result<bool> {

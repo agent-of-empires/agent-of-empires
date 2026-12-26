@@ -2340,14 +2340,23 @@ mod tests {
     fn a_setsid_child_that_ignores_term_keeps_the_runner_alive_until_kill() {
         let mut escapee = Escapee::spawn(r#"$SIG{TERM}="IGNORE";"#);
         let control = SystemProcessControl::default();
+        // The setsid child must be visible in the runner's process tree before
+        // `terminate_group` captures descendants; otherwise the capture (which
+        // snapshots `ps`) can miss it under load and the runner would settle.
+        wait_until("setsid child visible to process capture", || {
+            crate::process::collect_pid_tree(escapee.runner.id()).contains(&escapee.child)
+        });
         control.terminate_group(escapee.id);
         wait_until("runner exit", || {
             escapee.runner.try_wait().unwrap().is_some()
         });
+        wait_until("setsid child to stay alive", || escapee.child_up());
         assert!(control.is_alive(escapee.id));
         assert!(escapee.child_up());
         control.kill_group(escapee.id);
-        wait_until("the KILL to land", || !control.is_alive(escapee.id));
+        wait_until("the KILL to land", || {
+            !control.is_alive(escapee.id) && !escapee.child_up()
+        });
         assert!(!escapee.child_up());
     }
 
