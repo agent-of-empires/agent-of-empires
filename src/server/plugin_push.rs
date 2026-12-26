@@ -174,7 +174,15 @@ async fn send(
         tracing::debug!(target: "push.plugin", plugin = %request.plugin_id, "not sent: {reason}");
         return;
     }
-    deliver(push, client, sub, &body(sub, message), PUSH_TTL_SECS).await;
+    deliver(
+        push,
+        &state.login_manager,
+        client,
+        sub,
+        &body(sub, message),
+        PUSH_TTL_SECS,
+    )
+    .await;
 }
 
 /// One message per subscribed device.

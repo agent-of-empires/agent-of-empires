@@ -360,28 +360,35 @@ impl SubscriptionStore {
         }
     }
 
+    #[cfg(test)]
     pub async fn snapshot(&self) -> Vec<Subscription> {
         self.subs.read().await.values().cloned().collect()
     }
 
-    /// The subscriptions a push may go to, for every sender. Removes those whose login ended;
-    /// one whose login `logins` cannot tell about stays, but is left out.
+    /// The subscriptions a push may go to, for every sender.
     pub async fn live(&self, logins: &LoginManager) -> Vec<Subscription> {
+        self.remove_ended(logins, false).await
+    }
+
+    /// Removes subscriptions whose login ended, with `unlinked` also those not linked to a login
+    /// yet, and returns the live ones. One whose login `logins` cannot tell about stays, but is
+    /// left out. Without passphrase login every subscription is live.
+    pub async fn remove_ended(&self, logins: &LoginManager, unlinked: bool) -> Vec<Subscription> {
         let mut ended = Vec::new();
         let live = {
             // Locked before asking, so no login newer than the answer is linked meanwhile.
             let mut guard = self.subs.write().await;
             let ids = logins.live_id_hashes().await;
-            let is_live = |s: &Subscription| s.login.is_none_or(|login| ids.contains(&login));
-            if logins.knows_every_login() {
-                guard.retain(|endpoint, s| {
-                    let keep = is_live(s);
-                    if !keep {
-                        ended.push(endpoint.clone());
-                    }
-                    keep
-                });
-            }
+            let is_live = |s: &Subscription| {
+                !logins.is_enabled() || s.login.map_or(!unlinked, |login| ids.contains(&login))
+            };
+            guard.retain(|endpoint, s| {
+                let keep = is_live(s) || (s.login.is_some() && !logins.knows_every_login());
+                if !keep {
+                    ended.push(endpoint.clone());
+                }
+                keep
+            });
             guard.values().filter(|s| is_live(s)).cloned().collect()
         };
         if !ended.is_empty() {
@@ -1071,6 +1078,7 @@ async fn fire_due_pushes(
                 let permit_sem = semaphore.clone();
                 let client = client.clone();
                 let push = push.clone();
+                let logins = app_state.login_manager.clone();
                 let payload_clone = serde_json::json!({
                     "title": title.clone(),
                     "body": body.clone(),
@@ -1083,7 +1091,7 @@ async fn fire_due_pushes(
                     let Ok(_permit) = permit_sem.acquire_owned().await else {
                         return;
                     };
-                    deliver(&push, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
+                    deliver(&push, &logins, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
                 });
             }
         });
@@ -1170,6 +1178,7 @@ pub async fn fire_wake_fired_push(
         };
         let client = client.clone();
         let push = push.clone();
+        let logins = state.login_manager.clone();
         let permit_sem = push.send_semaphore.clone();
         let payload_clone = super::push_send::PushPayload {
             kind: None,
@@ -1183,7 +1192,7 @@ pub async fn fire_wake_fired_push(
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return;
             };
-            deliver(&push, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
+            deliver(&push, &logins, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
         });
     }
 }
@@ -1282,6 +1291,7 @@ pub async fn fire_sandbox_login_push(
         };
         let client = client.clone();
         let push = push.clone();
+        let logins = state.login_manager.clone();
         let permit_sem = push.send_semaphore.clone();
         let payload = super::push_send::PushPayload {
             kind: None,
@@ -1298,7 +1308,7 @@ pub async fn fire_sandbox_login_push(
                 let Ok(_permit) = permit_sem.acquire_owned().await else {
                     return;
                 };
-                deliver(&push, &client, &sub, &payload, PUSH_TTL_SECS).await;
+                deliver(&push, &logins, &client, &sub, &payload, PUSH_TTL_SECS).await;
             });
     }
 }
@@ -1366,7 +1376,15 @@ pub async fn fire_clear_push(state: std::sync::Arc<super::AppState>, tag: &str, 
             "session_id": session_id,
             "toast": false,
         });
-        deliver(&push, &client, &sub, &payload, PUSH_TTL_SECS).await;
+        deliver(
+            &push,
+            &state.login_manager,
+            &client,
+            &sub,
+            &payload,
+            PUSH_TTL_SECS,
+        )
+        .await;
         drop(permit);
     }
 }
@@ -1390,15 +1408,18 @@ pub fn accepts_silent_push(sub: &Subscription) -> bool {
 }
 
 /// Send one push, record its outcome, and drop the subscription when the push service
-/// says it can never be delivered. Skips a device removed since the caller read the list.
+/// says it can never be delivered. Skips one removed, or whose login ended, since the caller
+/// read the list: a send can wait long for its turn.
 pub async fn deliver<T: Serialize>(
     push: &PushState,
+    logins: &LoginManager,
     client: &reqwest::Client,
     sub: &Subscription,
     payload: &T,
     ttl_secs: u32,
 ) -> super::push_send::SendOutcome {
-    if push.store.get(&sub.endpoint).await.is_none() {
+    let live = push.store.live(logins).await;
+    if !live.iter().any(|s| s.endpoint == sub.endpoint) {
         return super::push_send::SendOutcome::Gone;
     }
     let outcome = super::push_send::send_one(client, push, sub, payload, ttl_secs).await;
@@ -1751,7 +1772,15 @@ pub async fn test(
 
     tokio::time::sleep(std::time::Duration::from_millis(TEST_DELAY_MS)).await;
 
-    let outcome = deliver(push, &client, &subscription, &payload, PUSH_TTL_SECS).await;
+    let outcome = deliver(
+        push,
+        &state.login_manager,
+        &client,
+        &subscription,
+        &payload,
+        PUSH_TTL_SECS,
+    )
+    .await;
     use super::push_send::SendOutcome;
     let delivered = outcome == SendOutcome::Delivered;
     Ok(Json(TestResult {
@@ -2094,7 +2123,16 @@ mod tests {
 
         // A send that waited while its device was removed; the key is no key, so it can't go out.
         let client = super::super::push_send::build_client().unwrap();
-        let late = deliver(&push, &client, &sub("https://p/unsub", 1), &"x", 60).await;
+        let logins = LoginManager::new(None);
+        let late = deliver(
+            &push,
+            &logins,
+            &client,
+            &sub("https://p/unsub", 1),
+            &"x",
+            60,
+        )
+        .await;
         assert_eq!(late, SendOutcome::Gone);
 
         assert_eq!(store.delivery("https://p/unsub"), None);
@@ -2420,10 +2458,12 @@ mod tests {
         ));
     }
 
-    fn push_test_state(dir: &Path) -> Arc<AppState> {
+    fn push_test_state(dir: &Path, passphrase: Option<&str>) -> Arc<AppState> {
         let push = Arc::new(PushState::init(dir).unwrap());
+        let logins = Arc::new(LoginManager::new(passphrase));
         crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
             state.push = Some(push);
+            state.login_manager = logins;
             state.read_only = false;
         })
     }
@@ -2454,7 +2494,7 @@ mod tests {
     async fn subscribe_refuses_endpoints_that_are_not_public_https() {
         let _home = crate::session::test_support::isolate_app_dir();
         let tmp = tempfile::tempdir().unwrap();
-        let state = push_test_state(tmp.path());
+        let state = push_test_state(tmp.path(), None);
         for endpoint in [
             "http://push.example/x",
             "https://127.0.0.1/x",
@@ -2473,7 +2513,7 @@ mod tests {
     async fn another_owner_cannot_test_a_subscription() {
         let _home = crate::session::test_support::isolate_app_dir();
         let tmp = tempfile::tempdir().unwrap();
-        let state = push_test_state(tmp.path());
+        let state = push_test_state(tmp.path(), None);
         let endpoint = "https://fcm.googleapis.com/fcm/send/x";
         assert_eq!(
             subscribe_as_first_owner(&state, endpoint).await,
@@ -2518,7 +2558,8 @@ mod tests {
     async fn a_subscription_ends_with_its_login() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("push.subscriptions.json");
-        let store = SubscriptionStore::load_or_empty(path.clone());
+        let push = PushState::init(tmp.path()).unwrap();
+        let store = &push.store;
         let logins = LoginManager::new(Some("example"));
         let phone = logins.create_session(&[1; 32], "", "").await;
         let desktop = logins.create_session(&[2; 32], "", "").await;
@@ -2529,11 +2570,16 @@ mod tests {
         ] {
             store.upsert(sub_of_login(endpoint, login)).await.unwrap();
         }
-        assert_eq!(live_endpoints(&store, &logins).await.len(), 3);
+        assert_eq!(live_endpoints(store, &logins).await.len(), 3);
 
         logins.revoke_session(&phone).await;
+        // A send that waited while the login ended; the key is no key, so it can't go out.
+        let client = super::super::push_send::build_client().unwrap();
+        let late = sub_of_login("https://p/phone", Some(&phone));
+        let late = deliver(&push, &logins, &client, &late, &"x", 60).await;
+        assert_eq!(late, super::super::push_send::SendOutcome::Gone);
         let left = ["https://p/desktop", "https://p/token"];
-        assert_eq!(live_endpoints(&store, &logins).await, left);
+        assert_eq!(live_endpoints(store, &logins).await, left);
 
         let reloaded = SubscriptionStore::load_or_empty(path.clone());
         assert_eq!(reloaded.snapshot().await.len(), 2);
@@ -2542,6 +2588,37 @@ mod tests {
         assert_eq!(live_endpoints(&reloaded, &restarted).await, left[1..]);
         let reloaded = SubscriptionStore::load_or_empty(path);
         assert_eq!(reloaded.snapshot().await.len(), 1);
+    }
+
+    /// Signing everybody out also removes the ones not linked to a login yet. Without passphrase
+    /// login both leave every subscription alone.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn signing_devices_out_removes_their_subscriptions_at_once() {
+        use super::super::login::{logout_all_handler, revoke_session_handler};
+        let _home = crate::session::test_support::isolate_app_dir();
+        for (passphrase, kept) in [(Some("example"), 0), (None, 2)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = push_test_state(tmp.path(), passphrase);
+            let store = &state.push.as_ref().unwrap().store;
+            let id = state.login_manager.create_session(&[1; 32], "", "").await;
+            for (endpoint, login) in [
+                ("https://p/phone", Some(id.as_str())),
+                ("https://p/old", None),
+            ] {
+                store.upsert(sub_of_login(endpoint, login)).await.unwrap();
+            }
+            let request = axum::extract::Request::new(axum::body::Body::empty());
+            let _ = revoke_session_handler(State(state.clone()), axum::extract::Path(id), request)
+                .await;
+            assert_eq!(store.get("https://p/phone").await.is_some(), kept > 0);
+            let _ = logout_all_handler(State(state.clone())).await;
+            assert_eq!(store.snapshot().await.len(), kept, "{passphrase:?}");
+            assert_eq!(
+                live_endpoints(store, &state.login_manager).await.len(),
+                kept
+            );
+        }
     }
 
     #[tokio::test]
@@ -2562,7 +2639,7 @@ mod tests {
     async fn a_subscription_follows_its_device_to_a_new_login() {
         let _home = crate::session::test_support::isolate_app_dir();
         let tmp = tempfile::tempdir().unwrap();
-        let state = push_test_state(tmp.path());
+        let state = push_test_state(tmp.path(), Some("example"));
         let store = &state.push.as_ref().unwrap().store;
         let endpoint = "https://p/phone";
         for before in [None, Some("ended login")] {

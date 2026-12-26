@@ -38,7 +38,7 @@ On a phone or tablet, the dashboard shows these steps in a **Get notifications o
 
 ## How it works
 
-Standard Web Push over VAPID: the server holds a long-lived keypair, each browser registers a subscription with its push service, and payloads are encrypted end to end, so the relay cannot read session titles or URLs. Subscriptions are bound to your bearer token and dropped when it rotates past its grace period. With passphrase login, a device's notifications also end with its login, which includes a Daemon restart with `auth.persist_sessions = false`, and come back when it signs in again.
+Standard Web Push over VAPID: the server holds a long-lived keypair, each browser registers a subscription with its push service, and payloads are encrypted end to end, so the relay cannot read session titles or URLs. Subscriptions are bound to your bearer token and dropped when it rotates past its grace period. With passphrase login, a device's notifications also end with its login, which includes a Daemon restart with `auth.persist_sessions = false`, and come back when it signs in again. *Sign out all devices* ends them on every device. A read-only Daemon takes no new registrations, so there they come back only once it is writable again.
 
 Operators can disable push server-wide with `web.notifications_enabled = false` (TUI Settings, Notifications, or the config file). `/api/push/*` then returns 404, nothing is delivered, and clients show a *disabled by the server* state. Existing subscriptions persist, and re-enabling resumes delivery after a server restart.
 
@@ -48,6 +48,6 @@ Operators can disable push server-wide with `web.notifications_enabled = false` 
 - **Test says delivered but nothing appears**: check Focus modes, Do Not Disturb, and the app's notification allowances in iOS Settings.
 - **"Notifications stopped on this device" banner**: the device asked for notifications but the browser dropped its subscription, it is bound to an old server key (for example after `push.vapid.json` was deleted), or the push service refused the last send. Tap **Re-enable**. If notifications are blocked, the banner says where to allow them instead.
 - **"Disabled by the server"**: ask the operator about `web.notifications_enabled`.
-- **Notifications stop after a while**: token rotation drops stale subscriptions. Opening the dashboard with the current token re-registers the device automatically; with `--remote` the token rotates every four hours.
+- **Notifications stop after a while**: the device's login ended, or token rotation dropped its subscription. Opening the dashboard with the current token, signed in again if it asks, re-registers the device automatically; with `--remote` the token rotates every four hours.
 - **A notification opens the wrong host or port**: payloads carry the origin recorded at subscribe time, so after changing `--host`, `--port`, or your remote URL, click **Re-subscribe** on the affected device. Subscriptions created before origin tracking are skipped on send and Re-subscribe upgrades them.
 - **Push stops after an upgrade**: the new service worker activates on the next PWA open. Open the installed app, let it reload, then send a test.

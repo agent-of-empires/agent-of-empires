@@ -1155,6 +1155,16 @@ pub async fn elevate_handler(
     .into_response()
 }
 
+/// Ends the notifications of a login just removed. `unlinked` also ends those of devices whose
+/// login is not known, as they have not opened the dashboard since subscriptions store it.
+async fn end_notifications(state: &AppState, unlinked: bool) {
+    if let Some(push) = &state.push {
+        push.store
+            .remove_ended(&state.login_manager, unlinked)
+            .await;
+    }
+}
+
 /// POST /api/logout
 pub async fn logout_handler(
     State(state): State<Arc<AppState>>,
@@ -1162,6 +1172,7 @@ pub async fn logout_handler(
 ) -> axum::response::Response {
     if let Some(session_id) = extract_login_session(&request) {
         state.login_manager.invalidate_session(&session_id).await;
+        end_notifications(&state, false).await;
         // Read off the request, not an extractor: a missing peer stamp must
         // not fail the logout before the session is invalidated.
         let addr = match request
@@ -1220,6 +1231,7 @@ pub async fn devices_handler(
 /// POST /api/login/logout-all
 pub async fn logout_all_handler(State(state): State<Arc<AppState>>) -> axum::response::Response {
     let count = state.login_manager.logout_all().await;
+    end_notifications(&state, true).await;
     tracing::info!(target: "auth.passphrase", count, "signed out all devices");
 
     let mut response = Json(serde_json::json!({ "ok": true, "count": count })).into_response();
@@ -1240,6 +1252,7 @@ pub async fn revoke_session_handler(
 ) -> axum::response::Response {
     let is_self = extract_login_session(&request).as_deref() == Some(id.as_str());
     let revoked = state.login_manager.revoke_session(&id).await;
+    end_notifications(&state, false).await;
     tracing::info!(target: "auth.passphrase", revoked, is_self, "revoked device session");
 
     let mut response = Json(serde_json::json!({ "ok": true, "revoked": revoked })).into_response();
@@ -1369,49 +1382,7 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
             tag: "aoe-new-login".to_string(),
             session_id: String::new(),
         };
-        let body_bytes = match serde_json::to_vec(&payload) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "serialise payload: {e}");
-                continue;
-            }
-        };
-        let auth_header = match super::push_send::vapid_auth_header(push, &sub.endpoint) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "vapid header: {e}");
-                continue;
-            }
-        };
-        let cipher = match super::push_send::encrypt_aes128gcm(&sub, &body_bytes) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "encrypt: {e}");
-                continue;
-            }
-        };
-        let host = reqwest::Url::parse(&sub.endpoint)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_default();
-        match client
-            .post(&sub.endpoint)
-            .header("Authorization", &auth_header)
-            .header("Content-Encoding", "aes128gcm")
-            .header("Content-Type", "application/octet-stream")
-            .header("TTL", "60")
-            .body(cipher)
-            .send()
-            .await
-        {
-            Ok(response) if !response.status().is_success() => {
-                tracing::warn!(target: "auth.passphrase", %host, status = %response.status(), "login push failed");
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(target: "auth.passphrase", %host, error = %error.without_url(), "login push failed");
-            }
-        }
+        super::push::deliver(push, &state.login_manager, &client, &sub, &payload, 60).await;
     }
 }
 

@@ -1435,7 +1435,15 @@ where
         let Some(url) = super::push::build_push_url(&sub, &path) else {
             continue;
         };
-        super::push::deliver(push, &client, &sub, &make_payload(url), 60).await;
+        super::push::deliver(
+            push,
+            &state.login_manager,
+            &client,
+            &sub,
+            &make_payload(url),
+            60,
+        )
+        .await;
     }
 }
 
