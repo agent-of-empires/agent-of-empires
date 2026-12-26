@@ -57,6 +57,7 @@ import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 import { NeedsYouBar } from "./NeedsYouBar";
+import { PROMPT_BAR_CLEARANCE, PromptBar } from "./PromptBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
@@ -327,6 +328,7 @@ function AcpChrome({
     messagesContentRef,
     atBottom,
     isCoarse,
+    keyboardOpen,
     scrollToBottom,
     requestEarlierHistory,
   } = useTranscriptScroll({
@@ -400,6 +402,8 @@ function AcpChrome({
 
       <ThreadPrimitive.Root className="flex flex-1 flex-col min-h-0">
         <div className="relative flex min-h-0 flex-1 flex-col">
+          {/* A phone's keyboard leaves too little of the conversation to cover any. */}
+          {!keyboardOpen && <PromptBar viewportRef={viewportRef} contentRef={messagesContentRef} />}
           <ThreadPrimitive.Viewport
             autoScroll={false}
             scrollToBottomOnInitialize={false}
@@ -408,7 +412,7 @@ function AcpChrome({
             data-testid="acp-viewport"
             {...(feedOnly ? { "data-focus-fallback": "transcript" } : {})}
             tabIndex={0}
-            className="flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]"
+            className={`flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none] ${PROMPT_BAR_CLEARANCE}`}
           >
             <div ref={messagesContentRef} data-phone-transcript className={`${TRANSCRIPT_COLUMN} px-4 py-6`}>
               {!readOnly && (

@@ -433,6 +433,7 @@ export function useTranscriptScroll({
     messagesContentRef,
     atBottom,
     isCoarse,
+    keyboardOpen,
     scrollToBottom,
     requestEarlierHistory,
   };
