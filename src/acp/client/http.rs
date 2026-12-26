@@ -1240,7 +1240,7 @@ impl HttpClient {
             option_id,
         };
         let res = self.execute(self.http.post(&url).json(&body)).await?;
-        check_resolve_status(res, session_id)
+        check_resolve_status(res, session_id).await
     }
 
     /// `POST /api/sessions/{id}/acp/elicitations/{nonce}`. The native TUI
@@ -1260,7 +1260,7 @@ impl HttpClient {
             path_segment(nonce)?
         );
         let res = self.execute(self.http.post(&url).json(resolution)).await?;
-        check_resolve_status(res, session_id)
+        check_resolve_status(res, session_id).await
     }
 
     /// Read sessions with the endpoint's bearer token or passphrase session,
@@ -1828,11 +1828,22 @@ fn check_global_status(res: reqwest::Response) -> Result<reqwest::Response, Http
     }
 }
 
-fn check_resolve_status(res: reqwest::Response, session_id: &str) -> Result<(), HttpError> {
+async fn check_resolve_status(res: reqwest::Response, session_id: &str) -> Result<(), HttpError> {
     if res.status().is_success() {
-        Ok(())
-    } else {
-        Err(status_error(&res, Some(session_id), true))
+        return Ok(());
+    }
+    let status = res.status();
+    let headers = res.headers().clone();
+    let text = res.text().await.unwrap_or_default();
+    let code = crate::daemon::ApiErrorCode::from_headers(status, &headers, true);
+    let error = classify_code(status, code, Some(session_id), true);
+    // Keep the Daemon's message when it sent one, so a refused approval names why.
+    match error {
+        HttpError::Server { status, body } => Err(HttpError::Server {
+            status,
+            body: brief_body(status, body, &text),
+        }),
+        other => Err(other),
     }
 }
 

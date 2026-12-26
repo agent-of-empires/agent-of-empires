@@ -654,6 +654,14 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
                 header("SendMessage", "send", "send message", &["to"], "agent"),
                 |d| d.primary_templates = strs(&["{to}: {summary}", "agent: {summary}"]),
             ),
+            (
+                "advisor".into(),
+                AgentToolPresentationDeclaration {
+                    icon: Some("sparkles".into()),
+                    label: Some("Advisor".into()),
+                    ..Default::default()
+                },
+            ),
             role("TodoWrite", AgentToolRole::TodoList),
             role("Workflow", AgentToolRole::Workflow),
         ]);
