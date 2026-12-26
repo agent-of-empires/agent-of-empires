@@ -1552,6 +1552,14 @@
       "notes": "One question, then one field: the key is asked for only after the server refused, and a failed attempt keeps the form."
     },
     {
+      "id": "settings.speech.my-words",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/MyWords.test.tsx", "tests/my-words.spec.ts"],
+      "components": ["web/src/components/MyWords.tsx"],
+      "notes": "One field searches the words and what they replace, and adds what is not there. A row opens in place to edit or delete, with Undo, and a refusal keeps the form and its focus."
+    },
+    {
       "id": "settings.suggestions",
       "kind": "vitest",
       "risk": "medium",
