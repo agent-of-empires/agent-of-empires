@@ -43,6 +43,8 @@ export function useLastSessionRestore(params: {
 
   // Still on the entry the app started with. The key alone does not tell: Back to that entry has "default" again.
   const launching = useRef(true);
+  /** What was stored when the app started. */
+  const launchedWith = useRef<string | null>(null);
 
   useEffect(() => {
     if (location.pathname !== "/" || location.key !== "default") launching.current = false;
@@ -61,8 +63,9 @@ export function useLastSessionRestore(params: {
       safeRemoveItem(LAST_SESSION_KEY);
     };
     const saved = safeGetItem(LAST_SESSION_KEY);
-    if (!saved) {
-      // Nothing to restore ends the launch: what another window stores must neither open here nor be deleted.
+    launchedWith.current ??= saved;
+    if (!saved || saved !== launchedWith.current) {
+      // Ends the launch: what another window stores must neither open here nor be deleted.
       launching.current = false;
       return;
     }

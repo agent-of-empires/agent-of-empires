@@ -112,6 +112,20 @@ describe("useLastSessionRestore", () => {
     await waitFor(() => expect(result.current.location.pathname).toBe("/session/trashed"));
   });
 
+  it.each([
+    ["in the list", "s1"],
+    ["not in the list", "new"],
+  ])("neither opens nor forgets a session %s that another window stores during the trash lookup", (_, other) => {
+    stubStandalone(true);
+    localStorage.setItem(LAST_SESSION_KEY, "trashed");
+    const { result, rerender } = setup("/", params({ trashedCount: 2 }));
+
+    localStorage.setItem(LAST_SESSION_KEY, other);
+    rerender(params({ trashedCount: 2, trashLoaded: true, sessions: [{ id: "s1" }, { id: "trashed" }] }));
+    expect(result.current.location.pathname).toBe("/");
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBe(other);
+  });
+
   it("waits for the plugin list, then restores a stored plugin page", async () => {
     stubStandalone(true);
     localStorage.setItem(LAST_SESSION_KEY, DESK);
