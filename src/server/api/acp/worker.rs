@@ -1385,8 +1385,9 @@ fn uncleared_conversation(
                 if acp_session_id == stored {
                     return Ok(if cleared { newer } else { Some(stored) });
                 }
+                // Walking back, so the first one seen is the newest.
                 if !cleared {
-                    newer = Some(acp_session_id);
+                    newer.get_or_insert(acp_session_id);
                 }
             }
             _ => cleared = true,
@@ -3991,6 +3992,15 @@ mod tests {
         for (log, restored) in [
             (cleared("acp-old", Some("acp-new")), Some("acp-new")),
             (cleared("acp-old", None), None),
+            // Two assignments since the clear: the newest one wins.
+            (
+                [
+                    cleared("acp-old", Some("acp-mid")),
+                    vec![assigned("acp-new")],
+                ]
+                .concat(),
+                Some("acp-new"),
+            ),
             // `acp-old` was recorded without an assignment, as a view switch or import does.
             (cleared("acp-before", Some("acp-after")), Some("acp-old")),
         ] {
