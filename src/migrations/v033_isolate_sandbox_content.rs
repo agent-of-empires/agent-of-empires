@@ -500,7 +500,16 @@ fn identity(path: &Path) -> Result<Option<Identity>> {
             )
         }
         Ok(_) => {
-            let anchor = AnchoredDir::open(path)?;
+            let anchor = AnchoredDir::open(path).map_err(|error| {
+                if error.downcast_ref() == Some(&nix::errno::Errno::EACCES) {
+                    error.context(crate::session::SandboxConfigUnreadable {
+                        path: path.to_path_buf(),
+                        repair: None,
+                    })
+                } else {
+                    error
+                }
+            })?;
             let (device, inode) = anchor.identity()?;
             // Darwin dev_t is signed; MetadataExt and persisted identities use u64.
             #[cfg(target_os = "macos")]

@@ -119,6 +119,24 @@ impl LaunchExclusion {
     }
 }
 
+/// The published text of a launch error: its chain, without a pull's runtime output or the
+/// source lines a config parse error quotes.
+pub(crate) fn launch_error_text(error: &anyhow::Error) -> String {
+    use crate::containers::error::DockerError;
+    let mut parts = Vec::new();
+    for cause in error.chain() {
+        if cause.is::<toml::de::Error>() {
+            break;
+        }
+        if let Some(DockerError::ImagePullFailed { runtime, image, .. }) = cause.downcast_ref() {
+            parts.push(format!("{runtime} couldn't pull image {image}"));
+            break;
+        }
+        parts.push(cause.to_string());
+    }
+    parts.join(": ")
+}
+
 /// The sandbox login admission of a launch, without bringing anything up: a refusal leaves
 /// the session's worker and container as they are. It resolves a `before_start` hook the
 /// cheap decision cannot see, once per session, so the launch that follows finds the
@@ -180,43 +198,82 @@ pub(crate) async fn ensure_container_for_session(
 /// logged, and a later launch without the request is admitted on what is stored.
 pub(crate) async fn ensure_container_for_session_with_request_env(
     store: Arc<NativeSessionStore>,
+    instance: Instance,
+    exclusion: LaunchExclusion,
+    launch_agent: Option<String>,
+    request_env: Vec<(String, String)>,
+) -> Result<(Option<crate::session::SandboxInfo>, LaunchExclusion)> {
+    ensure_container_holding_exclusion(store, instance, exclusion, launch_agent, request_env)
+        .await
+        .map_err(|(error, _)| error)
+}
+
+/// [`ensure_container_for_session_with_request_env`], whose failure keeps the exclusion so the
+/// caller can publish it before another launch starts. `None` when the task panicked.
+pub(crate) async fn ensure_container_holding_exclusion(
+    store: Arc<NativeSessionStore>,
     mut instance: Instance,
     mut exclusion: LaunchExclusion,
     launch_agent: Option<String>,
     request_env: Vec<(String, String)>,
-) -> Result<(Option<crate::session::SandboxInfo>, LaunchExclusion)> {
-    tokio::task::spawn_blocking(move || {
-        validate_launch(&*store, &instance)?;
-        if !instance.is_sandboxed() {
-            return Ok((None, exclusion));
-        }
-        instance.ensure_sandbox_launchable_for(
-            &*store,
+) -> std::result::Result<
+    (Option<crate::session::SandboxInfo>, LaunchExclusion),
+    (anyhow::Error, Option<LaunchExclusion>),
+> {
+    let ensured = tokio::task::spawn_blocking(move || {
+        let ensured = ensure_container_blocking(
+            &store,
+            &mut instance,
+            &mut exclusion,
             launch_agent.as_deref(),
             &request_env,
-            &mut exclusion.before_start_hook(&store),
-        )?;
-        let provider_swap = instance
-            .sandbox_info
-            .as_ref()
-            .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
-        instance.ensure_workspace_mount_is_project(&*store, provider_swap)?;
-        reconcile_provider_container_with(&mut instance, &*store, |id| {
-            crate::containers::DockerContainer::from_session_id(id).discard()
-        })?;
-        let (container, created) = instance
-            .ensure_container_with_hook_in(
-                &*store,
-                &tokio_util::sync::CancellationToken::new(),
-                None,
-                exclusion.before_start_hook(&store),
-            )
-            .context("ensuring sandbox container")?;
-        publish_built_sandbox(&store, &instance, &container, created)?;
-        Ok((instance.sandbox_info, exclusion))
+        );
+        (ensured, exclusion)
     })
     .await
-    .context("docker ensure task failed to join")?
+    .context("docker ensure task failed to join");
+    match ensured {
+        Ok((Ok(sandbox), exclusion)) => Ok((sandbox, exclusion)),
+        Ok((Err(error), exclusion)) => Err((error, Some(exclusion))),
+        Err(error) => Err((error, None)),
+    }
+}
+
+fn ensure_container_blocking(
+    store: &Arc<NativeSessionStore>,
+    instance: &mut Instance,
+    exclusion: &mut LaunchExclusion,
+    launch_agent: Option<&str>,
+    request_env: &[(String, String)],
+) -> Result<Option<crate::session::SandboxInfo>> {
+    validate_launch(&**store, instance)?;
+    if !instance.is_sandboxed() {
+        return Ok(None);
+    }
+    instance.ensure_sandbox_launchable_for(
+        &**store,
+        launch_agent,
+        request_env,
+        &mut exclusion.before_start_hook(store),
+    )?;
+    let provider_swap = instance
+        .sandbox_info
+        .as_ref()
+        .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
+    instance.ensure_workspace_mount_is_project(&**store, provider_swap)?;
+    reconcile_provider_container_with(instance, &**store, |id| {
+        crate::containers::DockerContainer::from_session_id(id).discard()
+    })?;
+    let (container, created) = instance
+        .ensure_container_with_hook_in(
+            &**store,
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+            exclusion.before_start_hook(store),
+        )
+        .context("ensuring sandbox container")?;
+    publish_built_sandbox(store, instance, &container, created)?;
+    Ok(instance.sandbox_info.clone())
 }
 
 fn validate_launch(store: &dyn SessionStore, expected: &Instance) -> Result<()> {
@@ -478,6 +535,19 @@ mod tests {
     use crate::containers::Teardown;
     use crate::session::SandboxInfo;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_config_parse_error_is_published_without_its_source_line() {
+        let parsed = toml::from_str::<toml::Table>("token = hunter2");
+        let error = parsed
+            .context("Failed to parse config.toml")
+            .context("ensuring sandbox container")
+            .unwrap_err();
+        assert_eq!(
+            launch_error_text(&error),
+            "ensuring sandbox container: Failed to parse config.toml"
+        );
+    }
 
     fn sandboxed(built_for: Option<&str>) -> Instance {
         let mut instance = Instance::new("claude", "/tmp/aoe-provider-stamp");
