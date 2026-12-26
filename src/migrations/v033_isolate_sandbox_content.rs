@@ -550,16 +550,18 @@ fn pending_receipt(app: &Path, instance: &str, tool: &str) -> Result<bool> {
     }
 }
 
-fn guard_other_transactions(
+/// The other tools with an unfinished journal over one of `roots`.
+fn journals_over(
     app: &Path,
     instance: &str,
     tool: &str,
     roots: &[ContentRoot],
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
+    let mut tools = BTreeSet::new();
     let own = receipt_path(app, instance, tool)?;
     let entries = match fs::read_dir(own.parent().context("receipt has no parent")?) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(tools),
         Err(error) => return Err(error.into()),
     };
     for entry in entries {
@@ -577,11 +579,25 @@ fn guard_other_transactions(
             .iter()
             .any(|part| roots.iter().any(|root| root.path == part.root.path))
         {
-            bail!(
-                "sandbox {instance} has an unfinished {} content transition; restore that tool's original configuration and finish aoe migrate before sharing its roots",
-                receipt.tool
-            );
+            tools.insert(receipt.tool);
         }
+    }
+    Ok(tools)
+}
+
+/// Refuse a journal over `roots` of a tool `finishing` does not name.
+fn guard_other_transactions(
+    app: &Path,
+    instance: &str,
+    tool: &str,
+    roots: &[ContentRoot],
+    finishing: &BTreeSet<String>,
+) -> Result<()> {
+    let tools = journals_over(app, instance, tool, roots)?;
+    if let Some(other) = tools.difference(finishing).next() {
+        return Err(anyhow::Error::new(super::SandboxMigrationError::Deferred).context(format!(
+            "sandbox {instance} has an unfinished {other} content transition; restore that tool's original configuration and finish aoe migrate before sharing its roots"
+        )));
     }
     Ok(())
 }
@@ -2265,11 +2281,21 @@ pub(crate) fn launch_deferral(id: &str, tool: &str) -> Result<Option<String>> {
         for root in &roots {
             retires |= root.path.exists() && owned_root(&app, id, &root.path)?.is_none();
         }
-        if !retires {
+        // The move finishes these first, and removes the container for them.
+        let first = journals_over(&app, id, tool, &roots)?;
+        if !retires && first.is_empty() {
             // The launch's own admission fills these roots, before any removal.
             continue;
         }
+        guard_other_transactions(&app, id, tool, &roots, &row_tools(&row))?;
         unfinished_receipt(&app, id, tool, &roots)?;
+        for other in &first {
+            let mut planned = row_roots(&row, other, &home, &config)?;
+            container_config::expand_content_roles(&mut planned, &home, &config.session)?;
+            guard_other_transactions(&app, id, other, &planned, &BTreeSet::new())?;
+            unfinished_receipt(&app, id, other, &planned)?;
+            roots.extend(planned);
+        }
         for root in &roots {
             // Retiring an original refuses a recovery directory others can read.
             if recovery_root(&root.host)?.exists() {
@@ -2297,7 +2323,6 @@ fn unfinished_receipt(
     tool: &str,
     roots: &[ContentRoot],
 ) -> Result<Option<(Receipt, bool)>> {
-    guard_other_transactions(app, id, tool, roots)?;
     let Some(receipt) = read_receipt(&receipt_path(app, id, tool)?)? else {
         return Ok(None);
     };
@@ -2321,6 +2346,7 @@ fn checked_receipt(
         .and_then(Value::as_str)
         .context("sandbox row has no id")?;
     let path = receipt_path(app, id, tool)?;
+    guard_other_transactions(app, id, tool, roots, &BTreeSet::new())?;
     if let Some((receipt, matches)) = unfinished_receipt(app, id, tool, roots)? {
         uuid::Uuid::parse_str(&receipt.transaction)
             .context("invalid content transaction identity")?;
@@ -2617,7 +2643,10 @@ fn reconcile_in_with(
             return Err(error);
         }
     };
+    let launched = |tool: &str| planned.is_some_and(|planned| planned.tool() == tool);
     let mut targets = BTreeMap::new();
+    // Tools whose unfinished journal the launched tool's move would refuse.
+    let mut first = BTreeSet::new();
     for (path, registry) in registries {
         for row in registry
             .as_array()
@@ -2639,26 +2668,36 @@ fn reconcile_in_with(
                 continue;
             }
             for tool in row_tools(row) {
+                if launched(&tool) {
+                    let config = crate::session::config::profile_config::resolve_config(
+                        &layout::profile_for_registry(app, &path),
+                    )?;
+                    let roots = row_roots(row, &tool, home, &config)?;
+                    first.extend(journals_over(app, id, &tool, &roots)?);
+                }
                 targets.insert((path.clone(), id.to_owned(), tool), ());
             }
         }
     }
-    let launched = |tool: &str| planned.is_some_and(|planned| planned.tool() == tool);
-    // The first move removes the container, so the launched tool's goes first.
+    // Any move removes the container, so what the launch needs goes first, and
+    // no other follows one that did not finish.
+    let needed = |tool: &str| launched(tool) || first.contains(tool);
     let mut targets: Vec<_> = targets.into_keys().collect();
-    targets.sort_by_key(|(_, _, tool)| !launched(tool));
+    targets.sort_by_key(|(_, _, tool)| (!first.contains(tool), !launched(tool)));
     for (path, id, tool) in targets {
         if move_stores || only.is_some() {
-            if let Err(error) = migrate_target_with(
+            let moved = migrate_target_with(
                 app,
                 home,
                 (&path, &id, &tool),
                 (running, reap, exposure),
                 planned,
-            ) {
+            );
+            let finished = matches!(moved, Ok(true));
+            if let Err(error) = moved {
                 // A launch of another tool, and a sweep a conflict stops, leave
                 // this store pending.
-                if !launched(&tool)
+                if !needed(&tool)
                     && (planned.is_some() || error.is::<container_config::SeedConflict>())
                 {
                     progress::sandbox_deferred(&id, format_args!("{error:#}"));
@@ -2672,6 +2711,9 @@ fn reconcile_in_with(
                     &id,
                     "native configuration kept changing; content isolation remains pending",
                 );
+            }
+            if needed(&tool) && !finished {
+                return Ok(());
             }
         } else {
             let config = crate::session::config::profile_config::resolve_config(
@@ -5403,6 +5445,55 @@ mod tests {
         .unwrap();
         let root = &instance_roots(&instance).unwrap()[0].path;
         assert!(root.join("settings.json").exists() && !root.join("CLAUDE.md").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_launched_move_that_did_not_finish_stops_the_others() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut instance = crate::session::Instance::new("claude", project.to_str().unwrap());
+        instance.tool = "claude".into();
+        let mut row = serde_json::to_value(&instance).unwrap();
+        row["sandbox_info"] =
+            serde_json::json!({"enabled": true, "image": "img", "container_name": "aoe-stop"});
+        row["prior_tool_session_ids"] = serde_json::json!({"codex": {"agent_session_id": null}});
+        let session = crate::session::Config::default().session;
+        for tool in ["claude", "codex"] {
+            let roots =
+                container_config::sandbox_content_roots(tool, None, &session, &home, &instance.id);
+            fs::create_dir_all(&roots.unwrap()[0].path).unwrap();
+        }
+        let registry = app.join("sessions.json");
+        let planned = container_config::LaunchDeclaration::for_instance(
+            &instance,
+            &crate::plugin::registry(),
+        );
+        let reaped = std::cell::Cell::new(0);
+        let reap = |_: &str| {
+            reaped.set(reaped.get() + 1);
+            Ok(true)
+        };
+        let launch = || {
+            let probes: ReconcileProbes<'_> = (&|_| Ok(false), &reap, &|_| Ok(Vec::new()));
+            fs::write(&registry, serde_json::to_vec(&[&row]).unwrap()).unwrap();
+            let only = Some(instance.id.as_str());
+            reconcile_in_with(&app, &home, only, true, probes, Some(&planned)).unwrap();
+            reaped.get()
+        };
+        // The row changes under the launched tool's stage, which discards it.
+        fn change_row(registry: &Path, _: &str) {
+            let mut rows: Value = serde_json::from_slice(&fs::read(registry).unwrap()).unwrap();
+            rows[0]["extra_args"] = "--changed".into();
+            fs::write(registry, serde_json::to_vec(&rows).unwrap()).unwrap();
+        }
+        AFTER_STAGE_HOOK.with(|hook| *hook.borrow_mut() = Some(change_row));
+        assert_eq!(launch(), 0, "the container stays");
+        assert_eq!(launch(), 2);
     }
 
     /// Bundled Claude and Antigravity seed `settings.json` and `plugins`

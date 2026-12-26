@@ -3416,7 +3416,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\ncd '{}'\necho \"$*\" >> calls\n\
              case \"$*\" in\n\
-             rm*) touch removed; exit 0;;\n\
+             rm*) [ ! -e no-rm ] || {{ echo 'permission denied' >&2; exit 1; }}; touch removed; exit 0;;\n\
              stop*) echo false > running; exit 0;;\n\
              image*|pull*) [ ! -e no-image ] || {{ echo 'permission denied' >&2; exit 1; }}; exit 0;;\n\
              container\\ inspect*) if [ -e removed ]; then echo 'Error: No such container: c' >&2; exit 1; fi;;\n\
@@ -3467,6 +3467,10 @@ mod tests {
             ("legacy exposed", ("claude", "1", "false"), false),
             ("pending recovery", ("claude", "2", "false"), false),
             ("legacy orphan", ("claude", "1", "true"), false),
+            // The move finishes the journal another tool left on the root.
+            ("pending journal aaa", ("claude", "2", "false"), true),
+            ("pending journal zzz", ("claude", "2", "false"), true),
+            ("fresh journal aaa", ("codex", "2", "false"), true),
             ("legacy hook", ("codex", "1", "true"), false),
             ("legacy", ("codex", "1", "true"), true),
             // A running session sharing the store defers the move.
@@ -3584,6 +3588,39 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+
+            if let Some((_, prior)) = case.split_once("journal ") {
+                // Both run Claude, so they share its root.
+                crate::session::config::update_config(|config| {
+                    let agents = &mut config.session.custom_agents;
+                    agents.insert(prior.into(), "claude".into());
+                })
+                .unwrap();
+                let mut before = instance.clone();
+                before.tool = prior.into();
+                before.command = "claude".into();
+                let save = |row: &Instance| {
+                    let update = |rows: &mut Vec<Instance>, _: &mut _| {
+                        *rows = vec![row.clone()];
+                        Ok(())
+                    };
+                    storage.update(update).unwrap();
+                };
+                save(&before);
+                std::fs::write(path("no-rm"), "").unwrap();
+                let label = before.container_agent_identity().unwrap();
+                std::fs::write(path("tool"), label).unwrap();
+                let refused = before.get_container_for_instance().err().unwrap();
+                std::fs::remove_file(path("no-rm")).unwrap();
+                std::fs::write(path("tool"), tool).unwrap();
+                std::fs::remove_file(path("calls")).unwrap();
+                let app = crate::session::get_app_dir().unwrap();
+                let pending = crate::migrations::v033_isolate_sandbox_content::has_pending_content;
+                assert!(pending(&app, &instance.id).unwrap(), "{case}: {refused:#}");
+                let ids = Default::default();
+                instance.prior_tool_session_ids.insert(prior.into(), ids);
+                save(&instance);
+            }
 
             let error = instance.get_container_for_instance().err().unwrap();
 
