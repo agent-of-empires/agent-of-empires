@@ -53,7 +53,13 @@ import { loadFilterBar, saveFilterBar } from "./sidebar/savedFilterBar";
 import { SidebarNav } from "./sidebar/SidebarNav";
 import { PluginPageDrawerRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
-import { inProfiles, profilesUnder, renameGroupInProfiles, type GroupFlagMove } from "../lib/groupRename";
+import {
+  inProfiles,
+  profilesUnder,
+  renameGroupInProfiles,
+  type GroupFlagMove,
+  type RenameLeft,
+} from "../lib/groupRename";
 import { TrashMenu } from "./sidebar/TrashMenu";
 import { UnusedLine } from "./sidebar/UnusedLine";
 import { useFacetFilter } from "./sidebar/useFacetFilter";
@@ -80,8 +86,6 @@ interface Props {
   nestedGroups: NestedSidebarGroup[];
   /** Each profile's topmost hidden Groups, which the Hidden section heads even without rows. */
   hiddenGroups: Record<string, string[]>;
-  /** Every stored Group path per profile, empty ones included (the Daemon's `group_order`). */
-  storedGroups?: Record<string, string[]>;
   /** Workspaces whose every session is trashed, computed by the parent from the unsliced list. */
   trashedWorkspaces?: Workspace[];
   /** Trashed sessions the daemon holds; the rows load on demand, so this keeps the Trash control visible before then. */
@@ -160,13 +164,13 @@ interface Props {
   };
 }
 
-/** A rename that ended part-way: its Retry button runs it again in `left`, the profiles it didn't reach. */
+/** A rename that ended part-way: its Retry button runs it again for `left`, what it didn't confirm. */
 interface RenameNotice {
   id: number;
   text: string;
   from: string;
   to: string;
-  left: string[];
+  left: RenameLeft[];
 }
 
 export function WorkspaceSidebar(props: Props) {
@@ -277,7 +281,7 @@ export function WorkspaceSidebar(props: Props) {
   }, [groups, nestedGroups]);
   const triage = useSidebarTriage(triageWorkspaces);
   const everySession = useMemo(() => triageWorkspaces.flatMap((ws) => ws.sessions), [triageWorkspaces]);
-  const { onRefresh, onGroupRenamed, storedGroups } = props;
+  const { onRefresh, onGroupRenamed } = props;
   // A renamed Group the list doesn't show leaves focus to the filter that hid it, or the list's options.
   useEffect(() => {
     const at = (testId: string) => panelRef.current?.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
@@ -295,7 +299,7 @@ export function WorkspaceSidebar(props: Props) {
   const runRename = useCallback(
     async (from: string, to: string, retry?: RenameNotice) => {
       const clearNew = profilesUnder(everySession, to).length === 0;
-      const { refusal, notice, left, moved } = await renameGroupInProfiles(from, to, storedGroups, retry?.left);
+      const { refusal, notice, left, moved } = await renameGroupInProfiles(from, to, retry?.left);
       if (moved) onGroupRenamed?.(from, to, { keepOld: notice !== null, clearNew });
       setRenameNotices((was) => {
         if (notice) {
@@ -308,7 +312,7 @@ export function WorkspaceSidebar(props: Props) {
       onRefresh?.();
       return refusal;
     },
-    [everySession, storedGroups, onRefresh, onGroupRenamed],
+    [everySession, onRefresh, onGroupRenamed],
   );
   const onRenameGroup = useCallback((from: string, to: string) => runRename(from, to), [runRename]);
   const [finishing, setFinishing] = useState<number | null>(null);
@@ -656,7 +660,7 @@ export function WorkspaceSidebar(props: Props) {
                       onClick={() => finishRename(n)}
                       className="-ml-1 mt-0.5 max-md:h-11 px-1 rounded font-medium text-text-secondary hover:text-text-primary cursor-pointer disabled:cursor-default disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
                     >
-                      Retry in {inProfiles(n.left)}
+                      Retry in {inProfiles(n.left.map((l) => l.profile))}
                     </button>
                   )}
                 </div>

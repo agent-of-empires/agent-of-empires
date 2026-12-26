@@ -567,6 +567,34 @@ describe("Rename group", () => {
   };
   const notices = () => screen.queryAllByTestId("sidebar-rename-notice").map((n) => n.querySelector("p")!.textContent);
 
+  const RETRIED = "Renamed web to app in the zed profile. The mid profile changed since, so it wasn't retried.";
+  it.each<[string, Record<string, string>, string | null]>([
+    ["leaves a profile whose Sessions moved elsewhere", { mid: "other" }, RETRIED],
+    ["leaves a profile with another Session now in the Group", { mid: "web", mid2: "web" }, RETRIED],
+    ["counts a profile whose Sessions reached the new name", { mid: "app" }, null],
+  ])("Retry after an unconfirmed write %s, and renames the profile not tried", async (_n, midNow, said) => {
+    const answer = fetchSpy.getMockImplementation()!;
+    const reads = () => fetchSpy.mock.calls.filter(([url]) => String(url).startsWith("/api/sessions?")).length;
+    // After the 500 the mid Session is listed elsewhere, so the first run can't confirm it.
+    let now: Record<string, string> = { default: "app", mid: "other", zed: "web" };
+    let n = 0;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method === "PATCH") return new Response(null, { status: [204, 500, 204][n++] });
+      if (!String(url).startsWith("/api/sessions?") || reads() === 1) return answer(url, init);
+      const at = Object.entries(now).map(([id, g]) => ws(id, { group_path: g, profile: id.replace(/\d$/, "") }));
+      return listing(at.flatMap((w) => w.sessions));
+    });
+    renderSidebar(["default", "mid", "zed"].map((profile) => ws(profile, { group_path: "web", profile })));
+    await rename("web", "app");
+    expect(notices()).toEqual([`${PART} ${UNSURE}${LEFT}`]);
+    now = { default: "app", zed: "web", ...midNow };
+    fireEvent.click(screen.getByRole("button", { name: "Retry in the mid and zed profiles" }));
+    await waitFor(() => expect(renames()).toHaveLength(3));
+    await waitFor(() => expect(notices()).toEqual(said ? [said] : []));
+    // The mid profile is never written again: only its recorded Sessions count, and they aren't where they were.
+    expect(renames().map((x) => x.source.profile)).toEqual(["default", "mid", "zed"]);
+  });
+
   it("keeps each partial rename's notice until that rename finishes or it is dismissed", async () => {
     partial();
     const at = (team: string, web: string) => [
@@ -719,10 +747,17 @@ describe("Rename group", () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-filter-menu")));
   });
 
-  it("refuses a name an empty stored Group has in a later profile, before sending anything", async () => {
+  it("refuses a name an empty Group has in a later profile's fresh listing, before sending anything", async () => {
     const workspaces = [ws("a", { group_path: "web" }), ws("b", { group_path: "web", profile: "work" })];
-    // Not hidden, and with no Sessions: only the Daemon's stored Groups know it.
-    renderSidebar(workspaces, { storedGroups: { default: ["web"], work: ["web", "app"] } });
+    const answer = fetchSpy.getMockImplementation()!;
+    // Made by another client since the sidebar's last list: only the rename's own read knows it.
+    const stored = { default: ["web"], work: ["web", "app"] };
+    fetchSpy.mockImplementation(async (url, init) =>
+      String(url) === "/api/sessions?state=all"
+        ? Response.json({ sessions: listed, workspace_ordering: [], group_order: stored }, { headers: LISTED })
+        : answer(url, init),
+    );
+    renderSidebar(workspaces);
     const field = openRename("web");
     fireEvent.change(field, { target: { value: "app" } });
     fireEvent.keyDown(field, { key: "Enter" });

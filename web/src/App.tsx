@@ -3813,7 +3813,6 @@ function AppContent({
                     groups={sidebar.groups}
                     nestedGroups={sidebar.nestedGroups}
                     hiddenGroups={hiddenGroups}
-                    storedGroups={groupOrder}
                     trashedWorkspaces={trashedWorkspaces}
                     trashedCount={trashedCount}
                     trashLoaded={trashLoaded}
