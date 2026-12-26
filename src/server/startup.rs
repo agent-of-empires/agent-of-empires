@@ -628,6 +628,16 @@ pub(crate) async fn start_server(
     progress: crate::daemon::lifecycle::StartupProgress,
 ) -> anyhow::Result<()> {
     let terminated = watch_termination_signals();
+    // A startup step can block on a lock, where no check sees the signal.
+    let forced_exit = tokio::spawn({
+        let terminated = terminated.clone();
+        async move {
+            terminated.cancelled().await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+            tracing::warn!(target: "serve.shutdown", "startup did not stop within the grace window, forcing exit");
+            std::process::exit(0);
+        }
+    });
     progress.step();
     let tunnel_deadline = tokio::time::Instant::now() + TUNNEL_STARTUP_DEADLINE;
     let ServerConfig {
@@ -1729,6 +1739,8 @@ pub(crate) async fn start_server(
     super::systemd_reconcile::push_status(&state).await;
 
     drop(transaction);
+    // The shutdown sequence has its own grace window.
+    forced_exit.abort();
     let signal_task = tokio::spawn(shutdown_signal);
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
