@@ -311,7 +311,7 @@ fn check_fork(
     binding: Option<&crate::session::ConversationBinding>,
     agent: &str,
 ) -> Result<(), ForkDenied> {
-    use crate::agents::SessionCaptureBackend::{ExtensionSidecar, Omp};
+    use crate::agents::SessionCaptureBackend::Omp;
     let check = |def: &AgentDef<'_>| {
         let agent = agent.to_owned();
         if !forks(def) {
@@ -339,11 +339,8 @@ fn check_fork(
         .and_then(|declared| {
             declared.with_definition(|def| {
                 let capture = def.session_support.and_then(|support| support.capture);
-                let records_a_store = match capture.map(|capture| capture.backend) {
-                    Some(Omp) => true,
-                    Some(ExtensionSidecar) => false,
-                    _ => def.native_store.is_some(),
-                };
+                let records_a_store = def.native_store.is_some()
+                    || capture.is_some_and(|capture| capture.backend == Omp);
                 (records_a_store || !retained).then(|| check(def))
             })
         })
@@ -690,8 +687,8 @@ mod tests {
         assert!(matches!(seed(false), Ok(ForkSeed::Terminal { .. })));
     }
 
-    /// The gate reads the declaration the launch would pick, so a wrapper and a conversation the
-    /// bundled agent recorded keep the bundled fork.
+    /// A fork is judged on the declaration its child launches. A wrapper, and a declaration
+    /// without a store over a conversation the bundled agent recorded, keep the bundled fork.
     #[test]
     #[serial_test::serial]
     fn a_fork_is_judged_by_the_declaration_its_child_launches() {
@@ -737,16 +734,20 @@ mod tests {
         };
         let refused = |tool, agent, sandboxed| refused_with(tool, agent, sandboxed, true);
         assert_eq!(refused("claude", "claude", false), None);
-        // A conversation with a recorded store keeps the bundled route, sandbox included.
-        assert_eq!(refused("claude", "claude", true), None);
+        // Another tool's parent keeps the bundled route, sandbox included.
         assert_eq!(refused("claude-acct", "claude", true), None);
         assert_eq!(refused("omp", "omp", false), None);
         assert_eq!(refused("prime-agent", "prime-agent", true), None);
-        let agent = "claude".into();
-        assert_eq!(
-            refused_with("claude", "claude", true, false),
-            Some(ForkDenied::SandboxedParent { agent })
-        );
+        let agent = String::from("claude");
+        // A claude takeover keeps claude's store, so a recorded one does not skip its fork.
+        for stored in [true, false] {
+            assert_eq!(
+                refused_with("claude", "claude", true, stored),
+                Some(ForkDenied::SandboxedParent {
+                    agent: agent.clone()
+                })
+            );
+        }
         let agent = "zeta".into();
         assert_eq!(
             refused("zeta", "zeta", true),

@@ -28,7 +28,9 @@ pub(super) fn tool_kind_str(kind: &agent_client_protocol::v1::schema::ToolKind) 
     .into()
 }
 
-/// 16 KB cap on tool-call argument preview, with control chars stripped.
+/// 16 KB cap on tool-call argument preview. Control characters that JSON leaves raw (DEL and
+/// C1) stay as JSON escapes, so the preview remains valid JSON and `target_summary_is_complete`
+/// still rejects those characters in a target.
 pub(super) fn preview_args(raw: &serde_json::Value) -> String {
     let serialised = serde_json::to_string(raw).unwrap_or_default();
     let mut out = String::with_capacity(serialised.len().min(16 * 1024));
@@ -38,6 +40,7 @@ pub(super) fn preview_args(raw: &serde_json::Value) -> String {
             break;
         }
         if c.is_control() && c != '\n' && c != '\t' {
+            out.push_str(&format!("\\u{:04x}", c as u32));
             continue;
         }
         out.push(c);
@@ -309,6 +312,15 @@ mod tests {
         let preview = preview_args(&serde_json::Value::String("x".repeat(20_000)));
         assert!(preview.len() <= 16 * 1024 + 32);
         assert!(preview.contains("[truncated]"));
+    }
+
+    #[test]
+    fn preview_escapes_control_characters_and_stays_valid_json() {
+        let preview = preview_args(&serde_json::json!({ "path": "/tmp/a\u{7f}b" }));
+        assert!(!preview.contains('\u{7f}'));
+        assert!(preview.contains("\\u007f"));
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(value["path"], "/tmp/a\u{7f}b");
     }
 
     #[test]

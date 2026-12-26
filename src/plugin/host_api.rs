@@ -722,7 +722,9 @@ fn session_capture_exists(
     ctx: &PluginRpcContext,
     params: &Value,
 ) -> Result<Value, DispatchError> {
-    use crate::session::{ConversationProvenance, ResumeIntent, Status, UnwrittenPin};
+    use crate::session::{
+        CaptureContext, ConversationProvenance, ResumeIntent, Status, UnwrittenPin,
+    };
 
     let session_id = str_param(params, "session_id")?.to_string();
     let sid = str_param(params, "agent_session_id")?.to_string();
@@ -801,6 +803,24 @@ fn session_capture_exists(
             }
             if super::agent_integration::active_launch(row) != Some(launch_id.as_str()) {
                 return Ok(Some("stale"));
+            }
+            // Only the plugin whose capture ran that launch knows what it wrote.
+            // Launches recorded before they named that owner ran hook capture with no store.
+            let captured = row.active_execution.as_ref().is_some_and(|execution| {
+                match execution.capture_plugin.as_deref() {
+                    Some(owner) => owner == ctx.plugin_id,
+                    None => {
+                        matches!(execution.capture, Some(CaptureContext::Hooks(_)))
+                            && execution.binding.stores.is_empty()
+                            && row
+                                .launch_declaration
+                                .as_ref()
+                                .is_some_and(|launched| launched.plugin == ctx.plugin_id)
+                    }
+                }
+            });
+            if !captured {
+                return Ok(Some("unbound"));
             }
             if matches!(row.status, Status::Starting)
                 || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
@@ -981,6 +1001,14 @@ pub fn session_summary(i: &crate::session::Instance) -> Value {
             "main_repo_path": w.main_repo_path,
             "managed_by_aoe": w.managed_by_aoe,
         });
+    }
+    // What `session.capture.exists` checks a report against, for an agent that exited before its
+    // extension published either.
+    if let Some(sid) = &i.agent_session_id {
+        row["agent_session_id"] = json!(sid);
+    }
+    if let Some(launch_id) = super::agent_integration::active_launch(i) {
+        row["launch_id"] = json!(launch_id);
     }
     // The suggestion this Session was started from. `source_url` is what the item
     // pointed at, stamped by the host when it claimed the link, so a provider can
@@ -2498,10 +2526,16 @@ method = "{tool}.session_id"
         let dir = crate::plugin::plugins_dir().unwrap().join(plugin_id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        // Only a dev install may use the reserved namespace here.
+        let reserved = aoe_plugin_api::PluginId::new(plugin_id)
+            .unwrap()
+            .is_reserved_namespace();
         crate::session::update_config(|config| {
             config.plugins.insert(
                 plugin_id.to_string(),
                 crate::session::PluginConfig {
+                    dev: reserved,
+                    source: reserved.then(|| "local".to_owned()),
                     grant: Some(crate::session::CapabilityGrant {
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
@@ -2737,6 +2771,7 @@ method = "{tool}.session_id"
                 transcript_path: None,
             });
             inst.active_execution = Some(crate::session::ActiveExecution {
+                capture_plugin: Some("acme.capture".into()),
                 launch_id: "launch-1".into(),
                 binding,
                 capture: None,
@@ -2907,6 +2942,10 @@ method = "{tool}.session_id"
             "an Error row with no live pane"
         );
         assert_eq!(row(&stopped).unwritten_pin.unwrap().launch_id, "launch-1");
+        let summary = session_summary(&row(&stopped));
+        assert_eq!(summary["launch_id"], "launch-1");
+        assert_eq!(summary["agent_session_id"], "minted");
+        assert!(session_summary(&row(&unbound)).get("launch_id").is_none());
         assert_eq!(
             report(&state, &stopped, "launch-0", true).unwrap(),
             json!({ "applied": false, "reason": "stale" }),
@@ -2962,6 +3001,60 @@ method = "{tool}.session_id"
             refusal(&row(&id)),
             crate::session::fork::ForkDenied::AgentCannotFork { .. }
         ));
+    }
+
+    /// A launch the plugin's capture did not run is not its to report on. One recorded before
+    /// launches named that owner counts when it ran hook capture without a store and this
+    /// plugin is on record as its launcher.
+    #[test]
+    #[serial_test::serial]
+    fn capture_exists_refuses_a_launch_the_plugin_did_not_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
+        let state = state(tmp.path());
+        let refused = json!({ "applied": false, "reason": "unbound" });
+        // (recorded launcher, hook capture, routed store, accepted)
+        for (launcher, hooks, store, accepted) in [
+            (None, true, false, false),
+            (Some("acme.other"), true, false, false),
+            (Some("acme.capture"), false, false, false),
+            (Some("acme.capture"), true, true, false),
+            (Some("acme.capture"), true, false, true),
+        ] {
+            let id = seed_reserved(
+                tmp.path(),
+                "capture-helper",
+                crate::session::Status::Stopped,
+            );
+            crate::session::Storage::new_unwatched("default")
+                .unwrap()
+                .update(|instances, _groups| {
+                    let row = instances.iter_mut().find(|row| row.id == id).unwrap();
+                    row.launch_declaration =
+                        launcher.map(|plugin| crate::session::LaunchDeclaration {
+                            plugin: plugin.into(),
+                            command: "capture-helper".into(),
+                        });
+                    let active = row.active_execution.as_mut().unwrap();
+                    active.capture_plugin = None;
+                    active.capture =
+                        hooks.then(|| serde_json::from_value(json!({ "Hooks": "/h" })).unwrap());
+                    active.binding.stores = store.then(|| "/s".into()).into_iter().collect();
+                    Ok(())
+                })
+                .unwrap();
+            for exists in [false, true] {
+                let answer = report(&state, &id, "launch-1", exists).unwrap();
+                let expected = if accepted {
+                    json!({ "applied": true })
+                } else {
+                    refused.clone()
+                };
+                assert_eq!(answer, expected, "{launcher:?} {hooks} {store}");
+            }
+        }
     }
 
     #[test]

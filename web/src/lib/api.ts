@@ -1535,10 +1535,11 @@ export async function invokePluginAction(
   params: Record<string, unknown> = {},
 ): Promise<PluginActionAccepted | null> {
   try {
-    const res = await fetch(
-      `/api/plugins/${encodeURIComponent(pluginId)}/action`,
-      jsonInit("POST", { method, params, session_id: sessionId ?? null }),
-    );
+    // The Daemon answers without waiting for the worker, so a slow action never runs into this.
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/action`, {
+      ...jsonInit("POST", { method, params, session_id: sessionId ?? null }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
     if (!res.ok) return null;
     const payload = (await res.json().catch(() => null)) as Payload | null;
     // A missing baseline is a sentinel, not revision 0, which would wedge the spinner.
@@ -2480,6 +2481,13 @@ async function queueWrite<T>(
   return "unconfirmed";
 }
 
+/** Every answer the Daemon gives to an enqueue has an id; any other body says nothing about the queue. */
+async function enqueueReceipt<T extends { id: string }>(response: Response): Promise<T> {
+  const receipt = (await response.json()) as T | null;
+  if (typeof receipt?.id !== "string") throw new TypeError("not an enqueue receipt");
+  return receipt;
+}
+
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
  *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
@@ -2511,7 +2519,7 @@ export async function enqueueServerPrompt(
   return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
     sessionId,
     request,
-    (response) => (response.status === 200 ? response.json() : undefined),
+    (response) => (response.status === 200 ? enqueueReceipt(response) : undefined),
   );
 }
 
@@ -2525,17 +2533,26 @@ export async function listServerQueue(sessionId: string): Promise<ServerQueuedPr
   return Array.isArray(rows) ? rows : null;
 }
 
-/** Replace a queued prompt's text (PATCH /queue/{id}). */
+const isQueuedPromptGone = async (response: Response) =>
+  response.status === 404 && (await response.text()) === "queued prompt not found";
+
+/** Replace a queued prompt's text (PATCH /queue/{id}). "saved" and "gone" are the Daemon's own answers; a proxy can
+ *  give the same status class. */
 export async function editServerQueuedPrompt(
   sessionId: string,
   promptId: string,
   text: string,
 ): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
   try {
-    const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
-    if (response.ok) return "saved";
-    if (response.status === 409) return { conflict: (await response.text()).slice(0, 200) };
-    return response.status === 404 ? "gone" : "failed";
+    const response = await fetch(queuePath(sessionId, promptId), {
+      ...jsonInit("PATCH", { text }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    if (response.status === 204) return "saved";
+    // The Daemon's reason is plain text; a proxy's page is not one to show.
+    if (response.status === 409 && response.headers.get("Content-Type")?.startsWith("text/plain"))
+      return { conflict: (await response.text()).slice(0, 200) };
+    return (await isQueuedPromptGone(response)) ? "gone" : "failed";
   } catch {
     return "failed";
   }
@@ -2562,7 +2579,7 @@ export async function removeServerQueuedPrompt(
   try {
     const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE", signal });
     if (response.status === 204) return "removed";
-    if (response.status === 404 && (await response.text()) === "queued prompt not found") return "gone";
+    if (await isQueuedPromptGone(response)) return "gone";
     if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
       return "withdrawn";
     }
@@ -4936,6 +4953,50 @@ export function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConn
 export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
   return askSpeech("/api/speech", { method: "DELETE" });
 }
+
+/** The Daemon words what went wrong with speech, the same for every Client. */
+export function explainSpeech({ code, message }: SpeechRefusal): string {
+  if (code === "elevation_required") return "Confirm your passphrase, then try again.";
+  if (code === null) return "Could not reach the Daemon.";
+  return message ?? "That did not work.";
+}
+
+export interface SpeechWord {
+  word: string;
+  /** What is always replaced by it. */
+  heard: string[];
+}
+
+export interface SpeechWords {
+  /** Newest first. */
+  words: SpeechWord[];
+  /** How many of them go to the Speech server as hints: the ones used last. */
+  hinted: number;
+}
+
+async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
+  const reply = await askSpeech<SpeechWords>("/api/speech/words", init);
+  if (!reply.ok || Array.isArray(reply.words)) return reply;
+  // An older Daemon answers an unknown path with the dashboard's page.
+  return { ok: false, code: "no_words", message: "This Daemon does not have My words." };
+}
+
+let lastAsked: Promise<unknown> = Promise.resolve();
+/** One at a time: each answer is the whole list, so a late one would bring an old list back. */
+function askWordsInTurn(init: RequestInit) {
+  // With a deadline, so that one without an answer cannot hold back the rest.
+  const asked = lastAsked.then(() => askWords({ ...init, signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) }));
+  lastAsked = asked;
+  return asked;
+}
+
+export const fetchSpeechWords = () => askWordsInTurn({});
+
+/** `replaces` is the word as it was before an edit. */
+export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
+  askWordsInTurn(jsonInit("PUT", { ...entry, replaces }));
+
+export const deleteSpeechWord = (word: string) => askWordsInTurn(jsonInit("DELETE", { word }));
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 

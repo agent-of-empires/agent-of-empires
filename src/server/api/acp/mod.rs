@@ -47,8 +47,9 @@ pub(crate) use prompt::{submit_prompt, PromptSubmission, PromptSubmitError, Prom
 pub use quickstart::apply_quickstart;
 pub use view::{acp_disable, acp_enable, acp_terminal_check};
 pub(crate) use view::{
-    publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
-    recover_pending_terminal_handoffs, HandoffRecovery,
+    admit_startup_error, publish_startup_error_if_current,
+    publish_startup_error_with_cause_if_current, recover_pending_terminal_handoffs,
+    HandoffRecovery,
 };
 pub(in crate::server::api) use worker::rate_limit_resume_probe;
 pub use worker::{
@@ -619,6 +620,162 @@ mod tests {
         (change.old, change.new)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_retry_from_error_publishes_why_the_sandbox_config_is_unreadable() {
+        use crate::server::{acp_sandbox::test_support as docker, test_support as support};
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, _path) = docker::construction_runtime();
+        let project = tempfile::tempdir().unwrap();
+        let mut got = Vec::new();
+        for endpoint in ["spawn", "restart"] {
+            let id = format!("sess-unreadable-{endpoint}");
+            let _hooks = docker::ConstructionHookCleanup(id.clone());
+            let mut inst = crate::session::Instance::new(&id, project.path().to_str().unwrap());
+            inst.id = id.clone();
+            inst.source_profile = "default".into();
+            inst.view = crate::session::View::Structured;
+            inst.status = crate::session::Status::Error;
+            let shared =
+                crate::session::test_support::sandbox_needing_login(home.path(), &mut inst);
+            crate::session::test_support::write_fake_shared_credential(&shared);
+            let folder = format!(".claude/sandbox-v2/{id}/sessions");
+            let _blocked =
+                crate::session::test_support::block_config_folder(home.path(), &inst, &folder);
+            support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+            let (launcher, _launches) = support::counting_failing_launcher();
+            let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let request = Ok(Json(worker::SpawnAcpRequest {
+                agent: Some("claude".into()),
+                model: None,
+                additional_dirs: Vec::new(),
+                provider_env: Vec::new(),
+            }));
+            let response = if endpoint == "spawn" {
+                spawn_acp(State(state.clone()), Path(id.clone()), request)
+                    .await
+                    .into_response()
+            } else {
+                restart_acp(State(state.clone()), Path(id.clone()), request)
+                    .await
+                    .into_response()
+            };
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                state.runtime.work.drain(),
+            )
+            .await
+            .expect("the launch settles");
+            state.acp_supervisor.flush_events();
+            let causes: Vec<serde_json::Value> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    crate::acp::Event::AgentStartupError { cause, .. } => {
+                        Some(serde_json::to_value(cause).unwrap()["kind"].clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            got.push((endpoint, response.status().as_u16(), causes));
+        }
+        let kind = vec![serde_json::json!("sandbox_config_unreadable")];
+        assert_eq!(got, [("spawn", 500, kind.clone()), ("restart", 500, kind)]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unreadable_config_error_is_published_before_the_next_launch_starts() {
+        use crate::acp::state::StartupCause;
+        use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
+        use crate::session::Status;
+        fn unreadable(path: &str) -> anyhow::Error {
+            crate::session::SandboxConfigUnreadable {
+                path: path.into(),
+                repair: None,
+            }
+            .into()
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        for (id, status, gate_suffix, restart) in [
+            (
+                "sess-unreadable-errored",
+                Status::Error,
+                "#unreadable",
+                false,
+            ),
+            ("sess-unreadable-stopped", Status::Stopped, "", false),
+            ("sess-unreadable-restarted", Status::Stopped, "", true),
+        ] {
+            let launcher = crate::server::test_support::succeeding_launcher();
+            let state = errored_retry_state_with(project.path(), id, launcher, None).await;
+            state.instances.write().await[0].status = status;
+            let rows = state.instances.read().await.clone();
+            crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+            fail_next_preparation(id, || unreadable("/first"));
+            fail_next_preparation(id, || unreadable("/second"));
+            let launch = |restart: bool| {
+                let state = State(state.clone());
+                tokio::spawn(async move {
+                    let id = Path(id.into());
+                    let response = if restart {
+                        restart_acp(state, id, retry_request())
+                            .await
+                            .into_response()
+                    } else {
+                        spawn_acp(state, id, retry_request()).await.into_response()
+                    };
+                    response.status()
+                })
+            };
+            let retry = || launch(false);
+            let (gate, parked) = RevertGate::arm(&format!("{id}{gate_suffix}"));
+            let first = launch(restart);
+            (tokio::time::timeout(limit, parked).await)
+                .expect("the first failure parks")
+                .unwrap();
+            let lock = state.instance_lock(id).await;
+            assert!(
+                lock.try_lock().is_err(),
+                "{id}: the next launch has to wait"
+            );
+            let second = retry();
+            gate.release();
+            for failed in [first, second] {
+                let status = tokio::time::timeout(limit, failed).await.unwrap().unwrap();
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            assert!(
+                retry().await.unwrap().is_success(),
+                "{id}: the third launches"
+            );
+            fail_next_preparation(id, || unreadable("/live"));
+            let live = retry().await.unwrap();
+            assert_eq!(live, StatusCode::INTERNAL_SERVER_ERROR);
+            state.acp_supervisor.flush_events();
+            let events = state.acp_event_store.replay_from(id, 0);
+            let folders: Vec<_> = (events.iter())
+                .filter_map(|(_, event)| match event {
+                    crate::acp::Event::AgentStartupError {
+                        cause: Some(StartupCause::SandboxConfigUnreadable { path, .. }),
+                        ..
+                    } => Some(path.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(folders, ["/first", "/second"], "{id}");
+        }
+    }
+
     /// A Retry from a Stopped row shows `Starting` through either handler, and its failed
     /// launch lands in the log as the Agent's startup error: the row ends `Error`, boot's fold
     /// says so, and it notifies once. A dormant `Idle` row's Retry shows no `Starting`.
@@ -754,6 +911,15 @@ mod tests {
         fn store_unavailable() -> anyhow::Error {
             crate::session::NativeStoreUnavailable.into()
         }
+        fn pull_failed() -> anyhow::Error {
+            anyhow::Error::from(crate::containers::error::DockerError::ImagePullFailed {
+                runtime: "docker",
+                image: "alpine:latest".into(),
+                detail: "authentication required".into(),
+                reason: crate::containers::image_pull::PullFailureReason::Auth,
+            })
+            .context("ensuring sandbox container")
+        }
         fn login_required() -> anyhow::Error {
             crate::session::SandboxLoginRequired {
                 tool: "claude".into(),
@@ -811,6 +977,16 @@ mod tests {
                 "prepare-failed-restart",
                 "restart",
                 "fail",
+                &failed,
+                Error,
+                1,
+                1,
+                None,
+            ),
+            (
+                "prepare-pull-failed",
+                "spawn",
+                "pull",
                 &failed,
                 Error,
                 1,
@@ -905,6 +1081,7 @@ mod tests {
                 "superseded" => fail_next_preparation(&id, superseded),
                 "login" => fail_next_preparation(&id, login_required),
                 "store" => fail_next_preparation(&id, store_unavailable),
+                "pull" => fail_next_preparation(&id, pull_failed),
                 _ => {}
             }
             let (launch_state, launch_id) = (state.clone(), id.clone());
@@ -1003,6 +1180,11 @@ mod tests {
             let preparation = |m: &String| m.starts_with("Failed to prepare the sandbox");
             if prepare == "fail" {
                 assert!(messages.iter().all(preparation), "{case}: {messages:?}");
+            }
+            let leaked = |m: &String| m.contains("authentication required");
+            assert!(!messages.iter().any(leaked), "{case}: {messages:?}");
+            if prepare == "pull" {
+                assert!(messages[0].ends_with("couldn't pull image alpine:latest"));
             }
             // A parked launch goes on past its preparation, which other tests cover.
             let errors = messages

@@ -250,10 +250,13 @@ impl Instance {
             // A plugin's absence report for the last launch's minted id; commit clears it.
             // It covers only that launch's store, so an unverifiable destination keeps resume, and
             // the launch's own declaration must still preassign, else the id resumes with its only flag.
-            let preassigns = execution.is_some_and(|execution| {
-                matches!(&execution.agent, super::execution::NativeAgent::Declared(declared)
-                    if declared.preassigns_in(execution.inputs.container.is_some()))
+            let declared_preassigns = execution.and_then(|execution| match &execution.agent {
+                super::execution::NativeAgent::Declared(declared) => {
+                    Some(declared.preassigns_in(execution.inputs.container.is_some()))
+                }
+                super::execution::NativeAgent::Builtin(_) => None,
             });
+            let preassigns = declared_preassigns == Some(true);
             let reported_unwritten = preassigns
                 && self.unwritten_pin.as_ref().is_some_and(|pin| {
                     pin.session_id == stored
@@ -268,8 +271,19 @@ impl Instance {
                         })
                 });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
-            // a container's store counts only when it is a host directory.
-            let absent = backend == Some(crate::agents::SessionCaptureBackend::Claude)
+            // a container's store counts only when it is a host directory. The built-in reader also
+            // answers a plugin launch while no plugin is on record as the last one to launch the tool.
+            let recorded_by = if backend
+                == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+                && self.launch_declaration.is_none()
+            {
+                crate::plugin::bundled_agents::definition(&self.tool)
+                    .and_then(|agent| agent.session_support?.capture)
+                    .map(|capture| capture.backend)
+            } else {
+                backend
+            };
+            let absent = recorded_by == Some(crate::agents::SessionCaptureBackend::Claude)
                 && execution.map_or_else(
                     || !self.is_sandboxed(),
                     |execution| {
@@ -279,7 +293,7 @@ impl Instance {
                 )
                 && !self.agent_session_binding.as_ref().is_some_and(|binding| {
                     binding.session_id == stored
-                        && binding.is_known()
+                        && (binding.is_known() || declared_preassigns.is_some())
                         && execution.is_some_and(|execution| {
                             binding.execution.as_ref().is_some_and(|bound| {
                                 bound.agent == execution.binding.agent
@@ -316,9 +330,13 @@ impl Instance {
                     target: "session.store",
                     sid = %stored,
                     "stored sid has no conversation on disk; launching fresh \
-                     under the same id instead of resuming to avoid a certain \
-                     resume failure"
+                     instead of resuming to avoid a certain resume failure"
                 );
+                if declared_preassigns == Some(false) {
+                    // This declaration lets the agent make its own id.
+                    self.set_agent_conversation(None, None, None);
+                    return (None, false);
+                }
                 return (Some(stored), false);
             }
             return (Some(stored), true);
