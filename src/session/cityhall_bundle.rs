@@ -348,9 +348,7 @@ pub async fn apply_plugins(
             *repo_counts.entry(key).or_insert(0) += 1;
         }
     }
-    // Repositories handled earlier in this run: a second plugin from the same repository may be
-    // a distinct plugin id installed from a different pin, so do not treat it as a changed pin
-    // of the first before its manifest id is known.
+    // Repositories handled earlier in this run.
     let mut seen_repos: std::collections::HashSet<String> = std::collections::HashSet::new();
     for plugin in wanted {
         let source = plugin.source.trim();
@@ -433,8 +431,19 @@ pub async fn apply_plugins(
                 if e.downcast_ref::<crate::plugin::install::PluginAlreadyInstalled>()
                     .is_some() =>
             {
-                match installed_plugin(source) {
-                    InstalledPlugin::Same(source) => report.preserved.push(source),
+                // The id carried by `PluginAlreadyInstalled` is the plugin whose directory
+                // already exists (the colliding id). Recover with that id instead of
+                // re-scanning the config, which could pick a sibling plugin from the same
+                // repository and advise uninstalling an unrelated plugin.
+                let colliding_id = e
+                    .downcast_ref::<crate::plugin::install::PluginAlreadyInstalled>()
+                    .map(|already| already.id().to_string());
+                let recovered = colliding_id
+                    .as_deref()
+                    .map(|id| installed_plugin_for(source, id))
+                    .unwrap_or(InstalledPlugin::None);
+                match recovered {
+                    InstalledPlugin::Same(_) => report.preserved.push(source.to_string()),
                     InstalledPlugin::DifferentPin { id, installed } => {
                         report.failures.push(changed_pin_failure(
                             source, &id, &installed, approval,
@@ -543,6 +552,7 @@ fn changed_pin_failure(
     }
 }
 
+#[derive(Debug)]
 enum InstalledPlugin {
     None,
     /// The same source is installed with a manifest the loader accepts, so a later boot can
@@ -609,6 +619,57 @@ fn installed_plugin(source: &str) -> InstalledPlugin {
         Some((id, installed)) => InstalledPlugin::DifferentPin { id, installed },
         None => InstalledPlugin::None,
     }
+}
+
+/// Resolve the installed state for `source` using `colliding_id` (the id reported by
+/// `PluginAlreadyInstalled`) instead of scanning every config entry. This avoids picking a
+/// sibling plugin that shares the repository but has a different id.
+fn installed_plugin_for(source: &str, colliding_id: &str) -> InstalledPlugin {
+    let Ok(wanted) = crate::plugin::source::PluginSource::parse(source) else {
+        return InstalledPlugin::None;
+    };
+    let Ok(config) = Config::load() else {
+        return InstalledPlugin::None;
+    };
+    let Ok(plugins_dir) = crate::plugin::plugins_dir() else {
+        return InstalledPlugin::None;
+    };
+    let Some(entry) = config.plugins.get(colliding_id) else {
+        return InstalledPlugin::None;
+    };
+    let Some(installed) = entry.source.as_deref().map(str::trim) else {
+        return InstalledPlugin::None;
+    };
+    let dir = plugins_dir.join(colliding_id);
+    if same_source(installed, source)
+        && crate::plugin::registry::installed_plugin_state(&config, colliding_id, &dir).is_some()
+    {
+        return InstalledPlugin::Same(source.to_string());
+    }
+    if wanted.reference().is_none() {
+        if let Ok(parsed) = crate::plugin::source::PluginSource::parse(installed) {
+            if same_repository(&parsed, &wanted)
+                && crate::plugin::registry::installed_plugin_state(&config, colliding_id, &dir)
+                    .is_some()
+            {
+                return InstalledPlugin::Same(source.to_string());
+            }
+        }
+    }
+    if !same_source(installed, source) {
+        if let Ok(parsed) = crate::plugin::source::PluginSource::parse(installed) {
+            if same_repository(&parsed, &wanted)
+                && crate::plugin::registry::installed_plugin_state(&config, colliding_id, &dir)
+                    .is_some()
+            {
+                return InstalledPlugin::DifferentPin {
+                    id: colliding_id.to_string(),
+                    installed: installed.to_string(),
+                };
+            }
+        }
+    }
+    InstalledPlugin::None
 }
 
 /// Why a bundle plugin source cannot be installed without prompts, if it cannot.
@@ -1704,6 +1765,31 @@ source = "gh:acme/widget"
             true,
         );
         assert!(matches!(installed_plugin(source), InstalledPlugin::None));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn recovery_uses_the_colliding_id_not_a_sibling_from_the_same_repo() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let first = "gh:acme/widget@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let second = "gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        fixture_plugin("acme.one", &widget_manifest("acme.one"), first, true, true);
+        fixture_plugin("acme.two", &widget_manifest("acme.two"), second, true, true);
+
+        let wanted = "gh:acme/widget@cccccccccccccccccccccccccccccccccccccccc";
+        // The colliding id is acme.two; recovery should name it, not acme.one.
+        let recovered = installed_plugin_for(wanted, "acme.two");
+        match recovered {
+            InstalledPlugin::DifferentPin { id, .. } => {
+                assert_eq!(id, "acme.two");
+            }
+            other => panic!("expected a changed pin for acme.two, got {other:?}"),
+        }
+        // An unknown colliding id withholds uninstall advice.
+        assert!(matches!(
+            installed_plugin_for(wanted, "acme.missing"),
+            InstalledPlugin::None
+        ));
     }
 
     #[tokio::test]
