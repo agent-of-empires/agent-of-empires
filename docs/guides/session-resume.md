@@ -250,7 +250,7 @@ The restart dialog can change the tool a session runs. Session IDs live in per-a
 
 Two tool names can also point at the same agent on different accounts, through `[session.agent_config_dir]`. That swap changes the agent's config root, so the conversation is still on disk but under the account you swapped away from. AoE carries it across: it copies the transcript into the incoming account's config root so the agent resumes where it left off, and the row keeps its conversation id, model, and effort setting, since none of those changed agent.
 
-The carry applies only when the new tool resolves to the same built-in agent, the session has a conversation to carry, and the agent declares a transcript layout (Claude Code among the bundled agents). Anything else takes the parking swap above.
+The carry applies only when the new tool resolves to the same built-in agent, the session has a conversation to carry, the agent declares a transcript layout (Claude Code among the bundled agents), and the incoming launch can resume it: a [takeover](../plugin-api.md) that declares no `launch.resume` resumes only in the structured view. A conversation recorded without its store also parks until a launch records it. Anything else takes the parking swap above.
 
 The CLI reaches this swap with `aoe session restart <session> --tool <tool>`, and a terminal session's **Switch agent** row menu item in the web dashboard does the same. For a structured session, `aoe acp switch-account <session> <tool>` does the same but refuses instead of parking when the carry does not apply. A structured session parked on a rate limit continues with the interrupted prompt; see [Switching accounts manually](../structured-view/troubleshooting.md#switching-accounts-manually).
 
