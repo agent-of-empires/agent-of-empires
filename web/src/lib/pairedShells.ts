@@ -1,6 +1,35 @@
 import type { ShellMode } from "../components/PairedTerminal";
-import type { TerminalRef } from "./panes";
+import { HOME_OWNER, type TerminalRef } from "./panes";
 import type { SessionResponse } from "./types";
+
+/** What a shell's view reads of its owner: a Session, or {@link HOME_TERMINAL}. */
+export type ShellOwner = Pick<SessionResponse, "id" | "title" | "status"> &
+  Partial<
+    Pick<
+      SessionResponse,
+      | "is_sandboxed"
+      | "project_path"
+      | "auxiliary"
+      | "agent_profile"
+      | "archived_at"
+      | "trashed_at"
+      | "last_error"
+      | "initial_prompt_error"
+      | "initial_prompt_error_code"
+    >
+  >;
+
+/** The owner of the shells that run on the Daemon's host in the home folder, outside any sandbox. */
+export const HOME_TERMINAL: ShellOwner = { id: HOME_OWNER, title: "This computer", status: "Running" };
+
+/** The Daemon's highest shell index. */
+const MAX_SHELL_INDEX = 31;
+
+/** The lowest free index for another home shell, or null when all are taken. */
+export function freeHomeIndex(taken: readonly number[]): number | null {
+  for (let index = 1; index <= MAX_SHELL_INDEX; index++) if (!taken.includes(index)) return index;
+  return null;
+}
 
 /** One paired shell a terminal tab can show: a Session's shell index in one mode. */
 export interface PairedShell extends TerminalRef {
@@ -14,12 +43,12 @@ export function shellLabel(index: number): string {
 }
 
 /** Container mode is only valid while the session is sandboxed; one that loses its container falls back to host. */
-export function effectiveShellMode(session: SessionResponse | null | undefined, mode: ShellMode): ShellMode {
+export function effectiveShellMode(session: ShellOwner | null | undefined, mode: ShellMode): ShellMode {
   return session?.is_sandboxed ? mode : "host";
 }
 
 export interface PairedShellGroup {
-  session: SessionResponse;
+  session: ShellOwner;
   shells: PairedShell[];
 }
 
@@ -32,13 +61,15 @@ export function liveShellIndices(session: SessionResponse | undefined): number[]
 
 /**
  * Every live paired shell plus each shell an open tab shows, grouped by Session, `firstSessionId` first and the
- * rest in `sessions` order. `shownMode` is the mode a tab of that shell shows.
+ * rest in `sessions` order. `shownMode` is the mode a tab of that shell shows. The home terminal always lists its
+ * shell 0, since opening it starts it, then the running `homeShells`.
  */
 export function pairedShellGroups(
-  sessions: readonly SessionResponse[],
+  sessions: readonly ShellOwner[],
   openTabs: readonly TerminalRef[],
-  shownMode: (session: SessionResponse, index: number) => ShellMode,
+  shownMode: (session: ShellOwner, index: number) => ShellMode,
   firstSessionId: string | null,
+  homeShells: readonly number[] = [],
 ): PairedShellGroup[] {
   const groups: PairedShellGroup[] = [];
   for (const session of sessions) {
@@ -56,6 +87,7 @@ export function pairedShellGroups(
         open: tabIndices.has(index) && shownMode(session, index) === mode,
       });
     };
+    if (session.id === HOME_OWNER) for (const index of [0, ...homeShells]) add(index, "host");
     for (const o of session.auxiliary ?? []) {
       if (o.state !== "alive" || o.target.kind === "tool") continue;
       if (o.target.kind === "container" && !session.is_sandboxed) continue;
