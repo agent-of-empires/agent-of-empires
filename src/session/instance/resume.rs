@@ -3518,6 +3518,7 @@ sandbox = "pane_scoped"
             crate::hooks::write_session_id_via_guard(&inst.id, sid, Some(&launch_id)).unwrap();
             let leaf = crate::hooks::session_id_leaf(Some(&launch_id)).unwrap();
             inst.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
                 launch_id: launch_id.clone(),
                 binding: inst.resolve_native_execution(None).unwrap().binding,
                 capture: Some(CaptureContext::Hooks(dir.join(leaf.as_ref()))),

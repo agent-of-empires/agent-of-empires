@@ -1008,8 +1008,6 @@ async fn live_shell_ws(
         }
     };
 
-    let read_only = state.read_only;
-    let tmux_name = target.name;
     let selected = match selected {
         Some(row) => {
             let Some(receipt) = target.receipt else {
@@ -1019,26 +1017,79 @@ async fn live_shell_ws(
         }
         None => None,
     };
+    let input = LiveInput {
+        read_only: state.read_only,
+        wake: Some((state.clone(), id)),
+        selected,
+        kind: LiveKind::Shell,
+    };
+    stream_shell(ws, &state, stop, target.name, input)
+}
+
+#[derive(Deserialize)]
+pub struct HomeTerminalPaneQuery {
+    #[serde(default)]
+    index: u32,
+    /// The `input_pane` of the start's answer, as JSON.
+    pane: String,
+}
+
+/// Live view for one home terminal shell. A redial shows no later shell with its number, which its
+/// viewer would take for the one it had. A read-only Daemon shows none: no Session offers it there.
+pub async fn live_home_terminal_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HomeTerminalPaneQuery>,
+    stop: SocketStop,
+) -> axum::response::Response {
+    debug!(target: "terminal.ws", kind = "home-live", index = q.index, "ws route entered");
+    if let Some(response) = super::api::home_terminal::refusal(&state, q.index) {
+        return response;
+    }
+    // `null` stands for a shell that ended at once.
+    let Ok(pane) = serde_json::from_str::<Option<crate::session::LegacyToolObservation>>(&q.pane)
+    else {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    };
+    let found = tokio::task::spawn_blocking(move || {
+        let Some(pane) = pane else { return Ok(None) };
+        let name = crate::tmux::home_terminal::find(q.index, &pane)?;
+        anyhow::Ok(name.map(|name| (name, pane)))
+    });
+    let (name, pane) = match found.await {
+        Ok(Ok(Some(found))) => found,
+        Ok(Ok(None)) => {
+            return ws
+                .protocols(["aoe-auth"])
+                .on_upgrade(|mut socket| async move {
+                    close_early(&mut socket, CLOSE_CODE_PTY_DEAD, "pty_dead").await;
+                });
+        }
+        _ => return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let input = LiveInput {
+        read_only: false,
+        wake: None,
+        selected: Some(InputSelection::Home(pane)),
+        kind: LiveKind::Shell,
+    };
+    stream_shell(ws, &state, stop, name, input)
+}
+
+fn stream_shell(
+    ws: WebSocketUpgrade,
+    state: &Arc<AppState>,
+    stop: SocketStop,
+    tmux_name: String,
+    input: LiveInput,
+) -> axum::response::Response {
     let work = state.runtime.work.clone();
-    let wake = Some((state.clone(), id.clone()));
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| async move {
             let _ = work
                 .run(
                     "server.live_shell",
-                    handle_live_ws(
-                        socket,
-                        tmux_name,
-                        LiveInput {
-                            read_only,
-                            wake,
-                            selected,
-                            kind: LiveKind::Shell,
-                        },
-                        stop,
-                        LiveTransport::Snapshot,
-                        0,
-                    ),
+                    handle_live_ws(socket, tmux_name, input, stop, LiveTransport::Snapshot, 0),
                 )
                 .await;
         })
@@ -1059,7 +1110,7 @@ struct LiveInput {
 enum LiveKind {
     /// A Session's agent pane. A rename or a restart replaces it, which a redial finds.
     Agent { stopped: bool },
-    /// A paired shell. A Session rename leaves it alone, so a lost pane is a killed one.
+    /// A paired or home terminal shell. A Session rename leaves it alone, so a lost pane is a killed one.
     Shell,
 }
 
@@ -1070,6 +1121,8 @@ enum InputSelection {
         row: crate::session::Instance,
         receipt: crate::session::LegacyToolObservation,
     },
+    /// A home terminal shell, which has no row.
+    Home(crate::session::LegacyToolObservation),
 }
 
 impl InputSelection {
@@ -1077,19 +1130,36 @@ impl InputSelection {
         match self {
             Self::Agent(row) => LiveInputRoute::capture(row, name),
             Self::Ensured { row, receipt } => {
-                let current = crate::tmux::Session::from_name(name)
-                    .observe_input_pane(&receipt.identity.pane_id)?;
-                anyhow::ensure!(receipt == current, crate::tmux::InputTargetChanged);
+                ensure_unchanged(name, &receipt)?;
                 LiveInputRoute::from_pane(row, receipt)
+            }
+            Self::Home(pane) => {
+                ensure_unchanged(name, &pane)?;
+                Ok(LiveInputRoute { row: None, pane })
             }
         }
     }
 }
 
-struct LiveInputRoute {
+fn ensure_unchanged(
+    name: &str,
+    receipt: &crate::session::LegacyToolObservation,
+) -> anyhow::Result<()> {
+    let current =
+        crate::tmux::Session::from_name(name).observe_input_pane(&receipt.identity.pane_id)?;
+    anyhow::ensure!(*receipt == current, crate::tmux::InputTargetChanged);
+    Ok(())
+}
+
+/// The Session row a pane belongs to.
+struct RouteRow {
     profile: String,
-    row_id: String,
+    id: String,
     created: crate::time::Timestamp,
+}
+
+struct LiveInputRoute {
+    row: Option<RouteRow>,
     pane: crate::session::LegacyToolObservation,
 }
 
@@ -1111,17 +1181,21 @@ impl LiveInputRoute {
     ) -> anyhow::Result<Self> {
         row.ensure_startable()?;
         Ok(Self {
-            profile: row.source_profile,
-            row_id: row.id,
-            created: row.created_at,
+            row: Some(RouteRow {
+                profile: row.source_profile,
+                id: row.id,
+                created: row.created_at,
+            }),
             pane,
         })
     }
 
     fn matches(&self, row: &crate::session::Instance) -> bool {
-        row.id == self.row_id
-            && row.created_at == self.created
-            && row.source_profile == self.profile
+        self.row.as_ref().is_some_and(|bound| {
+            row.id == bound.id
+                && row.created_at == bound.created
+                && row.source_profile == bound.profile
+        })
     }
 
     fn still_bound(&self, name: &str) -> anyhow::Result<bool> {
@@ -4327,8 +4401,8 @@ mod tests {
         server.abort();
     }
 
-    /// The agent terminal, the structured view, and the status and runtime streams, through the real
-    /// router.
+    /// The agent terminal, the home shell, the structured view, and the status and runtime streams,
+    /// through the real router.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -4343,6 +4417,12 @@ mod tests {
         let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
         let session = crate::tmux::Session::from_name(pane.name());
         session.create("/tmp", Some("exec cat"), "default").unwrap();
+        let home_name = crate::tmux::home_terminal::session_name(0).unwrap();
+        let _home_shell = crate::tmux::test_helpers::TmuxTestSession::from_name(home_name);
+        let home_shell = crate::tmux::home_terminal::open(0, None, false).unwrap();
+        let home_pane = serde_json::to_string(&home_shell.input_pane).unwrap();
+        let encoding = percent_encoding::NON_ALPHANUMERIC;
+        let home_pane = percent_encoding::utf8_percent_encode(&home_pane, encoding);
         let paths = [
             format!("/sessions/{}/live-ws", row.id),
             format!(
@@ -4352,6 +4432,7 @@ mod tests {
             ),
             "/api/sessions/status/ws".into(),
             "/api/runtime/ws".into(),
+            format!("/api/home-terminal/live-ws?pane={home_pane}"),
         ];
         let state = crate::server::test_support::build_test_app_state_with_policy_configured(
             vec![row],

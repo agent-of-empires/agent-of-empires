@@ -1,6 +1,9 @@
 use super::*;
 use crate::server::speech::Provider;
-use crate::server::test_support::{build_router_for_test, build_test_app_state_with_policy};
+use crate::server::test_support::{
+    build_router_for_test, build_test_app_state_with_policy,
+    build_test_app_state_with_policy_configured, capture_log,
+};
 use axum::body::Body;
 use axum::http::{Method, Request};
 use axum::routing::{get, post};
@@ -386,7 +389,7 @@ async fn each_cloud_provider_gets_the_request_it_documents() {
 #[tokio::test]
 async fn an_answer_that_is_only_the_hints_is_no_text() {
     let _fixture = fixture();
-    let hints = speech::clean_hints("fix(web): the login page");
+    let hints = speech::clean_hints(&[], "fix(web): the login page");
     let echo = format!("{}.", hints.join(", ").replace("aoe", "AoE"));
     for (answer, wanted) in [
         (echo.as_str(), ""),
@@ -417,7 +420,7 @@ fn every_provider_is_listed() {
 }
 
 #[tokio::test]
-async fn a_provider_switch_applies_to_the_next_recording() {
+async fn a_provider_switch_applies_to_the_next_recording_and_my_words_stay_home() {
     let fixture = fixture();
     let ours = speech_server().await;
     let (status, body) = fixture
@@ -428,21 +431,33 @@ async fn a_provider_switch_applies_to_the_next_recording() {
         }))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // Not one of the common words, which every provider gets.
+    let word = json!({ "word": "kubectl", "heard": ["cube control"] });
+    let path = "/api/speech/words";
+    let (status, body) = fixture.call(Method::PUT, path, "", word.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let fixture = &fixture;
+    // Both servers answer with what they got, so the recording can hold what they heard.
     let sent = || async move {
         let (status, body) = fixture
             .call(
                 Method::POST,
                 "/api/speech/transcriptions",
                 "Ratatui",
-                "RIFF\0\0\0\0WAVEsound",
+                "RIFF\0\0\0\0WAVE cube control",
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
         answer["text"].as_str().unwrap().to_string()
     };
-    assert!(sent().await.contains("name=\"prompt\""));
+    let text = sent().await;
+    assert!(
+        text.contains("name=\"prompt\"")
+            && text.contains("kubectl, Ratatui, aoe")
+            && text.contains("WAVE kubectl"),
+        "{text}"
+    );
 
     // A test cannot serve a cloud address, so the switch is saved as `PUT /api/speech` saves it.
     let xai = Connection {
@@ -456,7 +471,81 @@ async fn a_provider_switch_applies_to_the_next_recording() {
     assert!(
         text.starts_with("/v1/stt ")
             && text.contains("name=\"keyterm\"")
-            && !text.contains("prompt"),
+            && !text.contains("prompt")
+            && !text.contains("kubectl")
+            && text.contains("WAVE cube control"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn a_replacement_saved_during_a_recording_counts_for_its_text() {
+    let fixture = fixture();
+    let app = axum::Router::new().route(
+        "/v1/audio/transcriptions",
+        post(|_: Bytes| async {
+            let word = SaveWord {
+                word: "kubectl".into(),
+                heard: vec!["cube control".into()],
+                replaces: None,
+            };
+            assert!(words::change(|list| list.set(word)).unwrap().is_ok());
+            Json(json!({ "text": "cube control" }))
+        }),
+    );
+    let own = Connection {
+        provider: Provider::Own,
+        address: format!("http://{}", serve(app).await),
+        model: "asr".into(),
+        sign_in: SignIn::None,
+    };
+    assert!(speech::save(&own, speech::changes()).unwrap());
+    let path = "/api/speech/transcriptions";
+    let (_, body) = fixture
+        .call(Method::POST, path, "", "RIFF\0\0\0\0WAVEsound")
+        .await;
+    assert_eq!(body, r#"{"text":"kubectl"}"#);
+}
+
+#[tokio::test]
+async fn my_words_are_not_shown_by_a_read_only_or_a_cityhall_daemon() {
+    let mut fixture = fixture();
+    let modes: [fn(&mut AppState); 2] = [|s| s.read_only = true, |s| s.cityhall_mode = true];
+    for mode in modes {
+        fixture.app = build_router_for_test(build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+            mode,
+        ));
+        let (status, body) = fixture.call(Method::GET, "/api/speech/words", "", "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+}
+
+#[test]
+fn a_damaged_list_is_named_and_its_words_stay_out_of_the_log() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fixture = runtime.block_on(async { fixture() });
+    let path = crate::session::get_app_dir()
+        .unwrap()
+        .join("speech-words.json");
+    let damaged = r#"{"words":[{"word":"kubectl","heard":"cube control","used":0}]}"#;
+    crate::util::secure_store::write_private(&path, damaged.as_bytes()).unwrap();
+    let mut answer = None;
+    let log = capture_log(|| {
+        answer = Some(runtime.block_on(fixture.call(Method::GET, "/api/speech/words", "", "")));
+    });
+    let (status, body) = answer.unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    for text in [&log, &body] {
+        assert!(
+            text.contains("speech-words.json") && !text.contains("cube control"),
+            "{text}"
+        );
+    }
 }
