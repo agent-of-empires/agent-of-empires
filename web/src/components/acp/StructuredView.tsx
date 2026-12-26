@@ -575,10 +575,14 @@ function AcpChrome({
               )}
             </div>
           </ThreadPrimitive.Viewport>
-          {isCoarse && !atBottom && (
+          {!atBottom && (
             <button
               type="button"
-              onClick={scrollToBottom}
+              onClick={(e) => {
+                scrollToBottom();
+                // At the bottom the button goes away, and its focus with it.
+                if (document.activeElement === e.currentTarget) focusAfterLeaving();
+              }}
               data-testid="acp-jump-to-bottom"
               aria-label="Jump to latest"
               title="Jump to latest"
