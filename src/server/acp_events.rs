@@ -2245,6 +2245,11 @@ async fn persist_assignment(
         Err(error) => {
             tracing::warn!(target: "acp.event_listener", session = %frame.session_id,
                 "save after acp_session_id update: {error:#}");
+            // Only the event log is sure to hold it now, so the next launch or tick reads that.
+            let mut rows = state.instances.write().await;
+            if let Some(row) = rows.iter_mut().find(|row| row.id == frame.session_id) {
+                row.acp_log_matched = false;
+            }
             None
         }
     }
@@ -5499,6 +5504,33 @@ mod tests {
             .record(&id, 1, &assigned(&id, 1, "child", 1).event)
             .unwrap();
         retry_unstored_session_changes(&state).await;
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id.as_deref(), Some("child"));
+        assert!(disk[0].fork_pending.is_none());
+    }
+
+    /// A fork's first assignment whose save is refused lands from the event log although its row
+    /// never leaves memory.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refused_first_assignment_completes_the_fork_from_the_log() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("fork", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.fork_pending = Some("parent".into());
+        let id = row.id.clone();
+        let state = test_support::build_native_test_app_state(vec![row]).await;
+        let frame = assigned(&id, 1, "child", 1);
+        state.acp_event_store.record(&id, 1, &frame.event).unwrap();
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+            code: crate::daemon::ReloadFailureCode::ProfileData,
+            profiles: vec!["default".into()],
+        };
+        persist_assigned_observation(&state, &frame, "child".into(), false).await;
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+        let launch =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
+        assert!(launch.await.is_ok());
         let disk = test_support::load_instances_from_disk_for_test("default");
         assert_eq!(disk[0].acp_session_id.as_deref(), Some("child"));
         assert!(disk[0].fork_pending.is_none());

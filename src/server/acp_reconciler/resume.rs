@@ -1104,6 +1104,8 @@ mod tests {
             if loaded_before {
                 accept_runtime_read_cache_for_test(&state).await;
                 crate::server::acp_events::retry_unstored_session_changes(&state).await;
+                // A later reload does not read the log again.
+                accept_runtime_read_cache_for_test(&state).await;
                 assert!(state.instances.read().await[0].acp_log_matched);
             }
             std::fs::write(storage.sessions_path(), b"{").unwrap();
