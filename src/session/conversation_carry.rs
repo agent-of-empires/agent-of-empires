@@ -610,6 +610,9 @@ impl ConversationCarry {
             if let Some(parent) = fork_parent {
                 let mut carry = self.clone();
                 carry.retarget(vec![parent.session_id.clone()]);
+                if let Some(store) = destination.stores.first() {
+                    carry.target_root.clone_from(store);
+                }
                 anyhow::ensure!(
                     carry.execute()?.contains(&parent.session_id),
                     "could not carry the fork's parent conversation {} to the new account",

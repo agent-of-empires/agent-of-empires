@@ -2271,6 +2271,14 @@ preassign = true
         std::os::unix::fs::symlink(&shared, &projects).unwrap();
         stopped.preflight_resume_launch().unwrap();
 
+        let unreadable = shared.join("loop");
+        std::os::unix::fs::symlink(&unreadable, &unreadable).unwrap();
+        for error in fork_refusals(&mut stopped) {
+            let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
+            assert_eq!(refusal.0, ManagedResumeCause::ExecutionContextUnattested);
+            assert!(format!("{error:#}").contains(FORK_CHILD), "{error:#}");
+        }
+
         std::fs::remove_dir_all(&shared).unwrap();
         for error in fork_refusals(&mut stopped) {
             let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();

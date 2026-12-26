@@ -978,6 +978,22 @@ impl Instance {
 
     pub(super) fn restore_unwritten_fork(&mut self) -> Result<bool> {
         let Some(parent) = self.unwritten_fork_parent() else {
+            let pending = self.resume_intent.is_default() && self.resume_binding.is_some();
+            let store = self
+                .agent_session_binding
+                .as_ref()
+                .and_then(|binding| binding.execution.as_ref()?.stores.first())
+                .filter(|_| pending);
+            if let Some(store) = store {
+                return Err(anyhow::anyhow!(
+                    "can't tell whether this fork's conversation {} exists under {}/projects; launch refused so its parent isn't lost; restore access to that folder",
+                    self.agent_session_id.as_deref().unwrap_or_default(),
+                    store.display()
+                )
+                .context(ManagedResumeRefused(
+                    ManagedResumeCause::ExecutionContextUnattested,
+                )));
+            }
             return Ok(false);
         };
         let from = parent.session_id;
