@@ -34,21 +34,38 @@ const MAX_PLANS: usize = 32;
 const MAX_PLANS_PER_CALLER: usize = 4;
 const MAX_CANDIDATES: usize = 512;
 
-type Caller = (Principal, Option<String>, Option<[u8; 32]>);
+pub(in crate::server) type Caller = (Principal, Option<String>, Option<[u8; 32]>);
 
-#[derive(Default)]
-pub(super) struct Plans(Mutex<HashMap<Uuid, Plan>>);
+pub(in crate::server) struct Plans<T>(Mutex<HashMap<Uuid, Entry<T>>>);
 
-struct Plan {
+struct Entry<T> {
     caller: Caller,
     expires: Instant,
+    data: T,
+}
+
+pub(super) struct Plan {
     profile: String,
     identity: (u64, u64),
     rows: BTreeMap<String, RowIdentity>,
 }
 
-impl Plans {
-    fn insert(&self, plan: Plan) -> Option<String> {
+impl<T> Default for Plans<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T> Plans<T> {
+    pub(in crate::server) fn insert(&self, caller: Caller, data: T) -> Option<String> {
+        self.insert_entry(Entry {
+            caller,
+            expires: Instant::now() + PLAN_TTL,
+            data,
+        })
+    }
+
+    fn insert_entry(&self, plan: Entry<T>) -> Option<String> {
         let mut plans = self
             .0
             .lock()
@@ -69,21 +86,22 @@ impl Plans {
         Some(id.to_string())
     }
 
-    fn take(&self, id: &str, caller: &Caller) -> Option<Plan> {
+    pub(in crate::server) fn take(&self, id: &str, caller: &Caller) -> Option<T> {
         let id = Uuid::parse_str(id).ok()?;
         let mut plans = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         plans.retain(|_, entry| entry.expires > Instant::now());
-        (plans.get(&id)?.caller == *caller)
-            .then(|| plans.remove(&id))
-            .flatten()
+        if plans.get(&id)?.caller != *caller {
+            return None;
+        }
+        plans.remove(&id).map(|entry| entry.data)
     }
 }
 
 #[derive(PartialEq, Eq)]
-struct RowIdentity {
+pub(in crate::server) struct RowIdentity {
     created_at: Timestamp,
     generation: u64,
     title: String,
@@ -93,7 +111,7 @@ struct RowIdentity {
 }
 
 impl RowIdentity {
-    fn of(row: &Instance) -> Option<Self> {
+    pub(in crate::server) fn of(row: &Instance) -> Option<Self> {
         let worktree = row.worktree_info.is_some();
         let missing_path = if worktree {
             &row.project_path
@@ -164,7 +182,7 @@ fn select_candidates(inventory: &[Instance], offset: usize) -> anyhow::Result<Ca
     Ok(candidates)
 }
 
-fn caller(
+pub(in crate::server) fn caller(
     headers: &HeaderMap,
     principal: Option<Extension<Principal>>,
     login: Option<Extension<AuthenticatedBrowserSession>>,
@@ -186,7 +204,7 @@ fn refuse(code: ApiErrorCode, message: &'static str) -> Response {
     api_error_with_code_header(code, message)
 }
 
-fn denied(headers: &HeaderMap) -> Response {
+pub(in crate::server) fn denied(headers: &HeaderMap) -> Response {
     if headers.contains_key(RUNTIME_EPOCH_HEADER) {
         refuse(
             ApiErrorCode::AccessPolicyDenied,
@@ -279,13 +297,14 @@ pub(super) async fn plan_orphan_sessions(
         return inventory_unavailable();
     };
     let plan_id = if body.prepare_apply && !rows.is_empty() {
-        let Some(id) = state.runtime.orphan_session_plans.insert(Plan {
+        let Some(id) = state.runtime.orphan_session_plans.insert(
             caller,
-            expires: Instant::now() + PLAN_TTL,
-            profile: profile.clone(),
-            identity,
-            rows,
-        }) else {
+            Plan {
+                profile: profile.clone(),
+                identity,
+                rows,
+            },
+        ) else {
             return refuse(
                 ApiErrorCode::CleanupPlanCapacity,
                 "Cleanup plan capacity reached; try a fresh preview shortly",
@@ -600,8 +619,6 @@ mod tests {
             let outcome = apply(
                 &state,
                 Plan {
-                    caller: (Principal::LocalPeer { uid: 0 }, None, None),
-                    expires: Instant::now() + PLAN_TTL,
                     profile: "default".into(),
                     identity: storage.bound_profile_identity().unwrap(),
                     rows: BTreeMap::from([(id.clone(), RowIdentity::of(&row).unwrap())]),
@@ -722,44 +739,36 @@ mod tests {
         let plans = Plans::default();
         let caller = |uid| (Principal::LocalPeer { uid }, None, None);
         let now = Instant::now();
-        let plan = |uid, profile: &str, offset| Plan {
+        let plan = |uid, profile: &str, offset| Entry {
             caller: caller(uid),
             expires: now + PLAN_TTL + Duration::from_secs(offset),
-            profile: profile.to_owned(),
-            identity: (1, 1),
-            rows: BTreeMap::new(),
+            data: profile.to_owned(),
         };
 
-        let preserved = plans.insert(plan(2, "other", 0)).unwrap();
-        let oldest = plans.insert(plan(1, "default", 1)).unwrap();
+        let preserved = plans.insert_entry(plan(2, "other", 0)).unwrap();
+        let oldest = plans.insert_entry(plan(1, "default", 1)).unwrap();
         for offset in 2..=MAX_PLANS_PER_CALLER as u64 {
-            plans.insert(plan(1, "default", offset)).unwrap();
+            plans.insert_entry(plan(1, "default", offset)).unwrap();
         }
 
-        let fresh = plans.insert(plan(1, "default", 100)).unwrap();
+        let fresh = plans.insert_entry(plan(1, "default", 100)).unwrap();
         assert!(plans.take(&oldest, &caller(1)).is_none());
-        assert_eq!(plans.take(&preserved, &caller(2)).unwrap().profile, "other");
+        assert_eq!(plans.take(&preserved, &caller(2)).unwrap(), "other");
         assert!(plans.take(&fresh, &caller(2)).is_none());
-        assert_eq!(plans.take(&fresh, &caller(1)).unwrap().profile, "default");
+        assert_eq!(plans.take(&fresh, &caller(1)).unwrap(), "default");
     }
 
     #[test]
     fn full_plan_cache_refuses_new_caller_without_invalidating_live_plans() {
         let plans = Plans::default();
-        let plan = |uid| Plan {
-            caller: (Principal::LocalPeer { uid }, None, None),
-            expires: Instant::now() + PLAN_TTL,
-            profile: "default".into(),
-            identity: (1, 1),
-            rows: BTreeMap::new(),
-        };
+        let caller = |uid| (Principal::LocalPeer { uid }, None, None);
         let issued: Vec<_> = (0..MAX_PLANS as u32)
-            .map(|uid| (uid, plans.insert(plan(uid)).unwrap()))
+            .map(|uid| (uid, plans.insert(caller(uid), ()).unwrap()))
             .collect();
 
-        assert!(plans.insert(plan(MAX_PLANS as u32)).is_none());
+        assert!(plans.insert(caller(MAX_PLANS as u32), ()).is_none());
         for (uid, id) in issued {
-            assert!(plans.take(&id, &plan(uid).caller).is_some());
+            assert!(plans.take(&id, &caller(uid)).is_some());
         }
     }
 }

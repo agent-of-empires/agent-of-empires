@@ -110,6 +110,12 @@ before taking further action.
 | Any agent in an Apple Container sandbox | Refused | Refused | Set `sandbox.container_runtime` to Docker or Podman, per [Configuration](sandbox.md#configuration) |
 | An opaque wrapper missing `session.agent_execution_as` or `session.agent_config_dir` | Refused | Refused | Declare the wrapper contract, per [Execution identity and wrappers](#execution-identity-and-wrappers) |
 
+## Importing a Claude Code conversation
+
+`aoe session import` scans the Daemon host's Claude Code store. Path filters refer
+to that host, too. Use `--all` to skip path filtering. With the local Unix socket,
+the CLI also honors a `CLAUDE_CONFIG_DIR` override from its environment.
+
 ## Pinning or resetting a conversation
 
 Pin a terminal session to a specific native conversation:
@@ -118,7 +124,9 @@ Pin a terminal session to a specific native conversation:
 aoe session set-session-id <session-name-or-id> <native-session-id>
 ```
 
-Pi/OMP transcript rebinding is host-only. For other agents that support sandboxed pinning, keep the container running so AoE can resolve its environment and canonical paths.
+The Daemon resolves `--store` on its host. Pi/OMP transcript rebinding is host-only.
+For other agents that support sandboxed pinning, keep the container running so AoE
+can resolve its environment and canonical paths.
 
 This records an assertion about the intended native target, separately from any observed conversation. The pin is sticky. If the execution context changes, restore it or explicitly rebind the intended conversation before retrying. Legacy IDs and IDs from old unqualified publishers remain unknown after migration; current configuration does not relabel them.
 

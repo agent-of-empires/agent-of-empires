@@ -60,6 +60,8 @@ pub enum ApiErrorCode {
     ProtocolMismatch,
     RuntimeEpochMismatch,
     ResumeFailed,
+    ResumeTargetRefused,
+    ImportRefused,
     /// A structured session's worker did not come up, or was lost.
     WorkerNotReady,
     LaunchIndeterminate,
@@ -235,6 +237,8 @@ impl ApiErrorCode {
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
+            Self::ResumeTargetRefused => "resume_target_refused",
+            Self::ImportRefused => "import_refused",
             Self::WorkerNotReady => "worker_not_ready",
             Self::LaunchIndeterminate => "launch_indeterminate",
             Self::RestoredShellCollision => "restored_shell_collision",
@@ -428,6 +432,8 @@ impl ApiErrorCode {
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
+            | Self::ResumeTargetRefused
+            | Self::ImportRefused
             | Self::WorkingDirMissing
             | Self::BranchNotFound
             | Self::AttachProjectRefused
@@ -560,6 +566,8 @@ impl ApiErrorCode {
             b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
+            b"resume_target_refused" => Self::ResumeTargetRefused,
+            b"import_refused" => Self::ImportRefused,
             b"worker_not_ready" => Self::WorkerNotReady,
             b"launch_indeterminate" => Self::LaunchIndeterminate,
             b"restored_shell_collision" => Self::RestoredShellCollision,

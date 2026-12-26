@@ -1325,6 +1325,61 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn set_session_id(
+        &self,
+        id: &str,
+        body: &SetSessionIdBody,
+        epoch: &str,
+    ) -> Result<RuntimeCursor, DaemonClientError> {
+        let url = format!(
+            "{}/{}/resume-target",
+            self.sessions_url,
+            transport::path_segment(id)?
+        );
+        self.request_mutation(self.http.patch(url).json(body), epoch)
+            .await
+    }
+
+    pub async fn plan_session_import(
+        &self,
+        body: &SessionImportPlanBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<SessionImportPlan>, DaemonClientError> {
+        let url = format!("{}/import/plan", self.sessions_url);
+        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await
+    }
+
+    pub async fn apply_session_import(
+        &self,
+        body: &ApplyMaintenancePlanBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<SessionImportOutcome>, DaemonClientError> {
+        let url = format!("{}/import/apply", self.sessions_url);
+        let request = self.http.post(url).json(body).timeout(EMPTY_TRASH_TIMEOUT);
+        self.request_mutation_with_outcome(request, epoch).await
+    }
+
+    pub async fn plan_worktree_cleanup(
+        &self,
+        body: &WorktreeCleanupPlanBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<WorktreeCleanupPlan>, DaemonClientError> {
+        let url = format!("{}/worktree-cleanup/plan", self.sessions_url);
+        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await
+    }
+
+    pub async fn apply_worktree_cleanup(
+        &self,
+        body: &ApplyMaintenancePlanBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<WorktreeCleanupOutcome>, DaemonClientError> {
+        let url = format!("{}/worktree-cleanup/apply", self.sessions_url);
+        let request = self.http.post(url).json(body).timeout(EMPTY_TRASH_TIMEOUT);
+        self.request_mutation_with_outcome(request, epoch).await
+    }
+
     pub async fn plan_orphan_sessions(
         &self,
         body: &OrphanSessionPlanBody,
@@ -1454,6 +1509,8 @@ impl DaemonClient {
                             | ApiErrorCode::WorktreeRestoreFailed
                             | ApiErrorCode::AgentExtensionRefused
                             | ApiErrorCode::PluginTerminalFailed
+                            | ApiErrorCode::ResumeTargetRefused
+                            | ApiErrorCode::ImportRefused
                     )
                 ))
     }

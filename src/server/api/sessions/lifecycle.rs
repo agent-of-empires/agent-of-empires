@@ -2696,6 +2696,7 @@ pub async fn start_session(
                 }
                 let guarded_start = GuardedStart {
                     profile,
+                    import: None,
                     local_owner: crate::server::principal::authorize(
                         principal.as_deref(),
                         crate::server::principal::Capability::OwnerDiagnostics,
@@ -4480,6 +4481,71 @@ fn check_restart_batch_admission(row: &Instance, generation: Option<u64>) -> any
 struct GuardedStart {
     profile: String,
     local_owner: bool,
+    import: Option<Arc<ImportLaunchIdentity>>,
+}
+
+pub(super) struct ImportLaunchIdentity {
+    pub title: String,
+    created_at: crate::time::Timestamp,
+    generation: u64,
+    project: String,
+    conversation: crate::session::ConversationState,
+}
+
+impl From<&Instance> for ImportLaunchIdentity {
+    fn from(row: &Instance) -> Self {
+        Self {
+            title: row.title.clone(),
+            created_at: row.created_at,
+            generation: row.lifecycle_generation,
+            project: row.project_path.clone(),
+            conversation: row.conversation_state(),
+        }
+    }
+}
+
+impl ImportLaunchIdentity {
+    fn check(&self, row: &Instance, generation: u64) -> Result<(), LifecycleTargetError> {
+        if row.created_at != self.created_at
+            || row.lifecycle_generation != generation
+            || row.title != self.title
+            || row.project_path != self.project
+            || row.is_structured()
+            || !self.conversation.matches(row)
+        {
+            return Err(LifecycleTargetError::TerminalTargetStale);
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn start_imported_session(
+    state: Arc<AppState>,
+    id: String,
+    profile: String,
+    target: ImportLaunchIdentity,
+    size: Option<crate::daemon::TerminalSize>,
+) -> axum::response::Response {
+    Box::pin(prepare_agent_session_inner(
+        state,
+        id,
+        Ok(Some(Json(crate::daemon::StartSessionBody {
+            size,
+            ..Default::default()
+        }))),
+        Some(GuardedStart {
+            profile,
+            local_owner: false,
+            import: Some(Arc::new(target)),
+        }),
+        AgentPreparation::Start,
+        None,
+        None,
+        RestartOrigin::Explicit,
+        None,
+        None,
+    ))
+    .await
 }
 
 fn managed_resume_refusal(cause: crate::session::ManagedResumeCause) -> axum::response::Response {
@@ -4538,9 +4604,10 @@ async fn prepare_agent_session_inner(
         .and_then(|body| body.expected_terminal_profile.as_ref());
     let report_restart = guarded_restart.is_some();
     let batch_generation = expected_generation.filter(|_| report_restart);
-    let expected_terminal_profile = guarded_start
-        .map(|start| start.profile)
-        .or_else(|| guarded_restart.cloned());
+    let (start_profile, imported) = guarded_start
+        .map(|start| (Some(start.profile), start.import))
+        .unwrap_or_default();
+    let expected_terminal_profile = start_profile.or_else(|| guarded_restart.cloned());
     if let Some(body) = restart
         .as_deref()
         .filter(|_| matches!(restart_origin, RestartOrigin::Explicit))
@@ -4815,6 +4882,7 @@ async fn prepare_agent_session_inner(
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
     let worker_send = send_admission.clone();
+    let worker_import = imported.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore;
         // A dropped request must not release ownership during a shell move.
@@ -5088,6 +5156,9 @@ async fn prepare_agent_session_inner(
                         expected_terminal_profile.as_deref(),
                     )?;
                 }
+                if let Some(target) = &worker_import {
+                    target.check(&snapshot, target.generation)?;
+                }
                 let observed = if !snapshot.is_structured()
                     && !worker_state.cityhall_mode
                     && snapshot.ensure_startable().is_ok()
@@ -5148,6 +5219,9 @@ async fn prepare_agent_session_inner(
                             expected_terminal_profile.as_deref(),
                         )?;
                         check_preparation_observation(&current, &snapshot)?;
+                        if let Some(target) = &worker_import {
+                            target.check(&current, target.generation)?;
+                        }
                         anyhow::ensure!(
                             !current.is_structured(),
                             crate::session::LifecycleReservationError::Superseded
@@ -5200,6 +5274,9 @@ async fn prepare_agent_session_inner(
                 }
                 check_agent_preparation_row(row, now)?;
                 check_terminal_launch_target(row, &profile, expected_terminal_profile.as_deref())?;
+                if let Some(target) = &worker_import {
+                    target.check(row, target.generation)?;
+                }
                 if preparation == AgentPreparation::Start {
                     anyhow::ensure!(
                         row.is_structured() == instance.is_structured(),
@@ -5429,6 +5506,12 @@ async fn prepare_agent_session_inner(
                 } else if report_start {
                     started.finish_reserved_terminal_start(
                         &native, size, options, reservation, hooks, &mut prior_session_id,
+                        |row| {
+                            if let Some(target) = &imported {
+                                target.check(row, generation)?;
+                            }
+                            Ok(())
+                        },
                     ).map(|outcome| (outcome, None))
                 } else {
                     started.finish_reserved_launch(&native, size, options, reservation, hooks)
