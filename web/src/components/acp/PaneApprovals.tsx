@@ -7,7 +7,7 @@
 // No "Always" here: the row says an approval is pending, not whether the agent
 // offered to remember this one.
 
-import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { AlertTriangle, Check, Shield, X } from "lucide-react";
 import type { ApprovalDecision } from "../../lib/acpTypes";
 import { PaneApprovalError, resolvePaneApproval } from "../../lib/paneApproval";
@@ -47,6 +47,7 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
   const cards = useRef(new Map<string, HTMLDivElement>());
   /** The card that last held focus, so its removal can pick the next one. */
   const focused = useRef<string | null>(null);
+  const idPrefix = useId();
 
   // A choice's options are answers, not allow and deny, and the endpoint answers with
   // the plugin's keys alone, so this card draws none of them.
@@ -108,8 +109,11 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
 
   return (
     <div ref={container} data-testid="pane-approvals" className="mt-3 flex flex-col gap-2">
-      {pending.map((approval) => {
+      {pending.map((approval, index) => {
         const retry = retryChoice(approval);
+        const titleId = `${idPrefix}-${index}-title`;
+        const targetId = `${idPrefix}-${index}-target`;
+        const describedBy = approval.target ? `${titleId} ${targetId}` : titleId;
         return (
           <div
             key={approval.nonce}
@@ -130,10 +134,14 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
                 <Shield className="h-4 w-4 shrink-0 text-text-muted" aria-hidden="true" />
               )}
               {/* The plugin's title is the whole prompt, so it wraps rather than truncates. */}
-              <span className="min-w-0 break-words font-medium text-text-primary">
+              <span id={titleId} className="min-w-0 break-words font-medium text-text-primary">
                 {approval.tool_name || "Approval needed"}
               </span>
-              {approval.target ? <span className="min-w-0 break-words text-text-muted">{approval.target}</span> : null}
+              {approval.target ? (
+                <span id={targetId} className="min-w-0 break-words text-text-muted">
+                  {approval.target}
+                </span>
+              ) : null}
             </div>
             <div className="flex flex-wrap items-center gap-2 px-3 py-2">
               {retry ? (
@@ -141,6 +149,7 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
                   type="button"
                   disabled={readOnly}
                   aria-disabled={blocked || undefined}
+                  aria-describedby={describedBy}
                   onClick={() => void answer(approval.nonce, retry)}
                   onKeyDown={ignoreRepeat}
                   className={retry === "Deny" ? PROMPT_REFUSE : PROMPT_PRIMARY}
@@ -158,6 +167,7 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
                     type="button"
                     disabled={readOnly}
                     aria-disabled={blocked || undefined}
+                    aria-describedby={describedBy}
                     onClick={() => void answer(approval.nonce, "Allow")}
                     onKeyDown={ignoreRepeat}
                     className={PROMPT_PRIMARY}
@@ -168,6 +178,7 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
                     type="button"
                     disabled={readOnly}
                     aria-disabled={blocked || undefined}
+                    aria-describedby={describedBy}
                     onClick={() => void answer(approval.nonce, "Deny")}
                     onKeyDown={ignoreRepeat}
                     className={PROMPT_REFUSE}
