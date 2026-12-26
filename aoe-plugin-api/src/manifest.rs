@@ -2088,6 +2088,19 @@ fn validate_agent_store(
             "agent_integrations[{i}].store.pin_per_conversation must be true; the host has no unpinned store route"
         ),
     );
+    check(
+        store.transcript.is_none()
+            || store.transcript_layout().is_some_and(|layout| {
+                declaration_rel_path_ok(layout.directory)
+                    && !layout.directory.contains(['{', '}'])
+                    && layout.suffix.starts_with('.')
+                    && layout.suffix.len() <= 32
+                    && !layout
+                        .suffix
+                        .contains(|c: char| c.is_control() || matches!(c, '/' | '{' | '}'))
+            }),
+        format!("agent_integrations[{i}].store.transcript must be <dir>/{{cwd}}/{{id}}<suffix>"),
+    );
 }
 
 /// Sandbox mounts name plain relative paths and host-owned seeds, so a plugin
@@ -3055,6 +3068,14 @@ impl PluginManifest {
                 self.api_version >= 68 || integration.store.is_none(),
                 format!("agent_integrations[{i}].store requires api_version >= 68"),
             );
+            check(
+                self.api_version >= 75
+                    || integration
+                        .store
+                        .as_ref()
+                        .is_none_or(|store| store.transcript.is_none()),
+                format!("agent_integrations[{i}].store.transcript requires api_version >= 75"),
+            );
             if let Some(profile) = &integration.profile {
                 check(
                     integration.command.is_some(),
@@ -3135,6 +3156,12 @@ impl PluginManifest {
                             .is_none_or(|adapter| adapter.agent_cli.is_none()),
                     format!(
                         "agent_integrations[{i}].acp.adapter.agent_cli requires api_version >= 75"
+                    ),
+                );
+                check(
+                    self.api_version >= 75 || acp.transcript_shared_with_cli.is_none(),
+                    format!(
+                        "agent_integrations[{i}].acp.transcript_shared_with_cli requires api_version >= 75"
                     ),
                 );
                 check(

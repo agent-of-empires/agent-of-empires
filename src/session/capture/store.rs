@@ -126,6 +126,7 @@ mod tests {
             default_dir: ".example".into(),
             export_default: false,
             pin_per_conversation: true,
+            transcript: None,
         };
         let home = tempfile::tempdir().unwrap();
         let home = home.path();

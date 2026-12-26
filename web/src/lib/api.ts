@@ -1183,6 +1183,7 @@ export interface PluginAcpDeclaration {
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
   profile?: { modes?: { id: string; approval_class: string }[]; initial_mode?: string };
   failure_policy: "neutral_boot" | "refuse";
+  transcript_shared_with_cli?: boolean;
 }
 
 export interface PluginAgentPaneRule {
