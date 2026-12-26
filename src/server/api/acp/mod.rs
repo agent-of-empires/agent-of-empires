@@ -176,6 +176,9 @@ fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
         SupervisorError::RestartInProgress(_) => {
             (StatusCode::CONFLICT, format!("restart_in_progress: {err}"))
         }
+        SupervisorError::SwitchInProgress(_) => {
+            (StatusCode::CONFLICT, format!("switch_in_progress: {err}"))
+        }
         SupervisorError::Superseded(_) | SupervisorError::StopSuperseded(_) => {
             (StatusCode::CONFLICT, err.to_string())
         }

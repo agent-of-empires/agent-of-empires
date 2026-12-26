@@ -1935,6 +1935,7 @@ impl RetryStartingGuard {
             | E::AgentNotAllowed(_)
             | E::AlreadyRunning(_)
             | E::RestartInProgress(_)
+            | E::SwitchInProgress(_)
             | E::CapacityFull { .. }
             | E::SpawnCancelled(_)
             | E::PurgeInProgress(_)

@@ -188,6 +188,8 @@ pub enum SupervisorError {
     AlreadyRunning(String),
     #[error("session {0:?} has a restart in progress")]
     RestartInProgress(String),
+    #[error("session {0:?} has a switch in progress")]
+    SwitchInProgress(String),
     #[error("structured view worker capacity full ({current}/{limit}); raise [acp] max_concurrent_workers or delete an existing structured view session")]
     CapacityFull { current: usize, limit: u32 },
     /// A concurrent shutdown cancelled the resume; callers treat it as a soft success.
@@ -1059,9 +1061,29 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         session_id: &str,
     ) -> Result<SwitchRequestGuard, SupervisorError> {
+        self.claim_switch(session_id, false)
+    }
+
+    /// An agent switch also refuses a session with another switch in progress:
+    /// it would read the row between that switch's save and its restore.
+    pub fn begin_agent_switch_request(
+        &self,
+        session_id: &str,
+    ) -> Result<SwitchRequestGuard, SupervisorError> {
+        self.claim_switch(session_id, true)
+    }
+
+    fn claim_switch(
+        &self,
+        session_id: &str,
+        exclusive: bool,
+    ) -> Result<SwitchRequestGuard, SupervisorError> {
         let mut requests = lock_recover(&self.spawn_requests);
         if lock_recover(&self.restart_requests).contains_key(session_id) {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
+        }
+        if exclusive && requests.switches.contains_key(session_id) {
+            return Err(SupervisorError::SwitchInProgress(session_id.to_string()));
         }
         *requests.switches.entry(session_id.to_string()).or_default() += 1;
         Ok(SwitchRequestGuard {

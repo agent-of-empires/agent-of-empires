@@ -1462,7 +1462,7 @@ async fn switch_acp_agent_inner(
     if target.is_empty() {
         return (StatusCode::BAD_REQUEST, "target is required").into_response();
     }
-    let _switch_request = match state.acp_supervisor.begin_switch_request(&id) {
+    let _switch_request = match state.acp_supervisor.begin_agent_switch_request(&id) {
         Ok(request) => request,
         Err(error) => return supervisor_error_response("agent switch failed", &error),
     };
@@ -3831,6 +3831,19 @@ mod tests {
 
             assert_eq!(stored_pick(), expected, "replaced: {replaced}");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_switch_is_refused_while_another_switch_is_in_progress() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (_project, state, id) =
+            switch_fixture(crate::server::test_support::succeeding_launcher()).await;
+        let _other = state.acp_supervisor.begin_switch_request(&id).unwrap();
+        let resp = switch_to_codex(state, id).await;
+
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
     }
 
     /// The stored write fails on a valid row: the caller gets the 500, no target
