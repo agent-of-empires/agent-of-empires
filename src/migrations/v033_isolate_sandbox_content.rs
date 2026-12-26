@@ -1594,6 +1594,22 @@ fn stage_parts(
             )?),
         });
     }
+    for (part, seeds) in receipt.roots.iter().zip(&seeds) {
+        let Some(seeds) = seeds else { continue };
+        // An owned store keeps its documents here, then takes the host's when
+        // the launch refreshes it.
+        for owned in [false, true] {
+            container_config::check_configured_resources(
+                seeds,
+                &part.root.roles,
+                &part.root.host,
+                (&part.root.path, owned),
+                home,
+                &config.session,
+                workspace,
+            )?;
+        }
+    }
     for (part, seeds) in receipt.roots.iter_mut().zip(&seeds) {
         if let Some(published) = &part.published {
             let certificate = owned_root(app, &receipt.instance, &part.root.path)?.context(

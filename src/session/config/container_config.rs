@@ -1764,7 +1764,7 @@ fn seed_content_roles(
                     home,
                     workspace,
                     &boundary,
-                    seeds,
+                    seed::ResourcePass::Write(seeds),
                 )?;
                 if stopped {
                     seed::carry_sandbox_state(
@@ -1822,6 +1822,92 @@ fn seed_content_roles(
     }
     output.sync()?;
     Ok(carried)
+}
+
+/// Refuse a resource named by the configuration of `roles` that another role
+/// of the root seeds differently, before `store` is written. An `owned` store
+/// keeps every document it has.
+pub(crate) fn check_configured_resources(
+    seeds: &SeedRows,
+    roles: &[String],
+    host: &Path,
+    (store, owned): (&Path, bool),
+    home: &Path,
+    session: &super::SessionConfig,
+    workspace: &Path,
+) -> Result<()> {
+    if !seeds.shared() || !host.exists() {
+        return Ok(());
+    }
+    // Stands in for a store not created yet, and keeps the boundary's stage
+    // out of the config root.
+    let scratch = tempfile::tempdir()?;
+    let empty = scratch.path().join("store");
+    std::fs::create_dir(&empty)?;
+    let store = if store.is_dir() { store } else { &empty };
+    let rows = seeds.rows().iter();
+    for mount in rows.filter(|row| roles.contains(&row.container_suffix)) {
+        let keep = if owned {
+            &mount.copy_files
+        } else {
+            &mount.preserve_files
+        };
+        seed::retry_source_change(|| {
+            let boundary = NativeStateBoundary::new(host, mount, home, session, &empty)?;
+            let pass = seed::ResourcePass::Check { seeds, keep };
+            seed::seed_configured_resources(mount, host, store, home, workspace, &boundary, pass)
+        })?;
+    }
+    Ok(())
+}
+
+/// The checked rows of the root `mount` refreshes from `host`.
+fn check_mount(
+    mount: &AgentConfigMount,
+    host: &Path,
+    store: &Path,
+    home: &Path,
+    session: &super::SessionConfig,
+    workspace: &Path,
+) -> Result<SeedRows> {
+    let seeds = SeedRows::for_mount(mount, host, store, home, session)?;
+    let roles = std::slice::from_ref(&mount.container_suffix);
+    check_configured_resources(
+        &seeds,
+        roles,
+        host,
+        (store, false),
+        home,
+        session,
+        workspace,
+    )?;
+    Ok(seeds)
+}
+
+/// Refuse a launch whose agent disagrees with another on any root it mounts,
+/// before the first of them is written.
+pub(crate) fn check_sandbox_seeds(
+    selection: ContainerAgentSelection<'_>,
+    session: &super::SessionConfig,
+    instance_id: &str,
+    workspace: &Path,
+) -> Result<()> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(());
+    };
+    let Some(agent) = resolve_active_agent(selection.tool, selection.command, session) else {
+        return Ok(());
+    };
+    let declared = session.agent_config_dir_for(selection.tool, &home);
+    let rows = selection.declaration(session).rows();
+    for mount in rows.iter().filter(|row| row.tool_name == agent.name) {
+        let host = declared
+            .clone()
+            .unwrap_or_else(|| home.join(&mount.host_rel));
+        let store = host.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
+        check_mount(mount, &host, &store, &home, session, workspace)?;
+    }
+    Ok(())
 }
 
 /// The host config mount root and the paths it seeds for `tool`, when the tool
@@ -1949,7 +2035,14 @@ fn seed_sandbox_dir_from(
     session_config: &super::SessionConfig,
     workspace: &Path,
 ) -> Result<PathBuf> {
-    let seeds = SeedRows::for_mount(mount, &host_dir, &sandbox_dir, home, session_config)?;
+    let seeds = check_mount(
+        mount,
+        &host_dir,
+        &sandbox_dir,
+        home,
+        session_config,
+        workspace,
+    )?;
     let mount = seeds
         .rows()
         .iter()
@@ -2022,7 +2115,7 @@ fn seed_sandbox_dir_from(
                 home,
                 workspace,
                 &boundary,
-                Some(&seeds),
+                seed::ResourcePass::Write(Some(&seeds)),
             )?;
             boundary.validate_source()?;
             Ok(())
@@ -2722,6 +2815,13 @@ pub(crate) fn refresh_agent_configs_with<'a>(
     let Some(agent) = resolve_active_agent(tool, command, &profile_config.session) else {
         return;
     };
+    if let Err(error) =
+        check_sandbox_seeds(selection, &profile_config.session, instance_id, workspace)
+    {
+        tracing::warn!(target: "session.profile",
+            "Failed to refresh isolated {} config for {}: {}", agent.name, instance_id, error);
+        return;
+    }
     let declared = profile_config.session.agent_config_dir_for(tool, &home);
     let fold = fold.under(profile_config.sandbox.shared_credential);
     let mounts = selection.declaration(&profile_config.session).rows();
@@ -4060,6 +4160,12 @@ pub(crate) fn build_container_config(
         profile_session_config,
         &home,
         instance_id,
+    )?;
+    check_sandbox_seeds(
+        agent_selection,
+        profile_session_config,
+        instance_id,
+        Path::new(&workspace_path),
     )?;
     let _content_admission = crate::migrations::v033_isolate_sandbox_content::ensure_fresh_content(
         &crate::session::get_app_dir()?,

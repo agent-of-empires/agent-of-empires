@@ -79,11 +79,12 @@ struct Difference {
     theirs: String,
 }
 
-/// The paths one row seeds. Keys fold case, as a case-insensitive filesystem
-/// does, so no spelling reaches another role's credential.
+/// The paths one row seeds. `paths` fold case, as a case-insensitive filesystem
+/// does, so no spelling reaches another role's credential. `rewrites` keep
+/// theirs, because the copy rewrites only a file spelled as declared.
 struct Claims {
     paths: BTreeMap<PathBuf, (String, SeedKind)>,
-    rewrites: BTreeMap<PathBuf, (String, BTreeSet<String>)>,
+    rewrites: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
 fn fold(name: &str) -> PathBuf {
@@ -129,7 +130,7 @@ impl Claims {
             .flat_map(|rewrite| {
                 rewrite.files.iter().map(|name| {
                     let keys = rewrite.keys.iter().cloned().collect();
-                    (fold(name), (name.clone(), keys))
+                    (PathBuf::from(name), keys)
                 })
             })
             .collect();
@@ -148,6 +149,12 @@ impl Claims {
         self.paths.contains_key(path) || self.directory_over(path).is_some()
     }
 
+    fn rewrites_within(&self, path: &Path) -> bool {
+        self.rewrites
+            .keys()
+            .any(|file| fold(&file.to_string_lossy()).starts_with(path))
+    }
+
     fn difference(&self, other: &Self) -> Option<Difference> {
         self.one_way(other).or_else(|| {
             let found = other.one_way(self)?;
@@ -162,7 +169,16 @@ impl Claims {
     fn one_way(&self, other: &Self) -> Option<Difference> {
         for (path, (name, kind)) in &self.paths {
             let theirs = match other.paths.get(path) {
-                Some((_, theirs)) if kind.agrees(*theirs) => continue,
+                Some((spelled, theirs)) if kind.agrees(*theirs) => {
+                    // One file to a case-insensitive filesystem, yet a rewrite
+                    // applies under one of the two spellings only.
+                    if Path::new(spelled) == Path::new(name)
+                        || !(self.rewrites_within(path) || other.rewrites_within(path))
+                    {
+                        continue;
+                    }
+                    format!("spells it {spelled}")
+                }
                 Some((_, theirs)) => theirs.to_string(),
                 None => match other.directory_over(path) {
                     Some(directory) => format!("seeds the whole {directory} directory once"),
@@ -175,14 +191,15 @@ impl Claims {
                 theirs,
             });
         }
-        self.rewrites.iter().find_map(|(path, (name, keys))| {
+        self.rewrites.iter().find_map(|(path, keys)| {
             let theirs = match other.rewrites.get(path) {
-                Some((_, theirs)) if theirs == keys => return None,
+                Some(theirs) if theirs == keys => return None,
                 Some(_) => "rewrites home paths under other keys",
                 None => "copies it without that rewrite",
             };
-            other.covers(path).then(|| Difference {
-                path: name.clone(),
+            let name = path.to_string_lossy();
+            other.covers(&fold(&name)).then(|| Difference {
+                path: name.into_owned(),
                 mine: "rewrites home paths in it".into(),
                 theirs: theirs.into(),
             })
@@ -276,6 +293,11 @@ impl SeedRows {
         Ok(Self { host, rows })
     }
 
+    /// Whether another role seeds this root too, so a resource can conflict.
+    pub(super) fn shared(&self) -> bool {
+        self.rows.len() > 1
+    }
+
     pub(super) fn rows(&self) -> &[AgentConfigMount] {
         &self.rows
     }
@@ -336,8 +358,8 @@ mod tests {
     use super::*;
     use crate::migrations::v033_isolate_sandbox_content::ensure_fresh_content;
     use crate::session::config::container_config::{
-        refresh_agent_configs_for_instance, sandbox_content_roots, ContainerAgentSelection,
-        CredentialFold,
+        check_sandbox_seeds, refresh_agent_configs_for_instance, sandbox_content_roots,
+        ContainerAgentSelection, CredentialFold,
     };
 
     const NO_REWRITE: &str = "rewrite_home_paths = { files = [], keys = [] }\n";
@@ -526,5 +548,69 @@ mod tests {
         take_over("claude", ".claude", &preserved);
         refresh("v3");
         assert_eq!(read("settings.json"), "v2");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_rewrite_spelled_another_way_is_refused() {
+        for (directory, file) in [
+            ("plugins", "plugins/Known.json"),
+            ("Plugins", "plugins/known.json"),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let lists = |directory: &str, file: &str| {
+                format!(
+                    "copy_dirs = [\"{directory}\"]\n\
+                     rewrite_home_paths = {{ files = [\"{file}\"], keys = [\"p\"] }}\n"
+                )
+            };
+            take_over("claude", ".claude", &lists(directory, file));
+            let known = "plugins/known.json";
+            take_over(
+                "antigravity",
+                ".gemini/antigravity-cli",
+                &lists("plugins", known),
+            );
+            let (_, config) = share(&home, "antigravity", &[(known, "{}")]);
+            let error = launch(&home, "antigravity", &config).expect_err(file);
+            assert!(error.is::<SeedConflict>(), "{error:#}");
+        }
+    }
+
+    /// The conflict is two imports deep and only in the host's new files.
+    #[test]
+    #[serial_test::serial]
+    fn a_discovered_conflict_leaves_a_certified_store_untouched() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let lists = "copy_files = [\"settings.json\", \"CLAUDE.md\"]\n\
+             follow_imports_in = [\"CLAUDE.md\"]\n";
+        take_over("claude", ".claude", &format!("{lists}{NO_REWRITE}"));
+        let files = [("settings.json", "v1"), ("CLAUDE.md", "v1")];
+        let (host, config) = share(&home, "antigravity", &files);
+        let store = launch(&home, "claude", &config).unwrap();
+        std::fs::write(store.join("settings.json"), "local").unwrap();
+        for (name, content) in [
+            ("settings.json", "v2"),
+            ("CLAUDE.md", "@notes.md"),
+            ("notes.md", "@antigravity-oauth-token"),
+            ("antigravity-oauth-token", "secret"),
+        ] {
+            std::fs::write(host.join(name), content).unwrap();
+        }
+        let id = store.file_name().unwrap().to_str().unwrap();
+        let selection = ContainerAgentSelection::new("claude", None);
+        let error = check_sandbox_seeds(selection, &config.session, id, &home).unwrap_err();
+        assert!(error.is::<SeedConflict>(), "{error:#}");
+        let fold = CredentialFold::SeedOnly;
+        refresh_agent_configs_for_instance(&config, id, "claude", None, fold, false);
+        let read = |name: &str| std::fs::read_to_string(store.join(name)).unwrap();
+        assert_eq!([read("settings.json"), read("CLAUDE.md")], ["local", "v1"]);
+        assert!(!store.join("notes.md").exists());
     }
 }

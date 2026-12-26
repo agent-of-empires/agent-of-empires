@@ -642,6 +642,13 @@ impl Instance {
         } = plan;
         let selection = container_config::ContainerAgentSelection::for_launch(&declaration);
         let command = selection.command.unwrap_or_default();
+        // Before admission, which may already add an agent's files to the store.
+        container_config::check_sandbox_seeds(
+            selection,
+            &profile_config.session,
+            &self.id,
+            Path::new(&self.container_workdir()),
+        )?;
         // Fence native content around runtime effects, not reentrant hooks.
         let mut content_admission = Some(
             crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(

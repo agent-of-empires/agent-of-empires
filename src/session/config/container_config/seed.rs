@@ -1657,7 +1657,7 @@ pub(super) fn seed_configured_resources(
     home: &Path,
     workspace: &Path,
     boundary: &NativeStateBoundary,
-    seeds: Option<&SeedRows>,
+    pass: ResourcePass<'_>,
 ) -> Result<()> {
     let discovery_links = boundary.stopped_original.is_none();
     let destination = AnchoredDir::open(destination)?;
@@ -1669,12 +1669,12 @@ pub(super) fn seed_configured_resources(
         home,
         boundary,
         rewrite: rewrite.as_ref(),
-        seeds,
+        pass,
     };
     match mount.tool_name {
         "pi" => {
             if let Some(settings) =
-                read_document(&destination, Path::new("agent/settings.json"), false)?
+                resources.read_document(Path::new("agent/settings.json"), false)?
             {
                 let base = home.join(&mount.container_suffix).join("agent");
                 for kind in ["extensions", "skills", "prompts", "themes"] {
@@ -1724,11 +1724,11 @@ pub(super) fn seed_configured_resources(
             }
         }
         "omp" => {
-            let mut settings =
-                read_document(&destination, Path::new("agent/settings.json"), false)?
-                    .unwrap_or_else(|| serde_json::json!({}));
+            let mut settings = resources
+                .read_document(Path::new("agent/settings.json"), false)?
+                .unwrap_or_else(|| serde_json::json!({}));
             for name in ["agent/config.yml", "agent/config.yaml"] {
-                if let Some(overrides) = read_document(&destination, Path::new(name), true)? {
+                if let Some(overrides) = resources.read_document(Path::new(name), true)? {
                     crate::session::config::settings_schema::merge_json(&mut settings, &overrides);
                     break;
                 }
@@ -1754,7 +1754,7 @@ pub(super) fn seed_configured_resources(
             // These are native instruction fields, not a walk over every
             // path-looking string in advisor configuration.
             for name in ["agent/WATCHDOG.yml", "agent/WATCHDOG.yaml"] {
-                if let Some(config) = read_document(&destination, Path::new(name), true)? {
+                if let Some(config) = resources.read_document(Path::new(name), true)? {
                     if let Some(instructions) = config
                         .get("instructions")
                         .and_then(serde_json::Value::as_str)
@@ -1795,8 +1795,7 @@ pub(super) fn seed_configured_resources(
             }
         }
         "gemini" | "qwen" => {
-            if let Some(settings) = read_document(&destination, Path::new("settings.json"), false)?
-            {
+            if let Some(settings) = resources.read_document(Path::new("settings.json"), false)? {
                 if let Some(names) = settings.pointer("/context/fileName") {
                     let base = home.join(&mount.container_suffix);
                     for name in names.as_str().into_iter().chain(
@@ -1813,7 +1812,7 @@ pub(super) fn seed_configured_resources(
                 }
             }
         }
-        "hermes" => {
+        "hermes" if !matches!(pass, ResourcePass::Check { .. }) => {
             // Native Hermes configuration lives beside conversation state, so
             // only the declared projections and authored collections cross.
             if let Some(scope) = boundary.hermes.source {
@@ -1854,42 +1853,6 @@ pub(super) fn seed_configured_resources(
 /// size is not trusted: a document past this bound is skipped, not read.
 const MAX_STORE_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 
-fn read_document(
-    root: &AnchoredDir,
-    relative: &Path,
-    yaml: bool,
-) -> Result<Option<serde_json::Value>> {
-    let Some(bytes) = root.read_regular(relative, MAX_STORE_DOCUMENT_BYTES)? else {
-        return Ok(None);
-    };
-    let Ok(text) = String::from_utf8(bytes) else {
-        // Arbitrary bytes in a store document are a skip, like malformed
-        // configuration, never a reason to refuse the launch.
-        tracing::warn!(target: "session.profile", path = %root.path().join(relative).display(),
-            "Cannot enumerate resources from an undecodable native configuration");
-        return Ok(None);
-    };
-    let text = text.trim_start_matches('\u{feff}');
-    let parsed = if yaml {
-        let mut options = crate::yaml::options();
-        options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::LastWins;
-        serde_saphyr::from_str_with_options::<serde_json::Value>(text, options)
-            .map_err(anyhow::Error::from)
-    } else {
-        serde_json::from_str(text).map_err(anyhow::Error::from)
-    };
-    match parsed {
-        Ok(value) => Ok(Some(value)),
-        Err(error) => {
-            // Preserve the native file unchanged; malformed configuration is
-            // not permission to guess additional source resources.
-            tracing::warn!(target: "session.profile", path = %root.path().join(relative).display(), %error,
-                "Cannot enumerate resources from malformed native configuration");
-            Ok(None)
-        }
-    }
-}
-
 struct ResourceSeed<'a> {
     mount: &'a AgentConfigMount,
     source: &'a Path,
@@ -1897,11 +1860,95 @@ struct ResourceSeed<'a> {
     home: &'a Path,
     boundary: &'a NativeStateBoundary,
     rewrite: Option<&'a HomeRewrite<'a>>,
-    /// The root's checked rows; `None` carries a stopped original.
-    seeds: Option<&'a SeedRows>,
+    pass: ResourcePass<'a>,
+}
+
+/// What a walk of the resources a configuration names does with each.
+#[derive(Clone, Copy)]
+pub(super) enum ResourcePass<'a> {
+    /// Refuse a conflict, writing nothing. Every copied document is read as the
+    /// seeding would leave it: `keep` names those a store's own copy survives.
+    Check {
+        seeds: &'a SeedRows,
+        keep: &'a [String],
+    },
+    /// Seed them; `None` carries a stopped original.
+    Write(Option<&'a SeedRows>),
 }
 
 impl ResourceSeed<'_> {
+    /// A document as the store holds it, or will once seeded.
+    fn document(&self, relative: &Path) -> Result<Option<Vec<u8>>> {
+        let stored = || {
+            self.destination
+                .read_regular(relative, MAX_STORE_DOCUMENT_BYTES)
+        };
+        let ResourcePass::Check { keep, .. } = self.pass else {
+            return stored();
+        };
+        let named = |list: &[String]| list.iter().any(|name| Path::new(name) == relative);
+        let has_parent = relative
+            .parent()
+            .is_none_or(|parent| self.destination.path().join(parent).is_dir());
+        let stored = if has_parent { stored()? } else { None };
+        if stored.is_some() && (named(keep) || !named(&self.mount.copy_files)) {
+            return Ok(stored);
+        }
+        Ok(self.host_document(relative)?.or(stored))
+    }
+
+    fn host_document(&self, relative: &Path) -> Result<Option<Vec<u8>>> {
+        let access = ReadAccess::default();
+        let input = self.source.join(relative);
+        let Some(canonical) = canonical_source(&input, self.boundary, false, access)? else {
+            return Ok(None);
+        };
+        let Some(mut file) = open_canonical_file(&canonical, access)? else {
+            return Ok(None);
+        };
+        if let Some(home) = self.rewrite {
+            if let Some(bytes) = (Rewrite { home, relative }).bytes(relative, &mut file)? {
+                return Ok(Some(bytes));
+            }
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_STORE_DOCUMENT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok((bytes.len() <= MAX_STORE_DOCUMENT_BYTES).then_some(bytes))
+    }
+
+    fn read_document(&self, relative: &Path, yaml: bool) -> Result<Option<serde_json::Value>> {
+        let Some(bytes) = self.document(relative)? else {
+            return Ok(None);
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            // Arbitrary bytes in a store document are a skip, like malformed
+            // configuration, never a reason to refuse the launch.
+            tracing::warn!(target: "session.profile", path = %self.destination.path().join(relative).display(),
+                "Cannot enumerate resources from an undecodable native configuration");
+            return Ok(None);
+        };
+        let text = text.trim_start_matches('\u{feff}');
+        let parsed = if yaml {
+            let mut options = crate::yaml::options();
+            options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::LastWins;
+            serde_saphyr::from_str_with_options::<serde_json::Value>(text, options)
+                .map_err(anyhow::Error::from)
+        } else {
+            serde_json::from_str(text).map_err(anyhow::Error::from)
+        };
+        match parsed {
+            Ok(value) => Ok(Some(value)),
+            Err(error) => {
+                // Preserve the native file unchanged; malformed configuration is
+                // not permission to guess additional source resources.
+                tracing::warn!(target: "session.profile", path = %self.destination.path().join(relative).display(), %error,
+                    "Cannot enumerate resources from malformed native configuration");
+                Ok(None)
+            }
+        }
+    }
+
     fn resolve(&self, raw: &str, base: &Path) -> Option<PathBuf> {
         let resolved = if raw == "~" {
             self.home.to_path_buf()
@@ -1936,8 +1983,19 @@ impl ResourceSeed<'_> {
 
     fn seed(&self, relative: &Path, directory_allowed: bool) -> Result<()> {
         let input = self.source.join(relative);
-        if let Some(seeds) = self.seeds {
-            seeds.admit_resource(self.mount, relative, &input)?;
+        match self.pass {
+            ResourcePass::Check { seeds, .. } => {
+                return seeds.admit_resource(self.mount, relative, &input);
+            }
+            // Checked before the first write, so only a host edit since then
+            // conflicts here: leave it to the next start's refusal.
+            ResourcePass::Write(Some(seeds)) => {
+                if let Err(error) = seeds.admit_resource(self.mount, relative, &input) {
+                    tracing::warn!(target: "session.profile", %error, "Skipping a configured resource");
+                    return Ok(());
+                }
+            }
+            ResourcePass::Write(None) => {}
         }
         let parent = self
             .destination
@@ -1983,10 +2041,7 @@ impl ResourceSeed<'_> {
         if depth >= 5 || !visited.insert(relative.to_path_buf()) {
             return Ok(());
         }
-        let Some(bytes) = self
-            .destination
-            .read_regular(relative, MAX_STORE_DOCUMENT_BYTES)?
-        else {
+        let Some(bytes) = self.document(relative)? else {
             return Ok(());
         };
         let Ok(content) = String::from_utf8(bytes) else {
@@ -2349,7 +2404,16 @@ mod tests {
             keys: vec!["installPath".into()],
         });
         let boundary = NativeStateBoundary::for_fixture(&source, &store, &mount).unwrap();
-        seed_configured_resources(&mount, &source, &store, home, home, &boundary, None).unwrap();
+        seed_configured_resources(
+            &mount,
+            &source,
+            &store,
+            home,
+            home,
+            &boundary,
+            ResourcePass::Write(None),
+        )
+        .unwrap();
         let seeded: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(store.join("agent/ext.json")).unwrap())
                 .unwrap();
