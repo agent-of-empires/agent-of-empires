@@ -925,8 +925,11 @@ mod tests {
         assert!(!pending);
     }
 
-    #[test]
-    fn a_live_abandoned_renamed_claim_does_not_restore_the_displaced_link() {
+    /// Abandoned rename with a live `incoming` Session: `b` is held, `a` is
+    /// claimed by `incoming`, then `a` is renamed to `b` and the Starting
+    /// marker is dropped without settling `incoming`. The Session ids are per
+    /// test because the in-flight set is process-wide.
+    fn abandoned_rename_with_live_incoming(incoming: &str) -> Connection {
         let conn = store();
         publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
         let none = |_: &str| false;
@@ -944,7 +947,7 @@ mod tests {
         )
         .unwrap();
         settle_link(&conn, "p", "acme.github", "held").unwrap();
-        let starting = mark_starting("incoming");
+        let starting = mark_starting(incoming);
         assert_eq!(
             claim_link(
                 &conn,
@@ -952,7 +955,7 @@ mod tests {
                 "acme.github",
                 "a",
                 Start {
-                    session_id: "incoming",
+                    session_id: incoming,
                     via: StartedVia::Wizard,
                     auto_start: None,
                 },
@@ -968,18 +971,37 @@ mod tests {
         // incoming is still live: keep it as primary instead of restoring the
         // displaced destination over it.
         drop(starting);
-        let live = |id: &str| id == "incoming";
+        conn
+    }
+
+    #[test]
+    fn a_live_abandoned_renamed_claim_does_not_restore_the_displaced_link() {
+        let incoming = "live-incoming-links";
+        let conn = abandoned_rename_with_live_incoming(incoming);
+        let live = |id: &str| id == incoming;
         let rows = links(&conn, "p", &live).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
             (rows[0].item_id.as_str(), rows[0].session_id.as_str()),
-            ("b", "incoming")
+            ("b", incoming)
         );
         let pending: bool = conn
             .query_row("SELECT pending FROM suggestion_links", [], |r| r.get(0))
             .unwrap();
         assert!(!pending);
-        // auto_candidates must not restore either.
+        let displaced: Option<String> = conn
+            .query_row("SELECT displaced_holder FROM suggestion_links", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(displaced.is_none());
+    }
+
+    #[test]
+    fn auto_candidates_keeps_a_live_abandoned_incoming_primary() {
+        let incoming = "live-incoming-auto";
+        let conn = abandoned_rename_with_live_incoming(incoming);
+        let live = |id: &str| id == incoming;
         let p = provider();
         let candidates = auto_candidates(&conn, "p", &p, "assigned", &live)
             .unwrap()
@@ -988,5 +1010,15 @@ mod tests {
             .collect::<Vec<_>>();
         // b is linked to incoming, so not a candidate.
         assert!(!candidates.contains(&"b".to_string()));
+        let holder: String = conn
+            .query_row("SELECT holder FROM suggestion_links", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(holder, incoming);
+        let displaced: Option<String> = conn
+            .query_row("SELECT displaced_holder FROM suggestion_links", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(displaced.is_none());
     }
 }
