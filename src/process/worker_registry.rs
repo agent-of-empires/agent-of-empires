@@ -904,6 +904,10 @@ pub async fn terminate_record_and_wait(
     let blocking_guard = cleanup_guard.clone();
     let record = tokio::task::spawn_blocking(move || {
         let _guard = blocking_guard;
+        // A runner that died by itself (an OOM kill) leaves its scope running.
+        if !is_pid_alive(record.pid) && matches!(record.scope, ScopeOwnership::Owned { .. }) {
+            crate::process::systemd::retire_scope(&record.session_id, &record.scope)?;
+        }
         settle_runner_sync(&record, std::time::Duration::from_secs(2))?;
         cleanup_runtime(&record)?;
         Ok::<_, anyhow::Error>(record)
@@ -1649,6 +1653,28 @@ mod tests {
             );
         });
     }
+    #[tokio::test]
+    #[serial]
+    #[cfg(target_os = "linux")]
+    async fn terminating_a_dead_runner_stops_its_scope() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
+        let systemctl = root.path().join("systemctl");
+        std::fs::write(&systemctl, "#!/bin/sh\ncase $2 in\nstop) : > \"$0.stopped\" ;;\nshow) if [ -e \"$0.stopped\" ]; then printf 'LoadState=not-found\\nActiveState=inactive\\nControlGroup=\\n'; else printf 'LoadState=loaded\\nActiveState=active\\nControlGroup=/x\\n'; fi ;;\nesac\n").unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _env = crate::session::test_support::path_prepended(root.path());
+        let mut runner = std::process::Command::new("true").spawn().unwrap();
+        runner.wait().unwrap();
+        let mut record = new_record("dead", runner.id(), socket_path_for("dead").unwrap());
+        record.scope = ScopeOwnership::Owned {
+            unit: "aoe-session-dead-1.scope".into(),
+        };
+        save(&record).unwrap();
+        terminate_and_wait("dead").await.unwrap();
+        assert!(root.path().join("systemctl.stopped").exists());
+    }
+
     #[test]
     #[serial]
     #[cfg(unix)]
