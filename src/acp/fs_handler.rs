@@ -121,6 +121,11 @@ impl FsPolicy {
         }
     }
 
+    /// The first root, the Session's cwd.
+    pub(crate) fn cwd_root(&self) -> Option<Arc<AnchoredDir>> {
+        self.pinned.first()?.dir.clone()
+    }
+
     pub fn with_map(mut self, map: SandboxPathMap) -> Self {
         self.sandbox_map = Some(map);
         self

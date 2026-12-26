@@ -11,6 +11,7 @@ import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes"
 import { classifyMcp } from "../../lib/mcpClassify";
 import { pickToolPresentation } from "../../lib/toolPresentation";
 import { type AgentProfile, DEFAULT_AGENT_PROFILE } from "../../lib/agentProfile";
+import { mimeToKind } from "./composerInput";
 
 /** Synthetic part for a subagent Task with its child tool calls. */
 export const SUBAGENT_TASK_NAME = "_aoe_subagent_task";
@@ -119,11 +120,11 @@ export function activityToThreadMessages(
       continue;
     }
     if (row.kind === "user_prompt") {
-      // Images become image parts; other attachments become file parts.
+      // Images become image parts, also one that the agent got as a file; other attachments become file parts.
       // Attachments lead so the user bubble shows them above the message text.
       const parts = [
         ...(row.attachments ?? []).map((att) =>
-          att.kind === "image"
+          mimeToKind(att.mimeType) === "image"
             ? { type: "image" as const, image: att.url, filename: att.name }
             : {
                 type: "file" as const,

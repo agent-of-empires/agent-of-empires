@@ -4,6 +4,7 @@ pub mod account_pool;
 pub mod anchored_fs;
 pub mod artifacts;
 pub mod attach_project;
+pub(crate) mod attached_files;
 pub mod builder;
 pub mod capture;
 pub mod cityhall_bundle;

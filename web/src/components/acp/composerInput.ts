@@ -2,7 +2,7 @@
 
 import type { Unstable_TriggerItem } from "@assistant-ui/core";
 
-import type { PromptAttachmentKind, PromptCapabilities } from "../../lib/acpTypes";
+import type { PromptAttachmentKind } from "../../lib/acpTypes";
 import { replaceSlashCommand } from "./slashCompletion";
 
 interface KeyInfo {
@@ -161,29 +161,15 @@ export function insertRawTextAtCaret(ta: HTMLTextAreaElement, text: string, repl
   fitTextareaFallback(ta);
 }
 
-/** Client-side mirror of the server's per-prompt attachment cap. */
+/** Client-side mirrors of the server's caps, per prompt and per file. */
 export const MAX_ATTACHMENTS = 8;
+export const MAX_ATTACHMENT_MIB = 10;
 
+/** An image is one that an agent may take and every browser can show. */
 export function mimeToKind(mime: string): PromptAttachmentKind {
-  if (mime.startsWith("image/")) return "image";
+  if (/^image\/(png|jpeg|gif|webp)$/.test(mime)) return "image";
   if (mime.startsWith("audio/")) return "audio";
   return "resource";
-}
-
-export function kindSupported(kind: PromptAttachmentKind, caps: PromptCapabilities | null): boolean {
-  if (!caps) return false;
-  if (kind === "image") return caps.image;
-  if (kind === "audio") return caps.audio;
-  return caps.embeddedContext;
-}
-
-/** File picker `accept`, narrowed to the kinds the agent takes. */
-export function acceptForCaps(caps: PromptCapabilities | null): string {
-  const parts: string[] = [];
-  if (caps?.image) parts.push("image/*");
-  if (caps?.audio) parts.push("audio/*");
-  if (caps?.embeddedContext) parts.push(".txt,.md,.json,.pdf");
-  return parts.join(",");
 }
 
 /** Standard base64 of a File, without the `data:` prefix. */

@@ -11,8 +11,8 @@ pub(crate) const MAX_ATTACHMENTS: usize = 8;
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
-/// Accepted MIME types per kind. SVG is excluded (scriptable XML).
-fn mime_allowed(kind: PromptAttachmentKind, mime: &str) -> bool {
+/// MIME types per kind that the agent gets inline. SVG is excluded (scriptable XML).
+fn goes_inline(kind: PromptAttachmentKind, mime: &str) -> bool {
     match kind {
         PromptAttachmentKind::Image => {
             matches!(
@@ -28,7 +28,36 @@ fn mime_allowed(kind: PromptAttachmentKind, mime: &str) -> bool {
             mime,
             "text/plain" | "text/markdown" | "application/json" | "application/pdf"
         ),
+        PromptAttachmentKind::File => false,
     }
+}
+
+/// How the agent gets an upload: inline when it takes that, otherwise as a file in the worktree.
+fn delivered_as(
+    kind: PromptAttachmentKind,
+    mime: &str,
+    (image_ok, audio_ok, embedded_ok): (bool, bool, bool),
+) -> PromptAttachmentKind {
+    let agent_takes = match kind {
+        PromptAttachmentKind::Image => image_ok,
+        PromptAttachmentKind::Audio => audio_ok,
+        PromptAttachmentKind::Resource => embedded_ok,
+        PromptAttachmentKind::File => false,
+    };
+    if agent_takes && goes_inline(kind, mime) {
+        kind
+    } else {
+        PromptAttachmentKind::File
+    }
+}
+
+/// `mime` if a browser may render it under the dashboard's origin. Everything else is a download.
+pub(super) fn viewable_mime(mime: &str) -> Option<&str> {
+    use PromptAttachmentKind::{Audio, Image, Resource};
+    [Image, Audio, Resource]
+        .into_iter()
+        .any(|kind| goes_inline(kind, mime))
+        .then_some(mime)
 }
 
 /// The raster image MIME type the magic bytes identify.
@@ -77,9 +106,7 @@ pub(crate) fn validate_attachments(
         )));
     }
     // `None` means the handshake has not reported capabilities yet.
-    let Some((image_ok, audio_ok, embedded_ok)) =
-        state.acp_event_store.latest_prompt_capabilities(session_id)
-    else {
+    let Some(capabilities) = state.acp_event_store.latest_prompt_capabilities(session_id) else {
         return Err((
             StatusCode::CONFLICT,
             "agent capabilities not known yet; cannot accept attachments".to_string(),
@@ -89,23 +116,7 @@ pub(crate) fn validate_attachments(
     let mut blobs = Vec::with_capacity(uploads.len());
     let mut total = 0usize;
     for up in uploads {
-        let kind_ok = match up.kind {
-            PromptAttachmentKind::Image => image_ok,
-            PromptAttachmentKind::Audio => audio_ok,
-            PromptAttachmentKind::Resource => embedded_ok,
-        };
-        if !kind_ok {
-            return Err(bad_request(format!(
-                "the current agent does not accept {} attachments",
-                up.kind.as_str()
-            )));
-        }
-        if !mime_allowed(up.kind, &up.mime_type) {
-            return Err(bad_request(format!(
-                "unsupported attachment type: {}",
-                up.mime_type
-            )));
-        }
+        let kind = delivered_as(up.kind, &up.mime_type, capabilities);
         // Bail before decoding so a huge payload cannot force a large
         // allocation; +4 covers base64 padding.
         if up.data.len() > MAX_ATTACHMENT_BYTES / 3 * 4 + 4 {
@@ -120,7 +131,7 @@ pub(crate) fn validate_attachments(
         if bytes.len() > MAX_ATTACHMENT_BYTES {
             return Err(attachment_too_large());
         }
-        if up.kind == PromptAttachmentKind::Image {
+        if kind == PromptAttachmentKind::Image {
             let Some(sniffed_mime) = sniff_image_mime(&bytes) else {
                 return Err(bad_request("attachment bytes are not a supported image"));
             };
@@ -142,7 +153,7 @@ pub(crate) fn validate_attachments(
         }
         blobs.push(AttachmentBlob {
             id: uuid::Uuid::new_v4().to_string(),
-            kind: up.kind,
+            kind,
             mime_type: up.mime_type.clone(),
             name: up.name.clone(),
             data: bytes,
@@ -156,17 +167,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attachment_mime_gates_allow_listed_kinds_and_sniffed_images() {
-        assert!(mime_allowed(PromptAttachmentKind::Image, "image/png"));
-        assert!(mime_allowed(PromptAttachmentKind::Image, "image/webp"));
-        assert!(!mime_allowed(PromptAttachmentKind::Image, "image/svg+xml"));
-        assert!(!mime_allowed(PromptAttachmentKind::Image, "audio/mpeg"));
-        assert!(mime_allowed(PromptAttachmentKind::Audio, "audio/mpeg"));
-        assert!(mime_allowed(
-            PromptAttachmentKind::Resource,
-            "application/pdf"
-        ));
-        assert!(!mime_allowed(PromptAttachmentKind::Resource, "text/html"));
+    fn what_the_agent_cannot_take_inline_becomes_a_file() {
+        use PromptAttachmentKind::{Audio, File, Image, Resource};
+        let all = (true, true, true);
+        for (kind, mime, capabilities, expected) in [
+            (Image, "image/webp", all, Image),
+            (Image, "image/webp", (false, true, true), File),
+            (Image, "image/svg+xml", all, File),
+            (Audio, "audio/mpeg", all, Audio),
+            (Audio, "audio/mpeg", (true, false, true), File),
+            (Resource, "application/pdf", all, Resource),
+            (Resource, "application/pdf", (true, true, false), File),
+            (Resource, "application/zip", all, File),
+            (File, "image/webp", all, File),
+        ] {
+            assert_eq!(
+                delivered_as(kind, mime, capabilities),
+                expected,
+                "{kind:?} {mime} {capabilities:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_browser_never_renders_a_scriptable_type() {
+        assert_eq!(viewable_mime("application/pdf"), Some("application/pdf"));
+        assert_eq!(viewable_mime("text/html"), None);
+        assert_eq!(viewable_mime("image/svg+xml"), None);
+    }
+
+    #[test]
+    fn image_types_are_read_from_the_bytes() {
         let mut webp = b"RIFF".to_vec();
         webp.extend_from_slice(&[0, 0, 0, 0]);
         webp.extend_from_slice(b"WEBP");

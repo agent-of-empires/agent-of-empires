@@ -56,7 +56,6 @@ import type { SignInContext } from "./SignInPopover";
 import { SendLaterMenu } from "./ScheduledPrompts";
 import type { useScheduledPrompts } from "./useScheduledPrompts";
 import {
-  acceptForCaps,
   composerWrapperLayout,
   decideArrowRecall,
   decideBeforeInputAction,
@@ -152,12 +151,14 @@ const STOP_AND_SAVE = "Stop and save";
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
 
 export function Composer(props: Props) {
-  const { sessionId, turnActive, connected, promptCapabilities, queuedPrompts } = props;
+  const { sessionId, turnActive, connected, promptCapabilities, queuedPrompts, pendingAttachments } = props;
+  // The server refuses files until it knows what the agent takes inline.
+  const canAttach = !!promptCapabilities;
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { client, composerText, draftTextRef } = useComposerClient();
   const loadText = useLoadText(client, taRef);
-  const attachments = useAttachments(promptCapabilities, props.pendingAttachments, props.setPendingAttachments);
+  const attachments = useAttachments(pendingAttachments, props.setPendingAttachments);
   const { fileAdapter, slashAdapter } = useTriggerAdapters(sessionId, props.availableCommands);
   const skillIndex = useSkillIndex();
   const isMobile = useIsMobileInput();
@@ -222,7 +223,7 @@ export function Composer(props: Props) {
     !props.blockedReason &&
     !dictation.busy &&
     !offForClear &&
-    (composerText.trim().length > 0 || attachments.supported.length > 0);
+    (composerText.trim().length > 0 || pendingAttachments.length > 0);
   const canSend = canSubmitDraft && !scheduleSendBlocked;
   // Send's name says what it will do, and the field keeps the line as its description. A save of a recalled queued
   // message needs no line: the strip above the field says Enter saves.
@@ -282,7 +283,7 @@ export function Composer(props: Props) {
     if (!scheduled || scheduled.pending || props.blockedReason || offForClear || recall.recallRef.current) return false;
     const prior = getScheduleAttempt(sessionId);
     const text = client.getState().text;
-    if (!prior && (!text.trim() || props.pendingAttachments.length > 0)) return false;
+    if (!prior && (!text.trim() || pendingAttachments.length > 0)) return false;
     const attempt = prior ?? { id: newRandomId(), text, dueAt, sessionId };
     if (!prior && !saveScheduleAttempt(attempt)) return false;
     const lifetime = scheduleLifetime.current;
@@ -331,10 +332,10 @@ export function Composer(props: Props) {
 
   /** Try again goes with the text it belongs to; an empty box sends nothing, and leaving a queued message drops it. */
   const retireDictation = useCallback(() => {
-    if (!client.getState().text.trim() && attachments.supported.length === 0) return;
+    if (!client.getState().text.trim() && pendingAttachments.length === 0) return;
     dictation.sent();
     dictated.current = false;
-  }, [client, attachments.supported, dictation]);
+  }, [client, pendingAttachments, dictation]);
   const submitComposer = useCallback(() => {
     if (
       props.blockedReason ||
@@ -366,20 +367,20 @@ export function Composer(props: Props) {
     }
     if (clearing) {
       const text = client.getState().text;
-      const files = attachments.supported;
+      const files = pendingAttachments;
       if (text.trim() || files.length) pendingSend.current = { text, files, dictated: dictation.latest() };
       return;
     }
     pendingSend.current = null;
     retireDictation();
-    sendFromTextarea(taRef, client, props.enqueuePrompt, sessionId, attachments.supported, () =>
+    sendFromTextarea(taRef, client, props.enqueuePrompt, sessionId, pendingAttachments, () =>
       props.setPendingAttachments([]),
     );
   }, [
     client,
     props,
     sessionId,
-    attachments.supported,
+    pendingAttachments,
     queuedPrompts,
     recall,
     clearing,
@@ -409,8 +410,8 @@ export function Composer(props: Props) {
       // A recording made since then can still be tried again: the text is not complete.
       !dictation.unfinished(pending.dictated) &&
       pending.text === client.getState().text &&
-      pending.files.length === attachments.supported.length &&
-      pending.files.every((file, index) => file === attachments.supported[index])
+      pending.files.length === pendingAttachments.length &&
+      pending.files.every((file, index) => file === pendingAttachments[index])
     ) {
       submitComposer();
     }
@@ -502,7 +503,7 @@ export function Composer(props: Props) {
       recall.recall(recallAction);
       return;
     }
-    const attachmentOnly = composerText.trim().length === 0 && attachments.supported.length > 0;
+    const attachmentOnly = composerText.trim().length === 0 && pendingAttachments.length > 0;
     if (
       decideEnterAction(keys, {
         isMobile,
@@ -528,7 +529,7 @@ export function Composer(props: Props) {
           const dropped = e.dataTransfer?.files;
           if (!dropped || dropped.length === 0) return;
           e.preventDefault();
-          if (attachments.enabled) addFiles(dropped);
+          if (canAttach) addFiles(dropped);
         }}
       >
         <ComposerPrimitive.Unstable_TriggerPopoverRoot>
@@ -629,7 +630,7 @@ export function Composer(props: Props) {
                 onBlur={() => dictationGuard.flushOnBlur()}
                 onKeyDown={onKeyDown}
                 onPaste={(e) => {
-                  if (!attachments.enabled) return;
+                  if (!canAttach) return;
                   const files = Array.from(e.clipboardData?.items ?? [])
                     .filter((it) => it.kind === "file")
                     .map((it) => it.getAsFile())
@@ -646,7 +647,7 @@ export function Composer(props: Props) {
             </MessageField>
 
             <AttachmentChips
-              attachments={attachments.supported}
+              attachments={pendingAttachments}
               onRemove={(index) => {
                 cancelPendingSend();
                 attachments.remove(index);
@@ -709,14 +710,8 @@ export function Composer(props: Props) {
                     />
                     <ToolbarButton
                       icon={<Paperclip className="h-3.5 w-3.5" />}
-                      label={
-                        attachments.enabled
-                          ? "Attach files (image / audio / resource)"
-                          : promptCapabilities
-                            ? "This agent does not accept attachments"
-                            : "Waiting for agent capabilities…"
-                      }
-                      disabled={!attachments.enabled}
+                      label={canAttach ? "Attach files" : "Waiting for agent capabilities…"}
+                      disabled={!canAttach}
                       onClick={() => fileInputRef.current?.click()}
                     />
                   </>
@@ -725,7 +720,6 @@ export function Composer(props: Props) {
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  accept={acceptForCaps(promptCapabilities)}
                   className="hidden"
                   onChange={(e) => {
                     const picked = e.target.files;
@@ -841,10 +835,10 @@ export function Composer(props: Props) {
                       !!props.blockedReason ||
                       offForClear ||
                       !!recall.recallInfo ||
-                      (!scheduleAttempt && (!canSubmitDraft || props.pendingAttachments.length > 0))
+                      (!scheduleAttempt && (!canSubmitDraft || pendingAttachments.length > 0))
                     }
                     pending={scheduled.pending}
-                    attachments={props.pendingAttachments.length > 0}
+                    attachments={pendingAttachments.length > 0}
                     save={saveForLater}
                     retry={scheduleAttempt ? { dueAt: scheduleAttempt.dueAt } : undefined}
                   />
@@ -877,8 +871,8 @@ export function Composer(props: Props) {
       />
       {phoneLayout && addSheetOpen && (
         <AddToMessageSheet
-          attachAvailable={attachments.enabled}
-          attachDetail={attachDetail(promptCapabilities)}
+          attachAvailable={canAttach}
+          attachDetail={canAttach ? "Photo, camera or any file" : "Waiting for agent capabilities…"}
           onAttach={() => {
             setAddSheetOpen(false);
             fileInputRef.current?.click();
@@ -905,16 +899,6 @@ export function Composer(props: Props) {
       )}
     </div>
   );
-}
-
-function attachDetail(caps: PromptCapabilities | null): string {
-  if (!caps) return "Waiting for agent capabilities…";
-  const kinds: string[] = [];
-  if (caps.image) kinds.push("images");
-  if (caps.audio) kinds.push("audio");
-  if (caps.embeddedContext) kinds.push("files");
-  if (kinds.length === 0) return "This agent does not accept attachments";
-  return `Photo, camera or file · ${kinds.join(", ")}`;
 }
 
 function AddToMessageSheet({

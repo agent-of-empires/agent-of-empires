@@ -61,6 +61,9 @@ pub enum AcpError {
     AgentExited,
     #[error("client task is not running")]
     NotRunning,
+    /// A file sent with a prompt did not reach the worktree, so the agent got nothing.
+    #[error("couldn't save {name} in the worktree: {reason}")]
+    AttachmentNotSaved { name: String, reason: String },
     #[error("no pending approval with that nonce")]
     UnknownNonce,
     #[error("agent did not offer a {0:?} option")]

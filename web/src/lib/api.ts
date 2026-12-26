@@ -34,7 +34,7 @@ import type {
   SuggestionPresetEntry,
   SuggestionsSnapshot,
 } from "./types";
-import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
+import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput, PromptAttachmentKind } from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
 import type { LivePaneControl } from "./liveControl";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
@@ -2427,7 +2427,7 @@ export async function cancelSubagent(sessionId: string, childId: string): Promis
  *  the client only receives id/kind/mime/name/size for display. */
 export interface ServerQueuedAttachmentRef {
   id: string;
-  kind: "image" | "audio" | "resource";
+  kind: PromptAttachmentKind;
   mime_type: string;
   name?: string | null;
   size: number;
@@ -2447,7 +2447,7 @@ export interface ServerQueuedPrompt {
 /** Attachment upload shape for the queue enqueue, matching `/acp/prompt`'s
  *  `PromptAttachmentUpload` (base64 `data`, no `data:` prefix). */
 export interface QueueAttachmentUpload {
-  kind: "image" | "audio" | "resource";
+  kind: PromptAttachmentKind;
   mimeType: string;
   name?: string;
   dataB64: string;

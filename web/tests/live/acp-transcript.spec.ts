@@ -4,7 +4,8 @@ import type { Page } from "@playwright/test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { test, expect } from "../helpers/liveTest";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { fakeAcpScriptPath, resolveAoeBinary } from "../helpers/aoeServe";
 import { commitAll, initWorkingRepo, writeFiles } from "../helpers/gitFixture";
 import {
@@ -70,15 +71,33 @@ test("structured view prompt carries an image attachment end to end", async ({ s
   expect(blobRes.headers.get("content-type")).toContain("image/png");
   expect(Array.from(new Uint8Array(await blobRes.arrayBuffer()).slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
 
-  // The agent advertises image only.
-  expect(
-    (await prompt("listen", { kind: "audio", mime_type: "audio/mpeg", data: PNG_1X1_B64, name: "a.mp3" })).status,
-  ).toBe(400);
   // Text bytes labelled image/png fail the magic-byte sniff.
   const spoof = Buffer.from("<svg>not an image</svg>").toString("base64");
   expect((await prompt("sneaky", { kind: "image", mime_type: "image/png", data: spoof, name: "x.png" })).status).toBe(
     400,
   );
+});
+
+test("a file that the agent cannot take inline reaches it as a path in the worktree", async ({ page, spawnServe }) => {
+  const { serve, sessionId } = await startAcpSession(spawnServe, { title: "any-file", fakeAcpScript: IMAGE_CAPABLE });
+  await openStructuredView(page, serve, sessionId);
+  await expect(page.getByRole("button", { name: "Attach files" })).toBeEnabled({ timeout: 30_000 });
+  const file = { name: "Q3 figures.xlsx", mimeType: "application/zip", buffer: Buffer.from("cells") };
+  await page.locator('input[type="file"]').setInputFiles(file);
+  await page.getByRole("button", { name: "Send message" }).click();
+
+  const agentLog = () => readFileSync(join(serve.home, "fake-acp.log"), "utf8");
+  await expect.poll(agentLog).toContain('"type":"resource_link"');
+  const path = fileURLToPath(/"uri":"(file:[^"]+)"/.exec(agentLog())![1]!);
+  expect(readFileSync(path, "utf8")).toBe("cells");
+
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: file.name }).click();
+  expect((await download).suggestedFilename()).toBe(file.name);
+
+  // The Session runs in the user's own checkout, which stays.
+  expect2xx(await fetch(`${serve.baseUrl}/api/sessions/${sessionId}`, { method: "DELETE" }));
+  await expect.poll(() => existsSync(path)).toBe(false);
 });
 
 test("staged composer image survives session switch and reload", async ({ page, spawnServe }) => {

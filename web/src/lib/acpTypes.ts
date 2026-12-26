@@ -582,7 +582,8 @@ export interface PromptAttachmentRefWire {
   size: number;
 }
 
-export type PromptAttachmentKind = "image" | "audio" | "resource";
+/** `file`: saved in the Session's worktree, because the agent cannot take it inline. */
+export type PromptAttachmentKind = "image" | "audio" | "resource" | "file";
 
 export interface PromptCapabilities {
   image: boolean;

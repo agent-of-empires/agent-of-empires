@@ -88,6 +88,10 @@ impl Runner {
     }
 
     async fn attach(&self, in_flight: bool) -> AcpClient {
+        self.attach_in(None, in_flight).await
+    }
+
+    async fn attach_in(&self, sandbox: Option<SessionSandbox>, in_flight: bool) -> AcpClient {
         let mut client = AcpClient::attach(
             self.temp.path().join("runner.sock"),
             self.temp.path().into(),
@@ -95,7 +99,7 @@ impl Runner {
             "native".into(),
             in_flight,
             AcpSessionId("recovery".into()),
-            None,
+            sandbox.map(|sandbox| (sandbox, SandboxPathMap::default())),
             "test-agent".into(),
             None,
             None,
@@ -517,6 +521,46 @@ async fn recovered_completion_orders_updates_and_applies_rate_limit_parking() {
             next.shutdown().await.unwrap();
         }
     }
+}
+
+/// The link names the copy in the worktree by the path that the agent sees in its sandbox.
+#[tokio::test]
+async fn a_file_is_sent_as_a_link_to_its_copy_in_the_worktree() {
+    let _env = crate::session::test_support::EnvGuard::read_lock();
+    let info = serde_json::json!({"enabled": true, "image": "img", "container_name": "box"});
+    let sandbox = SessionSandbox {
+        container_name: "box".into(),
+        container_workdir: "/workspace/repo (copy)".into(),
+        sandbox_info: serde_json::from_value(info).unwrap(),
+        source_profile: None,
+        config_path: PathBuf::new(),
+    };
+    let file = AttachmentBlob {
+        id: "0123456789".into(),
+        kind: PromptAttachmentKind::File,
+        mime_type: "text/html".into(),
+        name: Some("my page.html".into()),
+        data: b"<p>".to_vec(),
+    };
+    let mut runner = Runner::new();
+    let client = runner.attach_in(Some(sandbox), false).await;
+    client.send_prompt("", &[file]).await.unwrap();
+    let ControlBody::Prompt { request } = runner.frame().await else {
+        panic!("expected the prompt");
+    };
+    let saved = ".aoe-attachments/1/my-page.html";
+    assert_eq!(
+        request["prompt"],
+        serde_json::json!([{
+            "type": "resource_link",
+            "name": "my page.html",
+            "uri": format!("file:///workspace/repo%20%28copy%29/{saved}"),
+            "mimeType": "text/html",
+            "size": 3,
+        }])
+    );
+    let copy = std::fs::read(runner.temp.path().join(saved)).unwrap();
+    assert_eq!(copy, b"<p>");
 }
 
 /// The runner relays the agent's error answer to `session/prompt`: the turn

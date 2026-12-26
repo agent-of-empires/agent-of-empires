@@ -1651,6 +1651,9 @@ fn perform_deletion_core(
         };
     }
 
+    // Before the worktrees: a workspace directory with anything left in it is kept.
+    stage_remove_attached_files(request, &mut messages);
+
     let is_sandboxed = request
         .instance
         .sandbox_info
@@ -1731,6 +1734,19 @@ fn perform_deletion_core(
         disposition: DeletionDisposition::Failed,
         retained_instance: None,
         busy_holder: None,
+    }
+}
+
+/// The files sent with the Session's prompts, also in a checkout that stays, like the user's own.
+/// Attaching a repo moves a Session to a new directory, but not the files it already has.
+fn stage_remove_attached_files(request: &DeletionRequest, messages: &mut Vec<String>) {
+    let instance = &request.instance;
+    let mut checkouts = vec![&instance.project_path];
+    checkouts.extend(instance.all_repos().iter().map(|repo| &repo.main_repo_path));
+    for checkout in checkouts {
+        if let Err(error) = super::attached_files::remove(Path::new(checkout), &instance.id) {
+            messages.push(format!("Attached files kept in {checkout}: {error:#}"));
+        }
     }
 }
 
@@ -5508,6 +5524,13 @@ mod tests {
                 } else {
                     (fork, parent)
                 };
+                let checkout = Path::new(&repos[0].main_repo_path);
+                for dir in [workspace.as_path(), checkout] {
+                    let dir = crate::session::AnchoredDir::open(dir).unwrap();
+                    for (_, row) in [&first, &second] {
+                        crate::session::attached_files::save(&dir, &row.id, None, b"x").unwrap();
+                    }
+                }
                 let all_present = |expected: bool, phase: &str| {
                     for repo in &repos {
                         let branch = git2::Repository::open(&repo.main_repo_path)
@@ -5530,6 +5553,11 @@ mod tests {
                         workspace.exists(),
                         expected,
                         "parent_first={parent_first} {phase}: folder"
+                    );
+                    assert_eq!(
+                        checkout.join(".aoe-attachments").exists(),
+                        expected,
+                        "parent_first={parent_first} {phase}: attached files"
                     );
                 };
 

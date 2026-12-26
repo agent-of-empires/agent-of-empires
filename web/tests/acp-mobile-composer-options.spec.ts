@@ -336,7 +336,7 @@ test("the + sheet groups attach, mention and command, and puts the trigger at th
   const sheet = page.getByRole("dialog", { name: "Add to your message" });
   await expect(sheet).toBeVisible();
   await expect(sheet).toContainText("You can also type @ or / in the message.");
-  await expect(sheet.getByTestId("mobile-add-attach")).toContainText("Photo, camera or file · images, files");
+  await expect(sheet.getByTestId("mobile-add-attach")).toContainText("Photo, camera or any file");
   await expect(sheet.locator("select, input, textarea")).toHaveCount(0);
 
   const chooser = page.waitForEvent("filechooser");

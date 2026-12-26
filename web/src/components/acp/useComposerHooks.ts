@@ -6,9 +6,10 @@ import { useAui, useAuiState } from "@assistant-ui/react";
 import type { Unstable_TriggerAdapter, Unstable_TriggerItem } from "@assistant-ui/core";
 
 import { loadDraft, saveOwnDraft } from "../../lib/acpDrafts";
-import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
+import type { AcpState, PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { useAgentProfile } from "../../lib/agentProfileContext";
-import { fileToBase64, fitTextareaFallback, kindSupported, MAX_ATTACHMENTS, mimeToKind } from "./composerInput";
+import { reportError } from "../../lib/toastBus";
+import { fileToBase64, fitTextareaFallback, MAX_ATTACHMENT_MIB, MAX_ATTACHMENTS, mimeToKind } from "./composerInput";
 import { nextRecallTarget, recallBannerInfo, type RecallCursor, type RecallNav } from "./recallNav";
 import { fuzzyFilter, useFilesIndex } from "./useFilesIndex";
 
@@ -263,9 +264,8 @@ export function useQueueRecall(
   return { recallRef, recallInfo, recallId, applyRecall, recall, cancelToDraft };
 }
 
-/** Attachments the agent accepts, capped per prompt; the server re-validates. */
+/** Files for the next prompt, within the server's caps; the server decides how the agent gets each. */
 export function useAttachments(
-  promptCapabilities: PromptCapabilities | null,
   pendingAttachments: PromptAttachmentInput[],
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>,
 ) {
@@ -276,39 +276,28 @@ export function useAttachments(
       if (remaining === 0) return;
       const accepted: PromptAttachmentInput[] = [];
       for (const file of Array.from(files).slice(0, remaining)) {
-        const kind = mimeToKind(file.type || "application/octet-stream");
-        if (!kindSupported(kind, promptCapabilities)) continue;
-        const dataB64 = await fileToBase64(file);
-        if (!dataB64) continue;
-        accepted.push({
-          kind,
-          mimeType: file.type || "application/octet-stream",
-          name: file.name || undefined,
-          dataB64,
-        });
+        // Checked before reading: a long video would freeze the page.
+        const tooLarge = file.size > MAX_ATTACHMENT_MIB * 1024 * 1024;
+        const dataB64 = tooLarge ? "" : await fileToBase64(file).catch(() => "");
+        if (!dataB64) {
+          const why = tooLarge ? `files over ${MAX_ATTACHMENT_MIB} MiB are refused.` : "it is empty or can't be read.";
+          reportError(`${file.name || "File"} not attached: ${why}`);
+          continue;
+        }
+        const mimeType = file.type || "application/octet-stream";
+        accepted.push({ kind: mimeToKind(mimeType), mimeType, name: file.name || undefined, dataB64 });
       }
       if (accepted.length === 0) return;
       setPendingAttachments((prev) => prev.concat(accepted).slice(0, MAX_ATTACHMENTS));
     },
-    [pendingAttachments.length, promptCapabilities, setPendingAttachments],
-  );
-  const supported = useMemo(
-    () =>
-      promptCapabilities
-        ? pendingAttachments.filter((att) => kindSupported(att.kind, promptCapabilities))
-        : pendingAttachments,
-    [pendingAttachments, promptCapabilities],
+    [pendingAttachments.length, setPendingAttachments],
   );
   const remove = useCallback(
     (index: number) => {
-      const target = supported[index];
-      if (!target) return;
+      const target = pendingAttachments[index];
       setPendingAttachments((prev) => prev.filter((att) => att !== target));
     },
-    [setPendingAttachments, supported],
+    [pendingAttachments, setPendingAttachments],
   );
-  const enabled =
-    !!promptCapabilities &&
-    (promptCapabilities.image || promptCapabilities.audio || promptCapabilities.embeddedContext);
-  return { addFiles, supported, remove, enabled };
+  return { addFiles, remove };
 }

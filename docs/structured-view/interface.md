@@ -88,11 +88,11 @@ Tapping anywhere in the transcript focuses the composer and raises the soft keyb
 
 ### Attachments
 
-The web composer sends attachments alongside the prompt when the active agent advertises support: the paperclip button, Cmd/Ctrl+V to paste an image, or drag and drop. Staged attachments show as removable chips, images with a thumbnail, and a prompt can be attachment-only.
+The web composer sends files of any type alongside the prompt: the paperclip button, Cmd/Ctrl+V, or drag and drop. Staged attachments show as removable chips, images with a thumbnail, and a prompt can be attachment-only. One prompt takes 8 files of up to 10 MiB each, 20 MiB together.
 
-The paperclip is disabled with a tooltip when the agent accepts no attachments, and the picker offers only the kinds it does accept. `claude-agent-acp` advertises images and embedded resources; others vary. The server re-checks the capability and enforces size, count, and MIME limits, so an unsupported attachment comes back as an error rather than reaching the agent.
+An image, audio, plain text, Markdown, JSON or PDF file goes to the agent inline when the agent advertises support for that kind. `claude-agent-acp` advertises images and embedded resources; others vary. Every other file is saved in the session's worktree under `.aoe-attachments/`, which git ignores, and the agent gets the path. Those copies are deleted with the session, also from your own checkout.
 
-Attachments persist with the transcript and queue alongside the prompt text, so sending one mid-turn parks the whole message until the session resumes. Audio and embedded resources are stored and sent but render as a labelled chip.
+Attachments persist with the transcript and queue alongside the prompt text, so sending one mid-turn parks the whole message until the session resumes. Everything but an image renders as a labelled chip that opens or downloads the file.
 
 ### Dictation
 
