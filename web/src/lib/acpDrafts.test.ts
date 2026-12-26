@@ -20,8 +20,10 @@ import {
   subscribeDrafts,
   sweepOrphanDrafts,
 } from "./acpDrafts";
-import type { PromptAttachmentInput } from "./acpTypes";
+import { STORAGE_KEY_PREFIX } from "./acpStateStorage";
+import { emptyAcpState, type PromptAttachmentInput } from "./acpTypes";
 import { deleteAttachmentsUpTo, listAttachmentSessionIds, loadState } from "./attachmentStore";
+import { safeSetItem } from "./safeStorage";
 import { toastBus } from "./toastBus";
 
 // Lets a test hold a save in flight so queued-write ordering is exercised without sleeps.
@@ -525,5 +527,55 @@ describe("persist-failure toast dedupe (#1345)", () => {
     quotaFull();
     setDraft("sess-a", "xyzw");
     expect(errors).toHaveLength(3);
+  });
+});
+
+describe("drafts in full storage (#7961)", () => {
+  const stateKey = (order: number) => `${STORAGE_KEY_PREFIX}s-${order}`;
+  // 1 is the oldest; each is a minute newer than the last.
+  const saveState = (order: number) => {
+    const savedAt = Date.now() + (order - 9) * 60_000;
+    const state = { ...emptyAcpState(), lastError: "x".repeat(9000) };
+    localStorage.setItem(stateKey(order), JSON.stringify({ savedAt, state }));
+  };
+  // Grows one setting until jsdom's quota refuses even a single character more.
+  const fillStorage = () => {
+    const key = "aoe-web-settings";
+    for (let size = 2 ** 22; size >= 1; size /= 2) {
+      while (safeSetItem(key, (localStorage.getItem(key) ?? "") + "x".repeat(size)));
+    }
+  };
+
+  it.each([
+    ["a draft larger than one state", "acp:draft:s-1", /^y{15000}$/, 2, () => setDraft("s-1", "y".repeat(15000))],
+    ["an attachment marker", "acp:draft-attachments-v2:s-1", /^S:/, 1, () => setDraftAttachments("s-1", [img("ONE")])],
+    [
+      "a scheduled save",
+      "acp:draft-schedule:s-1",
+      /"id":"a-1"/,
+      1,
+      () => saveScheduleAttempt({ id: "a-1", text: "go", dueAt: null, sessionId: "s-1" }),
+    ],
+  ])("evicts saved Structured view states, oldest first, to store %s", async (_, key, stored, evicted, write) => {
+    const errors = toastErrors();
+    localStorage.setItem("acp:draft:s-1", "go");
+    // Newest first, so storage order is not age order.
+    for (const order of [3, 2, 1]) saveState(order);
+    fillStorage();
+    expect(await write()).toBe(true);
+    expect(localStorage.getItem(key)).toMatch(stored);
+    expect([1, 2, 3].filter((order) => localStorage.getItem(stateKey(order)))).toEqual([1, 2, 3].slice(evicted));
+    expect(errors).toEqual([]);
+  });
+
+  it("says storage is full, removing no other key, once no saved state is left to evict", () => {
+    const errors = toastErrors();
+    setDraft("s-2", "another draft");
+    saveState(1);
+    fillStorage();
+    const others = Object.keys(localStorage).filter((key) => key !== stateKey(1));
+    expect(setDraft("s-1", "y".repeat(15000))).toBe(false);
+    expect(Object.keys(localStorage)).toEqual(others);
+    expect(errors).toEqual([expect.stringMatching(/storage full/i)]);
   });
 });
