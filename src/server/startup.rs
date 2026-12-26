@@ -901,7 +901,7 @@ pub(crate) async fn start_server(
         .transpose()?
         .unwrap_or(0);
     let socket_path = crate::daemon::host_transport::local_socket_path()?;
-    let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
+    let (mut unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
     let tunnel_handle = if remote || tailnet {
@@ -1296,6 +1296,21 @@ pub(crate) async fn start_server(
     state.session_service.bind_native_state(&state);
 
     let app = build_router(state.clone());
+    let activated = before_serving.as_ref().map(|_| {
+        let gate = CancellationToken::new();
+        unix_listener.restrict_to_self_until(gate.clone());
+        gate
+    });
+    let unix_app = app.clone();
+    let unix_shutdown = state.shutdown.clone();
+    let mut unix_serve = std::pin::pin!(async {
+        axum::serve(
+            unix_listener,
+            unix_app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
+        )
+        .with_graceful_shutdown(unix_shutdown.cancelled_owned())
+        .await
+    });
 
     // Maintenance starts persisted ACP workers, including later CLI additions.
 
@@ -1336,20 +1351,34 @@ pub(crate) async fn start_server(
     let recovery_inputs = daemon_startup_recovery_mark(state.clone(), &failed_repairs).await;
     super::pane::seed_initial_observations(&state, pending_tool_retirements.as_deref()).await?;
     state.runtime.publish(&state).await?;
-    if let Some(commit) = before_serving {
-        let result = if terminated.is_cancelled() {
-            Err(anyhow::anyhow!(
-                "Daemon stopped before committing Web serving settings"
-            ))
-        } else {
-            commit()
+    if let Some((commit, activated)) = before_serving.zip(activated) {
+        let probe = async {
+            let client = crate::daemon::local_unix_client(&socket_path)?;
+            anyhow::ensure!(
+                crate::daemon::local_daemon_ready(&client, std::process::id()).await?,
+                "Web serving successor failed its Unix readiness probe"
+            );
+            Ok(())
         };
+        let result = tokio::select! {
+            biased;
+            _ = terminated.cancelled() => Err(anyhow::anyhow!("Daemon stopped before committing Web serving settings")),
+            result = &mut unix_serve => Err(match result {
+                Err(error) => error.into(),
+                Ok(()) => anyhow::anyhow!("Unix listener stopped before readiness"),
+            }),
+            result = tokio::time::timeout(Duration::from_secs(5), probe) => {
+                result.context("Web serving successor did not answer its Unix readiness probe")
+                    .and_then(|result| result)
+            },
+        }.and_then(|()| commit());
         if let Err(error) = result {
             if let Some(handle) = tunnel_handle {
                 handle.shutdown().await;
             }
             return Err(error);
         }
+        activated.cancel();
     }
     {
         let runtime_state = state.clone();
@@ -1699,32 +1728,20 @@ pub(crate) async fn start_server(
 
     drop(transaction);
     let signal_task = tokio::spawn(shutdown_signal);
-    let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
-    let tcp_app = app.clone();
-    let serve_result = tokio::try_join!(
-        async {
+    let serve_result = tokio::try_join!(unix_serve, async {
+        if let Some(listener) = listener {
             axum::serve(
-                unix_listener,
-                app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
             )
-            .with_graceful_shutdown(unix_shutdown.cancelled_owned())
+            .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
             .await
-        },
-        async {
-            if let Some(listener) = listener {
-                axum::serve(
-                    listener,
-                    tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
-                .await
-            } else {
-                tcp_shutdown.cancelled().await;
-                Ok(())
-            }
+        } else {
+            tcp_shutdown.cancelled().await;
+            Ok(())
         }
-    );
+    });
     let shutdown_started = std::time::Instant::now();
     state.shutdown.cancel();
     if let Err(error) = signal_task.await {

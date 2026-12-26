@@ -61,7 +61,7 @@ aoe serve --core-only
 
 The bundled [`aoe.web` plugin](../plugins.md#bundled-plugins) is enabled by default in builds with the `web` Cargo feature. Enabling the plugin makes dashboard serving available but does not start it. With default settings, a fresh CLI or TUI autostart listens only on the owner-verified Unix socket. It starts no TCP listener or tunnel and opens no browser.
 
-When a CLI or TUI acquisition needs to start a Daemon, it reads the global service settings. A Web exposure saved through the Daemon or an enabled [MCP server](mcp-control.md) requests TCP unless the registered `aoe.web` plugin is disabled. Builds with the `web` Cargo feature also serve the dashboard on that listener. `[serve] remote` alone does not opt into TCP. When TCP is enabled, this setting opens the configured tunnel and requires `AOE_SERVE_PASSPHRASE`. Profile overrides cannot change this global policy. Explicit `--core-only` still suppresses TCP.
+When a CLI or TUI acquisition needs to start a Daemon, it reads the global service settings. A Web exposure saved through the Daemon or an enabled [MCP server](mcp-control.md) requests TCP unless the registered `aoe.web` plugin is disabled. Builds with the `web` Cargo feature also serve the dashboard on that listener. `[serve] remote` alone does not opt into TCP or open a Tunnel just because TCP is enabled. See [Tunnel replay settings](configuration.md#serve) for the conditions and passphrase requirement. Profile overrides cannot change this global policy. Explicit `--core-only` still suppresses TCP.
 
 Configured TCP startup failures are reported without automatically starting core-only. See [configured startup recovery](mcp-control.md#when-configured-tcp-cannot-start).
 

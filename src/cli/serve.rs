@@ -2100,6 +2100,7 @@ async fn start_daemon_with_commit(
     cmd.stdin(transaction.handoff()?);
 
     new_session(&mut cmd);
+    let commits_settings = activation.is_some();
     if let Some(activation) = activation {
         cmd.arg("--commit-serve-settings");
         send_serve_settings_payload(&mut cmd, &activation)?;
@@ -2233,7 +2234,11 @@ async fn start_daemon_with_commit(
     )
     .await;
     if let Err(error) = ready {
-        stop_unready_daemon(&mut child).await;
+        // The settings successor owns activation. A timeout cannot decide whether to kill it
+        // while it may be saving the policy.
+        if !commits_settings {
+            stop_unready_daemon(&mut child).await;
+        }
         return Err(error);
     }
 
@@ -2285,7 +2290,7 @@ async fn await_daemon_ready<'a>(
     .await;
     wait.unwrap_or_else(|_| {
         Err(anyhow::anyhow!(
-            "Daemon startup remains unconfirmed after {}s (PID {pid}); stopping it.{log}",
+            "Daemon startup remains unconfirmed after {}s (PID {pid}).{log}",
             started.elapsed().as_secs()
         ))
     })
@@ -2470,6 +2475,7 @@ struct ServeSettingsActivation {
     predecessor_instance: Option<String>,
     update_port: bool,
     update_tunnel: bool,
+    update_funnel_port: bool,
     preserve_tailnet: bool,
 }
 
@@ -2478,6 +2484,7 @@ struct ServeSettingsWrite<'a> {
     id: uuid::Uuid,
     update_port: bool,
     update_tunnel: bool,
+    update_funnel_port: bool,
     preserve_tailnet: bool,
 }
 
@@ -2547,6 +2554,7 @@ async fn replace_managed_launch(
             predecessor_instance: launch.instance_id.clone(),
             update_port: settings.update_port,
             update_tunnel: settings.update_tunnel,
+            update_funnel_port: settings.update_funnel_port,
             preserve_tailnet: settings.preserve_tailnet,
         });
         start_daemon_with_commit(profile, &args, &transaction, announce, activation).await?;
@@ -2569,12 +2577,11 @@ async fn replace_managed_launch(
     let successor = match replaced {
         Ok(successor) => successor,
         Err(error) => {
-            if settings_id.is_some_and(|id| {
-                crate::session::config::ServeConfig::load_strict()
-                    .is_ok_and(|config| config.last_update.is_some_and(|commit| commit.id == id))
-            }) {
+            if settings_id.is_some_and(serve_settings_committed) {
                 return Err(error.context(
-                    "Web serving settings committed, but successor readiness was not confirmed",
+                    "Web serving settings committed, but successor readiness was not confirmed. \
+                     Check `aoe serve --status`. If stopped, run `aoe list` to apply the saved policy \
+                     on autostart, or run `aoe serve` with the intended launch options.",
                 ));
             }
             let core_only = args.core_only;
@@ -2960,6 +2967,7 @@ pub async fn finish_serve_settings() -> Result<()> {
             id: request.id,
             update_port: launch.core_only || request.change.port.is_some(),
             update_tunnel: request.change.remote || request.change.tailnet,
+            update_funnel_port: request.change.funnel_port.is_some(),
             preserve_tailnet: launch.core_only
                 && !request.change.remote
                 && !request.change.tailnet
@@ -2983,6 +2991,11 @@ pub async fn finish_serve_settings() -> Result<()> {
         request.id,
         outcome.await.map_err(|error| format!("{error:#}")),
     )
+}
+
+fn serve_settings_committed(id: uuid::Uuid) -> bool {
+    crate::session::config::ServeConfig::load_strict()
+        .is_ok_and(|config| config.last_update.is_some_and(|commit| commit.id == id))
 }
 
 fn persist_serve_settings(args: &ServeArgs, settings: ServeSettingsActivation) -> Result<()> {
@@ -3022,9 +3035,9 @@ fn persist_serve_settings(args: &ServeArgs, settings: ServeSettingsActivation) -
                 serve.tunnel_url.clone_from(&args.tunnel_url);
                 serve.no_tailscale = args.no_tailscale;
             }
-            if let Some(port) = args.funnel_port {
-                serve.funnel_port = port;
-            }
+        }
+        if let Some(port) = args.funnel_port.filter(|_| settings.update_funnel_port) {
+            serve.funnel_port = port;
         }
     })
     .context("Could not save Web serving settings")

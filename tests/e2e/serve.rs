@@ -54,9 +54,11 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
          echo 'https://fixture.trycloudflare.com' >&2\nexec sleep 3600\n",
     )
     .unwrap();
+    let bin = h.install_path_command("tailscale");
+    std::fs::write(bin.join("tailscale"), "#!/bin/sh\nexit 1\n").unwrap();
     let app = app_dir_in(h.home_path());
     let config = app.join("config.toml");
-    h.append_config("[mcp]\nenabled = false\n[serve]\nremote = true\nno_tailscale = true\n");
+    h.append_config("[mcp]\nenabled = false\n[serve]\nremote = true\nno_tailscale = true\nfunnel_port = \"8443\"\n");
     let launch_path = daemon_launch_path(&h);
     let read_launch = || -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(&launch_path).unwrap()).unwrap()
@@ -103,8 +105,37 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
 
     let snapshot = std::fs::read(&config).unwrap();
     let gate = h.home_path().join("tunnel-gate");
+    let waiting = h.home_path().join("tunnel-waiting");
     std::fs::write(&gate, "").unwrap();
-    let pending = h.spawn_cli(&["serve", "--remote", "--no-tailscale", "--auth", "token"]);
+    let port_before_probe_failure = read_launch()["port"].clone();
+    let failed_probe = h.spawn_cli(&[
+        "serve",
+        "--remote",
+        "--no-tailscale",
+        "--port",
+        &pick_free_port().to_string(),
+    ]);
+    wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
+        waiting
+            .exists()
+            .then_some(())
+            .ok_or_else(|| "Successor has not reached Tunnel startup".into())
+    });
+    let missing_socket = app.join("daemon/api.unready.sock");
+    std::fs::rename(app.join("daemon/api.sock"), &missing_socket).unwrap();
+    std::fs::remove_file(&gate).unwrap();
+    std::fs::remove_file(waiting).unwrap();
+    let failed = failed_probe.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success());
+    assert!(error.contains("aoe serve --rollback"), "{error}");
+    assert_eq!(std::fs::read(&config).unwrap(), snapshot);
+    std::fs::remove_file(missing_socket).unwrap();
+    h.run_cli_ok(&["serve", "--rollback"]);
+    assert_eq!(read_launch()["port"], port_before_probe_failure);
+
+    std::fs::write(&gate, "").unwrap();
+    let pending = h.spawn_cli(&["serve", "--remote", "--auth", "token"]);
     wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
         h.home_path()
             .join("tunnel-waiting")
@@ -113,6 +144,9 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
             .ok_or_else(|| "Tunnel has not reached its startup gate".to_owned())
     });
     let pending_config = std::fs::read(&config).unwrap();
+    h.append_config("[serve]\nfunnel_port = \"10000\"\n");
+    #[cfg(target_os = "linux")]
+    let before_commit = std::fs::read(&config).unwrap();
     #[cfg(target_os = "linux")]
     let suspended = {
         use nix::{
@@ -158,7 +192,7 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     {
         wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
             let committed = std::fs::read(&config).map_err(|error| error.to_string())?;
-            (committed != snapshot)
+            (committed != before_commit)
                 .then_some(())
                 .ok_or_else(|| "Successor did not commit while the helper was stopped".to_owned())
         });
@@ -171,6 +205,8 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
         String::from_utf8_lossy(&completed.stderr)
     );
     assert_eq!(pending_config, snapshot);
+    let committed: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
+    assert_eq!(committed["serve"]["funnel_port"].as_str(), Some("10000"));
     assert!(primary_serve_url(&h)
         .unwrap()
         .starts_with("https://fixture.trycloudflare.com/"));
