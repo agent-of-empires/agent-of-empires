@@ -108,7 +108,8 @@ impl FromRequestParts<Arc<AppState>> for SocketStop {
 }
 
 impl SocketStop {
-    /// Runs `connection` until this stop, which is checked first so that no send follows it.
+    /// Runs `connection` until this stop, checked before each poll of `connection`. A poll already
+    /// running when the stop comes can still send what it has ready.
     pub async fn run<F: std::future::Future>(self, connection: F) -> Option<F::Output> {
         tokio::select! {
             biased;
