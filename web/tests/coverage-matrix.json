@@ -2988,19 +2988,6 @@
       "notes": "Active chat text selection blocks both drawer swipe directions, including selection beginning mid-gesture. Cancellation lasts through touchend; a fresh swipe works after selection clears. Browser coverage preserves a DOM selection in the mobile chat while both drawers stay closed."
     },
     {
-      "id": "sidebar.context-resume",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/sidebar-context-menu.spec.ts"],
-      "components": [
-        "web/src/lib/types.ts",
-        "web/src/components/WorkspaceSidebar.tsx",
-        "web/src/App.tsx",
-        "web/src/components/sidebar/contextResume.ts"
-      ],
-      "notes": "The ctx:no badge shows only when an agent that resumes cannot now; agent_unsupported and no_target stay quiet."
-    },
-    {
       "id": "sessions.fork",
       "kind": "vitest",
       "risk": "high",

@@ -1380,6 +1380,7 @@ pub(super) async fn claim_suggestion_link(
             Claim::Session(id) => rows
                 .iter()
                 .any(|i| i.id == *id && (!cityhall || i.is_structured())),
+            Claim::Stale => false,
         };
         Ok::<_, rusqlite::Error>((claim, visible, source_url))
     })
@@ -1409,6 +1410,11 @@ pub(super) async fn claim_suggestion_link(
             "This suggestion is already starting",
             holder,
             visible,
+        )),
+        Ok(Ok((Claim::Stale, _, _))) => Err(api_error(
+            StatusCode::CONFLICT,
+            "stale_suggestion",
+            "Suggestion is no longer open; refresh and retry",
         )),
         Ok(Err(error)) => Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1444,7 +1450,7 @@ pub(super) async fn settle_suggestion_link(
             } else {
                 crate::plugin::suggestions::release_link
             };
-            settle(conn, &profile, &origin.provider_id, &origin.id, &session_id)
+            settle(conn, &profile, &origin.provider_id, &session_id)
         })
     })
     .await;
