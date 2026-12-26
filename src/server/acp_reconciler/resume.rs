@@ -228,6 +228,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         .filter(|fresh| {
             fresh.lifecycle_generation == target.lifecycle_generation
                 && fresh.source_profile == target.source_profile
+                // An agent switch changes these without a new generation.
+                && fresh.agent_override == target.agent_override
+                && fresh.stored_acp_session_id == target.stored_acp_session_id
         })
         .is_none()
     {
@@ -1148,6 +1151,26 @@ mod tests {
         let outcome = resume_one(Arc::clone(&state), target).await;
         assert!(matches!(outcome, ResumeOutcome::AdmissionDeferred));
         assert!(state.acp_event_store.replay_from(id, 0).is_empty());
+    }
+
+    /// A snapshot taken between an agent switch's save and its restore is stale.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn resume_one_refuses_a_snapshot_with_another_agent_or_conversation() {
+        for stale in ["agent", "conversation"] {
+            let id = "s-stale-pick";
+            let (_home, state, project) = test_state(id);
+            let mut row = structured_instance(id, &project.path().to_string_lossy());
+            match stale {
+                "agent" => row.agent_name = Some("aoe-other-agent".into()),
+                _ => row.acp_session_id = Some("acp-other".into()),
+            }
+            let target = ResumeTarget::from_instance(&row);
+
+            let outcome = resume_one(Arc::clone(&state), target).await;
+            assert!(matches!(outcome, ResumeOutcome::Retry), "{stale}");
+            assert!(state.acp_event_store.replay_from(id, 0).is_empty());
+        }
     }
 
     /// A session that left the live set after the snapshot is never spawned.
