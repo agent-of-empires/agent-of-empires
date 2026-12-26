@@ -31,11 +31,13 @@ impl std::fmt::Display for HookStatus {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub enum DetectionMethod<'a> {
     Which(&'a str),
     RunWithArg(&'a str, &'a str),
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub enum YoloMode<'a> {
     CliFlag(&'a str),
     EnvVar(&'a str, &'a str),
@@ -361,6 +363,7 @@ pub enum HookFormat {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct AgentHookConfig<'a> {
     pub settings_rel_path: &'a str,
     pub config_dir_env_var: Option<&'a str>,
@@ -373,6 +376,7 @@ pub struct AgentHookConfig<'a> {
 
 /// An agent has at most one of `hook_config` or `sidecar_hooks`.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct SidecarHooks {
     pub host_config_subpath: &'static str,
     pub sandbox_config_subpath: &'static str,
@@ -395,6 +399,7 @@ pub struct SidecarHooks {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct SelectedAgentHooks {
     pub flag: &'static str,
     pub resolve_config_file: fn(&std::path::Path, &str) -> std::path::PathBuf,
@@ -501,6 +506,7 @@ pub const GENERIC_MANAGED_ARGV: ManagedArgv<'static> = ManagedArgv {
     ..ManagedArgv::EMPTY
 };
 
+#[cfg_attr(test, derive(Clone))]
 pub struct AgentDef<'a> {
     pub name: &'a str,
     /// How copy names the agent; `name` is the tool id.
@@ -1748,8 +1754,29 @@ fn builtin_agents() -> &'static [AgentDef<'static>] {
     if !fake_agent_enabled() {
         return &AGENTS[..AGENTS.len() - 1];
     }
+    #[cfg(all(test, debug_assertions))]
+    return &AGENTS_WITH_FAKE_STORE;
+    #[cfg(not(all(test, debug_assertions)))]
     AGENTS
 }
+
+/// Core's unit tests give the Fake Agent a store. The binaries e2e runs do not.
+#[cfg(all(test, debug_assertions))]
+static AGENTS_WITH_FAKE_STORE: std::sync::LazyLock<Vec<AgentDef<'static>>> =
+    std::sync::LazyLock::new(|| {
+        let mut agents = AGENTS.to_vec();
+        let fake = agents.last_mut().expect("the Fake Agent is last");
+        fake.native_store = Some(Box::leak(Box::new(
+            aoe_plugin_api::agent_integration::AgentStoreDeclaration {
+                config_dir_env: "FAKE_AGENT_HOME".into(),
+                default_dir: ".fake-agent".into(),
+                export_default: false,
+                pin_per_conversation: true,
+                transcript: Some("threads/{cwd}/{id}.log".into()),
+            },
+        )));
+        agents
+    });
 
 /// Every native definition in implicit selection order, including taken-over fallbacks.
 pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {

@@ -498,6 +498,70 @@ fn a_takeover_of_claude_keeps_store_routing_and_account_carry() {
     );
 }
 
+/// A second agent with a declared store carries end to end, on its own layout.
+#[cfg(all(test, debug_assertions))]
+#[test]
+#[serial_test::serial]
+fn another_agent_with_a_declared_store_carries_its_conversation() {
+    let _env = crate::session::test_support::EnvGuard::set(&[("AOE_E2E_FAKE_AGENT", "1")]);
+    let _app = crate::session::test_support::isolate_app_dir();
+    let stub = tempfile::tempdir().unwrap();
+    let _binary = crate::session::test_support::install_login_shell_path_command(
+        stub.path(),
+        "fake-agent",
+        "#!/bin/sh\nexit 1\n",
+    );
+    let home = dirs::home_dir().unwrap();
+    let app = crate::session::get_app_dir().unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("config.toml"),
+        "[session.agent_detect_as]\nb = \"fake-agent\"\n\
+         [session.agent_config_dir]\nfake-agent = \"~/source\"\nb = \"~/destination\"\n",
+    )
+    .unwrap();
+    let profile = crate::session::config::effective_profile("");
+    let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&profile);
+    crate::session::config::profile_config::resolve_config_or_warn(&profile);
+    let project = home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let layout = transcript_layout("fake-agent").expect("a declared store");
+    let cwd = crate::session::capture::canonicalize_or_raw(&project);
+    let at = |root: &str| {
+        let cwd = cwd.to_string_lossy();
+        crate::session::capture::store::transcript_path(layout, &home.join(root), &cwd, "sid-a")
+    };
+    std::fs::create_dir_all(at("source").parent().unwrap()).unwrap();
+    std::fs::write(at("source"), "thread\n").unwrap();
+    let mut instance = Instance::new("carry", project.to_str().unwrap());
+    instance.source_profile = profile.clone();
+    instance.tool = "fake-agent".into();
+    instance.command = "fake-agent".into();
+    instance.agent_session_id = Some("sid-a".into());
+    instance.agent_session_binding = Some(ConversationBinding {
+        session_id: "sid-a".into(),
+        provenance: crate::session::ConversationProvenance::Asserted,
+        transcript_path: None,
+        execution: Some(instance.attested_carry_destination().unwrap()),
+    });
+
+    let swap = classify(&instance, &profile, "b");
+    let ToolSwap::KeepConversation(Some(carry)) = swap else {
+        panic!("an account swap must plan a carry, got {swap:?}");
+    };
+    instance.swap_account("b");
+    assert!(carry.run_for(&mut instance).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(at("destination")).unwrap(),
+        "thread\n"
+    );
+    let binding = instance.agent_session_binding.unwrap();
+    assert_eq!(
+        binding.execution.unwrap().stores,
+        [home.join("destination").canonicalize().unwrap()]
+    );
+}
+
 #[cfg(test)]
 #[test]
 fn a_carry_to_an_unfit_destination_writes_nothing() {
@@ -1286,25 +1350,6 @@ mod tests {
                 "{tool} -> {new_tool}"
             );
         }
-    }
-
-    #[test]
-    fn a_declared_layout_decides_what_is_copied() {
-        let temp = tempfile::tempdir().unwrap();
-        let (source, target) = (temp.path().join("source"), temp.path().join("target"));
-        let relative = Path::new("state/threads/-work-repo/sid-a.log");
-        std::fs::create_dir_all(source.join(relative).parent().unwrap()).unwrap();
-        std::fs::write(source.join(relative), "thread\n").unwrap();
-        let mut carry = carry(&source, &target, &["sid-a"]);
-        carry.layout = TranscriptLayout {
-            directory: "state/threads",
-            suffix: ".log",
-        };
-        assert!(carry.execute().unwrap().contains("sid-a"));
-        assert_eq!(
-            std::fs::read_to_string(target.join(relative)).unwrap(),
-            "thread\n"
-        );
     }
 
     /// The decisive end-to-end fact: a host session pinned to two accounts
