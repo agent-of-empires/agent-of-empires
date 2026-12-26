@@ -616,15 +616,18 @@ impl HttpClient {
     pub async fn home_terminal_page(&self) -> Result<Option<TerminalPage>, HttpError> {
         let url = format!("{}/api/home-terminal", self.endpoint.base_url);
         let res = self.execute(self.http.get(&url)).await?;
+        if matches!(res.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+            return Ok(None);
+        }
+        let res = check_global_status(res)?;
         // An older Daemon answers an unknown path with the dashboard's page.
         let json = res
             .headers()
             .get(header::CONTENT_TYPE)
             .is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
-        if !json || matches!(res.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+        if !json {
             return Ok(None);
         }
-        let res = check_global_status(res)?;
         let shells = crate::daemon::decode_json::<crate::daemon::HomeTerminals>(res).await?;
         let first = shells.running.contains(&0);
         let name = first.then(|| crate::tmux::home_terminal::session_name(0).ok());

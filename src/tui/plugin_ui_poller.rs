@@ -299,10 +299,8 @@ mod tests {
             let answer = plugins.clone();
             let app = Router::new()
                 .route("/api/plugins/ui-state", get(|| async move { Json(answer) }))
-                .route(
-                    "/api/home-terminal",
-                    get(move || async move { (status, Json(())) }),
-                );
+                // Without a body, as the Daemon answers when tmux fails.
+                .route("/api/home-terminal", get(move || async move { status }));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move { axum::serve(listener, app).await });
