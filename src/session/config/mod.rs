@@ -2926,6 +2926,10 @@ pub struct ServeConfig {
     #[setting(skip)]
     pub bootstrap: Option<ServeBootstrap>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[setting(skip)]
+    pub last_update: Option<ServeSettingsCommit>,
+
     /// TCP port for a newly started `aoe serve` daemon. `--port` and the
     /// `AOE_SERVE_PORT` environment variable take precedence. A running daemon
     /// keeps its recorded port across `--restart`.
@@ -3006,6 +3010,7 @@ impl Default for ServeConfig {
     fn default() -> Self {
         Self {
             bootstrap: None,
+            last_update: None,
             port: DEFAULT_SERVE_PORT,
             funnel_port: FunnelPort::default(),
             remote: false,
@@ -3014,6 +3019,14 @@ impl Default for ServeConfig {
             no_tailscale: false,
         }
     }
+}
+
+/// Durable evidence for the most recent managed exposure update.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServeSettingsCommit {
+    pub id: uuid::Uuid,
+    pub predecessor_instance: Option<String>,
+    pub successor_pid: u32,
 }
 
 /// Companion policy needed to autostart the last configured Web exposure safely.

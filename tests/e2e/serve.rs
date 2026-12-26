@@ -47,28 +47,33 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     std::fs::write(
         bin.join("cloudflared"),
         "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n\
+         if [ -e \"$HOME/tunnel-gate\" ]; then\n\
+           touch \"$HOME/tunnel-waiting\"\n\
+           while [ -e \"$HOME/tunnel-gate\" ]; do sleep 0.05; done\n\
+         fi\n\
          echo 'https://fixture.trycloudflare.com' >&2\nexec sleep 3600\n",
     )
     .unwrap();
     let app = app_dir_in(h.home_path());
     let config = app.join("config.toml");
+    let launch_path = daemon_launch_path(&h);
     let read_launch = || -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(daemon_launch_path(&h)).unwrap()).unwrap()
+        serde_json::from_slice(&std::fs::read(&launch_path).unwrap()).unwrap()
     };
 
     h.run_cli_ok(&["serve", "--core-only"]);
     let core_pid = daemon_pid(&h).unwrap();
     let port = pick_free_port().to_string();
+    h.set_env("AOE_SERVE_PORT", &port);
     h.run_cli_ok(&[
         "serve",
         "--host",
         "127.0.0.1",
-        "--port",
-        &port,
         "--auth",
         "passphrase",
         "--no-open",
     ]);
+    h.remove_env("AOE_SERVE_PORT");
     assert_ne!(daemon_pid(&h), Some(core_pid));
     assert_eq!(read_launch()["host"], "127.0.0.1");
     assert_eq!(read_launch()["auth_mode"], "passphrase");
@@ -77,14 +82,46 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
         serde_json::from_slice(&std::fs::read(app.join("serve.rollback.launch")).unwrap()).unwrap();
     assert_eq!(retained["pid"], core_pid);
 
-    h.run_cli_ok(&["serve", "--remote", "--no-tailscale", "--auth", "token"]);
+    let snapshot = std::fs::read(&config).unwrap();
+    let gate = h.home_path().join("tunnel-gate");
+    std::fs::write(&gate, "").unwrap();
+    let pending = h.spawn_cli(&["serve", "--remote", "--no-tailscale", "--auth", "token"]);
+    wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
+        h.home_path()
+            .join("tunnel-waiting")
+            .exists()
+            .then_some(())
+            .ok_or_else(|| "Tunnel has not reached its startup gate".to_owned())
+    });
+    let pending_config = std::fs::read(&config).unwrap();
+    std::fs::remove_file(gate).unwrap();
+    let completed = pending.wait_with_output().unwrap();
+    assert!(
+        completed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completed.stderr)
+    );
+    assert_eq!(pending_config, snapshot);
     assert!(primary_serve_url(&h)
         .unwrap()
         .starts_with("https://fixture.trycloudflare.com/"));
     h.run_cli_ok(&["serve", "--stop"]);
     h.run_cli_ok(&["serve", "--core-only"]);
     h.run_cli_ok(&["serve", "--port", &pick_free_port().to_string()]);
+    assert_eq!(read_launch()["remote"], false);
+    h.run_cli_ok(&["serve", "--remote", "--no-tailscale"]);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock"))
+            .unwrap()
+            .patch_settings(&serde_json::json!({"serve": {"remote": false}}))
+            .await
+            .unwrap();
+    });
+    h.run_cli_ok(&["serve", "--port", &pick_free_port().to_string()]);
     assert_eq!(read_launch()["remote"], true);
+    let future_config: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
+    assert_eq!(future_config["serve"]["remote"].as_bool(), Some(false));
+    h.run_cli_ok(&["serve", "--remote", "--no-tailscale"]);
     let saved = std::fs::read(&config).unwrap();
     let predecessor = read_launch();
     let blocked = bind_saved_port(Ipv4Addr::LOCALHOST);
@@ -137,6 +174,21 @@ fn serve_settings_preserve_token_mode_second_factor() {
         &pick_free_port().to_string(),
         "--no-open",
     ]);
+    assert_original_passphrase_login(&h, SECRET);
+    let pid = daemon_pid(&h);
+    let refused = h.run_cli_err(&[
+        "serve",
+        "--auth",
+        "token",
+        "--passphrase",
+        "fixture-new-passphrase",
+        "--no-open",
+    ]);
+    assert!(
+        refused.contains("passphrase protecting saved logins"),
+        "{refused}"
+    );
+    assert_eq!(daemon_pid(&h), pid);
     assert_original_passphrase_login(&h, SECRET);
     h.run_cli_ok(&["serve", "--stop"]);
 
