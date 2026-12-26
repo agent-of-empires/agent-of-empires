@@ -16,8 +16,12 @@ struct PluginUiUpdate {
 
 #[derive(Default)]
 enum PluginUiFetch {
-    /// A freshly fetched snapshot to apply.
-    Snapshot(UiSnapshot),
+    /// A freshly fetched snapshot to apply. Without `terminal_checked` it lacks the home
+    /// terminal's row, because the Daemon didn't list its shells.
+    Snapshot {
+        snapshot: UiSnapshot,
+        terminal_checked: bool,
+    },
     /// A transient failure: keep the last good snapshot and retry next tick.
     #[default]
     Failed,
@@ -30,9 +34,12 @@ enum PluginUiFetch {
 }
 
 impl PluginUiUpdate {
-    fn snapshot(snapshot: UiSnapshot) -> Self {
+    fn snapshot(snapshot: UiSnapshot, terminal_checked: bool) -> Self {
         Self {
-            status: PluginUiFetch::Snapshot(snapshot),
+            status: PluginUiFetch::Snapshot {
+                snapshot,
+                terminal_checked,
+            },
         }
     }
     fn failed() -> Self {
@@ -86,7 +93,7 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
         }
     };
     match fetch_snapshot(&client).await {
-        Ok(snapshot) => PluginUiUpdate::snapshot(snapshot),
+        Ok(update) => update,
         Err(HttpError::Unauthorized) => {
             tracing::debug!(
                 target: "tui.plugin_ui",
@@ -101,19 +108,20 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
     }
 }
 
-/// The plugins' snapshot with the home terminal's row. A Daemon that can't list its shells still
-/// offers one, so that row stays and the plugins' answer counts.
-async fn fetch_snapshot(client: &HttpClient) -> Result<UiSnapshot, HttpError> {
+/// The plugins' snapshot with the home terminal's row. The plugins' answer counts even when the
+/// Daemon can't list its shells.
+async fn fetch_snapshot(client: &HttpClient) -> Result<PluginUiUpdate, HttpError> {
     let mut snapshot = client.plugin_ui_state().await?;
-    let terminal = match client.home_terminal_page().await {
+    match client.home_terminal_page().await {
         Err(error) if !matches!(error, HttpError::Unauthorized) => {
             tracing::debug!(target: "tui.plugin_ui", error = %error, "home terminal check failed");
-            Some(TerminalPage::home_terminal(None))
+            Ok(PluginUiUpdate::snapshot(snapshot, false))
         }
-        answer => answer?,
-    };
-    snapshot.terminal_pages.extend(terminal);
-    Ok(snapshot)
+        terminal => {
+            snapshot.terminal_pages.extend(terminal?);
+            Ok(PluginUiUpdate::snapshot(snapshot, true))
+        }
+    }
 }
 
 struct PluginUiPoller {
@@ -173,7 +181,16 @@ impl PluginUiState {
             Ok(update) => {
                 self.pending = false;
                 match update.status {
-                    PluginUiFetch::Snapshot(snapshot) => {
+                    PluginUiFetch::Snapshot {
+                        mut snapshot,
+                        terminal_checked,
+                    } => {
+                        if !terminal_checked {
+                            let mut shown = self.snapshot.terminal_pages.iter();
+                            let row = shown.find(|page| page.is_home_terminal()).cloned();
+                            let row = row.unwrap_or_else(|| TerminalPage::home_terminal(None));
+                            snapshot.terminal_pages.push(row);
+                        }
                         let changed = self.snapshot.entries != snapshot.entries
                             || self.snapshot.terminal_pages != snapshot.terminal_pages;
                         self.snapshot = snapshot;
@@ -230,7 +247,7 @@ mod tests {
 
     use super::{fetch_snapshot, HttpClient, PluginUiPoller, PluginUiState, PluginUiUpdate};
     use crate::daemon::{DaemonEndpoint, Source};
-    use crate::plugin::ui_state::{UiEntry, UiSnapshot};
+    use crate::plugin::ui_state::{TerminalPage, UiEntry, UiSnapshot};
     use crate::tui::worker::Worker;
     use aoe_plugin_api::UiSlot;
 
@@ -269,9 +286,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_terminal_check_keeps_the_plugin_answer_unless_the_login_was_refused() {
+    async fn a_failed_terminal_check_keeps_its_row_and_the_plugin_answer_unless_refused() {
         use axum::{http::StatusCode, routing::get, Json, Router};
         let plugins = snapshot("fresh", 1);
+        let row = TerminalPage::home_terminal(Some("shell".into()));
+        let mut shown = snapshot("old", 0);
+        shown.terminal_pages.push(row.clone());
         for (status, kept) in [
             (StatusCode::INTERNAL_SERVER_ERROR, true),
             (StatusCode::UNAUTHORIZED, false),
@@ -290,9 +310,11 @@ mod tests {
             let fetched = fetch_snapshot(&client).await;
             server.abort();
             assert_eq!(fetched.is_ok(), kept);
-            if let Ok(fetched) = fetched {
-                assert_eq!(fetched.entries, plugins.entries);
-                assert!(fetched.terminal_pages[0].is_home_terminal());
+            if let Ok(update) = fetched {
+                let mut state = state(shown.clone(), update);
+                assert!(state.apply_pending());
+                assert_eq!(state.snapshot.entries, plugins.entries);
+                assert_eq!(state.snapshot.terminal_pages, [row.clone()]);
             }
         }
     }
