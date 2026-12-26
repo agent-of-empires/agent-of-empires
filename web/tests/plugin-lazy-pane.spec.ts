@@ -177,6 +177,44 @@ test.describe("Plugin pane buttons", () => {
     await expect.poll(() => actions).toEqual([[SESSION, 13]]);
   });
 
+  const long = { kind: "note", text: "Example text. ".repeat(2000) };
+  const section = (...children: object[]) => ({ kind: "section", title: "Moved here", scroll: true, children });
+
+  test("the focus follows an action that a refresh moves to another section", async ({ page }) => {
+    const blocks: Record<string, object[]> = { [SESSION]: [merge(12), merge(13)] };
+    const { actions } = await openPane(page, SESSION, blocks);
+    const button = page.getByRole("button", { name: "Merge 12" });
+    await button.focus();
+
+    blocks[SESSION] = [merge(13), section(merge(12))];
+    await expect(page.getByText("Moved here")).toBeVisible();
+    await expect(button).toBeFocused();
+    await expect(button).toBeInViewport();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => actions).toEqual([[SESSION, 12]]);
+  });
+
+  for (const [where, moved] of [
+    ["the pane", [long, section(merge(12))]],
+    ["a scrolled section", [section(long, merge(12))]],
+  ] as const) {
+    test(`the pane takes the focus when a refresh moves the action out of view in ${where}`, async ({ page }) => {
+      const blocks: Record<string, object[]> = { [SESSION]: [merge(12)] };
+      const { actions, pane } = await openPane(page, SESSION, blocks);
+      const button = page.getByRole("button", { name: "Merge 12" });
+      await button.focus();
+
+      blocks[SESSION] = [...moved];
+      await expect(page.getByText("Moved here")).toBeAttached();
+      await expect(pane).toBeFocused();
+      expect(await pane.evaluate((el) => el.scrollTop)).toBe(0);
+      await page.keyboard.press("Enter");
+      await button.focus();
+      await page.keyboard.press("Enter");
+      await expect.poll(() => actions).toEqual([[SESSION, 12]]);
+    });
+  }
+
   test("Enter does not act in the other session when the session changes under the focus", async ({ page }) => {
     const { actions, pane } = await openPane(page, OTHER, { [SESSION]: [merge(12)], [OTHER]: [merge(12)] });
     const button = page.getByRole("button", { name: "Merge 12" });
