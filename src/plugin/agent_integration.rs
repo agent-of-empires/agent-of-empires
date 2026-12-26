@@ -617,23 +617,30 @@ impl DeclaredAgent {
         } else {
             definition.native_store = None;
         }
-        // An undeclared table stays the bundled one. A declared table replaces the
-        // switches, value options and refused subcommands; the bundled selector and
-        // hook-disabling rules describe the binary, so declared ones only add to them.
+        // An undeclared table stays the bundled one, else the generic one. A declared table
+        // replaces the switches, value options and refused subcommands; the bundled selector
+        // and hook-disabling rules describe the binary, so declared ones only add to them.
         let grammar = definition.argv_grammar();
         let argv_source = fallback
             .filter(|agent| agent.argv_grammar() == grammar)
             .or_else(|| bundled_agent_for(grammar));
         let bundled = argv_source.and_then(|agent| agent.managed_argv);
-        let floor = selector_floor(argv_source);
-        let merged = definition
+        let table = definition
             .managed_argv
-            .zip(bundled)
-            .map(|(declared, bundled)| MergedArgv::new(declared, bundled, &floor));
-        definition.managed_argv = match &merged {
-            Some(merged) => Some(merged.table(definition.managed_argv.as_ref())),
-            None => definition.managed_argv.or(bundled),
-        };
+            .or(bundled)
+            .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV);
+        // The definition's own resume and fork flags pick a conversation too, whichever table
+        // it ends up with.
+        let floor = union(
+            &argv_source.map_or_else(Vec::new, |agent| selector_floor(agent)),
+            &selector_floor(&definition),
+        );
+        let merged = MergedArgv::new(
+            table,
+            bundled.unwrap_or(crate::agents::ManagedArgv::EMPTY),
+            &floor,
+        );
+        definition.managed_argv = Some(merged.table(&table));
         Some(use_agent(&definition))
     }
 
@@ -682,10 +689,7 @@ fn bundled_agent_for(
 }
 
 /// Native conversation selectors a declaration cannot turn into ordinary options.
-fn selector_floor(agent: Option<&'static crate::agents::AgentDef<'static>>) -> Vec<&'static str> {
-    let Some(agent) = agent else {
-        return Vec::new();
-    };
+fn selector_floor<'a>(agent: &crate::agents::AgentDef<'a>) -> Vec<&'a str> {
     let mut floor = agent
         .managed_argv
         .map_or_else(Vec::new, |argv| argv.selector_flags.to_vec());
@@ -754,12 +758,12 @@ impl<'a> MergedArgv<'a> {
 
     fn table<'b>(
         &'b self,
-        declared: Option<&crate::agents::ManagedArgv<'b>>,
+        base: &crate::agents::ManagedArgv<'b>,
     ) -> crate::agents::ManagedArgv<'b> {
         crate::agents::ManagedArgv {
             value_options: &self.value_options,
             switches: &self.switches,
-            forbidden_subcommands: declared.map_or(&[], |argv| argv.forbidden_subcommands),
+            forbidden_subcommands: base.forbidden_subcommands,
             selector_flags: &self.selector_flags,
             hook_disabling: &self.hook_disabling,
             hook_disabling_unless: &self.hook_disabling_unless,
@@ -1477,7 +1481,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                 });
             lines.extend(managed_argv_consent_lines(
                 argv,
-                &selector_floor(bundled_agent_for(grammar)),
+                &bundled_agent_for(grammar).map_or_else(Vec::new, |agent| selector_floor(agent)),
             ));
         }
         if let Some(resume) = &launch.resume {
@@ -5928,6 +5932,31 @@ sandbox = "unsupported"
                     assert_eq!(agent.fork_strategy, ForkStrategy::Template(args));
                     // The bundled fork flag never becomes an ordinary switch.
                     assert_eq!(agent.managed_argv_table().switches, ["--verbose"]);
+                })
+                .unwrap();
+        }
+    }
+
+    /// A declared resume or fork flag stays a selector when the table is inherited or generic.
+    #[test]
+    fn declared_selectors_leave_an_inherited_argv_table() {
+        let launch = "[agent_integrations.launch.fork]\nargs = \"--agent {parent}\"\n\
+            [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--model\"\n\
+            [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+            host = \"pane_scoped\"\nsandbox = \"unsupported\"\n";
+        for tool in ["zzzeta", "claude"] {
+            let manifest = format!(
+                "id = \"aoe.x\"\nname = \"X\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}\"\n{launch}"
+            );
+            declared_agent(test_registry(&[(manifest, true)]), tool, std::iter::empty())
+                .unwrap()
+                .with_definition(|agent| {
+                    let argv = agent.managed_argv_table();
+                    for flag in ["--agent", "--model"] {
+                        assert!(argv.selector_flags.contains(&flag), "{tool} {flag}");
+                        assert!(!argv.value_options.contains(&flag), "{tool} {flag}");
+                    }
                 })
                 .unwrap();
         }
