@@ -1243,7 +1243,6 @@ mod tests {
         inst.unwritten_pin = Some(super::UnwrittenPin {
             session_id: "claude-session-123".into(),
             launch_id: "launch-1".into(),
-            stores: Vec::new(),
         });
         inst.launch_declaration = Some(LaunchDeclaration {
             plugin: "aoe.capture".into(),

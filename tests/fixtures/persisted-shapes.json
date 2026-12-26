@@ -1845,10 +1845,7 @@
       "unread": "boolean",
       "unwritten_pin": {
         "launch_id": "string",
-        "session_id": "string",
-        "stores": [
-          "string"
-        ]
+        "session_id": "string"
       },
       "view": "string",
       "workspace_info": {
