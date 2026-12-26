@@ -1026,7 +1026,6 @@ function AppContent({
     onPage: isMdUp && !activeSessionId && terminalMatch === null,
     tabAvailable,
   });
-  const refreshHomeTerminals = homeTerminal.refresh;
   const closePaneAny = useCallback(
     (id: string) => {
       // Closing an extra terminal tab kills its tmux shell so it does not leak;
@@ -1037,16 +1036,12 @@ function AppContent({
         // Remove the tab only once the shell is actually killed; if the
         // DELETE fails, keep the tab so the user can retry instead of
         // silently leaking the shell with no way to close it.
-        closeTab(id, async () => {
-          const ended = await killTerminal(shell.sessionId, shell.index);
-          if (shell.sessionId === HOME_OWNER) void refreshHomeTerminals();
-          return ended;
-        });
+        closeTab(id, () => killTerminal(shell.sessionId, shell.index));
         return;
       }
       closeTab(id);
     },
-    [closeTab, refreshHomeTerminals],
+    [closeTab],
   );
   const movePaneAny = useCallback((id: string, dock: DockLocation) => moveTab(id, dock), [moveTab]);
   // The dnd controller works in visible-tab space; map a drop index back to the
@@ -2816,6 +2811,10 @@ function AppContent({
       />
     );
   };
+  // Another browser may have started or ended a shell.
+  const refreshHomeTerminals = () => {
+    if (homeTerminalOffered) void homeTerminal.refresh();
+  };
   const terminalControls = (dock: DockLocation): DockControls => ({
     onNewTerminal: newTerminalFor === undefined ? undefined : () => newShell(dock),
     newTerminalLabel: newTerminalFor === undefined ? undefined : `New terminal for ${newTerminalFor}`,
@@ -2824,6 +2823,7 @@ function AppContent({
       <TerminalSwitcherButton
         groups={shellGroups}
         newTerminalFor={newTerminalFor}
+        onShown={refreshHomeTerminals}
         onPick={pickShell}
         onNew={() => newShell(dock)}
       />
@@ -3847,6 +3847,7 @@ function AppContent({
                 <TerminalSwitcherOverlay
                   groups={shellGroups}
                   newTerminalFor={isMdUp ? newTerminalFor : undefined}
+                  onShown={refreshHomeTerminals}
                   onPick={pickShell}
                   onNew={() => newShell()}
                   onClose={() => setTerminalSwitcherOpen(false)}

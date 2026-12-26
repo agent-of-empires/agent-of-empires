@@ -345,6 +345,13 @@ function firstSharedTerminals(
   return placements;
 }
 
+/** The shared terminal set, or all the saved layouts hold when none was shared yet. */
+function sharedTerminals(s: LayoutStore): TerminalPlacement[] {
+  return s.terminals ?? firstSharedTerminals(s.sessions, "", emptyDockLayout(), emptyDockLayout());
+}
+
+const isHomeTab = (id: TabId) => parseTerminalTabId(id)?.sessionId === HOME_OWNER;
+
 /** The terminal tabs bound to `sessionId`'s shells. */
 export function sessionTerminals(layout: DockLayout, sessionId: string): TerminalPlacement[] {
   return terminalPlacements(layout).filter((t) => parseTerminalTabId(t.id)?.sessionId === sessionId);
@@ -608,12 +615,14 @@ function shownPage(s: LayoutStore): PagePanel {
   const page = s.page ?? { open: false, tabs: [], active: null };
   if (!s.terminals) return page;
   const shared = s.terminals.map((t) => t.id);
-  const own = page.tabs.filter((id) => parseTerminalTabId(id)?.sessionId === HOME_OWNER || shared.includes(id));
+  const own = page.tabs.filter((id) => isHomeTab(id) || shared.includes(id));
   return { ...page, tabs: [...own, ...shared.filter((id) => !own.includes(id))] };
 }
 
 export interface PagePanelApi {
   panel: PagePanel;
+  /** The panel's tabs now, also after an `await`. */
+  currentTabs: () => TabId[];
   /** Shows the panel on `tabId`, adding the tab if it is new. A Session's tab opens in the Sessions' docks too. */
   show: (tabId: TabId) => void;
   hide: () => void;
@@ -621,18 +630,24 @@ export interface PagePanelApi {
   closeTab: (tabId: TabId) => void;
 }
 
+const currentTabs = () => shownPage(readStore()).tabs;
+
 export function usePagePanel(): PagePanelApi {
   const store = useSyncExternalStore(subscribe, readStore);
   const panel = useMemo(() => shownPage(store), [store]);
   const show = useCallback((tabId: TabId) => {
     updateStore((s) => {
-      const { tabs } = shownPage(s);
-      const isNew = !tabs.includes(tabId);
-      const joins = isNew && s.terminals && parseTerminalTabId(tabId)?.sessionId !== HOME_OWNER;
+      let { terminals } = s;
+      if (!isHomeTab(tabId)) {
+        terminals = sharedTerminals(s);
+        if (!terminals.some((t) => t.id === tabId))
+          terminals = [...terminals, { id: tabId, dock: terminals[0]?.dock ?? TERMINAL_DOCK }];
+      }
+      const { tabs } = shownPage({ ...s, terminals });
       return {
         ...s,
-        terminals: joins ? [...s.terminals!, { id: tabId, dock: s.terminals![0]?.dock ?? TERMINAL_DOCK }] : s.terminals,
-        page: { open: true, tabs: isNew ? [...tabs, tabId] : tabs, active: tabId },
+        terminals,
+        page: { open: true, tabs: tabs.includes(tabId) ? tabs : [...tabs, tabId], active: tabId },
       };
     });
   }, []);
@@ -642,12 +657,12 @@ export function usePagePanel(): PagePanelApi {
       const page = withoutPageTab(shownPage(s), tabId);
       return {
         ...s,
-        terminals: s.terminals?.filter((t) => t.id !== tabId) ?? null,
+        terminals: (isHomeTab(tabId) ? s.terminals : sharedTerminals(s))?.filter((t) => t.id !== tabId) ?? null,
         page: { ...page, open: page.open && page.tabs.length > 0 },
       };
     });
   }, []);
-  return { panel, show, hide, closeTab };
+  return { panel, currentTabs, show, hide, closeTab };
 }
 
 export interface PaneLayoutApi {

@@ -209,6 +209,16 @@ describe("page terminal panel", () => {
     act(() => page.current.closeTab("terminal:home:0"));
     expect(page.current.panel).toEqual({ open: false, tabs: [], active: null });
   });
+
+  it("closes a Session's tab there too when the layouts were saved before tabs were shared", () => {
+    const sessions = { s1: layout(["terminal:s1:0", "terminal:s1:1"]), s2: layout(["terminal:s2:0"]) };
+    localStorage.setItem(V3_KEY, JSON.stringify({ version: 3, sessions }));
+    const session = renderHook(() => usePaneLayout("s1", false, CLOSED, NO_PLUGINS)).result;
+    const page = renderHook(() => usePagePanel()).result;
+    act(() => page.current.show("terminal:s1:1"));
+    act(() => page.current.closeTab("terminal:s1:1"));
+    expect(dockTabs(session.current.layout, "right")).toEqual(["terminal:s1:0", "terminal:s2:0"]);
+  });
 });
 
 describe("usePaneLayout file edit guard", () => {

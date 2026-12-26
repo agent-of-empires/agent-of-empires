@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { fetchHomeTerminals, killTerminal } from "../lib/api";
-import { reportError } from "../lib/logger";
+import { subscribeHomeShells } from "../lib/homeShells";
+import { reportError } from "../lib/toastBus";
 import { freeHomeIndex } from "../lib/pairedShells";
 import { usePagePanel } from "../lib/paneLayout";
 import { HOME_OWNER, homeTabId, parseTerminalTabId } from "../lib/panes";
@@ -20,7 +21,7 @@ interface Args {
 
 /** The home terminal and the panel that shows it on every page without a Session. */
 export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
-  const { panel, show, hide, closeTab } = usePagePanel();
+  const { panel, currentTabs, show, hide, closeTab } = usePagePanel();
   const [running, setRunning] = useState<number[]>([]);
   const mounted = useRef(true);
   const refresh = useCallback(async () => {
@@ -36,8 +37,9 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
   }, []);
   // Another browser may have left shells running.
   useEffect(() => {
-    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (enabled) void refresh();
+    if (!enabled) return;
+    void refresh();
+    return subscribeHomeShells(() => void refresh());
   }, [enabled, refresh]);
 
   const tabs = panel.tabs.filter(tabAvailable);
@@ -72,8 +74,13 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
     },
     /** Starts another shell. Asks the Daemon first, since another browser may have one this one never saw. */
     openNew: async () => {
-      const shells = (await refresh()) ?? running;
-      const inTabs = panel.tabs.flatMap((id) => {
+      const shells = await refresh();
+      if (!shells) {
+        reportError("Could not open a new terminal: the server did not list the running ones.");
+        return;
+      }
+      // Read after the answer: another click may have added a tab meanwhile.
+      const inTabs = currentTabs().flatMap((id) => {
         const ref = parseTerminalTabId(id);
         return ref?.sessionId === HOME_OWNER ? [ref.index] : [];
       });
@@ -86,7 +93,6 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
       const { sessionId, index } = parseTerminalTabId(tabId)!;
       if (index >= 1 && !(await killTerminal(sessionId, index))) return;
       closeTab(tabId);
-      if (sessionId === HOME_OWNER) void refresh();
     },
     activate: show,
   };

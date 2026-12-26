@@ -475,9 +475,12 @@ sandbox and outlive the Daemon. `index` is 0 to 31, 0 by default; shell 0 is the
 - `GET /api/home-terminal` lists the running shells: `{"running": [0, 2]}`.
 - `POST /api/home-terminal?index=N` starts shell N, or finds the running one. The optional body is
   `{"size": {"cols": 120, "rows": 40}, "only_if_running": false}`; the answer is
-  `{"tmux_session": "…", "status": "created"}`, or `"exists"`.
-- `DELETE /api/home-terminal?index=N` ends shell N, from 1 up; 0 answers 400.
-- `GET /api/home-terminal/live-ws?index=N` streams it and takes its input, as a paired terminal's socket does.
+  `{"tmux_session": "…", "status": "created", "input_pane": {…}}`, or `"exists"`. `input_pane` names this
+  shell, not just its number, and is missing when the shell ended at once.
+- `DELETE /api/home-terminal?index=N` with the body `{"input_pane": {…}}` ends shell N, from 1 up; 0 answers
+  400. If that shell already ended it answers 204 and leaves a newer shell N alone.
+- `GET /api/home-terminal/live-ws?index=N` streams a running shell and takes its input, as a paired terminal's
+  socket does. It starts none: without a running shell it closes with 4001.
 
 Any signed-in caller may use them, without re-entering the passphrase, as with paired terminals. Plugin and
 session credentials can't. A read-only server answers 403 `read_only` and CityHall mode 403 `cityhall_mode`, an
