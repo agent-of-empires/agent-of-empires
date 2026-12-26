@@ -993,6 +993,17 @@ fn browser_url(urls: &[ServeUrl], allow_plaintext_remote: bool) -> Option<String
     }
 }
 
+/// The port a running Daemon bound. Its launch record keeps the requested one, so `--port 0`
+/// is read back from `serve.url`.
+fn bound_port(requested: u16, urls: &[ServeUrl]) -> u16 {
+    if requested != 0 {
+        return requested;
+    }
+    loopback_url(urls)
+        .and_then(|url| reqwest::Url::parse(&url).ok()?.port())
+        .unwrap_or(0)
+}
+
 /// The URL a browser on this machine can open: the "localhost" alternate, or a
 /// primary whose host is loopback.
 pub(crate) fn loopback_url(urls: &[ServeUrl]) -> Option<String> {
@@ -2329,7 +2340,9 @@ async fn replay_managed_launch(
         }
     }
     if args.tailnet {
-        let running = launch.tailnet.then_some(launch.port);
+        let running = launch
+            .tailnet
+            .then(|| bound_port(launch.port, &read_serve_urls()));
         crate::server::tunnel::preflight_tailnet_port(running).await?;
     }
     retain_rollback_launch(&transaction, &launch, predecessor_passphrase.as_deref())?;
@@ -3039,6 +3052,23 @@ mod tests {
             };
             assert_eq!(super::detaches(&args, supervisor), want, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn port_zero_is_read_back_from_the_loopback_url() {
+        let urls = [
+            super::ServeUrl {
+                label: None,
+                url: "https://node.ts.net/".into(),
+            },
+            super::ServeUrl {
+                label: Some("localhost".into()),
+                url: "http://127.0.0.1:54321/?token=t".into(),
+            },
+        ];
+        assert_eq!(super::bound_port(0, &urls), 54321);
+        assert_eq!(super::bound_port(8081, &urls), 8081);
+        assert_eq!(super::bound_port(0, &[]), 0);
     }
 
     #[test]

@@ -1176,10 +1176,6 @@ async fn preflight_tailnet_port_with(
         return Ok(());
     };
     if let Some(port) = running {
-        // `--port 0` records no bound port, so the route's owner is unknown: don't refuse.
-        if port == 0 {
-            return Ok(());
-        }
         let host = tokio::time::timeout(PROBE_TIMEOUT, tailscale_funnel_host(program))
             .await
             .map_err(anyhow::Error::from)
@@ -3422,7 +3418,7 @@ esac
             (Some(TAILNET_ROUTE), Some(8081), true),
             (Some(TAILNET_ROUTE), None, false),
             (Some(foreign.as_str()), Some(8081), false),
-            (Some(TAILNET_ROUTE), Some(0), true),
+            (Some(foreign.as_str()), Some(0), false),
             (None, Some(8081), false),
         ] {
             let dir = tempfile::tempdir().unwrap();
