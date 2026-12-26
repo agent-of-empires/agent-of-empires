@@ -362,7 +362,9 @@ done
     h.send_keys("r");
     h.wait_for(title);
     let resume = h.terminal_resume_sequence();
-    h.send_keys(ATTACH_KEY);
+    h.send_keys("T"); // Paired-terminal attach surfaces an explicit refusal.
+    h.wait_for("Attachment failed");
+    h.assert_screen_contains("Native interaction is unavailable");
     assert!(
         clients().is_empty(),
         "read-only Daemon allowed a fresh handoff"
