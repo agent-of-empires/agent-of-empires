@@ -405,7 +405,9 @@ impl ApiErrorCode {
             | Self::ProviderWorkerGone
             | Self::ProviderMethodNotFound
             | Self::ProviderRejected => StatusCode::BAD_GATEWAY,
-            Self::ProviderNoWorker | Self::ProviderQueueFull | Self::NoHost => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ProviderNoWorker | Self::ProviderQueueFull | Self::NoHost => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,

@@ -99,14 +99,13 @@ fn a_refused_invoke_shows_a_transient_status() {
         .plugin_ui
         .commands
         .push(command("plugin.acme.desks.open", "Open desks", None));
-    let worker = Worker::seeded_for_test(
-        "aoe-plugin-command-invoke",
-        Err(HttpError::Transport),
-    );
+    let worker = Worker::seeded_for_test("aoe-plugin-command-invoke", Err(HttpError::Transport));
     env.view.plugin_ui.pending_invoke = Some(worker);
 
     assert!(matches!(
-        env.view.plugin_ui.invoke_command("plugin.acme.desks.open", &selected),
+        env.view
+            .plugin_ui
+            .invoke_command("plugin.acme.desks.open", &selected),
         Err(HttpError::PluginJobActive)
     ));
 
