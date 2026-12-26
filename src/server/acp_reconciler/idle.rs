@@ -234,7 +234,7 @@ async fn persist_dormant(state: &AppState, profile: &str, id: &str, dormant: boo
 /// When the session's runner started, as a wait armed before it died with the previous
 /// process. 0, which keeps every wait, when no record tells. The record has whole seconds;
 /// rounding down can keep a wait of the previous process, never drop one of this process.
-fn process_start_ms(id: &str) -> i64 {
+pub(super) fn process_start_ms(id: &str) -> i64 {
     crate::process::worker_registry::load(id)
         .ok()
         .flatten()

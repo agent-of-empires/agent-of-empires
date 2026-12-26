@@ -309,7 +309,9 @@ impl<S: BroadcastSink> Drain<S> {
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
                             spawn_config.seed_history_replay = false;
+                            spawn_config.require_load = false;
                         }
+                        crate::acp::mcp_stamp::McpStamp::release_reload(&self.session_id);
                         if self.clear_pending_context_reset() {
                             self.notify.notify_waiters();
                         }

@@ -89,6 +89,7 @@ impl Tick {
             idle: now,
             rate_limit,
             terminal_repair: now,
+            ..Default::default()
         };
         reconcile_acp_workers(
             state,

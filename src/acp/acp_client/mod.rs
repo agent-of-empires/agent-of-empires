@@ -748,6 +748,7 @@ impl AcpClient {
             mode: ConnectMode::Fresh {
                 stored_acp_session_id: config.stored_acp_session_id.clone(),
                 seed_history_replay: config.seed_history_replay,
+                require_load: config.require_load,
                 fork_from: config.fork_from.clone(),
                 prior_conversation: config.prior_conversation,
                 logged_subagents: config.logged_subagents.clone(),

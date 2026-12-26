@@ -1,6 +1,7 @@
 //! Canonical project reads and explicitly scoped registry commits.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::{
@@ -501,7 +502,9 @@ pub async fn create_project(
         return project_error(StatusCode::BAD_REQUEST, "bad_plugin_setting", &message);
     }
     let sets_access = !project.overrides.mcp_access.is_inherit();
-    commit_project(
+    let changes_mcp = !project.overrides.mcp_toggles.is_empty() || !plugin_settings.is_empty();
+    let signal = state.clone();
+    let response = commit_project(
         state,
         scope,
         (!profile.is_empty()).then_some(profile),
@@ -527,7 +530,16 @@ pub async fn create_project(
             .map(|commit| commit.map_result(ProjectChange::Current))
         },
     )
-    .await
+    .await;
+    note_mcp_change(&signal, changes_mcp, response)
+}
+
+/// Only a project's server switches and plugin settings can change a session's MCP set.
+fn note_mcp_change(state: &AppState, changes_mcp: bool, response: Response) -> Response {
+    if changes_mcp && response.status().is_success() {
+        state.acp_supervisor.note_mcp_changed();
+    }
+    response
 }
 
 #[tracing::instrument(target = "http.api.projects", skip_all)]
@@ -555,7 +567,10 @@ pub async fn delete_project(
     )
     .await;
     let anchored_path = query.path;
-    commit_project(
+    let changes_mcp = Arc::new(AtomicBool::new(false));
+    let removes_mcp = changes_mcp.clone();
+    let signal = state.clone();
+    let response = commit_project(
         state,
         scope,
         query.profile,
@@ -567,6 +582,11 @@ pub async fn delete_project(
                 &name,
                 anchored_path.as_deref(),
                 |entry, effect| {
+                    removes_mcp.store(
+                        !entry.overrides.mcp_toggles.is_empty()
+                            || !entry.overrides.plugin_settings.is_empty(),
+                        Ordering::Relaxed,
+                    );
                     let holds_nothing = entry.overrides.plugin_settings.is_empty()
                         && entry.overrides.mcp_toggles.is_empty()
                         && entry.overrides.mcp_access.is_inherit();
@@ -580,7 +600,8 @@ pub async fn delete_project(
             .map(|commit| commit.map_result(|removed| ProjectChange::Removed(removed.into())))
         },
     )
-    .await
+    .await;
+    note_mcp_change(&signal, changes_mcp.load(Ordering::Relaxed), response)
 }
 #[derive(Default)]
 struct OverridesPatch {
@@ -889,7 +910,9 @@ pub async fn update_project(
         return project_error(StatusCode::BAD_REQUEST, "bad_plugin_setting", &message);
     }
     let anchored_path = query.path;
-    commit_project(
+    let changes_mcp = !patch.mcp_toggles.is_empty() || !patch.plugin_settings.is_empty();
+    let signal = state.clone();
+    let response = commit_project(
         state,
         scope,
         query.profile,
@@ -919,7 +942,8 @@ pub async fn update_project(
             .map(|commit| commit.map_result(ProjectChange::Current))
         },
     )
-    .await
+    .await;
+    note_mcp_change(&signal, changes_mcp, response)
 }
 
 #[cfg(test)]
@@ -992,8 +1016,10 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN);
             assert_eq!(error.as_deref(), Some("elevation_required"));
         }
+        state.acp_supervisor.take_mcp_changed();
         let (status, _) = patch(json!({"overrides": {"smart_rename": true}})).await;
         assert_eq!(status, StatusCode::OK, "other overrides stay non-elevated");
+        assert!(!state.acp_supervisor.take_mcp_changed());
         let toggle = json!({"overrides": {"mcp_toggles": {"docs": true}}});
         let (status, error) = patch(toggle.clone()).await;
         assert_eq!(
@@ -1009,6 +1035,7 @@ mod tests {
         state.login_manager.elevate_session(&session).await;
         let (status, _) = patch(toggle).await;
         assert_eq!(status, StatusCode::OK);
+        assert!(state.acp_supervisor.take_mcp_changed());
         let (status, error) = patch(plugin).await;
         assert_eq!(
             status,

@@ -441,6 +441,11 @@ pub fn remove_proxy_launch_configs(session_id: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn mcp_stamp_path(session_id: &str) -> Result<PathBuf> {
+    validate_session_id(session_id)?;
+    Ok(workers_dir()?.join(format!("{session_id}.mcp-stamp")))
+}
+
 /// A pending restart marker names the runner generation the reconciler may replace.
 pub fn restart_marker_path(session_id: &str) -> Result<PathBuf> {
     crate::process::worker::restart_marker_path(&workers_dir()?, session_id)

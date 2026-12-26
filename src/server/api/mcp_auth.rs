@@ -541,7 +541,12 @@ pub async fn mcp_login_callback(
             }
         };
     }
-    match verified(completed) {
+    let completed = verified(completed);
+    // The redirect stores a login on a GET; a replayed one returned above.
+    if completed.is_ok() {
+        state.acp_supervisor.note_mcp_changed();
+    }
+    match completed {
         Ok(completed) if completed.verified => callback_page(StatusCode::OK, LOGIN_DONE_PAGE),
         Ok(_) => callback_page(StatusCode::OK, LOGIN_UNCONFIRMED_PAGE),
         Err(error) => {

@@ -152,6 +152,9 @@ async fn ask(
         Ok(Err(_)) | Err(_) => None,
     };
     if names.is_none() {
+        crate::acp::mcp_rewrite::note_unanswered();
+    }
+    if names.is_none() && !crate::acp::mcp_rewrite::probing() {
         caller.report_serve_failure(
             worker.plugin_id,
             "The plugin did not return a valid MCP server list; its servers are skipped for this session.",
@@ -194,6 +197,9 @@ async fn servers_with_timeout<'a>(
 
     let (served, losers) = drop_collisions(served);
     for (id, keys) in losers {
+        if crate::acp::mcp_rewrite::probing() {
+            break;
+        }
         caller.report_serve_failure(
             &id,
             &format!(

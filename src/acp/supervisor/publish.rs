@@ -35,6 +35,28 @@ impl<S: BroadcastSink> Supervisor<S> {
         publish_next_persisted(self.sink.as_ref(), &self.next_seqs, session_id, event).0
     }
 
+    /// False when the notice could not be stored.
+    pub fn publish_notice(
+        &self,
+        session_id: &str,
+        severity: &str,
+        title: &str,
+        detail: &str,
+    ) -> bool {
+        publish_next_persisted(
+            self.sink.as_ref(),
+            &self.next_seqs,
+            session_id,
+            &Event::SessionNotice {
+                severity: severity.into(),
+                title: title.into(),
+                description: Some(detail.into()),
+                key: None,
+            },
+        )
+        .1
+    }
+
     /// Publish an `AgentStartupError` for a session whose worker never came online.
     pub fn publish_startup_error(&self, session_id: &str, message: String) {
         self.publish_startup_error_with_cause(session_id, message, None);

@@ -33,6 +33,7 @@ use super::runner_lifecycle::{
 use super::state::{AcpSessionId, Event};
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
 use crate::session::SandboxInfo;
+pub use launch::probe_mcp;
 use teardown::OrphanStops;
 pub use teardown::{Observed, RetirementResources, RetirementTarget};
 
@@ -114,6 +115,17 @@ impl SeqCounter {
     }
 }
 type SharedSet = Arc<std::sync::Mutex<HashSet<String>>>;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct McpCheck {
+    /// The forwarded set differs; only the restart is outstanding.
+    pub changed: bool,
+    /// The session was told a background command holds the restart.
+    pub announced: bool,
+    /// Probes a plugin left unanswered.
+    pub unanswered: u8,
+    pub not_before: Option<std::time::Instant>,
+}
 
 type RestartRequests = Arc<
     std::sync::Mutex<
@@ -348,6 +360,10 @@ pub struct Supervisor<S: BroadcastSink> {
     claim_reopen_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Build-stale sessions draining a turn before the reconciler respawns them.
     respawn_pending: SharedSet,
+    /// An MCP write happened, so launch stamps need comparing.
+    mcp_changed: std::sync::atomic::AtomicBool,
+    /// Sessions still to be compared with, or restarted for, the current MCP set.
+    mcp_checks: std::sync::Mutex<HashMap<String, McpCheck>>,
     /// Sessions parked on a compatibility rejection, keyed to the failing binary.
     incompatible_binaries: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Sessions the reconciler must fresh-spawn next tick, bypassing its `attempted` guard.
@@ -687,6 +703,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             #[cfg(test)]
             claim_reopen_hook: std::sync::Mutex::new(None),
             respawn_pending: Arc::default(),
+            mcp_changed: Default::default(),
+            mcp_checks: Default::default(),
             incompatible_binaries: Arc::default(),
             force_respawn: Arc::default(),
             restart_budget_resets: Default::default(),
@@ -721,6 +739,45 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     pub fn clear_respawn_pending(&self, session_id: &str) {
         lock_recover(&self.respawn_pending).remove(session_id);
+    }
+
+    pub fn note_mcp_changed(&self) {
+        self.mcp_changed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn take_mcp_changed(&self) -> bool {
+        self.mcp_changed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Compare this session again; an announced hold stays announced.
+    pub fn queue_mcp_check(&self, session_id: &str) {
+        let mut checks = lock_recover(&self.mcp_checks);
+        let announced = checks.get(session_id).is_some_and(|c| c.announced);
+        checks.insert(
+            session_id.to_string(),
+            McpCheck {
+                announced,
+                ..Default::default()
+            },
+        );
+    }
+
+    pub fn mcp_checks(&self) -> Vec<(String, McpCheck)> {
+        lock_recover(&self.mcp_checks)
+            .iter()
+            .map(|(id, check)| (id.clone(), *check))
+            .collect()
+    }
+
+    /// `None` when nothing is left to do.
+    pub fn set_mcp_check(&self, session_id: &str, check: Option<McpCheck>) {
+        let mut checks = lock_recover(&self.mcp_checks);
+        match check {
+            Some(check) => checks.insert(session_id.to_string(), check),
+            None => checks.remove(session_id),
+        };
     }
 
     pub fn running_identity(&self, session_id: &str) -> Option<RunnerIdentity> {
@@ -835,6 +892,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             .get(session_id)
             .map(|counter| counter.life);
         self.forget_session(session_id)?;
+        crate::acp::mcp_stamp::McpStamp::forget(session_id)?;
         self.sink.delete_session_events(session_id, life, checked)
     }
 

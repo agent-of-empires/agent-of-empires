@@ -1,5 +1,6 @@
 //! Bringing a worker up: admission, spawn, attach, and the launch environment.
 
+use crate::acp::mcp_stamp::McpStamp;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -741,30 +742,39 @@ impl<S: BroadcastSink> Supervisor<S> {
         let socket_path = worker_registry::socket_path_for(&req.session_id).map_err(|e| {
             SupervisorError::Acp(AcpError::Spawn(format!("worker socket path: {e:#}")))
         })?;
-        let resolved_mcp = resolve_mcp_servers(
-            McpAgent {
-                key: discovery_key(req.sandbox_info.is_some(), &req.agent, native),
-                adapter: native,
-            },
-            &req.session_id,
-            req.source_profile.clone(),
-            McpPaths {
-                cwd: req.cwd.clone(),
-                config_path: req.config_path.clone(),
-                sandboxed: req.sandbox_info.is_some(),
-            },
-            McpHostEnv {
-                session_env: host_environment.clone(),
-                native_config_override: claude_config_dir,
-            },
-            McpSandboxScope {
-                sandbox_info: req.sandbox_info.as_ref(),
-                workspace_info: req.workspace_info.as_ref(),
-                runtime: Default::default(),
-            },
-            "MCP resolution task failed",
-        )
-        .await;
+        let (resolved_mcp, unanswered) =
+            crate::acp::mcp_rewrite::noting_unanswered(resolve_mcp_servers(
+                McpAgent {
+                    key: discovery_key(req.sandbox_info.is_some(), &req.agent, native),
+                    adapter: native,
+                },
+                &req.session_id,
+                req.source_profile.clone(),
+                McpPaths {
+                    cwd: req.cwd.clone(),
+                    config_path: req.config_path.clone(),
+                    sandboxed: req.sandbox_info.is_some(),
+                },
+                McpHostEnv {
+                    session_env: host_environment.clone(),
+                    native_config_override: claude_config_dir,
+                },
+                McpSandboxScope {
+                    sandbox_info: req.sandbox_info.as_ref(),
+                    workspace_info: req.workspace_info.as_ref(),
+                    runtime: Default::default(),
+                },
+                "MCP resolution task failed",
+            ))
+            .await;
+        // The worker a reload replaced may have run with a server rewritten or removed.
+        if unanswered && McpStamp::reload_held(&req.session_id) {
+            return Err(SupervisorError::Acp(AcpError::Spawn(
+                "a plugin did not answer or the MCP settings could not be read, so the MCP \
+                 reload cannot apply its changes; restart the session to start without them"
+                    .into(),
+            )));
+        }
         let mcp_notices = resolved_mcp.notices();
         let ResolvedMcp {
             servers: mcp_servers,
@@ -855,6 +865,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 mcp_servers,
                 mcp_credentials,
                 seed_history_replay,
+                require_load: McpStamp::conversation_held(&req.session_id),
                 prior_conversation: req.prior_conversation,
                 logged_subagents: Default::default(),
                 artifact_dir: crate::session::artifacts::session_artifact_dir(&req.session_id).ok(),
@@ -2295,6 +2306,8 @@ pub(super) struct ResolvedMcp {
     pub(super) credentials: crate::acp::mcp_rewrite::McpCredentialEnv,
     pub(super) toggles_unreadable: Option<String>,
     pub(super) login_notices: Vec<Event>,
+    /// Absent when resolution failed.
+    fingerprint: Option<String>,
 }
 
 impl ResolvedMcp {
@@ -2304,6 +2317,7 @@ impl ResolvedMcp {
             credentials: Default::default(),
             toggles_unreadable: None,
             login_notices: Vec::new(),
+            fingerprint: None,
         }
     }
 
@@ -2338,6 +2352,51 @@ impl<'a> McpAgent<'a> {
     }
 }
 
+/// Re-resolves what `launched` would forward now, without telling any session. The flag is
+/// true when a plugin did not answer, so the result may lack its servers.
+pub async fn probe_mcp(
+    session_id: &str,
+    launched: &McpStamp,
+    sandbox_info: Option<&crate::session::SandboxInfo>,
+    workspace_info: Option<&crate::session::WorkspaceInfo>,
+) -> Option<(McpStamp, bool)> {
+    let session_env = launched
+        .env_config_dir
+        .iter()
+        .map(|dir| ("CLAUDE_CONFIG_DIR".to_string(), dir.clone()))
+        .collect();
+    let (resolved, unanswered) = crate::acp::mcp_rewrite::probe(resolve_mcp_servers(
+        McpAgent {
+            key: &launched.agent_key,
+            adapter: &launched.adapter,
+        },
+        session_id,
+        launched.profile.clone(),
+        McpPaths {
+            cwd: launched.cwd.clone(),
+            config_path: launched.config_path.clone(),
+            sandboxed: sandbox_info.is_some(),
+        },
+        McpHostEnv {
+            session_env,
+            native_config_override: launched.native_config_override.clone(),
+        },
+        McpSandboxScope {
+            sandbox_info,
+            workspace_info,
+            runtime: Default::default(),
+        },
+        "MCP change check failed",
+    ))
+    .await;
+    let fingerprint = resolved.fingerprint?;
+    let now = McpStamp {
+        fingerprint,
+        ..launched.clone()
+    };
+    Some((now, unanswered))
+}
+
 pub(super) async fn resolve_mcp_servers(
     agent: McpAgent<'_>,
     session_id: &str,
@@ -2358,6 +2417,20 @@ pub(super) async fn resolve_mcp_servers(
     let sandboxed = paths.sandboxed;
     let sandbox_info = scope.sandbox_info.filter(|info| info.enabled).cloned();
     let projection_env = session_env.clone();
+    let mut stamp = McpStamp {
+        agent_key: agent_key.to_string(),
+        adapter: adapter.to_string(),
+        profile: profile.clone(),
+        cwd: paths.cwd.clone(),
+        config_path: paths.config_path.clone(),
+        native_config_override: native_config_override.clone(),
+        env_config_dir: session_env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+            .map(|(_, value)| value.clone()),
+        fingerprint: String::new(),
+    };
     let workspace_info = scope.workspace_info.cloned();
     let hook_applies = crate::acp::mcp_rewrite::rewriter_applies(true);
     let scope_runtime = scope.runtime;
@@ -2423,6 +2496,9 @@ pub(super) async fn resolve_mcp_servers(
             return ResolvedMcp::without_credentials(Vec::new());
         }
     };
+    if toggles_unreadable.is_some() {
+        crate::acp::mcp_rewrite::note_unanswered();
+    }
     // Read the accepted tokens after the definitions so they cover every token those hold.
     // Dropped before the hook, which must never see a daemon token, and again after it, since
     // the hook can add servers.
@@ -2561,6 +2637,32 @@ pub(super) async fn resolve_mcp_servers(
         ctx.sandbox_socket()
             .unwrap_or(crate::session::mcp::daemon_endpoint::SandboxSocket::Unchecked)
     });
+    stamp.fingerprint = crate::acp::mcp_stamp::fingerprint(
+        resolved
+            .iter()
+            .filter(|s| expands_refs || !matches!(s.provenance, McpProvenance::Plugin { .. }))
+            .map(|s| {
+                // These alone get no launch environment expanded into their headers.
+                let isolated = matches!(
+                    s.provenance,
+                    McpProvenance::Plugin { .. } | McpProvenance::ProjectLocal
+                );
+                (
+                    &s.def,
+                    isolated,
+                    logins
+                        .id_for(s)
+                        .filter(|_| expands_refs)
+                        .map(|id| (logins.needs_login(&id), id)),
+                )
+            }),
+    );
+    if !crate::acp::mcp_rewrite::probing() {
+        if let Err(error) = stamp.save(session_id) {
+            warn!(target: "acp.mcp", session = %session_id, %error, "MCP changes will not restart this session");
+        }
+    }
+    let fingerprint = Some(stamp.fingerprint);
     let mut login_notices = Vec::new();
     let resolved = forward_oauth_logins(
         resolved,
@@ -2613,6 +2715,7 @@ pub(super) async fn resolve_mcp_servers(
         return ResolvedMcp {
             toggles_unreadable,
             login_notices,
+            fingerprint,
             ..ResolvedMcp::without_credentials(servers)
         };
     }
@@ -2637,6 +2740,7 @@ pub(super) async fn resolve_mcp_servers(
         credentials: credentials.into(),
         toggles_unreadable,
         login_notices,
+        fingerprint,
     }
 }
 
@@ -5138,6 +5242,22 @@ time.sleep(60)
                 "{swapped}: a server the hook redefined must not receive session env values"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reload_does_not_launch_past_a_failed_rewrite() {
+        use crate::acp::mcp_rewrite::test_support::SlotGuard;
+        use crate::plugin::mcp_serve::test_support::ServingRewriter;
+
+        let (_home, _tmp) = isolate_home();
+        let _slot = SlotGuard::install(ServingRewriter::new(Vec::new(), true));
+        let supervisor = Supervisor::new(VecSink::new());
+        let request = spawn_request("reload-rewrite");
+
+        assert!(supervisor.spawn_config(&request, 1).await.is_ok());
+        McpStamp::hold_reload("reload-rewrite", false).unwrap();
+        assert!(supervisor.spawn_config(&request, 1).await.is_err());
     }
 
     #[tokio::test]

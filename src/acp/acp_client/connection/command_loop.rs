@@ -641,6 +641,7 @@ impl Session {
                     "conversation reset: session/new succeeded, swapped acp_session_id"
                 );
                 self.shared.terminal_claim.clear_failed_outcome();
+                crate::acp::mcp_stamp::McpStamp::note_started_empty(&label, &new_id.0);
                 self.shared.emit(Event::SessionCleared).await;
                 self.shared
                     .emit(Event::SessionContextReset {

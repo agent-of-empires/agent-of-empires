@@ -2725,7 +2725,7 @@ async fn cli_login_logout_auth_round_trip() {
         login
             .output
             .stdout
-            .contains("Logged in. Running sessions need a respawn."),
+            .contains("Logged in. Structured sessions restart once idle."),
         "{}",
         login.output.stdout
     );
@@ -5278,7 +5278,7 @@ async fn cli_login_waits_for_the_daemon_callback_without_a_paste() {
         .unwrap();
     assert_eq!(status.code(), Some(0), "{printed}{rest} {stderr}");
     assert!(
-        rest.contains("Logged in. Running sessions need a respawn."),
+        rest.contains("Logged in. Structured sessions restart once idle."),
         "{rest}"
     );
     assert!(!stderr.contains("Paste"), "{stderr}");
