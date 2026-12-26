@@ -251,7 +251,7 @@ mod tests {
     use super::*;
 
     /// The local config may name another default than the connected Daemon's.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_omitted_profile_is_the_connected_daemons_default() {
         let app = axum::Router::new().route(
             "/api/runtime/snapshot",
@@ -273,6 +273,28 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = DaemonClient::new(&format!("http://{address}"), None).unwrap();
 
+        // Wait for the mock daemon to actually serve before measuring. Under load
+        // the spawned server task may not be scheduled immediately, so the first
+        // request can otherwise sit in the listen backlog until the client's
+        // 15-second timeout fires.
+        let ready_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                client.runtime_snapshot("e"),
+            )
+            .await
+            {
+                Ok(Ok(_)) => break,
+                _ => {
+                    if tokio::time::Instant::now() >= ready_deadline {
+                        panic!("mock daemon did not become ready");
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+
         for (given, expected) in [("", "remote"), ("work", "work")] {
             let group = group_location(&client, "e", given, "team").await.unwrap();
             assert_eq!(
@@ -283,5 +305,6 @@ mod tests {
         let replaced = group_location(&client, "checked earlier", "", "team").await;
         assert!(replaced.is_err(), "another Daemon's default is not used");
         server.abort();
+        let _ = server.await;
     }
 }
