@@ -1566,12 +1566,11 @@ impl Instance {
             ..sandbox.clone()
         };
         let structured = self.view == View::Structured;
-        // A structured launch resolves profile and repository settings, so admission does too.
+        // Every view's launch resolves profile and repository settings, so admission does too.
         let resolved;
-        let session = match (structured, repo_session) {
-            (false, _) => &launch_config.profile.session,
-            (true, Some(session)) => session,
-            (true, None) => {
+        let session = match repo_session {
+            Some(session) => session,
+            None => {
                 resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                     profile,
                     std::path::Path::new(&self.project_path),
@@ -2525,6 +2524,30 @@ mod tests {
         }
         std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
         std::env::remove_var("ANTHROPIC_VERTEX_PROJECT_ID");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn login_admission_reads_repository_providers_in_both_views() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            project.path().join(".agent-of-empires/config.toml"),
+            "[session]\nagent_detect_as = { work-claude = \"claude\" }\n",
+        )
+        .unwrap();
+        let mut inst = sandboxed_instance("work-claude");
+        inst.project_path = project.path().to_string_lossy().into_owned();
+        inst.agent_provider = Some("vertex".to_string());
+        let name = inst.effective_profile();
+        let config =
+            crate::session::storage::local_launch_configuration(&name, inst.repo_config_path());
+        for view in [View::Terminal, View::Structured] {
+            inst.view = view;
+            let auth = inst.launch_auth(&config, &name, None, None, &[], Vec::new());
+            assert!(auth.var("CLAUDE_CODE_USE_VERTEX").is_some(), "{view:?}");
+        }
     }
 
     fn sandboxed_instance(tool: &str) -> Instance {
