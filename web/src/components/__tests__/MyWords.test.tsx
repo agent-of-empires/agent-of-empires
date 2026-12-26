@@ -74,9 +74,90 @@ it("keeps the form with the reason when the Daemon refuses a word", async () => 
   render(<MyWords />);
   fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
   fireEvent.change(screen.getByLabelText("Always write it for"), { target: { value: "pool request" } });
+  // As in Safari, where a clicked button takes no focus.
+  screen.getByLabelText("Word").blur();
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect((await screen.findByRole("alert")).textContent).toBe(message);
   expect(screen.getByLabelText<HTMLInputElement>("Always write it for").value).toBe("pool request");
+  expect(document.activeElement).toBe(screen.getByLabelText("Word"));
+});
+
+it("leaves what the user moved on to alone when a late answer comes, and reports a refusal", async () => {
+  const words = ["merge", "nginx"].map((word) => ({ word, heard: [] as string[] }));
+  const waiting: ((answer: Response) => void)[] = [];
+  const late = () => new Promise<Response>((resolve) => waiting.push(resolve));
+  server.use(listed(...words), http.put("*/api/speech/words", late), http.delete("*/api/speech/words", late));
+  const error = vi.fn();
+  toastBus.handler = { error, info: vi.fn(), infoAction: () => () => {} };
+  render(<MyWords />);
+  const heard = () => screen.getByLabelText<HTMLInputElement>("Always write it for");
+  const answerAfterMovingOn = async (button: string, answer: Response) => {
+    fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
+    fireEvent.click(screen.getByRole("button", { name: button }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit nginx" }));
+    fireEvent.change(heard(), { target: { value: "engine" } });
+    await waitFor(() => expect(waiting).toHaveLength(1));
+    waiting.pop()!(answer);
+  };
+  for (const [button, message] of [
+    ["Save", "No room"],
+    ["Delete", "No disk"],
+  ] as const) {
+    await answerAfterMovingOn(button, HttpResponse.json({ error: "speech_word_refused", message }, { status: 400 }));
+    await waitFor(() => expect(error).toHaveBeenLastCalledWith(`merge: ${message}`));
+  }
+  const saved = [{ word: "merge", heard: ["murge"] }, words[1]];
+  await answerAfterMovingOn("Save", HttpResponse.json({ words: saved, hinted: 2 }));
+  await screen.findByRole("button", { name: /for murge$/ });
+  expect(heard().value).toBe("engine");
+});
+
+it("sends a change once the one before it is answered, so the newest list stays", async () => {
+  const [merge, nginx] = ["merge", "nginx"].map((word) => ({ word, heard: [] as string[] }));
+  const waiting: ((answer: Response) => void)[] = [];
+  server.use(
+    listed(merge!, nginx!),
+    http.delete("*/api/speech/words", () => HttpResponse.json({ words: [nginx], hinted: 1 })),
+    http.put("*/api/speech/words", () => new Promise<Response>((resolve) => waiting.push(resolve))),
+  );
+  let undo: () => unknown = () => {};
+  toastBus.handler = { error: vi.fn(), info: vi.fn(), infoAction: (_, __, act) => ((undo = act), () => {}) };
+  render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(rows()).toEqual(["Edit nginx"]));
+
+  fireEvent.click(screen.getByRole("button", { name: "Edit nginx" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  undo();
+  await waitFor(() => expect(waiting).toHaveLength(1));
+  waiting[0]!(HttpResponse.json({ words: [nginx], hinted: 1 }));
+  await waitFor(() => expect(waiting).toHaveLength(2));
+  waiting[1]!(HttpResponse.json({ words: [merge, nginx], hinted: 2 }));
+  await waitFor(() => expect(rows()).toEqual(["Edit merge", "Edit nginx"]));
+});
+
+it("takes the commas of other keyboards, and leaves the keys of an input method to it", async () => {
+  const saved = vi.fn();
+  server.use(
+    listed(),
+    http.put("*/api/speech/words", async ({ request }) => {
+      saved(await request.json());
+      return HttpResponse.json({ words: [], hinted: 0 });
+    }),
+  );
+  render(<MyWords />);
+  fireEvent.change(await search(), { target: { value: "拉取请求" } });
+  fireEvent.keyDown(await search(), { key: "Enter", keyCode: 229 });
+  expect(screen.queryByLabelText("Always write it for")).toBeNull();
+  fireEvent.keyDown(await search(), { key: "Enter" });
+  const heard = screen.getByLabelText("Always write it for");
+  fireEvent.change(heard, { target: { value: "提取请求，提去请求、提曲请求" } });
+  fireEvent.keyDown(heard, { key: "Escape", isComposing: true });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await waitFor(() =>
+    expect(saved).toHaveBeenCalledWith({ word: "拉取请求", heard: ["提取请求", "提去请求", "提曲请求"] }),
+  );
 });
 
 const search = () => screen.findByLabelText<HTMLInputElement>("Search or add a word");
@@ -134,11 +215,12 @@ it("keeps what is typed in a row, and gives the focus back to the search field",
   expect(document.activeElement).toBe(await search());
 });
 
-it("says what is wrong when the list cannot be read", async () => {
-  const message = "My words cannot be read or saved. Check /home/me/speech-words.json";
-  server.use(
-    http.get("*/api/speech/words", () => HttpResponse.json({ error: "speech_store_failed", message }, { status: 500 })),
-  );
+const damaged = "My words cannot be read or saved. Check /home/me/speech-words.json";
+it.each([
+  [damaged, () => HttpResponse.json({ error: "speech_store_failed", message: damaged }, { status: 500 })],
+  ["This Daemon does not have My words.", () => HttpResponse.html("<title>aoe</title>")],
+])("says what is wrong when the list cannot be read: %s", async (message, answer) => {
+  server.use(http.get("*/api/speech/words", answer));
   render(<MyWords />);
   expect(await screen.findByText(message)).toBeTruthy();
 });

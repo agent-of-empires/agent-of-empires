@@ -6,9 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
-use unicode_segmentation::GraphemeCursor;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-use super::MAX_HINT_CHARS;
+use super::{clean_hint, MAX_HINT_CHARS};
 use crate::util::secure_store::{check_path_security, write_private};
 
 const MAX_WORDS: usize = 1000;
@@ -111,24 +111,33 @@ pub fn change(
 
 /// Replaces what the server heard instead of a word, and remembers which words were used.
 pub fn apply(text: &str) -> anyhow::Result<String> {
-    let _list = LIST.lock();
-    let mut list = load()?;
+    // Without the lock, since a long text takes a while.
+    let list = load()?;
     let (text, used) = list.replace(text);
     let now = now();
-    let mut stale = false;
-    for index in used {
-        let word = &mut list.words[index];
-        if now.saturating_sub(word.used) >= USED_STEP_SECS {
-            word.used = now;
-            stale = true;
-        }
-    }
-    if stale {
-        if let Err(e) = list.save() {
+    let stale: Vec<&str> = used
+        .into_iter()
+        .map(|index| &list.words[index])
+        .filter(|word| now.saturating_sub(word.used) >= USED_STEP_SECS)
+        .map(|word| word.word.as_str())
+        .collect();
+    if !stale.is_empty() {
+        if let Err(e) = mark_used(&stale, now) {
             tracing::warn!(target: "http.api.speech", "last use of My words: {e:#}");
         }
     }
     Ok(text)
+}
+
+fn mark_used(words: &[&str], now: u64) -> anyhow::Result<()> {
+    let _list = LIST.lock();
+    let mut list = load()?;
+    for word in &mut list.words {
+        if words.contains(&word.word.as_str()) {
+            word.used = now;
+        }
+    }
+    list.save()
 }
 
 impl MyWords {
@@ -152,9 +161,11 @@ impl MyWords {
         let mut words: Vec<_> = self.words.iter().collect();
         words.sort_by_key(|word| std::cmp::Reverse(word.used));
         let mut total = 0;
+        let mut seen = std::collections::HashSet::new();
         words
             .into_iter()
-            .map(|word| word.word.clone())
+            .map(|word| clean_hint(&word.word))
+            .filter(|hint| seen.insert(hint.to_lowercase()))
             .take(MAX_HINTED)
             .take_while(|word| {
                 total += word.chars().count();
@@ -177,7 +188,13 @@ impl MyWords {
         }
         let old = request
             .replaces
-            .and_then(|old| self.words.iter().position(|known| same(&known.word, &old)));
+            .map(|old| {
+                self.words
+                    .iter()
+                    .position(|known| same(&known.word, &old))
+                    .ok_or_else(|| format!("“{old}” is no longer in the list"))
+            })
+            .transpose()?;
         for (index, known) in self.words.iter().enumerate() {
             if Some(index) == old {
                 continue;
@@ -253,8 +270,8 @@ impl MyWords {
                 None => (next.len_utf8(), &rest[..next.len_utf8()]),
             };
             out.push_str(written);
-            before = rest[..len].chars().next_back();
             rest = &rest[len..];
+            before = last_letter(&text[..text.len() - rest.len()]);
         }
         (out, used)
     }
@@ -288,6 +305,19 @@ fn in_spaced_word(c: char) -> bool {
             | '\u{20000}'..='\u{3FFFF}')
 }
 
+/// Without the accents and marks that can follow it as characters of their own.
+fn last_letter(text: &str) -> Option<char> {
+    text.graphemes(true).next_back()?.chars().next()
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(c,
+        '\u{1100}'..='\u{11FF}'
+        | '\u{3130}'..='\u{318F}'
+        | '\u{A960}'..='\u{A97F}'
+        | '\u{AC00}'..='\u{D7FF}')
+}
+
 /// The length of `wanted` at the start of `text`, in any case. Where words have spaces between them,
 /// only as whole words.
 fn starts_with_word(text: &str, before: Option<char>, wanted: &str) -> Option<usize> {
@@ -314,12 +344,15 @@ fn starts_with_word(text: &str, before: Option<char>, wanted: &str) -> Option<us
         rest = &rest[got.len_utf8()..];
     }
     let len = text.len() - rest.len();
-    let last = text[..len].chars().next_back();
+    let last = last_letter(&text[..len]);
     // A Thai vowel or tone mark belongs to the letter before it.
     let whole = GraphemeCursor::new(len, text.len(), true)
         .is_boundary(text, 0)
         .unwrap_or(true);
-    (whole && !inside(last, rest.chars().next())).then_some(len)
+    let next = rest.chars().next();
+    // A Korean particle follows its word without a space.
+    let ends = next.is_some_and(is_hangul) || !inside(last, next);
+    (whole && ends).then_some(len)
 }
 
 #[cfg(test)]
@@ -350,6 +383,8 @@ mod tests {
             ("C++", &["see plus plus"]),
             ("拉取请求", &["提取请求"]),
             ("queue", &["คิว"]),
+            ("rebase", &["리베이스"]),
+            ("coffee", &["cafe\u{301}"]),
         ]);
         for (said, wanted) in [
             (
@@ -367,6 +402,12 @@ mod tests {
             ("请看提取请求的评论", "请看拉取请求的评论"),
             ("请用cube control部署", "请用kubectl部署"),
             ("ดูคิวนี้ คิว่า", "ดูqueueนี้ คิว่า"),
+            ("리베이스를 cube control은", "rebase를 kubectl은"),
+            ("프리베이스 cube controls", "프리베이스 cube controls"),
+            (
+                "cafe\u{301}s cafe\u{301}clippie clippie",
+                "cafe\u{301}s cafe\u{301}clippie Clippy",
+            ),
         ] {
             assert_eq!(list.replace(said).0, wanted);
         }
@@ -386,6 +427,13 @@ mod tests {
             let hints = list.hints();
             assert_eq!((hints.len(), &hints[0]), (hinted, &names[7]));
         }
+        // Both are sent as "alpha beta".
+        assert_eq!(
+            list(&[("alpha[beta", &[]), ("alpha beta", &[])])
+                .hints()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -404,6 +452,7 @@ mod tests {
         assert!(save("rebase", "KUBECTL", None).is_err());
         assert!(save("Cube control", "cubes", None).is_err());
         assert!(save("clippy", "klippy", Some("Clippy")).is_ok());
+        assert!(save("Clip", "klip", Some("deleted elsewhere")).is_err());
 
         // Counted before the texts are compared, which takes long for thousands of them.
         let request = SaveWord {

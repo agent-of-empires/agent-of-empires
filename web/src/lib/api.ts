@@ -4955,21 +4955,28 @@ export interface SpeechWords {
   hinted: number;
 }
 
-export function fetchSpeechWords(): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
-  return askSpeech("/api/speech/words", {});
+async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
+  const reply = await askSpeech<SpeechWords>("/api/speech/words", init);
+  if (!reply.ok || Array.isArray(reply.words)) return reply;
+  // An older Daemon answers an unknown path with the dashboard's page.
+  return { ok: false, code: "no_words", message: "This Daemon does not have My words." };
+}
+
+export const fetchSpeechWords = () => askWords({});
+
+let lastChange: Promise<unknown> = Promise.resolve();
+/** One change at a time: each answer is the whole list, so a late one would bring an old list back. */
+function changeWords(init: RequestInit) {
+  const change = lastChange.then(() => askWords(init));
+  lastChange = change;
+  return change;
 }
 
 /** `replaces` is the word as it was before an edit. */
-export function saveSpeechWord(
-  entry: SpeechWord,
-  replaces?: string,
-): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
-  return askSpeech("/api/speech/words", jsonInit("PUT", { ...entry, replaces }));
-}
+export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
+  changeWords(jsonInit("PUT", { ...entry, replaces }));
 
-export function deleteSpeechWord(word: string): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
-  return askSpeech("/api/speech/words", jsonInit("DELETE", { word }));
-}
+export const deleteSpeechWord = (word: string) => changeWords(jsonInit("DELETE", { word }));
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 

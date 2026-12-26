@@ -200,8 +200,8 @@ response carries the sign-in. All of it answers `403` in CityHall mode.
 | `GET /api/speech/models` | `{"models": [...]}`, as the Speech server lists them. |
 | `PUT /api/speech` | Body `{"provider": "own" \| "openai" \| "elevenlabs" \| "xai", "address"?, "model"?, "sign_in"?}`. `sign_in` is `{"kind": "none"}`, `{"kind": "key", "key"}`, `{"kind": "basic", "user", "password"}` or `{"kind": "header", "name", "value"}`; without it the saved one is kept while provider and address stay the same. An address needs no scheme, port or `/v1`. The connection is tested and saved only when it works: `{"connection", "seconds"}`. Needs an elevated session and a read-write Daemon. |
 | `DELETE /api/speech` | Forgets the connection and its sign-in (`204`). Same requirements as `PUT`. |
-| `GET /api/speech/words` | My words, newest first: `{"words": [{"word", "heard"}], "hinted"}`. `heard` lists what is always replaced by `word`. They apply only to the user's own server: the `hinted` words used last, up to 50 of them and 400 characters, go along as hints, and the replacements run on every answer, in any case and as whole words; in Chinese, Japanese, Thai and other scripts without spaces between words, anywhere. A cloud provider gets none of it. Refused on a read-only Daemon. |
-| `PUT /api/speech/words` | Body `{"word", "heard"?, "replaces"?}` adds a word, or edits the one named by `replaces`. Answers like `GET`. `400` with a `message` when the word is already in the list, another word already replaces it or the same text, it would replace another word in the list, or the list is full. Needs a read-write Daemon. |
+| `GET /api/speech/words` | My words, newest first: `{"words": [{"word", "heard"}], "hinted"}`. `heard` lists what is always replaced by `word`. They apply only to the user's own server: the `hinted` words used last, up to 50 of them and 400 characters, go along as hints, and the replacements run on every answer, in any case and as whole words; Korean letters may follow, and in Chinese, Japanese, Thai and other scripts without spaces between words they run anywhere. A list that cannot be read is skipped, and the text comes back as heard. A cloud provider gets none of it; a plugin page the user dictates into gets the text with the replacements. Refused on a read-only Daemon. |
+| `PUT /api/speech/words` | Body `{"word", "heard"?, "replaces"?}` adds a word, or edits the one named by `replaces`. Answers like `GET`. `400` with a `message` when the word is already in the list, another word already replaces it or the same text, it would replace another word in the list, the word named by `replaces` is gone, or the list is full. Needs a read-write Daemon. |
 | `DELETE /api/speech/words` | Body `{"word"}`. Answers like `GET`. Same requirement as `PUT`. |
 | `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded; the Daemon puts My words before them and common developer words such as worktree and rebase after them. `AoE-Speech-Provider` may name the `provider` the recording began with; once another one is connected, the request is refused with `speech_changed` and no sound leaves the Daemon. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged, apart from when one of My words was last used. Refused on a read-only Daemon. |
 
@@ -214,8 +214,8 @@ Speech failures carry an `AoE-Error-Code`: `speech_not_configured`, `speech_addr
 `speech_sign_in_refused` (also when the server wants a sign-in and none was given),
 `speech_unreachable`, `speech_failed`, `speech_changed` (the connection was changed or forgotten
 while a new one was tested, or changed during a recording) or `speech_busy` (too many recordings
-are waiting). Two failures are named only in the body: `not_wav` (`415`) and `speech_store_failed`
-(`500`; for My words the message names the file).
+are waiting). Three failures are named only in the body: `not_wav` (`415`),
+`speech_word_refused` (`400`) and `speech_store_failed` (`500`; for My words the message names the file).
 
 ## MCP server login
 

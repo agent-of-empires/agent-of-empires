@@ -21,6 +21,7 @@ import {
   SECTION_DESCRIPTION,
   SECTION_HEADING,
 } from "../lib/surfaces";
+import { isImeComposing } from "../lib/ime";
 import { reportError, toastBus } from "../lib/toastBus";
 
 const FIRST = 12;
@@ -48,31 +49,46 @@ function Edit({
   isNew: boolean;
   draft: Draft | undefined;
   onType: (draft: Draft) => void;
-  onSaved: (list: SpeechWords, word: string) => void;
-  onDeleted: (list: SpeechWords) => void;
+  /** `open` is false when the user moved on before the answer came. */
+  onSaved: (list: SpeechWords, open: boolean, word: string) => void;
+  onDeleted: (list: SpeechWords, open: boolean) => void;
   onRestored: (list: SpeechWords) => void;
   onCancel: () => void;
 }) {
   const { word, heard } = draft;
   const [busy, setBusy] = useBusy();
   const [error, setError] = useState<string | null>(null);
+  const first = useRef<HTMLInputElement>(null);
+  const open = useRef(false);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
 
+  const refused = (why: string) => {
+    if (!open.current) return reportError(`${entry.word}: ${why}`);
+    setError(why);
+    // Safari does not focus a clicked button, so there may be no focus to give back.
+    if (document.activeElement === document.body) first.current?.focus();
+  };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (busy) return;
     setBusy(true);
-    const texts = heard.split(",").filter((text) => text.trim());
+    const texts = heard.split(/[,，、､،]/).filter((text) => text.trim());
     const result = await saveSpeechWord({ word, heard: texts }, isNew ? undefined : entry.word);
     setBusy(false);
-    if (result.ok) onSaved(result, word.trim().replace(/\s+/g, " "));
-    else setError(explainSpeech(result));
+    if (result.ok) onSaved(result, open.current, word.trim().replace(/\s+/g, " "));
+    else refused(explainSpeech(result));
   };
   const remove = async () => {
     setBusy(true);
     const result = await deleteSpeechWord(entry.word);
     setBusy(false);
-    if (!result.ok) return setError(explainSpeech(result));
-    onDeleted(result);
+    if (!result.ok) return refused(explainSpeech(result));
+    onDeleted(result, open.current);
     toastBus.handler?.infoAction(`Deleted ${entry.word}`, "Undo", () => {
       void saveSpeechWord(entry).then((back) => {
         if (back.ok) onRestored(back);
@@ -85,7 +101,7 @@ function Edit({
     <form
       onSubmit={(e) => void submit(e)}
       onKeyDown={(e) => {
-        if (e.key === "Escape") onCancel();
+        if (e.key === "Escape" && !isImeComposing(e)) onCancel();
       }}
       data-owns-escape="open"
       className="bg-surface-900/60 px-4 py-3"
@@ -95,6 +111,7 @@ function Edit({
           <label>
             <span className={FIELD_LABEL}>Word</span>
             <input
+              ref={first}
               className={INPUT}
               value={word}
               autoFocus
@@ -174,27 +191,30 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
     setOpen({ word });
     setClosed(null);
   };
-  const type = (draft: Draft | undefined) => setDrafts((old) => ({ ...old, [key]: draft }));
+  /** Not what was typed after it was sent. */
+  const dropDraft = () => setDrafts((old) => (old[key] === drafts[key] ? { ...old, [key]: undefined } : old));
   const close = (word: string | null) => {
-    type(undefined);
+    dropDraft();
     setOpen(null);
     setClosed(word);
     if (word === null) search.current?.focus();
   };
-  const saved = (next: SpeechWords, word: string) => {
+  const saved = (next: SpeechWords, open: boolean, word: string) => {
     onChange(next);
+    if (!open) return dropDraft();
     close(word);
     setQuery("");
     if (!next.words.some((entry) => entry.word === word && entry.heard.length > 0)) setOnlyReplacing(false);
   };
-  const deleted = (next: SpeechWords) => {
+  const deleted = (next: SpeechWords, open: boolean) => {
     onChange(next);
+    if (!open) return dropDraft();
     close(null);
     setQuery("");
   };
   const form = {
     draft: drafts[key],
-    onType: type,
+    onType: (draft: Draft) => setDrafts((old) => ({ ...old, [key]: draft })),
     onSaved: saved,
     onDeleted: deleted,
     onRestored: onChange,
@@ -227,7 +247,7 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
                 setClosed(null);
               }}
               onKeyDown={(e) => {
-                if (e.key !== "Enter" || e.nativeEvent.isComposing || !typed) return;
+                if (e.key !== "Enter" || isImeComposing(e) || !typed) return;
                 e.preventDefault();
                 if (known) {
                   setOnlyReplacing(false);
@@ -348,8 +368,8 @@ export function MyWords() {
     <section aria-label="My words" className="space-y-2.5 pt-6">
       <h3 className={SECTION_HEADING}>My words</h3>
       <p className={SECTION_DESCRIPTION}>
-        Helps your own Speech server spell your words. The list is kept on aoe&apos;s computer and goes only to that
-        server.
+        Helps your own Speech server spell your words, also when you dictate into a plugin page. The list is kept on
+        aoe&apos;s computer and goes only to that server.
       </p>
       {list ? (
         <List list={list} onChange={setList} />
