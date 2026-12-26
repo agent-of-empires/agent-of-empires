@@ -1150,12 +1150,14 @@ impl LiveInputRoute {
         text: &str,
         submit: bool,
         delay: u64,
+        stop: &tokio_util::sync::CancellationToken,
         body_accepted: impl FnOnce(),
     ) -> anyhow::Result<()> {
         crate::tmux::Session::send_observed_input_body(&self.pane, text, submit)?;
         body_accepted();
         if submit {
             Self::wait_before_submit(delay);
+            anyhow::ensure!(!stop.is_cancelled(), "the connection ended before Enter");
             crate::tmux::Session::submit_observed_input(&self.pane)?;
         }
         Ok(())
@@ -2616,8 +2618,9 @@ async fn handle_live_ws_inner(
                                 let wake_on_body = wake.as_ref().map(|wake| wake.requests.clone());
                                 #[cfg(test)]
                                 let pasted_body = pasted_body.clone();
+                                let stop = shutdown.clone();
                                 let sent = tokio::task::spawn_blocking(move || {
-                                    route.paste(&text, submit, enter_delay_ms, || {
+                                    route.paste(&text, submit, enter_delay_ms, &stop, || {
                                         if let Some(requests) = wake_on_body {
                                             let _ = requests.try_send(());
                                         }
@@ -3095,7 +3098,7 @@ mod tests {
         let storage = crate::session::Storage::new_unwatched("default")?;
         let route = LiveInputRoute::capture(row, guard.name())?;
         let sid = "019342ab-1234-7def-8901-abcdef012345";
-        route.paste("draft", true, 0, || {
+        route.paste("draft", true, 0, &Default::default(), || {
             runtime.block_on(async {
                 attach_session_id_update_for_test(&mut state.instances.write().await[0], sid);
                 drain_session_id_updates_for_test(&state).await;
@@ -3116,6 +3119,32 @@ mod tests {
         }
     }
 
+    /// The terminal hands `cat` whole lines, so an Enter that got through would split this one.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_login_that_ends_during_a_paste_does_not_submit_it() {
+        crate::tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let directory = tempfile::tempdir().unwrap();
+        let sink = directory.path().join("input");
+        let guard = sink_pane("aoe_test_paste_login_end", &sink);
+        let mut row = crate::session::Instance::new("paste", "/tmp");
+        row.source_profile = "default".into();
+        let route = LiveInputRoute::capture(row, guard.name()).unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let pasted = route.paste("draft", true, 0, &stop, || stop.cancel());
+        assert!(pasted.is_err());
+        route.send_bytes(guard.name(), b"!\r", || {}).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read(&sink).unwrap().ends_with(b"!\n") {
+            assert!(Instant::now() < deadline, "the pane got no input");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(&sink).unwrap(), b"draft!\n");
+    }
+
     #[test]
     #[serial_test::serial]
     fn bound_websocket_paste_does_not_submit_to_a_respawned_pane() -> anyhow::Result<()> {
@@ -3133,7 +3162,7 @@ mod tests {
         let route = LiveInputRoute::capture(row.clone(), guard.name())?;
         let target = &route.pane.identity.pane_id;
         let payload = "~user #literal";
-        let result = route.paste(payload, true, 0, || {
+        let result = route.paste(payload, true, 0, &Default::default(), || {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 let screen = tmux.capture_pane(20).unwrap();
@@ -3156,7 +3185,7 @@ mod tests {
         let next = LiveInputRoute::capture(row, guard.name())?;
         assert_eq!(next.pane.identity.pane_id, *target);
         assert_ne!(next.pane.identity.pane_pid, route.pane.identity.pane_pid);
-        next.paste("NEW", true, 0, || {})?;
+        next.paste("NEW", true, 0, &Default::default(), || {})?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let screen = tmux.capture_pane(20)?;

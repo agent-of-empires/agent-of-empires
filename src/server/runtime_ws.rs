@@ -52,7 +52,7 @@ pub async fn runtime_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     principal: Option<axum::Extension<Principal>>,
-    SocketStop(stop): SocketStop,
+    stop: SocketStop,
 ) -> Response {
     // CityHall lockdown must not be bypassable by opening this route directly,
     // except by the local owner.
@@ -66,7 +66,7 @@ pub async fn runtime_ws(
         .max_frame_size(MESSAGE_LIMIT)
         .on_upgrade(move |socket| async move {
             let read = tokio::time::timeout(CONNECTION_BUDGET, serve_runtime_read(socket, state));
-            if let Some(Err(_)) = stop.run_until_cancelled(read).await {
+            if let Some(Err(_)) = stop.run(read).await {
                 tracing::warn!(target: "runtime.ws", "runtime read exceeded its budget");
             }
         })

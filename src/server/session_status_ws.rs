@@ -15,7 +15,6 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 use crate::daemon::RuntimeCursor;
 
@@ -32,10 +31,12 @@ const PONG_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 pub async fn session_status_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-    SocketStop(stop): SocketStop,
+    stop: SocketStop,
 ) -> Response {
     ws.protocols(["aoe-auth"])
-        .on_upgrade(move |socket| serve(socket, state, stop))
+        .on_upgrade(move |socket| async move {
+            stop.run(serve(socket, state)).await;
+        })
         .into_response()
 }
 
@@ -138,7 +139,7 @@ async fn next_frames(
     }
 }
 
-async fn serve(mut socket: WebSocket, state: Arc<AppState>, stop: CancellationToken) {
+async fn serve(mut socket: WebSocket, state: Arc<AppState>) {
     // Subscribe before `ready` so the client's resync fetch cannot miss a move.
     let mut rx = state.status_tx.subscribe();
     if !send(
@@ -158,7 +159,6 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>, stop: CancellationTo
 
     loop {
         let next = tokio::select! {
-            _ = stop.cancelled() => break,
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(Message::Pong(_))) => {
@@ -184,7 +184,7 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>, stop: CancellationTo
         };
         let frames = match next {
             Next::Frames(due) => sound_due_frames(&state, due).await,
-            Next::Change(change) => match state.runtime.publish(&state).await {
+            Next::Change(change) => match state.runtime.publish_detached(&state).await {
                 Ok(published) => frame_for(&change, &published).into_iter().collect(),
                 Err(error) => {
                     tracing::error!(target: "server.runtime", %error, "status move not published");

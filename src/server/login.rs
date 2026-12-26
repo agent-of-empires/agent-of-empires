@@ -107,6 +107,17 @@ impl FromRequestParts<Arc<AppState>> for SocketStop {
     }
 }
 
+impl SocketStop {
+    /// Runs `connection` until this stop, which is checked first so that no send follows it.
+    pub async fn run<F: std::future::Future>(self, connection: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            _ = self.0.cancelled() => None,
+            output = connection => Some(output),
+        }
+    }
+}
+
 /// A frame load cannot send the device-binding header or the token, so a signed-in request
 /// mints this to stand in for it on one plugin page route.
 struct PageTicket {
@@ -568,7 +579,7 @@ impl LoginManager {
 
     /// Remove expired sessions. Returns when to call it again: a session ends on time, as its
     /// open sockets do.
-    pub async fn cleanup_expired(&self) -> Duration {
+    pub async fn cleanup_expired(&self) -> Instant {
         let before;
         let after;
         let next;
@@ -580,8 +591,8 @@ impl LoginManager {
             after = sessions.len();
             next = sessions
                 .values()
-                .map(|s| s.expires_at.saturating_duration_since(now))
-                .fold(CLEANUP_INTERVAL, Duration::min);
+                .map(|s| s.expires_at)
+                .fold(now + CLEANUP_INTERVAL, Instant::min);
         }
         self.page_tickets
             .write()
@@ -616,7 +627,7 @@ impl LoginManager {
             loop {
                 let next = manager.cleanup_expired().await;
                 tokio::select! {
-                    _ = tokio::time::sleep(next) => {}
+                    _ = tokio::time::sleep_until(next.into()) => {}
                     _ = shutdown.cancelled() => break,
                 }
             }
@@ -1551,7 +1562,8 @@ mod tests {
 
         let id = session(&mgr, &secret).await;
         let stop = mgr.socket_stop(&id, &CancellationToken::new()).await;
-        assert_eq!(mgr.cleanup_expired().await, CLEANUP_INTERVAL);
+        let idle = Instant::now() + CLEANUP_INTERVAL;
+        assert!(mgr.cleanup_expired().await >= idle);
         let left = Duration::from_secs(5);
         for (expires_at, live) in [
             (Instant::now() + left, true),
@@ -1564,7 +1576,7 @@ mod tests {
                 .expect("session")
                 .expires_at = expires_at;
             // The next sweep comes no later than the session's end.
-            assert_eq!(mgr.cleanup_expired().await <= left, live);
+            assert_eq!(mgr.cleanup_expired().await <= expires_at, live);
             assert_eq!(mgr.sessions.read().await.contains_key(&id), live);
             assert_eq!(stop.is_cancelled(), !live);
         }
