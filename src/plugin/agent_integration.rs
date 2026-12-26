@@ -2238,7 +2238,7 @@ enum CustomOwnership {
 /// that cannot be read may hide such an entry, so it counts as one.
 ///
 /// Only `custom_agents` counts. An `agent_command_override` usually wraps the same
-/// agent (`nono run -- opencode`), and [`custom_ownership`] grants a plugin status for
+/// agent (`nono run -- opencode`), and `custom_ownership` grants a plugin status for
 /// that session, so withdrawing the rules for an override would leave a wrapped session
 /// with no report reading `idle` while the agent works.
 pub fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
