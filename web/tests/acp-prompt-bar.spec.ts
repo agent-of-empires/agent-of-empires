@@ -52,9 +52,9 @@ test.describe("on a computer", () => {
     expect(await page.locator("[data-session-composer]").boundingBox()).toEqual(composer);
 
     // A wheel turned while the page still scrolls can get lost.
-    const paged = viewport.evaluate((el) => new Promise<void>((done) => (el.onscrollend = () => done())));
+    await viewport.evaluate((el) => el.addEventListener("scrollend", () => el.setAttribute("data-paged", "")));
     await page.keyboard.press("PageUp");
-    await paged;
+    await expect(viewport).toHaveAttribute("data-paged");
     await expect(bar).toContainText("First question");
     await bar.hover();
     await page.mouse.wheel(0, 2000);
