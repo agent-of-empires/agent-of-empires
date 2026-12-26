@@ -368,11 +368,6 @@ pub struct SubscriptionStore {
     mutation_counter: std::sync::Arc<AtomicU64>,
     endpoint_dirty_revision: std::sync::Arc<std::sync::Mutex<HashMap<String, u64>>>,
     saved_mutation_revision: std::sync::Arc<AtomicU64>,
-    /// Revision bumped every time a persist attempt starts marking pending state. Compared
-    /// against `saved_revision` to decide whether a completed write may clear the flag.
-    dirty_revision: std::sync::Arc<AtomicU64>,
-    /// Revision of the last successfully persisted snapshot.
-    saved_revision: std::sync::Arc<AtomicU64>,
     /// Serializes persistence, held from the snapshot through the rename so a later snapshot
     /// cannot be overwritten by an older write. Owned into the blocking task so a cancelled
     /// caller cannot release it mid-write.
@@ -481,8 +476,6 @@ impl SubscriptionStore {
             mutation_counter: std::sync::Arc::new(AtomicU64::new(0)),
             endpoint_dirty_revision: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             saved_mutation_revision: std::sync::Arc::new(AtomicU64::new(0)),
-            dirty_revision: std::sync::Arc::new(AtomicU64::new(0)),
-            saved_revision: std::sync::Arc::new(AtomicU64::new(0)),
             persist_lock: Default::default(),
             delivery: Default::default(),
         }
@@ -523,6 +516,12 @@ impl SubscriptionStore {
             .copied()
             .unwrap_or(0);
         rev > self.saved_mutation_revision.load(Ordering::SeqCst)
+    }
+
+    /// Whether any mutation (including a deletion) has not reached disk yet.
+    fn has_unsaved_mutations(&self) -> bool {
+        self.saved_mutation_revision.load(Ordering::SeqCst)
+            < self.mutation_counter.load(Ordering::SeqCst)
     }
 
     fn mark_dirty(&self, endpoints: &[String]) {
@@ -607,7 +606,15 @@ impl SubscriptionStore {
             self.mark_dirty(&dropped);
             dropped
         };
-        if !dropped.is_empty() || self.pending_persist.load(Ordering::SeqCst) {
+        // Retry based on the latest mutation actually saved, including deletions: a write that
+        // already held the lock can clear `pending_persist` after this call sets it but before
+        // this call acquires the lock, and a cancelled or failed write leaves the deletion
+        // unsaved. A queued cleanup whose write fails or is cancelled still has a mutation
+        // newer than the last saved one, so a no-op retry persists it.
+        if !dropped.is_empty()
+            || self.has_unsaved_mutations()
+            || self.pending_persist.load(Ordering::SeqCst)
+        {
             self.persist().await?;
         }
         Ok(dropped.len())
@@ -744,31 +751,30 @@ impl SubscriptionStore {
         self.pending_persist.store(true, Ordering::SeqCst);
         // Own the guard in a blocking task so a cancelled caller cannot release it mid-write.
         let serialized = self.persist_lock.clone().lock_owned().await;
-        // Snapshot how far mutations have progressed before reading the rows, so a mutation that
-        // lands after this point is never counted as saved by this write.
+        // Load the mutation counter before cloning the rows: a mutation that marks dirty after
+        // this load but is not in the snapshot below must not be counted as saved.
         let snapshot_mutation = self.mutation_counter.load(Ordering::SeqCst);
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
         let path = self.path.clone();
-        // Mark a new dirty revision and set the flag while holding the lock. A later writer
-        // that acquires the lock after this one releases bumps the revision again, so this
-        // write only clears the flag if no newer revision was marked in the meantime.
-        let this_revision = self.dirty_revision.fetch_add(1, Ordering::SeqCst) + 1;
         let pending = self.pending_persist.clone();
-        let dirty = self.dirty_revision.clone();
-        let saved = self.saved_revision.clone();
         let saved_mutation = self.saved_mutation_revision.clone();
+        let endpoint_dirty = self.endpoint_dirty_revision.clone();
+        let mutation_counter = self.mutation_counter.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _serialized = serialized;
             let tmp = path.with_extension("json.tmp");
             write_private_file(&tmp, &body)?;
             std::fs::rename(&tmp, &path)?;
-            saved.store(this_revision, Ordering::SeqCst);
             saved_mutation.store(snapshot_mutation, Ordering::SeqCst);
-            // Clear only if no newer revision was marked since this write started. Done inside
-            // the serialized section, before the guard drops, so a concurrent writer that takes
-            // the lock afterwards sets the flag after this clear.
-            if dirty.load(Ordering::SeqCst) == this_revision {
+            // Prune endpoints whose mutations are now saved, including removed ones, so the
+            // map does not grow without bound.
+            if let Ok(mut map) = endpoint_dirty.lock() {
+                map.retain(|_, rev| *rev > snapshot_mutation);
+            }
+            // Clear the store-wide flag only when no mutation landed after this snapshot; a
+            // later mutation re-sets it when its persist starts.
+            if mutation_counter.load(Ordering::SeqCst) == snapshot_mutation {
                 pending.store(false, Ordering::SeqCst);
             }
             Ok::<(), anyhow::Error>(())
