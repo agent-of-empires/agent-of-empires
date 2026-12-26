@@ -208,7 +208,7 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
             ))
         }
     });
-    assert!(blocked.contains("Retry same or Start fresh explicitly"));
+    assert!(blocked.contains("Choose a recovery option before sending again."));
     match std::fs::read_to_string(log) {
         Ok(contents) => {
             assert!(!contents.contains("session/prompt prompt="), "{contents}");
@@ -277,7 +277,7 @@ fn asserted_claude_store_harness(name: &str) -> (TuiTestHarness, PathBuf, PathBu
     let script = h.home_path().join("agent.json");
     std::fs::write(&script, r#"{"turns":[]}"#).unwrap();
     let capture_dir = h.home_path().join("adapter-env");
-    h.install_acp_shim_capturing_env(&script, &capture_dir);
+    h.install_acp_shim_capturing_env(&script, "claude-agent-acp", &capture_dir);
 
     let config_path = app_dir_in(h.home_path()).join("config.toml");
     let config = std::fs::read_to_string(&config_path).unwrap();
@@ -729,7 +729,7 @@ fn configured_host_environment_reaches_structured_worker() {
     let fake_script = home.join("host-env-script.json");
     std::fs::write(&fake_script, r#"{"turns":[]}"#).expect("write fake-acp script");
     let capture_dir = home.join("adapter-env");
-    h.install_acp_shim_capturing_env(&fake_script, &capture_dir);
+    h.install_acp_shim_capturing_env(&fake_script, "fake-agent-acp", &capture_dir);
     // The reconciler spawns the adapter without a prompt.
     h.start_structured_session("HostEnv");
 
