@@ -205,6 +205,15 @@ fn env_file(path: &str, kind: RuntimeKind) -> std::result::Result<Vec<String>, U
     Ok(entries)
 }
 
+/// What an image brings into a container created from it.
+#[derive(Default)]
+pub(super) struct FreshImage {
+    /// Its `KEY=value` list.
+    pub env: Vec<String>,
+    /// The paths it declares as volumes.
+    pub volumes: Vec<String>,
+}
+
 /// What a mount puts at its container path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum MountSource {
@@ -212,7 +221,8 @@ pub(super) enum MountSource {
     Host(String),
     /// A named volume, or another mount kind by what identifies it.
     Named(String),
-    /// Nothing from outside the container: an anonymous volume or a tmpfs.
+    /// Nothing from outside the container: a tmpfs, or an anonymous volume, which the
+    /// runtime reports under a name it made up (see [`same_delivery`]).
     Empty,
     Unknown(Unknown),
 }
@@ -242,18 +252,32 @@ impl Mounted {
     }
 }
 
-/// The file a bind reads, however its source is spelled.
+/// The file a bind reads, however its source is spelled. A path that is not on this machine
+/// is cleaned, as the runtime reports it.
 fn canonical(path: &Path) -> String {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path));
     path.to_string_lossy().into_owned()
 }
 
-/// What `mounts` deliver at `path`, through the deepest mount over it, and whether it is
-/// read-only.
-pub(super) fn delivered(
-    mounts: &[Mounted],
-    path: &str,
-) -> std::result::Result<Option<(MountSource, bool)>, Unknown> {
+/// A mount's source at a path, and whether it is read-only.
+type Delivered = Option<(MountSource, bool)>;
+
+/// Whether an existing container holds at a path what a new one would.
+pub(super) fn same_delivery(planned: &Delivered, held: &Delivered) -> bool {
+    let anonymous =
+        matches!(held, Some((MountSource::Named(name), _)) if is_generated_volume_name(name));
+    planned == held || planned.is_none() && anonymous
+}
+
+/// Whether the runtime made up the volume name `name`, as it does for an anonymous volume:
+/// 64 hex digits on Docker and Podman, a UUID on Apple Container.
+fn is_generated_volume_name(name: &str) -> bool {
+    matches!(name.len(), 64 | 36) && name.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// What `mounts` deliver at `path`, through the deepest mount over it. A mount below `path`
+/// is not looked at.
+pub(super) fn delivered(mounts: &[Mounted], path: &str) -> std::result::Result<Delivered, Unknown> {
     let covering = mounts
         .iter()
         .filter_map(|mount| Some((mount, Path::new(path).strip_prefix(&mount.path).ok()?)))
@@ -279,12 +303,13 @@ pub(super) fn delivered(
     Ok(Some((source, mount.read_only)))
 }
 
-/// The source `-v` or a `--mount` bind or volume names.
+/// The source `-v`, a `--mount` bind or volume, or `extra_volumes` names.
 fn volume_source(source: &str) -> MountSource {
     if source.is_empty() {
         return MountSource::Empty;
     }
-    if !source.starts_with(['/', '.']) {
+    // No runtime accepts a `/` in a volume's name.
+    if !source.contains('/') && !source.starts_with('.') {
         return MountSource::Named(source.to_string());
     }
     let path = std::path::absolute(source).unwrap_or_else(|_| source.into());
@@ -554,6 +579,19 @@ impl<'a> FreshInputs<'a> {
         image()
     }
 
+    /// Adds the volumes `image` declares to `mounts`, which take a path nothing else mounts.
+    pub(super) fn add_image_volumes(&self, mounts: &mut Vec<Mounted>, image: &FreshImage) {
+        if self.values("image-volume").next_back() == Some("ignore") {
+            return;
+        }
+        for path in &image.volumes {
+            let volume = Mounted::new(path, MountSource::Empty, false);
+            if !mounts.iter().any(|mount| mount.path == volume.path) {
+                mounts.push(volume);
+            }
+        }
+    }
+
     /// Fails when the runtime would refuse to create a container from these env files.
     pub(super) fn check_env_files(&self, name: &str) -> Result<()> {
         let files = self.files.as_ref().map(|_| ());
@@ -572,14 +610,17 @@ impl<'a> FreshInputs<'a> {
         for from in self.values("volumes-from") {
             let (container, mode) = from.split_once(':').unwrap_or((from, ""));
             let read_only = mode.split(',').any(|option| option == "ro");
+            // Podman's mode replaces the other container's options.
+            let replaces = self.kind == RuntimeKind::Podman && !mode.is_empty();
             for mut mount in mounts_of(container)? {
-                mount.read_only |= read_only;
+                mount.read_only = read_only || mount.read_only && !replaces;
                 mounts.push(mount);
             }
         }
         let first_own = mounts.len();
         for volume in &config.volumes {
-            let source = MountSource::Host(volume.host_path.clone());
+            // `extra_volumes` may name a volume.
+            let source = volume_source(&volume.host_path);
             // Apple Container gets every bind of AoE's writable.
             let read_only = volume.read_only && !apple;
             mounts.push(Mounted::new(&volume.container_path, source, read_only));

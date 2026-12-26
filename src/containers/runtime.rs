@@ -8,7 +8,7 @@ use super::container_interface::{
     ContainerConfig, InspectedContainer, InspectedMount, VolumeMount,
 };
 use super::error::{DockerError, Result};
-use super::fresh_inputs::{MountSource, Mounted};
+use super::fresh_inputs::{FreshImage, MountSource, Mounted};
 use super::image_pull;
 use super::image_update::LocalDigest;
 use super::runtime_base::RuntimeBase;
@@ -30,12 +30,6 @@ fn is_runtime_timeout(error: &DockerError) -> bool {
         error,
         DockerError::IoError(error) if error.kind() == std::io::ErrorKind::TimedOut
     )
-}
-
-/// Whether the runtime made up the volume name `name`, as it does for an anonymous volume:
-/// 64 hex digits on Docker and Podman, a UUID on Apple Container.
-fn is_generated_volume_name(name: &str) -> bool {
-    matches!(name.len(), 64 | 36) && name.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
 /// A present label that is not `dev:ino` is an error, not an absent one.
@@ -902,8 +896,12 @@ impl ContainerRuntime {
             self.kind,
             created_for,
             || self.container_env(name),
-            || self.fresh_image_env(name, image),
-            |other| self.mounted(other.unwrap_or(name)),
+            || self.fresh_image(name, image),
+            |other| match other {
+                None => self.mounted(name, true),
+                // `--volumes-from` leaves the other container's `--tmpfs` out.
+                Some(other) => self.mounted(other, false),
+            },
             |asked| self.podman_forwards_proxies(asked),
         )
     }
@@ -933,9 +931,10 @@ impl ContainerRuntime {
         Some(flag.ends_with("(default true)"))
     }
 
-    /// What the container `name` has mounted, a `--tmpfs` included, which Docker and Podman
-    /// leave out of `Mounts`.
-    fn mounted(&self, name: &str) -> Result<Vec<Mounted>> {
+    /// What the container `name` has mounted, volumes by name whatever their driver binds,
+    /// since that is how a plan names them. With `tmpfs`, also its `--tmpfs`, which Docker
+    /// and Podman leave out of `Mounts`.
+    fn mounted(&self, name: &str, tmpfs: bool) -> Result<Vec<Mounted>> {
         let docker = self.kind != RuntimeKind::AppleContainer;
         let args = ["container", "inspect", name];
         let value = self.inspect_json(if docker { &args } else { &args[1..] })?;
@@ -952,7 +951,6 @@ impl ContainerRuntime {
             let source = match (mount.kind.as_str(), mount.name) {
                 ("tmpfs", _) => MountSource::Empty,
                 ("volume", None) => MountSource::Empty,
-                ("volume", Some(name)) if is_generated_volume_name(&name) => MountSource::Empty,
                 ("volume", Some(name)) => MountSource::Named(name),
                 (kind, _) => {
                     let source = mount.source.unwrap_or_default();
@@ -964,7 +962,8 @@ impl ContainerRuntime {
         });
         let tmpfs = value
             .pointer("/0/HostConfig/Tmpfs")
-            .and_then(Value::as_object);
+            .and_then(Value::as_object)
+            .filter(|_| tmpfs);
         let tmpfs = tmpfs.into_iter().flat_map(serde_json::Map::keys);
         let tmpfs = tmpfs.map(|path| Mounted::new(path, MountSource::Empty, false));
         Ok(binds.chain(others).chain(tmpfs).collect())
@@ -972,35 +971,54 @@ impl ContainerRuntime {
 
     fn container_env(&self, name: &str) -> Result<Vec<String>> {
         match self.kind {
-            RuntimeKind::Docker | RuntimeKind::Podman => self.inspect_env("container", name),
+            RuntimeKind::Docker | RuntimeKind::Podman => self.inspect_env(name),
             RuntimeKind::AppleContainer => {
                 Self::apple_container_env(&self.inspect_json(&["inspect", name])?)
             }
         }
     }
 
-    /// The environment of `image`, which a replacement of the container `name` would be
+    /// What `image` brings, which a replacement of the container `name` would be
     /// created from. Fails when it is not present: what a pull would bring is unknown.
-    fn fresh_image_env(&self, name: &str, image: &str) -> Result<Vec<String>> {
+    fn fresh_image(&self, name: &str, image: &str) -> Result<FreshImage> {
         match self.kind {
-            RuntimeKind::Docker | RuntimeKind::Podman => self.inspect_env("image", image),
+            RuntimeKind::Docker | RuntimeKind::Podman => {
+                let format = "[{{json .Config.Env}},{{json .Config.Volumes}}]";
+                let output = self.inspect_format("image", format, image)?;
+                type Volumes = serde_json::Map<String, Value>;
+                let (env, volumes) =
+                    serde_json::from_slice::<(Option<Vec<String>>, Option<Volumes>)>(&output)
+                        .map_err(|_| {
+                            DockerError::InspectFailed(
+                                "image inspect returned a malformed configuration".into(),
+                            )
+                        })?;
+                Ok(FreshImage {
+                    env: env.unwrap_or_default(),
+                    volumes: volumes.unwrap_or_default().keys().cloned().collect(),
+                })
+            }
             RuntimeKind::AppleContainer => {
                 let container = self.inspect_json(&["inspect", name])?;
                 let image = self.inspect_json(&["image", "inspect", image])?;
-                Self::apple_image_env(&container, &image)
+                // Apple Container does not mount the volumes an image declares.
+                Ok(FreshImage {
+                    env: Self::apple_image_env(&container, &image)?,
+                    volumes: Vec::new(),
+                })
             }
         }
     }
 
-    /// The `KEY=value` environment of a container or image. Errors never carry a value.
-    fn inspect_env(&self, object: &str, name: &str) -> Result<Vec<String>> {
-        let output = self.inspect_format(object, "{{json .Config.Env}}", name)?;
+    /// The `KEY=value` environment of a container. Errors never carry a value.
+    fn inspect_env(&self, name: &str) -> Result<Vec<String>> {
+        let output = self.inspect_format("container", "{{json .Config.Env}}", name)?;
         serde_json::from_slice::<Option<Vec<String>>>(&output)
             .map(Option::unwrap_or_default)
             .map_err(|_| {
-                DockerError::InspectFailed(format!(
-                    "{object} inspect returned a malformed environment"
-                ))
+                DockerError::InspectFailed(
+                    "container inspect returned a malformed environment".into(),
+                )
             })
     }
 

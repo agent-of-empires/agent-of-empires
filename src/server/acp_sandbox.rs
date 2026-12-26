@@ -403,7 +403,7 @@ set_env() {
 case "$1" in
     image)
         [ "$2" = inspect ]
-        case "$*" in *Config.Env*) echo null ;; esac ;;
+        case "$*" in *Config.Env*) echo '[null,null]' ;; esac ;;
     volume) [ "$2" = ls ]; exit 0 ;;
     exec) exit 1 ;;
     run)

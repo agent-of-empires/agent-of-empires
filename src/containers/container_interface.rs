@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use super::error::{DockerError, Result};
 #[cfg(test)]
 use super::fresh_inputs::MountSource;
-use super::fresh_inputs::{delivered, FreshInputs, Mounted};
+use super::fresh_inputs::{delivered, same_delivery, FreshImage, FreshInputs, Mounted};
 use super::runtime::RuntimeKind;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -247,8 +247,9 @@ impl ContainerConfig {
     /// error, never a mismatch: the caller removes a container that does not match. So is a
     /// mismatch no new container could be created to fix. Nothing is read without a name.
     ///
-    /// `env` is the container's `KEY=value` list, `image_env` that of the image a new
-    /// container would use, read only for a variable no other source sets. `mounts_of` reads
+    /// `env` is the container's `KEY=value` list. `image` is the image a new container would
+    /// use, read only for a variable no other source sets and a path a mount of its parent
+    /// feeds, which a volume of the image would cover. `mounts_of` reads
     /// the mounts of the container it names, or of the existing one for `None`. For
     /// `forwards_proxies` see [`FreshInputs::variable`].
     pub(super) fn provider_inputs_match(
@@ -256,7 +257,7 @@ impl ContainerConfig {
         kind: RuntimeKind,
         created_for: BTreeSet<String>,
         env: impl FnOnce() -> Result<Vec<String>>,
-        image_env: impl FnOnce() -> Result<Vec<String>>,
+        image: impl Fn() -> Result<FreshImage>,
         mounts_of: impl Fn(Option<&str>) -> Result<Vec<Mounted>>,
         forwards_proxies: impl Fn(bool) -> Option<bool>,
     ) -> Result<bool> {
@@ -277,21 +278,25 @@ impl ContainerConfig {
             entries.find_map(|e| Some(e.strip_prefix(key)?.strip_prefix('=')?.to_string()))
         };
         let env = env()?;
-        let (mut image, mut image_env) = (Vec::new(), Some(image_env));
+        let read = std::cell::OnceCell::new();
+        let image = || -> std::result::Result<&FreshImage, String> {
+            if let Some(image) = read.get() {
+                return Ok(image);
+            }
+            let image = image().map_err(|error| {
+                format!(
+                    "AoE cannot read the image a new container would use, which may set it \
+                     ({error}); pull the image, then retry"
+                )
+            })?;
+            Ok(read.get_or_init(|| image))
+        };
         let mut differs = None;
         for key in keys {
             let held = value(&env, key);
             let from_image = || {
-                if let Some(read) = image_env.take() {
-                    image = read().map_err(|error| {
-                        let reason = format!(
-                            "AoE cannot read the image a new container would use, which may set it \
-                             ({error}); pull the image, then retry"
-                        );
-                        unknown(key, reason)
-                    })?;
-                }
-                Ok(value(&image, key))
+                let image = image().map_err(|reason| unknown(key, reason))?;
+                Ok(value(&image.env, key))
             };
             let planned = fresh.variable(key, from_image, &forwards_proxies)?;
             if planned != held {
@@ -300,10 +305,20 @@ impl ContainerConfig {
         }
         if !paths.is_empty() {
             let held = mounts_of(None)?;
-            let planned = fresh.mounts(self, |container| mounts_of(Some(container)))?;
+            let mut planned = fresh.mounts(self, |container| mounts_of(Some(container)))?;
+            let at = |mounts: &[Mounted], path: &str| {
+                delivered(mounts, path).map_err(|reason| unknown(path, reason))
+            };
+            for path in &paths {
+                let own = planned.iter().any(|m| m.path == std::path::Path::new(path));
+                if !own && at(&planned, path)?.is_some() {
+                    let image = image().map_err(|reason| unknown(path, reason))?;
+                    fresh.add_image_volumes(&mut planned, image);
+                    break;
+                }
+            }
             for path in paths {
-                let at = |mounts| delivered(mounts, path).map_err(|reason| unknown(path, reason));
-                if at(&planned)? != at(&held)? {
+                if !same_delivery(&at(&planned, path)?, &at(&held, path)?) {
                     differs = Some(path);
                 }
             }
@@ -326,7 +341,7 @@ impl ContainerConfig {
             RuntimeKind::Docker,
             built.provider_inputs.clone(),
             || Ok(env),
-            || Ok(Vec::new()),
+            || Ok(FreshImage::default()),
             |_| {
                 let mounts = built.volumes.iter().map(|v| {
                     let source = MountSource::Host(v.host_path.clone());
@@ -413,7 +428,8 @@ mod tests {
     use super::*;
 
     /// Each row's container declares `KEY`, `OLD` (its former agent's) and `/root/key`; the
-    /// plan sets `KEY` to 1 by an env file, or by `-e` for `INHERIT`, and binds file `a`.
+    /// plan sets `KEY` to 1 by an env file, or by `-e` for `INHERIT`, and binds file `a`, or
+    /// for `VOLUME` has the named volume `gcloud` at `/root` instead.
     /// `None` is an unknown, which keeps the container and refuses the launch.
     #[test]
     fn a_container_is_reused_for_what_it_holds() {
@@ -431,8 +447,8 @@ mod tests {
         }
         let host = |file: &str| dir.path().join(file).to_string_lossy().into_owned();
         let (same, bound) = (Some(true), "a:ro");
-        // (runtime, extra_run_args with @ for the directory, container env, image env, what
-        // is mounted at /root/key, reused)
+        // (runtime, extra_run_args with @ for the directory, container env, image env or
+        // volume, what is mounted at /root/key or after the `=`, reused)
         #[rustfmt::skip]
         let rows = [
             (Docker, "", "KEY=1 OTHER=x", "", bound, same),
@@ -475,18 +491,30 @@ mod tests {
             (Docker, "--tmpfs /root/key", "KEY=1", "", bound, None),
             (Docker, "-v /root/key", "KEY=1", "", bound, same),
             (Apple, "", "KEY=1", "", "a", same),
+            // A container created from a plan matches it, whatever the source's kind.
+            (Docker, "VOLUME", "KEY=1", "", "gcloud=/root", same),
+            (Podman, "VOLUME", "KEY=1", "", "gcloud=/root", same),
+            (Apple, "VOLUME", "KEY=1", "", "gcloud=/root", same),
+            (Docker, "VOLUME", "KEY=1", "", "other=/root", Some(false)),
+            (Docker, "VOLUME", "KEY=1", "", "", Some(false)),
+            (Docker, "VOLUME -v /root/key", "KEY=1", "", "gcloud=/root ANON", same),
+            (Docker, "VOLUME", "KEY=1", "/root/key", "gcloud=/root ANON", same),
+            (Docker, "VOLUME", "KEY=1", "/root/key", "gcloud=/root", Some(false)),
         ];
         for row in rows {
             let (kind, args, env, image, mounted, reused) = row;
             let entry = |key: &str, value: &str| (key.to_string(), value.to_string());
             let (key, value) = entry("KEY", "1");
-            let inherit = args.starts_with("INHERIT");
-            let args = args.trim_start_matches("INHERIT").replace('@', &host(""));
+            let (inherit, volume) = (args.starts_with("INHERIT"), args.starts_with("VOLUME"));
+            let args = args
+                .trim_start_matches("INHERIT")
+                .trim_start_matches("VOLUME");
+            let args = args.replace('@', &host(""));
             let mut plan = ContainerConfig {
                 volumes: vec![VolumeMount {
-                    host_path: host("a"),
-                    container_path: "/root/key".into(),
-                    read_only: true,
+                    host_path: if volume { "gcloud".into() } else { host("a") },
+                    container_path: if volume { "/root" } else { "/root/key" }.into(),
+                    read_only: !volume,
                 }],
                 environment: vec![if inherit {
                     EnvEntry::Inherit { key, value }
@@ -504,16 +532,30 @@ mod tests {
                 || list(env),
                 || match image {
                     "absent" => Err(DockerError::InspectFailed(String::new())),
-                    image => list(image),
+                    path if path.starts_with('/') => Ok(FreshImage {
+                        volumes: vec![path.to_string()],
+                        ..Default::default()
+                    }),
+                    env => Ok(FreshImage {
+                        env: list(env)?,
+                        ..Default::default()
+                    }),
                 },
                 |_| {
-                    let source = match mounted.trim_end_matches(":ro") {
-                        "" => return Ok(Vec::new()),
-                        "volume" => MountSource::Named("volume".into()),
-                        file => MountSource::Host(host(file)),
-                    };
-                    let read_only = mounted.ends_with(":ro");
-                    Ok(vec![Mounted::new("/root/key", source, read_only)])
+                    let mounts = mounted.split_whitespace().map(|mount| {
+                        let (source, path) = mount.split_once('=').unwrap_or((mount, "/root/key"));
+                        let (source, read_only) = match source.strip_suffix(":ro") {
+                            Some(source) => (source, true),
+                            None => (source, false),
+                        };
+                        let source = match source {
+                            "a" | "b" => MountSource::Host(host(source)),
+                            "ANON" => MountSource::Named("f".repeat(64)),
+                            name => MountSource::Named(name.to_string()),
+                        };
+                        Mounted::new(path, source, read_only)
+                    });
+                    Ok(mounts.collect())
                 },
                 |_| None,
             );
