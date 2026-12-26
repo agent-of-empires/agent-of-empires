@@ -2955,6 +2955,11 @@ pub struct ServeConfig {
     #[setting(skip)]
     pub last_update: Option<ServeSettingsCommit>,
 
+    /// Replay the saved Tunnel even when MCP has not opted into TCP autostart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[setting(skip)]
+    pub tunnel_opt_in: bool,
+
     /// TCP port for a newly started `aoe serve` daemon. `--port` and the
     /// `AOE_SERVE_PORT` environment variable take precedence. A running daemon
     /// keeps its recorded port across `--restart`.
@@ -3036,6 +3041,7 @@ impl Default for ServeConfig {
         Self {
             bootstrap: None,
             last_update: None,
+            tunnel_opt_in: false,
             port: DEFAULT_SERVE_PORT,
             funnel_port: FunnelPort::default(),
             remote: false,

@@ -657,6 +657,9 @@ pub(crate) fn check_preserved_sessions(
     app_dir: &Path,
     passphrase: Option<&str>,
 ) -> anyhow::Result<()> {
+    let Some(passphrase) = passphrase else {
+        return Ok(());
+    };
     let path = app_dir.join(SESSIONS_FILE);
     check_path_security(&path)?;
     let raw = match std::fs::read_to_string(path) {
@@ -674,8 +677,7 @@ pub(crate) fn check_preserved_sessions(
             || store
                 .passphrase_hash
                 .as_deref()
-                .zip(passphrase)
-                .is_some_and(|(hash, passphrase)| argon2_verify(passphrase, hash)),
+                .is_some_and(|hash| argon2_verify(passphrase, hash)),
         "Stop and start the Daemon explicitly to change the passphrase protecting saved logins"
     );
     Ok(())

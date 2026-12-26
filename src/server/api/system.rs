@@ -805,7 +805,10 @@ fn apply_machine_patch(
                 targets.clone()
             };
         }
-        let updated: crate::session::Config = serde_json::from_value(current)?;
+        let mut updated: crate::session::Config = serde_json::from_value(current)?;
+        if patch.pointer("/serve/remote").is_some() {
+            updated.serve.tunnel_opt_in = updated.serve.remote;
+        }
         let logging_changed = config.logging.default_level != updated.logging.default_level
             || config.logging.targets != updated.logging.targets;
         *config = updated;

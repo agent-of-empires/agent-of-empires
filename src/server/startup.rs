@@ -402,6 +402,7 @@ pub(crate) struct ServerConfig<'a> {
     /// Plugin sources from the startup CityHall bundle, provisioned as a tracked plugin job
     /// after readiness so a slow first install does not block startup.
     pub cityhall_plugins: Vec<crate::session::cityhall_bundle::BundlePlugin>,
+    pub before_serving: Option<Box<dyn FnOnce() -> anyhow::Result<()> + Send + 'a>>,
 }
 
 /// Resolve the coarse auth-mode label the same way `/api/about` reports it, so
@@ -593,6 +594,7 @@ pub(crate) async fn start_server(
         extra_allowed_hosts,
         extra_allowed_origins,
         cityhall_plugins,
+        before_serving,
     } = config;
 
     // Before anything can create a session scope.
@@ -1334,6 +1336,21 @@ pub(crate) async fn start_server(
     let recovery_inputs = daemon_startup_recovery_mark(state.clone(), &failed_repairs).await;
     super::pane::seed_initial_observations(&state, pending_tool_retirements.as_deref()).await?;
     state.runtime.publish(&state).await?;
+    if let Some(commit) = before_serving {
+        let result = if terminated.is_cancelled() {
+            Err(anyhow::anyhow!(
+                "Daemon stopped before committing Web serving settings"
+            ))
+        } else {
+            commit()
+        };
+        if let Err(error) = result {
+            if let Some(handle) = tunnel_handle {
+                handle.shutdown().await;
+            }
+            return Err(error);
+        }
+    }
     {
         let runtime_state = state.clone();
         state

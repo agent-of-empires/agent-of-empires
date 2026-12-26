@@ -56,6 +56,7 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     .unwrap();
     let app = app_dir_in(h.home_path());
     let config = app.join("config.toml");
+    h.append_config("[mcp]\nenabled = false\n[serve]\nremote = true\nno_tailscale = true\n");
     let launch_path = daemon_launch_path(&h);
     let read_launch = || -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(&launch_path).unwrap()).unwrap()
@@ -65,6 +66,19 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     let core_pid = daemon_pid(&h).unwrap();
     let port = pick_free_port().to_string();
     h.set_env("AOE_SERVE_PORT", &port);
+    let refused = h.run_cli_err(&[
+        "serve",
+        "--auth",
+        "none",
+        "--behind-proxy",
+        "--allowed-host",
+        "127.0.0.1",
+    ]);
+    assert!(
+        refused.contains("cannot be combined with AOE_SERVE_PASSPHRASE"),
+        "{refused}"
+    );
+    assert_eq!(daemon_pid(&h), Some(core_pid));
     h.run_cli_ok(&[
         "serve",
         "--host",
@@ -81,6 +95,11 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     let retained: serde_json::Value =
         serde_json::from_slice(&std::fs::read(app.join("serve.rollback.launch")).unwrap()).unwrap();
     assert_eq!(retained["pid"], core_pid);
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.run_cli_ok(&["list"]);
+    assert_eq!(read_launch()["remote"], false);
+    let dormant: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
+    assert_eq!(dormant["serve"]["remote"].as_bool(), Some(true));
 
     let snapshot = std::fs::read(&config).unwrap();
     let gate = h.home_path().join("tunnel-gate");
@@ -94,7 +113,57 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
             .ok_or_else(|| "Tunnel has not reached its startup gate".to_owned())
     });
     let pending_config = std::fs::read(&config).unwrap();
+    #[cfg(target_os = "linux")]
+    let suspended = {
+        use nix::{
+            sys::signal::{kill, Signal},
+            unistd::Pid,
+        };
+
+        struct Resume(Pid);
+        impl Drop for Resume {
+            fn drop(&mut self) {
+                let _ = kill(self.0, Signal::SIGCONT);
+            }
+        }
+
+        let child_status =
+            std::fs::read_to_string(format!("/proc/{}/status", read_launch()["pid"])).unwrap();
+        let parent: i32 = child_status
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let cmdline = std::fs::read(format!("/proc/{parent}/cmdline")).unwrap();
+        assert!(cmdline
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == b"__apply-serve-settings"));
+        let helper = Resume(Pid::from_raw(parent));
+        kill(helper.0, Signal::SIGSTOP).unwrap();
+        wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
+            let status = std::fs::read_to_string(format!("/proc/{parent}/status"))
+                .map_err(|error| error.to_string())?;
+            status
+                .lines()
+                .any(|line| line.starts_with("State:\tT"))
+                .then_some(())
+                .ok_or_else(|| "Settings helper did not stop".to_owned())
+        });
+        helper
+    };
     std::fs::remove_file(gate).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+            let committed = std::fs::read(&config).map_err(|error| error.to_string())?;
+            (committed != snapshot)
+                .then_some(())
+                .ok_or_else(|| "Successor did not commit while the helper was stopped".to_owned())
+        });
+        drop(suspended);
+    }
     let completed = pending.wait_with_output().unwrap();
     assert!(
         completed.status.success(),
@@ -199,6 +268,70 @@ fn serve_settings_preserve_token_mode_second_factor() {
         "{error}"
     );
     assert!(!daemon_pid_path(&h).exists());
+
+    let logins = app_dir_in(h.home_path()).join("login_sessions.toml");
+    let saved = std::fs::read(&logins).unwrap();
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    assert_eq!(std::fs::read(logins).unwrap(), saved);
+}
+
+#[test]
+#[parallel]
+fn serve_settings_preserve_saved_restrictions_on_private_promotion() {
+    let mut h = TuiTestHarness::new_in_tmp("serve_settings_restrictions");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_CITYHALL_MODE");
+    h.remove_env("AOE_SERVE_PASSPHRASE");
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--read-only",
+        "--cityhall",
+        "--behind-proxy",
+        "--allowed-host",
+        "portal.example",
+        "--allowed-origin",
+        "https://portal.example:8443",
+        "--no-open",
+    ]);
+    let read = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(daemon_launch_path(&h)).unwrap()).unwrap()
+    };
+    let restricted = read();
+
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    let promoted = read();
+    for field in [
+        "read_only",
+        "cityhall",
+        "behind_proxy",
+        "allowed_host",
+        "allowed_origin",
+    ] {
+        assert_eq!(promoted[field], restricted[field], "{field}");
+    }
+    assert_eq!(promoted["read_only"], true);
+    assert_eq!(promoted["cityhall"], true);
 }
 
 #[cfg(unix)]
