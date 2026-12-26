@@ -1122,7 +1122,13 @@ ACP agent. This field is mutually exclusive with `fork_from` (a provider ID)
 and `import_acp_session_id`. A missing row returns `404`, an active lifecycle
 reservation returns `409`, and a missing conversation or incompatible provider
 returns `400`. CityHall mode refuses canonical forks with `403`. An idempotent
-replay still succeeds when the parent row has since been removed.
+replay still succeeds when the parent row has since been removed. A Structured
+view fork through `fork_from` or `fork_session_id` returns `400 fork_unsupported`
+when its source or the new session is sandboxed. For a Structured `fork_from`,
+the source counts as sandboxed when every session that records the conversation
+is. An ID no session records does not count as sandboxed, so forking it on the
+host is accepted, and fails when the agent starts if the host does not have that
+conversation.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by

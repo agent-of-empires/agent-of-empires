@@ -4103,8 +4103,8 @@ impl HomeView {
     }
 
     /// Whether the session `id` can be forked, so the context menu shows "Fork session"
-    /// only when the palette action would succeed: a structured parent needs an agent
-    /// advertising the ACP fork capability, a terminal parent a forkable terminal agent.
+    /// only when the palette action would succeed: a structured parent needs the host and an
+    /// agent advertising the ACP fork capability, a terminal parent a forkable terminal agent.
     /// The captured-conversation precondition is deliberately not checked, so the row
     /// still shows for a not-yet-started session and the action explains "nothing to fork
     /// yet", as other rows do.
@@ -4113,12 +4113,13 @@ impl HomeView {
             return false;
         };
         if inst.is_structured() {
-            crate::session::fork::structured_fork_capable_in(
-                &inst.source_profile,
-                inst.repo_config_path(),
-                &inst.tool,
-                inst.agent_name.as_deref(),
-            )
+            !inst.is_sandboxed()
+                && crate::session::fork::structured_fork_capable_in(
+                    &inst.source_profile,
+                    inst.repo_config_path(),
+                    &inst.tool,
+                    inst.agent_name.as_deref(),
+                )
         } else {
             let sandboxed = inst.is_sandboxed();
             inst.fork_parent_ref().ok().flatten().is_some_and(|parent| {
@@ -4345,6 +4346,13 @@ impl HomeView {
                             tool
                         ),
                     ));
+                return;
+            }
+            if parent_sandboxed {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Fork not supported",
+                    crate::session::fork::SANDBOXED_SOURCE_STRUCTURED_FORK,
+                ));
                 return;
             }
             // Kept local to the structured path: an ACP parent never reaches

@@ -999,6 +999,13 @@ pub(crate) fn assert_matches_snapshot(path: &Path, actual: &serde_json::Value) {
     }
 }
 
+pub fn sandbox_fixture() -> crate::session::SandboxInfo {
+    serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": "fixture",
+    }))
+    .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
