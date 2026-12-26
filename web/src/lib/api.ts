@@ -535,10 +535,19 @@ export async function ensureTerminal(
   }
 }
 
+// Starts without an answer yet. The Daemon finishes one whose tab is gone, so none is aborted and a close waits for it.
+const homeStarts = new Map<number, Promise<EnsureSessionResult>>();
+
 /** Starts shell `index` of the home terminal, or finds the running one. */
-export async function ensureHomeTerminal(index: number, signal?: AbortSignal): Promise<EnsureSessionResult> {
+export function ensureHomeTerminal(index: number): Promise<EnsureSessionResult> {
+  const start = homeStarts.get(index) ?? startHomeTerminal(index).finally(() => homeStarts.delete(index));
+  homeStarts.set(index, start);
+  return start;
+}
+
+async function startHomeTerminal(index: number): Promise<EnsureSessionResult> {
   try {
-    const res = await fetch(`/api/home-terminal?index=${index}`, { method: "POST", signal });
+    const res = await fetch(`/api/home-terminal?index=${index}`, { method: "POST" });
     const body = await res.json().catch(() => ({}));
     if (res.ok) {
       rememberHomeShell(index, body.input_pane);
@@ -550,7 +559,6 @@ export async function ensureHomeTerminal(index: number, signal?: AbortSignal): P
       message: typeof body.message === "string" ? body.message : `Server error (${res.status})`,
     };
   } catch (e) {
-    if (signal?.aborted) return { ok: false, error: "aborted" };
     return { ok: false, message: e instanceof Error ? e.message : "Network error" };
   }
 }
@@ -630,6 +638,7 @@ export async function pasteImage(
 export async function killTerminal(id: string, index: number): Promise<boolean> {
   try {
     if (id !== HOME_OWNER) return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+    await homeStarts.get(index);
     const pane = homeShellPane(index);
     if (pane === null) return true;
     const body = { input_pane: JSON.parse(pane) as unknown };
