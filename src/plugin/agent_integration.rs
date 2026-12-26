@@ -3312,11 +3312,23 @@ contains = "working"
     /// Installs a takeover of `claude` that declares the bundled store.
     pub(crate) fn take_over_claude_with_its_store() -> crate::plugin::TestRegistryGuard {
         let mut plugins = takeover_plugin("aoe.takeover", "claude", true, false);
-        let entry = &mut plugins[0].manifest.agent_integrations[0];
-        entry.command = Some("claude".into());
-        entry.store = crate::agents::native_definition("claude")
-            .and_then(|claude| claude.native_store)
-            .cloned();
+        plugins[0].manifest = aoe_plugin_api::PluginManifest::from_toml_str(
+            r#"
+id = "aoe.takeover"
+name = "Takeover"
+version = "1.0.0"
+api_version = 75
+[[agent_integrations]]
+tool = "claude"
+command = "claude"
+[agent_integrations.launch]
+[agent_integrations.store]
+config_dir_env = "CLAUDE_CONFIG_DIR"
+default_dir = ".claude"
+transcript = "projects/{cwd}/{id}.jsonl"
+"#,
+        )
+        .unwrap();
         let guard = crate::plugin::install_test_registry(plugins);
         // The takeover applies: the built-in is no longer listed.
         assert!(crate::agents::get_agent("claude").is_none());

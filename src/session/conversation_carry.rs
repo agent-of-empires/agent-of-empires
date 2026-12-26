@@ -304,7 +304,6 @@ fn a_takeover_of_claude_keeps_store_routing_and_account_carry() {
     std::fs::write(
         app.join("config.toml"),
         "[session.agent_detect_as]\nb = \"claude\"\n\
-         [session.agent_execution_as]\nb = \"claude\"\n\
          [session.agent_config_dir]\nclaude = \"~/source\"\nb = \"~/destination\"\n",
     )
     .unwrap();
@@ -325,6 +324,7 @@ fn a_takeover_of_claude_keeps_store_routing_and_account_carry() {
     let mut instance = Instance::new("carry", project.to_str().unwrap());
     instance.source_profile = profile.clone();
     instance.tool = "claude".into();
+    instance.command = "claude".into();
     instance.agent_session_id = Some(sid.into());
     instance.agent_session_binding = Some(
         instance
