@@ -105,13 +105,15 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         .and_then(|row| row["id"].as_str())
         .expect("session id")
         .to_string();
+    // Started up front so the TUI preview holds a pipe before live mode is entered.
+    h.run_cli_ok(&["session", "start", &id]);
 
     // A deadline only bounds failure, so the startup waits allow a cold start after a
     // build. The claim-to-grid wait below is bound by the daemon's re-arm window instead.
     const STARTUP: Duration = Duration::from_secs(30);
-    let vt_arm_gate = h.home_path().join("vt-arm-gate");
-    std::fs::create_dir(&vt_arm_gate).unwrap();
-    std::fs::write(vt_arm_gate.join("attempt-1-release"), "").unwrap();
+    let gate = h.home_path().join("vt-arm-gate");
+    std::fs::create_dir(&gate).expect("create VT arm gate");
+    std::fs::write(gate.join("attempt-1-release"), b"").expect("release the first VT arm");
     h.spawn_tui();
     let runtime_state = h.home_path().join("runtime-state");
     crate::harness::wait_until(
@@ -123,18 +125,30 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         },
     );
     h.wait_for_timeout("Takeover", STARTUP);
-    h.send_keys("Enter");
-    h.wait_for_timeout("LIVE", STARTUP);
 
     let socket = h.home_path().join("tmux.sock");
     let agent_session = list_sessions_on(&socket)
         .into_iter()
         .find(|name| name.starts_with("aoe_dev_") && !name.starts_with("aoe_e2e_"))
         .expect("agent tmux session exists");
-    // A pending arm can set tmux's markers before the preview adopts the channel.
+    let adopted_path = gate.join("adopted-owner");
+    let adopted_pipe = || {
+        std::fs::read_to_string(&adopted_path)
+            .map_err(|error| format!("TUI has not adopted a channel: {error}"))
+            .and_then(|owner| {
+                if owner.is_empty() {
+                    Err("TUI has not recorded its pipe owner".to_owned())
+                } else {
+                    Ok(owner)
+                }
+            })
+    };
+    // Live mode replaces the preview pipe. Opening Web in between would claim the free pipe.
+    let preview_pipe = crate::harness::wait_until(STARTUP, Duration::from_millis(50), adopted_pipe);
+    h.send_keys("Enter");
+    h.wait_for_timeout("LIVE", STARTUP);
     let tui_pipe = crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
-        let adopted = std::fs::read_to_string(vt_arm_gate.join("adopted-owner"))
-            .map_err(|error| format!("TUI has not adopted a channel: {error}"))?;
+        let adopted = adopted_pipe()?;
         let state = pane_field(
             &h,
             &agent_session,
@@ -144,14 +158,14 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         match (fields.next(), fields.next(), fields.next(), fields.next()) {
             (Some(size), Some(lease), Some(pipe), Some("1"))
                 if size.starts_with("tui-")
-                    && !lease.is_empty()
                     && lease == pipe
-                    && lease == adopted =>
+                    && lease == adopted
+                    && lease != preview_pipe =>
             {
                 Ok(lease.to_owned())
             }
             _ => Err(format!(
-                "TUI does not yet own the size lock and VT pipe: {state:?}"
+                "TUI has not adopted a new live VT pipe and size lock: {state:?}"
             )),
         }
     });
