@@ -394,6 +394,8 @@ fn scan_symlinks(
     routes: &mut Vec<(PathBuf, PathBuf)>,
     entries: &mut BTreeMap<PathBuf, Option<(u64, u64, u32)>>,
 ) -> Result<HashSet<(u64, u64)>> {
+    #[cfg(test)]
+    super::HISTORY_SCANS.set(super::HISTORY_SCANS.get() + 1);
     let mut walk = inventory::Inventory::symlinks(boundary, access, directories, routes, entries);
     for (state, origin) in aliases {
         walk.root(state, *origin)?;

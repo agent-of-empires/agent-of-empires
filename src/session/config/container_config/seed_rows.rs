@@ -415,6 +415,12 @@ impl SeedRows {
         &self.rows
     }
 
+    /// Whether `mount`'s own row covers `relative`.
+    pub(super) fn lists(&self, mount: &AgentConfigMount, relative: &Path) -> bool {
+        self.claims(mount)
+            .covers(&fold(&relative.to_string_lossy()))
+    }
+
     /// Refuse a `kind` `mount`'s configuration names at `relative` when another
     /// role seeds that path differently.
     pub(super) fn admit_resource(
@@ -439,7 +445,7 @@ impl SeedRows {
 #[derive(Default)]
 pub(super) struct NamedResources {
     claims: RefCell<Vec<(AgentConfigMount, Claims)>>,
-    /// Paths copied once that the store holds already.
+    /// Directories the store holds already.
     held: RefCell<Vec<(AgentConfigMount, PathBuf)>>,
 }
 
@@ -451,8 +457,8 @@ impl NamedResources {
         self.held.borrow_mut().retain(|(role, _)| other(role));
     }
 
-    /// Record that the store holds `relative`, which `mount` would copy once
-    /// and may not have copied.
+    /// Record that the store holds the directory `relative`, which `mount` would
+    /// copy once and may not have copied.
     pub(super) fn hold(&self, mount: &AgentConfigMount, relative: &Path) {
         let mut held = self.held.borrow_mut();
         held.push((mount.clone(), relative.to_path_buf()));
@@ -486,17 +492,16 @@ impl NamedResources {
     }
 
     /// Record what `mount`'s configuration names at `relative`, refusing it when
-    /// another role's names that path too and seeds it differently. `false` when
-    /// `mount`'s row lists it already.
+    /// another role's names that path too and seeds it differently.
     pub(super) fn admit(
         &self,
         seeds: &SeedRows,
         mount: &AgentConfigMount,
         relative: &Path,
         kind: SeedKind,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let Some(own) = Claims::named(seeds.claims(mount), relative, kind) else {
-            return Ok(false);
+            return Ok(());
         };
         let mut named = self.claims.borrow_mut();
         for (other, theirs) in named.iter().filter(|(row, _)| seeds.compared(mount, row)) {
@@ -505,7 +510,7 @@ impl NamedResources {
             }
         }
         named.push((mount.clone(), own));
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -1081,12 +1086,7 @@ mod tests {
     #[serial_test::serial]
     fn a_role_added_to_a_store_is_checked_against_what_the_store_kept() {
         let rewrite = "rewrite_home_paths = { files = [\"notes.json\"], keys = [\"p\"] }\n";
-        // (qwen leaves the root, qwen's document changes, Claude's rewrite, refused)
-        for (leaves, changes, rewrites, refused) in [
-            (true, false, rewrite, true),
-            (false, true, rewrite, true),
-            (true, true, NO_REWRITE, false),
-        ] {
+        for (rewrites, refused) in [(rewrite, true), (NO_REWRITE, false)] {
             let temporary = tempfile::tempdir().unwrap();
             let _reload = crate::plugin::ReloadRegistryOnDrop;
             let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
@@ -1099,17 +1099,12 @@ mod tests {
                 ("settings.json", r#"{"context":{"fileName":"notes.json"}}"#),
                 ("notes.json", notes.as_str()),
             ];
-            let (host, both) = share(&home, "qwen", &files);
+            let (_, both) = share(&home, "qwen", &files);
             let mut before = both.clone();
             before.session.agent_config_dir.remove("claude");
             let store = launch(&home, "qwen", &before).unwrap();
             let mut after = both;
-            if leaves {
-                after.session.agent_config_dir.remove("qwen");
-            }
-            if changes {
-                std::fs::write(host.join("settings.json"), "{}").unwrap();
-            }
+            after.session.agent_config_dir.remove("qwen");
             let launched = launch(&home, "claude", &after);
             assert_eq!(launched.is_err(), refused, "{launched:?}");
             if let Err(error) = launched {
@@ -1119,6 +1114,31 @@ mod tests {
             let kept = std::fs::read_to_string(store.join("notes.json")).unwrap();
             assert_eq!(kept, notes);
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_refresh_does_not_scan_the_history_for_an_import_the_store_holds() {
+        use super::super::seed::HISTORY_SCANS;
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let files = [("CLAUDE.md", "@RTK.md"), ("RTK.md", "")];
+        let (host, mut config) = share(&home, "qwen", &files);
+        config.session.agent_config_dir.remove("qwen");
+        let store = launch(&home, "claude", &config).unwrap();
+        assert!(store.join("RTK.md").exists());
+        let scans = |content: &str| {
+            std::fs::write(host.join("CLAUDE.md"), content).unwrap();
+            HISTORY_SCANS.set(0);
+            let id = store.file_name().unwrap().to_str().unwrap();
+            let fold = CredentialFold::SeedOnly;
+            refresh_agent_configs_for_instance(&config, id, "claude", None, fold, false);
+            HISTORY_SCANS.get()
+        };
+        let without = scans("");
+        assert!(without > 0);
+        assert_eq!(scans("@RTK.md"), without);
     }
 
     #[test]

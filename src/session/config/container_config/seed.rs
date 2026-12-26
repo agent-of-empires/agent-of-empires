@@ -24,6 +24,12 @@ mod hermes;
 mod policy;
 use policy::{Exception, NativeRule, ReadAccess, StateOrigin};
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread scanned the native history for links.
+    pub(super) static HISTORY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn source_changed(error: &anyhow::Error) -> bool {
     error.is::<guard::Changed>()
 }
@@ -1739,9 +1745,6 @@ pub(super) fn seed_configured_resources(
         rewrite: rewrite.as_ref(),
         pass,
     };
-    if let ResourcePass::Check(seeds, named) = pass {
-        resources.check_held(seeds, named)?;
-    }
     match mount.tool_name {
         "pi" => {
             if let Some(settings) =
@@ -2013,41 +2016,11 @@ impl ResourceSeed<'_> {
         Ok(Some(SeedKind::Dir { links }))
     }
 
-    /// Record the files a role added to the store would keep there unrewritten.
-    /// A listed directory is not one: agents create those themselves.
-    fn check_held(&self, seeds: &SeedRows, named: &NamedResources) -> Result<()> {
-        if !seeds.added(self.mount) {
-            return Ok(());
-        }
-        for name in &self.mount.preserve_files {
-            if self.holds_unrewritten(Path::new(name))? {
-                named.hold(self.mount, Path::new(name));
-            }
-        }
-        Ok(())
-    }
-
     fn holds(&self, relative: &Path) -> Result<bool> {
         let parent = relative.parent().unwrap_or(Path::new(""));
         let leaf = Path::new(relative.file_name().context("resource has no leaf")?);
         Ok(self.destination.path().join(parent).is_dir()
             && self.destination.child(parent)?.entry_stat(leaf)?.is_some())
-    }
-
-    /// Whether the store's copy of `relative` still names the host home where
-    /// this role's rewrite applies, so a role without that rewrite copied it.
-    fn holds_unrewritten(&self, relative: &Path) -> Result<bool> {
-        let Some(home) = self.rewrite else {
-            return Ok(false);
-        };
-        if !self.holds(relative)? {
-            return Ok(false);
-        }
-        let Some(mut held) = self.destination.open_regular(relative, usize::MAX)? else {
-            return Ok(false);
-        };
-        let rewrite = Rewrite { home, relative };
-        Ok(rewrite.bytes(relative, &mut held)?.is_some())
     }
 
     fn read_document(&self, relative: &Path, yaml: bool) -> Result<Option<serde_json::Value>> {
@@ -2116,38 +2089,28 @@ impl ResourceSeed<'_> {
 
     fn seed(&self, relative: &Path, directory_allowed: bool) -> Result<()> {
         let input = self.source.join(relative);
-        let Some(kind) = self.admits(&input, directory_allowed)? else {
-            return Ok(());
-        };
-        let directory = matches!(kind, SeedKind::Dir { .. });
-        match self.pass {
-            ResourcePass::Check(seeds, named) => {
-                // A role that left the root writes nothing more.
-                if seeds.left(self.mount) && !self.holds(relative)? {
-                    return Ok(());
-                }
-                seeds.admit_resource(self.mount, relative, kind)?;
-                let unlisted = named.admit(seeds, self.mount, relative, kind)?;
-                let stale = if directory {
-                    unlisted && seeds.added(self.mount) && self.holds(relative)?
-                } else {
-                    self.holds_unrewritten(relative)?
-                };
-                if stale {
-                    named.hold(self.mount, relative);
-                }
+        // Admitting a host file scans every agent's native history, so whatever
+        // settles the resource without it comes first.
+        if let ResourcePass::Check(seeds, named) = self.pass {
+            // The row's own claim covers a path it lists, and a role that left the
+            // root writes nothing more.
+            if seeds.lists(self.mount, relative)
+                || (seeds.left(self.mount) && !self.holds(relative)?)
+            {
                 return Ok(());
             }
-            // Checked before the first write, so what conflicts here is a host
-            // edit since then, which the next start refuses, or named only by a
-            // stored document the launch is about to refresh.
-            ResourcePass::Write(Some(seeds)) => {
-                if let Err(error) = seeds.admit_resource(self.mount, relative, kind) {
-                    tracing::warn!(target: "session.profile", %error, "Skipping a configured resource");
-                    return Ok(());
-                }
+            let Some(kind) = self.admits(&input, directory_allowed)? else {
+                return Ok(());
+            };
+            seeds.admit_resource(self.mount, relative, kind)?;
+            named.admit(seeds, self.mount, relative, kind)?;
+            if matches!(kind, SeedKind::Dir { .. })
+                && seeds.added(self.mount)
+                && self.holds(relative)?
+            {
+                named.hold(self.mount, relative);
             }
-            ResourcePass::Write(None) => {}
+            return Ok(());
         }
         let parent = self
             .destination
@@ -2160,14 +2123,29 @@ impl ResourceSeed<'_> {
         if parent.regular_lookup(leaf)?.is_some() {
             return Ok(());
         }
-        let rewrite = self.rewrite.map(|home| Rewrite { home, relative });
-        let access = ReadAccess::default();
-        if directory {
-            seed_directory(&input, &parent, leaf, self.boundary, false, access, rewrite)
-        } else {
-            publish_source_file(&input, &parent, leaf, self.boundary, false, access, rewrite)
-                .map(|_| ())
+        // Checked before the first write, so what conflicts here is a host edit
+        // since then, which the next start refuses, or named only by a stored
+        // document the launch is about to refresh.
+        if let ResourcePass::Write(Some(seeds)) = self.pass {
+            if seeds.shared() {
+                let Some(kind) = self.admits(&input, directory_allowed)? else {
+                    return Ok(());
+                };
+                if let Err(error) = seeds.admit_resource(self.mount, relative, kind) {
+                    tracing::warn!(target: "session.profile", %error, "Skipping a configured resource");
+                    return Ok(());
+                }
+            }
         }
+        let rewrite = || self.rewrite.map(|home| Rewrite { home, relative });
+        let access = ReadAccess::default();
+        let boundary = self.boundary;
+        if !publish_source_file(&input, &parent, leaf, boundary, false, access, rewrite())?
+            && directory_allowed
+        {
+            seed_directory(&input, &parent, leaf, boundary, false, access, rewrite())?;
+        }
+        Ok(())
     }
 
     fn follow_file_imports(

@@ -1916,20 +1916,6 @@ pub(crate) fn check_configured_resources(
     named.check_held(seeds)
 }
 
-/// The checked rows of the root `mount` refreshes from `host`.
-fn check_mount(
-    mount: &AgentConfigMount,
-    host: &Path,
-    store: &Path,
-    home: &Path,
-    session: &super::SessionConfig,
-    workspace: &Path,
-) -> Result<SeedRows> {
-    let seeds = SeedRows::for_mount(mount, host, store, home, session)?;
-    check_configured_resources(&seeds, host, store, home, session, workspace)?;
-    Ok(seeds)
-}
-
 /// Refuse a launch whose agent disagrees with another on any root it mounts,
 /// before the first of them is written.
 pub(crate) fn check_sandbox_seeds(
@@ -1951,7 +1937,8 @@ pub(crate) fn check_sandbox_seeds(
             .clone()
             .unwrap_or_else(|| home.join(&mount.host_rel));
         let store = host.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
-        check_mount(mount, &host, &store, &home, session, workspace)?;
+        let seeds = SeedRows::for_mount(mount, &host, &store, &home, session)?;
+        check_configured_resources(&seeds, &host, &store, &home, session, workspace)?;
     }
     Ok(())
 }
@@ -2081,14 +2068,9 @@ fn seed_sandbox_dir_from(
     session_config: &super::SessionConfig,
     workspace: &Path,
 ) -> Result<PathBuf> {
-    let seeds = check_mount(
-        mount,
-        &host_dir,
-        &sandbox_dir,
-        home,
-        session_config,
-        workspace,
-    )?;
+    // Every caller has just run `check_sandbox_seeds`, which also checks what
+    // configurations name.
+    let seeds = SeedRows::for_mount(mount, &host_dir, &sandbox_dir, home, session_config)?;
     let mount = seeds
         .rows()
         .iter()
