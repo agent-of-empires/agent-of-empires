@@ -3032,7 +3032,7 @@ function AppContent({
               setSendDialogOpen(false);
               // Close the diff viewer to show the agent transcript or terminal
               // after dispatching feedback. The file remains in the diff list.
-              setSelectedFile(null);
+              closeFile();
               toastBus.handler?.info("Comments sent to agent");
             }}
           />

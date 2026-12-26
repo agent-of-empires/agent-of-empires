@@ -169,9 +169,11 @@ test.describe("Mobile session view tabs (#1452)", () => {
         stopped(),
       ],
     });
-    const contents = diffFileResponse({ path: "docs/notes.md" }, "# Notes\n", "# Notes\n\nIn the repo\n");
     await mockDiffFiles(page, diffFilesResponse([{ path: "docs/notes.md" }, { path: "docs/log.md" }]));
-    await page.route(/\/sessions\/[^/]+\/diff\/file\?/, (r) => r.fulfill({ json: contents }));
+    await page.route(/\/sessions\/[^/]+\/diff\/file\?/, (r) => {
+      const path = new URL(r.request().url()).searchParams.get("path")!;
+      return r.fulfill({ json: diffFileResponse({ path }, "", `Text of ${path}\n`) });
+    });
     await page.route(/\/sessions\/[^/]+\/file\?/, (r) =>
       r.fulfill({ json: { content: "Outside the repo", is_binary: false, truncated: false } }),
     );
@@ -182,7 +184,7 @@ test.describe("Mobile session view tabs (#1452)", () => {
     const path = page.getByRole("button", { name: "/elsewhere/plan.txt", exact: true });
     for (const [opener, text, close] of [
       [path, "Outside the repo", "Back to files"],
-      [link, "In the repo", "Back to terminal"],
+      [link, "Text of docs/notes.md", "Back to terminal"],
     ] as const) {
       await opener.tap();
       await expectPhoneView(page, "Diff");
@@ -194,9 +196,9 @@ test.describe("Mobile session view tabs (#1452)", () => {
 
     await pickPhoneView(page, "Diff");
     await openDiffFile(page, "log.md");
-    await expect(page.getByText("In the repo")).toBeVisible();
+    await expect(page.getByText("Text of docs/log.md")).toBeVisible();
     await page.getByRole("button", { name: "Back to terminal" }).tap();
-    await expect(page.getByText("log.md")).toBeVisible();
+    await expect(page.getByRole("button", { name: "log.md" })).toBeVisible();
     await expectPhoneView(page, "Diff");
   });
 });
