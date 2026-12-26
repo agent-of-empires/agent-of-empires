@@ -473,6 +473,27 @@ Raw events leave out `PromptHandoffFailed` (a stored prompt whose handoff to the
 
 The option changes which events are sent, not the cursors. A failure keeps its own `seq`, so it is valid as `since`. Without the option, `seq` can skip values, and `next_cursor` and `highest_seq` still count the events left out: page by `next_cursor`, not by the last frame. Adding the option later sends only failures after `since`, or after `base_seq` when the socket starts there. The rows a reconnect brings start there too, so a client that still shows an earlier prompt labels it from the event, by `row_id` and `attempt`.
 
+## Home terminal
+
+Shells on the Daemon's host that belong to no session: they start in the home folder, run outside any
+sandbox and outlive the Daemon. `index` is 0 to 31, 0 by default; shell 0 is the one every client shows first.
+
+- `GET /api/home-terminal` lists the running shells: `{"running": [0, 2]}`.
+- `POST /api/home-terminal?index=N` starts shell N, or finds the running one. The optional body is
+  `{"size": {"cols": 120, "rows": 40}, "only_if_running": false}`; the answer is
+  `{"tmux_session": "…", "status": "created", "input_pane": {…}}`, or `"exists"`. `input_pane` names this
+  shell, not just its number, and is missing when the shell ended at once.
+- `DELETE /api/home-terminal?index=N` with the body `{"input_pane": {…}}` ends shell N, from 1 up; 0 answers
+  400. If that shell already ended it answers 204 and leaves a newer shell N alone.
+- `GET /api/home-terminal/live-ws?index=N&pane=…` streams that shell and takes its input, as a paired terminal's
+  socket does. `pane` is the URL-encoded JSON of `input_pane`. It starts none and shows no newer shell N: once
+  that shell ended it closes with 4001.
+
+Any signed-in caller may use them, without re-entering the passphrase, as with paired terminals. Plugin and
+session credentials can't. A read-only server answers 403 `read_only` and CityHall mode 403 `cityhall_mode`, an
+index out of range 400. Errors of `POST`, as `AoE-Error-Code` too: 409 `session_not_running` with
+`only_if_running`, and 500 `terminal_failed`.
+
 ## Plugin terminal views
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)

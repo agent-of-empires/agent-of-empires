@@ -37,6 +37,8 @@ import type {
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
 import type { LivePaneControl } from "./liveControl";
+import { homeShellClosed, homeShellPane, rememberHomeShell } from "./homeShells";
+import { HOME_OWNER } from "./panes";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
@@ -533,6 +535,40 @@ export async function ensureTerminal(
   }
 }
 
+// Starts without an answer yet. The Daemon finishes one whose tab is gone, so none is aborted and a close waits for it.
+const homeStarts = new Map<number, Promise<EnsureSessionResult>>();
+
+/** Starts shell `index` of the home terminal, or finds the running one. */
+export function ensureHomeTerminal(index: number): Promise<EnsureSessionResult> {
+  const start = homeStarts.get(index) ?? startHomeTerminal(index).finally(() => homeStarts.delete(index));
+  homeStarts.set(index, start);
+  return start;
+}
+
+async function startHomeTerminal(index: number): Promise<EnsureSessionResult> {
+  try {
+    const res = await fetch(`/api/home-terminal?index=${index}`, { method: "POST" });
+    const body = await res.json().catch(() => ({}));
+    if (res.ok) {
+      rememberHomeShell(index, body.input_pane);
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      error: typeof body.error === "string" ? body.error : undefined,
+      message: typeof body.message === "string" ? body.message : `Server error (${res.status})`,
+    };
+  } catch (e) {
+    return { ok: false, message: e instanceof Error ? e.message : "Network error" };
+  }
+}
+
+/** The home terminal's running shells, or null when the Daemon didn't say. */
+export async function fetchHomeTerminals(): Promise<number[] | null> {
+  const body = await fetchJson<{ running?: unknown }>("/api/home-terminal");
+  return Array.isArray(body?.running) ? body.running.filter((i): i is number => typeof i === "number") : null;
+}
+
 function fileToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -597,10 +633,19 @@ export async function pasteImage(
 
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
  *  is the primary terminal shared with the native TUI and cannot be killed
- *  from the web UI (the server rejects it); closing that tab only hides it. */
+ *  from the web UI (the server rejects it); closing that tab only hides it. The home terminal's work alike, except
+ *  that one which ended needs no request. */
 export async function killTerminal(id: string, index: number): Promise<boolean> {
   try {
-    return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+    if (id !== HOME_OWNER) return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+    await homeStarts.get(index);
+    const pane = homeShellPane(index);
+    if (pane !== null) {
+      const body = { input_pane: JSON.parse(pane) as unknown };
+      if (!(await fetchOk(`/api/home-terminal?index=${index}`, jsonInit("DELETE", body)))) return false;
+    }
+    homeShellClosed(index);
+    return true;
   } catch {
     return false;
   }
