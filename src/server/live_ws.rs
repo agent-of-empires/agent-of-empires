@@ -4394,7 +4394,7 @@ mod tests {
             match step {
                 0 => assert!(logins.revoke_session(&open[0].0).await),
                 1 => logins.invalidate_session(&open[0].0).await,
-                _ => assert_eq!(logins.logout_all().await, 2),
+                _ => assert_eq!(logins.logout_all().await.len(), 2),
             }
             for (_, sockets) in open.drain(..if step == 2 { 2 } else { 1 }) {
                 for (mut socket, path) in sockets.into_iter().zip(&paths) {

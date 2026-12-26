@@ -174,15 +174,7 @@ async fn send(
         tracing::debug!(target: "push.plugin", plugin = %request.plugin_id, "not sent: {reason}");
         return;
     }
-    deliver(
-        push,
-        &state.login_manager,
-        client,
-        sub,
-        &body(sub, message),
-        PUSH_TTL_SECS,
-    )
-    .await;
+    deliver(push, client, sub, &body(sub, message), PUSH_TTL_SECS).await;
 }
 
 /// One message per subscribed device.
@@ -193,20 +185,19 @@ async fn messages(
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
     if request.clear {
-        return clear_messages(state, push, request, seq).await;
+        return clear_messages(push, request, seq).await;
     }
     notify_messages(state, push, request, seq).await
 }
 
 /// Build the retraction messages for a clear request: all subscribers, Apple excluded.
 async fn clear_messages(
-    state: &AppState,
     push: &PushState,
     request: &PhonePush,
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
     let session_id = request.session_id.clone().unwrap_or_default();
-    let subs = push.store.live(&state.login_manager).await;
+    let subs = push.store.snapshot().await;
     subs.into_iter()
         .filter(crate::server::push::accepts_silent_push)
         .map(|sub| {
@@ -257,7 +248,7 @@ async fn notify_messages(
         .map_or(request.plugin_id.as_str(), |p| p.manifest.name.as_str());
     let title = request.device_title(name);
     let subs = if session_id.is_empty() {
-        push.store.live(&state.login_manager).await
+        push.store.snapshot().await
     } else {
         crate::server::push::subscriptions_for_session(state, push).await
     };
@@ -387,8 +378,9 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example".into(),
+            login_session: None,
+            registration: "reg-1".into(),
             client: None,
-            login: None,
         }
     }
 
@@ -398,7 +390,19 @@ mod tests {
         let app_dir = crate::session::get_app_dir().unwrap();
         let push = PushState::init(&app_dir).unwrap();
         push.store
-            .upsert(sub("https://push.example/a"))
+            .upsert(Subscription {
+                endpoint: "https://push.example/a".into(),
+                p256dh: "pk".into(),
+                auth: "auth".into(),
+                owner_token_hash: [1; 32],
+                user_agent: "UA".into(),
+                created_at: crate::time::Timestamp::now(),
+                generation: 0,
+                origin: "https://aoe.example".into(),
+                login_session: None,
+                registration: "reg-1".into(),
+                client: None,
+            })
             .await
             .unwrap();
         let session = Instance::new("Build", "/tmp");

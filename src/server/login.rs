@@ -1,6 +1,6 @@
 //! Passphrase-based login as a second authentication factor.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -142,8 +142,6 @@ pub struct LoginManager {
     /// Path to the on-disk session store, when persistence is enabled and an app dir is
     /// available.
     sessions_path: Option<PathBuf>,
-    /// The session store could not be read, so what it held is unknown.
-    store_unread: bool,
 }
 
 /// Argon2 hash of a passphrase with a fresh random salt.
@@ -173,7 +171,6 @@ impl LoginManager {
             sessions: RwLock::new(HashMap::new()),
             page_tickets: RwLock::new(HashMap::new()),
             sessions_path: None,
-            store_unread: false,
         }
     }
 
@@ -188,15 +185,15 @@ impl LoginManager {
         let passphrase_hash = Some(hash_passphrase(passphrase));
         let sessions_path = app_dir.join(SESSIONS_FILE);
 
-        let (sessions, store_unread) = match load_sessions(&sessions_path, passphrase) {
-            Ok(map) => (map, false),
+        let sessions = match load_sessions(&sessions_path, passphrase) {
+            Ok(map) => map,
             Err(e) => {
                 tracing::warn!(
                     target: "auth.passphrase",
                     error = %e,
                     "could not load persisted login sessions; starting empty"
                 );
-                (HashMap::new(), true)
+                HashMap::new()
             }
         };
 
@@ -210,7 +207,6 @@ impl LoginManager {
             sessions: RwLock::new(sessions),
             page_tickets: RwLock::new(HashMap::new()),
             sessions_path: Some(sessions_path),
-            store_unread,
         }
     }
 
@@ -381,19 +377,6 @@ impl LoginManager {
             .is_some_and(|s| Instant::now() < s.expires_at)
     }
 
-    /// SHA-256 of the id of every unexpired session, for stores that must not hold the id.
-    pub(super) async fn live_id_hashes(&self) -> HashSet<[u8; 32]> {
-        let now = Instant::now();
-        let sessions = self.sessions.read().await;
-        let live = sessions.iter().filter(|(_, s)| now < s.expires_at);
-        live.map(|(id, _)| super::push::sha256_token(id)).collect()
-    }
-
-    /// Whether a session missing here has ended for certain.
-    pub(super) fn knows_every_login(&self) -> bool {
-        !self.store_unread
-    }
-
     /// Cancelled with `shutdown` and when `session_id` ends, so at once if it already has.
     async fn socket_stop(
         &self,
@@ -538,16 +521,16 @@ impl LoginManager {
         removed
     }
 
-    /// Sign out every device.
-    pub async fn logout_all(&self) -> usize {
-        let count = {
+    /// Sign out every device, returning the ids it cleared.
+    pub async fn logout_all(&self) -> Vec<String> {
+        let cleared = {
             let mut sessions = self.sessions.write().await;
-            let n = sessions.len();
+            let cleared: Vec<String> = sessions.keys().cloned().collect();
             sessions.clear();
-            n
+            cleared
         };
         self.persist().await;
-        count
+        cleared
     }
 
     /// Snapshot of the current sessions for the connected-devices view.
@@ -1155,24 +1138,23 @@ pub async fn elevate_handler(
     .into_response()
 }
 
-/// Ends the notifications of a login just removed. `unlinked` also ends those of devices whose
-/// login is not known, as they have not opened the dashboard since subscriptions store it.
-async fn end_notifications(state: &AppState, unlinked: bool) {
-    if let Some(push) = &state.push {
-        push.store
-            .remove_ended(&state.login_manager, unlinked)
-            .await;
-    }
-}
-
 /// POST /api/logout
 pub async fn logout_handler(
     State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
 ) -> axum::response::Response {
+    let mut push_cleanup_failed = false;
     if let Some(session_id) = extract_login_session(&request) {
         state.login_manager.invalidate_session(&session_id).await;
-        end_notifications(&state, false).await;
+        {
+            let _gate = state.push_login_gate.lock().await;
+            if let Err(error) =
+                drop_push_subscriptions(&state, std::slice::from_ref(&session_id)).await
+            {
+                push_cleanup_failed = true;
+                tracing::warn!(target: "auth.passphrase", error = %error, "could not persist dropped push subscriptions");
+            }
+        }
         // Read off the request, not an extractor: a missing peer stamp must
         // not fail the logout before the session is invalidated.
         let addr = match request
@@ -1197,7 +1179,12 @@ pub async fn logout_handler(
 
     let clear_cookie = clear_login_cookie(state.behind_tunnel);
 
-    let mut response = Json(serde_json::json!({ "ok": true })).into_response();
+    let body = if push_cleanup_failed {
+        serde_json::json!({ "ok": true, "push_cleanup_failed": true })
+    } else {
+        serde_json::json!({ "ok": true })
+    };
+    let mut response = Json(body).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
         clear_cookie.parse().expect("cookie format must be valid"),
@@ -1228,13 +1215,48 @@ pub async fn devices_handler(
     )
 }
 
+/// Drop the push subscriptions the named login sessions registered, so those devices stop
+/// receiving pushes and the action tokens they already hold stop resolving. Runs even when
+/// push delivery is disabled: the persisted rows must not outlive their signed-out login.
+async fn drop_push_subscriptions(state: &AppState, sessions: &[String]) -> anyhow::Result<usize> {
+    if let Some(push) = state.push.as_ref() {
+        return push.store.drop_login_sessions(sessions).await;
+    }
+    let app_dir = crate::session::get_app_dir()?;
+    let store = crate::server::push::SubscriptionStore::load(
+        app_dir.join(crate::server::push::SUBSCRIPTIONS_FILE),
+    )?;
+    store.drop_login_sessions(sessions).await
+}
+
 /// POST /api/login/logout-all
 pub async fn logout_all_handler(State(state): State<Arc<AppState>>) -> axum::response::Response {
-    let count = state.login_manager.logout_all().await;
-    end_notifications(&state, true).await;
+    let cleared = state.login_manager.logout_all().await;
+    let push_cleanup = {
+        let _gate = state.push_login_gate.lock().await;
+        drop_push_subscriptions(&state, &cleared).await
+    };
+    let count = cleared.len();
     tracing::info!(target: "auth.passphrase", count, "signed out all devices");
+    let push_cleanup_failed = match push_cleanup {
+        Ok(dropped) => {
+            if dropped > 0 {
+                tracing::info!(target: "auth.passphrase", dropped, "dropped push subscriptions for signed-out devices");
+            }
+            false
+        }
+        Err(error) => {
+            tracing::warn!(target: "auth.passphrase", error = %error, "could not persist dropped push subscriptions");
+            true
+        }
+    };
 
-    let mut response = Json(serde_json::json!({ "ok": true, "count": count })).into_response();
+    let body = if push_cleanup_failed {
+        serde_json::json!({ "ok": true, "count": count, "push_cleanup_failed": true })
+    } else {
+        serde_json::json!({ "ok": true, "count": count })
+    };
+    let mut response = Json(body).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
         clear_login_cookie(state.behind_tunnel)
@@ -1252,11 +1274,32 @@ pub async fn revoke_session_handler(
 ) -> axum::response::Response {
     let is_self = extract_login_session(&request).as_deref() == Some(id.as_str());
     let revoked = state.login_manager.revoke_session(&id).await;
-    // One not linked yet may belong to the revoked device.
-    end_notifications(&state, revoked).await;
+    let push_cleanup = if revoked {
+        let _gate = state.push_login_gate.lock().await;
+        drop_push_subscriptions(&state, std::slice::from_ref(&id)).await
+    } else {
+        Ok(0)
+    };
     tracing::info!(target: "auth.passphrase", revoked, is_self, "revoked device session");
+    let push_cleanup_failed = match push_cleanup {
+        Ok(dropped) => {
+            if dropped > 0 {
+                tracing::info!(target: "auth.passphrase", dropped, "dropped push subscriptions for signed-out devices");
+            }
+            false
+        }
+        Err(error) => {
+            tracing::warn!(target: "auth.passphrase", error = %error, "could not persist dropped push subscriptions");
+            true
+        }
+    };
 
-    let mut response = Json(serde_json::json!({ "ok": true, "revoked": revoked })).into_response();
+    let body = if push_cleanup_failed {
+        serde_json::json!({ "ok": true, "revoked": revoked, "push_cleanup_failed": true })
+    } else {
+        serde_json::json!({ "ok": true, "revoked": revoked })
+    };
+    let mut response = Json(body).into_response();
     if is_self && revoked {
         response.headers_mut().insert(
             header::SET_COOKIE,
@@ -1357,7 +1400,9 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
     if !state.push_enabled {
         return;
     }
-    let subs = push.store.live(&state.login_manager).await;
+    let subs =
+        super::push::live_subscriptions(push, &state.login_manager, push.store.snapshot().await)
+            .await;
     if subs.is_empty() {
         return;
     }
@@ -1375,6 +1420,9 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
         let Some(url) = super::push::build_push_url(&sub, "/") else {
             continue;
         };
+        if !super::push::subscription_is_current(push, &state.login_manager, &sub).await {
+            continue;
+        }
         let payload = super::push_send::PushPayload {
             kind: None,
             title: title.clone(),
@@ -1383,7 +1431,49 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
             tag: "aoe-new-login".to_string(),
             session_id: String::new(),
         };
-        super::push::deliver(push, &state.login_manager, &client, &sub, &payload, 60).await;
+        let body_bytes = match serde_json::to_vec(&payload) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(target: "auth.passphrase", "serialise payload: {e}");
+                continue;
+            }
+        };
+        let auth_header = match super::push_send::vapid_auth_header(push, &sub.endpoint) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!(target: "auth.passphrase", "vapid header: {e}");
+                continue;
+            }
+        };
+        let cipher = match super::push_send::encrypt_aes128gcm(&sub, &body_bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(target: "auth.passphrase", "encrypt: {e}");
+                continue;
+            }
+        };
+        let host = reqwest::Url::parse(&sub.endpoint)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        match client
+            .post(&sub.endpoint)
+            .header("Authorization", &auth_header)
+            .header("Content-Encoding", "aes128gcm")
+            .header("Content-Type", "application/octet-stream")
+            .header("TTL", "60")
+            .body(cipher)
+            .send()
+            .await
+        {
+            Ok(response) if !response.status().is_success() => {
+                tracing::warn!(target: "auth.passphrase", %host, status = %response.status(), "login push failed");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(target: "auth.passphrase", %host, error = %error.without_url(), "login push failed");
+            }
+        }
     }
 }
 
@@ -1462,6 +1552,206 @@ mod tests {
         assert!(check_passphrase_strength("ääää")
             .is_some_and(|warning| warning.contains("only 4 characters")));
         assert!(check_passphrase_strength("longenough").is_none());
+    }
+
+    /// The three routes that end a login each drop exactly that login's push subscriptions,
+    /// so the device stops receiving pushes and its older buttons stop resolving.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn every_sign_out_route_drops_the_subscriptions_of_the_logins_it_ends() {
+        use crate::server::push::{device_id, PushState, Subscription};
+
+        fn bound(endpoint: &str, login: &str) -> Subscription {
+            Subscription {
+                endpoint: endpoint.into(),
+                p256dh: "pk".into(),
+                auth: "auth".into(),
+                owner_token_hash: [0u8; 32],
+                user_agent: "UA".into(),
+                created_at: crate::time::Timestamp::now(),
+                generation: 0,
+                origin: "https://aoe.example.test".into(),
+                login_session: Some(login.into()),
+                registration: "reg-1".into(),
+                client: None,
+            }
+        }
+
+        /// Two logins, each with its own device.
+        async fn fixture() -> (tempfile::TempDir, Arc<AppState>, String, String) {
+            let home = tempfile::tempdir().unwrap();
+            let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+            let dir = tempfile::tempdir().unwrap();
+            let push = PushState::init(dir.path()).unwrap();
+            let login = Arc::new(LoginManager::new(Some("pass")));
+            let first = login
+                .create_session(&[0xAB; 32], "203.0.113.7", "one")
+                .await;
+            let other = login
+                .create_session(&[0xCD; 32], "203.0.113.8", "two")
+                .await;
+            push.store
+                .upsert(bound("https://p/a", &first))
+                .await
+                .unwrap();
+            push.store
+                .upsert(bound("https://p/b", &other))
+                .await
+                .unwrap();
+            let state =
+                crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+                    state.push = Some(Arc::new(push));
+                    state.push_enabled = true;
+                    state.login_manager = login;
+                });
+            (dir, state, first, other)
+        }
+
+        fn store(state: &Arc<AppState>) -> Arc<PushState> {
+            state.push.clone().unwrap()
+        }
+
+        let endpoints = ["https://p/a", "https://p/b"];
+
+        // POST /api/logout ends the presented login only.
+        let (_dir, state, first, _other) = fixture().await;
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/logout")
+            .header("cookie", format!("aoe_session={first}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        logout_handler(State(state.clone()), request).await;
+        let push = store(&state);
+        let left = [
+            push.store
+                .for_device(&device_id(endpoints[0]))
+                .await
+                .is_some(),
+            push.store
+                .for_device(&device_id(endpoints[1]))
+                .await
+                .is_some(),
+        ];
+        assert_eq!(left, [false, true], "logout");
+
+        // DELETE /api/login/sessions/{id} ends the named login only.
+        let (_dir, state, _first, other) = fixture().await;
+        let request = axum::http::Request::builder()
+            .method("DELETE")
+            .uri("/api/login/sessions/other")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        revoke_session_handler(
+            State(state.clone()),
+            axum::extract::Path(other.clone()),
+            request,
+        )
+        .await;
+        let push = store(&state);
+        let left = [
+            push.store
+                .for_device(&device_id(endpoints[0]))
+                .await
+                .is_some(),
+            push.store
+                .for_device(&device_id(endpoints[1]))
+                .await
+                .is_some(),
+        ];
+        assert_eq!(left, [true, false], "revoke");
+
+        // POST /api/login/logout-all ends both.
+        let (_dir, state, ..) = fixture().await;
+        logout_all_handler(State(state.clone())).await;
+        let push = store(&state);
+        let left = [
+            push.store
+                .for_device(&device_id(endpoints[0]))
+                .await
+                .is_some(),
+            push.store
+                .for_device(&device_id(endpoints[1]))
+                .await
+                .is_some(),
+        ];
+        assert_eq!(left, [false, false], "logout-all");
+    }
+
+    /// A subscription holds the gate while it is saved, which must not keep a login's sockets open.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_revoke_ends_the_login_before_it_waits_for_the_push_gate() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = login_state();
+        let id = session(&state.login_manager, &binding(1)).await;
+        let saving = state.push_login_gate.lock().await;
+        let request = axum::extract::Request::new(axum::body::Body::empty());
+        let path = axum::extract::Path(id.clone());
+        let revoke = revoke_session_handler(State(state.clone()), path, request);
+        tokio::pin!(revoke);
+        let ended = async {
+            while state.login_manager.session_live(&id).await {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = &mut revoke => panic!("the revoke did not wait for the gate"),
+            ended = tokio::time::timeout(Duration::from_secs(10), ended) => ended.unwrap(),
+        }
+        drop(saving);
+        revoke.await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sign_out_drops_persisted_subscriptions_even_with_push_disabled() {
+        use crate::server::push::{PushState, Subscription, SubscriptionStore, SUBSCRIPTIONS_FILE};
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let login = Arc::new(LoginManager::new(Some("pass")));
+        let sid = login
+            .create_session(&[0xAB; 32], "203.0.113.7", "one")
+            .await;
+        {
+            let push = PushState::init(&app_dir).unwrap();
+            push.store
+                .upsert(Subscription {
+                    endpoint: "https://p/a".into(),
+                    p256dh: "pk".into(),
+                    auth: "auth".into(),
+                    owner_token_hash: [0u8; 32],
+                    user_agent: "UA".into(),
+                    created_at: crate::time::Timestamp::now(),
+                    generation: 0,
+                    origin: "https://aoe.example.test".into(),
+                    login_session: Some(sid.clone()),
+                    registration: "reg-1".into(),
+                    client: None,
+                })
+                .await
+                .unwrap();
+        }
+        let state =
+            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+                state.login_manager = login;
+                state.push = None;
+                state.push_enabled = false;
+            });
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/logout")
+            .header("cookie", format!("aoe_session={sid}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        logout_handler(State(state), request).await;
+        let store = SubscriptionStore::load_or_empty(app_dir.join(SUBSCRIPTIONS_FILE));
+        assert!(
+            store.snapshot().await.is_empty(),
+            "sign-out must remove the persisted row even when push state is absent"
+        );
     }
 
     /// A session is keyed by its binding secret, not its IP (#1131), and the secret must
@@ -1852,7 +2142,7 @@ mod tests {
         let id = {
             let mgr = LoginManager::with_persistence(Some("pass"), dir.path());
             let id = session(&mgr, &secret).await;
-            assert_eq!(mgr.logout_all().await, 1);
+            assert_eq!(mgr.logout_all().await, vec![id.clone()]);
             assert!(!mgr.validate_session(&id, &secret).await);
             id
         };
