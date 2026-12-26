@@ -2702,13 +2702,27 @@ impl Instance {
         Ok(())
     }
 
-    /// Release a bound selection that never reached the native constructor.
-    pub fn release_unissued_acp_selection(
+    /// Release the original selection before any Native constructor, even after Stop rebases it.
+    pub(crate) fn release_unissued_acp_selection(
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,
     ) -> anyhow::Result<()> {
-        if !expected.matches_pending(self, storage)? {
+        if !expected.matches_pending_source(self, storage)? {
+            return Ok(());
+        }
+        if let EstablishmentOrigin::Creation {
+            stage: CreationStage::Admitted,
+        } = expected.origin
+        {
+            let Some(AcpEstablishment::Pending { attempt }) = self.acp_establishment.as_mut()
+            else {
+                unreachable!("matched pending creation");
+            };
+            attempt.origin = EstablishmentOrigin::Creation {
+                stage: CreationStage::Ready,
+            };
+            attempt.producer = None;
             return Ok(());
         }
         let previous = expected.preimage.authority;
@@ -3188,6 +3202,67 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn unissued_selection_survives_stop_rebase_but_cannot_release_another_attempt() {
+        use super::{AcpEstablishment, AttemptId, EstablishmentBlockReason};
+        use crate::session::{Instance, ResumeIntent, Status, Storage, View};
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("unissued-stop", home.path().to_str().unwrap());
+        row.view = View::Structured;
+        row.status = Status::Idle;
+        row.resume_intent = ResumeIntent::Use("retained".into());
+        let previous = AttemptId(uuid::Uuid::new_v4());
+        row.acp_establishment = Some(AcpEstablishment::Applied {
+            attempt_id: previous,
+        });
+        let original = row.arm_acp_establishment(&storage, None).unwrap();
+        let original = row
+            .bind_acp_producer(&storage, &original, uuid::Uuid::new_v4())
+            .unwrap();
+
+        row.status = Status::Stopped;
+        row.lifecycle_generation += 1;
+        row.rebase_acp_generation(&storage).unwrap();
+        let rebased = row
+            .acp_establishment
+            .as_ref()
+            .and_then(AcpEstablishment::attempt)
+            .unwrap()
+            .clone();
+        assert_ne!(rebased.generation, original.generation);
+        let mut ambiguous = row.clone();
+        ambiguous
+            .block_acp_establishment(&storage, &rebased, EstablishmentBlockReason::OutcomeUnknown)
+            .unwrap();
+        ambiguous
+            .release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        assert!(ambiguous.require_resolved_acp_selection().is_err());
+
+        row.release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        assert_eq!(
+            row.acp_establishment,
+            Some(AcpEstablishment::Applied {
+                attempt_id: previous
+            })
+        );
+        assert_eq!(row.status, Status::Stopped);
+        assert_eq!(row.resume_intent, ResumeIntent::Use("retained".into()));
+        row.status = Status::Idle;
+        let replacement = row.arm_acp_establishment(&storage, None).unwrap();
+        row.release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        assert_eq!(
+            row.acp_establishment
+                .as_ref()
+                .and_then(AcpEstablishment::attempt),
+            Some(&replacement)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn deferred_creation_admits_its_first_original_once_without_replacing_consent() {
         use super::{
             insert_created_instance, AcpEstablishment, CreationStage, EstablishmentBlockReason,
@@ -3277,6 +3352,18 @@ mod tests {
                     .bind_acp_producer(&storage, &bound, uuid::Uuid::new_v4())
                     .is_err());
                 assert!(candidate.arm_acp_establishment(&storage, None).is_err());
+
+                candidate
+                    .release_unissued_acp_selection(&storage, &bound)
+                    .unwrap();
+                candidate.require_resolved_acp_selection().unwrap();
+                let retry = candidate.arm_acp_establishment(&storage, None).unwrap();
+                let replacement = candidate
+                    .bind_acp_producer(&storage, &retry, uuid::Uuid::new_v4())
+                    .unwrap();
+                assert_eq!(replacement.id, bound.id);
+                assert_eq!(replacement.target, bound.target);
+                assert_ne!(replacement.producer, bound.producer);
             } else {
                 let before = candidate.acp_establishment.clone();
                 assert!(

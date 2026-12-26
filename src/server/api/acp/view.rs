@@ -597,6 +597,9 @@ async fn deferred_enable_request(
         {
             Ok(info) => info,
             Err(error) => {
+                admission
+                    .release_unissued_selection(reservation.lease().producer_id())
+                    .await;
                 tracing::warn!(target: "acp.switch", session = %session_id, "container ensure failed: {error:#}");
                 return Some(Err(EnableFailure::Other {
                     message: format!(
@@ -631,7 +634,9 @@ async fn deferred_enable_request(
             .as_deref()
             .is_some_and(|sid| !enable_import_transcript_present(&instance, sid))
     {
-        // A missing import cannot authorize substituting a new conversation for the armed load.
+        admission
+            .release_unissued_selection(reservation.lease().producer_id())
+            .await;
         return Some(Err(EnableFailure::Other {
             message: "terminal transcript is missing".into(),
             cause: None,

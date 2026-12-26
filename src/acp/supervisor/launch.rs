@@ -1047,12 +1047,26 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await
         };
         let row = match await_resume_to_completion(reservation.cancellation(), preparation).await {
-            Ok(result) => result?,
-            Err(()) => return Err(self.cancelled_spawn(&lease).await),
+            Ok(Ok(row)) => row,
+            Ok(Err(error)) => {
+                admission
+                    .release_unissued_selection(lease.producer_id())
+                    .await;
+                return Err(error);
+            }
+            Err(()) => {
+                admission
+                    .release_unissued_selection(lease.producer_id())
+                    .await;
+                return Err(self.cancelled_spawn(&lease).await);
+            }
         };
         reservation.establishment = admission.establishment.clone();
         lease.set_admission(Some(admission.clone()));
         if !lease.bind_establishment_admission(admission) {
+            admission
+                .release_unissued_selection(lease.producer_id())
+                .await;
             return Err(SupervisorError::Superseded(lease.session_id().to_owned()));
         }
         Ok(row)
@@ -1061,17 +1075,25 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Spawn body, run under the reservation from `begin_resume`.
     pub fn spawn_inner(
         &self,
-        req: SpawnRequest,
+        mut req: SpawnRequest,
         reservation: ResumeReservation,
     ) -> futures_util::future::BoxFuture<'_, Result<(), SupervisorError>> {
-        // Construct the large launch future outside the caller's poll frame.
-        Box::pin(self.poll_spawn(req, reservation))
+        Box::pin(async move {
+            let producer = reservation.lease().producer_id();
+            let mut constructing = false;
+            let result = Box::pin(self.poll_spawn(&mut req, reservation, &mut constructing)).await;
+            if let Some(admission) = req.launch_admission.filter(|_| !constructing) {
+                admission.release_unissued_selection(producer).await;
+            }
+            result
+        })
     }
 
     async fn poll_spawn(
         &self,
-        mut req: SpawnRequest,
+        req: &mut SpawnRequest,
         mut reservation: ResumeReservation,
+        constructing: &mut bool,
     ) -> Result<(), SupervisorError> {
         #[cfg(test)]
         let _original_constructor = reservation.constructor.as_ref().map(|work| work.fork());
@@ -1149,7 +1171,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let (mut config, context_reset, mcp_notices, mut resolved) =
             match await_resume_to_completion(
                 reservation.cancellation(),
-                self.spawn_config(&req, lease.epoch()),
+                self.spawn_config(req, lease.epoch()),
             )
             .await
             {
@@ -1237,8 +1259,8 @@ impl<S: BroadcastSink> Supervisor<S> {
 
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         lease.retirement().prepare_proxy_retry(&config);
-        // The client observes the Lease cancellation during its handshake.
-        // Retain its result so retirement can still delete adapter-side state.
+        // Only Native settlement can release the attempt once the constructor can issue it.
+        *constructing = true;
         let mut launched =
             (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
         let mut restarted = false;
@@ -3412,20 +3434,19 @@ async fn prepare_establishment(
                 Some(producer) => row.bind_acp_producer(store.storage(), &attempt, producer)?,
                 None => attempt,
             };
-            prepared = Some((attempt, row.clone()));
+            let scope = crate::acp::state::NativeObservationScope::capture(row, store.storage())?;
+            prepared = Some((attempt, scope, row.clone()));
             Ok(())
         };
         store
             .commit_metadata(&mut mutation)
             .map_err(|error| admission_error(error, &id))?;
-        let (attempt, row) = prepared.ok_or_else(|| {
+        let (attempt, scope, row) = prepared.ok_or_else(|| {
             admission_error(
                 anyhow::anyhow!("establishment mutation was not applied"),
                 &id,
             )
         })?;
-        let scope = crate::acp::state::NativeObservationScope::capture(&row, store.storage())
-            .map_err(|error| admission_error(error, &id))?;
         Ok::<_, SupervisorError>((std::sync::Arc::new(attempt), scope, row))
     })
     .await
@@ -3433,6 +3454,46 @@ async fn prepare_establishment(
     admission.establishment = Some(attempt);
     admission.native_scope = Some(scope);
     Ok(row)
+}
+
+impl super::LaunchAdmission {
+    /// Caller proves its constructor has not run. The store compares the exact source on commit.
+    pub async fn release_unissued_selection(&self, producer: uuid::Uuid) {
+        use crate::acp::establishment::{CreationStage, EstablishmentOrigin};
+        let Some(attempt) = self.establishment.as_ref().filter(|attempt| {
+            matches!(
+                attempt.origin,
+                EstablishmentOrigin::Selection
+                    | EstablishmentOrigin::Creation {
+                        stage: CreationStage::Admitted
+                    }
+            ) && attempt.producer.is_none_or(|bound| bound == producer)
+        }) else {
+            return;
+        };
+        let attempt = Arc::clone(attempt);
+        let id = attempt.session_id.clone();
+        let store = Arc::clone(&self.store);
+        let result = tokio::task::spawn_blocking(move || {
+            let _lifecycle = store
+                .storage()
+                .acquire_instance_lifecycle_lock(&attempt.session_id)?;
+            store.commit_unissued_selection(&mut |rows, _| {
+                let Some(row) = rows.iter_mut().find(|row| row.id == attempt.session_id) else {
+                    return Ok(());
+                };
+                row.release_unissued_acp_selection(store.storage(), &attempt)
+            })
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(target: "acp.supervisor", session = %id, %error,
+                "failed to release unissued selection"),
+            Err(error) => warn!(target: "acp.supervisor", session = %id, %error,
+                "unissued selection release task failed"),
+        }
+    }
 }
 
 /// Capture before connecting: the incoming Resume receipt cannot choose its own store.
@@ -7938,6 +7999,69 @@ time.sleep(60)
             .await;
             let _ = sup.shutdown("s-replaced").await;
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn adapter_setup_failure_leaves_the_same_conversation_startable() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_home, project) = isolate_home();
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        crate::session::test_support::install_zeta_acp_plugin(
+            "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+             upstream_pin = \"1.0.0\"\npackage_dir = \"adapter\"\n",
+        );
+        let mut row =
+            crate::session::Instance::new("setup-retry", project.path().to_str().unwrap());
+        row.view = crate::session::View::Structured;
+        row.resume_intent = crate::session::ResumeIntent::Use("retained-after-install".into());
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let setups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_setups = setups.clone();
+        let launches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_launches = launches.clone();
+        let supervisor = Supervisor::new(VecSink::new())
+            .with_adapter_installer(Arc::new(move |_| {
+                let first = observed_setups.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    if first {
+                        Err(AcpError::Spawn("fixture refused adapter setup".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }))
+            .with_launcher(Arc::new(move |config, _| {
+                observed_launches
+                    .lock()
+                    .unwrap()
+                    .push(config.stored_acp_session_id);
+                Box::pin(async { Err(AcpError::Spawn("observed retry launch".into())) })
+            }));
+        let new_request = || SpawnRequest {
+            source_profile: Some(row.source_profile.clone()),
+            agent: "zeta".into(),
+            tool: "zeta".into(),
+            cwd: project.path().to_path_buf(),
+            config_path: project.path().to_path_buf(),
+            ..spawn_request(&row.id)
+        };
+        let explicit = worker_registry::ResumeAuthority::Explicit;
+        assert!(matches!(supervisor.spawn(new_request(), explicit).await,
+                Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "fixture refused adapter setup"));
+        assert!(launches.lock().unwrap().is_empty());
+        assert!(matches!(supervisor.spawn(new_request(), explicit).await,
+                Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "observed retry launch"));
+        assert_eq!(
+            launches.lock().unwrap().as_slice(),
+            [Some("retained-after-install".to_string())],
+        );
     }
 
     /// A plugin update during the adapter's cold install moves the launch to it before

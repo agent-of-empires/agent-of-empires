@@ -362,8 +362,10 @@ pub async fn spawn_acp(
             .await
         }
     };
+    let producer = reservation.lease().producer_id();
     // A stop that won during preparation is a cancellation, whatever the preparation returned.
     if spawn_request.cancellation().is_cancelled() {
+        admission.release_unissued_selection(producer).await;
         return supervisor_error_response(
             "spawn cancelled",
             &SupervisorError::spawn_cancelled(id.clone()),
@@ -372,9 +374,7 @@ pub async fn spawn_acp(
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         Err((e, exclusion)) => {
-            if let Some(exclusion) = &exclusion {
-                exclusion.release_unissued_selection(&admission).await;
-            }
+            admission.release_unissued_selection(producer).await;
             drop(reservation);
             match prepared {
                 Some(prepared) => prepared.fail_preparation(&agent, &e, exclusion),
@@ -383,6 +383,32 @@ pub async fn spawn_acp(
             return launch_error_response("sandbox container ensure", &e);
         }
     };
+    if let Some(resp) = refuse_if_stored_row_shelved(&state, &instance).await {
+        admission.release_unissued_selection(producer).await;
+        return resp;
+    }
+    if spawn_request.cancellation().is_cancelled() {
+        admission.release_unissued_selection(producer).await;
+        return supervisor_error_response(
+            "spawn cancelled",
+            &SupervisorError::spawn_cancelled(id.clone()),
+        );
+    }
+    let agent_allowed = super::super::agent_policy().await.allows(&agent);
+    if spawn_request.cancellation().is_cancelled() {
+        admission.release_unissued_selection(producer).await;
+        return supervisor_error_response(
+            "spawn cancelled",
+            &SupervisorError::spawn_cancelled(id.clone()),
+        );
+    }
+    if !agent_allowed {
+        admission.release_unissued_selection(producer).await;
+        return supervisor_error_response(
+            "spawn failed",
+            &SupervisorError::AgentNotAllowed(agent.clone()),
+        );
+    }
     let request = SpawnRequest {
         launch_admission: Some(admission),
         additional_dirs: req.additional_dirs,
@@ -394,29 +420,6 @@ pub async fn spawn_acp(
         model: req.model.or_else(|| instance.agent_model.clone()),
         ..spawn_request_for(&instance, agent.clone(), sandbox_info)
     };
-    if let Some(resp) = refuse_if_stored_row_shelved(&state, &instance).await {
-        return resp;
-    }
-    if spawn_request.cancellation().is_cancelled() {
-        drop(reservation);
-        return supervisor_error_response(
-            "spawn cancelled",
-            &SupervisorError::spawn_cancelled(id.clone()),
-        );
-    }
-    let agent_allowed = super::super::agent_policy().await.allows(&agent);
-    if spawn_request.cancellation().is_cancelled() {
-        return supervisor_error_response(
-            "spawn cancelled",
-            &SupervisorError::spawn_cancelled(id.clone()),
-        );
-    }
-    if !agent_allowed {
-        return supervisor_error_response(
-            "spawn failed",
-            &SupervisorError::AgentNotAllowed(agent.clone()),
-        );
-    }
     // Past every refusal: only the launch itself can fail from here.
     let starting = match prepared {
         Some(mut prepared) => {
@@ -855,8 +858,10 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             .await
         }
     };
+    let producer = reservation.lease().producer_id();
     // A stop that won during preparation is a cancellation, whatever the preparation returned.
     if restart.is_cancelled() {
+        admission.release_unissued_selection(producer).await;
         return supervisor_error_response(
             "restart cancelled by a stop request",
             &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
@@ -865,9 +870,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         Err((error, exclusion)) => {
-            if let Some(exclusion) = &exclusion {
-                exclusion.release_unissued_selection(&admission).await;
-            }
+            admission.release_unissued_selection(producer).await;
             drop(reservation);
             match prepared {
                 Some(prepared) => prepared.fail_preparation(&agent, &error, exclusion),
@@ -877,6 +880,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         }
     };
     if !state.acp_supervisor.settle_owed_stop(&id).await {
+        admission.release_unissued_selection(producer).await;
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "the previous worker's stop is not durable",
@@ -884,9 +888,11 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             .into_response();
     }
     if let Some(resp) = refuse_if_stored_row_shelved(&state, &instance).await {
+        admission.release_unissued_selection(producer).await;
         return resp;
     }
     if restart.is_cancelled() {
+        admission.release_unissued_selection(producer).await;
         return supervisor_error_response(
             "restart cancelled by a stop request",
             &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
@@ -923,18 +929,23 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         {
             Ok(Known(park)) => park,
             Ok(Indeterminate) => {
+                admission.release_unissued_selection(producer).await;
                 return supervisor_error_response(
                     "read rate-limit park for restart",
                     &SupervisorError::ControlStateUnavailable,
                 );
             }
-            Err(error) => return launch_error_response("read rate-limit park for restart", &error),
+            Err(error) => {
+                admission.release_unissued_selection(producer).await;
+                return launch_error_response("read rate-limit park for restart", &error);
+            }
         }
     } else {
         None
     };
     if let Some(park) = park.as_ref() {
         let Some(scope) = &admission.native_scope else {
+            admission.release_unissued_selection(producer).await;
             return supervisor_error_response(
                 "prepare rate-limit continuation for restart",
                 &SupervisorError::ControlStateUnavailable,
@@ -951,11 +962,13 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         )
         .await;
         if restart.is_cancelled() {
+            admission.release_unissued_selection(producer).await;
             drop(reservation);
             drop(exclusion);
             return cancelled(installed_turn).await;
         }
         if let Err(error) = prepared {
+            admission.release_unissued_selection(producer).await;
             drop(reservation);
             drop(exclusion);
             if let Err(cleanup) = discard(installed_turn).await {
@@ -2377,32 +2390,6 @@ pub async fn switch_acp_provider(
         );
     }
 
-    let model_cleared = instance
-        .agent_model
-        .as_deref()
-        .is_some_and(|model| model != PROVIDER_DEFAULT_MODEL);
-    let (exclusion, attempt) =
-        match persist_provider_switch(native.clone(), &instance, &provider, exclusion).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                if is_store_write_failure(&error) {
-                    state.acp_supervisor.request_respawn(&id);
-                }
-                return launch_error_response("persisting the provider switch", &error);
-            }
-        };
-    drop(native);
-
-    let Some(updated) = find_instance(&state, &id).await.filter(|row| {
-        row.lifecycle_generation == instance.lifecycle_generation
-            && row.source_profile == instance.source_profile
-    }) else {
-        return session_not_found();
-    };
-    let (native, exclusion) = match launch_store_for(&state, &updated, exclusion).await {
-        Ok(store) => store,
-        Err(response) => return response,
-    };
     let mut reservation = if let Some(reservation) = resume_reservation {
         reservation
     } else {
@@ -2410,7 +2397,7 @@ pub async fn switch_acp_provider(
             .acp_supervisor
             .reserve_spawn(
                 &id,
-                if updated.acp_session_id.is_some() {
+                if instance.acp_session_id.is_some() {
                     crate::acp::supervisor::ResumeKind::Spawn
                 } else {
                     crate::acp::supervisor::ResumeKind::SpawnFirst
@@ -2423,13 +2410,44 @@ pub async fn switch_acp_provider(
             Err(e) => return supervisor_error_response("spawn failed after provider switch", &e),
         }
     };
+    let producer = reservation.lease().producer_id();
+    let model_cleared = instance
+        .agent_model
+        .as_deref()
+        .is_some_and(|model| model != PROVIDER_DEFAULT_MODEL);
+    let (exclusion, attempt) =
+        match persist_provider_switch(native.clone(), &instance, &provider, exclusion).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if is_store_write_failure(&error) {
+                    drop(reservation);
+                    state.acp_supervisor.request_respawn(&id);
+                }
+                return launch_error_response("persisting the provider switch", &error);
+            }
+        };
     let mut admission = crate::acp::supervisor::LaunchAdmission {
         establishment: Some(attempt),
-        store: native.clone(),
-        generation: updated.lifecycle_generation,
+        store: native,
+        generation: instance.lifecycle_generation,
         namespace: Some(state.profile_namespace.clone()),
         native_scope: None,
     };
+    let Some(updated) = find_instance(&state, &id).await.filter(|row| {
+        row.lifecycle_generation == instance.lifecycle_generation
+            && row.source_profile == instance.source_profile
+    }) else {
+        admission.release_unissued_selection(producer).await;
+        return session_not_found();
+    };
+    let (native, exclusion) = match launch_store_for(&state, &updated, exclusion).await {
+        Ok(store) => store,
+        Err(response) => {
+            admission.release_unissued_selection(producer).await;
+            return response;
+        }
+    };
+    admission.store = native.clone();
     let updated = match exclusion
         .prepare_native_establishment(&state.acp_supervisor, &mut admission, &mut reservation)
         .await
@@ -2437,23 +2455,34 @@ pub async fn switch_acp_provider(
         Ok(row) => row,
         Err(error) => return supervisor_error_response("provider switch admission failed", &error),
     };
-    let (sandbox_info, exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
-        native,
-        updated.clone(),
-        exclusion,
-    )
-    .await
-    {
-        Ok(info) => info,
-        Err(e) => return launch_error_response("sandbox container ensure", &e),
+    let ensured = match preparation_fault(&id) {
+        Some(error) => Err((error, Some(exclusion))),
+        None => {
+            crate::server::acp_sandbox::ensure_container_holding_exclusion(
+                native,
+                updated.clone(),
+                exclusion,
+                None,
+                Vec::new(),
+            )
+            .await
+        }
     };
+    let (sandbox_info, exclusion) = match ensured {
+        Ok(info) => info,
+        Err((error, _exclusion)) => {
+            admission.release_unissued_selection(producer).await;
+            return launch_error_response("sandbox container ensure", &error);
+        }
+    };
+    if let Some(resp) = refuse_if_stored_row_shelved(&state, &updated).await {
+        admission.release_unissued_selection(producer).await;
+        return resp;
+    }
     let request = SpawnRequest {
         launch_admission: Some(admission),
         ..spawn_request_for(&updated, agent, sandbox_info)
     };
-    if let Some(resp) = refuse_if_stored_row_shelved(&state, &updated).await {
-        return resp;
-    }
     drop(exclusion);
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
         return supervisor_error_response("spawn failed after provider switch", &e);
@@ -3884,6 +3913,7 @@ mod tests {
         for case in [
             "backend",
             "provider",
+            "provider_preparation",
             "invalid_backend",
             "invalid_provider",
             "unselected_backend",
@@ -3930,6 +3960,12 @@ mod tests {
                 }),
             );
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            if case == "provider_preparation" {
+                crate::server::acp_events::retry_test_gate::fail_next_preparation(
+                    &row.id,
+                    anyhow::anyhow!("fixture refused provider container preparation"),
+                );
+            }
             let response = if case.contains("backend") {
                 switch_acp_agent(
                     State(state.clone()),
@@ -3980,6 +4016,27 @@ mod tests {
                     serde_json::to_value(&row).unwrap(),
                     "{case}: refusal preserves the exact stopped source and selection"
                 );
+            } else if case == "provider_preparation" {
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(births.load(Ordering::SeqCst), 0);
+                assert_ne!(stored.agent_provider, row.agent_provider);
+                assert_eq!(stored.acp_session_id, row.acp_session_id);
+                assert!(stored.require_resolved_acp_selection().is_ok());
+                let retry = spawn_acp(
+                    State(state),
+                    Path(row.id.clone()),
+                    Ok(Json(SpawnAcpRequest {
+                        recovery: None,
+                        agent: Some("claude".into()),
+                        model: None,
+                        additional_dirs: Vec::new(),
+                        provider_env: Vec::new(),
+                    })),
+                )
+                .await
+                .into_response();
+                assert_eq!(retry.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(births.load(Ordering::SeqCst), 1);
             } else {
                 assert_eq!(
                     births.load(Ordering::SeqCst),

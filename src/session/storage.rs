@@ -1690,6 +1690,10 @@ pub trait SessionStore: Send + Sync {
     fn commit_metadata_checkpoint(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
         self.commit(mutation)
     }
+    /// Release the caller's exact unissued attempt without changing runtime status.
+    fn commit_unissued_selection(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_metadata(mutation)
+    }
     fn release_lifecycle_reservation(
         &self,
         id: &str,

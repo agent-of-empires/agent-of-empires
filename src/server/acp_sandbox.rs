@@ -109,44 +109,6 @@ impl LaunchExclusion {
             .await
     }
 
-    /// A failed sandbox preparation never invoked the reserved native constructor.
-    pub(crate) async fn release_unissued_selection(
-        &self,
-        admission: &crate::acp::supervisor::LaunchAdmission,
-    ) {
-        use crate::acp::establishment::EstablishmentOrigin;
-        let Some(attempt) = admission.establishment.as_ref().filter(|attempt| {
-            attempt.origin == EstablishmentOrigin::Selection && attempt.producer.is_some()
-        }) else {
-            return;
-        };
-        if self.instance.is_none() {
-            return;
-        }
-        let id = attempt.session_id.clone();
-        let attempt = Arc::clone(attempt);
-        let store = Arc::clone(&admission.store);
-        let result = tokio::task::spawn_blocking(move || {
-            let _lifecycle = store
-                .storage()
-                .acquire_instance_lifecycle_lock(&attempt.session_id)?;
-            store.commit_metadata(&mut |rows, _| {
-                let Some(row) = rows.iter_mut().find(|row| row.id == attempt.session_id) else {
-                    return Ok(());
-                };
-                row.release_unissued_acp_selection(store.storage(), &attempt)
-            })
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(target: "acp.supervisor", session = %id, %error,
-                "failed to release unissued selection"),
-            Err(error) => tracing::warn!(target: "acp.supervisor", session = %id, %error,
-                "unissued selection release task failed"),
-        }
-    }
-
     /// The before-start hook of a launch under this exclusion: it mints with the guards
     /// released and takes them back after the session's slot is released.
     fn before_start_hook<'a>(

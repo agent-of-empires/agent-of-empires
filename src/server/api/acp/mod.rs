@@ -2796,6 +2796,12 @@ mod tests {
             .expect("the rollback finishes");
             listener.abort();
             state.acp_supervisor.flush_events();
+            if prepare == "stop-then-fail" {
+                let stored =
+                    crate::server::test_support::load_instances_from_disk_for_test("default");
+                let row = stored.iter().find(|row| row.id == id).unwrap();
+                assert!(row.require_resolved_acp_selection().is_ok(), "{case}");
+            }
             let events = state.acp_event_store.replay_from(&id, 0).unwrap();
             let messages: Vec<_> = events
                 .iter()

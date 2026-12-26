@@ -525,6 +525,21 @@ impl NativeSessionStore {
         Ok(())
     }
 
+    fn commit_bound_metadata(
+        &self,
+        mutation: &mut SessionMutation<'_>,
+        status: Option<super::reload::StatusCommit>,
+    ) -> Result<()> {
+        // The bound handles survive launch supersession; never wait on namespace exclusion
+        // while the caller holds its native fence.
+        let _namespace = self
+            .state
+            .profile_namespace
+            .try_read()
+            .map_err(|_| anyhow::anyhow!("native metadata namespace is busy"))?;
+        self.commit_with_status(mutation, status, None, CommitScope::Checkpoint)
+    }
+
     pub(crate) fn commit_stop_if_highest_seq(
         &self,
         id: &str,
@@ -795,19 +810,11 @@ impl SessionStore for NativeSessionStore {
     }
 
     fn commit_metadata_checkpoint(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        // Metadata uses the original bound handles, never a profile-name reopen.
-        // Do not wait on namespace exclusion while the caller holds its native fence.
-        let _namespace = self
-            .state
-            .profile_namespace
-            .try_read()
-            .map_err(|_| anyhow::anyhow!("native metadata namespace is busy"))?;
-        self.commit_with_status(
-            mutation,
-            Some(super::reload::StatusCommit::Lifecycle),
-            None,
-            CommitScope::Checkpoint,
-        )
+        self.commit_bound_metadata(mutation, Some(super::reload::StatusCommit::Lifecycle))
+    }
+
+    fn commit_unissued_selection(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_bound_metadata(mutation, None)
     }
 
     fn migrate_sandbox_store(
