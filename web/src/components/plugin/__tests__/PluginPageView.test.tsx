@@ -529,6 +529,34 @@ describe("PluginPageView", () => {
     expect(retried.getAttribute("src")).toMatch(new RegExp(`^${board.url}\\?ticket=t2#[0-9a-f]{32}$`));
   });
 
+  it("keeps the keyboard's place in the view when Retry or Reopen goes away with the focus", async () => {
+    const { frame, send } = await openFrame();
+    const shell = screen.getByTestId("plugin-page-view");
+    await send({ aoeBridge: 1, id: 0, method: "signInFailed" });
+    screen.getByText("Retry").focus();
+    fireEvent.click(screen.getByText("Retry"));
+    expect(document.activeElement).toBe(shell);
+    const retried = await screen.findByTestId("plugin-page-frame");
+    expect(retried).not.toBe(frame);
+
+    fireEvent.load(retried);
+    fireEvent.load(retried);
+    screen.getByText("Reopen").focus();
+    expect(shell.hasAttribute("tabindex")).toBe(false);
+    fireEvent.click(screen.getByText("Reopen"));
+    expect(document.activeElement).toBe(shell);
+
+    // A click that left the focus elsewhere does not move it.
+    const reopened = await screen.findByTestId("plugin-page-frame");
+    fireEvent.load(reopened);
+    fireEvent.load(reopened);
+    const elsewhere = document.body.appendChild(document.createElement("button"));
+    onTestFinished(() => elsewhere.remove());
+    elsewhere.focus();
+    fireEvent.click(screen.getByText("Reopen"));
+    expect(document.activeElement).toBe(elsewhere);
+  });
+
   it("starts over with a new ticket when its plugin goes and comes back", async () => {
     vi.useFakeTimers();
     try {

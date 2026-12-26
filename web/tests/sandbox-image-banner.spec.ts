@@ -52,3 +52,26 @@ test("at 375px a refused Cancel says so, and its Details fit on screen (#5751)",
   }
   expect(await noSideScroll(page)).toBeLessThanOrEqual(0);
 });
+
+for (const width of [1280, 375]) {
+  test(`at ${width}px focus goes from the hidden notice to its chip and back (#6112)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await mockDaemon(page, { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 });
+    await page.goto("/");
+    const hide = page.getByRole("button", { name: "Hide sandbox image notice" });
+    const chip = page.getByTestId("sandbox-pull-chip");
+    await hide.press("Enter");
+    await expect(chip).toBeFocused();
+    await chip.press("Enter");
+    await expect(hide).toBeFocused();
+
+    // With focus elsewhere, neither swap moves it.
+    await hide.blur();
+    await hide.dispatchEvent("click");
+    await expect(chip).toBeVisible();
+    await expect(chip).not.toBeFocused();
+    await chip.dispatchEvent("click");
+    await expect(hide).toBeVisible();
+    await expect(hide).not.toBeFocused();
+  });
+}
