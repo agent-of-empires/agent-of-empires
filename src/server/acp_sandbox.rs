@@ -392,6 +392,14 @@ find_resource() {
     echo "Error: No such container: $1" >&2
     return 1
 }
+# One `-e` value or env-file entry; a bare name takes the caller's value, if it has one.
+set_env() {
+    case "$1" in
+        ''|'#'*) ;;
+        *=*) printf '%s\n' "$1" ;;
+        *) if printenv "$1" > /dev/null; then printf '%s=%s\n' "$1" "$(printenv "$1")"; fi ;;
+    esac
+}
 case "$1" in
     image)
         [ "$2" = inspect ]
@@ -402,11 +410,16 @@ case "$1" in
         shift
         name= workdir= generation= agent= fingerprint= providers=
         : > "$root/run-env"
+        : > "$root/run-args"
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --name) name=$2; shift 2 ;;
-                -e) printf '%s=%s\n' "$2" "$(printenv "$2" || :)" >> "$root/run-env"; shift 2 ;;
-                --env-file) cat "$2" >> "$root/run-env"; shift 2 ;;
+                -e) set_env "$2" >> "$root/run-args"; shift 2 ;;
+                --env-file)
+                    while IFS= read -r line || [ -n "$line" ]; do
+                        set_env "$line"
+                    done < "$2" >> "$root/run-env"
+                    shift 2 ;;
                 -w) workdir=$2; shift 2 ;;
                 --label)
                     case "$2" in
@@ -420,6 +433,8 @@ case "$1" in
                 *) shift ;;
             esac
         done
+        # As Docker lists them: env files first, then every `-e`, which outranks them.
+        cat "$root/run-args" >> "$root/run-env"
         [ -n "$name" ]
         if find_resource "$name" 2>/dev/null; then
             echo 'name already in use' >&2
@@ -952,7 +967,8 @@ mod tests {
 
     /// Every launch after a Daemon restart, which empties the row's `before_start` result,
     /// keeps the container and its writable layer exactly while the environment it was
-    /// created with is what a new one would get. The hook runs once per launch.
+    /// created with is what a new one would get, and is refused, with the container kept, when
+    /// AoE cannot tell. The hook runs once per launch.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -972,23 +988,35 @@ mod tests {
         const PROJ2: &str = "ANTHROPIC_VERTEX_PROJECT_ID=proj2";
         const MOVED: &str = "CLAUDE_CODE_USE_VERTEX=1 ANTHROPIC_VERTEX_PROJECT_ID=proj";
         let (vertex, proj, proj2) = (Some("vertex"), Some("proj"), Some("proj2"));
-        // (agent, pick, host value and hook lines at creation, the same at the launch, kept).
-        // The comment is what c48bc969a7 did where it was wrong.
+        // The user's `--env-file`: none, or its text, missing at the launch when `GONE`.
+        const GONE: &str = "gone";
+        const OTHER: &str = "OTHER=1\n";
+        const OTHER_PROJ: &str = "OTHER=1\nANTHROPIC_VERTEX_PROJECT_ID=proj\n";
+        let (kept, replaced, refused) = (Ok(true), Ok(false), Err(()));
+        // (agent, pick, host value, hook lines and env file at creation, the same at the
+        // launch, whether the container is kept or the launch refused).
+        #[rustfmt::skip]
         let rows = [
-            ("work-claude", vertex, (proj, PROJ), (proj, PROJ), true),
-            ("work-claude", vertex, (proj, PROJ), (proj, PROJ2), true),
-            ("work-claude", vertex, (proj, PROJ), (proj2, PROJ), false),
-            // Kept it: each side's hook equals its forward, so the labels were equal.
-            ("work-claude", vertex, (proj, PROJ), (proj2, PROJ2), false),
-            ("work-claude", vertex, (proj, ""), (None, PROJ), true),
-            // Replaced it: the provider's values moved into the hook, under another policy.
-            ("codex", None, (proj, ""), (None, MOVED), true),
-            // Kept both: the same agent's policy was unchanged.
-            ("claude", vertex, (proj, ""), (proj2, ""), false),
-            ("claude", vertex, (proj, ""), (None, ""), false),
+            ("work-claude", vertex, (proj, PROJ, ""), (proj, PROJ2, ""), kept),
+            ("work-claude", vertex, (proj, PROJ, ""), (proj2, PROJ, ""), replaced),
+            ("work-claude", vertex, (proj, PROJ, ""), (proj2, PROJ2, ""), replaced),
+            ("work-claude", vertex, (proj, "", ""), (None, PROJ, ""), kept),
+            ("codex", None, (proj, "", ""), (None, MOVED, ""), kept),
+            ("claude", vertex, (proj, "", ""), (None, "", ""), replaced),
+            // 774a86c370 kept it: any env file excused every variable the plan left unset.
+            ("claude", vertex, (proj, "", OTHER), (None, "", OTHER), replaced),
+            ("codex", None, (proj, "", OTHER), (None, "", OTHER), replaced),
+            // 774a86c370 kept it, as here.
+            ("claude", vertex, (None, "", OTHER_PROJ), (None, "", OTHER_PROJ), kept),
+            ("claude", vertex, (proj, "", OTHER), (None, "", OTHER_PROJ), kept),
+            // 774a86c370 kept it without the variable.
+            ("claude", vertex, (None, "", OTHER), (None, "", OTHER_PROJ), replaced),
+            // 774a86c370 removed it, then failed to create another from the missing file.
+            ("claude", vertex, (proj, "", OTHER), (proj2, "", GONE), refused),
         ];
         for (row, running) in rows.iter().flat_map(|row| [(row, false), (row, true)]) {
-            let &(agent, pick, (host_then, hook_then), (host_now, hook_now), kept) = row;
+            let &(agent, pick, then, now, expected) = row;
+            let ((host_then, hook_then, file_then), (host_now, hook_now, file_now)) = (then, now);
             let case = format!("{row:?} running={running}");
             let set_host = |value: Option<&str>| match value {
                 Some(value) => std::env::set_var(PROJECT, value),
@@ -997,6 +1025,7 @@ mod tests {
             set_host(host_then);
             let app = crate::session::test_support::isolate_app_dir();
             let counter = app.path().join("hook-runs");
+            let env_file = app.path().join("user.env");
             let hook = |lines: &str| {
                 let counter = crate::session::environment::shell_escape(&counter.to_string_lossy());
                 vec![format!(
@@ -1008,8 +1037,13 @@ mod tests {
                 let detect_as = &mut c.session.agent_detect_as;
                 detect_as.insert("work-claude".into(), "claude".into());
                 c.host_hooks.before_start = hook(hook_then);
+                if !file_then.is_empty() {
+                    let path = env_file.to_string_lossy().into_owned();
+                    c.sandbox.extra_run_args = vec!["--env-file".into(), path];
+                }
             })
             .unwrap();
+            std::fs::write(&env_file, file_then).unwrap();
             let claude = app.path().join(".claude");
             std::fs::create_dir_all(&claude).unwrap();
             let credential =
@@ -1033,17 +1067,36 @@ mod tests {
             crate::session::config::update_config(|c| c.host_hooks.before_start = hook(hook_now))
                 .unwrap();
             set_host(host_now);
+            match file_now {
+                GONE => std::fs::remove_file(&env_file).unwrap(),
+                text => std::fs::write(&env_file, text).unwrap(),
+            }
             let sandbox = built.sandbox_info.as_mut().unwrap();
             sandbox.before_start_env.clear();
-            tokio::task::spawn_blocking(move || {
+            let launched = tokio::task::spawn_blocking(move || {
                 let hook = &mut Instance::mint_before_start_env;
                 built.ensure_sandbox_launchable_for(&*store, Some(agent), &[], hook)?;
                 built.ensure_structured_agent_container_in(&*store, hook)
             })
             .await
-            .unwrap()
             .unwrap();
-            assert_eq!(resource.join("layer").exists(), kept, "{case}");
+            let layer = resource.join("layer").exists();
+            match launched {
+                Ok(_) => assert_eq!(Ok(layer), expected, "{case}"),
+                Err(error) => {
+                    let unknown = error.downcast_ref::<crate::containers::error::DockerError>();
+                    assert!(
+                        matches!(
+                            unknown,
+                            Some(
+                                crate::containers::error::DockerError::ProviderInputUnknown { .. }
+                            )
+                        ),
+                        "{case}: {error:#}"
+                    );
+                    assert_eq!((expected, layer), (refused, true), "{case}");
+                }
+            }
             let runs = std::fs::read_to_string(&counter).unwrap().lines().count();
             assert_eq!(runs, 2, "{case}: creation and this launch");
         }

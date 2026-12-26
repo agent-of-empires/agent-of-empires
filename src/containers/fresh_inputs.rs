@@ -1,0 +1,573 @@
+//! What a new container would get for one variable or container path: AoE's own arguments,
+//! `sandbox.extra_run_args` and the image, combined the way each runtime combines them.
+
+use std::path::{Path, PathBuf};
+
+use super::container_interface::{docker_env_args, ContainerConfig, RuntimeEnvArgs};
+use super::error::{DockerError, Result};
+use super::runtime::RuntimeKind;
+use crate::git::template::lexical_normalize;
+
+/// The `run` flags that take no following argument, over all three runtimes.
+const BOOLEAN_FLAGS: &[&str] = &[
+    "debug",
+    "detach",
+    "disable-content-trust",
+    "env-host",
+    "help",
+    "http-proxy",
+    "init",
+    "interactive",
+    "no-dns",
+    "no-healthcheck",
+    "no-hostname",
+    "no-hosts",
+    "oom-kill-disable",
+    "passwd",
+    "privileged",
+    "publish-all",
+    "quiet",
+    "read-only",
+    "read-only-tmpfs",
+    "remove",
+    "replace",
+    "rm",
+    "rmi",
+    "rootfs",
+    "rosetta",
+    "sig-proxy",
+    "ssh",
+    "tls-verify",
+    "tty",
+    "unsetenv-all",
+    "use-api-socket",
+    "virtualization",
+];
+const BOOLEAN_SHORT_FLAGS: &str = "ditPq";
+
+/// The flags read here, as an argument starts when it holds one.
+const READ_FLAGS: &[&str] = &[
+    "-e",
+    "-v",
+    "--env",
+    "--mount",
+    "--secret",
+    "--tmpfs",
+    "--unsetenv",
+    "--volume",
+];
+
+/// The runtime sets these from its own proxy configuration, which AoE does not read.
+const PROXY_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "FTP_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+];
+
+/// `bufio.Scanner`'s limit, past which Docker and Podman refuse an env file.
+const ENV_FILE_LINE_MAX: usize = 64 * 1024;
+
+/// Why a source cannot be read. Never holds a variable's value.
+type Unknown = String;
+
+fn unknown(name: &str, reason: &str) -> DockerError {
+    DockerError::ProviderInputUnknown {
+        name: name.to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+/// `args` as the runtimes read them, up to the first positional argument. `-e` and `-v`
+/// are given their long names.
+fn run_flags(args: &[String]) -> std::result::Result<Vec<(&str, &str)>, Unknown> {
+    let mut flags = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if let Some(long) = arg.strip_prefix("--").filter(|long| !long.is_empty()) {
+            let flag = match long.split_once('=') {
+                Some(flag) => flag,
+                None if BOOLEAN_FLAGS.contains(&long) => (long, "true"),
+                None => {
+                    let value = args.next().unwrap_or_default();
+                    // A boolean flag newer than the list above would swallow it.
+                    if !READ_FLAGS.contains(&arg)
+                        && READ_FLAGS.iter().any(|flag| value.starts_with(flag))
+                    {
+                        return Err(format!(
+                            "AoE cannot tell whether `{arg}` in sandbox.extra_run_args takes the \
+                             argument after it; write `{arg}=<value>`"
+                        ));
+                    }
+                    (long, value)
+                }
+            };
+            flags.push(flag);
+            continue;
+        }
+        let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+            break;
+        };
+        let letters = cluster.trim_start_matches(|c| BOOLEAN_SHORT_FLAGS.contains(c));
+        let mut chars = letters.chars();
+        let name = match chars.next() {
+            None | Some('=') => continue,
+            Some('e') => "env",
+            Some('v') => "volume",
+            Some(_) => "",
+        };
+        let value = match chars.as_str() {
+            "" => args.next().unwrap_or_default(),
+            rest => rest.strip_prefix('=').unwrap_or(rest),
+        };
+        flags.push((name, value));
+    }
+    Ok(flags)
+}
+
+/// The `field=value` list of a `--mount` or `--secret`, keys in lower case.
+fn csv_fields(value: &str) -> impl Iterator<Item = (String, &str)> {
+    value.split(',').map(|field| {
+        let (key, value) = field.split_once('=').unwrap_or((field, ""));
+        (key.to_ascii_lowercase(), value)
+    })
+}
+
+fn is_on(value: &str) -> bool {
+    !matches!(
+        value.to_ascii_lowercase().as_str(),
+        "false" | "f" | "0" | "no"
+    )
+}
+
+/// The entries of the env file at `path`, or why the runtime would refuse it or AoE cannot
+/// read it. The entries are secrets: keep them in memory.
+fn env_file(path: &str, kind: RuntimeKind) -> std::result::Result<Vec<String>, Unknown> {
+    let refused = |why: &str| {
+        format!("the env file {path:?} in sandbox.extra_run_args {why}; fix the file or remove the argument")
+    };
+    // A FIFO or an open descriptor would be consumed here and be empty for the runtime.
+    let regular = std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+        && !["/dev/", "/proc/"].iter().any(|dir| path.starts_with(dir));
+    if !regular {
+        return Err(refused("is missing or is not a regular file"));
+    }
+    let text =
+        std::fs::read(path).map_err(|error| refused(&format!("is not readable ({error})")))?;
+    let text = String::from_utf8(text).map_err(|_| refused("is not UTF-8"))?;
+    let (podman, apple) = (
+        kind == RuntimeKind::Podman,
+        kind == RuntimeKind::AppleContainer,
+    );
+    let text = match text.strip_prefix('\u{feff}') {
+        Some(rest) if !podman => rest,
+        _ => &text,
+    };
+    let ends_line = |c: char| {
+        c == '\n'
+            || apple
+                && matches!(
+                    c,
+                    '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
+                )
+    };
+    let mut entries = Vec::new();
+    for (index, line) in text.split(ends_line).enumerate() {
+        let too_long = !apple && line.len() >= ENV_FILE_LINE_MAX;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let entry = if podman {
+            line.trim_start_matches([' ', '\t'])
+        } else {
+            line.trim_start()
+        };
+        if entry.is_empty() || entry.starts_with('#') {
+            continue;
+        }
+        let key = entry.split('=').next().unwrap_or_default();
+        if too_long || key.is_empty() || !podman && key.contains([' ', '\t']) {
+            return Err(refused(&format!(
+                "has an entry the runtime refuses on line {}",
+                index + 1
+            )));
+        }
+        entries.push(entry.to_string());
+    }
+    Ok(entries)
+}
+
+/// What a mount puts at its container path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum MountSource {
+    /// A host path.
+    Host(String),
+    /// A named volume, or another mount kind by what identifies it.
+    Named(String),
+    /// Nothing from outside the container: an anonymous volume or a tmpfs.
+    Empty,
+    Unknown(Unknown),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Mounted {
+    pub path: PathBuf,
+    pub source: MountSource,
+    pub read_only: bool,
+}
+
+impl Mounted {
+    pub(super) fn new(path: &str, source: MountSource, read_only: bool) -> Self {
+        Self {
+            path: lexical_normalize(Path::new(path)),
+            source,
+            read_only,
+        }
+    }
+
+    fn same_source(&self, other: &Self) -> bool {
+        let resolved = |mount: &Self| match &mount.source {
+            MountSource::Host(path) => MountSource::Host(canonical(Path::new(path))),
+            other => other.clone(),
+        };
+        self.read_only == other.read_only && resolved(self) == resolved(other)
+    }
+}
+
+/// The file a bind reads, however its source is spelled.
+fn canonical(path: &Path) -> String {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    path.to_string_lossy().into_owned()
+}
+
+/// What `mounts` deliver at `path`, through the deepest mount over it, and whether it is
+/// read-only.
+pub(super) fn delivered(
+    mounts: &[Mounted],
+    path: &str,
+) -> std::result::Result<Option<(MountSource, bool)>, Unknown> {
+    let covering = mounts
+        .iter()
+        .filter_map(|mount| Some((mount, Path::new(path).strip_prefix(&mount.path).ok()?)))
+        .max_by_key(|(mount, _)| mount.path.components().count());
+    let Some((mount, below)) = covering else {
+        return Ok(None);
+    };
+    let source = match &mount.source {
+        MountSource::Empty => return Ok(None),
+        MountSource::Unknown(reason) => return Err(reason.clone()),
+        MountSource::Host(host) if below.as_os_str().is_empty() => {
+            MountSource::Host(canonical(Path::new(host)))
+        }
+        MountSource::Host(host) => {
+            let file = Path::new(host).join(below);
+            if !file.exists() {
+                return Ok(None);
+            }
+            MountSource::Host(canonical(&file))
+        }
+        named => named.clone(),
+    };
+    Ok(Some((source, mount.read_only)))
+}
+
+/// The source `-v` or a `--mount` bind or volume names.
+fn volume_source(source: &str) -> MountSource {
+    if source.is_empty() {
+        return MountSource::Empty;
+    }
+    if !source.starts_with(['/', '.']) {
+        return MountSource::Named(source.to_string());
+    }
+    let path = std::path::absolute(source).unwrap_or_else(|_| source.into());
+    MountSource::Host(path.to_string_lossy().into_owned())
+}
+
+fn volume_mount(value: &str) -> Mounted {
+    let mut parts = value.splitn(3, ':');
+    let (first, second) = (parts.next().unwrap_or_default(), parts.next());
+    let Some(path) = second else {
+        return Mounted::new(first, MountSource::Empty, false);
+    };
+    let mut options = parts.next().unwrap_or_default().split(',');
+    let source = if options.clone().any(|option| option.starts_with('O')) {
+        MountSource::Unknown(format!(
+            "sandbox.extra_run_args mounts an overlay at {path:?}, which AoE cannot compare; remove it"
+        ))
+    } else {
+        volume_source(first)
+    };
+    Mounted::new(path, source, options.any(|option| option == "ro"))
+}
+
+/// The mount of a `--mount`, or why it cannot be read.
+fn flag_mount(value: &str, kind: RuntimeKind) -> Mounted {
+    let (mut kind_name, mut source, mut path, mut read_only, mut plain) =
+        (None, "", "/", false, !value.contains('"'));
+    for (key, field) in csv_fields(value) {
+        match key.as_str() {
+            "type" => kind_name = Some(field),
+            "src" | "source" => source = field,
+            "dst" | "dest" | "destination" | "target" => path = field,
+            "ro" | "readonly" => {
+                read_only = kind == RuntimeKind::AppleContainer || is_on(field);
+            }
+            key if key.ends_with("subpath") => plain = false,
+            _ => {}
+        }
+    }
+    if value.contains('"') {
+        // Quoted CSV: the fields above may be wrong, so it can be anywhere.
+        path = "/";
+    }
+    let source = match kind_name {
+        Some("tmpfs") if plain => MountSource::Empty,
+        None | Some("bind" | "virtiofs" | "volume") if plain => volume_source(source),
+        _ => MountSource::Unknown(format!(
+            "sandbox.extra_run_args has a `--mount` at {path:?} that AoE cannot compare; \
+             use a plain bind or volume, or remove it"
+        )),
+    };
+    Mounted::new(path, source, read_only)
+}
+
+/// The sources of a new container's variables and mounts.
+pub(super) struct FreshInputs<'a> {
+    kind: RuntimeKind,
+    flags: Vec<(&'a str, &'a str)>,
+    planned: RuntimeEnvArgs,
+    /// `sandbox.extra_run_args`' env files, in order.
+    files: std::result::Result<Vec<Vec<String>>, Unknown>,
+}
+
+impl<'a> FreshInputs<'a> {
+    pub(super) fn new(
+        config: &'a ContainerConfig,
+        kind: RuntimeKind,
+    ) -> std::result::Result<Self, Unknown> {
+        let flags = run_flags(&config.run_policy.extra_run_args)?;
+        let files = flags.iter().filter(|(flag, _)| *flag == "env-file");
+        let files = files.map(|(_, path)| env_file(path, kind)).collect();
+        Ok(Self {
+            kind,
+            flags,
+            planned: docker_env_args(&config.environment),
+            files,
+        })
+    }
+
+    fn values(&self, flag: &'a str) -> impl DoubleEndedIterator<Item = &'a str> + '_ {
+        let named = self.flags.iter().filter(move |(name, _)| *name == flag);
+        named.map(|(_, value)| *value)
+    }
+
+    fn is_set(&self, flag: &'a str) -> bool {
+        self.values(flag).next_back().is_some_and(is_on)
+    }
+
+    /// `key` in the environment the runtime's CLI is started with.
+    fn host(&self, key: &str) -> Option<String> {
+        let inherited = self.planned.inherit.iter().find(|(name, _)| name == key);
+        inherited
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var_os(key).map(|value| value.to_string_lossy().into_owned()))
+    }
+
+    /// What an `-e` value or env-file entry says about `key`: nothing, or the value it
+    /// sets, which is `None` for a bare name the host does not set.
+    fn assigned(&self, entry: &str, key: &str) -> Option<Option<String>> {
+        let podman = self.kind == RuntimeKind::Podman;
+        let entry = if podman {
+            entry.trim_start_matches([' ', '\t'])
+        } else {
+            entry
+        };
+        match entry.split_once('=') {
+            Some((name, value)) => (name == key).then(|| Some(value.to_string())),
+            None => {
+                let prefix = entry.strip_suffix('*').filter(|_| podman);
+                let named = prefix.map_or(entry == key, |prefix| key.starts_with(prefix));
+                named.then(|| self.host(key))
+            }
+        }
+    }
+
+    /// The value a new container would hold for `key`; `held` is the existing one's.
+    ///
+    /// Highest first, wherever the arguments stand: a Podman secret; `-e`, AoE's before
+    /// the user's; env files, AoE's before the user's; Podman's `--unsetenv`,
+    /// `--env-merge` and `--env-host`; the image. Within a source the last entry wins.
+    pub(super) fn variable(
+        &self,
+        key: &str,
+        held: Option<&str>,
+        image: impl FnOnce() -> Result<Option<String>>,
+    ) -> Result<Option<String>> {
+        let secret = self.values("secret").any(|secret| {
+            let name = secret.split(',').next().unwrap_or_default();
+            let (mut env, mut target) = (false, name);
+            for (field, value) in csv_fields(secret) {
+                match field.as_str() {
+                    "type" => env = value == "env",
+                    "target" => target = value,
+                    _ => {}
+                }
+            }
+            env && target == key
+        });
+        if secret {
+            let reason =
+                "a `--secret` in sandbox.extra_run_args sets it and the runtime hides its \
+                          value; give the secret another target, or pass the variable another way";
+            return Err(unknown(key, reason));
+        }
+        let own = |entries: &[(String, String)]| {
+            let own = entries.iter().find(|(name, _)| name == key);
+            own.map(|(_, value)| value.clone())
+        };
+        let mut argument = own(&self.planned.inherit).map(Some);
+        for value in self.values("env") {
+            match self.assigned(value, key) {
+                // Docker takes the variable away; the others ignore the argument.
+                Some(None) if self.kind != RuntimeKind::Docker => {}
+                Some(set) => argument = Some(set),
+                None => {}
+            }
+        }
+        if let Some(Some(value)) = argument {
+            return Ok(Some(value));
+        }
+        let files = self.files.as_ref().map_err(|reason| unknown(key, reason))?;
+        let mut value = own(&self.planned.target_env);
+        for entry in files.iter().flatten() {
+            if let Some(Some(set)) = self.assigned(entry, key) {
+                value = Some(set);
+            }
+        }
+        if argument.is_some() {
+            return Ok(value);
+        }
+        if value.is_none() {
+            value = self.default_variable(key, image)?;
+        }
+        let proxied = self.kind != RuntimeKind::AppleContainer
+            && PROXY_KEYS.contains(&key.to_ascii_uppercase().as_str());
+        if proxied && held.is_some() && held != value.as_deref() {
+            let reason =
+                "it may come from the runtime's own proxy configuration; set it with `-e` \
+                          in sandbox.extra_run_args, or remove the container";
+            return Err(unknown(key, reason));
+        }
+        Ok(value)
+    }
+
+    /// `key` when neither `-e` nor an env file sets it.
+    fn default_variable(
+        &self,
+        key: &str,
+        image: impl FnOnce() -> Result<Option<String>>,
+    ) -> Result<Option<String>> {
+        if self.kind == RuntimeKind::Podman {
+            if self.is_set("unsetenv-all") || self.values("unsetenv").any(|name| name == key) {
+                return Ok(None);
+            }
+            let merged = self.values("env-merge");
+            if merged
+                .filter_map(|entry| entry.split('=').next())
+                .any(|name| name == key)
+            {
+                let reason =
+                    "an `--env-merge` in sandbox.extra_run_args builds it from the image; \
+                              set it with `-e` instead";
+                return Err(unknown(key, reason));
+            }
+            if let Some(value) = self.host(key).filter(|_| self.is_set("env-host")) {
+                return Ok(Some(value));
+            }
+        }
+        image()
+    }
+
+    /// Fails when the runtime would refuse to create a container from these env files.
+    pub(super) fn check_env_files(&self, name: &str) -> Result<()> {
+        let files = self.files.as_ref().map(|_| ());
+        files.map_err(|reason| unknown(name, reason))
+    }
+
+    /// The mounts a new container would have. `mounts_of` reads another container's, for
+    /// `--volumes-from`.
+    pub(super) fn mounts(
+        &self,
+        config: &ContainerConfig,
+        mounts_of: impl Fn(&str) -> Result<Vec<Mounted>>,
+    ) -> Result<Vec<Mounted>> {
+        let apple = self.kind == RuntimeKind::AppleContainer;
+        let mut mounts = Vec::new();
+        for from in self.values("volumes-from") {
+            let (container, mode) = from.split_once(':').unwrap_or((from, ""));
+            let read_only = mode.split(',').any(|option| option == "ro");
+            for mut mount in mounts_of(container)? {
+                mount.read_only |= read_only;
+                mounts.push(mount);
+            }
+        }
+        let first_own = mounts.len();
+        for volume in &config.volumes {
+            let source = MountSource::Host(volume.host_path.clone());
+            // Apple Container gets every bind of AoE's writable.
+            let read_only = volume.read_only && !apple;
+            mounts.push(Mounted::new(&volume.container_path, source, read_only));
+        }
+        for path in &config.anonymous_volumes {
+            mounts.push(Mounted::new(path, MountSource::Empty, false));
+        }
+        for volume in &config.named_ignore_volumes {
+            let source = if apple {
+                MountSource::Empty
+            } else {
+                MountSource::Named(volume.volume_name.clone())
+            };
+            mounts.push(Mounted::new(&volume.container_path, source, false));
+        }
+        for (flag, value) in &self.flags {
+            let mut mount = match *flag {
+                "volume" => volume_mount(value),
+                "mount" => flag_mount(value, self.kind),
+                "tmpfs" => {
+                    let path = value.split(':').next().unwrap_or_default();
+                    Mounted::new(path, MountSource::Empty, false)
+                }
+                "secret" => {
+                    let fields = || csv_fields(value);
+                    if fields().any(|(field, value)| field == "type" && value == "env") {
+                        continue;
+                    }
+                    let target = fields().find(|(field, _)| field == "target");
+                    let Some((_, path)) = target.filter(|(_, path)| path.starts_with('/')) else {
+                        continue;
+                    };
+                    let reason =
+                        "a `--secret` in sandbox.extra_run_args mounts it and the runtime \
+                                  hides which; give the secret another target";
+                    Mounted::new(path, MountSource::Unknown(reason.into()), true)
+                }
+                _ => continue,
+            };
+            let earlier = mounts[first_own..].iter().find(|m| m.path == mount.path);
+            if let Some(earlier) = earlier.filter(|earlier| !earlier.same_source(&mount)) {
+                // An anonymous volume gives way to any other mount of its path.
+                if *flag == "volume" && mount.source == MountSource::Empty {
+                    continue;
+                }
+                if earlier.source != MountSource::Empty {
+                    mount.source = MountSource::Unknown(format!(
+                        "sandbox.extra_run_args mounts {:?}, which another mount of the sandbox \
+                         already takes; remove one of them",
+                        mount.path
+                    ));
+                }
+            }
+            mounts.push(mount);
+        }
+        Ok(mounts)
+    }
+}

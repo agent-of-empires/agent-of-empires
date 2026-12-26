@@ -50,6 +50,10 @@ pub enum DockerError {
     #[error("Failed to inspect container: {0}")]
     InspectFailed(String),
 
+    /// `reason` names the source and the way out, never a value.
+    #[error("AoE kept the sandbox container, because it cannot tell what a new one would get for {name}: {reason}")]
+    ProviderInputUnknown { name: String, reason: String },
+
     #[error("Cancelled: {0}")]
     Cancelled(String),
 

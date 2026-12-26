@@ -1,3 +1,11 @@
+use std::collections::BTreeSet;
+
+use super::error::{DockerError, Result};
+#[cfg(test)]
+use super::fresh_inputs::MountSource;
+use super::fresh_inputs::{delivered, FreshInputs, Mounted};
+use super::runtime::RuntimeKind;
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VolumeMount {
     pub host_path: String,
@@ -186,59 +194,6 @@ pub struct RunPolicy {
     pub extra_run_args: Vec<String>,
 }
 
-/// The file a bind reads, however its source is spelled.
-fn canonical_source(host_path: &str) -> String {
-    std::fs::canonicalize(host_path).map_or_else(
-        |_| host_path.to_string(),
-        |p| p.to_string_lossy().into_owned(),
-    )
-}
-
-/// The values `args` gives the flag `long`, or its one-letter form `short`.
-fn flag_values<'a>(
-    args: &'a [String],
-    short: &'a str,
-    long: &'a str,
-) -> impl Iterator<Item = &'a str> {
-    args.iter().enumerate().filter_map(move |(i, arg)| {
-        if arg == short || arg == long {
-            return args.get(i + 1).map(String::as_str);
-        }
-        if arg.starts_with("--") {
-            return arg.strip_prefix(long)?.strip_prefix('=');
-        }
-        let value = arg.strip_prefix(short)?;
-        Some(value.strip_prefix('=').unwrap_or(value))
-    })
-}
-
-/// Whether the raw run arguments `args` set the variable or mount the container path `name`.
-fn raw_args_set(args: &[String], name: &str) -> bool {
-    if !name.starts_with('/') {
-        return flag_values(args, "-e", "--env").any(|v| v.split('=').next() == Some(name));
-    }
-    flag_values(args, "-v", "--volume").any(|v| {
-        let mut parts = v.split(':');
-        let first = parts.next();
-        parts.next().or(first) == Some(name)
-    }) || flag_values(args, "--mount", "--mount")
-        .flat_map(|v| v.split(','))
-        .filter_map(|field| field.split_once('='))
-        .any(|(key, path)| matches!(key, "dst" | "destination" | "target") && path == name)
-        || flag_values(args, "--tmpfs", "--tmpfs").any(|v| v.split(':').next() == Some(name))
-}
-
-/// Whether `args` can set variables they do not name.
-fn raw_args_set_unnamed_env(args: &[String]) -> bool {
-    args.iter().any(|arg| {
-        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-        matches!(
-            flag,
-            "--env-file" | "--env-host" | "--env-merge" | "--secret"
-        )
-    })
-}
-
 #[derive(Default)]
 pub struct ContainerConfig {
     pub working_dir: String,
@@ -262,7 +217,7 @@ pub struct ContainerConfig {
     pub agent_tool: String,
     /// The variables and container paths (those start with `/`) the agent's providers can
     /// set or mount. Labelled at create by name, never with a value or a host path.
-    pub provider_inputs: std::collections::BTreeSet<String>,
+    pub provider_inputs: BTreeSet<String>,
     /// Labelled at create so the container carries the root it was built against
     /// through an interrupted publication and any later adoption.
     pub workspace_root_identity: Option<crate::session::DirectoryIdentity>,
@@ -283,82 +238,93 @@ pub(crate) const WORKSPACE_ROOT_LABEL: &str = "com.agent-of-empires.workspace-ro
 pub(crate) const CGROUP_PARENT_LABEL: &str = "com.agent-of-empires.cgroup-parent";
 
 impl ContainerConfig {
-    /// Whether a container labelled `label` holds what this build would deliver for every
-    /// provider input: the one decision on reusing a container for its providers.
+    /// Whether an existing container holds what a new one would get for every provider
+    /// input: the one decision on reusing a container for its providers.
     ///
-    /// Compares, in memory, the names this build's providers can set and those the label
-    /// lists, absence included; a label that does not parse lists none. Which entry supplies
-    /// a value does not matter. A variable the build leaves unset may still come from the
-    /// container's image, or from an `extra_run_args` source that does not name it, such as
-    /// `--env-file`. A name `extra_run_args` sets itself is skipped: those arguments outrank
-    /// the build's, and no container is compared on them. Nothing is read when no name is
-    /// left.
+    /// Compares, in memory, the names this build's providers can set and `created_for`, those
+    /// the container was created for. Absence is a value, and which source supplies one does
+    /// not matter (see [`FreshInputs`]). A name whose new value cannot be determined is an
+    /// error, never a mismatch: the caller removes a container that does not match. So is a
+    /// mismatch no new container could be created to fix. Nothing is read without a name.
     ///
-    /// `env` is the container's `KEY=value` list and `image_env` its image's.
-    pub(crate) fn provider_inputs_match<E>(
+    /// `env` is the container's `KEY=value` list, `image_env` that of the image a new
+    /// container would use, and `mounts_of` reads the mounts of the container it names, or
+    /// of the existing one for `None`.
+    pub(super) fn provider_inputs_match(
         &self,
-        label: Option<&str>,
-        env: impl FnOnce() -> Result<Vec<String>, E>,
-        image_env: impl FnOnce() -> Result<Vec<String>, E>,
-        binds: impl FnOnce() -> Result<Vec<VolumeMount>, E>,
-    ) -> Result<bool, E> {
-        let mut names = self.provider_inputs.clone();
-        let created_for = label.and_then(|label| serde_json::from_str::<Vec<String>>(label).ok());
-        names.extend(created_for.into_iter().flatten());
-        let raw = &self.run_policy.extra_run_args;
-        names.retain(|name| !raw_args_set(raw, name));
-        let (paths, keys): (Vec<_>, Vec<_>) = names.iter().partition(|name| name.starts_with('/'));
-        if names.is_empty() {
+        kind: RuntimeKind,
+        created_for: BTreeSet<String>,
+        env: impl FnOnce() -> Result<Vec<String>>,
+        image_env: impl FnOnce() -> Result<Vec<String>>,
+        mounts_of: impl Fn(Option<&str>) -> Result<Vec<Mounted>>,
+    ) -> Result<bool> {
+        let names: BTreeSet<_> = self.provider_inputs.union(&created_for).collect();
+        let (paths, keys): (Vec<&String>, Vec<_>) =
+            names.into_iter().partition(|name| name.starts_with('/'));
+        let Some(first) = keys.first().or(paths.first()) else {
             return Ok(true);
-        }
+        };
+        let unknown = |name: &str, reason| DockerError::ProviderInputUnknown {
+            name: name.to_string(),
+            reason,
+        };
+        let fresh = FreshInputs::new(self, kind).map_err(|reason| unknown(first, reason))?;
+        // Docker lists a variable set twice twice, and the container gets the last.
+        let value = |env: &[String], key: &str| {
+            let mut entries = env.iter().rev();
+            entries.find_map(|e| Some(e.strip_prefix(key)?.strip_prefix('=')?.to_string()))
+        };
         let env = env()?;
-        fn value<'a>(env: &'a [String], key: &str) -> Option<&'a str> {
-            env.iter()
-                .find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
-        }
-        let mut unplanned = Vec::new();
+        let (mut image, mut image_env) = (Vec::new(), Some(image_env));
+        let mut differs = None;
         for key in keys {
             let held = value(&env, key);
-            // The first entry per key is the one the runtime gets.
-            let planned = self.environment.iter().find(|entry| entry.key() == key);
-            match (planned.map(EnvEntry::value), held) {
-                (None, Some(held)) => unplanned.push((key, held)),
-                (planned, held) if planned != held => return Ok(false),
-                _ => {}
+            let planned = fresh.variable(key, held.as_deref(), || {
+                if let Some(read) = image_env.take() {
+                    image = read()?;
+                }
+                Ok(value(&image, key))
+            })?;
+            if planned != held {
+                differs = Some(key);
             }
         }
-        if !unplanned.is_empty() && !raw_args_set_unnamed_env(raw) {
-            let image = image_env()?;
-            if (unplanned.iter()).any(|(key, held)| value(&image, key) != Some(*held)) {
-                return Ok(false);
+        if !paths.is_empty() {
+            let held = mounts_of(None)?;
+            let planned = fresh.mounts(self, |container| mounts_of(Some(container)))?;
+            for path in paths {
+                let at = |mounts| delivered(mounts, path).map_err(|reason| unknown(path, reason));
+                if at(&planned)? != at(&held)? {
+                    differs = Some(path);
+                }
             }
         }
-        if paths.is_empty() {
-            return Ok(true);
+        if let Some(name) = differs {
+            fresh.check_env_files(name)?;
         }
-        let binds = binds()?;
-        let bound = |volumes: &[VolumeMount], path: &str| {
-            let volume = volumes.iter().find(|v| v.container_path == path)?;
-            Some((canonical_source(&volume.host_path), volume.read_only))
-        };
-        Ok(paths
-            .into_iter()
-            .all(|path| bound(&self.volumes, path) == bound(&binds, path)))
+        Ok(differs.is_none())
     }
 
-    /// [`Self::provider_inputs_match`] for a container created from `built`.
+    /// [`Self::provider_inputs_match`] for a Docker container created from `built`.
     #[cfg(test)]
     pub(crate) fn reuses_container_of(&self, built: &ContainerConfig) -> bool {
-        let label = serde_json::to_string(&built.provider_inputs).unwrap();
-        let mut env: Vec<String> = Vec::new();
-        for entry in &built.environment {
-            env.push(format!("{}={}", entry.key(), entry.value()));
-        }
+        let created = docker_env_args(&built.environment);
+        let entries = created.target_env.iter().chain(&created.inherit);
+        let env = entries
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
         let matched = self.provider_inputs_match(
-            Some(&label),
-            || Ok::<_, std::convert::Infallible>(env),
+            RuntimeKind::Docker,
+            built.provider_inputs.clone(),
+            || Ok(env),
             || Ok(Vec::new()),
-            || Ok(built.volumes.clone()),
+            |_| {
+                let mounts = built.volumes.iter().map(|v| {
+                    let source = MountSource::Host(v.host_path.clone());
+                    Mounted::new(&v.container_path, source, v.read_only)
+                });
+                Ok(mounts.collect())
+            },
         );
         matched.unwrap()
     }
@@ -436,131 +402,125 @@ impl ContainerConfig {
 mod tests {
     use super::*;
 
+    /// Each row's container declares `KEY`, `OLD` (its former agent's) and `/root/key`; the
+    /// plan sets `KEY` to 1 by an env file, or by `-e` for `INHERIT`, and binds file `a`.
+    /// `None` is an unknown, which keeps the container and refuses the launch.
     #[test]
     fn a_container_is_reused_for_what_it_holds() {
+        use RuntimeKind::{AppleContainer as Apple, Docker, Podman};
         let dir = tempfile::tempdir().unwrap();
-        let bind = |file: &str, read_only| {
-            let host = dir.path().join(file);
-            std::fs::write(&host, "").unwrap();
-            vec![VolumeMount {
-                host_path: host.to_string_lossy().into_owned(),
-                container_path: "/root/key".into(),
-                read_only,
-            }]
-        };
-        let mut plan = ContainerConfig {
-            volumes: bind("a", true),
-            environment: vec![EnvEntry::Literal {
-                key: "KEY".into(),
-                value: "1".into(),
-            }],
-            provider_inputs: ["KEY", "/root/key"].map(String::from).into(),
-            ..Default::default()
-        };
-        let label = r#"["OLD"]"#;
-        // (label, container env, image env, container binds, reused)
-        for (case, label, env, image, binds, reused) in [
-            (
-                "same",
-                Some(label),
-                "KEY=1 OTHER=x",
-                "",
-                bind("a", true),
-                true,
-            ),
-            ("unlabelled", None, "KEY=2", "", bind("a", true), false),
-            ("unset", Some(label), "OTHER=x", "", bind("a", true), false),
-            (
-                "old key left",
-                Some(label),
-                "KEY=1 OLD=x",
-                "",
-                bind("a", true),
-                false,
-            ),
-            (
-                "image key",
-                Some(label),
-                "KEY=1 OLD=x",
-                "OLD=x",
-                bind("a", true),
-                true,
-            ),
-            (
-                "unreadable label",
-                Some("{"),
-                "KEY=1 OLD=x",
-                "",
-                bind("a", true),
-                true,
-            ),
-            ("no bind", Some(label), "KEY=1", "", Vec::new(), false),
-            (
-                "other file",
-                Some(label),
-                "KEY=1",
-                "",
-                bind("b", true),
-                false,
-            ),
-            (
-                "writable",
-                Some(label),
-                "KEY=1",
-                "",
-                bind("a", false),
-                false,
-            ),
+        for (file, text) in [
+            ("a", ""),
+            ("b", ""),
+            ("other", "# OLD=x\n\nOTHER=1\n"),
+            ("old", "\u{feff}OLD=w\r\n  OLD=x\r\nUNSET_ON_HOST\n"),
+            ("key", "KEY=2\n"),
+            ("export", "export OLD=s3cret\n"),
         ] {
-            let list = |env: &str| env.split(' ').map(String::from).collect::<Vec<_>>();
+            std::fs::write(dir.path().join(file), text).unwrap();
+        }
+        let host = |file: &str| dir.path().join(file).to_string_lossy().into_owned();
+        let (same, bound) = (Some(true), "a:ro");
+        // (runtime, extra_run_args with @ for the directory, container env, image env, what
+        // is mounted at /root/key, reused)
+        #[rustfmt::skip]
+        let rows = [
+            (Docker, "", "KEY=1 OTHER=x", "", bound, same),
+            (Docker, "", "OTHER=x", "", bound, Some(false)),
+            (Docker, "", "KEY=1 OLD=x", "", bound, Some(false)),
+            (Docker, "", "KEY=1 OLD=x", "OLD=x", bound, same),
+            (Docker, "", "KEY=1", "OLD=x", bound, Some(false)),
+            (Docker, "", "KEY=1", "", "", Some(false)),
+            (Docker, "", "KEY=1", "", "b:ro", Some(false)),
+            (Docker, "", "KEY=1", "", "a", Some(false)),
+            (Docker, "", "KEY=1", "", "volume", Some(false)),
+            // An env file AoE can read counts for what it sets.
+            (Docker, "--env-file @/other", "KEY=1 OLD=x", "", bound, Some(false)),
+            (Docker, "--env-file=@/old", "KEY=1 OLD=x", "", bound, same),
+            (Docker, "--env-file=@/old", "KEY=1", "", bound, Some(false)),
+            (Docker, "--env-file @/none", "KEY=1", "", bound, None),
+            (Docker, "INHERIT --env-file @/none -e OLD=x", "KEY=2 OLD=x", "", bound, None),
+            (Docker, "--env-file @/export", "KEY=1", "", bound, None),
+            (Podman, "--env-file @/export", "KEY=1", "", bound, same),
+            // It outranks AoE's env file but not an `-e`, which outranks both.
+            (Docker, "--env-file @/key", "KEY=1 KEY=2", "", bound, same),
+            (Docker, "INHERIT --env-file @/key", "KEY=2 KEY=1", "", bound, same),
+            (Docker, "-iteKEY=3 --env-file @/key", "KEY=2 KEY=3", "", bound, same),
+            (Docker, "--env KEY=3", "KEY=1", "", bound, Some(false)),
+            (Docker, "--label -eKEY=3", "KEY=1", "", bound, None),
+            // A bare name the host does not set takes the image's away on Docker only.
+            (Docker, "-e OLD", "KEY=1", "OLD=x", bound, same),
+            (Podman, "-e OLD", "KEY=1 OLD=x", "OLD=x", bound, same),
+            (Podman, "--unsetenv OLD", "KEY=1", "OLD=x", bound, same),
+            (Podman, "--env-merge OLD=${OLD}y", "KEY=1 OLD=xy", "OLD=x", bound, None),
+            (Podman, "--env-merge OTHER=y", "KEY=1", "", bound, same),
+            (Podman, "--secret s,type=env,target=OLD", "KEY=1", "", bound, None),
+            (Podman, "--secret s,type=env", "KEY=1", "", bound, same),
+            // Mounts: the deepest one over the path decides.
+            (Docker, "-v @/b:/root/key", "KEY=1", "", bound, None),
+            (Docker, "-v @:/root", "KEY=1", "", bound, same),
+            (Docker, "--tmpfs /root/key", "KEY=1", "", bound, None),
+            (Docker, "-v /root/key", "KEY=1", "", bound, same),
+            (Apple, "", "KEY=1", "", "a", same),
+        ];
+        for row in rows {
+            let (kind, args, env, image, mounted, reused) = row;
+            let entry = |key: &str, value: &str| (key.to_string(), value.to_string());
+            let (key, value) = entry("KEY", "1");
+            let inherit = args.starts_with("INHERIT");
+            let args = args.trim_start_matches("INHERIT").replace('@', &host(""));
+            let mut plan = ContainerConfig {
+                volumes: vec![VolumeMount {
+                    host_path: host("a"),
+                    container_path: "/root/key".into(),
+                    read_only: true,
+                }],
+                environment: vec![if inherit {
+                    EnvEntry::Inherit { key, value }
+                } else {
+                    EnvEntry::Literal { key, value }
+                }],
+                provider_inputs: ["KEY", "/root/key"].map(String::from).into(),
+                ..Default::default()
+            };
+            plan.run_policy.extra_run_args = args.split_whitespace().map(String::from).collect();
+            let list = |env: &str| Ok(env.split_whitespace().map(String::from).collect());
             let matched = plan.provider_inputs_match(
-                label,
-                || Ok::<_, ()>(list(env)),
-                || Ok(list(image)),
-                || Ok(binds),
+                kind,
+                ["OLD".to_string()].into(),
+                || list(env),
+                || list(image),
+                |_| {
+                    let source = match mounted.trim_end_matches(":ro") {
+                        "" => return Ok(Vec::new()),
+                        "volume" => MountSource::Named("volume".into()),
+                        file => MountSource::Host(host(file)),
+                    };
+                    let read_only = mounted.ends_with(":ro");
+                    Ok(vec![Mounted::new("/root/key", source, read_only)])
+                },
             );
-            assert_eq!(matched, Ok(reused), "{case}");
+            if let Err(error) = &matched {
+                assert!(!error.to_string().contains("s3cret"), "{error}");
+                assert!(matches!(error, DockerError::ProviderInputUnknown { .. }));
+            }
+            assert_eq!(matched.ok(), reused, "{row:?}");
         }
-        let unread = |plan: &ContainerConfig, label| {
-            plan.provider_inputs_match(label, || Err(()), || Err(()), || Err(()))
+        // A failed inspect decides nothing, and nothing is read without a declared name.
+        let unread = |names: &[&str]| {
+            let failed = || Err(DockerError::InspectFailed(String::new()));
+            let names = names.iter().map(|name| name.to_string()).collect();
+            let plan = ContainerConfig::default();
+            let matched = plan.provider_inputs_match(
+                Docker,
+                names,
+                failed,
+                || Err(DockerError::InspectFailed(String::new())),
+                |_| Err(DockerError::InspectFailed(String::new())),
+            );
+            matched.ok()
         };
-        assert_eq!(
-            unread(&plan, None),
-            Err(()),
-            "a failed inspect decides nothing"
-        );
-        for (args, skipped) in [
-            ("-eKEY=2 -v=/x:/root/key", true),
-            ("--env KEY --mount type=bind,src=/x,dst=/root/key", true),
-            ("--env=KEY=2 --volume /x:/root/key:ro", true),
-            ("-e KEY_2=x -v /x:/root/key", false),
-            ("--label KEY=2 -v /x:/root/key", false),
-            ("-e KEY=2 -v /root/key:/x", false),
-        ] {
-            plan.run_policy.extra_run_args = args.split(' ').map(String::from).collect();
-            let expected = if skipped { Ok(true) } else { Err(()) };
-            assert_eq!(unread(&plan, None), expected, "{args}");
-        }
-        plan.run_policy.extra_run_args = vec!["--env-file=/x".into()];
-        for (env, reused) in [("KEY=1 OLD=x", true), ("KEY=2 OLD=x", false)] {
-            let env = env.split(' ').map(String::from).collect();
-            let binds = bind("a", true);
-            let matched =
-                plan.provider_inputs_match(Some(label), || Ok(env), || Err(()), || Ok(binds));
-            assert_eq!(
-                matched,
-                Ok(reused),
-                "an env file may set what the plan does not"
-            );
-        }
-        plan.run_policy.extra_run_args.clear();
-        plan.provider_inputs.clear();
-        assert_eq!(unread(&plan, None), Ok(true), "no provider on either side");
-        assert_eq!(
-            unread(&plan, Some(label)),
-            Err(()),
-            "the old agent's names count"
-        );
+        assert_eq!((unread(&["OLD"]), unread(&[])), (None, Some(true)));
     }
 
     #[test]

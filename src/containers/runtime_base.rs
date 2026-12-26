@@ -616,10 +616,9 @@ impl RuntimeBase {
                     format!("{AGENT_TOOL_LABEL}={}", config.agent_tool),
                 );
             }
-            if !config.provider_inputs.is_empty() {
-                let names = serde_json::json!(config.provider_inputs);
-                push("--label", format!("{PROVIDER_INPUTS_LABEL}={names}"));
-            }
+            // Also when empty: a container without it was created before it existed.
+            let names = serde_json::json!(config.provider_inputs);
+            push("--label", format!("{PROVIDER_INPUTS_LABEL}={names}"));
             if let Some(root) = config.workspace_root_identity {
                 push(
                     "--label",
@@ -1876,7 +1875,7 @@ mod tests {
             labels.retain(|label| *label != cgroup_label);
             assert_eq!(labels[0], "com.agent-of-empires.sandbox-store-generation=2");
             assert!(labels[1].starts_with("com.agent-of-empires.mount-fingerprint="));
-            assert_eq!(labels.len(), 2);
+            assert_eq!(labels[2..], ["com.agent-of-empires.provider-inputs=[]"]);
             let shared_args = create_args(base, shared());
             let mut labels = values_of(&shared_args, "--label");
             labels.retain(|label| *label != cgroup_label);
@@ -1885,6 +1884,7 @@ mod tests {
                 [
                     "com.agent-of-empires.shared-credential-mounts=/root/.claude/.credentials.json",
                     "com.agent-of-empires.agent-tool=claude",
+                    "com.agent-of-empires.provider-inputs=[]",
                 ]
             );
         }

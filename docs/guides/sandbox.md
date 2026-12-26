@@ -65,6 +65,13 @@ environment = ["ANTHROPIC_API_KEY"]
 
 Docker and Podman honor every run-policy option. Apple Container honors `cap_add` / `cap_drop` and ignores `privileged` and `security_opt` with a warning; `extra_run_args` is passed through everywhere. Apple Container also ignores read-only mounts, including the `.git` overlays described in [Git config and hooks](#git-config-and-hooks), so an agent provider's credential files, such as the Vertex application default credentials, are mounted writable there.
 
+When the session's agent declares [model providers](../plugin-api.md#provider-routing-api-75), AoE compares the provider variables and files a container holds with what a new one would get, `extra_run_args` included, and replaces the container when they differ. The launch fails and the container stays when AoE cannot tell, and the error says what to change:
+
+- an `--env-file` that is missing, is not a regular file, or has a line the runtime refuses: fix the file or remove the argument;
+- a Podman `--secret` or `--env-merge` that sets a provider variable: pass that variable with `-e` or `environment` instead;
+- a mount of a provider's credential path that AoE also mounts, or one that is not a plain bind or volume: remove it;
+- a proxy variable a provider declares that may come from the runtime's own proxy configuration: set it with `-e`.
+
 AoE creates containers with `--init`, so PID 1 is a small init that cleans up orphaned processes and passes on the stop signal. An image whose `ENTRYPOINT` must itself be PID 1, such as s6-overlay or systemd, needs `extra_run_args = ["--init=false"]`. AoE also leaves `--init` out when `extra_run_args` sets `--pid` or `--systemd`. Podman takes its init program from the host, usually the `catatonit` package. If Podman finds no init program or shares the PID namespace through `containers.conf` or a pod, or if Apple Container is older than 0.10.0, AoE logs a warning and creates the container without an init.
 
 ## Volume mounts

@@ -8,6 +8,7 @@ use super::container_interface::{
     ContainerConfig, InspectedContainer, InspectedMount, VolumeMount,
 };
 use super::error::{DockerError, Result};
+use super::fresh_inputs::{MountSource, Mounted};
 use super::image_pull;
 use super::image_update::LocalDigest;
 use super::runtime_base::RuntimeBase;
@@ -29,6 +30,12 @@ fn is_runtime_timeout(error: &DockerError) -> bool {
         error,
         DockerError::IoError(error) if error.kind() == std::io::ErrorKind::TimedOut
     )
+}
+
+/// Whether the runtime made up the volume name `name`, as it does for an anonymous volume:
+/// 64 hex digits on Docker and Podman, a UUID on Apple Container.
+fn is_generated_volume_name(name: &str) -> bool {
+    matches!(name.len(), 64 | 36) && name.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
 /// A present label that is not `dev:ino` is an error, not an absent one.
@@ -735,7 +742,11 @@ impl ContainerRuntime {
             } else {
                 opaque_mounts.push(InspectedMount {
                     kind: kind.keys().next().expect("one mount kind").clone(),
-                    name: None,
+                    name: kind
+                        .get("volume")
+                        .and_then(|volume| volume.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     source: mount
                         .get("source")
                         .and_then(Value::as_str)
@@ -856,32 +867,73 @@ impl ContainerRuntime {
         )
     }
 
-    /// `ContainerConfig::provider_inputs_match` for the container `name`. A container
-    /// without the label is compared on the names of `config` alone.
-    pub fn provider_inputs_match(&self, name: &str, config: &ContainerConfig) -> Result<bool> {
+    /// `ContainerConfig::provider_inputs_match` for the container `name`, whose replacement
+    /// would be created from `image`. A container without the label predates it, and what it
+    /// was created for with it: it is compared on the bundled agents' names, the only ones
+    /// AoE delivered then.
+    pub fn provider_inputs_match(
+        &self,
+        name: &str,
+        image: &str,
+        config: &ContainerConfig,
+    ) -> Result<bool> {
         let label = self.inspect_container_label(
             name,
             crate::containers::container_interface::PROVIDER_INPUTS_LABEL,
         )?;
+        let created_for = match label {
+            Some(label) => serde_json::from_str(&label).map_err(|_| {
+                DockerError::InspectFailed(format!(
+                    "the provider-inputs label of {name} is malformed; remove the container to \
+                     create a new one"
+                ))
+            })?,
+            None => crate::session::config::container_config::bundled_provider_inputs(),
+        };
         config.provider_inputs_match(
-            label.as_deref(),
+            self.kind,
+            created_for,
             || self.container_env(name),
-            || self.container_image_env(name),
-            || {
-                let inspected = self.inspect_container(name)?;
-                let mut binds = inspected.map_or_else(Vec::new, |inspected| inspected.bind_mounts);
-                if !self.supports_read_only_volumes() {
-                    // Created writable whatever the plan asks.
-                    for bind in &mut binds {
-                        let planned = config.volumes.iter();
-                        bind.read_only = planned
-                            .filter(|v| v.container_path == bind.container_path)
-                            .any(|v| v.read_only);
-                    }
-                }
-                Ok(binds)
-            },
+            || self.fresh_image_env(name, image),
+            |other| self.mounted(other.unwrap_or(name)),
         )
+    }
+
+    /// What the container `name` has mounted, a `--tmpfs` included, which Docker and Podman
+    /// leave out of `Mounts`.
+    fn mounted(&self, name: &str) -> Result<Vec<Mounted>> {
+        let docker = self.kind != RuntimeKind::AppleContainer;
+        let args = ["container", "inspect", name];
+        let value = self.inspect_json(if docker { &args } else { &args[1..] })?;
+        let inspected = if docker {
+            Self::parse_inspected_container(&value)?
+        } else {
+            Self::parse_apple_inspected_container(&value)?
+        };
+        let binds = inspected.bind_mounts.into_iter().map(|bind| {
+            let source = MountSource::Host(bind.host_path);
+            Mounted::new(&bind.container_path, source, bind.read_only)
+        });
+        let others = inspected.opaque_mounts.into_iter().map(|mount| {
+            let source = match (mount.kind.as_str(), mount.name) {
+                ("tmpfs", _) => MountSource::Empty,
+                ("volume", None) => MountSource::Empty,
+                ("volume", Some(name)) if is_generated_volume_name(&name) => MountSource::Empty,
+                ("volume", Some(name)) => MountSource::Named(name),
+                (kind, _) => {
+                    let source = mount.source.unwrap_or_default();
+                    MountSource::Named(format!("{kind}:{source}"))
+                }
+            };
+            let path = mount.container_path.to_string_lossy();
+            Mounted::new(&path, source, mount.read_only)
+        });
+        let tmpfs = value
+            .pointer("/0/HostConfig/Tmpfs")
+            .and_then(Value::as_object);
+        let tmpfs = tmpfs.into_iter().flat_map(serde_json::Map::keys);
+        let tmpfs = tmpfs.map(|path| Mounted::new(path, MountSource::Empty, false));
+        Ok(binds.chain(others).chain(tmpfs).collect())
     }
 
     fn container_env(&self, name: &str) -> Result<Vec<String>> {
@@ -893,21 +945,27 @@ impl ContainerRuntime {
         }
     }
 
-    /// The environment of the image the container `name` runs.
-    fn container_image_env(&self, name: &str) -> Result<Vec<String>> {
+    /// The environment of `image`, which a replacement of the container `name` would be
+    /// created from, or of the image `name` runs when `image` is not present: what a pull
+    /// would bring is unknown until it runs.
+    fn fresh_image_env(&self, name: &str, image: &str) -> Result<Vec<String>> {
+        let present = !image.is_empty() && self.image_exists_locally(image);
         match self.kind {
+            RuntimeKind::Docker | RuntimeKind::Podman if present => {
+                self.inspect_env("image", image)
+            }
             RuntimeKind::Docker | RuntimeKind::Podman => {
                 let image = self.inspect_format("container", "{{.Image}}", name)?;
                 self.inspect_env("image", String::from_utf8_lossy(&image).trim())
             }
             RuntimeKind::AppleContainer => {
                 let container = self.inspect_json(&["inspect", name])?;
-                let image = container
+                let own = container
                     .pointer("/0/configuration/image/reference")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        DockerError::InspectFailed("Apple inspect returned no image".into())
-                    })?;
+                    .and_then(Value::as_str);
+                let image = present.then_some(image).or(own).ok_or_else(|| {
+                    DockerError::InspectFailed("Apple inspect returned no image".into())
+                })?;
                 let image = self.inspect_json(&["image", "inspect", image])?;
                 Self::apple_image_env(&container, &image)
             }

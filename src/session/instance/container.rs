@@ -780,8 +780,10 @@ impl Instance {
                 // Built before its agent shared a credential file, so it
                 // mounts only the store, whose copy the come-up no longer
                 // refreshes; or holding other provider inputs.
-                recreate = container.shared_credential_mounts_match(&config)? == Some(false)
-                    || !container.provider_inputs_match(&config)?;
+                // The provider inputs come first: an unknown one keeps the container whatever
+                // the rest says.
+                recreate = !container.provider_inputs_match(&config)?
+                    || container.shared_credential_mounts_match(&config)? == Some(false);
                 if recreate {
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
@@ -3339,6 +3341,7 @@ mod tests {
              case \"$*\" in\n\
              *agent-tool*) cat '{label}' ;;\n\
              *sandbox-store-generation*) echo 2 ;;\n\
+             *provider-inputs*) echo '[]' ;;\n\
              *State.Running*) echo false ;;\n\
              esac\n\
              exit 0\n\
@@ -3572,6 +3575,7 @@ mod tests {
              case \"$*\" in\n\
              *agent-tool*) ;;\n\
              *sandbox-store-generation*) echo 2 ;;\n\
+             *provider-inputs*) echo '[]' ;;\n\
              *State.Running*) echo false ;;\n\
              esac\n\
              exit 0\n\

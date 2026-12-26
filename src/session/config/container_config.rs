@@ -2946,6 +2946,15 @@ fn provider_input_names(
     names
 }
 
+/// [`provider_input_names`] of every bundled agent.
+pub(crate) fn bundled_provider_inputs() -> BTreeSet<String> {
+    crate::plugin::bundled_agents::definitions()
+        .flat_map(|agent| {
+            provider_input_names(crate::plugin::bundled_agents::providers(agent.name))
+        })
+        .collect()
+}
+
 /// A `volume_ignores` entry containing glob metacharacters is expanded against the
 /// mounted workspace roots at container-create time (#2045); a literal entry is
 /// concatenated onto each mount base unconditionally. This distinguishes the two.

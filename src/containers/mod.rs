@@ -1,6 +1,7 @@
 pub mod container_interface;
 pub mod error;
 mod execution;
+mod fresh_inputs;
 pub mod image_pull;
 pub mod image_update;
 pub(crate) mod launch_stop;
@@ -261,7 +262,8 @@ impl DockerContainer {
     }
 
     pub fn provider_inputs_match(&self, config: &ContainerConfig) -> Result<bool> {
-        self.runtime.provider_inputs_match(&self.name, config)
+        self.runtime
+            .provider_inputs_match(&self.name, &self.image, config)
     }
 
     pub fn mount_fingerprint_matches(&self, config: &ContainerConfig) -> Result<Option<bool>> {
