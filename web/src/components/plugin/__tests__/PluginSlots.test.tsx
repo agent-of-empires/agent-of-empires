@@ -351,6 +351,19 @@ describe("pane actions", () => {
     else expect(focused.dataset.paneAction).toContain('"id":12');
   });
 
+  it("a refresh that removes a row does not give its focused link to a row with the same action", () => {
+    const row = (name: string) => ({
+      kind: "row",
+      label: name,
+      method: "demo.select",
+      href: `https://${name}.example`,
+    });
+    const { rerender } = renderBlocks(row("a"), row("b"));
+    screen.getAllByRole("link")[0]!.focus();
+    rerender(<PluginPaneBody entry={pane({ blocks: [row("b")] })} />);
+    expect(document.activeElement!.getAttribute("tabindex")).toBe("-1");
+  });
+
   it("a refresh keeps a folded section folded when a block above it goes and its title changes", () => {
     const { container, rerender } = renderBlocks(action(12), section("Checks (2)", REFRESH));
     const fold = container.querySelector("details")!;
