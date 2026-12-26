@@ -791,6 +791,14 @@ const MAX_PASTE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const PASTE_IMAGE_DIR: &str = ".aoe-pasted-images";
 
 #[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PasteImageSurface {
+    Agent,
+    PairedHost,
+    PairedContainer,
+}
+
+#[derive(Deserialize)]
 pub struct PasteImageRequest {
     /// Client-declared MIME. Advisory only: the extension and the
     /// accept/reject decision come from magic-byte sniffing, never this field.
@@ -798,6 +806,7 @@ pub struct PasteImageRequest {
     pub mime_type: String,
     /// Standard-base64 image bytes.
     pub data: String,
+    surface: Option<PasteImageSurface>,
 }
 
 fn paste_image_extension(mime: &str) -> &'static str {
@@ -837,24 +846,24 @@ fn write_paste_image(
     Ok((path, file_name))
 }
 
-/// Map the host paste-image file to the path the tmux pane reads. Non-sandboxed
-/// panes share the host filesystem, so the absolute host path is correct. A
-/// sandboxed pane mounts the worktree under a container path (`/workspace/...`);
-/// reuse `compute_volume_paths` so the pasted path matches that mount.
-fn pane_visible_paste_path(project_path: &str, is_sandboxed: bool, file_name: &str) -> String {
-    if is_sandboxed {
-        if let Ok((_, working_dir)) = crate::session::config::container_config::compute_volume_paths(
+fn pane_visible_paste_path(
+    project_path: &str,
+    is_sandboxed: bool,
+    surface: Option<PasteImageSurface>,
+    file_name: &str,
+) -> anyhow::Result<String> {
+    if is_sandboxed && !matches!(surface, Some(PasteImageSurface::PairedHost)) {
+        let (_, working_dir) = crate::session::config::container_config::compute_volume_paths(
             std::path::Path::new(project_path),
             project_path,
-        ) {
-            return format!("{working_dir}/{PASTE_IMAGE_DIR}/{file_name}");
-        }
+        )?;
+        return Ok(format!("{working_dir}/{PASTE_IMAGE_DIR}/{file_name}"));
     }
-    std::path::Path::new(project_path)
+    Ok(std::path::Path::new(project_path)
         .join(PASTE_IMAGE_DIR)
         .join(file_name)
         .to_string_lossy()
-        .to_string()
+        .into_owned())
 }
 
 /// Save a clipboard image pasted into the live terminal and return the path
@@ -958,7 +967,18 @@ pub async fn paste_image(
             let _ = tokio::fs::remove_file(&host_path).await;
         });
 
-    let pane_path = pane_visible_paste_path(&project_path, is_sandboxed, &file_name);
+    let pane_path = match pane_visible_paste_path(
+        &project_path,
+        is_sandboxed,
+        req.surface,
+        &file_name,
+    ) {
+        Ok(path) => path,
+        Err(err) => {
+            tracing::warn!(target: "http.api.sessions", "paste_image: mount resolution failed: {err}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({ "path": pane_path })),
@@ -1183,23 +1203,32 @@ mod paste_image_tests {
     }
 
     #[test]
-    fn pane_path_is_host_path_or_container_mount() {
+    fn pane_path_matches_the_receiving_terminal() {
         let dir = tempdir().unwrap();
         let project = dir.path().to_string_lossy().to_string();
         let dir_name = dir.path().file_name().unwrap().to_string_lossy();
-
-        assert_eq!(
-            pane_visible_paste_path(&project, false, "aoe-paste-x.png"),
-            dir.path()
-                .join(PASTE_IMAGE_DIR)
-                .join("aoe-paste-x.png")
-                .to_string_lossy()
-        );
-        // A non-git worktree mounts under /workspace/<dir-name>; the pasted
-        // path must be the container-visible path, not the host path.
-        assert_eq!(
-            pane_visible_paste_path(&project, true, "aoe-paste-x.png"),
-            format!("/workspace/{dir_name}/{PASTE_IMAGE_DIR}/aoe-paste-x.png")
-        );
+        let (path, name) = write_paste_image(&project, PNG_1PX, "png").unwrap();
+        let host = path.to_str().unwrap();
+        let container = format!("/workspace/{dir_name}/{PASTE_IMAGE_DIR}/{name}");
+        for (sandboxed, surface, expected) in [
+            (false, None, host),
+            (false, Some("agent"), host),
+            (false, Some("paired-host"), host),
+            (true, None, &container),
+            (true, Some("agent"), &container),
+            (true, Some("paired-container"), &container),
+            (true, Some("paired-host"), host),
+        ] {
+            let mut body = serde_json::json!({"data": "aGk="});
+            if let Some(surface) = surface {
+                body["surface"] = surface.into();
+            }
+            let req: PasteImageRequest = serde_json::from_value(body).unwrap();
+            assert_eq!(
+                pane_visible_paste_path(&project, sandboxed, req.surface, &name).unwrap(),
+                expected,
+                "sandboxed={sandboxed}, surface={surface:?}"
+            );
+        }
     }
 }

@@ -370,7 +370,7 @@ test.describe("Live terminal image drop (desktop)", () => {
       return dt;
     });
     for (const type of ["dragenter", "dragover", "drop"]) await scroller(page).dispatchEvent(type, { dataTransfer });
-    await expect.poll(() => uploads).toEqual([{ mime_type: "image/png", data: "iVBORw==" }]);
+    await expect.poll(() => uploads).toEqual([{ mime_type: "image/png", data: "iVBORw==", surface: "agent" }]);
     return handle;
   }
 
