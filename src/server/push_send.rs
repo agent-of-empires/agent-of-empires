@@ -357,6 +357,7 @@ mod tests {
             generation: 0,
             origin: "http://localhost:8080".to_string(),
             client: None,
+            login: None,
         };
 
         let body = encrypt_aes128gcm(&subscription, b"hello").expect("encrypt");

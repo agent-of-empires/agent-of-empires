@@ -185,19 +185,20 @@ async fn messages(
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
     if request.clear {
-        return clear_messages(push, request, seq).await;
+        return clear_messages(state, push, request, seq).await;
     }
     notify_messages(state, push, request, seq).await
 }
 
 /// Build the retraction messages for a clear request: all subscribers, Apple excluded.
 async fn clear_messages(
+    state: &AppState,
     push: &PushState,
     request: &PhonePush,
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
     let session_id = request.session_id.clone().unwrap_or_default();
-    let subs = push.store.snapshot().await;
+    let subs = push.store.live(&state.login_manager).await;
     subs.into_iter()
         .filter(crate::server::push::accepts_silent_push)
         .map(|sub| {
@@ -248,7 +249,7 @@ async fn notify_messages(
         .map_or(request.plugin_id.as_str(), |p| p.manifest.name.as_str());
     let title = request.device_title(name);
     let subs = if session_id.is_empty() {
-        push.store.snapshot().await
+        push.store.live(&state.login_manager).await
     } else {
         crate::server::push::subscriptions_for_session(state, push).await
     };
@@ -379,6 +380,7 @@ mod tests {
             generation: 0,
             origin: "https://aoe.example".into(),
             client: None,
+            login: None,
         }
     }
 

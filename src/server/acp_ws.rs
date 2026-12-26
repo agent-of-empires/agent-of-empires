@@ -1410,7 +1410,7 @@ where
     }
     let path = format!("/sessions/{session_id}/acp");
     // Approval and question alerts bypass active-device targeting.
-    let subs = push.store.snapshot().await;
+    let subs = push.store.live(&state.login_manager).await;
     if subs.is_empty() {
         return;
     }

@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;
 
+use super::login::LoginManager;
 use super::push_send::PUSH_TTL_SECS;
 pub use crate::session::status_change::StatusChange;
 
@@ -286,6 +287,10 @@ pub struct Subscription {
     /// `None` on subscriptions stored before device tracking.
     #[serde(default)]
     pub client: Option<[u8; 32]>,
+    /// SHA-256 of the id of the login that owns this, as the id itself is a secret. `None`
+    /// without passphrase login, or until that device next opens the dashboard.
+    #[serde(default)]
+    pub login: Option<[u8; 32]>,
 }
 
 pub struct SubscriptionStore {
@@ -359,6 +364,36 @@ impl SubscriptionStore {
         self.subs.read().await.values().cloned().collect()
     }
 
+    /// The subscriptions a push may go to, for every sender. Removes those whose login ended;
+    /// one whose login `logins` cannot tell about stays, but is left out.
+    pub async fn live(&self, logins: &LoginManager) -> Vec<Subscription> {
+        let mut ended = Vec::new();
+        let live = {
+            // Locked before asking, so no login newer than the answer is linked meanwhile.
+            let mut guard = self.subs.write().await;
+            let ids = logins.live_id_hashes().await;
+            let is_live = |s: &Subscription| s.login.is_none_or(|login| ids.contains(&login));
+            if logins.knows_every_login() {
+                guard.retain(|endpoint, s| {
+                    let keep = is_live(s);
+                    if !keep {
+                        ended.push(endpoint.clone());
+                    }
+                    keep
+                });
+            }
+            guard.values().filter(|s| is_live(s)).cloned().collect()
+        };
+        if !ended.is_empty() {
+            self.forget_deliveries(&ended);
+            tracing::info!(target: "push", removed = ended.len(), "push subscriptions of ended logins removed");
+            if let Err(error) = self.persist().await {
+                tracing::warn!(target: "push", %error, "push store not saved");
+            }
+        }
+        live
+    }
+
     pub async fn for_owner(&self, owner: &[u8; 32]) -> Vec<Subscription> {
         self.subs
             .read()
@@ -369,19 +404,24 @@ impl SubscriptionStore {
             .collect()
     }
 
-    /// Record the device behind a subscription when the dashboard that owns it
-    /// asks for its status, binding subscriptions stored before device tracking.
+    /// Record the device and login behind a subscription when the dashboard that owns it asks
+    /// for its status: links older subscriptions, and follows a device that signed in again.
     pub async fn bind_client(
         &self,
         endpoint: &str,
         owner: &[u8; 32],
         client: [u8; 32],
+        login: Option<[u8; 32]>,
     ) -> anyhow::Result<bool> {
         let changed = {
             let mut guard = self.subs.write().await;
             match guard.get_mut(endpoint) {
-                Some(s) if &s.owner_token_hash == owner && s.client != Some(client) => {
+                Some(s)
+                    if &s.owner_token_hash == owner
+                        && (s.client, s.login) != (Some(client), login) =>
+                {
                     s.client = Some(client);
+                    s.login = login;
                     true
                 }
                 _ => false,
@@ -645,7 +685,7 @@ pub async fn subscriptions_for_session(
     state: &super::AppState,
     push: &PushState,
 ) -> Vec<Subscription> {
-    let subs = push.store.snapshot().await;
+    let subs = push.store.live(&state.login_manager).await;
     let active = state.active_web_client_within(std::time::Duration::from_secs(30));
     select_subscriptions_for_device(subs, active)
 }
@@ -1300,7 +1340,7 @@ pub async fn fire_clear_push(state: std::sync::Arc<super::AppState>, tag: &str, 
         return;
     }
     // Retractions reach every subscriber, regardless of which device is foregrounded.
-    let subs = push.store.snapshot().await;
+    let subs = push.store.live(&state.login_manager).await;
     if subs.is_empty() {
         return;
     }
@@ -1393,7 +1433,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use std::sync::Arc;
 
-use super::auth::AuthenticatedTokenHash;
+use super::auth::{AuthenticatedBrowserSession, AuthenticatedTokenHash};
 use super::AppState;
 
 /// Body accepted by POST /api/push/subscribe. Mirrors the browser's
@@ -1435,6 +1475,7 @@ pub async fn get_status(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
     device: Option<Extension<super::auth::AuthenticatedDeviceClient>>,
+    login: Option<Extension<AuthenticatedBrowserSession>>,
     axum::extract::Query(query): axum::extract::Query<StatusQuery>,
 ) -> Json<serde_json::Value> {
     let Some(push) = state.push.as_ref() else {
@@ -1447,7 +1488,11 @@ pub async fn get_status(
         owner.filter(|_| !state.read_only),
         client,
     ) {
-        let _ = push.store.bind_client(endpoint, &owner, client).await;
+        let login = login.map(|Extension(login)| sha256_token(&login.0));
+        let _ = push
+            .store
+            .bind_client(endpoint, &owner, client, login)
+            .await;
     }
     let mut body = serde_json::json!({
         "enabled": state.push_enabled,
@@ -1498,6 +1543,7 @@ pub async fn subscribe(
     peer: super::peer::ConnectionPeer,
     auth: Option<Extension<AuthenticatedTokenHash>>,
     device: Option<Extension<super::auth::AuthenticatedDeviceClient>>,
+    login: Option<Extension<AuthenticatedBrowserSession>>,
     headers: HeaderMap,
     body: Result<Json<SubscribeBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<StatusCode, axum::response::Response> {
@@ -1564,6 +1610,7 @@ pub async fn subscribe(
         generation: 0,
         origin,
         client: Some(client),
+        login: login.map(|Extension(login)| sha256_token(&login.0)),
     };
     push.store
         .upsert(sub)
@@ -1845,6 +1892,7 @@ mod tests {
             generation: 0,
             origin: "http://localhost:8080".into(),
             client: None,
+            login: None,
         };
         store.upsert(sub.clone()).await.unwrap();
         store.upsert(sub.clone()).await.unwrap();
@@ -1870,6 +1918,7 @@ mod tests {
             generation: 0,
             origin: "https://aoe.example".into(),
             client,
+            login: None,
         };
         let all = || {
             vec![
@@ -1938,6 +1987,7 @@ mod tests {
                 generation: 0,
                 origin: String::new(),
                 client: None,
+                login: None,
             };
             assert_eq!(accepts_silent_push(&sub), silent_ok, "{endpoint}");
         }
@@ -1982,6 +2032,7 @@ mod tests {
             generation: 0,
             origin: "http://localhost:8080".into(),
             client: None,
+            login: None,
         };
         store.upsert(mk([1u8; 32], "https://x/1")).await.unwrap();
         store.upsert(mk([2u8; 32], "https://x/2")).await.unwrap();
@@ -2023,6 +2074,7 @@ mod tests {
             generation: 0,
             origin: "http://localhost:8080".into(),
             client: None,
+            login: None,
         };
         for (endpoint, owner) in [
             ("https://p/unsub", 1),
@@ -2066,6 +2118,7 @@ mod tests {
             generation: 0,
             origin: "http://localhost:8080".into(),
             client: None,
+            login: None,
         };
         store.upsert(sub).await.unwrap();
 
@@ -2098,6 +2151,7 @@ mod tests {
             generation: 0,
             origin: "http://localhost:42041".into(),
             client: None,
+            login: None,
         };
         assert_eq!(
             build_push_url(&sub, "/session/abc").as_deref(),
@@ -2117,6 +2171,7 @@ mod tests {
             generation: 0,
             origin: "https://aoe.example.com/".into(),
             client: None,
+            login: None,
         };
         assert_eq!(
             build_push_url(&sub, "/").as_deref(),
@@ -2136,6 +2191,7 @@ mod tests {
             generation: 0,
             origin: String::new(),
             client: None,
+            login: None,
         };
         assert_eq!(build_push_url(&sub, "/session/abc"), None);
     }
@@ -2385,6 +2441,7 @@ mod tests {
             super::super::peer::ConnectionPeer::Tcp("127.0.0.1:9".parse().unwrap()),
             Some(Extension(AuthenticatedTokenHash([1; 32]))),
             None,
+            None,
             HeaderMap::new(),
             Ok(Json(body)),
         )
@@ -2434,6 +2491,102 @@ mod tests {
         assert!(push.store.get(endpoint).await.is_some());
     }
 
+    fn sub_of_login(endpoint: &str, id: Option<&str>) -> Subscription {
+        Subscription {
+            endpoint: endpoint.into(),
+            p256dh: "pk".into(),
+            auth: "auth".into(),
+            owner_token_hash: [1; 32],
+            user_agent: "UA".into(),
+            created_at: Timestamp::now(),
+            generation: 0,
+            origin: "https://aoe.example".into(),
+            client: None,
+            login: id.map(sha256_token),
+        }
+    }
+
+    async fn live_endpoints(store: &SubscriptionStore, logins: &LoginManager) -> Vec<String> {
+        let live = store.live(logins).await.into_iter();
+        let mut endpoints: Vec<_> = live.map(|s| s.endpoint).collect();
+        endpoints.sort();
+        endpoints
+    }
+
+    /// Also a login that ended while the Daemon was off, and never one without a login.
+    #[tokio::test]
+    async fn a_subscription_ends_with_its_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("push.subscriptions.json");
+        let store = SubscriptionStore::load_or_empty(path.clone());
+        let logins = LoginManager::new(Some("example"));
+        let phone = logins.create_session(&[1; 32], "", "").await;
+        let desktop = logins.create_session(&[2; 32], "", "").await;
+        for (endpoint, login) in [
+            ("https://p/desktop", Some(desktop.as_str())),
+            ("https://p/phone", Some(phone.as_str())),
+            ("https://p/token", None),
+        ] {
+            store.upsert(sub_of_login(endpoint, login)).await.unwrap();
+        }
+        assert_eq!(live_endpoints(&store, &logins).await.len(), 3);
+
+        logins.revoke_session(&phone).await;
+        let left = ["https://p/desktop", "https://p/token"];
+        assert_eq!(live_endpoints(&store, &logins).await, left);
+
+        let reloaded = SubscriptionStore::load_or_empty(path.clone());
+        assert_eq!(reloaded.snapshot().await.len(), 2);
+        // A restart with `auth.persist_sessions = false`.
+        let restarted = LoginManager::new(Some("example"));
+        assert_eq!(live_endpoints(&reloaded, &restarted).await, left[1..]);
+        let reloaded = SubscriptionStore::load_or_empty(path);
+        assert_eq!(reloaded.snapshot().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_login_store_mutes_a_subscription_but_keeps_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SubscriptionStore::load_or_empty(tmp.path().join("push.subscriptions.json"));
+        let sub = sub_of_login("https://p/phone", Some("login"));
+        store.upsert(sub).await.unwrap();
+        std::fs::write(tmp.path().join("login_sessions.toml"), "not a store").unwrap();
+        let logins = LoginManager::with_persistence(Some("example"), tmp.path());
+        assert!(live_endpoints(&store, &logins).await.is_empty());
+        assert_eq!(store.snapshot().await.len(), 1);
+    }
+
+    /// Links a subscription stored without a login, too.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_subscription_follows_its_device_to_a_new_login() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = push_test_state(tmp.path());
+        let store = &state.push.as_ref().unwrap().store;
+        let endpoint = "https://p/phone";
+        for before in [None, Some("ended login")] {
+            store.upsert(sub_of_login(endpoint, before)).await.unwrap();
+            let id = state.login_manager.create_session(&[1; 32], "", "").await;
+            let _ = get_status(
+                State(state.clone()),
+                Some(Extension(AuthenticatedTokenHash([1; 32]))),
+                Some(Extension(super::super::auth::AuthenticatedDeviceClient(
+                    [9; 32],
+                ))),
+                Some(Extension(AuthenticatedBrowserSession(id.clone()))),
+                axum::extract::Query(StatusQuery {
+                    endpoint: Some(endpoint.into()),
+                }),
+            )
+            .await;
+            let logins = &state.login_manager;
+            assert_eq!(live_endpoints(store, logins).await, [endpoint]);
+            logins.revoke_session(&id).await;
+            assert!(live_endpoints(store, logins).await.is_empty());
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn vapid_key_and_subscription_store_are_written_owner_only() {
@@ -2458,6 +2611,7 @@ mod tests {
             generation: 0,
             origin: "http://localhost:8080".into(),
             client: None,
+            login: None,
         };
         store.upsert(sub).await.unwrap();
         for path in [vapid, subs] {

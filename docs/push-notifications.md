@@ -38,7 +38,7 @@ On a phone or tablet, the dashboard shows these steps in a **Get notifications o
 
 ## How it works
 
-Standard Web Push over VAPID: the server holds a long-lived keypair, each browser registers a subscription with its push service, and payloads are encrypted end to end, so the relay cannot read session titles or URLs. Subscriptions are bound to your bearer token and dropped when it rotates past its grace period.
+Standard Web Push over VAPID: the server holds a long-lived keypair, each browser registers a subscription with its push service, and payloads are encrypted end to end, so the relay cannot read session titles or URLs. Subscriptions are bound to your bearer token and dropped when it rotates past its grace period. With passphrase login, a device's notifications also end with its login, which includes a Daemon restart with `auth.persist_sessions = false`, and come back when it signs in again.
 
 Operators can disable push server-wide with `web.notifications_enabled = false` (TUI Settings, Notifications, or the config file). `/api/push/*` then returns 404, nothing is delivered, and clients show a *disabled by the server* state. Existing subscriptions persist, and re-enabling resumes delivery after a server restart.
 

@@ -1,6 +1,6 @@
 //! Passphrase-based login as a second authentication factor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -130,6 +130,8 @@ pub struct LoginManager {
     /// Path to the on-disk session store, when persistence is enabled and an app dir is
     /// available.
     sessions_path: Option<PathBuf>,
+    /// The session store could not be read, so what it held is unknown.
+    store_unread: bool,
 }
 
 /// Argon2 hash of a passphrase with a fresh random salt.
@@ -159,6 +161,7 @@ impl LoginManager {
             sessions: RwLock::new(HashMap::new()),
             page_tickets: RwLock::new(HashMap::new()),
             sessions_path: None,
+            store_unread: false,
         }
     }
 
@@ -169,15 +172,15 @@ impl LoginManager {
         let passphrase_hash = passphrase.map(hash_passphrase);
         let sessions_path = app_dir.join(SESSIONS_FILE);
 
-        let sessions = match load_sessions(&sessions_path, passphrase) {
-            Ok(map) => map,
+        let (sessions, store_unread) = match load_sessions(&sessions_path, passphrase) {
+            Ok(map) => (map, false),
             Err(e) => {
                 tracing::warn!(
                     target: "auth.passphrase",
                     error = %e,
                     "could not load persisted login sessions; starting empty"
                 );
-                HashMap::new()
+                (HashMap::new(), true)
             }
         };
 
@@ -191,6 +194,7 @@ impl LoginManager {
             sessions: RwLock::new(sessions),
             page_tickets: RwLock::new(HashMap::new()),
             sessions_path: Some(sessions_path),
+            store_unread,
         }
     }
 
@@ -359,6 +363,19 @@ impl LoginManager {
             .await
             .get(session_id)
             .is_some_and(|s| Instant::now() < s.expires_at)
+    }
+
+    /// SHA-256 of the id of every unexpired session, for stores that must not hold the id.
+    pub(super) async fn live_id_hashes(&self) -> HashSet<[u8; 32]> {
+        let now = Instant::now();
+        let sessions = self.sessions.read().await;
+        let live = sessions.iter().filter(|(_, s)| now < s.expires_at);
+        live.map(|(id, _)| super::push::sha256_token(id)).collect()
+    }
+
+    /// Whether a session missing here has ended for certain.
+    pub(super) fn knows_every_login(&self) -> bool {
+        !self.store_unread
     }
 
     /// Cancelled with `shutdown` and when `session_id` ends, so at once if it already has.
@@ -1326,7 +1343,7 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
     if !state.push_enabled {
         return;
     }
-    let subs = push.store.snapshot().await;
+    let subs = push.store.live(&state.login_manager).await;
     if subs.is_empty() {
         return;
     }

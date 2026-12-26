@@ -2784,6 +2784,7 @@ mod tests {
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
                 client: None,
+                login: None,
             })
             .await
             .unwrap();
