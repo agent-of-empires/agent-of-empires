@@ -64,6 +64,7 @@ pub(crate) struct NativeSessionStore {
     runtime: tokio::runtime::Handle,
     status_id: Option<String>,
     launch_identity: Option<(String, String, u64, Option<String>)>,
+    launch_conversation: Option<super::acp_events::ReadConversation>,
     /// Refused only by a load failure naming this profile, not by a broken neighbour.
     own_profile_only: bool,
 }
@@ -83,6 +84,7 @@ impl NativeSessionStore {
         let title = expected.title.clone();
         let generation = expected.lifecycle_generation;
         let provider = expected.agent_provider.clone();
+        let conversation = super::acp_events::ReadConversation::of(expected);
         tokio::task::spawn_blocking(move || {
             let mut store = Self::open(state, &profile, Some(id.clone()))?;
             let row = store
@@ -101,6 +103,7 @@ impl NativeSessionStore {
                 crate::session::LifecycleReservationError::Superseded
             );
             store.launch_identity = Some((id, title, generation, provider));
+            store.launch_conversation = Some(conversation);
             Ok((Arc::new(store), exclusion))
         })
         .await?
@@ -217,6 +220,7 @@ impl NativeSessionStore {
             runtime: tokio::runtime::Handle::current(),
             status_id,
             launch_identity: None,
+            launch_conversation: None,
             own_profile_only: false,
         }
     }
@@ -750,6 +754,14 @@ impl SessionStore for NativeSessionStore {
                 Err(error.context(NativeStoreUnavailable))
             }
         }
+    }
+
+    fn ensure_conversation_current(&self) -> Result<()> {
+        let (Some((id, ..)), Some(read)) = (&self.launch_identity, &self.launch_conversation)
+        else {
+            return Ok(());
+        };
+        super::acp_events::ensure_conversation_current(&self.state, id, read)
     }
 
     fn check_available(&self) -> Result<()> {

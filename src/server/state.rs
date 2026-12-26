@@ -374,6 +374,8 @@ pub struct AppState {
     /// clients can filter by session. Empty when no clients are
     /// connected; senders never need to check before emitting.
     pub acp_events_tx: broadcast::Sender<AcpBroadcastFrame>,
+    /// How many frames `acp_events_tx` holds for a receiver that is behind.
+    pub(crate) acp_events_capacity: usize,
     /// Disk-backed acp event log. The single source of truth for
     /// replay: `ChannelSink::publish` writes here on every event, the
     /// WS-on-connect drain reads from here, the `/acp/replay` REST

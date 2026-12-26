@@ -4188,4 +4188,50 @@ mod tests {
             assert_eq!(disk[0].acp_session_id, None, "{restart}");
         }
     }
+
+    /// A clear the row does not reflect yet, logged while a launch prepares, keeps that launch
+    /// from resuming the conversation its admission read; the next one starts fresh.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_clear_logged_while_a_launch_prepares_refuses_that_launch() {
+        use crate::server::{acp_events::retry_test_gate::RevertGate, test_support as support};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let (launcher, launched) =
+            support::capturing_launcher(|config| config.stored_acp_session_id.clone());
+        let mut row = crate::session::Instance::new("cleared", project.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("old".into());
+        let id = row.id.clone();
+        let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+        support::seed_native_rows_for_test(&state).await;
+        let launch = || {
+            let req = SpawnAcpRequest {
+                agent: None,
+                model: None,
+                additional_dirs: Vec::new(),
+                provider_env: Vec::new(),
+            };
+            let (state, id) = (state.clone(), id.clone());
+            async move {
+                let response = spawn_acp(State(state), Path(id), Ok(Json(req))).await;
+                response.into_response().status()
+            }
+        };
+
+        let (gate, preparing) = RevertGate::arm(&format!("{id}#prepare"));
+        let refused = tokio::spawn(launch());
+        preparing.await.unwrap();
+        let cleared = crate::acp::Event::SessionCleared;
+        state.acp_event_store.record(&id, 1, &cleared).unwrap();
+        state.instances.write().await[0].acp_log_matched = None;
+        gate.release();
+        assert_eq!(refused.await.unwrap(), StatusCode::CONFLICT);
+        assert!(launched.lock().unwrap().is_empty());
+
+        launch().await;
+        let launched = launched.lock().unwrap();
+        assert!(!launched.is_empty() && launched.iter().all(Option::is_none));
+    }
 }

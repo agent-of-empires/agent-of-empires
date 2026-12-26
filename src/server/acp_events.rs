@@ -434,7 +434,7 @@ async fn session_still_answerable(state: &AppState, session_id: &str) -> bool {
 async fn recover_after_lag(state: &Arc<AppState>, skipped: u64) {
     // Any identity change may be among the skipped frames. Before the first await, so a launch
     // of any row reads the event log however long the recovery of another one takes.
-    state.unstored_session_changes.note_lag();
+    state.unstored_session_changes.note_lag(skipped);
     tracing::warn!(
         target: "acp.event_listener",
         skipped,
@@ -479,7 +479,11 @@ async fn recover_after_lag(state: &Arc<AppState>, skipped: u64) {
 pub(super) fn acp_event_listener(
     state: Arc<AppState>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let sent = state.acp_events_tx.subscribe();
     let rx = state.acp_events_tx.subscribe();
+    state
+        .unstored_session_changes
+        .watch(sent, state.acp_events_capacity);
     listen_to_acp_events(state, rx)
 }
 
@@ -494,7 +498,10 @@ async fn listen_to_acp_events(
             frame = rx.recv() => frame,
         };
         let frame = match received {
-            Ok(f) => f,
+            Ok(f) => {
+                state.unstored_session_changes.note_received();
+                f
+            }
             // Unread is edge-triggered; replay missed durable turn ends.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                 recover_after_lag(&state, skipped).await;
@@ -1178,8 +1185,21 @@ pub(crate) struct UnstoredSessionChanges {
     unreadable: std::sync::atomic::AtomicBool,
     /// The unreadable journal could not be moved aside, so it is never overwritten.
     unreadable_in_place: bool,
-    /// Counts listener lags; a row matched to the event log before the last one is stale.
-    lags: std::sync::atomic::AtomicU64,
+    feed: std::sync::Mutex<ListenerFeed>,
+}
+
+/// How far the event listener is behind the broadcast channel.
+#[derive(Default)]
+struct ListenerFeed {
+    /// Subscribed with the listener and never read, so its length counts every frame sent since,
+    /// and how many the channel holds.
+    sent: Option<(
+        tokio::sync::broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
+        usize,
+    )>,
+    /// Frames the listener took or was told it skipped.
+    received: u64,
+    skipped: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1289,7 +1309,7 @@ impl UnstoredSessionChanges {
             journal: std::sync::Mutex::new(journal),
             unreadable: unreadable.into(),
             unreadable_in_place: in_place,
-            lags: Default::default(),
+            feed: Default::default(),
         }
     }
 
@@ -1344,17 +1364,43 @@ impl UnstoredSessionChanges {
         }
     }
 
-    fn lags(&self) -> u64 {
-        self.lags.load(std::sync::atomic::Ordering::SeqCst)
+    fn feed(&self) -> std::sync::MutexGuard<'_, ListenerFeed> {
+        self.feed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn note_lag(&self) {
-        self.lags.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    fn watch(
+        &self,
+        sent: tokio::sync::broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
+        capacity: usize,
+    ) {
+        let mut feed = self.feed();
+        feed.sent = Some((sent, capacity));
+        feed.received = 0;
+    }
+
+    fn note_received(&self) {
+        self.feed().received += 1;
+    }
+
+    fn note_lag(&self, skipped: u64) {
+        let mut feed = self.feed();
+        feed.received += skipped;
+        feed.skipped += skipped;
+    }
+
+    /// Frames lost to the listener, those it has not been told about yet included; a row matched
+    /// to the event log at another count is stale.
+    fn lost(&self) -> u64 {
+        let feed = self.feed();
+        let overwritten = feed.sent.as_ref().map_or(0, |(sent, capacity)| {
+            (sent.len() as u64).saturating_sub(feed.received + *capacity as u64)
+        });
+        feed.skipped + overwritten
     }
 
     /// Whether the Daemon must still match `row` to the event log.
     pub(crate) fn owes_log_match(&self, row: &Instance) -> bool {
-        row.is_structured() && row.acp_log_matched != Some(self.lags())
+        row.is_structured() && row.acp_log_matched != Some(self.lost())
     }
 
     /// Whether `row` may not resume yet: an unreadable journal may hold a clear for it.
@@ -1380,7 +1426,7 @@ async fn keep_logged_changes(state: &Arc<AppState>, id: &str) -> anyhow::Result<
     let owner = state.clone();
     tokio::task::spawn_blocking(move || {
         // Before the read, so a lag during it leaves the row stale.
-        let lags = owner.unstored_session_changes.lags();
+        let lost = owner.unstored_session_changes.lost();
         keep_logged_changes_of(&owner, &row)?;
         let mut rows = owner.instances.blocking_write();
         // A reload may have replaced the row since; that one is still unmatched.
@@ -1388,7 +1434,7 @@ async fn keep_logged_changes(state: &Arc<AppState>, id: &str) -> anyhow::Result<
             .iter_mut()
             .find(|current| current.id == row.id && current.acp_change_seq == row.acp_change_seq)
         {
-            current.acp_log_matched = Some(lags);
+            current.acp_log_matched = Some(lost);
         }
         Ok(())
     })
@@ -1546,6 +1592,67 @@ async fn held_back(state: &AppState, id: &str) -> bool {
         .await
         .iter()
         .any(|row| row.id == id && (unstored.owes_log_match(row) || unstored.holds_back(row)))
+}
+
+/// Whether the row of `id` reflects every identity change there is. Only the answer after the
+/// last await counts, as a lag can be noted during any of them.
+pub(crate) async fn session_changes_settled(state: &AppState, id: &str) -> bool {
+    !held_back(state, id).await
+        && !state
+            .unstored_session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
+}
+
+/// The conversation a launch read from its row, and the identity change the row had recorded.
+pub(crate) struct ReadConversation {
+    acp_session_id: Option<String>,
+    fork_pending: Option<String>,
+    change_seq: Option<u64>,
+}
+
+impl ReadConversation {
+    pub(crate) fn of(row: &Instance) -> Self {
+        Self {
+            acp_session_id: row.acp_session_id.clone(),
+            fork_pending: row.fork_pending.clone(),
+            change_seq: row.acp_change_seq,
+        }
+    }
+}
+
+/// Refuse to act on the conversation `read` from the row of `id` once a change ended it. A launch
+/// prepares for minutes after its admission, so this runs where the conversation is used. It
+/// reads the event log only for a row that is not matched.
+pub(crate) fn ensure_conversation_current(
+    state: &AppState,
+    id: &str,
+    read: &ReadConversation,
+) -> anyhow::Result<()> {
+    let row = state
+        .instances
+        .blocking_read()
+        .iter()
+        .find(|row| row.id == id)
+        .cloned()
+        .ok_or(crate::session::SessionGone)?;
+    let unstored = &state.unstored_session_changes;
+    let kept = unstored
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(id);
+    // A dropped assignment is recorded on the row without changing its conversation.
+    let mut current = !kept
+        && (row.acp_change_seq == read.change_seq
+            || (row.acp_session_id == read.acp_session_id
+                && row.fork_pending == read.fork_pending));
+    let recorded = row.acp_change_seq;
+    if let Some(saved) = recorded.filter(|_| current && unstored.owes_log_match(&row)) {
+        current = owed_changes(&state.acp_event_store, &row, saved)?.is_empty();
+    }
+    anyhow::ensure!(current, SessionChangesUnsaved);
+    Ok(())
 }
 
 pub(crate) struct UnstoredSessionChange {
@@ -1752,31 +1859,25 @@ pub(crate) async fn flush_unstored_session_changes(state: &Arc<AppState>, id: &s
     if held_back(state, id).await {
         return false;
     }
-    let (profile, generation) = match state
+    // A queued assignment left alone is retried by its own write.
+    let kept = state
         .unstored_session_changes
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(id)
-    {
-        None => return true,
-        // Only a queued assignment is left; its own write retries it.
-        Some(kept) if kept.changes.is_empty() => return false,
-        Some(kept) => (kept.profile.clone(), kept.generation),
-    };
-    #[cfg(test)]
-    let _kept = pause_kept_change_for_test(id).await;
-    let (owner, wanted) = (state.clone(), id.to_owned());
-    matches!(
-        tokio::task::spawn_blocking(move || {
+        .filter(|kept| !kept.changes.is_empty())
+        .map(|kept| (kept.profile.clone(), kept.generation));
+    if let Some((profile, generation)) = kept {
+        #[cfg(test)]
+        let _kept = pause_kept_change_for_test(id).await;
+        let (owner, wanted) = (state.clone(), id.to_owned());
+        // A refused write stays kept.
+        let _ = tokio::task::spawn_blocking(move || {
             persist_or_keep(&owner, profile, &wanted, generation, None, None)
         })
-        .await,
-        Ok(Ok(()))
-    ) && !state
-        .unstored_session_changes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(id)
+        .await;
+    }
+    session_changes_settled(state, id).await
 }
 
 /// Retry every kept change whose row still holds the same launch; drop the others. A row not yet
@@ -1898,11 +1999,22 @@ pub(crate) struct SessionChangesUnsaved;
 /// Land the changes kept for `id`, then the assignment queued behind them; true once nothing
 /// is left. The caller holds the profile namespace read guard and the session's instance lock.
 pub(crate) async fn drain_unstored_session_changes(state: &Arc<AppState>, id: &str) -> bool {
+    drain_kept_and_logged(state, id).await;
+    // A lag noted meanwhile, or the assignment just saved, leaves the row to match once more.
+    if held_back(state, id).await {
+        drain_kept_and_logged(state, id).await;
+    }
+    session_changes_settled(state, id).await
+}
+
+async fn drain_kept_and_logged(state: &Arc<AppState>, id: &str) {
     let flushed = flush_unstored_session_changes(state, id).await;
+    #[cfg(test)]
+    let _flushed = pause_kept_change_for_test(&format!("{id}#flushed")).await;
     // After the flush, so a cancelled caller still leaves its write running.
     store_unstored_session_changes(state).await;
     if !flushed && held_back(state, id).await {
-        return false;
+        return;
     }
     // Read, not removed: the entry stays until its write lands, so a cancelled caller loses nothing.
     let queued = state
@@ -1923,11 +2035,6 @@ pub(crate) async fn drain_unstored_session_changes(state: &Arc<AppState>, id: &s
             persist_last_idle_at(state.file_watch.clone(), id.to_owned(), profile, at).await;
         }
     }
-    !state
-        .unstored_session_changes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(id)
 }
 
 /// Changes still kept for a row, for a Stop, Archive or Trash commit that advances their
@@ -5758,6 +5865,65 @@ mod tests {
         assert_eq!(state.instances.read().await[1].acp_session_id, None);
         drop(held);
         recovery.await.unwrap();
+    }
+
+    /// A lag noted after an admission's flush succeeded, while it waits for the journal write,
+    /// still lands the clear among the skipped frames.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_lag_during_an_admission_after_its_flush_lands_the_skipped_clear() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("cleared", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("old".into());
+        let id = row.id.clone();
+        let state = test_support::build_native_test_app_state(vec![row]).await;
+        let gate = kept_change_gate_for_test(&format!("{id}#flushed"));
+        let (owner, wanted) = (state.clone(), id.clone());
+        let launch = tokio::spawn(async move {
+            crate::server::acp_sandbox::LaunchExclusion::acquire(owner, &wanted, false).await
+        });
+        gate.arrived.await.unwrap();
+        let cleared = crate::acp::Event::SessionCleared;
+        state.acp_event_store.record(&id, 1, &cleared).unwrap();
+        recover_after_lag(&state, 1).await;
+        gate.release.send(()).unwrap();
+        assert!(launch.await.unwrap().is_ok());
+        assert_eq!(state.instances.read().await[0].acp_session_id, None);
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id, None);
+    }
+
+    /// A launch reads the clear the channel dropped before the busy listener learns of it, and a
+    /// listener that is only behind makes no launch read the log.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_launch_before_the_listener_learns_of_its_lag_reads_the_log() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("cleared", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("old".into());
+        let id = row.id.clone();
+        let state = test_support::build_native_test_app_state(vec![row]).await;
+        let gate = pause_assignment_listener_for_test("busy", 1);
+        let listener = tokio::spawn(acp_event_listener(state.clone()));
+        let send = |frame| state.acp_events_tx.send(frame).unwrap();
+        send(assigned("busy", 1, "other", 1));
+        gate.arrived.await.unwrap();
+
+        let cleared = crate::acp::Event::SessionCleared;
+        state.acp_event_store.record(&id, 1, &cleared).unwrap();
+        for seq in 0..state.acp_events_capacity as u64 {
+            send(assigned("busy", 2 + seq, "other", 1));
+        }
+        let unstored = &state.unstored_session_changes;
+        assert!(!unstored.owes_log_match(&state.instances.read().await[0]));
+        send(assigned("busy", 100, "other", 1));
+        let launch =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
+        assert!(launch.await.is_ok());
+        assert_eq!(state.instances.read().await[0].acp_session_id, None);
+        listener.abort();
     }
 
     /// A clear among the frames a lagged listener skipped lands from the event log.

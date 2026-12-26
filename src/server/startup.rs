@@ -1260,6 +1260,7 @@ pub(crate) async fn start_server(
         status_tx,
         lifecycle: crate::server::lifecycle_feed::LifecycleFeed::new(),
         acp_events_tx: acp_events_tx.clone(),
+        acp_events_capacity: ACP_CHANNEL_CAPACITY,
         acp_event_store: acp_event_store.clone(),
         acp_control_cache: acp_control_cache.clone(),
         acp_supervisor: acp_supervisor.clone(),

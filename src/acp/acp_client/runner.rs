@@ -635,6 +635,9 @@ pub(super) async fn spawn_runner_detached(
                 "launch cancelled before physical spawn".into(),
             ));
         }
+        if let Some(lease) = &lease {
+            lease.ensure_conversation_current()?;
+        }
         if let Some(scopes) = birth.as_mut() {
             if !scopes.contains(&scope) {
                 scopes.push(scope);
@@ -675,7 +678,12 @@ pub(super) async fn spawn_runner_detached(
         Ok(pid)
     })
     .await
-    .map_err(|error| AcpError::Spawn(error.to_string()))?;
+    .map_err(|error| match error {
+        crate::acp::supervisor::SupervisorError::Acp(AcpError::ConversationChanged) => {
+            AcpError::ConversationChanged
+        }
+        error => AcpError::Spawn(error.to_string()),
+    })?;
     Ok((pid, native_store, exited_rx))
 }
 

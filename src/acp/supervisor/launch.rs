@@ -288,6 +288,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
         }
         lease.set_admission(req.launch_admission.clone());
+        if req.stored_acp_session_id.is_some() || req.fork_from.is_some() {
+            lease.set_resumes_stored_conversation();
+        }
         match await_resume_to_completion(
             reservation.cancellation(),
             admit_durable_launch(req.launch_admission.as_ref(), &req.session_id),
@@ -364,13 +367,23 @@ impl<S: BroadcastSink> Supervisor<S> {
             "spawning structured view worker"
         );
         // The hooks above may re-enter aoe, so the lifecycle lock is taken only for each check.
+        // The conversation is checked before the log is cleared and again at the runner's birth.
+        let resumed = lease.clone();
         match await_resume_to_completion(
             reservation.cancellation(),
-            admit_durable_launch(req.launch_admission.as_ref(), &req.session_id),
+            with_durable_launch(
+                req.launch_admission.clone(),
+                req.session_id.clone(),
+                move || resumed.ensure_conversation_current(),
+            ),
         )
         .await
         {
             Ok(Ok(())) => {}
+            Ok(Err(SupervisorError::Acp(AcpError::ConversationChanged))) => {
+                drop(warmup_guard);
+                return Err(self.cancelled_spawn(&lease).await);
+            }
             Ok(Err(error)) => return Err(error),
             Err(()) => {
                 drop(warmup_guard);
@@ -549,7 +562,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let cancelled = lock_recover(&self.lifecycle)
                     .cancel_requested(&lease)
                     .is_some();
-                if cancelled {
+                if cancelled || matches!(err, AcpError::ConversationChanged) {
                     drop(warmup_guard);
                     return Err(self.cancelled_spawn(&lease).await);
                 }

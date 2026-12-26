@@ -1492,6 +1492,10 @@ pub trait SessionStore: Send + Sync {
         self.check_available()?;
         super::config::repo_config::resolve_sandbox_config_with_repo(base, project)
     }
+    /// Refuse a launch whose conversation changed since this store was opened for it.
+    fn ensure_conversation_current(&self) -> Result<()> {
+        Ok(())
+    }
     /// Runs synchronously, at most once and exactly once on success.
     /// Mutation errors must prevent the write.
     fn commit(&self, mutation: &mut SessionMutation<'_>) -> Result<()>;

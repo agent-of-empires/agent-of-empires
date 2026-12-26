@@ -51,6 +51,9 @@ pub enum AcpError {
     /// An fs root no longer opens the directory the sandbox container was created against.
     #[error("fs root {path} is not the directory this session's container was created against; recreate it from the web dashboard (More > Recreate container)")]
     FsRootIdentityMismatch { path: PathBuf },
+    /// Nothing started: the conversation to resume or fork was cleared or replaced meanwhile.
+    #[error("the session's conversation changed while it was starting")]
+    ConversationChanged,
     #[error("transport error: {0}")]
     Transport(String),
     #[error("runner attach handshake timed out")]

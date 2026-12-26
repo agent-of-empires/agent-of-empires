@@ -264,7 +264,8 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
     let event_store = event_store.unwrap_or_else(|| {
         Arc::new(crate::acp::event_store::EventStore::temporary_for_test(100).expect("event store"))
     });
-    let acp_events_tx = broadcast::channel::<AcpBroadcastFrame>(8).0;
+    let acp_events_capacity = 8;
+    let acp_events_tx = broadcast::channel::<AcpBroadcastFrame>(acp_events_capacity).0;
     let acp_control_cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
     let sink = std::sync::Arc::new(crate::acp::supervisor::ChannelSink::new(
         acp_events_tx.clone(),
@@ -374,6 +375,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         status_tx: broadcast::channel(STATUS_CHANNEL_CAPACITY).0,
         lifecycle: crate::server::lifecycle_feed::LifecycleFeed::new(),
         acp_events_tx,
+        acp_events_capacity,
         acp_event_store: event_store,
         acp_control_cache,
         acp_supervisor: supervisor,

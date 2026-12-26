@@ -204,7 +204,11 @@ async fn pending_fork_roster(
         return Err(());
     }
     let (profile, wanted) = (profile.to_owned(), id.to_owned());
-    match tokio::task::spawn_blocking(move || stored_fork_row(&profile, &wanted)).await {
+    let stored = tokio::task::spawn_blocking(move || stored_fork_row(&profile, &wanted)).await;
+    if !crate::server::acp_events::session_changes_settled(state, id).await {
+        return Err(());
+    }
+    match stored {
         Ok(Ok(row)) => Ok(row.and_then(|row| {
             let from = row.fork_pending?;
             if row.fork_children.is_none() {

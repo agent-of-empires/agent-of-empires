@@ -1227,6 +1227,11 @@ fn reserve_handoff_in(
         .store()
         .storage()
         .acquire_instance_lifecycle_lock(&expected.id)?;
+    crate::server::acp_events::ensure_conversation_current(
+        &state,
+        &expected.id,
+        &crate::server::acp_events::ReadConversation::of(expected),
+    )?;
     let (target, may_fence_unborn) = state.acp_supervisor.capture_handoff_retirement(
         &expected.id,
         &profile,
@@ -1845,6 +1850,9 @@ async fn terminal_handoff_request(
         let owner = match reserved {
             Ok(Ok(owner)) => owner,
             Ok(Err(error)) if error.is::<HandoffReserved>() => return handoff_unavailable(&error),
+            Ok(Err(error)) if error.is::<crate::server::acp_events::SessionChangesUnsaved>() => {
+                return session_changes_unsaved_response()
+            }
             Ok(Err(error)) if error.is::<crate::session::UnreceiptedTerminalPane>() => {
                 return (StatusCode::CONFLICT, error.to_string()).into_response()
             }

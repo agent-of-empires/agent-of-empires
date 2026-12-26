@@ -197,6 +197,9 @@ struct Construction {
     unsettled_admissions: std::sync::atomic::AtomicU64,
     /// A rate limit rejecting this launch belongs to its caller, which reads it from the error.
     defers_rate_limit_rejection: std::sync::atomic::AtomicBool,
+    /// This launch resumes or forks the conversation its admission read from the row. A crash
+    /// respawn does not: it follows the worker's own conversation.
+    resumes_stored_conversation: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Construction {
@@ -225,6 +228,7 @@ impl Default for Construction {
             admissions: std::sync::atomic::AtomicU64::new(0),
             unsettled_admissions: std::sync::atomic::AtomicU64::new(0),
             defers_rate_limit_rejection: std::sync::atomic::AtomicBool::new(false),
+            resumes_stored_conversation: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -734,6 +738,34 @@ impl Lease {
         self.construction
             .defers_rate_limit_rejection
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_resumes_stored_conversation(&self) {
+        self.construction
+            .resumes_stored_conversation
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Refuse a launch whose stored conversation changed since its admission. Reads the store,
+    /// so it runs on a blocking worker.
+    pub(crate) fn ensure_conversation_current(
+        &self,
+    ) -> Result<(), crate::acp::acp_client::AcpError> {
+        let resumes = self
+            .construction
+            .resumes_stored_conversation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let Some(admission) = self.admission().filter(|_| resumes) else {
+            return Ok(());
+        };
+        admission
+            .store
+            .ensure_conversation_current()
+            .map_err(|error| {
+                tracing::warn!(target: "acp.supervisor", session = %self.session_id(),
+                    "launch refused before it resumed its conversation: {error:#}");
+                crate::acp::acp_client::AcpError::ConversationChanged
+            })
     }
 
     pub fn set_admission(&self, admission: Option<crate::acp::supervisor::LaunchAdmission>) {
