@@ -1434,6 +1434,24 @@ pub async fn switch_acp_agent(
         Ok(req) => req,
         Err(error) => return error.into_response(),
     };
+    // Runtime-owned so a dropped request can't skip the restore after a failed launch.
+    let work = state.runtime.work.clone();
+    match work
+        .run("server.acp.switch_agent", async move {
+            switch_acp_agent_inner(state, id, req).await
+        })
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn switch_acp_agent_inner(
+    state: Arc<AppState>,
+    id: String,
+    req: SwitchAgentRequest,
+) -> Response {
     let target = req.target.trim().to_string();
     if target.is_empty() {
         return (StatusCode::BAD_REQUEST, "target is required").into_response();
@@ -1595,10 +1613,10 @@ pub async fn switch_acp_agent(
         };
     drop(exclusion);
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        match restore_previous_agent(&state, &instance, &target, previous).await {
-            Err(error) if is_store_write_failure(&error) => {
-                tracing::error!(target: "http.api.acp", session = %id,
-                    "failed to restore the previous agent: {error:#}");
+        if let Err(error) = restore_previous_agent(&state, &instance, &target, previous).await {
+            tracing::error!(target: "http.api.acp", session = %id,
+                "failed to restore the previous agent: {error:#}");
+            if is_store_write_failure(&error) {
                 return super::super::api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "persist_failed",
@@ -1608,8 +1626,8 @@ pub async fn switch_acp_agent(
                     ),
                 );
             }
-            _ => return supervisor_error_response("spawn failed", &e),
         }
+        return supervisor_error_response("spawn failed", &e);
     }
     crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
 
@@ -3623,31 +3641,54 @@ mod tests {
         }
     }
 
+    /// A `claude` session on conversation `acp-old`, stored and served with `launcher`.
+    async fn switch_fixture(
+        launcher: crate::acp::supervisor::Launcher,
+    ) -> (tempfile::TempDir, Arc<AppState>, String) {
+        use crate::server::test_support as support;
+        let project = tempfile::tempdir().unwrap();
+        let mut inst = crate::session::Instance::new("claude", project.path().to_str().unwrap());
+        inst.view = crate::session::View::Structured;
+        inst.source_profile = "default".to_string();
+        inst.agent_name = Some("claude".to_string());
+        inst.acp_session_id = Some("acp-old".to_string());
+        let id = inst.id.clone();
+        support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+        let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        (project, state, id)
+    }
+
+    async fn switch_to_codex(state: Arc<AppState>, id: String) -> Response {
+        let request = crate::acp::protocol::SwitchAgentRequest {
+            target: "codex".to_string(),
+            model: None,
+            reason: None,
+        };
+        switch_acp_agent(State(state), Path(id), Ok(Json(request)))
+            .await
+            .into_response()
+    }
+
+    fn stored_pick() -> (Option<String>, Option<String>) {
+        let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+        (rows[0].agent_name.clone(), rows[0].acp_session_id.clone())
+    }
+
+    fn pick(agent: &str, session: Option<&str>) -> (Option<String>, Option<String>) {
+        (Some(agent.to_string()), session.map(str::to_string))
+    }
+
     /// The target's row is saved before it launches, so the id it reports is never
     /// erased, and a failed launch puts the old agent and conversation back.
     #[tokio::test]
     #[serial_test::serial]
     async fn an_agent_switch_saves_the_target_before_launch_and_restores_on_failure() {
-        use crate::server::test_support as support;
-        let profile = "default";
-        let stored_pick = move || {
-            let rows = support::load_instances_from_disk_for_test(profile);
-            (rows[0].agent_name.clone(), rows[0].acp_session_id.clone())
-        };
-        let old = (Some("claude".to_string()), Some("acp-old".to_string()));
         for launch_fails in [false, true] {
             let _tmp = crate::session::test_support::isolate_app_dir();
-            let project = tempfile::tempdir().unwrap();
-            let mut inst =
-                crate::session::Instance::new("claude", project.path().to_str().unwrap());
-            inst.view = crate::session::View::Structured;
-            inst.source_profile = profile.to_string();
-            (inst.agent_name, inst.acp_session_id) = old.clone();
-            let id = inst.id.clone();
-            support::seed_instances_on_disk_for_test(profile, vec![inst.clone()]);
             let seen = Arc::new(std::sync::Mutex::new(None));
             let launched = seen.clone();
-            let succeed = support::succeeding_launcher();
+            let succeed = crate::server::test_support::succeeding_launcher();
             let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
                 *launched.lock().unwrap() = Some(stored_pick());
                 if launch_fails {
@@ -3656,25 +3697,50 @@ mod tests {
                     succeed(config, id)
                 }
             });
-            let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
-            support::refresh_canonical_metadata_for_test(&state).await;
-            let request = crate::acp::protocol::SwitchAgentRequest {
-                target: "codex".to_string(),
-                model: None,
-                reason: None,
-            };
-            let resp = switch_acp_agent(State(state), Path(id), Ok(Json(request)))
-                .await
-                .into_response();
+            let (_project, state, id) = switch_fixture(launcher).await;
+            let resp = switch_to_codex(state, id).await;
 
-            let target = (Some("codex".to_string()), None);
             assert_eq!(resp.status().is_success(), !launch_fails);
+            let target = pick("codex", None);
             assert_eq!(*seen.lock().unwrap(), Some(target.clone()), "at launch");
-            assert_eq!(
-                stored_pick(),
-                if launch_fails { old.clone() } else { target }
-            );
+            let after = if launch_fails {
+                pick("claude", Some("acp-old"))
+            } else {
+                target
+            };
+            assert_eq!(stored_pick(), after);
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_cancelled_agent_switch_request_still_restores_after_a_failed_launch() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (launching, held) = (entered.clone(), release.clone());
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, _id| {
+            let (launching, held) = (launching.clone(), held.clone());
+            Box::pin(async move {
+                launching.notify_one();
+                held.notified().await;
+                Err(crate::acp::acp_client::AcpError::Spawn("no".into()))
+            })
+        });
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let deadline = std::time::Duration::from_secs(10);
+        let request = tokio::spawn(switch_to_codex(state.clone(), id));
+        tokio::time::timeout(deadline, entered.notified())
+            .await
+            .expect("target launch starts");
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.notify_one();
+        tokio::time::timeout(deadline, state.runtime.work.drain())
+            .await
+            .expect("switch work finishes");
+
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
     }
 
     /// The stored write fails on a valid row: the caller gets the 500, no target
