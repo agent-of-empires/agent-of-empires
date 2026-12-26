@@ -261,6 +261,26 @@ pub(super) async fn fetch(
     source: &PluginSource,
     operation: Option<Arc<crate::session::StorageFlock>>,
 ) -> Result<FetchedPlugin> {
+    let fetched = fetch_source(source, operation.clone()).await?;
+    if matches!(&fetched.source, PluginSource::Github { .. })
+        && matches!(
+            &fetched.manifest.runtime,
+            Some(RuntimeSpec::ReleaseBinary { .. })
+        )
+    {
+        // Keep staging and the lease until asynchronous file operations finish.
+        await_asset_download(tokio::spawn(download_release_binary(fetched, operation))).await
+    } else {
+        Ok(fetched)
+    }
+}
+
+/// The source tree alone, with no release binary: enough to judge a candidate,
+/// and safe to abandon, since only blocking work writes to it.
+pub(super) async fn fetch_source(
+    source: &PluginSource,
+    operation: Option<Arc<crate::session::StorageFlock>>,
+) -> Result<FetchedPlugin> {
     let plugins_root = super::plugins_dir()?;
     let clone_url = source.github_clone_url();
     let source = source.clone();
@@ -280,18 +300,7 @@ pub(super) async fn fetch(
     })
     .await
     .context("plugin preparation task failed")??;
-
-    if matches!(&fetched.source, PluginSource::Github { .. })
-        && matches!(
-            &fetched.manifest.runtime,
-            Some(RuntimeSpec::ReleaseBinary { .. })
-        )
-    {
-        // Keep staging and the lease until asynchronous file operations finish.
-        await_asset_download(tokio::spawn(download_release_binary(fetched, operation))).await
-    } else {
-        Ok(fetched)
-    }
+    Ok(fetched)
 }
 
 async fn await_asset_download(

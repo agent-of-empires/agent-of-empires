@@ -94,46 +94,58 @@ async fn check_all(force: bool) -> Vec<UpdateStatus> {
                 continue;
             }
             previous => {
-                // A forced check judges the candidate again.
-                let known = previous.as_ref().filter(|_| !force);
-                let (status, remote) = check_one(&target, lock.as_ref(), known).await;
-                match (&status.error, installed) {
-                    (None, Some(installed)) => {
-                        let entry = Entry {
-                            checked_at: now,
-                            installed,
-                            remote,
-                            status: status.clone(),
-                        };
-                        entries.insert(target.id, entry);
-                    }
-                    // Keep the old verdict and its age, so the next tick retries.
-                    _ => {
-                        if let Some(entry) = previous {
-                            entries.insert(target.id, entry);
-                        }
-                    }
+                // A forced or failed check judges the candidate again.
+                let known = previous
+                    .as_ref()
+                    .filter(|e| !force && e.status.error.is_none());
+                let (status, remote) = check_one(&target, lock.as_ref(), known, force).await;
+                if let Some(entry) = settle(previous, &status, remote, installed, now) {
+                    entries.insert(target.id, entry);
                 }
                 status
             }
         };
         out.push(status);
     }
-    save_cache(&Cache {
-        aoe_version: env!("CARGO_PKG_VERSION").to_string(),
-        entries,
-    });
+    // With no lockfile nothing can be matched, so keep what is stored.
+    if lock.is_ok() {
+        save_cache(&Cache {
+            aoe_version: env!("CARGO_PKG_VERSION").to_string(),
+            entries,
+        });
+    }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
-/// The cached results that still describe what is installed. No network.
-pub fn cached() -> Vec<UpdateStatus> {
+/// What a check leaves in the cache. A candidate that was judged, even as a
+/// failure, waits for the next interval; a check that never got that far keeps
+/// the old verdict and its age, so the next tick retries.
+fn settle(
+    previous: Option<Entry>,
+    status: &UpdateStatus,
+    remote: Option<String>,
+    installed: Option<String>,
+    now: crate::time::Timestamp,
+) -> Option<Entry> {
+    match installed {
+        Some(installed) if status.error.is_none() || remote.is_some() => Some(Entry {
+            checked_at: now,
+            installed,
+            remote,
+            status: status.clone(),
+        }),
+        _ => previous,
+    }
+}
+
+/// The cached entries that still describe what is installed. No network.
+fn current_entries() -> Vec<Entry> {
     let Ok(lock) = Lockfile::load() else {
         return Vec::new();
     };
     let mut cache = load_cache();
-    let mut out: Vec<UpdateStatus> = targets()
+    targets()
         .into_iter()
         .filter_map(|t| {
             let installed = installed(&lock, &t.id);
@@ -141,16 +153,19 @@ pub fn cached() -> Vec<UpdateStatus> {
                 .entries
                 .remove(&t.id)
                 .filter(|e| e.matches(&t.source, installed.as_deref()))
-                .map(|e| e.status)
         })
-        .collect();
+        .collect()
+}
+
+pub fn cached() -> Vec<UpdateStatus> {
+    let mut out: Vec<UpdateStatus> = current_entries().into_iter().map(|e| e.status).collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
 /// The oldest of the cached checks, so "checked" never claims more than is true.
 pub fn last_checked() -> Option<crate::time::Timestamp> {
-    load_cache().entries.values().map(|e| e.checked_at).min()
+    current_entries().iter().map(|e| e.checked_at).min()
 }
 
 /// The cached updates to announce: none with checks off, none the user dismissed.
@@ -251,6 +266,7 @@ async fn check_one(
     target: &Target,
     lock: Result<&Lockfile, &anyhow::Error>,
     known: Option<&Entry>,
+    with_binary: bool,
 ) -> (UpdateStatus, Option<String>) {
     let lock = match lock {
         Ok(lock) => lock,
@@ -281,29 +297,27 @@ async fn check_one(
             .map_or_else(|| locked.version.clone(), short),
         _ => locked.version.clone(),
     };
+    // The candidate commit, once there is one to judge.
+    let mut probed = None;
     let available = match source {
         Ok(source @ PluginSource::Github { .. }) => {
-            github_available(target, &source, locked, known).await
+            github_available(target, &source, locked, known, with_binary, &mut probed).await
         }
-        Ok(PluginSource::Local(path)) => local_available(&path, locked)
-            .await
-            .map(|available| (available, None)),
+        Ok(PluginSource::Local(path)) => local_available(&path, locked).await,
         Err(e) => Err(format!("unparseable source {:?}: {e:#}", target.source)),
     };
-    match available {
-        Ok((available, remote)) => (
-            UpdateStatus {
-                id: target.id.clone(),
-                source: target.source.clone(),
-                current,
-                needs_update: available.is_some(),
-                available,
-                error: None,
-            },
-            remote,
-        ),
-        Err(msg) => (failure(target, msg), None),
-    }
+    let status = match available {
+        Ok(available) => UpdateStatus {
+            id: target.id.clone(),
+            source: target.source.clone(),
+            current,
+            needs_update: available.is_some(),
+            available,
+            error: None,
+        },
+        Err(msg) => failure(target, msg),
+    };
+    (status, probed)
 }
 
 fn failure(target: &Target, msg: String) -> UpdateStatus {
@@ -323,14 +337,16 @@ async fn github_available(
     source: &PluginSource,
     locked: &LockedPlugin,
     known: Option<&Entry>,
-) -> Result<(Option<String>, Option<String>), String> {
+    with_binary: bool,
+    probed: &mut Option<String>,
+) -> Result<Option<String>, String> {
     let PluginSource::Github {
         owner,
         repo,
         reference,
     } = source
     else {
-        return Ok((None, None));
+        return Ok(None);
     };
     let Some(url) = source.github_clone_url() else {
         return Err("github source without a clone url".to_string());
@@ -347,7 +363,7 @@ async fn github_available(
             .map_err(|e| format!("{e:#}"))?
         {
             Some(tag) => tag,
-            None => return Ok((None, None)),
+            None => return Ok(None),
         },
     };
     let probe = target_ref.clone();
@@ -356,10 +372,11 @@ async fn github_available(
         .map_err(|e| format!("ls-remote task failed: {e}"))?
         .map_err(|e| format!("{e:#}"))?;
     if remote.eq_ignore_ascii_case(&current_commit) {
-        return Ok((None, Some(remote)));
+        return Ok(None);
     }
     if let Some(entry) = known.filter(|e| e.remote.as_deref() == Some(remote.as_str())) {
-        return Ok((entry.status.available.clone(), Some(remote)));
+        *probed = Some(remote);
+        return Ok(entry.status.available.clone());
     }
 
     let candidate = PluginSource::Github {
@@ -370,26 +387,29 @@ async fn github_available(
     // Staging is shared with installs, so a check holds the operation lease it
     // stages under, as preview and update do.
     let operation = super::install::begin_operation().map_err(|e| format!("{e:#}"))?;
-    let fetched = super::fetch::fetch(&candidate, Some(operation))
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    *probed = Some(remote.clone());
+    // The periodic check leaves the release binary to the update itself, so it
+    // holds the operation lock briefly and can be abandoned at any point.
+    let fetched = if with_binary {
+        super::fetch::fetch(&candidate, Some(operation)).await
+    } else {
+        super::fetch::fetch_source(&candidate, Some(operation)).await
+    }
+    .map_err(|e| format!("{e:#}"))?;
     // The ref may have moved since the probe, so report the commit the reviewed
     // candidate actually resolved to.
-    let reported_commit = fetched
-        .resolved_commit
-        .clone()
-        .unwrap_or_else(|| remote.clone());
+    let reported_commit = fetched.resolved_commit.clone().unwrap_or(remote);
     let version = candidate_version(target, &fetched);
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
     let Some(version) = version.map_err(|e| format!("{e:#}"))? else {
-        return Ok((None, Some(remote)));
+        return Ok(None);
     };
     let moved = !reported_commit.eq_ignore_ascii_case(&current_commit);
     let available = match reference {
         Some(_) => moved.then(|| short(&reported_commit)),
         None => release_is_newer(&version, &locked.version, moved).then_some(version),
     };
-    Ok((available, Some(remote)))
+    Ok(available)
 }
 
 /// Whether the fetched release is an update of the locked one. A manifest may
@@ -505,7 +525,7 @@ mod tests {
         };
         let cause =
             anyhow::anyhow!("clone https://user:hunter2@example.com/o/r failed token=hunter2");
-        let (status, _) = check_one(&target, Err(&cause), None).await;
+        let (status, _) = check_one(&target, Err(&cause), None, true).await;
         let error = status.error.unwrap();
         assert!(!error.contains("hunter2"), "{error}");
         assert!(error.contains("reading plugins.lock"), "{error}");
@@ -553,5 +573,23 @@ mod tests {
         assert!(!entry.matches("gh:o/r", Some("commit-b tree-b")));
         assert!(!entry.matches("gh:other/r", Some("commit-a tree-a")));
         assert!(!entry.matches("gh:o/r", None));
+    }
+
+    #[test]
+    fn a_judged_candidate_waits_and_an_unreached_one_retries() {
+        let now = crate::time::Timestamp::now();
+        let mut failed = status("p", "gh:o/r", None);
+        failed.error = Some("requires a newer aoe".into());
+        let settled = |remote: Option<&str>| {
+            settle(
+                None,
+                &failed,
+                remote.map(Into::into),
+                Some("commit-a tree-a".into()),
+                now,
+            )
+        };
+        assert!(settled(Some("commit-b")).is_some(), "judged: not refetched");
+        assert!(settled(None).is_none(), "never reached: retried");
     }
 }

@@ -2346,7 +2346,11 @@ pub fn dismiss_update(id: &str, fingerprint: &str) -> Result<()> {
         }
         entry.dismissed_update = Some(fingerprint.to_string());
         Ok(())
-    })?
+    })??;
+    // The update notice names a version, not a fingerprint: silence the one it shows.
+    let mut shown = super::update_check::pending();
+    shown.retain(|update| update.id == id);
+    super::update_check::dismiss(&shown)
 }
 
 fn skip_reason(prepared: &Prepared) -> String {

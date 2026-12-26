@@ -146,6 +146,8 @@ pub struct App {
     /// The plugin updates the Daemon says to announce.
     plugin_updates: Vec<PendingUpdate>,
     plugin_updates_rx: Option<tokio::sync::oneshot::Receiver<Vec<PendingUpdate>>>,
+    /// Hidden with Ctrl+X, even when the Daemon could not save it.
+    dismissed_plugin_updates: Vec<PendingUpdate>,
     image_update: Option<ImageUpdate>,
     pull: PullWatch,
     /// The pull request in flight and where its answer arrives.
@@ -433,6 +435,7 @@ impl App {
             dismissed_update_version,
             plugin_updates: Vec::new(),
             plugin_updates_rx: None,
+            dismissed_plugin_updates: Vec::new(),
             image_update: None,
             pull_image: String::new(),
             cancel_after_start: false,
@@ -1835,13 +1838,15 @@ impl App {
             return false;
         }
         self.plugin_updates_rx = None;
-        match answer {
-            Ok(updates) if updates != self.plugin_updates => {
-                self.plugin_updates = updates;
-                true
-            }
-            _ => false,
+        let Ok(mut updates) = answer else {
+            return false;
+        };
+        updates.retain(|u| !self.dismissed_plugin_updates.contains(u));
+        if updates == self.plugin_updates {
+            return false;
         }
+        self.plugin_updates = updates;
+        true
     }
 
     /// True when the update banner or an open changelog needs a redraw.
@@ -1926,8 +1931,7 @@ impl App {
             DrawnBar::PluginUpdates(drawn) => {
                 if &self.plugin_updates == drawn {
                     let dismissed = std::mem::take(&mut self.plugin_updates);
-                    // A read already in flight predates the dismissal.
-                    self.plugin_updates_rx = None;
+                    self.dismissed_plugin_updates.extend(dismissed.clone());
                     tokio::spawn(async move {
                         let saved = match daemon_client().await {
                             Some(client) => client.dismiss_plugin_updates(&dismissed).await.is_ok(),
@@ -5518,6 +5522,27 @@ mod tests {
         app.handle_key(CTRL_X, &mut terminal).await.unwrap();
         assert!(app.update_info.is_none(), "the bar took the key");
         assert!(!draw(&mut app).contains("pointer preview"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_dismissed_plugin_update_stays_hidden_when_the_daemon_repeats_it() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (mut app, mut terminal) = key_app();
+        let update = PendingUpdate {
+            id: "acme.demo".into(),
+            version: "1.1.0".into(),
+        };
+        app.plugin_updates = vec![update.clone()];
+        assert!(draw(&mut app).contains("plugin updates: acme.demo"));
+        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
+
+        // The Daemon could not save it, so the next poll offers it again.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.plugin_updates_rx = Some(rx);
+        tx.send(vec![update]).unwrap();
+        app.poll_plugin_updates();
+        assert!(!draw(&mut app).contains("plugin updates"));
     }
 
     /// Records each pull request instead of sending it.

@@ -1400,12 +1400,7 @@ pub async fn dismiss_plugin_update(
     }
     let plugin = id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        plugin::install::dismiss_update(&id, &body.fingerprint)?;
-        let declined: Vec<_> = plugin::update_check::pending()
-            .into_iter()
-            .filter(|u| u.id == id)
-            .collect();
-        plugin::update_check::dismiss(&declined)
+        plugin::install::dismiss_update(&id, &body.fingerprint)
     })
     .await;
     match result {
