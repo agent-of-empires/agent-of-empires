@@ -522,7 +522,7 @@ fn unseen_mount_reason(held: &Mounted) -> Unknown {
         "the container has a mount at {:?} that AoE did not see a source for when it was created, \
          such as `volumes` or `mounts` in Podman's containers.conf, so a new one may have it too; \
          mount the file with sandbox.extra_volumes instead, or take the mount out of the \
-         runtime's configuration, then {RECREATE}",
+         runtime's configuration and {RECREATE}",
         held.path
     )
 }
@@ -774,7 +774,9 @@ impl<'a> FreshInputs<'a> {
         let old_depth = old.map(Mounted::depth);
         if let Some(new) = new {
             let deeper = Some(new.depth()) > old_depth;
-            let stated = self.values("image-volume").next().is_some();
+            // Podman does not report a `tmpfs` volume and rejects other values.
+            let stated = self.values("image-volume").next_back();
+            let stated = matches!(stated, Some("ignore" | "bind" | "anonymous"));
             if new.origin == MountOrigin::Image && !stated {
                 // Docker always mounts the volume, so there only one the container lacks shows
                 // that Podman answers for it.
@@ -783,7 +785,8 @@ impl<'a> FreshInputs<'a> {
                     return Ok(Some(format!(
                         "the image declares a volume at {:?}, and `image_volume_mode` in \
                          Podman's containers.conf decides whether a new container mounts it; \
-                         state the mode with `--image-volume=<mode>` in sandbox.extra_run_args",
+                         state the mode in sandbox.extra_run_args: `--image-volume=ignore` leaves \
+                         your mount visible, `--image-volume=bind` puts an empty volume over it",
                         new.path
                     )));
                 }

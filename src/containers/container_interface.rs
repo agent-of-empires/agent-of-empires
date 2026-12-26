@@ -387,7 +387,7 @@ impl ContainerConfig {
                      it was created, such as `[containers] env` or `env_host` in Podman's \
                      containers.conf, so a new one may hold it too; set the variable in \
                      sandbox.environment or with `-e` in sandbox.extra_run_args, or take it out \
-                     of the runtime's configuration, then {RECREATE}"
+                     of the runtime's configuration and {RECREATE}"
                 );
                 return Err(unknown(key, reason));
             }
@@ -842,6 +842,7 @@ mod tests {
             // e6bc56225b replaced these, though the mode was unknown.
             (Podman, ">/root/key", "", parent, parent, None),
             (Podman, ">/root/key", "ignore", parent, parent, None),
+            (Podman, ">/root/key", "", parent, "-v gcloud:/root --image-volume=tmpfs", None),
             (Podman, image_volume, "ignore", "-v gcloud:/root -v @/a:/root/key", parent, None),
             (Podman, ">/root/key", "ignore", parent, ignored, same),
             (Podman, ">/root/key", "", parent, anonymous, replaced),
