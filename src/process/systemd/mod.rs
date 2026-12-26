@@ -324,6 +324,8 @@ pub(crate) fn scope_args(
         "--collect",
         "--no-ask-password",
         "--expand-environment=no",
+        // A scope's default `stop` ends the whole session on one OOM kill.
+        "--property=OOMPolicy=continue",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -1190,6 +1192,7 @@ esac
             "--collect",
             "--no-ask-password",
             "--expand-environment=no",
+            "--property=OOMPolicy=continue",
             "--slice=background-aoe-main.slice",
             "--unit=aoe-session-abc123-1.scope",
             "--description=aoe session abc123de",
@@ -1214,7 +1217,7 @@ esac
             part_of: None,
             ..cfg
         };
-        assert_eq!(scope_args(&bare, "u.scope", "d", "main", "abc").len(), 10);
+        assert_eq!(scope_args(&bare, "u.scope", "d", "main", "abc").len(), 11);
     }
 
     #[test]
