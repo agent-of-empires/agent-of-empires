@@ -1905,7 +1905,8 @@ mod tests {
         ("POST", "/api/daemon/restart", Elevation::Elevated, "{}"),
         ("PATCH", "/api/default-profile", Elevation::Elevated, "{}"),
         ("DELETE", "/api/home-terminal", Elevation::NotElevated, "{}"),
-        ("POST", "/api/home-terminal", Elevation::NotElevated, "{}"),
+        // Starts no shell, which would outlive the test.
+        ("POST", "/api/home-terminal", Elevation::NotElevated, r#"{"only_if_running": true}"#),
         ("POST", "/api/hooks/approve", Elevation::Elevated, "{}"),
         ("DELETE", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("DELETE", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
