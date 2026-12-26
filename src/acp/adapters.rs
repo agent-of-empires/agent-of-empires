@@ -1605,18 +1605,19 @@ mod tests {
         let approved = std::sync::Mutex::new(stale.clone());
         let operation = lock_grant(&app).unwrap();
         std::thread::scope(|scope| {
-            let (done, finished) = std::sync::mpsc::channel();
+            let (contended, waiting) = std::sync::mpsc::channel();
             let (app, node, adapter, stale, approved) = (&app, &node, &adapter, &stale, &approved);
-            scope.spawn(move || {
-                done.send(install_plugin(app, node, adapter, stale, None, || {
+            let install = scope.spawn(move || {
+                let _observer = crate::session::observe_lock_contention_for_test(contended);
+                install_plugin(app, node, adapter, stale, None, || {
                     Some(approved.lock().unwrap().clone())
-                }))
+                })
             });
-            let early = finished.recv_timeout(std::time::Duration::from_millis(500));
-            assert!(early.is_err(), "published during the operation: {early:?}");
+            let waits_for = waiting.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(waits_for, Ok(app.join(GRANT_LOCK)));
             *approved.lock().unwrap() = current.clone();
             drop(operation);
-            let result = finished.recv().unwrap();
+            let result = install.join().unwrap();
             assert!(
                 matches!(result, Err(AdapterError::LockMismatch(_))),
                 "{result:?}"
