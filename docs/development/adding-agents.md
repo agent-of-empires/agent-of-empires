@@ -110,6 +110,7 @@ Each `HookEvent` carries:
 - **Hermes**: custom YAML, `hooks.pre_tool_call[].command`.
 - **Kiro CLI**: a custom JSON agent config with `hooks.preToolUse[].command`.
 - **Kimi Code**: a flat `[[hooks]]` array in `.kimi-code/config.toml`, which also holds provider and oauth settings, so the installer rewrites only its own entries.
+- **Mistral Vibe**: the same flat `[[hooks]]` array in `.vibe/hooks.toml`, with a file-unique `name`, a `type` and an optional `match`. Subagents fire `pre_agent` and `post_agent` too, so those carry `match = "main"`; `SidecarHookEvent::matcher` declares it.
 
 ## Common pitfalls
 
