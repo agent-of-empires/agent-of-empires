@@ -1214,7 +1214,7 @@ async fn sweep_notifies_then_respects_a_dismissal() {
     );
 
     // After dismissing this exact version, a later sweep stays silent.
-    install::dismiss_update("acme.upd", &fingerprint, None).unwrap();
+    install::dismiss_update("acme.upd", &fingerprint).unwrap();
     let rec2 = std::sync::Arc::new(RecordingNotifier::default());
     let notifier2: std::sync::Arc<dyn auto_update::UpdateNotifier> = rec2.clone();
     auto_update::sweep(Some(&notifier2)).await;

@@ -51,13 +51,13 @@ struct Target {
 
 /// Checks every installed external plugin now.
 pub async fn outdated() -> Vec<UpdateStatus> {
-    check_all(true).await
+    check_all(true, None).await
 }
 
 /// The periodic check: probes only the plugins whose cached result is older than
 /// the AoE update interval.
 pub async fn refresh_stale() {
-    check_all(false).await;
+    check_all(false, None).await;
 }
 
 /// Read from disk rather than the registry, which does not see an install made
@@ -75,7 +75,9 @@ fn targets() -> Vec<Target> {
         .collect()
 }
 
-async fn check_all(force: bool) -> Vec<UpdateStatus> {
+/// `force` judges every plugin now, release assets included; `recheck` probes one
+/// whatever its age.
+async fn check_all(force: bool, recheck: Option<&str>) -> Vec<UpdateStatus> {
     let targets = targets();
     let lock = Lockfile::load();
     let mut cache = load_cache();
@@ -90,16 +92,20 @@ async fn check_all(force: bool) -> Vec<UpdateStatus> {
             .remove(&target.id)
             .filter(|e| e.matches(&target.source, installed.as_deref()));
         let status = match previous {
-            Some(entry) if !force && now - entry.checked_at < max_age => {
+            Some(entry)
+                if !force
+                    && recheck != Some(target.id.as_str())
+                    && now - entry.checked_at < max_age =>
+            {
                 out.push(entry.status.clone());
                 entries.insert(target.id, entry);
                 continue;
             }
             previous => {
                 // A forced or failed check judges the candidate again.
-                let known = previous
-                    .as_ref()
-                    .filter(|e| !force && e.status.error.is_none());
+                let known = previous.as_ref().filter(|e| {
+                    !force && recheck != Some(target.id.as_str()) && e.status.error.is_none()
+                });
                 let (status, remote) = check_one(&target, lock.as_ref(), known, force).await;
                 if let Some(entry) = settle(previous, &status, remote, installed, now) {
                     entries.insert(target.id, entry);
@@ -111,11 +117,12 @@ async fn check_all(force: bool) -> Vec<UpdateStatus> {
     }
     // With no lockfile nothing can be matched, so keep what is stored.
     if lock.is_ok() {
+        let installed: Vec<String> = targets().into_iter().map(|t| t.id).collect();
         for (id, stored) in load_cache().entries {
-            if entries
+            let newer = entries
                 .get(&id)
-                .is_some_and(|e| e.checked_at < stored.checked_at)
-            {
+                .is_none_or(|e| e.checked_at < stored.checked_at);
+            if newer && installed.contains(&id) {
                 entries.insert(id, stored);
             }
         }
@@ -203,59 +210,27 @@ fn announce(
         .filter(|s| !matches!(PluginSource::parse(&s.source), Ok(PluginSource::Local(_))))
         .filter_map(|s| {
             let version = s.available?;
-            let covered = dismissed.get(&s.id).is_some_and(|d| covers(d, &version));
-            (!covered).then_some(PendingUpdate { id: s.id, version })
+            (dismissed.get(&s.id) != Some(&version)).then_some(PendingUpdate { id: s.id, version })
         })
         .collect()
 }
 
-/// Whether dismissing `dismissed` also silences `version`: the same one, or an
-/// older one a stale cache still names.
-fn covers(dismissed: &str, version: &str) -> bool {
-    dismissed == version
-        || (crate::update::versions_are_orderable(dismissed, version)
-            && !is_newer_version(version, dismissed))
-}
-
-/// Silences the notice for a declined update. `reviewed` is the version the
-/// consent dialog showed, which may be newer than the cached one; a
-/// branch-tracked plugin is announced by commit, so only the cached one applies.
-pub fn dismiss_declined(id: &str, reviewed: Option<&str>) -> anyhow::Result<()> {
-    let Some(status) = cached().into_iter().find(|s| s.id == id) else {
-        return Ok(());
-    };
-    let by_release = matches!(
-        PluginSource::parse(&status.source),
-        Ok(PluginSource::Github {
-            reference: None,
-            ..
-        })
-    );
-    let Some(version) = reviewed
-        .filter(|_| by_release)
-        .map(str::to_string)
-        .or(status.available)
-    else {
-        return Ok(());
-    };
-    dismiss(&[PendingUpdate {
-        id: id.to_string(),
-        version,
-    }])
+/// Silences the notice for an update declined in the consent dialog. The dialog
+/// may have shown a newer candidate than the cache holds, so check it again.
+pub async fn dismiss_declined(id: &str) -> anyhow::Result<()> {
+    check_all(false, Some(id)).await;
+    let mut declined = announce(cached(), &BTreeMap::new());
+    declined.retain(|update| update.id == id);
+    dismiss(&declined)
 }
 
 /// Stops announcing these versions; a newer one is announced again.
 pub fn dismiss(updates: &[PendingUpdate]) -> anyhow::Result<()> {
     crate::session::update_app_state(|state| {
         for update in updates {
-            // A stale Client must not lower what another one dismissed.
-            let dismissed = &mut state.dismissed_plugin_updates;
-            let newer = dismissed
-                .get(&update.id)
-                .is_some_and(|d| d != &update.version && covers(d, &update.version));
-            if !newer {
-                dismissed.insert(update.id.clone(), update.version.clone());
-            }
+            state
+                .dismissed_plugin_updates
+                .insert(update.id.clone(), update.version.clone());
         }
     })
 }

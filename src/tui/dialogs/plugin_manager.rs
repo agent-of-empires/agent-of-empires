@@ -740,16 +740,19 @@ impl PluginManagerDialog {
             // safe update has nothing to dismiss, so `n` just closes.
             KeyCode::Char('n') => {
                 if review.consent.is_some() {
-                    match crate::plugin::install::dismiss_update(
-                        &review.id,
-                        &review.fingerprint,
-                        Some(&review.to_version),
-                    ) {
+                    match crate::plugin::install::dismiss_update(&review.id, &review.fingerprint) {
                         Ok(()) => {
                             // Flag the config write so an embedding surface
                             // resyncs and cannot clobber the dismissal.
                             self.mutated = true;
                             self.info = Some(format!("Declined update for {}.", review.id));
+                            let id = review.id.clone();
+                            tokio::spawn(async move {
+                                use crate::plugin::update_check::dismiss_declined;
+                                if let Err(e) = dismiss_declined(&id).await {
+                                    tracing::warn!(target: "plugin.host", plugin = %id, "its update notice stays: {e:#}");
+                                }
+                            });
                         }
                         Err(e) => self.error = Some(format!("{e:#}")),
                     }

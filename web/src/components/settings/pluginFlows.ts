@@ -74,7 +74,6 @@ export function usePluginList(shown = true) {
 
 export type PluginList = ReturnType<typeof usePluginList>;
 
-/** On-demand update checks and the preview, review and apply flow. */
 /** Stamps each status with the installed revision, so a later reinstall or update retires it. */
 const checkedAgainst = (statuses: PluginUpdateStatus[], plugins: PluginView[]) => {
   const installed = new Map(plugins.map((p) => [p.id, p.revision]));
@@ -88,6 +87,7 @@ const checkedAgainst = (statuses: PluginUpdateStatus[], plugins: PluginView[]) =
 
 const announceChange = () => window.dispatchEvent(new Event(PLUGIN_UPDATES_CHANGED));
 
+/** On-demand update checks and the preview, review and apply flow. */
 export function usePluginUpdates(
   plugins: PluginView[] | undefined,
   setError: (e: string | null) => void,
@@ -211,7 +211,7 @@ export function usePluginUpdates(
   const decline = () =>
     review?.consent &&
     withBusy(async () => {
-      const res = await dismissPluginUpdate(review.plugin.id, review.consent!.fingerprint, review.toVersion);
+      const res = await dismissPluginUpdate(review.plugin.id, review.consent!.fingerprint);
       if (res.kind !== "ok") return setReviewError(res.message);
       clearBadge(review.plugin.id);
       announceChange();
