@@ -50,6 +50,8 @@
 //!     non-owner at fast cadence auto-reclaims the lock (claim, never
 //!     steal) once the holder releases it, so ownership returns without
 //!     another `claim`.
+//!   `{"type":"released"}` acknowledges processing `release` on this socket.
+//!     Ignore `size_owner` replies before it. A new claim still has to win.
 //!   `{"type":"transport","grid":bool,"reason"?:"pipe_owned","agent_launch_at"?:string}`
 //!     accompanies the first frame and each transport change. `agent_launch_at`
 //!     matches the session list's launch time at pane binding, when known.
@@ -2051,14 +2053,16 @@ async fn handle_live_ws_inner(
                         )
                         .await;
                     }
-                    // Only the owner drives the window size.
-                    if !read_only && capture_settings.is_owner.load(Ordering::Relaxed) {
-                        if let Some(c) = cursor.as_ref() {
+                    if !read_only {
+                        if let (Some(c), Ok(_lease)) =
+                            (cursor.as_ref(), capture_settings.lease.try_lock())
+                        {
                             let want_cols =
                                 capture_settings.screen_cols.load(Ordering::Relaxed) as u16;
                             let want_rows =
                                 capture_settings.screen_rows.load(Ordering::Relaxed) as u16;
-                            let drifted = want_cols > 0
+                            let drifted = capture_settings.is_owner.load(Ordering::Relaxed)
+                                && want_cols > 0
                                 && want_rows > 0
                                 && c.pane_width > 0
                                 && (c.pane_width != want_cols || c.pane_height != want_rows);
@@ -2073,7 +2077,6 @@ async fn handle_live_ws_inner(
                                 && last_reassert.elapsed() >= REASSERT_MIN_INTERVAL
                                 && reassert_guard.should_reassert(geom, std::time::Instant::now())
                             {
-                                let _lease = capture_settings.lease.lock().await;
                                 last_reassert = std::time::Instant::now();
                                 warn!(
                                     target: "terminal.ws",
@@ -4824,13 +4827,7 @@ mod tests {
             Ok(())
         };
         let other_window = format!("={}:7", pane.name());
-        command(&[
-            "split-window",
-            "-d",
-            "-t",
-            &original,
-            "printf 'WRONG_WINDOW\\n'; exec cat",
-        ])?;
+        command(&["split-window", "-d", "-t", &original, "exec cat"])?;
         command(&["new-window", "-d", "-t", &other_window, "exec cat"])?;
         command(&["join-pane", "-d", "-s", &original, "-t", &other_window])?;
         assert_ne!(
@@ -4850,6 +4847,7 @@ mod tests {
             Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
         };
         let first = format!("={}:^", pane.name());
+        command(&["send-keys", "-t", &first, "WRONG_WINDOW", "Enter"])?;
         let before = observation(&first, "#{window_width}")?;
         assert_ne!(before, "73");
         ws_send(
