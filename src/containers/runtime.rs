@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use super::container_interface::{
-    ContainerConfig, InspectedContainer, InspectedMount, VolumeMount,
+    ContainerConfig, CreatedFor, ImageOf, InspectedContainer, InspectedMount, ProviderSources,
+    VolumeMount,
 };
 use super::error::{DockerError, Result};
 use super::fresh_inputs::{FreshImage, MountSource, Mounted};
@@ -887,8 +888,10 @@ impl ContainerRuntime {
                     crate::containers::container_interface::AGENT_TOOL_LABEL,
                 )?;
                 // Older still without that label too, and then taken for the session's tool.
-                crate::session::config::container_config::bundled_provider_inputs(
-                    tool.as_deref().unwrap_or(&config.agent_tool),
+                CreatedFor::Names(
+                    crate::session::config::container_config::bundled_provider_inputs(
+                        tool.as_deref().unwrap_or(&config.agent_tool),
+                    ),
                 )
             }
         };
@@ -896,12 +899,24 @@ impl ContainerRuntime {
             self.kind,
             created_for,
             || self.container_env(name),
-            || self.fresh_image(name, image),
+            |of| match of {
+                ImageOf::Replacement => self.fresh_image(name, image),
+                ImageOf::Container => self.created_from(name),
+            },
             |other| match other {
                 None => self.mounted(name, true),
                 // `--volumes-from` leaves the other container's `--tmpfs` out.
                 Some(other) => self.mounted(other, false),
             },
+            |asked| self.podman_forwards_proxies(asked),
+        )
+    }
+
+    /// `ContainerConfig::sources_at_create` for this runtime.
+    pub(crate) fn sources_at_create(&self, config: &ContainerConfig) -> Option<ProviderSources> {
+        config.sources_at_create(
+            self.kind,
+            |other| self.mounted(other, false),
             |asked| self.podman_forwards_proxies(asked),
         )
     }
@@ -938,10 +953,14 @@ impl ContainerRuntime {
         let docker = self.kind != RuntimeKind::AppleContainer;
         let args = ["container", "inspect", name];
         let value = self.inspect_json(if docker { &args } else { &args[1..] })?;
+        Self::reported_mounts(&value, docker, tmpfs)
+    }
+
+    fn reported_mounts(value: &Value, docker: bool, tmpfs: bool) -> Result<Vec<Mounted>> {
         let inspected = if docker {
-            Self::parse_inspected_container(&value)?
+            Self::parse_inspected_container(value)?
         } else {
-            Self::parse_apple_inspected_container(&value)?
+            Self::parse_apple_inspected_container(value)?
         };
         let binds = inspected.bind_mounts.into_iter().map(|bind| {
             let source = MountSource::Host(bind.host_path);
@@ -966,7 +985,36 @@ impl ContainerRuntime {
             .filter(|_| tmpfs);
         let tmpfs = tmpfs.into_iter().flat_map(serde_json::Map::keys);
         let tmpfs = tmpfs.map(|path| Mounted::new(path, MountSource::Empty, false));
-        Ok(binds.chain(others).chain(tmpfs).collect())
+        let mut mounts: Vec<_> = binds.chain(others).chain(tmpfs).collect();
+        // Podman tells which part of a source is mounted beside each mount, Docker in the
+        // `--mount` it was asked for.
+        for (list, target) in [
+            ("/0/Mounts", "Destination"),
+            ("/0/HostConfig/Mounts", "Target"),
+        ] {
+            let entries = value.pointer(list).and_then(Value::as_array);
+            for entry in entries.into_iter().flatten() {
+                let Some(path) = entry.get(target).and_then(Value::as_str) else {
+                    continue;
+                };
+                let path = Mounted::new(path, MountSource::Empty, false).path;
+                let Some(mount) = mounts.iter_mut().find(|mount| mount.path == path) else {
+                    continue;
+                };
+                let subpath = entry.get("SubPath");
+                let subpath = subpath.or_else(|| entry.pointer("/VolumeOptions/Subpath"));
+                if let Some(subpath) = subpath.and_then(Value::as_str) {
+                    mount.within = subpath.trim_start_matches('/').into();
+                }
+                let options = entry.get("Options").and_then(Value::as_array);
+                let shallow = options.is_some_and(|options| options.iter().any(|o| o == "bind"))
+                    || entry.pointer("/BindOptions/NonRecursive") == Some(&Value::Bool(true));
+                if let (true, MountSource::Host(host)) = (shallow, &mount.source) {
+                    mount.source = MountSource::Shallow(host.clone());
+                }
+            }
+        }
+        Ok(mounts)
     }
 
     fn container_env(&self, name: &str) -> Result<Vec<String>> {
@@ -1008,6 +1056,16 @@ impl ContainerRuntime {
                 })
             }
         }
+    }
+
+    /// What the image the container `name` was created from brought.
+    fn created_from(&self, name: &str) -> Result<FreshImage> {
+        if self.kind == RuntimeKind::AppleContainer {
+            let reason = "Apple Container cannot inspect an image it has replaced";
+            return Err(DockerError::InspectFailed(reason.into()));
+        }
+        let id = self.inspect_format("container", "{{.Image}}", name)?;
+        self.fresh_image(name, String::from_utf8_lossy(&id).trim())
     }
 
     /// The `KEY=value` environment of a container. Errors never carry a value.
@@ -1455,6 +1513,76 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["plugin", "unknown-options"]
         );
+    }
+
+    /// Each runtime reports the part of a source it mounted in its own place.
+    #[test]
+    fn a_reported_mount_tells_which_part_of_its_source_it_holds() {
+        use crate::containers::fresh_inputs::delivered;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("key"), "").unwrap();
+        let source = dir.path().to_string_lossy().into_owned();
+        let volume =
+            json!({"Type": "volume", "Name": "gcloud", "Destination": "/root", "RW": true});
+        let bind = json!({"Type": "bind", "Source": source, "Destination": "/root", "RW": true});
+        let with = |mount: &Value, key: &str, value: Value| {
+            let mut mount = mount.clone();
+            mount[key] = value;
+            mount
+        };
+        let asked = |options: Value| json!([with(&options, "Target", json!("/root/"))]);
+        // (the mount in `Mounts`, `HostConfig.Mounts`, the path inside the volume, whether a
+        // bind leaves out what is mounted below it)
+        let rows = [
+            (volume.clone(), Value::Null, "key", false),
+            (
+                volume.clone(),
+                asked(json!({"VolumeOptions": {"Subpath": "sub"}})),
+                "sub/key",
+                false,
+            ),
+            (
+                with(&volume, "SubPath", json!("/sub")),
+                Value::Null,
+                "sub/key",
+                false,
+            ),
+            (
+                with(&bind, "Options", json!(["rbind"])),
+                Value::Null,
+                "",
+                false,
+            ),
+            (
+                with(&bind, "Options", json!(["bind"])),
+                Value::Null,
+                "",
+                true,
+            ),
+            (
+                bind.clone(),
+                asked(json!({"BindOptions": {"NonRecursive": true}})),
+                "",
+                true,
+            ),
+        ];
+        for (mount, asked, within, shallow) in rows {
+            let inspected = json!([{
+                "Id": "id",
+                "State": {"Running": true},
+                "Mounts": [mount],
+                "HostConfig": {"Mounts": asked},
+            }]);
+            let held = ContainerRuntime::reported_mounts(&inspected, true, true).unwrap();
+            let (source, inside, _) = delivered(&held, "/root/key").unwrap().unwrap();
+            assert_eq!(inside, std::path::Path::new(within), "{inspected}");
+            assert_eq!(
+                matches!(source, MountSource::Shallow(_)),
+                shallow,
+                "{inspected}"
+            );
+        }
     }
 
     #[test]

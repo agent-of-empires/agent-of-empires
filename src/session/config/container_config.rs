@@ -4377,6 +4377,7 @@ pub(crate) fn build_container_config(
         shared_credential_mounts,
         agent_tool: agent_identity(agent_selection.tool, config_tool),
         provider_inputs: provider_input_names(&providers),
+        provider_sources: None,
         workspace_root_identity: None,
         run_policy: RunPolicy {
             privileged: sandbox_config.privileged,

@@ -889,6 +889,7 @@ impl Instance {
         // Held across create so the inode cannot be freed and reused meanwhile.
         let root_before = Self::open_workspace_root(&config);
         config.workspace_root_identity = root_before.as_ref().map(|(_, identity)| *identity);
+        config.provider_sources = container.sources_at_create(&config);
         let (container_id, created) = container.create(&config)?;
         // A timed-out create can return a container already there, built from
         // another config: its label, not this config's identity, describes it.

@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use crate::session::{Config, ContainerRuntimeName};
 use crate::util::truncate_id;
 pub use container_interface::InspectedContainer;
+use container_interface::ProviderSources;
 pub use container_interface::{
     ContainerConfig, EnvEntry, NamedVolumeMount, RunPolicy, VolumeMount,
 };
@@ -264,6 +265,11 @@ impl DockerContainer {
     pub fn provider_inputs_match(&self, config: &ContainerConfig) -> Result<bool> {
         self.runtime
             .provider_inputs_match(&self.name, &self.image, config)
+    }
+
+    /// See `ContainerConfig::provider_sources`.
+    pub(crate) fn sources_at_create(&self, config: &ContainerConfig) -> Option<ProviderSources> {
+        self.runtime.sources_at_create(config)
     }
 
     pub fn mount_fingerprint_matches(&self, config: &ContainerConfig) -> Result<Option<bool>> {

@@ -411,6 +411,8 @@ case "$1" in
         name= workdir= generation= agent= fingerprint= providers=
         : > "$root/run-env"
         : > "$root/run-args"
+        # What `containers.conf` adds, which no argument asks for.
+        if [ -e "$root/unseen-env" ]; then cat "$root/unseen-env" > "$root/run-env"; fi
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --name) name=$2; shift 2 ;;
@@ -450,6 +452,7 @@ case "$1" in
         printf '%s' "$fingerprint" > "$resource/fingerprint"
         printf '%s' "$providers" > "$resource/providers"
         mv "$root/run-env" "$resource/env"
+        if [ -e "$root/unseen-mounts" ]; then cp "$root/unseen-mounts" "$resource/mounts"; fi
         if [ -n "${wsroot+x}" ]; then printf '%s' "$wsroot" > "$resource/root"; fi
         printf '%s' true > "$resource/running"
         printf '%s\n' "$id"
@@ -1014,8 +1017,19 @@ mod tests {
             // 774a86c370 removed it, then failed to create another from the missing file.
             ("claude", vertex, (proj, "", OTHER), (proj2, "", GONE), refused),
         ];
-        for (row, running) in rows.iter().flat_map(|row| [(row, false), (row, true)]) {
-            let &(agent, pick, then, now, expected) = row;
+        const UNSEEN: &str = "OTHER=1\nANTHROPIC_VERTEX_PROJECT_ID=unseen\n";
+        const UNSEEN_MOUNT: &str = r#"[{"Type":"bind","Source":"/etc/hosts","Destination":"/root/.config/gcloud/application_default_credentials.json","RW":false}]"#;
+        // What the runtime adds to each container unasked. 411a641a40 replaced the refused.
+        #[rustfmt::skip]
+        let unseen = [
+            ("unseen-env", UNSEEN, ("claude", vertex, (None, "", ""), (None, "", ""), refused)),
+            ("unseen-env", UNSEEN, ("claude", vertex, (None, "", OTHER), (None, "", UNSEEN), kept)),
+            ("unseen-env", UNSEEN, ("claude", vertex, (proj, "", ""), (proj, "", ""), kept)),
+            ("unseen-mounts", UNSEEN_MOUNT, ("claude", vertex, (None, "", ""), (None, "", ""), refused)),
+        ];
+        let rows = rows.into_iter().map(|row| ("", "", row)).chain(unseen);
+        for (row, running) in rows.flat_map(|row| [(row, false), (row, true)]) {
+            let (added, content, (agent, pick, then, now, expected)) = row;
             let ((host_then, hook_then, file_then), (host_now, hook_now, file_now)) = (then, now);
             let case = format!("{row:?} running={running}");
             let set_host = |value: Option<&str>| match value {
@@ -1050,6 +1064,9 @@ mod tests {
                 crate::session::sandbox_login::claude::fixtures::credential(u64::MAX / 2);
             std::fs::write(claude.join(".credentials.json"), credential).unwrap();
             let (runtime, _path) = construction_runtime();
+            if !added.is_empty() {
+                std::fs::write(runtime.path().join(added), content).unwrap();
+            }
             let project = runtime.path().join("project");
             std::fs::create_dir(&project).unwrap();
             let mut instance = construction_instance(&project);

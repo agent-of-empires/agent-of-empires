@@ -617,8 +617,11 @@ impl RuntimeBase {
                 );
             }
             // Also when empty: a container without it was created before it existed.
-            let names = serde_json::json!(config.provider_inputs);
-            push("--label", format!("{PROVIDER_INPUTS_LABEL}={names}"));
+            let inputs = match &config.provider_sources {
+                Some(sources) => serde_json::json!(sources),
+                None => serde_json::json!(config.provider_inputs),
+            };
+            push("--label", format!("{PROVIDER_INPUTS_LABEL}={inputs}"));
             if let Some(root) = config.workspace_root_identity {
                 push(
                     "--label",

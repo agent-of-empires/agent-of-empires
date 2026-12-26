@@ -1,9 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::error::{DockerError, Result};
-#[cfg(test)]
-use super::fresh_inputs::MountSource;
-use super::fresh_inputs::{delivered, same_delivery, FreshImage, FreshInputs, Mounted};
+use super::fresh_inputs::{
+    delivered, same_delivery, FreshImage, FreshInputs, MountSource, Mounted,
+};
 use super::runtime::RuntimeKind;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -218,6 +218,9 @@ pub struct ContainerConfig {
     /// The variables and container paths (those start with `/`) the agent's providers can
     /// set or mount. Labelled at create by name, never with a value or a host path.
     pub provider_inputs: BTreeSet<String>,
+    /// Labelled in place of `provider_inputs`, which it repeats. Set just before the create,
+    /// from the final config.
+    pub(crate) provider_sources: Option<ProviderSources>,
     /// Labelled at create so the container carries the root it was built against
     /// through an interrupted publication and any later adoption.
     pub workspace_root_identity: Option<crate::session::DirectoryIdentity>,
@@ -230,6 +233,53 @@ pub(crate) const SHARED_CREDENTIAL_MOUNTS_LABEL: &str =
 pub(crate) const AGENT_TOOL_LABEL: &str = "com.agent-of-empires.agent-tool";
 
 pub(crate) const PROVIDER_INPUTS_LABEL: &str = "com.agent-of-empires.provider-inputs";
+
+/// Which provider inputs a container got from the sources AoE reads, when it was created.
+/// Holds names and container paths, never a value or a host path.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ProviderSources {
+    inputs: BTreeSet<String>,
+    /// The variables something other than the image set.
+    set: BTreeSet<String>,
+    /// The mounts over a declared path, and whether each brings something from outside the
+    /// container. A volume the image declares is left out.
+    mounted: BTreeMap<String, bool>,
+}
+
+/// The provider-inputs label.
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum CreatedFor {
+    /// The declared names alone: the container has no record of their sources.
+    Names(BTreeSet<String>),
+    Sources(ProviderSources),
+}
+
+impl CreatedFor {
+    fn names(&self) -> &BTreeSet<String> {
+        match self {
+            Self::Names(names) => names,
+            Self::Sources(sources) => &sources.inputs,
+        }
+    }
+
+    /// The record, if it covers `name`.
+    fn sources_of(&self, name: &str) -> Option<&ProviderSources> {
+        match self {
+            Self::Sources(sources) if sources.inputs.contains(name) => Some(sources),
+            _ => None,
+        }
+    }
+}
+
+/// Whose image to read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImageOf {
+    /// The one the existing container was created from.
+    Container,
+    /// The one a new container would be created from.
+    Replacement,
+}
 
 /// The workspace root's `dev:ino` when the container was created.
 pub(crate) const WORKSPACE_ROOT_LABEL: &str = "com.agent-of-empires.workspace-root";
@@ -245,23 +295,26 @@ impl ContainerConfig {
     /// the container was created for. Absence is a value, and which source supplies one does
     /// not matter (see [`FreshInputs`]). A name whose new value cannot be determined is an
     /// error, never a mismatch: the caller removes a container that does not match. So is a
-    /// mismatch no new container could be created to fix. Nothing is read without a name.
+    /// mismatch no new container could be created to fix, and one a new container may repeat,
+    /// because the existing one holds what no source AoE reads gave it (`created_for`). A
+    /// container without a record for the name is replaced, which writes one, except on
+    /// Podman, whose `containers.conf` is such a source. Nothing is read without a name.
     ///
-    /// `env` is the container's `KEY=value` list. `image` is the image a new container would
-    /// use, read only for a variable no other source sets and a path a mount of its parent
-    /// feeds, which a volume of the image would cover. `mounts_of` reads
+    /// `env` is the container's `KEY=value` list. `image` is read only for a variable no
+    /// other source sets and a path a mount of its parent feeds, which a volume of the image
+    /// would cover. `mounts_of` reads
     /// the mounts of the container it names, or of the existing one for `None`. For
     /// `forwards_proxies` see [`FreshInputs::variable`].
     pub(super) fn provider_inputs_match(
         &self,
         kind: RuntimeKind,
-        created_for: BTreeSet<String>,
+        created_for: CreatedFor,
         env: impl FnOnce() -> Result<Vec<String>>,
-        image: impl Fn() -> Result<FreshImage>,
+        image: impl Fn(ImageOf) -> Result<FreshImage>,
         mounts_of: impl Fn(Option<&str>) -> Result<Vec<Mounted>>,
         forwards_proxies: impl Fn(bool) -> Option<bool>,
     ) -> Result<bool> {
-        let names: BTreeSet<_> = self.provider_inputs.union(&created_for).collect();
+        let names: BTreeSet<_> = self.provider_inputs.union(created_for.names()).collect();
         let (paths, keys): (Vec<&String>, Vec<_>) =
             names.into_iter().partition(|name| name.starts_with('/'));
         let Some(first) = keys.first().or(paths.first()) else {
@@ -278,12 +331,14 @@ impl ContainerConfig {
             entries.find_map(|e| Some(e.strip_prefix(key)?.strip_prefix('=')?.to_string()))
         };
         let env = env()?;
+        let created_from = || image(ImageOf::Container).unwrap_or_default();
+        let without_record = kind != RuntimeKind::Podman;
         let read = std::cell::OnceCell::new();
         let image = || -> std::result::Result<&FreshImage, String> {
             if let Some(image) = read.get() {
                 return Ok(image);
             }
-            let image = image().map_err(|error| {
+            let image = image(ImageOf::Replacement).map_err(|error| {
                 format!(
                     "AoE cannot read the image a new container would use, which may set it \
                      ({error}); pull the image, then retry"
@@ -294,14 +349,33 @@ impl ContainerConfig {
         let mut differs = None;
         for key in keys {
             let held = value(&env, key);
+            let left_to_image = std::cell::Cell::new(false);
             let from_image = || {
+                left_to_image.set(true);
                 let image = image().map_err(|reason| unknown(key, reason))?;
                 Ok(value(&image.env, key))
             };
             let planned = fresh.variable(key, from_image, &forwards_proxies)?;
-            if planned != held {
-                differs = Some(key);
+            if planned == held {
+                continue;
             }
+            // Anything but the image outranks every source AoE does not read.
+            let settled = held.is_none() || planned.is_some() && !left_to_image.get();
+            let known = || {
+                let sources = created_for.sources_of(key);
+                sources.map_or(without_record, |sources| sources.set.contains(key))
+                    || value(&created_from().env, key) == held
+            };
+            if !settled && !known() {
+                let reason = "the container holds a value that AoE did not see a source for when \
+                              it was created, such as `[containers] env` or `env_host` in \
+                              Podman's containers.conf, so a new one may hold it too; set the \
+                              variable in sandbox.environment or with `-e` in \
+                              sandbox.extra_run_args, or take it out of the runtime's \
+                              configuration and remove the container";
+                return Err(unknown(key, reason.into()));
+            }
+            differs = Some(key);
         }
         if !paths.is_empty() {
             let held = mounts_of(None)?;
@@ -318,15 +392,80 @@ impl ContainerConfig {
                 }
             }
             for path in paths {
-                if !same_delivery(&at(&planned, path)?, &at(&held, path)?) {
-                    differs = Some(path);
+                let new = at(&planned, path)?;
+                if matches!(new, Some((MountSource::Shallow(_), ..))) {
+                    let reason = "sandbox.extra_run_args binds a directory over it without the \
+                                  mounts below, which AoE cannot compare; use a plain bind";
+                    return Err(unknown(path, reason.into()));
                 }
+                if same_delivery(&new, &at(&held, path)?) {
+                    let recorded = created_for.sources_of(path).into_iter();
+                    let recorded = recorded.flat_map(|sources| &sources.mounted);
+                    let recorded = recorded.filter(|(_, outside)| **outside).map(|(at, _)| at);
+                    if FreshInputs::withdrew_unreported(path, &planned, &held, recorded) {
+                        differs = Some(path);
+                    }
+                    continue;
+                }
+                let volume = |at: &std::path::Path| {
+                    let volumes = created_from().volumes;
+                    volumes.iter().any(|v| std::path::Path::new(v) == at)
+                };
+                let known = |mount: &Mounted| {
+                    let sources = created_for.sources_of(path);
+                    let recorded = sources.map_or(without_record, |sources| {
+                        let outside = sources.mounted.get(&*mount.path.to_string_lossy());
+                        outside.is_some_and(|outside| *outside || mount.is_empty())
+                    });
+                    recorded || mount.is_empty() && volume(&mount.path)
+                };
+                if let Some(reason) = fresh.unseen_mount(path, &planned, &held, known, volume) {
+                    return Err(unknown(path, reason));
+                }
+                differs = Some(path);
             }
         }
         if let Some(name) = differs {
             fresh.check_env_files(name)?;
         }
         Ok(differs.is_none())
+    }
+
+    /// The record of a container about to be created from this config, or `None` when no
+    /// provider input is declared or AoE cannot read the arguments. A source AoE sees but
+    /// cannot read counts as one. `mounts_of` and `forwards_proxies` are as for
+    /// [`Self::provider_inputs_match`].
+    pub(super) fn sources_at_create(
+        &self,
+        kind: RuntimeKind,
+        mounts_of: impl Fn(&str) -> Result<Vec<Mounted>>,
+        forwards_proxies: impl Fn(bool) -> Option<bool>,
+    ) -> Option<ProviderSources> {
+        if self.provider_inputs.is_empty() {
+            return None;
+        }
+        let fresh = FreshInputs::new(self, kind).ok()?;
+        let mounts = fresh.mounts(self, mounts_of).ok()?;
+        let inputs = &self.provider_inputs;
+        let (paths, keys): (Vec<&String>, Vec<_>) =
+            inputs.iter().partition(|name| name.starts_with('/'));
+        let set = keys.into_iter().filter(|key| {
+            let without_image = fresh.variable(key, || Ok(None), &forwards_proxies);
+            !matches!(without_image, Ok(None))
+        });
+        let mut mounted = BTreeMap::new();
+        for mount in &mounts {
+            let over = |path: &&String| std::path::Path::new(path).starts_with(&mount.path);
+            if paths.iter().any(over) {
+                let path = mount.path.to_string_lossy().into_owned();
+                *mounted.entry(path).or_default() |= !mount.is_empty();
+            }
+        }
+        Some(ProviderSources {
+            inputs: inputs.clone(),
+            set: set.cloned().collect(),
+            mounted,
+        })
     }
 
     /// [`Self::provider_inputs_match`] for a Docker container created from `built`.
@@ -337,11 +476,13 @@ impl ContainerConfig {
         let env = entries
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
+        let sources = built.sources_at_create(RuntimeKind::Docker, |_| Ok(vec![]), |_| None);
+        let names = || CreatedFor::Names(built.provider_inputs.clone());
         let matched = self.provider_inputs_match(
             RuntimeKind::Docker,
-            built.provider_inputs.clone(),
+            sources.map_or_else(names, CreatedFor::Sources),
             || Ok(env),
-            || Ok(FreshImage::default()),
+            |_| Ok(FreshImage::default()),
             |_| {
                 let mounts = built.volumes.iter().map(|v| {
                     let source = MountSource::Host(v.host_path.clone());
@@ -430,7 +571,8 @@ mod tests {
     /// Each row's container declares `KEY`, `OLD` (its former agent's) and `/root/key`; the
     /// plan sets `KEY` to 1 by an env file, or by `-e` for `INHERIT`, and binds file `a`, or
     /// for `VOLUME` has the named volume `gcloud` at `/root` instead.
-    /// `None` is an unknown, which keeps the container and refuses the launch.
+    /// AoE set every one of them at the creation. `None` is an unknown, which keeps the
+    /// container and refuses the launch.
     #[test]
     fn a_container_is_reused_for_what_it_holds() {
         use RuntimeKind::{AppleContainer as Apple, Docker, Podman};
@@ -496,6 +638,9 @@ mod tests {
             (Podman, "VOLUME", "KEY=1", "", "gcloud=/root", same),
             (Apple, "VOLUME", "KEY=1", "", "gcloud=/root", same),
             (Docker, "VOLUME", "KEY=1", "", "other=/root", Some(false)),
+            // 411a641a40 kept it: the path reads another file of the same volume.
+            (Docker, "VOLUME", "KEY=1", "", "gcloud=/root/key", Some(false)),
+            (Docker, "VOLUME", "KEY=1", "", "gcloud=/", Some(false)),
             (Docker, "VOLUME", "KEY=1", "", "", Some(false)),
             (Docker, "VOLUME -v /root/key", "KEY=1", "", "gcloud=/root ANON", same),
             (Docker, "VOLUME", "KEY=1", "/root/key", "gcloud=/root ANON", same),
@@ -526,11 +671,23 @@ mod tests {
             };
             plan.run_policy.extra_run_args = args.split_whitespace().map(String::from).collect();
             let list = |env: &str| Ok(env.split_whitespace().map(String::from).collect());
+            let at = |mount: &str| {
+                mount
+                    .split_once('=')
+                    .map_or("/root/key", |(_, at)| at)
+                    .into()
+            };
+            let recorded = mounted.split_whitespace().filter(|mount| *mount != "ANON");
             let matched = plan.provider_inputs_match(
                 kind,
-                ["OLD".to_string()].into(),
+                CreatedFor::Sources(ProviderSources {
+                    inputs: ["KEY", "OLD", "/root/key"].map(String::from).into(),
+                    set: ["KEY", "OLD"].map(String::from).into(),
+                    mounted: recorded.map(|mount| (at(mount), true)).collect(),
+                }),
                 || list(env),
-                || match image {
+                |of| match image {
+                    _ if of == ImageOf::Container => Err(DockerError::InspectFailed(String::new())),
                     "absent" => Err(DockerError::InspectFailed(String::new())),
                     path if path.starts_with('/') => Ok(FreshImage {
                         volumes: vec![path.to_string()],
@@ -568,13 +725,13 @@ mod tests {
         // A failed inspect decides nothing, and nothing is read without a declared name.
         let unread = |names: &[&str]| {
             let failed = || Err(DockerError::InspectFailed(String::new()));
-            let names = names.iter().map(|name| name.to_string()).collect();
+            let names = CreatedFor::Names(names.iter().map(|name| name.to_string()).collect());
             let plan = ContainerConfig::default();
             let matched = plan.provider_inputs_match(
                 Docker,
                 names,
                 failed,
-                || Err(DockerError::InspectFailed(String::new())),
+                |_| Err(DockerError::InspectFailed(String::new())),
                 |_| Err(DockerError::InspectFailed(String::new())),
                 |_| None,
             );
@@ -585,6 +742,150 @@ mod tests {
         let unlabelled = crate::session::config::container_config::bundled_provider_inputs;
         assert!(unlabelled("codex").is_empty());
         assert!(unlabelled("work-claude:claude").contains("CLAUDE_CODE_USE_VERTEX"));
+    }
+
+    /// The runtime of each row adds something at every creation that no argument asks for,
+    /// as Podman's `containers.conf` does. The container is refused while a new one may hold
+    /// it too, and one that is replaced is not replaced again.
+    #[test]
+    fn what_a_runtime_adds_unseen_never_replaces_the_container_twice() {
+        use RuntimeKind::{AppleContainer as Apple, Docker, Podman};
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["a", "b", "key"] {
+            std::fs::write(dir.path().join(file), "").unwrap();
+        }
+        let host = |file: &str| dir.path().join(file).to_string_lossy().into_owned();
+        let deep = "-v gcloud:/root/key";
+        let (bind, shallow) = (
+            "--mount type=bind,src=@,dst=/root",
+            "--mount type=bind,src=@,dst=/root,bind-nonrecursive",
+        );
+        let (same, replaced) = (Some(true), Some(false));
+        let image_volume = "/root/key";
+        let (parent, ignored) = ("-v gcloud:/root", "-v gcloud:/root --image-volume=ignore");
+        // (runtime, image env or volume, what the runtime adds, extra_run_args at creation
+        // and at the launch, reused). Added: an `env` entry, an `env_host` one after `^`, a
+        // mount as source=path, or `ignore` for `image_volume_mode`.
+        #[rustfmt::skip]
+        let rows = [
+            // 411a641a40 replaced each refused row on every launch.
+            (Podman, "", "OLD=h", "", "", None),
+            (Podman, "", "^OLD=h", "", "", None),
+            (Podman, "OLD=i", "^OLD=h", "", "", None),
+            (Podman, "", "^OLD=h", "--unsetenv OLD", "--unsetenv OLD", None),
+            (Docker, "", "OLD=h", "", "", None),
+            (Podman, "OLD=i", "OLD=h", "", "", same),
+            (Podman, "", "OLD=h", "", "-e OLD=h", same),
+            (Podman, "", "OLD=h", "", "-e OLD=x", replaced),
+            (Podman, "", "OLD=h", "-e OLD=x", "", replaced),
+            (Podman, "", "", "-e OLD=x", "", replaced),
+            (Podman, "", "", "-e OLD=x", "-e OLD=x", same),
+            (Podman, "", "b=/root/key", "", "", None),
+            (Podman, "", "b=/root/key", parent, parent, None),
+            (Podman, "", "tmpfs=/root/key", parent, parent, None),
+            (Podman, "", "b=/root/key", "", "-v @/b:/root/key", same),
+            (Podman, "", "b=/root/key", "", "-v @/a:/root/key", replaced),
+            (Podman, "", "", parent, "", replaced),
+            (Podman, "", "", parent, parent, same),
+            (Podman, image_volume, "ignore", parent, parent, None),
+            (Docker, image_volume, "ignore", parent, parent, None),
+            (Podman, image_volume, "ignore", parent, ignored, same),
+            (Podman, image_volume, "ignore", parent, "", replaced),
+            (Podman, image_volume, "", parent, parent, same),
+            // What of a source the path gets. 411a641a40 kept every one of these.
+            (Docker, "", "", deep, parent, replaced),
+            (Podman, "", "", parent, deep, replaced),
+            (Docker, "", "", deep, deep, same),
+            (Docker, "", "", bind, bind, same),
+            (Docker, "", "", bind, shallow, None),
+            (Docker, "", "", shallow, bind, replaced),
+            (Podman, "", "", "-v @/a:/root/key:O", "", replaced),
+            // It replaced this one too.
+            (Podman, "", "", parent, "-v gcloud:/root:ro", replaced),
+        ];
+        let plan = |args: &str| {
+            let args = args.replace('@', &host(""));
+            let mut plan = ContainerConfig {
+                provider_inputs: ["OLD", "/root/key"].map(String::from).into(),
+                ..Default::default()
+            };
+            plan.run_policy.extra_run_args = args.split_whitespace().map(String::from).collect();
+            plan
+        };
+        let no_other = |_: &str| -> Result<Vec<Mounted>> { unreachable!() };
+        for row in rows {
+            let (kind, image, added, created, launched, reused) = row;
+            let is_volume = image.starts_with('/');
+            let list = |on: bool, entry: &str| {
+                let entry = Some(entry.to_string()).filter(|entry| on && !entry.is_empty());
+                entry.into_iter().collect::<Vec<_>>()
+            };
+            let fresh_image = || FreshImage {
+                env: list(!is_volume, image),
+                volumes: list(is_volume, image),
+            };
+            let create = |args: &str| {
+                let plan = plan(args);
+                let sources = plan.sources_at_create(kind, no_other, |_| None).unwrap();
+                let label = serde_json::to_string(&sources).unwrap();
+                assert!(
+                    !label.contains(&host("")) && !label.contains("OLD="),
+                    "{label}"
+                );
+                let fresh = FreshInputs::new(&plan, kind).unwrap();
+                let (mount, env_host) = (added.split_once("=/"), added.strip_prefix('^'));
+                // Later entries win, and the last mount of a path.
+                let mut env = list(mount.is_none() && env_host.is_none(), added);
+                env.extend(fresh_image().env);
+                env.extend(env_host.map(String::from));
+                let set = fresh.variable("OLD", || Ok(None), |_| None).unwrap();
+                env.extend(set.map(|value| format!("OLD={value}")));
+                let mut mounts = Vec::new();
+                if let Some((source, path)) = mount {
+                    let source = match source {
+                        "tmpfs" => MountSource::Empty,
+                        file => MountSource::Host(host(file)),
+                    };
+                    mounts.push(Mounted::new(&format!("/{path}"), source, false));
+                }
+                mounts.extend(fresh.mounts(&plan, no_other).unwrap());
+                // Podman does not report an overlay.
+                mounts.retain(|mount| !matches!(mount.source, MountSource::Unknown(_)));
+                if added != "ignore" {
+                    fresh.add_image_volumes(&mut mounts, &fresh_image());
+                }
+                (label, env, mounts)
+            };
+            let launch = |(label, env, mounts): (String, Vec<String>, Vec<Mounted>)| {
+                let matched = plan(launched).provider_inputs_match(
+                    kind,
+                    serde_json::from_str(&label).unwrap(),
+                    || Ok(env),
+                    |_| Ok(fresh_image()),
+                    |_| Ok(mounts.clone()),
+                    |_| None,
+                );
+                if let Err(error) = &matched {
+                    assert!(matches!(error, DockerError::ProviderInputUnknown { .. }));
+                    assert!(!error.to_string().contains("OLD="), "{error}");
+                }
+                matched.ok()
+            };
+            assert_eq!(launch(create(created)), reused, "{row:?}");
+            assert_ne!(launch(create(launched)), replaced, "{row:?} again");
+        }
+        // A label from before the record lists names alone.
+        for (kind, reused) in [(Podman, None), (Docker, replaced), (Apple, replaced)] {
+            let matched = plan("").provider_inputs_match(
+                kind,
+                serde_json::from_str(r#"["OLD"]"#).unwrap(),
+                || Ok(vec!["OLD=x".into()]),
+                |_| Ok(FreshImage::default()),
+                |_| Ok(Vec::new()),
+                |_| None,
+            );
+            assert_eq!(matched.ok(), reused, "{kind:?}");
+        }
     }
 
     #[test]
