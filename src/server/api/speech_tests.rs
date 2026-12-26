@@ -386,7 +386,7 @@ async fn each_cloud_provider_gets_the_request_it_documents() {
 #[tokio::test]
 async fn an_answer_that_is_only_the_hints_is_no_text() {
     let _fixture = fixture();
-    let hints = speech::clean_hints("fix(web): the login page");
+    let hints = speech::clean_hints(&[], "fix(web): the login page");
     let echo = format!("{}.", hints.join(", ").replace("aoe", "AoE"));
     for (answer, wanted) in [
         (echo.as_str(), ""),
@@ -417,7 +417,7 @@ fn every_provider_is_listed() {
 }
 
 #[tokio::test]
-async fn a_provider_switch_applies_to_the_next_recording() {
+async fn a_provider_switch_applies_to_the_next_recording_and_my_words_stay_home() {
     let fixture = fixture();
     let ours = speech_server().await;
     let (status, body) = fixture
@@ -428,21 +428,32 @@ async fn a_provider_switch_applies_to_the_next_recording() {
         }))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let word = json!({ "word": "pull request", "heard": ["pool request"] });
+    let path = "/api/speech/words";
+    let (status, body) = fixture.call(Method::PUT, path, "", word.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let fixture = &fixture;
+    // Both servers answer with what they got, so the recording can hold what they heard.
     let sent = || async move {
         let (status, body) = fixture
             .call(
                 Method::POST,
                 "/api/speech/transcriptions",
                 "Ratatui",
-                "RIFF\0\0\0\0WAVEsound",
+                "RIFF\0\0\0\0WAVE a pool request",
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
         answer["text"].as_str().unwrap().to_string()
     };
-    assert!(sent().await.contains("name=\"prompt\""));
+    let text = sent().await;
+    assert!(
+        text.contains("name=\"prompt\"")
+            && text.contains("pull request, Ratatui, aoe")
+            && text.contains("WAVE a pull request"),
+        "{text}"
+    );
 
     // A test cannot serve a cloud address, so the switch is saved as `PUT /api/speech` saves it.
     let xai = Connection {
@@ -456,7 +467,8 @@ async fn a_provider_switch_applies_to_the_next_recording() {
     assert!(
         text.starts_with("/v1/stt ")
             && text.contains("name=\"keyterm\"")
-            && !text.contains("prompt"),
+            && !text.contains("prompt")
+            && text.contains("WAVE a pool request"),
         "{text}"
     );
 }

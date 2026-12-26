@@ -13,6 +13,7 @@ use serde_json::json;
 use super::mutation_guard::ElevatedMutationGuard;
 use super::{api_error, api_error_with_code_header, cityhall_block, AppState};
 use crate::daemon::ApiErrorCode;
+use crate::server::speech::words::{self, SaveWord};
 use crate::server::speech::{self, ConnectRequest, Connection, SignIn, SpeechError};
 
 const HINTS_HEADER: &str = "aoe-speech-hints";
@@ -33,11 +34,11 @@ async fn stored<T: Send + 'static>(
         .map_err(anyhow::Error::from)
         .and_then(|result| result)
         .map_err(|e| {
-            tracing::error!(target: "http.api.speech", "speech connection file: {e:#}");
+            tracing::error!(target: "http.api.speech", "speech store: {e:#}");
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "speech_store_failed",
-                "The saved speech connection cannot be used",
+                "The saved speech settings cannot be used",
             )
         })
 }
@@ -139,6 +140,46 @@ pub async fn delete_speech(_guard: ElevatedMutationGuard) -> Response {
     }
 }
 
+pub async fn get_speech_words(State(state): State<Arc<AppState>>) -> Response {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    match stored(words::load).await {
+        Ok(list) => Json(list.shown()).into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn change_words(
+    change: impl FnOnce(&mut words::MyWords) -> Result<(), String> + Send + 'static,
+) -> Response {
+    match stored(|| words::change(change)).await {
+        Ok(Ok(shown)) => Json(shown).into_response(),
+        Ok(Err(refused)) => api_error(StatusCode::BAD_REQUEST, "speech_word_refused", refused),
+        Err(response) => response,
+    }
+}
+
+pub async fn put_speech_word(Json(request): Json<SaveWord>) -> Response {
+    change_words(|list| list.set(request)).await
+}
+
+#[derive(serde::Deserialize)]
+pub struct DeleteWord {
+    word: String,
+}
+
+pub async fn delete_speech_word(Json(request): Json<DeleteWord>) -> Response {
+    change_words(move |list| {
+        list.remove(&request.word);
+        Ok(())
+    })
+    .await
+}
+
 pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
     if !(wav.starts_with(b"RIFF") && wav.get(8..12) == Some(b"WAVE")) {
         return api_error(
@@ -151,7 +192,6 @@ pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
         .get(HINTS_HEADER)
         .map(|value| percent_encoding::percent_decode(value.as_bytes()).decode_utf8_lossy())
         .unwrap_or_default();
-    let hints = speech::clean_hints(&shown);
     let connection = match configured().await {
         Ok(connection) => connection,
         Err(response) => return response,
@@ -166,10 +206,24 @@ pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
             "The Speech server was changed during the recording. Try again to use the new one",
         );
     }
-    match speech::transcribe(&connection, wav.to_vec(), &hints).await {
-        Ok(text) => Json(json!({ "text": text })).into_response(),
-        Err(e) => e.into_response(),
-    }
+    // Without a list that can be read, dictation still works.
+    let my_words = if connection.strategy().my_words() {
+        stored(words::load).await.unwrap_or_default().hints()
+    } else {
+        Vec::new()
+    };
+    let hints = speech::clean_hints(&my_words, &shown);
+    let text = match speech::transcribe(&connection, wav.to_vec(), &hints).await {
+        Ok(text) => text,
+        Err(e) => return e.into_response(),
+    };
+    let text = if my_words.is_empty() {
+        text
+    } else {
+        let heard = text.clone();
+        stored(move || words::apply(&heard)).await.unwrap_or(text)
+    };
+    Json(json!({ "text": text })).into_response()
 }
 
 #[cfg(test)]
