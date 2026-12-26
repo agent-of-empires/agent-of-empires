@@ -2137,6 +2137,18 @@ pub struct PendingApproval {
     /// the pre-#3741 projection.
     #[serde(default)]
     pub choice: bool,
+    /// The decision a pane approval already took while the plugin's report still
+    /// names its prompt (`Allow`, `AllowAlways`, or `Deny`); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_decision: Option<String>,
+    /// True when only `accepted_decision` may be retried; a retry publishes a fresh
+    /// reply and wakes the pane again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retry: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
