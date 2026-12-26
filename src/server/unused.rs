@@ -31,10 +31,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Unused {
     /// When an unused Session's count started. Any use since the last look clears it.
-    pub(crate) fn since(&self, row: &Instance) -> Option<Timestamp> {
+    pub(crate) fn since(&self, row: &Instance, pinned: &HashSet<String>) -> Option<Timestamp> {
         let start = *lock(&self.found).get(&row.id)?;
-        let unused = !lock(&self.views).contains_key(&row.id) && row.unused_since() == Some(start);
-        unused.then_some(start)
+        let shown = lock(&self.views).contains_key(&row.id);
+        (!shown && row.unused_since(pinned) == Some(start)).then_some(start)
     }
 
     /// The Sessions shown since the last look; those still open stay for the next one.
@@ -153,13 +153,14 @@ async fn find(
         let hidden = rows.iter().filter(hidden);
         hidden.map(|row| row.id.as_str()).collect()
     };
+    let pinned = crate::session::pinned_workspaces(&rows);
     let busy = tokio::task::spawn_blocking(busy_terminals).await??;
 
     let mut found = HashMap::new();
     let mut kept: HashSet<&str> = HashSet::new();
     for row in rows.iter().filter(|row| old(row)) {
         let start = row.unused_count_start();
-        if row.unused_since().is_none()
+        if row.unused_since(&pinned).is_none()
             || shown.contains(&row.id)
             || hidden.contains(row.id.as_str())
             || crate::tmux::any_owned_live_pane(busy.iter().map(String::as_str), &row.id, |_| false)

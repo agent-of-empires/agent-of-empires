@@ -665,8 +665,9 @@ pub(super) async fn set_archived(
             }
             if if_unused {
                 let live = worker_state.instances.blocking_read();
+                let pinned = crate::session::pinned_workspaces(live.iter());
                 let live = live.iter().find(|live| live.id == worker_id);
-                if live.and_then(|live| worker_state.unused.since(live)).is_none() {
+                if live.and_then(|live| worker_state.unused.since(live, &pinned)).is_none() {
                     return Err(LifecycleTargetError::NoLongerUnused.into());
                 }
             }

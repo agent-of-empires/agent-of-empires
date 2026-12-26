@@ -1,6 +1,8 @@
 //! When a Session counts as unused (CONTEXT.md **Unused**). This is what its stored row can
 //! tell; `server::unused` adds what only the Daemon sees, such as an open view.
 
+use std::collections::HashSet;
+
 use super::{Instance, Status};
 use crate::time::{Duration, Timestamp};
 
@@ -23,15 +25,17 @@ impl Instance {
     }
 
     /// The start of the count, or `None` while the row itself shows the Session in use or kept.
-    pub fn unused_since(&self) -> Option<Timestamp> {
+    /// A pin keeps every Session of its workspace, as it lifts them all: `pinned` comes from
+    /// [`super::pinned_workspaces`].
+    pub fn unused_since(&self, pinned: &HashSet<String>) -> Option<Timestamp> {
         let kept = !matches!(self.shown_status(), Status::Idle | Status::Stopped)
             || self.is_dismissed()
-            || self.is_pinned()
             || self.is_hidden()
             || self.pending_initial_turn.is_some()
             || !self.queued_prompts.is_empty()
             || !self.scheduled_prompts.is_empty()
-            || self.needs_you();
+            || self.needs_you()
+            || pinned.contains(&self.workspace_id());
         (!kept).then(|| self.unused_count_start())
     }
 }
@@ -43,37 +47,34 @@ mod tests {
     #[test]
     fn counts_from_the_last_use_unless_the_row_is_kept() {
         let ago = |days| Timestamp::now() - Duration::days(days);
+        let since = |row: &Instance| row.unused_since(&HashSet::new());
         let used = ago(10);
         let mut row = Instance::new("unused", "/tmp/unused");
         row.created_at = used;
-        assert_eq!(row.unused_since(), Some(used));
+        assert_eq!(since(&row), Some(used));
+        let pinned = HashSet::from([row.workspace_id()]);
+        assert_eq!(row.unused_since(&pinned), None, "its workspace is pinned");
 
-        let kept: [(&str, fn(&mut Instance)); 8] = [
+        let kept: [(&str, fn(&mut Instance)); 7] = [
             ("running", |row| row.status = Status::Running),
             ("waiting", |row| row.status = Status::Waiting),
             ("in error", |row| row.status = Status::Error),
             ("a shell stored as Idle", |row| row.tool = "shell".into()),
-            ("pinned", |row| row.pin()),
             ("hidden", |row| row.hide()),
             ("unread", |row| row.mark_unread()),
             ("scheduled message", |row| {
-                row.scheduled_prompts = vec![crate::session::ScheduledPrompt {
-                    id: "later".into(),
-                    text: "check".into(),
-                    due_at: None,
-                    delivery_started: false,
-                    delivery_attempt: None,
-                }]
+                let later = r#"[{"id":"1","text":"check"}]"#;
+                row.scheduled_prompts = serde_json::from_str(later).unwrap();
             }),
         ];
         for (name, keep) in kept {
             let mut row = row.clone();
             keep(&mut row);
-            assert_eq!(row.unused_since(), None, "{name}");
+            assert_eq!(since(&row), None, "{name}");
         }
 
         row.snoozed_until = Some(ago(4));
-        assert_eq!(row.unused_since(), row.snoozed_until, "snooze that ran out");
+        assert_eq!(since(&row), row.snoozed_until, "snooze that ran out");
 
         let restarts: [(&str, fn(&mut Instance)); 3] = [
             ("snooze ended early", |row| row.unsnooze()),
@@ -89,7 +90,7 @@ mod tests {
         for (name, restart) in restarts {
             let mut row = row.clone();
             restart(&mut row);
-            assert!(row.unused_since() > Some(ago(1)), "{name}");
+            assert!(since(&row) > Some(ago(1)), "{name}");
             assert_eq!(row.last_activity_at(), used, "{name} is not a use");
         }
     }

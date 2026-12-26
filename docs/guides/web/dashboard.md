@@ -165,7 +165,7 @@ A session is never pinned and sunk at once, but the transitions are one-step in 
 
 Once a session has gone unused for 3 days its row says **unused**, here and in the TUI. A line at the top of the list offers **Archive all**, and **Don't mark these** if you'd rather not be told. After archiving, **Archive automatically** has the Daemon archive each session itself once it has gone unused for 7 days. The TUI asks the same above its status bar, answered with `+` or `-`. All of it is one setting, [Unused Sessions](../configuration.md#session).
 
-Opening a session, sending it a message and any turn of its agent count as use. Left alone are sessions that are pinned, hidden, unread, waiting on you or in error, that are open in a browser or terminal, that have a message queued or scheduled, or where something still runs: the agent, its background work or a command in a side terminal. A session that manages another stays as long as that one is in use. Unarchiving or restoring a session starts its days over, and so does the end of a snooze.
+Opening a session, sending it a message and any turn of its agent count as use. Left alone are sessions that are pinned, hidden, unread, waiting on you or in error, that are open in a browser or terminal, that have a message queued or scheduled, or where something still runs: the agent, its background work or a command in a side terminal. A pin keeps every session that shares the worktree, as it lifts them all. A session that manages another stays as long as that one is in use. Unarchiving or restoring a session starts its days over, and so does the end of a snooze.
 
 ### Multi-select and bulk triage
 
