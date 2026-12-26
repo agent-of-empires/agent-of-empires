@@ -1243,6 +1243,8 @@ impl Instance {
         self.record_launch_declaration(prepared.launch_declaration.take());
         if let Some(execution) = prepared.execution.take() {
             let attested = self.attested_claude_store_route(&execution);
+            let native_launch =
+                matches!(execution.agent, super::execution::NativeAgent::Builtin(_));
             let container_cwd = execution
                 .inputs
                 .container
@@ -1296,7 +1298,8 @@ impl Instance {
                         provenance: ConversationProvenance::Preallocated,
                         transcript_path: None,
                     });
-                if matches!(prepared.expected_conversation.intent, ResumeIntent::Default)
+                if native_launch
+                    && matches!(prepared.expected_conversation.intent, ResumeIntent::Default)
                     && super::execution::transcript_confirms_reserved_claude_conversation(
                         &binding,
                         container_cwd.as_deref(),
@@ -1948,6 +1951,52 @@ mod tests {
             (minted.session_id, minted.launch_id, minted.confirmed),
             (sid, launch, false)
         );
+    }
+
+    /// A takeover with sidecar capture launches a conversation the fallback recorded on its
+    /// recorded store, and leaves confirming the id to the plugin although a transcript exists.
+    #[test]
+    #[serial_test::serial]
+    fn a_sidecar_takeover_keeps_the_recorded_store_and_reads_no_transcript() {
+        use crate::session::test_support::{
+            install_login_shell_path_command, isolate_app_dir_at, EnvGuard,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir_at(tmp.path());
+        let _path = install_login_shell_path_command(tmp.path(), "claude", "#!/bin/sh\nexit 1\n");
+        let [recorded, ambient] = ["recorded", "ambient"].map(|name| {
+            let store = tmp.path().join(name);
+            std::fs::create_dir(&store).unwrap();
+            store.canonicalize().unwrap()
+        });
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let _store = EnvGuard::set(&[("CLAUDE_CONFIG_DIR", recorded.clone())]);
+        let mut inst = Instance::new("takeover", tmp.path().to_str().unwrap());
+        inst.tool = "claude".into();
+        super::super::test_helpers::seed_claude_transcript(&mut inst, sid);
+        crate::plugin::host_api::tests::install_capture_plugin_at("aoe.capture", "claude", 75);
+
+        for (provenance, configured, store) in [
+            (ConversationProvenance::Observed, &ambient, &recorded),
+            (ConversationProvenance::Preallocated, &recorded, &recorded),
+        ] {
+            let _store = EnvGuard::set(&[("CLAUDE_CONFIG_DIR", configured.clone())]);
+            let mut inst = inst.clone();
+            inst.agent_session_binding.as_mut().unwrap().provenance = provenance.clone();
+            let mut prepared = inst
+                .prepare_launch_command(inst.conversation_state())
+                .unwrap();
+            let execution = prepared.execution.as_ref().unwrap();
+            assert!(matches!(execution.agent, NativeAgent::Declared(_)));
+            assert_eq!(&execution.binding.stores, std::slice::from_ref(store));
+            assert!(execution.routing.contains(&(
+                "CLAUDE_CONFIG_DIR".into(),
+                Some(store.to_str().unwrap().into())
+            )));
+            inst.apply_prepared_launch_state(&mut prepared, None);
+            assert_eq!(inst.agent_session_binding.unwrap().provenance, provenance);
+        }
     }
 
     /// A declaration updated to a resume-only flag after an accepted absence report resumes the
