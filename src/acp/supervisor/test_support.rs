@@ -135,6 +135,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 lease: lease.clone(),
                 container: None,
                 pinned: None,
+                adopted_fork: None,
             },
         );
         drop(workers);
@@ -469,6 +470,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 lease: lease.clone(),
                 container,
                 pinned: None,
+                adopted_fork: None,
             },
         );
         lease
@@ -678,6 +680,7 @@ pub fn spawn_request(session_id: &str) -> SpawnRequest {
         model_config: Default::default(),
         stored_acp_session_id: None,
         fork_from: None,
+        fork_parent_session_id: None,
         sandbox_continuation: super::SandboxContinuation::Persisted,
         seed_history_replay: false,
         prior_conversation: false,
@@ -726,6 +729,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         seed_history_replay: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
+        fork_children: Default::default(),
         artifact_dir: None,
         proxy: None,
         degraded: None,

@@ -527,6 +527,8 @@ pub(super) async fn stop_native_auxiliary(
     let namespace = state.profile_namespace.read().await;
     let lock = state.instance_lock(id).await;
     let guard = lock.lock().await;
+    // What does not land here is written below under the stop's own flocks.
+    super::acp_events::drain_unstored_session_changes(state, id).await;
     let mut instance = state
         .instances
         .read()
@@ -595,11 +597,30 @@ pub(super) async fn stop_native_auxiliary(
         } else {
             None
         };
-        if tool_only {
-            instance.advance_auxiliary_generation_in(&native)?;
-        } else {
-            instance.acquire_lifecycle_reservation(&native, LifecycleOperation::Stop, None)?;
+        let mut kept = super::acp_events::KeptSessionChanges::of(
+            &worker_state,
+            &instance.id,
+            &instance.source_profile,
+        )?;
+        if let Some(kept) = &mut kept {
+            // Before the generation advances, so the kept clear is not dropped as stale.
+            native.commit_metadata(&mut |rows, _| {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == instance.id) {
+                    kept.apply(row);
+                }
+                Ok(())
+            })?;
         }
+        let advanced = if tool_only {
+            instance.advance_auxiliary_generation_in(&native)
+        } else {
+            instance.acquire_lifecycle_reservation(&native, LifecycleOperation::Stop, None)
+        };
+        if let Some(kept) = kept {
+            // The worker outlives this stop, so the assignment it queued follows the row.
+            kept.landed(&worker_state, &instance.id, instance.lifecycle_generation);
+        }
+        advanced?;
         let effect = (|| -> anyhow::Result<()> {
             native.check_available()?;
             for target in targets.iter().flatten() {
@@ -892,6 +913,14 @@ pub(crate) async fn ensure_native_container_terminal(
             (instance, namespace)
         };
         let mut scope = Some(acquire_scope());
+        // The terminal's launch advances the generation a kept clear is bound to.
+        anyhow::ensure!(
+            handle.block_on(super::acp_events::drain_unstored_session_changes(
+                &worker_state,
+                &worker_id
+            )),
+            super::acp_events::SessionChangesUnsaved
+        );
         let mut instance = handle
             .block_on(worker_state.instances.read())
             .iter()

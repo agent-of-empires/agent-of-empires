@@ -138,7 +138,7 @@ pub async fn spawn_acp(
         exclusion = crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true) => {
             match exclusion {
                 Ok(exclusion) => exclusion,
-                Err(_) => return session_not_found(),
+                Err(error) => return launch_error_response("launch exclusion", &error),
             }
         }
     };
@@ -614,7 +614,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         exclusion = crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true) => {
             match exclusion {
                 Ok(exclusion) => exclusion,
-                Err(_) => return session_not_found(),
+                Err(error) => return launch_error_response("launch exclusion", &error),
             }
         }
     };
@@ -1347,7 +1347,7 @@ pub async fn switch_acp_agent(
     .await
     {
         Ok(exclusion) => exclusion,
-        Err(_) => return session_not_found(),
+        Err(error) => return launch_error_response("launch exclusion", &error),
     };
     // Custom agents are profile-specific, so the instance is needed to validate.
     let Some(instance) = find_instance(&state, &id).await else {
@@ -1450,6 +1450,7 @@ pub async fn switch_acp_agent(
         model_config: Default::default(),
         stored_acp_session_id: None,
         fork_from: None,
+        fork_parent_session_id: None,
         seed_history_replay: false,
         prior_conversation: false,
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Fresh,
@@ -1609,7 +1610,7 @@ pub async fn switch_acp_provider(
     .await
     {
         Ok(exclusion) => exclusion,
-        Err(_) => return session_not_found(),
+        Err(error) => return launch_error_response("launch exclusion", &error),
     };
     // Held from the first read through the respawn, as `spawn_acp` takes it:
     // between the shutdown and the persisted pick the reconciler would
@@ -4073,5 +4074,59 @@ mod tests {
             state.acp_supervisor.is_running(&id).await,
             "refused before the old worker was stopped"
         );
+    }
+
+    /// A spawn or a manual restart refuses while a clear the store refused stays off disk,
+    /// then lands it and starts fresh rather than resuming the id it dropped.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn launches_land_a_kept_clear_before_they_launch() {
+        use crate::server::test_support as support;
+        for restart in [false, true] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let project = tempfile::tempdir().unwrap();
+            let (launcher, launched) =
+                support::capturing_launcher(|config| config.stored_acp_session_id.clone());
+            let (state, id, failing) =
+                support::refused_clear_for_test(project.path(), launcher).await;
+            let launch = || async {
+                let req = SpawnAcpRequest {
+                    agent: None,
+                    model: None,
+                    additional_dirs: Vec::new(),
+                    provider_env: Vec::new(),
+                };
+                if restart {
+                    restart_acp_inner(state.clone(), id.clone(), req).await
+                } else {
+                    spawn_acp(State(state.clone()), Path(id.clone()), Ok(Json(req)))
+                        .await
+                        .into_response()
+                }
+            };
+
+            let refused = launch().await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{restart}"
+            );
+            assert_eq!(
+                refused.headers()["aoe-error-code"],
+                "session_changes_unsaved"
+            );
+            assert!(launched.lock().unwrap().is_empty(), "{restart}");
+
+            drop(failing);
+            support::accept_runtime_read_cache_for_test(&state).await;
+            launch().await;
+            let launched = launched.lock().unwrap();
+            assert!(
+                !launched.is_empty() && launched.iter().all(Option::is_none),
+                "{restart}: {launched:?}"
+            );
+            let disk = support::load_instances_from_disk_for_test("default");
+            assert_eq!(disk[0].acp_session_id, None, "{restart}");
+        }
     }
 }

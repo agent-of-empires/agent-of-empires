@@ -167,6 +167,8 @@ fn claim_context_reset(
                     if !newer {
                         instance.acp_session_id = None;
                         instance.fork_pending = None;
+                        instance.fork_parent_session_id = None;
+                        instance.fork_children = None;
                         if reset.retired_import {
                             instance.import_pending = None;
                         }
@@ -229,7 +231,8 @@ pub(crate) fn prepare_acp_context(
     continuation: crate::acp::supervisor::SandboxContinuation,
 ) -> Result<AcpLaunchContext> {
     let storage = crate::session::Storage::new_unwatched(profile)?;
-    storage.update(|instances, _| {
+    // A launch must not quarantine an unreadable neighbouring row while it clears fork markers.
+    storage.update_complete(|instances, _| {
         let instance = instances
             .iter_mut()
             .find(|instance| instance.id == id)

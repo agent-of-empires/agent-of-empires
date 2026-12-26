@@ -282,6 +282,7 @@ pub(crate) fn spawn_request_for(
         model_config: instance.acp_model_config.clone(),
         stored_acp_session_id: instance.acp_session_id.clone(),
         fork_from: instance.fork_pending.clone(),
+        fork_parent_session_id: instance.fork_parent_session_id.clone(),
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Persisted,
         sandbox_info,
         workspace_info: instance.workspace_info.clone(),
@@ -322,6 +323,13 @@ async fn launch_store_for(
     .map_err(|error| launch_error_response("session launch preflight", &error))
 }
 
+pub(crate) fn session_changes_unsaved_response() -> Response {
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::SessionChangesUnsaved,
+        "The session's cleared conversation is not saved yet; retry shortly",
+    )
+}
+
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         return crate::server::api::start_blocked_response(*blocked);
@@ -338,6 +346,9 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     }
     if error.is::<crate::session::SessionGone>() {
         return session_not_found();
+    }
+    if error.is::<crate::server::acp_events::SessionChangesUnsaved>() {
+        return session_changes_unsaved_response();
     }
     if error.is::<crate::session::LifecycleReservationError>() {
         return (
@@ -1157,10 +1168,10 @@ mod tests {
                         crate::server::acp_reconciler::seed_in_flight_status(&state, &id).await;
                     } else {
                         crate::server::acp_events::recover_structured_unread_after_lag(
+                            &state.profile_namespace,
                             &state.instances,
                             &state.session_service,
                             &state.instance_locks,
-                            crate::file_watch::FileWatchService::noop(),
                             &state.status_tx,
                             &state.retry_starting,
                             &state.boot_seeds,

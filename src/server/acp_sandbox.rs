@@ -37,6 +37,30 @@ impl LaunchExclusion {
             None
         };
         let instance = state.instance_lock(id).await.lock_owned().await;
+        // A clear still kept off disk would let the launch resume the id it dropped. The task
+        // owns the guards, so a cancelled launch never leaves the drain half done unlocked.
+        let (drainer, wanted) = (state.clone(), id.to_owned());
+        let (namespace, instance, drained) = tokio::spawn(async move {
+            let drained =
+                crate::server::acp_events::drain_unstored_session_changes(&drainer, &wanted).await;
+            (namespace, instance, drained)
+        })
+        .await
+        .context("kept session changes drain failed to join")?;
+        if !drained {
+            return Err(crate::server::acp_events::SessionChangesUnsaved.into());
+        }
+        // A crash after an import or fork launch emptied the event log restarts its seqs, and a
+        // new change must still follow the last one the row recorded.
+        let saved = {
+            let rows = state.instances.read().await;
+            rows.iter()
+                .find(|row| row.id == id)
+                .and_then(|row| row.acp_change_seq)
+        };
+        if let Some(seq) = saved {
+            state.acp_supervisor.observe_stored_seq(id, seq);
+        }
         Ok(Self {
             state,
             namespace: Some(namespace),

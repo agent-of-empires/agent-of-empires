@@ -372,6 +372,8 @@ impl Instance {
         self.agent_provider = None;
         self.import_pending = None;
         self.fork_pending = None;
+        self.fork_parent_session_id = None;
+        self.fork_children = None;
 
         self.agent_name = None;
     }

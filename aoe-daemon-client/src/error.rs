@@ -78,6 +78,8 @@ pub enum ApiErrorCode {
     CleanupPlanCapacity,
     RenameNotApplied,
     QueueClearNotSaved,
+    /// A cleared conversation is still not saved, so a launch could resume the id it dropped.
+    SessionChangesUnsaved,
     /// The Client withdrew this queue removal (`POST .../queue/{promptId}/keep`) before it ran.
     QueueRemovalWithdrawn,
     /// The project path is not a directory on the Daemon host.
@@ -245,6 +247,7 @@ impl ApiErrorCode {
             Self::CleanupPlanCapacity => "cleanup_plan_capacity",
             Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
+            Self::SessionChangesUnsaved => "session_changes_unsaved",
             Self::QueueRemovalWithdrawn => "queue_removal_withdrawn",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
@@ -468,7 +471,8 @@ impl ApiErrorCode {
             Self::OutcomeUnconfirmed
             | Self::CleanupInventoryUnavailable
             | Self::RenameNotApplied
-            | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::WorkerNotReady
+            | Self::SessionChangesUnsaved => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -540,6 +544,7 @@ impl ApiErrorCode {
             b"cleanup_plan_capacity" => Self::CleanupPlanCapacity,
             b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
+            b"session_changes_unsaved" => Self::SessionChangesUnsaved,
             b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
@@ -1090,6 +1095,7 @@ mod tests {
             CleanupPlanCapacity,
             RenameNotApplied,
             QueueClearNotSaved,
+            SessionChangesUnsaved,
             QueueRemovalWithdrawn,
             WorkingDirMissing,
             BranchNotFound,

@@ -377,15 +377,69 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(self.cancelled_spawn(&lease).await);
             }
         }
-        // Clear a partial replay from a failed import before session/load re-emits it.
-        if config.seed_history_replay {
-            self.sink.clear_session_events(session_id);
+        // Clear a partial replay from a failed import or fork before session/load re-emits it;
+        // a launch on a log it could not clear would keep the earlier attempt's roster.
+        if let Some(error) = config
+            .seed_history_replay
+            .then(|| self.sink.clear_session_events(session_id).err())
+            .flatten()
+        {
+            let error = AcpError::Spawn(format!("clear the earlier attempt's events: {error:#}"));
+            publish_rejection(&error, |event| {
+                self.publish_next(session_id, &event);
+            });
+            self.reap_failed_launch(&lease).await;
+            return Err(SupervisorError::Acp(error));
         }
         for notice in &mcp_notices {
             self.publish_next(session_id, notice);
         }
 
-        config.logged_subagents = self.sink.logged_subagent_ids(session_id);
+        if let (Some(fork_from), Some(parent)) = (&config.fork_from, &req.fork_parent_session_id) {
+            let roster = match self.sink.latest_subagents(parent, fork_from) {
+                Ok(children) => match req.launch_admission.clone() {
+                    Some(admission) => {
+                        let (id, from) = (session_id.to_string(), fork_from.clone());
+                        let namespace = match admission.namespace.clone() {
+                            Some(namespace) => Some(namespace.read_owned().await),
+                            None => None,
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            let _namespace = namespace;
+                            record_fork_children(
+                                &*admission.store,
+                                admission.generation,
+                                &id,
+                                &from,
+                                &children,
+                            )
+                            .map(|()| children)
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.into()))
+                        .map_err(|error| format!("record the fork's subagent roster: {error:#}"))
+                    }
+                    None => Ok(children),
+                },
+                Err(error) => Err(format!("read the fork parent's subagents: {error}")),
+            };
+            match roster {
+                Ok(children) => config.fork_children = children,
+                Err(error) => {
+                    let error = AcpError::Spawn(error);
+                    publish_rejection(&error, |event| {
+                        self.publish_next(session_id, &event);
+                    });
+                    self.reap_failed_launch(&lease).await;
+                    return Err(SupervisorError::Acp(error));
+                }
+            }
+        }
+        config.logged_subagents = self
+            .sink
+            .logged_subagent_parents(session_id)
+            .into_keys()
+            .collect();
         // The client observes the Lease cancellation during its handshake.
         // Retain its result so retirement can still delete adapter-side state.
         let mut launched =
@@ -584,7 +638,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 reservation,
                 client,
                 inbound,
-                (identity, context_reset, container, pinned),
+                (identity, context_reset, container, pinned, None),
                 kind,
             )
             .await?;
@@ -857,6 +911,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 seed_history_replay,
                 prior_conversation: req.prior_conversation,
                 logged_subagents: Default::default(),
+                fork_children: Default::default(),
                 artifact_dir: crate::session::artifacts::session_artifact_dir(&req.session_id).ok(),
                 adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
                 proxy,
@@ -892,10 +947,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             Option<PendingContextReset>,
             Option<String>,
             super::Classified,
+            super::AdoptedFork,
         ),
         kind: WorkerKind,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
-        let (identity, context_reset, container, pinned) = installation;
+        let (identity, context_reset, container, pinned, adopted_fork) = installation;
         let lease = reservation.lease().clone();
         let mut workers = self.workers.lock().await;
         if worker_registry::stop_requested(session_id) {
@@ -962,11 +1018,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         }) {
             self.publish_rate_limit_auto_resumed(session_id, resets_at, true);
         }
+        let fork_launch = owes_fork_children(&kind, adopted_fork.is_some());
         let drain_task = self.start_drain_task(
             session_id.to_string(),
             lease.clone(),
             inbound,
             context_reset,
+            fork_launch,
         );
         let client_for_resume =
             (!resumable.is_empty() || !open_tasks.is_empty()).then(|| Arc::clone(&client));
@@ -982,6 +1040,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 lease,
                 container,
                 pinned: Some(pinned),
+                adopted_fork,
             },
         );
         drop(workers);
@@ -1119,6 +1178,28 @@ impl<S: BroadcastSink> Supervisor<S> {
         in_flight_turn: bool,
         sandbox: Option<(SandboxInfo, PathBuf)>,
     ) -> Result<(), SupervisorError> {
+        self.attach_forked(
+            session_id,
+            cwd,
+            additional_dirs,
+            in_flight_turn,
+            sandbox,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::attach`] for a row that may be a fork pending its children:
+    /// `fork` is its `fork_pending` and the roster its launch recorded.
+    pub async fn attach_forked(
+        &self,
+        session_id: String,
+        cwd: PathBuf,
+        additional_dirs: Vec<PathBuf>,
+        in_flight_turn: bool,
+        sandbox: Option<(SandboxInfo, PathBuf)>,
+        fork: Option<(String, Vec<crate::acp::state::SubagentRecord>)>,
+    ) -> Result<(), SupervisorError> {
         match self
             .begin_resume(
                 &session_id,
@@ -1128,8 +1209,16 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await?
         {
             ResumeReservationOutcome::Reserved(r) => {
-                self.attach_inner(session_id, cwd, additional_dirs, in_flight_turn, sandbox, r)
-                    .await
+                self.attach_inner(
+                    session_id,
+                    cwd,
+                    additional_dirs,
+                    in_flight_turn,
+                    sandbox,
+                    fork,
+                    r,
+                )
+                .await
             }
             ResumeReservationOutcome::AlreadyPresent => {
                 Err(SupervisorError::AlreadyRunning(session_id))
@@ -1138,6 +1227,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Attach body, run under a reservation from `begin_resume`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn attach_inner(
         &self,
         session_id: String,
@@ -1145,6 +1235,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
         sandbox: Option<(SandboxInfo, PathBuf)>,
+        fork: Option<(String, Vec<crate::acp::state::SubagentRecord>)>,
         mut reservation: ResumeReservation,
     ) -> Result<(), SupervisorError> {
         let record = match reservation.attach_record.take() {
@@ -1265,9 +1356,16 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         };
 
+        // A fork adopted before its children were durable still owes them.
+        let adopted_fork = fork.clone();
+        let fork = fork.map(|(from, children)| crate::acp::acp_client::ForkRoster {
+            from,
+            children,
+            logged: self.sink.logged_subagent_parents(&session_id),
+        });
         let client = await_resume(
             reservation.cancellation(),
-            AcpClient::attach(
+            AcpClient::attach_forked(
                 record.socket_path.clone(),
                 cwd,
                 additional_dirs,
@@ -1284,6 +1382,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 record.degraded.is_some(),
                 record.adapter_compat.clone(),
                 Some(&pinned.execution),
+                fork,
             ),
         )
         .await;
@@ -1317,7 +1416,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             reservation,
             client,
             inbound,
-            (Some(identity), context_reset, container, pinned),
+            (
+                Some(identity),
+                context_reset,
+                container,
+                pinned,
+                adopted_fork,
+            ),
             WorkerKind::Attached,
         )
         .await?;
@@ -1333,6 +1438,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
         Ok(())
     }
+}
+
+/// Whether the worker's first events carry a fork's children, which must be
+/// stored before the session is assigned.
+fn owes_fork_children(kind: &WorkerKind, adopted_fork: bool) -> bool {
+    adopted_fork
+        || matches!(kind, WorkerKind::Runner { spawn_config } if spawn_config.fork_from.is_some())
 }
 
 pub fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
@@ -1918,13 +2030,14 @@ async fn capture_durable_launch(
     let id = session_id.to_owned();
     tokio::task::spawn_blocking(move || {
         let storage = crate::session::Storage::open_unwatched(&profile)
+            .map(CompleteStorage)
             .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?;
         let _lock = storage
+            .0
             .acquire_instance_lifecycle_lock(&id)
             .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?;
-        let row = storage
-            .load()
-            .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
+        let row = crate::session::SessionStore::load(&storage)
+            .map_err(|error| admission_error(error, &id))?
             .into_iter()
             .find(|row| row.id == id)
             .ok_or_else(|| SupervisorError::SessionGone(id.clone()))?;
@@ -1948,6 +2061,75 @@ async fn capture_durable_launch(
     .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
 }
 
+/// A plain store for an admission without a daemon store: an undecodable row fails its
+/// reads and writes instead of being quarantined out of the catalogue.
+struct CompleteStorage(crate::session::Storage);
+
+impl crate::session::SessionStore for CompleteStorage {
+    fn storage(&self) -> &crate::session::Storage {
+        &self.0
+    }
+
+    fn load(&self) -> anyhow::Result<Vec<crate::session::Instance>> {
+        self.0
+            .load_complete_with_groups()
+            .map(|(rows, _)| rows)
+            .map_err(|error| error.context(crate::session::NativeStoreUnavailable))
+    }
+
+    fn check_available(&self) -> anyhow::Result<()> {
+        crate::session::SessionStore::check_available(&self.0)
+    }
+
+    fn configuration(
+        &self,
+        profile: Option<&str>,
+    ) -> anyhow::Result<crate::session::config::Config> {
+        crate::session::SessionStore::configuration(&self.0, profile)
+    }
+
+    fn sandbox_configuration(
+        &self,
+        base: &crate::session::config::SandboxConfig,
+        project: &std::path::Path,
+    ) -> anyhow::Result<Option<crate::session::config::SandboxConfig>> {
+        crate::session::SessionStore::sandbox_configuration(&self.0, base, project)
+    }
+
+    fn commit(&self, mutation: &mut crate::session::SessionMutation<'_>) -> anyhow::Result<()> {
+        self.0.update_complete(mutation)
+    }
+
+    fn managed_capture_store_is_exclusive(
+        &self,
+        current: &crate::session::Instance,
+        backend: crate::agents::SessionCaptureBackend,
+        current_store: &std::path::Path,
+    ) -> anyhow::Result<bool> {
+        crate::session::SessionStore::managed_capture_store_is_exclusive(
+            &self.0,
+            current,
+            backend,
+            current_store,
+        )
+    }
+
+    fn commit_sandbox_checkpoint(
+        &self,
+        checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<'_>,
+    ) -> anyhow::Result<()> {
+        crate::session::SessionStore::commit_sandbox_checkpoint(&self.0, checkpoint)
+    }
+
+    fn migrate_sandbox_store(
+        &self,
+        id: &str,
+        runtime: &crate::containers::ContainerRuntime,
+    ) -> anyhow::Result<()> {
+        crate::session::SessionStore::migrate_sandbox_store(&self.0, id, runtime)
+    }
+}
+
 /// A stop cancelled an explicit resume whose caller observed its intent earlier. The
 /// in-memory stop fence precedes the durable token, so no token comparison is possible:
 /// the caller's observation is older than that stop.
@@ -1965,6 +2147,30 @@ fn stop_refusal(
         }
         other => other,
     }
+}
+
+/// Keep the roster a pending fork launches with, so adopting its runner reuses it.
+/// Store the roster on the admitted row only; a row from another generation or fork is left alone.
+pub fn record_fork_children(
+    store: &dyn crate::session::SessionStore,
+    generation: u64,
+    session_id: &str,
+    fork_from: &str,
+    children: &[crate::acp::state::SubagentRecord],
+) -> anyhow::Result<()> {
+    let _lifecycle = store
+        .storage()
+        .acquire_instance_lifecycle_lock(session_id)?;
+    store.commit_metadata(&mut |rows, _| {
+        if let Some(row) = rows.iter_mut().find(|row| {
+            row.id == session_id
+                && row.lifecycle_generation == generation
+                && row.fork_pending.as_deref() == Some(fork_from)
+        }) {
+            row.fork_children = Some(children.to_vec());
+        }
+        Ok(())
+    })
 }
 
 #[track_caller]
@@ -6333,6 +6539,93 @@ time.sleep(60)
         assert!(matches!(result, Err(SupervisorError::Acp(_))));
         assert_eq!(configs.len(), 1, "an unsettled runner blocks the relaunch");
         assert!(degraded_notices(&events).is_empty());
+    }
+
+    /// An adopted pending fork publishes its roster like a fresh fork launch.
+    #[test]
+    fn an_adopted_pending_fork_waits_for_its_stored_children() {
+        let mut forked = runner_config(PathBuf::from("/tmp/unused.sock"));
+        forked.fork_from = Some("parent".into());
+        let plain = || runner_config(PathBuf::from("/tmp/unused.sock"));
+        let runner = |config| WorkerKind::Runner {
+            spawn_config: Box::new(config),
+        };
+        assert!(owes_fork_children(&WorkerKind::Attached, true));
+        assert!(owes_fork_children(&runner(forked), false));
+        assert!(!owes_fork_children(&WorkerKind::Attached, false));
+        assert!(!owes_fork_children(&runner(plain()), false));
+    }
+
+    /// An admission without a daemon store refuses an undecodable row instead of quarantining it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_plain_admission_keeps_an_unreadable_neighbouring_row() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("fork", "/tmp");
+        row.fork_pending = Some("parent".into());
+        let id = row.id.clone();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row);
+                Ok(())
+            })
+            .unwrap();
+        let path = storage.sessions_path().to_path_buf();
+        let mut data: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data.push(serde_json::json!({"id": 5, "path": 5}));
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let refused = capture_durable_launch(Some("default"), &id, None, false).await;
+        assert!(matches!(
+            refused,
+            Err(SupervisorError::NativeStoreUnavailable)
+        ));
+        let plain = CompleteStorage(crate::session::Storage::open_unwatched("default").unwrap());
+        record_fork_children(&plain, 0, &id, "parent", &[]).unwrap_err();
+
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
+    }
+
+    /// A roster write through an admission captured before its profile was renamed is refused
+    /// rather than recreating the old profile, and the moved row keeps its pending fork for the
+    /// next launch to record.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_roster_write_after_a_profile_rename_is_refused() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("fork", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.source_profile = "work".into();
+        row.fork_pending = Some("parent".into());
+        let id = row.id.clone();
+        crate::session::Storage::new_unwatched("work")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(row);
+                Ok(())
+            })
+            .unwrap();
+        let (admission, _) = capture_durable_launch(Some("work"), &id, None, false)
+            .await
+            .unwrap();
+        let admission = admission.expect("an admission for the stored row");
+        let root = crate::session::get_app_dir().unwrap();
+        crate::session::purge_owners::initialize(&root).unwrap();
+        crate::session::rename_profile("work", "renamed").unwrap();
+
+        let generation = admission.generation;
+        record_fork_children(&*admission.store, generation, &id, "parent", &[]).unwrap_err();
+        assert!(!root.join("profiles/work").exists());
+        let moved = crate::session::Storage::new_unwatched("renamed")
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(moved[0].fork_pending.as_deref(), Some("parent"));
+        assert!(moved[0].fork_children.is_none());
     }
 
     /// A plugin update between setup and startup, of its env alone too, prepares the launch

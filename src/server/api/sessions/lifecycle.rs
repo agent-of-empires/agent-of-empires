@@ -617,6 +617,10 @@ pub async fn update_session_archive(
     };
     let lock = state.instance_lock(&id).await;
     let guard = lock.lock().await;
+    // What does not land here, the archive's own commit applies.
+    if body.archived {
+        crate::server::acp_events::drain_unstored_session_changes(&state, &id).await;
+    }
     let profile = {
         let instances = state.instances.read().await;
         let Some(instance) = instances.iter().find(|row| row.id == id) else {
@@ -636,6 +640,7 @@ pub async fn update_session_archive(
         let _title = crate::session::acquire_session_title_lock(&worker_id)?;
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&worker_id)?;
         tracing::info!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive locks acquired");
+        let mut kept = crate::server::acp_events::KeptSessionChanges::of(&worker_state, &worker_id, &profile)?;
         let mut candidate = None;
         let reserved = store.update(|rows, _| {
             let row = rows.iter_mut().find(|row| row.id == worker_id)
@@ -658,6 +663,7 @@ pub async fn update_session_archive(
                 row.unarchive();
                 return Ok(None);
             }
+            if let Some(kept) = &mut kept { kept.apply(row); }
             let generation = row.try_acquire_lifecycle_reservation(
                 LifecycleOperation::Stop, Instance::LIFECYCLE_RESERVATION_TTL, now,
             )?;
@@ -701,6 +707,7 @@ pub async fn update_session_archive(
         let Some((generation, mut instance)) = reserved else {
             return Ok(());
         };
+        if let Some(kept) = kept { kept.landed(&worker_state, &worker_id, generation); }
         let mut release = ArchiveReservationRelease {
             native: Some(native), id: worker_id.clone(), generation: Some(generation),
         };
@@ -876,6 +883,8 @@ pub async fn trash_session(
     };
     let lock = state.instance_lock(&id).await;
     let guard = lock.lock().await;
+    // What does not land here, the trash's own commit applies.
+    crate::server::acp_events::drain_unstored_session_changes(&state, &id).await;
     let profile = {
         let instances = state.instances.read().await;
         let Some(instance) = instances.iter().find(|row| row.id == id) else {
@@ -898,6 +907,7 @@ pub async fn trash_session(
         let store: &dyn crate::session::SessionStore = native;
         let title = crate::session::acquire_session_title_lock(&worker_id)?;
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&worker_id)?;
+        let mut kept = crate::server::acp_events::KeptSessionChanges::of(&worker_state, &worker_id, &profile)?;
         let instance = store.update(|rows, _| {
             let row = rows.iter_mut().find(|row| row.id == worker_id)
                 .ok_or(LifecycleTargetError::Missing)?;
@@ -920,6 +930,7 @@ pub async fn trash_session(
                     return Ok(None);
                 }
             }
+            if let Some(kept) = &mut kept { kept.apply(row); }
             row.try_acquire_lifecycle_reservation(
                 LifecycleOperation::Trash, Instance::LIFECYCLE_RESERVATION_TTL, crate::time::Timestamp::now(),
             )?;
@@ -930,6 +941,7 @@ pub async fn trash_session(
         let Some((mut instance, retrying)) = instance else {
             return Ok((crate::session::trash::RelocateOutcome::Skipped, None));
         };
+        if let Some(kept) = kept { kept.landed(&worker_state, &worker_id, instance.lifecycle_generation); }
         instance.source_profile = profile;
         instance.file_watch = Some(worker_state.file_watch.clone());
         let generation = instance.lifecycle_generation;
@@ -1103,6 +1115,10 @@ pub async fn restore_session(
     };
     let lock = state.instance_lock(&id).await;
     let guard = lock.lock().await;
+    // Restoring advances the generation a kept clear is bound to.
+    if !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await {
+        return crate::server::api::acp::session_changes_unsaved_response();
+    }
     let profile = {
         let instances = state.instances.read().await;
         let Some(instance) = instances.iter().find(|row| row.id == id) else {
@@ -1513,6 +1529,9 @@ pub(crate) fn lifecycle_rejection(
     state: &AppState,
     error: &anyhow::Error,
 ) -> Option<axum::response::Response> {
+    if error.is::<crate::server::acp_events::SessionChangesUnsaved>() {
+        return Some(crate::server::api::acp::session_changes_unsaved_response());
+    }
     if let Some(&busy) = error.downcast_ref::<super::restart_all::TargetBusy>() {
         let mut response = crate::server::api::api_error_with_code_header(
             ApiErrorCode::LifecycleLocked,
@@ -1822,6 +1841,7 @@ fn commit_structured_user_stop(
             .map_err(|_| crate::session::SessionGone)?;
     }
     let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
+    let mut kept = crate::server::acp_events::KeptSessionChanges::of(&state, id, profile)?;
     // Capture after the birth flock: a child born before this fence is ours to settle.
     let exact = worker.is_some();
     let (target, worker_fence) = if let Some((runner, term_grace, profile_retention)) = worker {
@@ -1867,6 +1887,9 @@ fn commit_structured_user_stop(
         if exact && matching.next().is_some() {
             return Err(crate::acp::supervisor::SupervisorError::Superseded(id.into()).into());
         }
+        if let Some(kept) = &mut kept {
+            kept.apply(row);
+        }
         generation = Some(reserve_structured_user_stop(row)?);
         if row
             .pending_initial_turn
@@ -1886,6 +1909,9 @@ fn commit_structured_user_stop(
         Err(error) if error.is::<crate::session::SessionCommitApplied>() => Err(error),
         Err(error) => return Err(error),
     };
+    if let (Some(kept), Some(generation)) = (kept, generation) {
+        kept.landed(&state, id, generation);
+    }
     let generation = generation.ok_or_else(|| anyhow::anyhow!("stop commit has no generation"))?;
     // Both flocks drop here, before a late constructor's admission or cleanup.
     Ok(StructuredStopCommit {
@@ -2012,6 +2038,8 @@ pub(crate) async fn stop_structured_with_commit(
     selected: StructuredStopTarget,
     initiator: Option<String>,
 ) -> Result<(), axum::response::Response> {
+    // What does not land here, the stop's own commit applies.
+    crate::server::acp_events::drain_unstored_session_changes(state, id).await;
     let worker_state = state.clone();
     let stop_id = id.to_owned();
     let exact = matches!(selected, StructuredStopTarget::Worker { .. });
@@ -2069,6 +2097,11 @@ async fn begin_structured_resume(
     use crate::session::SessionStore;
     if expected.status != Status::Stopped && !expected.is_idle_dormant() {
         return Ok((expected, None));
+    }
+    // The resume advances the generation a kept clear is bound to. The caller holds the
+    // namespace and instance guards.
+    if !crate::server::acp_events::drain_unstored_session_changes(state, &expected.id).await {
+        return Err(crate::server::api::acp::session_changes_unsaved_response());
     }
     let probe_state = state.clone();
     let probe_profile = expected.source_profile.clone();
@@ -4588,6 +4621,10 @@ async fn prepare_agent_session_inner(
     };
     let lock = state.instance_lock(&id).await;
     let guard = lock.clone().lock_owned().await;
+    // A clear still kept off disk would let the restart resume the id it dropped.
+    if !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await {
+        return crate::server::api::acp::session_changes_unsaved_response();
+    }
     let mut instance = {
         let instances = state.instances.read().await;
         let Some(instance) = instances.iter().find(|row| row.id == id) else {

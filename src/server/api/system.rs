@@ -2880,6 +2880,18 @@ async fn commit_bound_profile(
         _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         namespace = state.profile_namespace.write() => namespace,
     };
+    // A kept-change write whose caller was cancelled lands before the profile moves.
+    let fence = match &mutation {
+        ProfileMutation::Rename { name, .. } | ProfileMutation::Delete { name, .. } => {
+            let fence = state.profile_write_fence(name);
+            Some(tokio::select! {
+                biased;
+                _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                fence = fence.write_owned() => fence,
+            })
+        }
+        _ => None,
+    };
     let transaction = Transaction::try_acquire();
     if state.shutdown.is_cancelled() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -3028,6 +3040,12 @@ async fn commit_bound_profile(
         if let ProfileMutation::Rename { name, body } = &mutation {
             state.rename_served_profile(name, &body.new_name);
             crate::server::rename_profile_disk_watch(&state, name, &body.new_name).await;
+            crate::server::acp_events::rename_unstored_session_changes(
+                &state,
+                name,
+                &body.new_name,
+            )
+            .await;
         }
     }
     let loaded = match loaded {
@@ -3068,6 +3086,7 @@ async fn commit_bound_profile(
             }
             ProfileMutation::Rename { .. } => {}
             ProfileMutation::Delete { name, .. } => {
+                crate::server::acp_events::forget_unstored_session_changes(&state, name).await;
                 crate::server::remove_profile_disk_watch(&state, name).await
             }
             ProfileMutation::SetDefault(_) => {}
@@ -3075,6 +3094,7 @@ async fn commit_bound_profile(
     }
     drop(catalogue);
     drop(aliases);
+    drop(fence);
     drop(namespace);
     drop(_retirement);
     let snapshot = match state.runtime.publish(&state).await {

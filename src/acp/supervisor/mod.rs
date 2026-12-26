@@ -41,7 +41,9 @@ pub use agents::{
 };
 pub use drain::container_remains;
 pub use launch::enabled_container;
-pub use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
+pub use launch::{
+    declared_config_key, host_spawn_environment, record_fork_children, with_durable_launch,
+};
 pub use sink::{BroadcastSink, ChannelSink, DrainWriteQueue, Persisted};
 
 /// Post-startup respawns allowed within `RESTART_WINDOW` before the session is parked.
@@ -247,6 +249,9 @@ enum WorkerKind {
     Stdio,
 }
 
+/// A fork's parent session id and the children it still owes.
+type AdoptedFork = Option<(String, Vec<crate::acp::state::SubagentRecord>)>;
+
 #[derive(Clone)]
 pub(super) struct PendingContextReset {
     pub(super) profile: String,
@@ -268,6 +273,8 @@ struct WorkerHandle {
     /// attach, so a plugin change cannot make prompts disagree with the running adapter.
     /// `None` only for test fixtures, which resolve live.
     pinned: Option<Classified>,
+    /// An adopted fork's parent and children, kept until its assignment so a reattach still owes them.
+    adopted_fork: AdoptedFork,
 }
 
 impl From<WorkerStart> for AcpWorkerStart {
@@ -597,6 +604,8 @@ pub struct SpawnRequest {
     pub stored_acp_session_id: Option<String>,
     /// Parent ACP session id to `session/fork` from.
     pub fork_from: Option<String>,
+    /// AoE session holding the `fork_from` conversation, whose subagent children the fork copies.
+    pub fork_parent_session_id: Option<String>,
     pub sandbox_continuation: SandboxContinuation,
     pub sandbox_info: Option<SandboxInfo>,
     /// `Instance.workspace_info`; a sandboxed workspace container mounts its main repos too.

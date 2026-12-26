@@ -1182,6 +1182,7 @@ pub(crate) async fn start_server(
         cityhall_mode,
         instances,
         profile_namespace: Arc::new(RwLock::new(())),
+        profile_write_fences: Default::default(),
         profile_retirements: Default::default(),
         aliased_worker_stores: Default::default(),
         publication: Arc::new(RwLock::new(())),
@@ -1228,6 +1229,7 @@ pub(crate) async fn start_server(
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
+        unstored_session_changes: super::acp_events::UnstoredSessionChanges::load(),
         boot_seeds: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
@@ -1285,6 +1287,10 @@ pub(crate) async fn start_server(
     state.session_service.bind_native_state(&state);
 
     let app = build_router(state.clone());
+
+    if !state.read_only {
+        super::acp_events::recover_logged_clears(&state).await;
+    }
 
     // Maintenance starts persisted ACP workers, including later CLI additions.
 

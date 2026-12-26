@@ -5124,6 +5124,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         seed,
         crate::session::ForkSeed::Structured {
             parent_acp_session_id: acp_id.into(),
+            parent_session_id: Some(parent_id.clone()),
         }
     );
 }
@@ -5439,6 +5440,12 @@ fn a_fork_takes_toggles_and_workspace_from_the_elected_parent() {
     structured[1].acp_session_id = Some("parent-acp".into());
     structured[1].mcp_toggles = toggles("git");
     structured[1].workspace_info = Some(workspace("/ws/structured"));
+    for row in &mut structured {
+        row.source_profile = "work".into();
+    }
+    let mut dup = structured[1].clone();
+    dup.id = "dup".into();
+    let ambiguous = [structured[1].clone(), dup];
     let terminal = [terminal];
 
     for (label, elected, expected) in [
@@ -5455,6 +5462,21 @@ fn a_fork_takes_toggles_and_workspace_from_the_elected_parent() {
         (
             "missing",
             create::fork_parent("missing", true, &structured),
+            None,
+        ),
+        (
+            "unique source",
+            create::unique_structured_fork_source("parent-acp", "work", &structured),
+            Some(("git", "/ws/structured")),
+        ),
+        (
+            "source in another profile",
+            create::unique_structured_fork_source("parent-acp", "other", &structured),
+            None,
+        ),
+        (
+            "ambiguous source",
+            create::unique_structured_fork_source("parent-acp", "work", &ambiguous),
             None,
         ),
     ] {

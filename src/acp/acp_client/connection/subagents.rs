@@ -304,13 +304,48 @@ impl Shared {
                 let Some(record) = subagents.get_mut(&id) else {
                     continue;
                 };
-                record.cancel_capable = false;
-                if record.state.is_active() {
-                    record.state = SubagentState::Idle;
-                    record.stop_reason = Some("cancelled".into());
-                }
+                record.settle_without_adapter();
                 record.clone()
             };
+            self.emit(Event::SubagentUpdated {
+                subagent,
+                at: crate::time::Timestamp::now(),
+            })
+            .await;
+        }
+    }
+
+    /// Show a fork the parent's children, idle and once each, after `session/fork` succeeds.
+    /// A child the log already holds is not published again but still joins the roster.
+    pub(super) async fn publish_fork_children(
+        &self,
+        parent_acp: &str,
+        new_id: &str,
+        children: Vec<SubagentRecord>,
+    ) {
+        for mut subagent in children {
+            if subagent.parent_session_id == parent_acp {
+                subagent.parent_session_id = new_id.to_string();
+            }
+            subagent.settle_without_adapter();
+            if subagent.state == SubagentState::Unknown {
+                subagent.state = SubagentState::Idle;
+            }
+            let new = self
+                .logged_subagents
+                .lock()
+                .expect("logged subagents mutex poisoned")
+                .insert(subagent.session_id.clone());
+            {
+                let mut roster = self.subagents.lock().expect("subagents mutex poisoned");
+                if !new {
+                    roster
+                        .entry(subagent.session_id.clone())
+                        .or_insert(subagent);
+                    continue;
+                }
+                roster.insert(subagent.session_id.clone(), subagent.clone());
+            }
             self.emit(Event::SubagentUpdated {
                 subagent,
                 at: crate::time::Timestamp::now(),
@@ -799,6 +834,77 @@ mod tests {
                     None,
                     SubagentState::Idle,
                     Some("cancelled".into())
+                ),
+            ]
+        );
+    }
+
+    /// A fork's copied children are published idle, once each; a logged one only joins the roster.
+    #[tokio::test]
+    async fn fork_children_publish_idle_once_and_skip_logged() {
+        let (_ingress, shared, events) = harness();
+        shared
+            .logged_subagents
+            .lock()
+            .unwrap()
+            .insert("logged".into());
+        let child = |id: &str, state| SubagentRecord {
+            session_id: id.into(),
+            parent_session_id: "root".into(),
+            parent_tool_call_id: None,
+            title: None,
+            description: None,
+            state,
+            stop_reason: None,
+            error: None,
+            cancel_capable: true,
+            model: None,
+            background: false,
+            runs: 1,
+        };
+        let children = vec![
+            child("working", SubagentState::Running),
+            child("logged", SubagentState::Idle),
+            child("working", SubagentState::Idle),
+            SubagentRecord {
+                parent_session_id: "working".into(),
+                ..child("unknown", SubagentState::Unknown)
+            },
+        ];
+        shared.publish_fork_children("root", "fork", children).await;
+        let mut roster: Vec<_> = shared.subagents.lock().unwrap().keys().cloned().collect();
+        roster.sort();
+        assert_eq!(roster, ["logged", "unknown", "working"]);
+        let rows: Vec<_> = drain_all(shared, events)
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::SubagentUpdated { subagent, .. } => Some((
+                    subagent.session_id,
+                    subagent.parent_session_id,
+                    subagent.state,
+                    subagent.stop_reason,
+                    subagent.cancel_capable,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "working".into(),
+                    "fork".into(),
+                    SubagentState::Idle,
+                    Some("cancelled".into()),
+                    false
+                ),
+                (
+                    "unknown".into(),
+                    "working".into(),
+                    SubagentState::Idle,
+                    None,
+                    false
                 ),
             ]
         );

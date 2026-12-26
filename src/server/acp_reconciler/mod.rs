@@ -300,6 +300,8 @@ pub async fn reconcile_acp_workers(
         HashMap::new()
     };
 
+    // Before the snapshot, so a kept clear that lands now is not resumed from the old id.
+    crate::server::acp_events::retry_unstored_session_changes(state).await;
     // Triaged sessions are excluded so an archive/snooze teardown is not undone (#1581).
     let now = crate::time::Timestamp::now();
     let (targets, with_queued_prompts, pending_not_stopped): (

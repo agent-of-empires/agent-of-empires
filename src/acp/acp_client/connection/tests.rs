@@ -149,6 +149,7 @@ async fn cancel_under_flood() {
             seed_history_replay: false,
             prior_conversation: false,
             logged_subagents: Default::default(),
+            fork_children: Default::default(),
             fork_from: None,
         },
         ready_tx,
@@ -363,6 +364,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
             acp_session_id: "native".into(),
             in_flight_turn: true,
             live_recovery: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+            fork: None,
         },
         ready_tx,
         profile: &crate::acp::agent_profiles::GEMINI,
@@ -646,6 +648,7 @@ async fn spawn_fake_connection_for(
             seed_history_replay: false,
             prior_conversation: false,
             logged_subagents: Default::default(),
+            fork_children: Default::default(),
             fork_from: None,
         }),
         ready_tx,
@@ -686,7 +689,7 @@ async fn spawn_fake_connection_for(
             let id = &msg["id"];
             let replies = match msg["method"].as_str() {
                 Some("initialize") => vec![format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}{init_extra}}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{"sessionCapabilities":{{"fork":{{}}}}}}{init_extra}}}}}"#
                 )],
                 Some("session/new") => {
                     let native = if new_sessions == 0 {
@@ -699,6 +702,12 @@ async fn spawn_fake_connection_for(
                         r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"{native}","configOptions":{options_json}{modes_json}}}}}"#
                     )]
                 }
+                Some("session/fork") if msg["params"]["sessionId"] == "refuse" => vec![format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"refused"}}}}"#
+                )],
+                Some("session/fork") => vec![format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"{session_id}-fork"}}}}"#
+                )],
                 // "plan" is accepted, "reject" refused, anything else never answered.
                 Some("session/set_mode") => match msg["params"]["modeId"].as_str() {
                     Some("plan") => vec![format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#)],
@@ -759,6 +768,123 @@ async fn spawn_fake_connection_for(
         _cwd: temp,
     };
     (ready, fake)
+}
+
+/// A fork's copied children are published under the new fork id before its
+/// session is assigned, even when an earlier attempt stored them, and a refused
+/// `session/fork` publishes neither.
+#[tokio::test]
+async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
+    use crate::acp::state::SubagentRecord;
+    for (parent, accepted, stored) in [
+        ("parent", true, false),
+        ("parent", true, true),
+        ("refuse", false, false),
+    ] {
+        let child: SubagentRecord = serde_json::from_value(
+            serde_json::json!({"session_id": "c1", "parent_session_id": parent, "state": "running"}),
+        )
+        .unwrap();
+        let mode = ConnectMode::Fresh {
+            stored_acp_session_id: None,
+            seed_history_replay: false,
+            prior_conversation: false,
+            logged_subagents: stored.then(|| "c1".to_string()).into_iter().collect(),
+            fork_children: vec![child],
+            fork_from: Some(parent.into()),
+        };
+        let (ready, mut fake) = spawn_fake_connection_raw(
+            "s-fork",
+            Some(mode),
+            false,
+            "",
+            None,
+            None,
+            None,
+            None,
+            |_| vec![],
+        )
+        .await;
+        // `ready` resolves after `initialize`, before `session/fork`, so wait for the outcome:
+        // the assignment on success, the startup error the failed connection reports on a refusal.
+        ready.expect("initialize completes");
+        let mut kinds = Vec::new();
+        let deadline = std::time::Duration::from_secs(10);
+        loop {
+            let event = tokio::time::timeout(deadline, fake.event_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{parent}: no fork outcome within the deadline"))
+                .unwrap_or_else(|| panic!("{parent}: event channel closed without an outcome"));
+            match event {
+                Event::SubagentUpdated { subagent, .. } => {
+                    kinds.push(format!(
+                        "child {:?} {}",
+                        subagent.state, subagent.parent_session_id
+                    ));
+                }
+                Event::AcpSessionAssigned { .. } => {
+                    kinds.push("assigned".into());
+                    break;
+                }
+                Event::AgentStartupError { .. } => break,
+                _ => {}
+            }
+        }
+        let methods: Vec<_> = fake
+            .received
+            .lock()
+            .await
+            .iter()
+            .map(|m| m["method"].clone())
+            .collect();
+        assert!(
+            methods.contains(&"session/fork".into()) && !methods.contains(&"session/new".into())
+        );
+        let expected: &[&str] = if accepted {
+            &["child Idle s-fork-fork", "assigned"]
+        } else {
+            &[]
+        };
+        assert_eq!(kinds, expected, "{parent} stored={stored}");
+    }
+}
+
+/// A resumed fork replacement republishes a child an earlier attempt stored under
+/// its old fork id, and skips one already stored under the id it resumes.
+#[tokio::test]
+async fn a_resumed_fork_republishes_children_an_earlier_attempt_stored() {
+    let child = |id: &str| {
+        let json = serde_json::json!({"session_id": id, "parent_session_id": "parent"});
+        serde_json::from_value(json).unwrap()
+    };
+    let logged = [("c1", "s-old"), ("c2", "s-new")].map(|(c, p)| (c.to_string(), p.to_string()));
+    let fork = crate::acp::acp_client::ForkRoster {
+        from: "parent".into(),
+        children: vec![child("c1"), child("c2")],
+        logged: logged.into(),
+    };
+    let mode = ConnectMode::Resume {
+        acp_session_id: "s-new".into(),
+        in_flight_turn: false,
+        live_recovery: None,
+        fork: Some(fork),
+    };
+    let mut fake = spawn_fake_connection("s-new", Some(mode), false, |_| vec![]).await;
+    let mut published = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), fake.event_rx.recv());
+        match event.await.unwrap().expect("startup remains open") {
+            Event::SubagentUpdated { subagent, .. } => published.push(format!(
+                "{} {}",
+                subagent.session_id, subagent.parent_session_id
+            )),
+            Event::AcpSessionAssigned { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(published, ["c1 s-new"]);
+    fake.agent.abort();
+    fake.connection.abort();
 }
 
 const ADVERTISED_MODES: &str = r#"{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"reject","name":"Reject"},{"id":"slow","name":"Slow"},{"id":"drop","name":"Drop"}]}"#;
@@ -1124,6 +1250,7 @@ async fn transport_and_protocol_failure_remain_fatal_across_turn_ownership() {
             acp_session_id: "s-eof".into(),
             in_flight_turn: true,
             live_recovery: None,
+            fork: None,
         });
         let mut fake = spawn_fake_connection("s-eof", resume, mode == "after_error", move |id| {
             entered.send(()).unwrap();
@@ -1223,6 +1350,7 @@ async fn resumed_session_rejection_keeps_its_distinct_terminal() {
             acp_session_id: "s-rejected".into(),
             in_flight_turn: false,
             live_recovery: None,
+            fork: None,
         }),
         false,
         |id| {
@@ -2029,6 +2157,7 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
             seed_history_replay: false,
             prior_conversation: false,
             logged_subagents: Default::default(),
+            fork_children: Default::default(),
             fork_from: None,
         },
         ready_tx,
@@ -2654,6 +2783,7 @@ async fn a_handed_off_prompt_is_skipped_when_the_old_session_establishes_later()
             seed_history_replay: false,
             prior_conversation: false,
             logged_subagents: Default::default(),
+            fork_children: Default::default(),
             fork_from: None,
         },
         ready_tx,
@@ -2786,6 +2916,7 @@ async fn carried_fixture_with(
             seed_history_replay: false,
             prior_conversation: false,
             logged_subagents: Default::default(),
+            fork_children: Default::default(),
             fork_from: None,
         },
         ready_tx,
@@ -3094,6 +3225,7 @@ async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
                 seed_history_replay: false,
                 prior_conversation: false,
                 logged_subagents: Default::default(),
+                fork_children: Default::default(),
                 fork_from: None,
             },
             ready_tx,

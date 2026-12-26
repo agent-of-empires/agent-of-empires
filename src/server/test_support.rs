@@ -303,6 +303,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         cityhall_mode: false,
         instances,
         profile_namespace: Arc::new(RwLock::new(())),
+        profile_write_fences: Default::default(),
         profile_retirements: Default::default(),
         aliased_worker_stores: Default::default(),
         publication: Arc::new(RwLock::new(())),
@@ -351,6 +352,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
+        unstored_session_changes: Default::default(),
         boot_seeds: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
@@ -699,6 +701,75 @@ pub(crate) fn succeeding_launcher_with_senders() -> (crate::acp::supervisor::Lau
     (launcher, launched)
 }
 
+/// A structured row holding `old`, whose clear the store refused, as a reload leaves it: the
+/// stored and in-memory rows still hold the id. Its launches go through `launcher`; the store
+/// accepts writes again once the returned guard drops and its read cache is accepted.
+#[cfg(test)]
+pub(crate) async fn refused_clear_for_test(
+    project: &Path,
+    launcher: crate::acp::supervisor::Launcher,
+) -> (Arc<AppState>, String, impl Drop) {
+    let mut row = Instance::new("cleared", project.to_str().unwrap());
+    row.source_profile = "default".into();
+    row.view = crate::session::View::Structured;
+    row.status = crate::session::Status::Idle;
+    row.acp_session_id = Some("old".into());
+    let (id, generation) = (row.id.clone(), row.lifecycle_generation);
+    let state = build_test_app_state_with_launcher(vec![row], launcher);
+    seed_native_rows_for_test(&state).await;
+    let failing = fail_session_writes_for_test("default");
+    let (owner, wanted) = (state.clone(), id.clone());
+    let refused = tokio::task::spawn_blocking(move || {
+        let cleared = Some((0, crate::server::acp_events::AcpSessionChange::Cleared));
+        crate::server::acp_events::persist_or_keep(
+            &owner,
+            "default".into(),
+            &wanted,
+            generation,
+            cleared,
+            Some("old".into()),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(refused.is_err());
+    (state, id, failing)
+}
+
+/// A pending fork in `profile` whose clear the store refused while health was degraded, kept
+/// off disk; health is healthy again on return.
+#[cfg(test)]
+pub(crate) async fn refused_fork_clear_in_for_test(profile: &str) -> (Arc<AppState>, String) {
+    let mut row = Instance::new("fork", "/tmp");
+    row.view = crate::session::View::Structured;
+    row.source_profile = profile.into();
+    row.acp_session_id = Some("old".into());
+    row.fork_pending = Some("parent".into());
+    let (id, generation) = (row.id.clone(), row.lifecycle_generation);
+    let state = build_native_test_app_state(vec![row]).await;
+    *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+        code: crate::daemon::ReloadFailureCode::ProfileData,
+        profiles: vec![profile.into()],
+    };
+    let (owner, wanted, profile) = (state.clone(), id.clone(), profile.to_owned());
+    let refused = tokio::task::spawn_blocking(move || {
+        let cleared = Some((0, crate::server::acp_events::AcpSessionChange::Cleared));
+        crate::server::acp_events::persist_or_keep(
+            &owner,
+            profile,
+            &wanted,
+            generation,
+            cleared,
+            Some("old".into()),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(refused.is_err());
+    *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+    (state, id)
+}
+
 /// Fail writes to this profile's sessions file while retaining readable rows.
 #[cfg(test)]
 pub(crate) fn fail_session_writes_for_test(profile: &str) -> impl Drop {
@@ -843,10 +914,21 @@ pub(crate) fn workspace_capturing_launcher() -> (
     crate::acp::supervisor::Launcher,
     Arc<std::sync::Mutex<Vec<Option<crate::session::WorkspaceInfo>>>>,
 ) {
+    capturing_launcher(|config| config.workspace_info.clone())
+}
+
+/// A launcher that records `pick` of each launch's config and fails the launch.
+#[cfg(test)]
+pub(crate) fn capturing_launcher<T: Send + 'static>(
+    pick: fn(&crate::acp::acp_client::SpawnConfig) -> T,
+) -> (
+    crate::acp::supervisor::Launcher,
+    Arc<std::sync::Mutex<Vec<T>>>,
+) {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = Arc::clone(&seen);
     let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, _id| {
-        recorded.lock().unwrap().push(config.workspace_info.clone());
+        recorded.lock().unwrap().push(pick(&config));
         Box::pin(async {
             Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
                 "test launcher".into(),

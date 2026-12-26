@@ -365,10 +365,12 @@ impl Instance {
         self.persist_session_id_with_storage(&storage, expected)
     }
 
-    /// Publish the child without changing the Fork target still being validated.
-    /// Advance the finalization baseline only after the durable commit succeeds.
+    /// Publish the child without changing the Fork target still being validated, through the
+    /// launch's store, so a profile renamed since the launch bound it is refused rather than
+    /// recreated. Advance the finalization baseline only after the durable commit succeeds.
     pub(super) fn persist_fork_adoption(
         &self,
+        stores: crate::session::storage::CaptureStorage<'_>,
         profile: &str,
         expected: &mut ConversationState,
     ) -> SidPersistOutcome {
@@ -380,43 +382,43 @@ impl Instance {
                 "refusing to persist an invalid forked session ID");
             return SidPersistOutcome::Skip;
         }
-        let storage =
-            match crate::session::storage::Storage::new(profile, self.resolve_file_watch()) {
-                Ok(storage) => storage,
-                Err(error) => {
-                    tracing::warn!(target: "session.store", instance = %self.id, %error,
-                        "failed to create storage for fork adoption");
-                    return SidPersistOutcome::Skip;
-                }
-            };
-        #[cfg(test)]
-        let _fail_guard = test_support::apply(&storage, &self.id, test_support::Stage::Adoption);
         let instance_id = self.id.clone();
         let binding = self.agent_session_binding.clone();
         let pi_session_path = self.pi_session_path.clone();
-        let outcome = storage.update(|instances, _groups| {
-            let Some(index) = instances
-                .iter()
-                .position(|instance| instance.id == instance_id)
-            else {
-                return Ok(None);
-            };
-            if !expected.matches(&instances[index]) {
-                return Ok(None);
-            }
-            instances[index].set_agent_conversation(Some(sid), binding, pi_session_path);
-            // Keep the child reusable even if the process stops before finalization.
-            instances[index].resume_intent = ResumeIntent::Default;
-            instances[index].resume_binding = None;
-            Ok(Some(instances[index].conversation_state()))
+        let mut committed = None;
+        let outcome = stores.with_store(profile, |store| {
+            #[cfg(test)]
+            let _fail_guard =
+                test_support::apply(store.storage(), &self.id, test_support::Stage::Adoption);
+            store.commit_metadata(&mut |instances, _groups| {
+                let Some(index) = instances
+                    .iter()
+                    .position(|instance| instance.id == instance_id)
+                else {
+                    return Ok(());
+                };
+                if !expected.matches(&instances[index]) {
+                    return Ok(());
+                }
+                instances[index].set_agent_conversation(
+                    Some(sid.clone()),
+                    binding.clone(),
+                    pi_session_path.clone(),
+                );
+                // Keep the child reusable even if the process stops before finalization.
+                instances[index].resume_intent = ResumeIntent::Default;
+                instances[index].resume_binding = None;
+                committed = Some(instances[index].conversation_state());
+                Ok(())
+            })
         });
-        match outcome {
-            Ok(Some(committed)) => {
+        match (outcome, committed) {
+            (Ok(()), Some(committed)) => {
                 *expected = committed;
                 SidPersistOutcome::Published
             }
-            Ok(None) => SidPersistOutcome::Skip,
-            Err(error) => {
+            (Ok(()), None) => SidPersistOutcome::Skip,
+            (Err(error), _) => {
                 tracing::warn!(target: "session.store", instance = %self.id, %error,
                     "failed to persist fork adoption");
                 SidPersistOutcome::Skip
@@ -648,7 +650,9 @@ mod tests {
                     })
                     .unwrap();
             }
-            let outcome = inst.persist_fork_adoption(profile, &mut expected);
+            let file_watch = crate::file_watch::FileWatchService::noop();
+            let stores = crate::session::storage::CaptureStorage::Profiles(&file_watch);
+            let outcome = inst.persist_fork_adoption(stores, profile, &mut expected);
             if conflict == "before" {
                 assert_eq!(outcome, SidPersistOutcome::Skip);
                 let mut old = inst.clone();

@@ -37,6 +37,7 @@ use crate::acp::acp_client::handshake::{build_initialize_request, should_fork};
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::pre_assignment::CarriedPrompts;
 use crate::acp::acp_client::session_identity::ordered_session_request;
+use crate::acp::acp_client::ForkRoster;
 
 /// Fully silent grace after reattaching to an in-flight turn.
 const RESUME_IDLE_GRACE_DEFAULT: Duration = Duration::from_secs(30);
@@ -279,11 +280,13 @@ pub(super) async fn establish(
     } else {
         None
     };
+    let (mode, fork_children) = ctx.mode.log_summary();
     info!(
         target: "acp.protocol",
         session = %label,
         load_session_capable,
-        mode = ?ctx.mode,
+        mode,
+        fork_children,
         "initialize handshake complete"
     );
     // Ready now: session/load can replay a whole transcript and must stay
@@ -319,15 +322,18 @@ pub(super) async fn establish(
         carried_prompts: ctx.carried_prompts,
     };
     session.acp_session_id = match ctx.mode {
-        ConnectMode::Resume { acp_session_id, .. } => {
-            session.resume(acp_session_id, live_recovery).await?
-        }
+        ConnectMode::Resume {
+            acp_session_id,
+            fork,
+            ..
+        } => session.resume(acp_session_id, live_recovery, fork).await?,
         ConnectMode::Fresh {
             stored_acp_session_id,
             seed_history_replay,
             fork_from,
             prior_conversation,
             logged_subagents,
+            fork_children,
         } => {
             *session
                 .shared
@@ -344,6 +350,7 @@ pub(super) async fn establish(
                     load_session_capable,
                     mcp_servers,
                     prior_conversation,
+                    fork_children,
                 )
                 .await?
         }
@@ -498,6 +505,7 @@ impl Session {
         &self,
         stored: String,
         resume_by: Option<tokio::time::Instant>,
+        fork: Option<ForkRoster>,
     ) -> Result<SessionId, agent_client_protocol::Error> {
         let (runner, turn_signals_kept) = match self.control.as_ref() {
             Some(control) => match resume_by {
@@ -533,6 +541,32 @@ impl Session {
         // Confirmed replay must finish despite backpressure or the reattach attempt deadline.
         // Same-id assignment clears a sticky UI error without a server-side reset.
         let id = SessionId::from(runner);
+        if let Some(ForkRoster {
+            from,
+            children,
+            logged,
+        }) = fork
+        {
+            // A child an earlier attempt stored under its own fork id is still owed to this one.
+            let earlier_attempt = |child: &str, stored_parent: &str| {
+                stored_parent != &*id.0
+                    && children
+                        .iter()
+                        .any(|c| c.session_id == child && c.parent_session_id == from)
+            };
+            *self
+                .shared
+                .logged_subagents
+                .lock()
+                .expect("logged subagents mutex poisoned") = logged
+                .into_iter()
+                .filter(|(child, stored_parent)| !earlier_attempt(child, stored_parent))
+                .map(|(child, _)| child)
+                .collect();
+            self.shared
+                .publish_fork_children(&from, &id.0, children)
+                .await;
+        }
         self.shared.commit_session(id.clone()).await?;
         Ok(id)
     }
@@ -564,6 +598,7 @@ impl Session {
         load_session_capable: bool,
         mcp_servers: Vec<McpServer>,
         prior_conversation: bool,
+        fork_children: Vec<crate::acp::state::SubagentRecord>,
     ) -> Result<SessionId, agent_client_protocol::Error> {
         let label = self.shared.session_label.clone();
         // An import or fork seeds an empty store from the replay.
@@ -587,6 +622,20 @@ impl Session {
             {
                 Ok(resp) => {
                     let new_id = resp.session_id.clone();
+                    // A new fork id: rows an earlier attempt stored name its old id.
+                    {
+                        let mut logged = self
+                            .shared
+                            .logged_subagents
+                            .lock()
+                            .expect("logged subagents mutex poisoned");
+                        for child in &fork_children {
+                            logged.remove(&child.session_id);
+                        }
+                    }
+                    self.shared
+                        .publish_fork_children(&parent, &new_id.0, fork_children)
+                        .await;
                     self.shared.commit_session(new_id.clone()).await?;
                     info!(
                         target: "acp.protocol",

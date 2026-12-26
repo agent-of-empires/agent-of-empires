@@ -45,7 +45,7 @@ mod update_events;
 mod watchdog;
 
 pub use close::CloseSessionOutcome;
-pub(crate) use commands::PromptInput;
+pub(crate) use commands::{ForkRoster, PromptInput};
 pub use connection::CANCEL_ESCALATION_GRACE;
 pub(crate) use control::ControlLoss;
 pub use delete::DeleteSessionOutcome;
@@ -751,6 +751,7 @@ impl AcpClient {
                 fork_from: config.fork_from.clone(),
                 prior_conversation: config.prior_conversation,
                 logged_subagents: config.logged_subagents.clone(),
+                fork_children: config.fork_children.clone(),
             },
             session_id: session_id.clone(),
             cwd: config.cwd.clone(),
@@ -945,6 +946,49 @@ impl AcpClient {
         adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
         execution: Option<&agent_profiles::Execution>,
     ) -> Result<Self, AcpError> {
+        Self::attach_forked(
+            socket_path,
+            cwd,
+            additional_dirs,
+            stored_acp_session_id,
+            in_flight_turn,
+            session_id,
+            sandbox,
+            agent_key,
+            source_profile,
+            deadline,
+            launch_lease,
+            claude_home,
+            proxy,
+            degraded,
+            adapter_compat,
+            execution,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::attach`] for a fork whose children may not be durable yet.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn attach_forked(
+        socket_path: PathBuf,
+        cwd: PathBuf,
+        additional_dirs: Vec<PathBuf>,
+        stored_acp_session_id: String,
+        in_flight_turn: bool,
+        session_id: AcpSessionId,
+        sandbox: Option<(SessionSandbox, SandboxPathMap)>,
+        agent_key: String,
+        source_profile: Option<String>,
+        deadline: Option<tokio::time::Instant>,
+        launch_lease: Option<crate::acp::runner_lifecycle::Lease>,
+        claude_home: Option<PathBuf>,
+        proxy: Option<ProxySpec>,
+        degraded: bool,
+        adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
+        execution: Option<&agent_profiles::Execution>,
+        fork: Option<ForkRoster>,
+    ) -> Result<Self, AcpError> {
         let state = Arc::<SessionState>::default();
         state.pin_presentations(execution);
         let spec = ReattachSpec {
@@ -964,6 +1008,7 @@ impl AcpClient {
             acp_session_id: stored_acp_session_id,
             in_flight_turn,
             live_recovery: None,
+            fork,
         };
         Self::resume(spec, session_id, mode, deadline, launch_lease).await
     }
@@ -1059,12 +1104,14 @@ impl AcpClient {
         in_flight_turn: bool,
         deadline: tokio::time::Instant,
         launch_lease: crate::acp::runner_lifecycle::Lease,
+        fork: Option<ForkRoster>,
     ) -> Result<Self, AcpError> {
         let spec = *self.reattach.clone().ok_or(AcpError::NotRunning)?;
         let mode = ConnectMode::Resume {
             acp_session_id: stored_acp_session_id,
             in_flight_turn,
             live_recovery: Some(deadline),
+            fork,
         };
         let mut client = Self::resume(
             spec,

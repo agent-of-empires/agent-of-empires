@@ -26,7 +26,7 @@ use super::{
     PendingContextReset, Persisted, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind,
     Workers, MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
-use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
+use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, ForkRoster, SpawnConfig};
 use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
     WorkerPhase,
@@ -45,6 +45,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         lease: Lease,
         inbound: mpsc::Receiver<Event>,
         context_reset: Option<PendingContextReset>,
+        fork_launch: bool,
     ) -> JoinHandle<()> {
         let drain = Drain {
             session_id,
@@ -62,6 +63,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             rate_limit_wake: Arc::clone(&self.rate_limit_wake),
             pending_context_resets: Arc::clone(&self.pending_context_resets),
             context_reset,
+            fork_launch,
             respawned_in_place: Arc::clone(&self.respawned_in_place),
             recovery: None,
             #[cfg(test)]
@@ -95,6 +97,8 @@ struct Drain<S> {
     rate_limit_wake: Arc<tokio::sync::Notify>,
     pending_context_resets: SharedSet,
     context_reset: Option<PendingContextReset>,
+    /// A fork launch stores the children it replays before the session is assigned.
+    fork_launch: bool,
     respawned_in_place: SharedSet,
     recovery: Option<Recovery>,
     #[cfg(test)]
@@ -196,7 +200,7 @@ impl<S: BroadcastSink> Drain<S> {
                         reason: "rate_limited".into(),
                         initiator: None,
                     };
-                    let Ok(receipt) = self.publish_owned(&lease, &mut stop).await else {
+                    let Ok(receipt) = self.publish_owned(&lease, &mut stop, false).await else {
                         return;
                     };
                     stored = receipt.is_some_and(Persisted::wait);
@@ -296,19 +300,25 @@ impl<S: BroadcastSink> Drain<S> {
     }
 
     /// Fence publication with the installed worker or exact retained retirement custody.
+    /// `receipt` asks for the store's outcome; a `rate_limited` stop always has one.
     async fn publish_owned(
         &self,
         lease: &Lease,
         event: &mut Event,
+        receipt: bool,
     ) -> Result<Option<Persisted>, ()> {
         self.with_drain_writes(lease, 1, true, |workers, enqueue| {
             if let Some(handle) = workers.get_mut(&self.session_id) {
                 match event {
                     Event::AcpSessionAssigned { acp_session_id } => {
                         handle.native_session_id = Some(acp_session_id.clone());
+                        handle.adopted_fork = None;
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
                             spawn_config.seed_history_replay = false;
+                            // A replacement resumes the assigned conversation instead of forking again.
+                            spawn_config.fork_from = None;
+                            spawn_config.fork_children.clear();
                         }
                         if self.clear_pending_context_reset() {
                             self.notify.notify_waiters();
@@ -316,9 +326,11 @@ impl<S: BroadcastSink> Drain<S> {
                     }
                     Event::SessionContextReset { .. } => {
                         handle.native_session_id = None;
+                        handle.adopted_fork = None;
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = None;
                             spawn_config.fork_from = None;
+                            spawn_config.fork_children.clear();
                         }
                     }
                     _ => {}
@@ -333,8 +345,8 @@ impl<S: BroadcastSink> Drain<S> {
                     lease.epoch(),
                 ));
             }
-            let receipt =
-                matches!(event, Event::Stopped { reason, .. } if reason == "rate_limited");
+            let receipt = receipt
+                || matches!(event, Event::Stopped { reason, .. } if reason == "rate_limited");
             enqueue(event, Some(lease.epoch()), receipt)
         })
         .await
@@ -424,6 +436,7 @@ impl<S: BroadcastSink> Drain<S> {
         let mut end = StreamEnd::default();
         let mut rate_limit_write = None;
         let mut established = false;
+        let mut children = Vec::new();
         let retirement = lease.retirement();
         loop {
             let _received = retirement.drain_event.lock().await;
@@ -461,11 +474,19 @@ impl<S: BroadcastSink> Drain<S> {
                 continue;
             }
             if let Event::AcpSessionAssigned { acp_session_id } = &event {
-                if let Some(pending) = self.context_reset.take() {
+                // The assignment clears a fork's markers, so its children must be stored first.
+                let mut failure = (!children.drain(..).all(Persisted::wait))
+                    .then(|| "Could not store the fork's subagent children".to_string());
+                let pending = if failure.is_none() {
+                    self.context_reset.take()
+                } else {
+                    None
+                };
+                if let Some(pending) = pending {
                     let mut reset = Event::SessionContextReset {
                         reason: pending.reason,
                     };
-                    if self.publish_owned(lease, &mut reset).await.is_err() {
+                    if self.publish_owned(lease, &mut reset, false).await.is_err() {
                         end.superseded = true;
                         return (end, rate_limit_write);
                     }
@@ -482,35 +503,41 @@ impl<S: BroadcastSink> Drain<S> {
                             Some(&assigned),
                         )
                     }).await;
-                    let failure = match acknowledged {
+                    failure = match acknowledged {
                         Ok(Ok(())) => None,
                         Ok(Err(error)) => Some(error.to_string()),
                         Err(error) => Some(error.to_string()),
-                    };
-                    if let Some(error) = failure {
-                        let mut failure = Event::startup_error(format!(
-                            "Could not commit the isolated native context: {error}"
-                        ));
-                        if self.publish_owned(lease, &mut failure).await.is_err() {
-                            end.superseded = true;
-                            return (end, rate_limit_write);
-                        }
-                        end.startup_failed = true;
-                        let client = self
-                            .workers
-                            .lock()
-                            .await
-                            .get(&self.session_id)
-                            .filter(|handle| handle.lease == *lease)
-                            .map(|handle| Arc::clone(&handle.client));
-                        if let Some(client) = client {
-                            let _ = client.shutdown().await;
-                        }
+                    }
+                    .map(|error| format!("Could not commit the isolated native context: {error}"));
+                }
+                if let Some(error) = failure {
+                    let mut failure = Event::startup_error(error);
+                    if self
+                        .publish_owned(lease, &mut failure, false)
+                        .await
+                        .is_err()
+                    {
+                        end.superseded = true;
                         return (end, rate_limit_write);
                     }
+                    end.startup_failed = true;
+                    let client = self
+                        .workers
+                        .lock()
+                        .await
+                        .get(&self.session_id)
+                        .filter(|handle| handle.lease == *lease)
+                        .map(|handle| Arc::clone(&handle.client));
+                    if let Some(client) = client {
+                        let _ = client.shutdown().await;
+                    }
+                    return (end, rate_limit_write);
                 }
             }
-            match self.publish_owned(lease, &mut event).await {
+            let child =
+                self.fork_launch && !established && matches!(event, Event::SubagentUpdated { .. });
+            match self.publish_owned(lease, &mut event, child).await {
+                Ok(Some(receipt)) if child => children.push(receipt),
                 Ok(Some(receipt)) => rate_limit_write = Some(receipt),
                 Ok(None) => {}
                 Err(()) => {
@@ -540,7 +567,7 @@ impl<S: BroadcastSink> Drain<S> {
                         .and_then(|record| record.degraded);
                     if let Some(name) = degraded {
                         let mut notice = proxy_degraded_notice(&name);
-                        if self.publish_owned(lease, &mut notice).await.is_err() {
+                        if self.publish_owned(lease, &mut notice, false).await.is_err() {
                             end.superseded = true;
                             return (end, rate_limit_write);
                         }
@@ -893,6 +920,7 @@ impl<S: BroadcastSink> Drain<S> {
             if attempt == 1 && !self.admit_reattach(lease).await {
                 return None;
             }
+            let fork = self.pending_fork_roster(lease).await;
             let resume_by = tokio::time::Instant::now() + CONTROL_REATTACH_DEADLINE;
             let attempt_result = tokio::time::timeout_at(
                 resume_by,
@@ -901,6 +929,7 @@ impl<S: BroadcastSink> Drain<S> {
                     loss.turn_in_flight,
                     resume_by,
                     lease.clone(),
+                    fork,
                 ),
             )
             .await
@@ -926,6 +955,26 @@ impl<S: BroadcastSink> Drain<S> {
             }
         }
         None
+    }
+
+    /// The fork's children still owed, until the assignment consumes the intent.
+    async fn pending_fork_roster(&self, lease: &Lease) -> Option<ForkRoster> {
+        let workers = self.workers.lock().await;
+        let handle = workers
+            .get(&self.session_id)
+            .filter(|handle| handle.lease == *lease)?;
+        let (from, children) = match &handle.kind {
+            WorkerKind::Runner { spawn_config } => (
+                spawn_config.fork_from.clone()?,
+                spawn_config.fork_children.clone(),
+            ),
+            _ => handle.adopted_fork.clone()?,
+        };
+        Some(ForkRoster {
+            from,
+            children,
+            logged: self.sink.logged_subagent_parents(&self.session_id),
+        })
     }
 
     /// Reattaches share the respawn budget, so a channel that keeps closing
@@ -1042,7 +1091,7 @@ impl<S: BroadcastSink> Drain<S> {
                     MAX_RESPAWNS_IN_WINDOW,
                     RESTART_WINDOW.as_secs()
                 ));
-                if self.publish_owned(lease, &mut error).await.is_err() {
+                if self.publish_owned(lease, &mut error, false).await.is_err() {
                     return None;
                 }
             }
@@ -1242,7 +1291,11 @@ impl<S: BroadcastSink> Drain<S> {
         if let Some((wrapper, base)) = &config.wrapper_substitution {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
-        config.logged_subagents = self.sink.logged_subagent_ids(session_id);
+        config.logged_subagents = self
+            .sink
+            .logged_subagent_parents(session_id)
+            .into_keys()
+            .collect();
         // A respawn first catches up with the launch definition in force now; a change during
         // its start prepares it again once more.
         let mut readmission = Readmission::new(config.source_profile.clone(), None);
@@ -2134,14 +2187,14 @@ mod tests {
         supervisor.test_remove_worker(id).await;
         let replacement = supervisor.test_install_stdio(id).await;
         assert_ne!(old, replacement);
-        let old_drain = supervisor.start_drain_task(id.into(), old.clone(), inbound, None);
+        let old_drain = supervisor.start_drain_task(id.into(), old.clone(), inbound, None, false);
         tokio::time::timeout(Duration::from_secs(5), old_drain)
             .await
             .unwrap()
             .unwrap();
         let (closed, inbound) = mpsc::channel(1);
         drop(closed);
-        let empty_old_drain = supervisor.start_drain_task(id.into(), old, inbound, None);
+        let empty_old_drain = supervisor.start_drain_task(id.into(), old, inbound, None, false);
         tokio::time::timeout(Duration::from_secs(5), empty_old_drain)
             .await
             .unwrap()
@@ -2168,7 +2221,8 @@ mod tests {
         assert!(supervisor.take_startup_failures().is_empty());
 
         let (events, inbound) = mpsc::channel(4);
-        let drain = supervisor.start_drain_task(id.into(), replacement.clone(), inbound, None);
+        let drain =
+            supervisor.start_drain_task(id.into(), replacement.clone(), inbound, None, false);
         events
             .send(crate::acp::state::test_support::prompt("explicit request"))
             .await
@@ -2238,7 +2292,7 @@ mod tests {
         lease.record_scope(record.scope.clone());
         let intent = worker_registry::request_stop(&record).unwrap();
         let (tx, rx) = mpsc::channel(4);
-        let drain = sup.start_drain_task(id.into(), lease, rx, None);
+        let drain = sup.start_drain_task(id.into(), lease, rx, None, false);
         drop(tx);
         tokio::time::timeout(Duration::from_secs(5), drain)
             .await
@@ -2290,7 +2344,7 @@ mod tests {
                 sup.test_install_runner(id, config, identity).await
             };
             let (tx, rx) = mpsc::channel(4);
-            let drain = sup.start_drain_task(id.into(), lease, rx, None);
+            let drain = sup.start_drain_task(id.into(), lease, rx, None, false);
             tx.send(Event::AcpSessionAssigned {
                 acp_session_id: "native-context".into(),
             })
@@ -2332,7 +2386,7 @@ mod tests {
         let lease = sup.test_install_runner(id, config, None).await;
         assert_eq!(sup.worker_state(id).await, AcpWorkerState::Running);
         let (sender, inbound) = mpsc::channel(4);
-        let drain = sup.start_drain_task(id.into(), lease, inbound, None);
+        let drain = sup.start_drain_task(id.into(), lease, inbound, None, false);
         drop(sender);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while sup.worker_state(id).await != AcpWorkerState::Resuming {
@@ -2428,7 +2482,7 @@ mod tests {
                 .test_install_handle(id, client, WorkerKind::Attached, None)
                 .await;
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
-            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
             inbound_tx
                 .send(Event::AcpSessionAssigned {
                     acp_session_id: "acp-1".into(),
@@ -2908,7 +2962,7 @@ mod tests {
             .test_install_handle(id, client, WorkerKind::Attached, None)
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
-        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
         tokio::time::timeout(Duration::from_secs(5), drain)
             .await
@@ -2939,6 +2993,129 @@ mod tests {
         );
     }
 
+    /// Stores every event but a `SubagentUpdated`.
+    struct ChildWriteFails(Arc<VecSink>);
+
+    impl BroadcastSink for ChildWriteFails {
+        fn publish(&self, id: &str, seq: u64, event: &Event) {
+            self.0.publish(id, seq, event);
+        }
+        fn publish_persisted(&self, id: &str, seq: u64, event: &Event) -> bool {
+            self.publish(id, seq, event);
+            !matches!(event, Event::SubagentUpdated { .. })
+        }
+    }
+
+    /// The assignment turns a fork's worker config into a resume of the assigned conversation.
+    #[tokio::test]
+    async fn the_assignment_consumes_the_fork_intent() {
+        let id = "s-fork-assigned";
+        let sup = Supervisor::new(VecSink::new());
+        let mut config = runner_config(std::path::PathBuf::from("/tmp/unused.sock"));
+        config.fork_from = Some("parent".into());
+        config.fork_children = vec![serde_json::from_value(serde_json::json!({
+            "session_id": "c1", "parent_session_id": "parent", "state": "idle"
+        }))
+        .unwrap()];
+        let lease = sup.test_install_runner(id, config, None).await;
+        let mut assigned = Event::AcpSessionAssigned {
+            acp_session_id: "forked".into(),
+        };
+        let _ = recovery_test_drain(&sup, id)
+            .publish_owned(&lease, &mut assigned, false)
+            .await
+            .unwrap();
+        let workers = sup.workers.lock().await;
+        let WorkerKind::Runner { spawn_config } = &workers[id].kind else {
+            panic!("runner worker");
+        };
+        assert_eq!(
+            spawn_config.stored_acp_session_id.as_deref(),
+            Some("forked")
+        );
+        assert!(spawn_config.fork_from.is_none() && spawn_config.fork_children.is_empty());
+    }
+
+    /// Reports one stored child; the rest of the sink is `VecSink`.
+    struct StoresC1(Arc<VecSink>);
+
+    impl BroadcastSink for StoresC1 {
+        fn publish(&self, id: &str, seq: u64, event: &Event) {
+            self.0.publish(id, seq, event);
+        }
+        fn logged_subagent_parents(&self, _: &str) -> std::collections::HashMap<String, String> {
+            [("c1".to_string(), "parent".to_string())].into()
+        }
+    }
+
+    /// An adopted fork keeps its roster across control losses until the assignment, minus stored children.
+    #[tokio::test]
+    async fn an_adopted_fork_keeps_its_roster_until_the_assignment() {
+        let id = "s-adopted-fork";
+        let sup = Supervisor::new(Arc::new(StoresC1(VecSink::new())));
+        let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        let child = |id: &str| {
+            serde_json::from_value(serde_json::json!({
+                "session_id": id, "parent_session_id": "parent", "state": "idle"
+            }))
+            .unwrap()
+        };
+        sup.workers.lock().await.get_mut(id).unwrap().adopted_fork =
+            Some(("parent".into(), vec![child("c1"), child("c2")]));
+        let drain = recovery_test_drain(&sup, id);
+        for _ in 0..2 {
+            let roster = drain.pending_fork_roster(&lease).await.unwrap();
+            assert_eq!(roster.children.len(), 2);
+            assert_eq!(
+                roster.logged,
+                [("c1".to_string(), "parent".to_string())].into()
+            );
+        }
+        let mut assigned = Event::AcpSessionAssigned {
+            acp_session_id: "forked".into(),
+        };
+        let _ = drain.publish_owned(&lease, &mut assigned, false).await;
+        assert!(drain.pending_fork_roster(&lease).await.is_none());
+    }
+
+    /// A fork child that is not stored withholds the assignment, which would clear the fork's markers.
+    #[tokio::test]
+    async fn an_unstored_fork_child_withholds_the_assignment() {
+        let id = "s-child-unstored";
+        let sink = VecSink::new();
+        let sup = Supervisor::new(Arc::new(ChildWriteFails(sink.clone())));
+        let (tx, rx) = mpsc::channel(4);
+        let lease = sup.test_install_stdio(id).await;
+        let drain = sup.start_drain_task(id.into(), lease, rx, None, true);
+        let subagent = serde_json::from_value(serde_json::json!({
+            "session_id": "c1", "parent_session_id": "fork", "state": "idle"
+        }))
+        .unwrap();
+        let at = crate::time::Timestamp::now();
+        tx.send(Event::SubagentUpdated { subagent, at })
+            .await
+            .unwrap();
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "fork".into(),
+        };
+        tx.send(assigned).await.unwrap();
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        let frames = sink.frames.lock().unwrap();
+        assert!(!frames
+            .iter()
+            .any(|(_, _, event)| matches!(event, Event::AcpSessionAssigned { .. })));
+        assert!(frames
+            .iter()
+            .any(|(_, _, event)| matches!(event, Event::AgentStartupError { .. })));
+    }
+
     /// The runner outlives a rate-limit park, and a later attach can resume its monitor.
     #[tokio::test]
     #[serial_test::serial]
@@ -2949,7 +3126,7 @@ mod tests {
         let sup = Supervisor::new(sink);
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
         let lease = sup.test_install_stdio(id).await;
-        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
         for event in [
             Event::MonitorArmed {
                 description: None,
@@ -3000,7 +3177,7 @@ mod tests {
             let sup = Supervisor::new(sink.clone());
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
             let lease = sup.test_install_stdio(id).await;
-            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
             for event in &events {
                 inbound_tx.send(event.clone()).await.unwrap();
             }
@@ -3154,7 +3331,7 @@ mod tests {
                 lease.set_carried_prompts(carried.clone());
             }
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
-            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
             inbound_tx
                 .send(Event::Stopped {
                     reason: "rate_limited".into(),
@@ -3217,6 +3394,7 @@ mod tests {
                 reason: "native content changed".into(),
                 transactions: vec!["missing-slot".into()],
             }),
+            false,
         );
         for sid in ["first", "second"] {
             sender
@@ -3271,7 +3449,7 @@ mod tests {
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-resp".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-resp".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
@@ -3345,7 +3523,7 @@ mod tests {
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-resp-delete".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-resp-delete".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
@@ -3457,7 +3635,7 @@ mod tests {
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-late-respawn".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-late-respawn".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         // Paused time only advances once this task idles, so the teardown
@@ -3537,7 +3715,7 @@ mod tests {
             .test_install_runner("s-respawn-setup", config, identity)
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-respawn-setup".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-respawn-setup".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         tokio::time::timeout(Duration::from_secs(5), drain)
@@ -3583,7 +3761,7 @@ mod tests {
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-respawn-kept".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-respawn-kept".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         tokio::time::timeout(Duration::from_secs(5), drain)
@@ -4058,7 +4236,7 @@ exit 0
             reaped = sup.reap_user_stopped().await;
         } else {
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-            let drain = sup.start_drain_task(id.clone(), lease, inbound_rx, None);
+            let drain = sup.start_drain_task(id.clone(), lease, inbound_rx, None, false);
             if row.runtime != "present" {
                 std::fs::remove_file(root.join("alive")).unwrap();
             }
@@ -4266,7 +4444,7 @@ exit 0
                 .test_install_runner(id, config, Some(attested_test_identity(4242, 0)))
                 .await;
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
             drop(inbound_tx);
 
             tokio::time::timeout(Duration::from_secs(5), drain)
@@ -4307,7 +4485,7 @@ exit 0
             .test_install_runner("s-trashed", config, Some(attested_test_identity(4242, 0)))
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-trashed".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-trashed".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         gate.entered.notified().await;
@@ -4520,7 +4698,7 @@ exit 0
             .test_install_runner("s-store", config, Some(RunnerIdentity::unattested(4242, 0)))
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-store".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-store".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         let launched = tokio::time::timeout(Duration::from_secs(5), config_rx.recv())
@@ -4758,7 +4936,7 @@ exit 0
         };
         // No recorded runner identity: same-runner recovery is unavailable.
         let lease = sup.test_install_handle(id, client, kind, None).await;
-        let drain = sup.start_drain_task(id.into(), lease, inbound, None);
+        let drain = sup.start_drain_task(id.into(), lease, inbound, None, false);
         tokio::time::timeout(Duration::from_secs(10), drain)
             .await
             .expect("drain settles after the fallback")
@@ -4792,6 +4970,7 @@ exit 0
             rate_limit_wake: Arc::clone(&supervisor.rate_limit_wake),
             pending_context_resets: Arc::clone(&supervisor.pending_context_resets),
             context_reset: None,
+            fork_launch: false,
             respawned_in_place: Arc::clone(&supervisor.respawned_in_place),
             recovery: None,
             #[cfg(test)]
@@ -5212,7 +5391,7 @@ exit 0
         } else {
             (inbound, startup_rx)
         };
-        let drain = sup.start_drain_task(id.into(), lease, drained, None);
+        let drain = sup.start_drain_task(id.into(), lease, drained, None, false);
         first.send_prompt("run the tests", &[]).await.unwrap();
         started_rx.await.unwrap();
         match case {

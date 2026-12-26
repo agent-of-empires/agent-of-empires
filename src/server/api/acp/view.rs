@@ -351,7 +351,14 @@ fn spawn_enabled_worker(
                 .await
             {
                 Ok(exclusion) => exclusion,
-                Err(_) => return,
+                Err(error) => {
+                    if error.is::<crate::server::acp_events::SessionChangesUnsaved>() {
+                        publish_startup_error_if_current(&state, &session_id,
+                            &expected.source_profile, expected.lifecycle_generation,
+                            format!("{error}; retry shortly")).await;
+                    }
+                    return;
+                }
             };
         let supervisor = &state.acp_supervisor;
         let (request, reservation) = match deferred_enable_request(
@@ -1476,6 +1483,8 @@ fn commit_terminal_in(
         row.acp_session_id = None;
         row.import_pending = None;
         row.fork_pending = None;
+        row.fork_parent_session_id = None;
+        row.fork_children = None;
         row.acp_load_session_capable = None;
         row.status = Status::Stopped;
         row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, key.generation);
@@ -1646,6 +1655,10 @@ async fn terminal_handoff_request(
         Err(error) if error.is::<crate::session::SessionGone>() => return session_not_found(),
         Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
     };
+    // The handoff advances the generation a kept clear is bound to.
+    if !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await {
+        return session_changes_unsaved_response();
+    }
     let Some(cached) = find_instance(&state, &id).await else {
         return session_not_found();
     };
@@ -1764,6 +1777,9 @@ async fn terminal_handoff_request(
                 Err(error) if error.is::<crate::session::SessionGone>() => {
                     return session_not_found()
                 }
+                Err(error) if error.is::<crate::server::acp_events::SessionChangesUnsaved>() => {
+                    return session_changes_unsaved_response()
+                }
                 Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
             };
             let (store, launch) = match launch_store_for(&state, &launching, launch).await {
@@ -1802,6 +1818,9 @@ async fn terminal_handoff_request(
                 }
                 Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
             };
+            if !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await {
+                return session_changes_unsaved_response();
+            }
         }
         let reserve_state = state.clone();
         let reserve_driver = driver.clone();
@@ -6290,5 +6309,37 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// A switch to Structured view launches nothing while a clear the store refused stays off
+    /// disk, then lands it and starts fresh rather than resuming the id it dropped.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_enable_lands_a_kept_clear_before_it_launches() {
+        use crate::server::test_support as support;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let (launcher, launched) =
+            support::capturing_launcher(|config| config.stored_acp_session_id.clone());
+        let (state, id, failing) = support::refused_clear_for_test(project.path(), launcher).await;
+        let enable = || async {
+            let expected = find_instance(&state, &id).await.unwrap();
+            spawn_enabled_worker(state.clone(), expected, "claude".into(), None);
+            support::drain_runtime_work_for_test(&state).await;
+        };
+
+        enable().await;
+        assert!(launched.lock().unwrap().is_empty());
+
+        drop(failing);
+        support::accept_runtime_read_cache_for_test(&state).await;
+        enable().await;
+        let launched = launched.lock().unwrap();
+        assert!(
+            !launched.is_empty() && launched.iter().all(Option::is_none),
+            "{launched:?}"
+        );
+        let disk = support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id, None);
     }
 }

@@ -160,6 +160,7 @@ pub(super) enum ConnectMode {
         /// A conversation existed before this launch, even without a stored id.
         prior_conversation: bool,
         logged_subagents: std::collections::HashSet<String>,
+        fork_children: Vec<crate::acp::state::SubagentRecord>,
     },
     Resume {
         acp_session_id: String,
@@ -167,5 +168,26 @@ pub(super) enum ConnectMode {
         /// Confirmation deadline for recovery of the same verified runner.
         /// Once confirmed, replay and silence belong to the runner's live turn.
         live_recovery: Option<tokio::time::Instant>,
+        /// A fork adopted before its children were durable.
+        fork: Option<ForkRoster>,
     },
+}
+
+impl ConnectMode {
+    /// The mode's name and its fork child count, so logs carry no child records.
+    pub(super) fn log_summary(&self) -> (&'static str, usize) {
+        match self {
+            Self::Fresh { fork_children, .. } => ("fresh", fork_children.len()),
+            Self::Resume { fork, .. } => ("resume", fork.as_ref().map_or(0, |f| f.children.len())),
+        }
+    }
+}
+
+/// The parent's children a fork still has to publish, and what its log already holds.
+#[derive(Debug, Clone)]
+pub(crate) struct ForkRoster {
+    pub from: String,
+    pub children: Vec<crate::acp::state::SubagentRecord>,
+    /// Each logged child, with the parent of its latest stored snapshot.
+    pub logged: std::collections::HashMap<String, String>,
 }

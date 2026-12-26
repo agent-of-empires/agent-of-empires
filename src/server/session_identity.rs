@@ -81,7 +81,9 @@ fn apply_drained_lifecycle_if_unchanged(
 
 pub(super) async fn drain_session_id_updates_in_state(state: &Arc<AppState>) {
     // Drain poller observations into sessions.json so daemon-only sessions persist
-    // post-`/clear` sids.
+    // post-`/clear` sids. The walk writes to each row's profile by name, so a profile rename
+    // waits until it ends.
+    let _namespace = state.profile_namespace.read().await;
     let snapshot = state.instances.read().await.clone();
     let file_watch = state.file_watch.clone();
     match tokio::task::spawn_blocking(move || {

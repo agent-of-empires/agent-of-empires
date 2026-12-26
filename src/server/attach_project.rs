@@ -68,6 +68,14 @@ pub(crate) async fn attach_project(
     };
     let lock = state.instance_lock(id).await;
     let _guard = lock.lock().await;
+    // The conversion's Stop advances the generation a kept clear is bound to, which would
+    // drop the clear and let the restart resume the id it cleared. The caller holds the
+    // profile namespace.
+    if !super::acp_events::drain_unstored_session_changes(state, id).await {
+        return Err(AttachError::Refused(
+            crate::daemon::ApiErrorCode::SessionChangesUnsaved,
+        ));
+    }
     let profile = {
         use crate::daemon::ApiErrorCode;
         let rows = state.instances.read().await;
@@ -394,7 +402,11 @@ async fn spawn_worker(
     id: &str,
     restore: Option<(&std::path::Path, Option<crate::session::DirectoryIdentity>)>,
 ) -> WorkerOutcome {
-    let request = {
+    // The caller holds the profile namespace and the instance lock.
+    if !super::acp_events::drain_unstored_session_changes(state, id).await {
+        return WorkerOutcome::RestartFailed(super::acp_events::SessionChangesUnsaved.to_string());
+    }
+    let (mut request, expected) = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return WorkerOutcome::RestartFailed("session disappeared mid-restart".to_string());
@@ -408,7 +420,7 @@ async fn spawn_worker(
                 return WorkerOutcome::RestartFailed(format!("{error:#}"));
             }
         }
-        crate::acp::supervisor::SpawnRequest {
+        let request = crate::acp::supervisor::SpawnRequest {
             launch_admission: None,
             expected_lifecycle_generation: inst.lifecycle_generation,
             session_id: id.to_string(),
@@ -429,6 +441,7 @@ async fn spawn_worker(
             stored_acp_session_id: inst.acp_session_id.clone(),
             // Threaded for the same continuity reason as the stored session id.
             fork_from: inst.fork_pending.clone(),
+            fork_parent_session_id: inst.fork_parent_session_id.clone(),
             sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Persisted,
             sandbox_info: inst.sandbox_info.clone(),
             workspace_info: inst.workspace_info.clone(),
@@ -439,13 +452,36 @@ async fn spawn_worker(
                 &inst.tool,
                 &inst.command,
             ),
-            seed_history_replay: false,
+            // A pending fork or import clears an earlier attempt's partial log, as other launches do.
+            seed_history_replay: inst.import_pending == Some(true),
             prior_conversation: false,
             claude_store_pin: inst.selected_claude_store_pin(),
             proxy: None,
             account: crate::server::acp_reconciler::launch_account(inst),
-        }
+        };
+        (request, inst.clone())
     };
+    // The launch commits its fork markers through this store, which never rewrites
+    // or quarantines an unreadable neighbouring row.
+    match crate::server::session_store::NativeSessionStore::open_for_launch(
+        state.clone(),
+        &expected,
+        (),
+    )
+    .await
+    {
+        Ok((store, ())) => {
+            request.launch_admission = Some(crate::acp::supervisor::LaunchAdmission {
+                store,
+                generation: expected.lifecycle_generation,
+                // The attach request already holds the profile namespace.
+                namespace: None,
+            })
+        }
+        Err(error) => {
+            return WorkerOutcome::RestartFailed(format!("worker respawn failed: {error:#}"))
+        }
+    }
 
     match state
         .acp_supervisor
@@ -584,6 +620,7 @@ mod tests {
             crate::session::Instance::new("attach-4116", barrier.path().to_str().unwrap());
         inst.view = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
+        inst.source_profile = "default".into();
         let id = inst.id.clone();
         let profile = inst.source_profile.clone();
         support::seed_instances_on_disk_for_test(&profile, vec![inst.clone()]);
@@ -608,6 +645,39 @@ mod tests {
         assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// A fork's restart launches through the admitted store, so an unreadable neighbouring
+    /// row is neither rewritten nor quarantined.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn worker_restart_keeps_an_unreadable_neighbouring_row() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let mut inst = crate::session::Instance::new("attach-fork", dir.path().to_str().unwrap());
+        inst.view = crate::session::View::Structured;
+        inst.status = crate::session::Status::Idle;
+        inst.source_profile = "default".into();
+        inst.fork_pending = Some("parent-conversation".into());
+        inst.fork_parent_session_id = Some("parent-row".into());
+        let id = inst.id.clone();
+        support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
+        let storage = crate::session::Storage::open_unwatched(&inst.source_profile).unwrap();
+        let (launcher, launches) = support::counting_failing_launcher();
+        let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+        let path = storage.sessions_path().to_path_buf();
+        let mut data: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data.push(serde_json::json!({"id": 5, "path": 5}));
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let outcome = spawn_worker(&state, &id, None).await;
+
+        assert!(matches!(outcome, WorkerOutcome::RestartFailed(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     /// The restarted worker re-resolves MCP servers from the converted workspace, so the
     /// respawn request must carry the mirrored `workspace_info`.
     #[tokio::test]
@@ -618,6 +688,7 @@ mod tests {
         let mut inst = support::workspace_instance("attach-ws", dir.path());
         inst.view = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
+        inst.source_profile = "default".into();
         let id = inst.id.clone();
         support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
         let (launcher, seen) = support::workspace_capturing_launcher();
@@ -628,5 +699,133 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "the worker was launched once");
         support::assert_carries_workspace(seen[0].as_ref(), &inst, "attach_project::spawn_worker");
+    }
+
+    /// A fork's worker restart drops the rows an earlier attempt stored, so the parent's
+    /// snapshot replaces that roster whether it is empty or holds other children. A restart
+    /// that cannot drop them does not launch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn worker_restart_replaces_an_earlier_fork_roster() {
+        use crate::acp::state::Event;
+        let child = |id: &str, parent: &str| Event::SubagentUpdated {
+            subagent: serde_json::from_value(serde_json::json!({
+                "session_id": id, "parent_session_id": parent, "state": "idle"
+            }))
+            .unwrap(),
+            at: crate::time::Timestamp::now(),
+        };
+        for parent_children in [vec![], vec!["c-new"]] {
+            let _app_dir = crate::session::test_support::isolate_app_dir();
+            let dir = tempfile::tempdir().unwrap();
+            let mut inst = crate::session::Instance::new("fork", dir.path().to_str().unwrap());
+            inst.view = crate::session::View::Structured;
+            inst.status = crate::session::Status::Idle;
+            inst.source_profile = "default".into();
+            inst.fork_pending = Some("parent-conversation".into());
+            inst.fork_parent_session_id = Some("parent-row".into());
+            inst.import_pending = Some(true);
+            let id = inst.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+            let (launcher, seen) = support::capturing_launcher(|config| {
+                let children = config.fork_children.iter().map(|c| c.session_id.clone());
+                (
+                    config.logged_subagents.clone(),
+                    children.collect::<Vec<_>>(),
+                )
+            });
+            let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let store = &state.acp_event_store;
+            store.record(&id, 1, &child("c-old", "old-fork")).unwrap();
+            let assigned = Event::AcpSessionAssigned {
+                acp_session_id: "parent-conversation".into(),
+            };
+            store.record("parent-row", 1, &assigned).unwrap();
+            for (seq, c) in (2..).zip(&parent_children) {
+                store.record("parent-row", seq, &child(c, "root")).unwrap();
+            }
+
+            store.test_set_deletes_failing(true);
+            let refused = spawn_worker(&state, &id, None).await;
+            assert!(
+                matches!(&refused, WorkerOutcome::RestartFailed(m) if m.contains("clear")),
+                "{refused:?}"
+            );
+            assert!(seen.lock().unwrap().is_empty(), "{parent_children:?}");
+            store.test_set_deletes_failing(false);
+
+            let outcome = spawn_worker(&state, &id, None).await;
+
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{parent_children:?}: {outcome:?}");
+            assert!(seen[0].0.is_empty(), "{:?}", seen[0]);
+            assert_eq!(seen[0].1, parent_children);
+        }
+    }
+
+    /// An attachment refuses while a clear the store refused stays off disk, and lands it
+    /// before anything else once the store recovers.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn attach_lands_a_kept_clear_before_it_converts() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let (launcher, launched) =
+            support::capturing_launcher(|config| config.stored_acp_session_id.clone());
+        let (state, id, failing) = support::refused_clear_for_test(project.path(), launcher).await;
+        let repo = project.path().join("missing-repo");
+        let attach = || attach_project(&state, &id, &repo, ExistingBranch::Refuse, true);
+
+        let refused = attach().await;
+        assert!(
+            matches!(
+                refused,
+                Err(AttachError::Refused(
+                    crate::daemon::ApiErrorCode::SessionChangesUnsaved
+                ))
+            ),
+            "{refused:?}"
+        );
+
+        drop(failing);
+        support::accept_runtime_read_cache_for_test(&state).await;
+        let passed = attach().await;
+        assert!(
+            !matches!(passed, Err(AttachError::Refused(_))),
+            "{passed:?}"
+        );
+        let disk = support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id, None);
+        assert!(launched.lock().unwrap().is_empty());
+    }
+
+    /// The worker restart after an attach refuses while a clear the store refused stays off
+    /// disk, then lands it and starts fresh rather than resuming the id it dropped.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn worker_restart_lands_a_kept_clear_before_it_launches() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let (launcher, launched) =
+            support::capturing_launcher(|config| config.stored_acp_session_id.clone());
+        let (state, id, failing) = support::refused_clear_for_test(project.path(), launcher).await;
+
+        match spawn_worker(&state, &id, None).await {
+            WorkerOutcome::RestartFailed(error) => assert!(error.contains("not saved"), "{error}"),
+            outcome => panic!("a kept clear must refuse the restart: {outcome:?}"),
+        }
+        assert!(launched.lock().unwrap().is_empty());
+
+        drop(failing);
+        support::accept_runtime_read_cache_for_test(&state).await;
+        spawn_worker(&state, &id, None).await;
+        let launched = launched.lock().unwrap();
+        assert!(
+            !launched.is_empty() && launched.iter().all(Option::is_none),
+            "{launched:?}"
+        );
+        let disk = support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id, None);
     }
 }

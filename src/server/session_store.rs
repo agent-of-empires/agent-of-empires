@@ -64,6 +64,8 @@ pub(crate) struct NativeSessionStore {
     runtime: tokio::runtime::Handle,
     status_id: Option<String>,
     launch_identity: Option<(String, String, u64, Option<String>)>,
+    /// Refused only by a load failure naming this profile, not by a broken neighbour.
+    own_profile_only: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -126,7 +128,7 @@ impl NativeSessionStore {
     }
 
     fn check_source(&self) -> Result<()> {
-        ensure_healthy(&self.state)?;
+        self.ensure_healthy()?;
         if let Some((id, _, _, _)) = &self.launch_identity {
             let rows = self.state.instances.blocking_read();
             self.validate_launch_identity(&rows)?;
@@ -138,9 +140,30 @@ impl NativeSessionStore {
         }
         self.storage.verify_bound_profile().map_err(|error| {
             let publication = self.state.publication.blocking_write();
-            mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+            self.mark_failure(&error, &publication);
             error.context(NativeStoreUnavailable)
         })
+    }
+
+    fn ensure_healthy(&self) -> Result<()> {
+        ensure_healthy_for(
+            &self.state,
+            self.own_profile_only.then(|| self.storage.profile()),
+        )
+    }
+
+    fn mark_failure(
+        &self,
+        error: &anyhow::Error,
+        publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
+    ) {
+        mark_failure_for(
+            &self.state,
+            self.storage.profile(),
+            self.own_profile_only,
+            error,
+            publication,
+        );
     }
 
     pub(crate) fn open(
@@ -148,16 +171,34 @@ impl NativeSessionStore {
         profile: &str,
         status_id: Option<String>,
     ) -> Result<Self> {
-        ensure_healthy(&state)?;
+        Self::open_scoped(state, profile, status_id, false)
+    }
+
+    /// [`Self::open`] for a write to one row that a load failure in another profile must not
+    /// hold back. A failure in this profile still refuses it.
+    pub(crate) fn open_own_profile(state: Arc<AppState>, profile: &str) -> Result<Self> {
+        Self::open_scoped(state, profile, None, true)
+    }
+
+    fn open_scoped(
+        state: Arc<AppState>,
+        profile: &str,
+        status_id: Option<String>,
+        own_profile_only: bool,
+    ) -> Result<Self> {
+        ensure_healthy_for(&state, own_profile_only.then_some(profile))?;
         let storage = match Storage::open(profile, state.file_watch.clone()) {
             Ok(storage) => storage,
             Err(error) => {
                 let publication = state.publication.blocking_write();
-                mark_profile_failure(&state, profile, &error, &publication);
+                mark_failure_for(&state, profile, own_profile_only, &error, &publication);
                 return Err(error);
             }
         };
-        Ok(Self::with_storage(state, storage, status_id))
+        Ok(Self {
+            own_profile_only,
+            ..Self::with_storage(state, storage, status_id)
+        })
     }
 
     pub(crate) fn from_bound_storage(
@@ -176,6 +217,7 @@ impl NativeSessionStore {
             runtime: tokio::runtime::Handle::current(),
             status_id,
             launch_identity: None,
+            own_profile_only: false,
         }
     }
 
@@ -328,6 +370,11 @@ impl NativeSessionStore {
         ensure_healthy(&self.state)?;
         let unavailable = |error: anyhow::Error| {
             tracing::warn!(target: "server.session_store", source = self.storage.profile(), target = target.storage.profile(), %error, "profile move unavailable");
+            if profile_vanished(self.storage.profile())
+                || profile_vanished(target.storage.profile())
+            {
+                return error.context(NativeStoreUnavailable);
+            }
             *self.state.canonical_health.blocking_write() = error
                 .downcast_ref::<super::reload::ReloadFailure>()
                 .map(|failure| failure.health.clone())
@@ -435,11 +482,11 @@ impl NativeSessionStore {
             .block_on(self.state.session_service.disk_reload_guard());
         let transition = self.storage.acquire_write_transition();
         let publication = self.state.publication.blocking_write();
-        ensure_healthy(&self.state)?;
+        self.ensure_healthy()?;
         let transition = match transition {
             Ok(transition) => transition,
             Err(error) => {
-                mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+                self.mark_failure(&error, &publication);
                 return Err(error);
             }
         };
@@ -481,7 +528,7 @@ impl NativeSessionStore {
                     && !error.is::<StopHistoryAdvanced>()
                     && !error.is::<NativeStoreUnavailable>()
                 {
-                    mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+                    self.mark_failure(&error, &publication);
                 }
                 return Err(error);
             }
@@ -498,8 +545,13 @@ impl NativeSessionStore {
                 &publication,
             ))
         {
-            *self.state.canonical_health.blocking_write() = error.health.clone();
-            self.state.runtime.request_publish();
+            if !self.own_profile_only
+                || *self.state.canonical_health.blocking_read()
+                    == crate::daemon::RuntimeHealth::Healthy
+            {
+                *self.state.canonical_health.blocking_write() = error.health.clone();
+                self.state.runtime.request_publish();
+            }
             return Err(anyhow::Error::new(error).context(crate::session::SessionCommitApplied));
         }
         Ok(())
@@ -995,11 +1047,43 @@ impl SessionStore for NativeSessionStore {
 }
 
 fn ensure_healthy(state: &AppState) -> Result<()> {
-    anyhow::ensure!(
-        *state.canonical_health.blocking_read() == crate::daemon::RuntimeHealth::Healthy,
-        NativeStoreUnavailable
-    );
+    ensure_healthy_for(state, None)
+}
+
+/// With `profile`, only a failure that names it refuses: that write reads the profile complete
+/// under its write transition, so it proves its own store rather than trusting the record.
+fn ensure_healthy_for(state: &AppState, profile: Option<&str>) -> Result<()> {
+    use crate::daemon::RuntimeHealth;
+    let healthy = match (&*state.canonical_health.blocking_read(), profile) {
+        (RuntimeHealth::Healthy, _) => true,
+        (RuntimeHealth::Degraded { profiles, .. }, Some(profile)) => {
+            !profiles.iter().any(|name| name == profile)
+        }
+        _ => false,
+    };
+    anyhow::ensure!(healthy, NativeStoreUnavailable);
     Ok(())
+}
+
+/// An own-profile store leaves a neighbour's failure as the health record.
+fn mark_failure_for(
+    state: &AppState,
+    profile: &str,
+    own_profile_only: bool,
+    error: &anyhow::Error,
+    publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
+) {
+    if !own_profile_only
+        || *state.canonical_health.blocking_read() == crate::daemon::RuntimeHealth::Healthy
+    {
+        mark_profile_failure(state, profile, error, publication);
+    }
+}
+
+/// A profile renamed or deleted since a caller read its name. Opening it is that stale caller's
+/// refusal, not a data failure, so health stays as the rename or delete left it.
+fn profile_vanished(profile: &str) -> bool {
+    crate::session::get_profile_dir_path(profile).is_ok_and(|dir| !dir.exists())
 }
 
 fn mark_profile_failure(
@@ -1009,6 +1093,9 @@ fn mark_profile_failure(
     _publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
 ) {
     tracing::warn!(target: "server.session_store", profile, %error, "session store unavailable");
+    if profile_vanished(profile) {
+        return;
+    }
     *state.canonical_health.blocking_write() = crate::daemon::RuntimeHealth::Degraded {
         code: crate::daemon::ReloadFailureCode::ProfileData,
         profiles: vec![profile.to_owned()],
@@ -1067,6 +1154,39 @@ mod tests {
             .unwrap();
             assert_eq!(attempts, if retry { 2 } else { 1 });
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fork_roster_write_keeps_an_unreadable_neighbouring_row() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("fork", "/tmp");
+        row.fork_pending = Some("parent-conversation".into());
+        let (id, generation) = (row.id.clone(), row.lifecycle_generation);
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        tokio::task::spawn_blocking(move || {
+            let store = NativeSessionStore::open(state, "default", None).unwrap();
+            let path = store.storage().sessions_path().to_path_buf();
+            let mut data: Vec<serde_json::Value> =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            data.push(serde_json::json!({"id": 5, "path": 5}));
+            std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            let before = std::fs::read(&path).unwrap();
+
+            crate::acp::supervisor::record_fork_children(
+                &store,
+                generation,
+                &id,
+                "parent-conversation",
+                &[],
+            )
+            .unwrap_err();
+
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

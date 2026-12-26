@@ -435,6 +435,18 @@ impl EventStore {
         self.conn().execute_batch(sql).unwrap();
     }
 
+    /// Make every event delete fail, or restore deletes.
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_set_deletes_failing(&self, failing: bool) {
+        let sql = if failing {
+            "CREATE TRIGGER fail_deletes BEFORE DELETE ON acp_events \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        } else {
+            "DROP TRIGGER fail_deletes"
+        };
+        self.conn().execute_batch(sql).unwrap();
+    }
+
     /// Make bounded replays (`replay_through`) fail while other reads keep working.
     #[cfg(any(test, debug_assertions))]
     pub fn test_fail_through_reads(&self) {
@@ -1141,7 +1153,18 @@ fn logged<T>(result: rusqlite::Result<T>, what: &str, session_id: &str) -> Optio
         .ok()
 }
 
-/// Run a single-column string query bound to `session_id`; empty on error.
+/// Run a single-column string query bound to `session_id`.
+fn try_query_strings(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params, |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
+/// Like [`try_query_strings`], but logs a failure and skips unreadable rows.
 fn query_strings(conn: &Connection, sql: &str, what: &str, session_id: &str) -> Vec<String> {
     let Some(mut stmt) = logged(conn.prepare(sql), what, session_id) else {
         return Vec::new();

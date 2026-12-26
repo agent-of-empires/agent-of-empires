@@ -177,6 +177,52 @@ fn refused_admission(id: &str, what: &str, error: SupervisorError) -> ResumeOutc
     }
 }
 
+/// A pending fork's stored row; an undecodable row fails the read instead of being quarantined.
+fn stored_fork_row(profile: &str, id: &str) -> anyhow::Result<Option<crate::session::Instance>> {
+    let (rows, _) = crate::session::Storage::new_unwatched(profile)?.load_complete_with_groups()?;
+    Ok(rows.into_iter().find(|row| row.id == id))
+}
+
+/// The pending fork's `(from, roster)` as stored in `profile`, or `Err` to retry. A kept clear
+/// still off disk would leave a dropped roster there, so it lands first; under the profile
+/// namespace, a rename can neither rebind it mid-flush nor move the row out of `profile`.
+async fn pending_fork_roster(
+    state: &Arc<AppState>,
+    id: &str,
+    profile: &str,
+) -> Result<Option<(String, Vec<crate::acp::state::SubagentRecord>)>, ()> {
+    let _namespace = state.profile_namespace.read().await;
+    let lock = state.instance_lock(id).await;
+    let _guard = lock.lock().await;
+    let moved = !state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|row| row.id == id && row.source_profile == profile);
+    if moved || !crate::server::acp_events::flush_unstored_session_changes(state, id).await {
+        return Err(());
+    }
+    let (profile, wanted) = (profile.to_owned(), id.to_owned());
+    match tokio::task::spawn_blocking(move || stored_fork_row(&profile, &wanted)).await {
+        Ok(Ok(row)) => Ok(row.and_then(|row| {
+            let from = row.fork_pending?;
+            if row.fork_children.is_none() {
+                tracing::warn!(target: "acp.supervisor", session = %id, "pending fork has no recorded roster; attaching with none");
+            }
+            Some((from, row.fork_children.unwrap_or_default()))
+        })),
+        Ok(Err(error)) => {
+            tracing::warn!(target: "acp.supervisor", session = %id, "could not read the fork's roster; not attaching: {error:#}");
+            Err(())
+        }
+        Err(error) => {
+            tracing::warn!(target: "acp.supervisor", session = %id, "could not read the fork's roster; not attaching: {error}");
+            Err(())
+        }
+    }
+}
+
 pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> ResumeOutcome {
     let id = target.id.clone();
     let in_flight_turn = target.in_flight_turn;
@@ -236,12 +282,23 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                         "adopting build-stale structured view worker to drain in-flight turn before respawn"
                     );
                 }
-                let sandbox = {
+                let (sandbox, fork_pending) = {
                     let instances = state.instances.read().await;
-                    instances.iter().find(|i| i.id == id).and_then(|i| {
+                    let row = instances.iter().find(|i| i.id == id);
+                    let sandbox = row.and_then(|i| {
                         let config_path = i.repo_config_path().to_path_buf();
                         i.sandbox_info.clone().map(|info| (info, config_path))
-                    })
+                    });
+                    (sandbox, row.is_some_and(|i| i.fork_pending.is_some()))
+                };
+                // The launch records the fork's roster on disk, which the cache may not hold yet.
+                let fork = if fork_pending {
+                    match pending_fork_roster(&state, &id, &target.source_profile).await {
+                        Ok(fork) => fork,
+                        Err(()) => return ResumeOutcome::Retry,
+                    }
+                } else {
+                    None
                 };
                 let attach = state.acp_supervisor.attach_inner(
                     id.clone(),
@@ -249,6 +306,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     vec![],
                     in_flight_turn,
                     sandbox,
+                    fork,
                     reservation,
                 );
                 match timeout(Duration::from_secs(3), attach).await {
@@ -275,6 +333,11 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     Ok(Err(SupervisorError::Acp(
                         crate::acp::acp_client::AcpError::AttachTimedOut,
                     ))) => {
+                        return ResumeOutcome::Retry;
+                    }
+                    // Retries charge the respawn budget, which bounds this warning.
+                    Ok(Err(SupervisorError::NativeStoreUnavailable)) => {
+                        tracing::warn!(target: "acp.supervisor", session = %id, "session store unavailable; keeping the runner for another attachment attempt");
                         return ResumeOutcome::Retry;
                     }
                     Ok(Err(e)) => {
@@ -492,12 +555,22 @@ async fn build_spawn_request(
     origin: LaunchOrigin,
     cancelled: &CancellationToken,
 ) -> Result<SpawnRequest, PrepFailure> {
-    let state = service.native_state().map_err(|_| PrepFailure::Raced)?;
+    let refused = |error: anyhow::Error| {
+        if !(error.is::<crate::session::SessionGone>()
+            || error.is::<crate::session::LifecycleReservationError>()
+            || error.is::<crate::session::StartBlocked>()
+            || error.is::<crate::server::acp_events::SessionChangesUnsaved>())
+        {
+            tracing::warn!(target: "acp.supervisor", session = %target.id, "session store refused the resume launch: {error}");
+        }
+        PrepFailure::Raced
+    };
+    let state = service.native_state().map_err(refused)?;
     let exclusion =
         LaunchExclusion::acquire_cancellable(state.clone(), &target.id, false, cancelled)
             .await
             .ok_or(PrepFailure::Cancelled)?
-            .map_err(|_| PrepFailure::Raced)?;
+            .map_err(refused)?;
     let supervisor = &service.acp_supervisor;
 
     // Re-read under the session lock, for two reasons. A worktree rename holds
@@ -506,8 +579,10 @@ async fn build_spawn_request(
     // this target, which the handshake then re-asserts at the agent.
     let (
         cwd,
+        stored_acp_session_id,
         seed_history_replay,
         fork_from,
+        fork_parent_session_id,
         acp_mode_id,
         acp_effort,
         acp_model_config,
@@ -531,8 +606,10 @@ async fn build_spawn_request(
         }
         (
             PathBuf::from(&inst.project_path),
+            inst.acp_session_id.clone(),
             inst.import_pending == Some(true),
             inst.fork_pending.clone(),
+            inst.fork_parent_session_id.clone(),
             inst.acp_mode_id.clone(),
             inst.acp_effort.clone(),
             inst.acp_model_config.clone(),
@@ -541,8 +618,7 @@ async fn build_spawn_request(
             inst.selected_claude_store_pin(),
             inst.clone(),
             // A view switch may have recorded the terminal conversation without seeing it.
-            target
-                .stored_acp_session_id
+            inst.acp_session_id
                 .as_ref()
                 .is_none_or(|stored| inst.agent_session_id.as_ref() == Some(stored))
                 && (inst.agent_session_id.is_some() || inst.pi_session_path.is_some()),
@@ -564,7 +640,7 @@ async fn build_spawn_request(
         exclusion,
     )
     .await
-    .map_err(|_| PrepFailure::Raced)?;
+    .map_err(refused)?;
     let account = super::launch_account(&instance);
     let (sandbox_info, _exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
         native.clone(),
@@ -634,8 +710,9 @@ async fn build_spawn_request(
         effort_explicit: acp_effort.is_some(),
         effort: acp_effort,
         model_config: acp_model_config,
-        stored_acp_session_id: target.stored_acp_session_id.clone(),
+        stored_acp_session_id,
         fork_from,
+        fork_parent_session_id,
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Persisted,
         sandbox_info,
         workspace_info,
@@ -815,6 +892,86 @@ mod tests {
     use super::super::test_fixtures::{structured_instance, test_state};
     use super::*;
 
+    /// A kept clear the roster read flushes lands before a profile rename moves its row, so the
+    /// moved row holds neither the cleared id nor the pending fork.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn a_fork_roster_flush_lands_before_a_profile_rename() {
+        use axum::response::IntoResponse;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id) = crate::server::test_support::refused_fork_clear_in_for_test("work").await;
+        let gate = crate::server::acp_events::kept_change_gate_for_test(&id);
+        let (reader, wanted) = (state.clone(), id.clone());
+        let roster =
+            tokio::spawn(async move { pending_fork_roster(&reader, &wanted, "work").await });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let arrived = tokio::time::timeout_at(deadline, gate.arrived).await;
+        arrived.expect("the flush reached its write").unwrap();
+        assert!(
+            state.profile_namespace.try_write().is_err(),
+            "a rename can rebind the clear mid-flush"
+        );
+
+        let body = crate::daemon::RenameProfileBody {
+            new_name: "renamed".into(),
+        };
+        let path = axum::extract::Path("work".to_owned());
+        let state_arg = axum::extract::State(state.clone());
+        let rename = tokio::spawn(async move {
+            crate::server::api::rename_profile(state_arg, path, Ok(axum::Json(body)))
+                .await
+                .into_response()
+        });
+        while state.profile_namespace.try_read().is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the rename never queued"
+            );
+            tokio::task::yield_now().await;
+        }
+        gate.release.send(()).unwrap();
+        let read = tokio::time::timeout_at(deadline, roster).await;
+        let read = read.expect("the roster read ended").unwrap();
+        assert!(
+            matches!(read, Ok(None)),
+            "the cleared row still had a pending fork"
+        );
+        let renamed = tokio::time::timeout_at(deadline, rename).await;
+        assert!(renamed
+            .expect("the rename ended")
+            .unwrap()
+            .status()
+            .is_success());
+        let disk = crate::server::test_support::load_instances_from_disk_for_test("renamed");
+        assert_eq!(disk[0].acp_session_id, None);
+        assert!(disk[0].fork_pending.is_none());
+        assert!(state.unstored_session_changes.lock().unwrap().is_empty());
+    }
+
+    /// An unreadable neighbouring row fails a pending fork's roster read, which the
+    /// adoption retries, and the row is not quarantined.
+    #[test]
+    #[serial_test::serial]
+    fn a_fork_roster_read_refuses_an_unreadable_neighbouring_row() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("fork", "/tmp");
+        row.fork_pending = Some("parent".into());
+        let id = row.id.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row]);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let path = storage.sessions_path().to_path_buf();
+        let mut data: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data.push(serde_json::json!({"id": 5, "path": 5}));
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        assert!(stored_fork_row("default", &id).is_err());
+
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn build_spawn_request_reads_live_session_fields() {
@@ -915,6 +1072,60 @@ mod tests {
             .unwrap();
             assert_eq!(req.prior_conversation, expected, "{case}");
         }
+    }
+
+    /// A target snapshotted before a refused clear lands must not resume the id it dropped.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn build_spawn_request_does_not_resume_an_id_a_retried_clear_dropped() {
+        use crate::server::acp_events::{persist_or_keep, AcpSessionChange};
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("cleared", "/tmp/aoe-cleared");
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("old".into());
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let target = ResumeTarget::from_instance(&state.instances.read().await[0]);
+        assert_eq!(target.spawn_kind(), ResumeKind::Spawn);
+
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+            code: crate::daemon::ReloadFailureCode::ProfileData,
+            profiles: vec!["default".into()],
+        };
+        let (owner, id, generation) = (
+            state.clone(),
+            target.id.clone(),
+            target.lifecycle_generation,
+        );
+        let refused = tokio::task::spawn_blocking(move || {
+            persist_or_keep(
+                &owner,
+                "default".into(),
+                &id,
+                generation,
+                Some((0, AcpSessionChange::Cleared)),
+                Some("old".into()),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(refused.is_err());
+        // The in-memory row still holds the disk id, as a reload would restore it.
+        assert_eq!(
+            state.instances.read().await[0].acp_session_id.as_deref(),
+            Some("old")
+        );
+
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+        crate::server::acp_events::retry_unstored_session_changes(&state).await;
+        let req = build_spawn_request(
+            &state.session_service,
+            &target,
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(req.stored_acp_session_id, None);
     }
 
     #[tokio::test]
