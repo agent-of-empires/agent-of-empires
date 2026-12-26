@@ -75,6 +75,10 @@ class FakeWS {
   close() {
     this.readyState = FakeWS.CLOSED;
   }
+  disconnect(code: number) {
+    this.close();
+    act(() => this.onclose?.(new CloseEvent("close", { code })));
+  }
 }
 
 beforeEach(() => {
@@ -95,14 +99,46 @@ afterEach(() => {
 });
 
 describe("LiveTerminalView Restart with the real hook", () => {
+  it("keeps the close handler but drops clipboard messages while showing Error", async () => {
+    const writeText = vi.fn();
+    Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const session = makeSession({ status: "Running", lifecycle_generation: 4 });
+    const view = render(<TerminalView session={session} readOnly={false} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    old.deliver({ type: "size_owner", is_owner: true });
+    old.deliver({ type: "clipboard", text: "visible" });
+    view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
+    old.deliver({ type: "clipboard", text: "hidden" });
+    expect(writeText.mock.calls).toEqual([["visible"]]);
+    old.disconnect(4001);
+    view.rerender(<TerminalView session={{ ...session, status: "Starting" }} readOnly={false} />);
+    expect(screen.getByText("Agent exited")).toBeTruthy();
+    expect(FakeWS.sockets).toHaveLength(1);
+    view.rerender(<TerminalView session={{ ...session, lifecycle_generation: 5 }} readOnly={false} />);
+    expect(FakeWS.sockets).toHaveLength(2);
+    FakeWS.sockets[1]!.open();
+    FakeWS.sockets[1]!.deliver(frame("replacement agent"));
+    expect(await screen.findByText("replacement agent")).toBeTruthy();
+    expect(ensureSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("redials a dead paired shell on resume", async () => {
+    render(<PairedShellPane session={makeSession()} mode="host" readOnly={false} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    FakeWS.sockets[0]!.open();
+    FakeWS.sockets[0]!.disconnect(4001);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(FakeWS.sockets).toHaveLength(2);
+    expect(ensureTerminal).toHaveBeenCalledTimes(1);
+  });
+
   it("dials a new socket only after ensure resolves, and clears the exited strip once it opens", async () => {
     render(<LiveTerminalView readOnly={false} session={makeSession({ id: "restart" })} />);
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
-    const dead = FakeWS.sockets[0]!;
-    act(() => {
-      dead.readyState = FakeWS.CLOSED;
-      dead.onclose?.(new CloseEvent("close", { code: 4001 }));
-    });
+    FakeWS.sockets[0]!.disconnect(4001);
 
     fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
     await waitFor(() => expect(ensureSession).toHaveBeenCalledTimes(2));
@@ -133,6 +169,41 @@ const mutationControls = (socket: FakeWS) =>
   socket.controls().filter(({ type }) => ["claim", "claim_if_vacant", "resize", "paste"].includes(String(type)));
 
 describe("read-only live consumers with the real socket and terminal", () => {
+  it.each(["missed launch", "opened during launch", "late close"])("reconnects once (%s)", async (order) => {
+    const running = makeSession({ status: "Running", lifecycle_generation: 4 });
+    const starting = makeSession({
+      status: "Starting",
+      lifecycle_generation: 5,
+      lifecycle_reservation: { op: "launch", generation: 5, at: "2026-01-01T00:00:00Z" },
+    });
+    const initial = order === "opened during launch" ? starting : running;
+    const view = render(<TerminalView session={initial} readOnly />);
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    const late = order === "late close";
+    if (late) {
+      old.deliver({ type: "transport", grid: false });
+      old.disconnect(1013);
+      await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
+      FakeWS.sockets[1]!.open();
+    } else old.disconnect(4001);
+    const before = FakeWS.sockets.length;
+    const replacement = { ...running, lifecycle_generation: 5, agent_pane: { state: "alive" as const } };
+    view.rerender(<TerminalView session={replacement} readOnly />);
+    if (late) {
+      expect(FakeWS.sockets).toHaveLength(before);
+      FakeWS.sockets[1]!.disconnect(4001);
+    }
+    expect(FakeWS.sockets).toHaveLength(before + 1);
+    const fresh = FakeWS.sockets.at(-1)!;
+    fresh.open();
+    expect(mutationControls(fresh)).toEqual([]);
+    fresh.disconnect(4001);
+    view.rerender(<TerminalView session={{ ...replacement }} readOnly />);
+    expect(FakeWS.sockets).toHaveLength(before + 1);
+    expect(ensureSession).not.toHaveBeenCalled();
+  });
+
   it.each(["agent", "host", "container"] as const)(
     "observes %s without ensuring or exposing writes",
     async (surface) => {

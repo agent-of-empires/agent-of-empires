@@ -473,7 +473,7 @@ export function useLiveTerminal(
     // asks an OPEN socket to prove itself and replaces a CONNECTING one outright.
     const tryAutoReconnect = (resumed = false) => {
       // A pending redial reconnects from its socket's onclose, after the server releases the old claim.
-      if (redialRef.current || read().paneDead) return;
+      if (redialRef.current || (wsPath === "live-ws" && read().paneDead)) return;
       const ws = wsRef.current;
       const readyState = ws?.readyState;
       const now = Date.now();

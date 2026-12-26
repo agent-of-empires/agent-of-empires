@@ -85,10 +85,14 @@ const SURFACES = {
   },
 };
 
-function restartOrigin(session: SessionResponse, previous: SessionResponse, pending: number | null) {
-  if (session.lifecycle_reservation && session.lifecycle_reservation.op !== "launch") return null;
-  if (session.status === "Error") return session.lifecycle_generation;
-  if (session.status === "Starting") return pending ?? previous.lifecycle_generation;
+function restartGeneration(session: SessionResponse, previous: SessionResponse, pending: number | null) {
+  const { status, lifecycle_generation: generation, lifecycle_reservation: reservation } = session;
+  if (reservation && reservation.op !== "launch") return null;
+  if (status === "Error") return generation + 1;
+  if (status === "Starting") {
+    if (reservation) return generation;
+    return pending ?? previous.lifecycle_generation + 1;
+  }
   return pending;
 }
 
@@ -180,7 +184,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     readOnly || ensureState === "ready" ? session.id : null,
     readOnly,
     wsPath,
-    receiveAgentClipboard,
+    errorHeld ? undefined : receiveAgentClipboard,
     clearPipeNoticeDismissal,
     (reason) => {
       if (reason === "unconfirmed") holdNotice("Terminal input was not confirmed.", true);
@@ -561,35 +565,43 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   }, [active, focusSelf, focusTarget, focusIndex, focusSession]);
 
   const { paneDead, connected } = live.state;
+  const awaitingPane = paneDead || live.state.reconnecting || (connected && live.state.transport === null);
   const prevStatusRef = useRef({ session, connected });
   const startedRef = useRef(false);
-  const restartFromRef = useRef<number | null>(null);
+  const restartAtRef = useRef<number | null>(session.status === "Starting" ? session.lifecycle_generation : null);
+  const disconnectedAtRef = useRef<number | null>(null);
   useEffect(() => {
     const { id, status, lifecycle_generation: generation, lifecycle_reservation: reservation } = session;
     const prev = prevStatusRef.current;
     prevStatusRef.current = { session, connected };
-    if (prev.session.id !== id || surface !== "agent" || (connected && !prev.connected) || status === "Stopped") {
-      startedRef.current = false;
-      restartFromRef.current = null;
-    } else {
-      if (readOnly) startedRef.current = false;
-      else if (prev.session.status === "Stopped" && isSessionActive(status)) startedRef.current = true;
-      restartFromRef.current = restartOrigin(session, prev.session, restartFromRef.current);
-    }
+    const reset = prev.session.id !== id || surface !== "agent" || status === "Stopped";
+    const opened = connected && !prev.connected;
+    if (reset || readOnly || opened) startedRef.current = false;
+    else if (prev.session.status === "Stopped" && isSessionActive(status)) startedRef.current = true;
+    restartAtRef.current =
+      reset || (opened && status !== "Starting")
+        ? null
+        : restartGeneration(session, prev.session, restartAtRef.current);
+    if (reset || !awaitingPane || reservation) disconnectedAtRef.current = null;
+    else disconnectedAtRef.current ??= prev.session.lifecycle_generation;
+    const resynced =
+      disconnectedAtRef.current !== null &&
+      generation > disconnectedAtRef.current &&
+      session.agent_pane?.state === "alive";
     const restarted =
-      restartFromRef.current !== null &&
-      generation > restartFromRef.current &&
+      (resynced || (restartAtRef.current !== null && generation >= restartAtRef.current)) &&
       !reservation &&
       (status === "Running" || status === "Waiting" || status === "Idle");
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
     if (paneDead && (startedRef.current || restarted)) {
       const ensure = startedRef.current;
       startedRef.current = false;
-      restartFromRef.current = null;
+      restartAtRef.current = null;
+      disconnectedAtRef.current = generation;
       if (ensure) void retryEnsure();
       else manualReconnect();
     }
-  }, [session, paneDead, connected, surface, retryEnsure, manualReconnect, readOnly]);
+  }, [session, paneDead, connected, awaitingPane, surface, retryEnsure, manualReconnect, readOnly]);
 
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
   const openKeyboard = useCallback(() => {

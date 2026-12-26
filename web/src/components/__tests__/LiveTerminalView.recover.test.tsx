@@ -17,7 +17,7 @@ const live = vi.hoisted(() => ({
     isOwner: false,
     ownerKnown: false,
     ownerKind: null,
-    transport: null,
+    transport: null as "snapshot" | null,
     transportReason: null as string | null,
     paneDead: true,
     stats: { frames: 0, patches: 0, wireBytes: 0, resyncs: 0 },
@@ -57,6 +57,7 @@ vi.mock("../MobileLiveTerminal", () => ({
 beforeEach(() => {
   live.state.paneDead = true;
   live.state.connected = false;
+  live.state.transport = null;
   live.state.transportReason = null;
   live.state.isOwner = false;
   live.state.ownerKnown = false;
@@ -97,6 +98,24 @@ describe("LiveTerminalView slower-updates notice in the top bar", () => {
 });
 
 describe("LiveTerminalView after the agent exits", () => {
+  it("keeps the launch generation when a retry socket opens during Starting then reports a dead pane", async () => {
+    live.state.paneDead = false;
+    const running = makeSession({ status: "Running", lifecycle_generation: 4 });
+    const starting = makeSession({ status: "Starting", lifecycle_generation: 5 });
+    const { rerender } = render(<LiveTerminalView session={running} readOnly={false} />);
+    await screen.findByLabelText("Live terminal input");
+    rerender(<LiveTerminalView session={starting} readOnly={false} />);
+    live.state.connected = true;
+    rerender(<LiveTerminalView session={starting} readOnly={false} />);
+    live.state.connected = false;
+    live.state.paneDead = true;
+    rerender(<LiveTerminalView session={starting} readOnly={false} />);
+    expect(live.manualReconnect).not.toHaveBeenCalled();
+    rerender(<LiveTerminalView session={{ ...running, lifecycle_generation: 5 }} readOnly={false} />);
+    expect(live.manualReconnect).toHaveBeenCalledTimes(1);
+    expect(live.ensureSession).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["close first", "launch first", "launch into Idle"])(
     "redials once after an external restart (%s)",
     async (order) => {
@@ -162,19 +181,28 @@ describe("LiveTerminalView after the agent exits", () => {
   it("ignores a generation change and Idle to Running without a launch", async () => {
     live.state.paneDead = false;
     live.state.connected = true;
+    live.state.transport = "snapshot";
     const { rerender } = render(
       <LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status: "Idle" })} />,
     );
     await waitFor(() => expect(live.ensureSession).toHaveBeenCalledTimes(1));
     rerender(<LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status: "Running" })} />);
+    const auxiliary = makeSession({
+      id: "dead",
+      status: "Running",
+      lifecycle_generation: 1,
+      agent_pane: { state: "alive" },
+    });
+    rerender(<LiveTerminalView readOnly={false} session={auxiliary} />);
     live.state.connected = false;
     live.state.paneDead = true;
-    rerender(<LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status: "Running" })} />);
+    rerender(<LiveTerminalView readOnly={false} session={auxiliary} />);
     await screen.findByRole("button", { name: "Restart" });
-    const running = makeSession({ id: "dead", status: "Running", lifecycle_generation: 1 });
+    expect(live.manualReconnect).not.toHaveBeenCalled();
+    const running = makeSession({ id: "dead", status: "Running", lifecycle_generation: 2 });
     rerender(<LiveTerminalView readOnly={false} session={running} />);
-    const paired = { ...running, lifecycle_generation: 2 };
-    const reservation = { op: "launch" as const, generation: 2, at: "2026-01-01T00:00:00Z" };
+    const paired = { ...running, lifecycle_generation: 3, agent_pane: { state: "alive" as const } };
+    const reservation = { op: "launch" as const, generation: 3, at: "2026-01-01T00:00:00Z" };
     rerender(<LiveTerminalView readOnly={false} session={{ ...paired, lifecycle_reservation: reservation }} />);
     rerender(<LiveTerminalView readOnly={false} session={paired} />);
     expect(live.ensureSession).toHaveBeenCalledTimes(1);
