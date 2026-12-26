@@ -3471,7 +3471,7 @@ mod tests {
                         },
                     );
                     scope.bind_external_launch(&id, config);
-                    let request = switch_acp_agent(
+                    let request = Box::pin(switch_acp_agent(
                         State(state.clone()),
                         Path(id.clone()),
                         Ok(Json(SwitchAgentRequest {
@@ -3479,7 +3479,7 @@ mod tests {
                             model: None,
                             reason: None,
                         })),
-                    );
+                    ));
                     let (response, ()) = tokio::time::timeout(Duration::from_secs(20), async {
                         tokio::join!(request, async {
                             initialized.await.expect("destination receives initialize");
@@ -3524,7 +3524,7 @@ mod tests {
                         }),
                     );
                     let events = scope.bind_external_launch(&id, config);
-                    let response = spawn_acp(
+                    let response = Box::pin(spawn_acp(
                         State(state.clone()),
                         Path(id.clone()),
                         Ok(Json(SpawnAcpRequest {
@@ -3534,7 +3534,7 @@ mod tests {
                             additional_dirs: Vec::new(),
                             provider_env: Vec::new(),
                         })),
-                    )
+                    ))
                     .await
                     .into_response();
                     let status = response.status();

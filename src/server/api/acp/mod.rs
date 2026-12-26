@@ -978,8 +978,8 @@ mod tests {
     async fn an_unreadable_config_error_is_published_before_the_next_launch_starts() {
         use crate::acp::event_store::StoredEvent;
         use crate::acp::state::StartupCause;
-        use crate::acp::supervisor::test_support::ScriptedAcpAgent;
         use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
+        use crate::server::{managed::with_managed, test_support as support};
         use crate::session::Status;
 
         fn unreadable(path: &str) -> anyhow::Error {
@@ -1003,122 +1003,182 @@ mod tests {
                 .collect()
         }
 
-        let _home = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
+        async fn response_body(response: Response) -> (StatusCode, axum::body::Bytes) {
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, body)
+        }
+
+        async fn assert_unreadable(response: Response, id: &str, path: &str) {
+            let (status, body) = response_body(response).await;
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{id}: {body}");
+            assert!(
+                body.contains(&unreadable(path).to_string()),
+                "{id}: expected unreadable config {path}: {body}"
+            );
+        }
+
         let limit = std::time::Duration::from_secs(10);
         for (id, status, gate_suffix, restart) in [
             ("retry-7952-e", Status::Error, "#unreadable", false),
             ("retry-7952-s", Status::Stopped, "", false),
             ("retry-7952-r", Status::Stopped, "", true),
         ] {
-            let agent = ScriptedAcpAgent::new();
-            let mut inst = retry_instance(project.path(), id, status);
-            inst.tool = "codex".into();
-            inst.agent_name = Some("codex".into());
-            crate::server::test_support::select_retained_for_test(&mut inst);
-            let state = stored_retry_state(inst, agent.launcher(true)).await;
-            fail_next_preparation(id, || unreadable("/first"));
-            fail_next_preparation(id, || unreadable("/second"));
-            let launch = |restart: bool| {
-                let state = State(state.clone());
-                async move {
-                    let id = Path(id.to_owned());
-                    if restart {
-                        restart_acp(state, id, retry_request())
-                            .await
-                            .into_response()
+            with_managed(|scope| {
+                Box::pin(async move {
+                    let project = scope.tempdir();
+                    let mut inst = retry_instance(project.path(), id, status);
+                    inst.source_profile = "test".into();
+                    inst.tool = "codex".into();
+                    inst.agent_name = Some("codex".into());
+                    support::select_retained_for_test(&mut inst);
+                    let selected = inst.acp_session_id.clone().unwrap();
+                    support::seed_instances_on_disk_for_test("test", vec![inst]);
+                    let state = scope.state.clone();
+                    support::accept_runtime_read_cache_for_test(&state).await;
+                    let (config, native) = scope.native_peer(
+                        project.path().into(),
+                        "codex",
+                        "codex",
+                        move |request| {
+                            let result = match request["method"].as_str().unwrap() {
+                                "initialize" => serde_json::json!({
+                                    "protocolVersion": 1, "agentCapabilities": {"loadSession": true}
+                                }),
+                                "session/load" => {
+                                    assert_eq!(request["params"]["sessionId"], selected);
+                                    serde_json::json!({})
+                                }
+                                other => panic!("{id}: unexpected Native request: {other}"),
+                            };
+                            Some(serde_json::json!({
+                                "jsonrpc": "2.0", "id": request["id"], "result": result
+                            }))
+                        },
+                    );
+                    let worker_events = scope.bind_external_launch(id, config);
+                    fail_next_preparation(id, || unreadable("/first"));
+                    fail_next_preparation(id, || unreadable("/second"));
+                    let launch = |restart: bool| {
+                        let state = State(state.clone());
+                        async move {
+                            let id = Path(id.to_owned());
+                            if restart {
+                                restart_acp(state, id, retry_request())
+                                    .await
+                                    .into_response()
+                            } else {
+                                spawn_acp(state, id, retry_request()).await.into_response()
+                            }
+                        }
+                    };
+                    let (gate, parked) = RevertGate::arm(&format!("{id}{gate_suffix}"));
+                    let first = tokio::spawn(launch(restart));
+                    tokio::time::timeout(limit, parked)
+                        .await
+                        .expect("the first failure parks")
+                        .unwrap();
+                    assert!(
+                        state.instance_lock(id).await.try_lock().is_err(),
+                        "{id}: the failed launch holds the instance lock"
+                    );
+                    let first = if restart {
+                        // Spawn refuses while Restart owns its request claim, even before the lock.
+                        let response = tokio::time::timeout(limit, first).await.unwrap().unwrap();
+                        assert_unreadable(response, id, "/first").await;
+                        None
                     } else {
-                        spawn_acp(state, id, retry_request()).await.into_response()
+                        Some(first)
+                    };
+
+                    let (next_gate, next_parked) = RevertGate::arm(&format!("{id}#prepare"));
+                    let second = launch(false);
+                    tokio::pin!(second);
+                    tokio::select! {
+                        biased;
+                        response = &mut second => {
+                            let (status, body) = response_body(response).await;
+                            panic!("{id}: spawn did not wait: {status}: {}", String::from_utf8_lossy(&body));
+                        }
+                        _ = std::future::ready(()) => {}
                     }
-                }
-            };
-            let (gate, parked) = RevertGate::arm(&format!("{id}{gate_suffix}"));
-            let first = tokio::spawn(launch(restart));
-            tokio::time::timeout(limit, parked)
-                .await
-                .expect("the first failure parks")
-                .unwrap();
-            assert!(
-                state.instance_lock(id).await.try_lock().is_err(),
-                "{id}: the failed launch holds the instance lock"
-            );
-            let first = if restart {
-                // Spawn refuses while Restart owns its request claim, even before the lock.
-                let response = tokio::time::timeout(limit, first).await.unwrap().unwrap();
-                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "{id}");
-                None
-            } else {
-                Some(first)
-            };
+                    gate.release();
+                    if let Some(first) = first {
+                        let response = tokio::time::timeout(limit, first).await.unwrap().unwrap();
+                        assert_unreadable(response, id, "/first").await;
+                    }
+                    tokio::select! {
+                        response = &mut second => {
+                            let (status, body) = response_body(response).await;
+                            panic!("{id}: second spawn did not prepare: {status}: {}", String::from_utf8_lossy(&body));
+                        }
+                        parked = tokio::time::timeout(limit, next_parked) => {
+                            parked.expect("the second spawn reaches preparation").unwrap();
+                        }
+                    }
+                    state.acp_supervisor.flush_events();
+                    let events = state.acp_event_store.replay_from(id, 0).unwrap();
+                    let errors = config_errors(&events);
+                    let [(first_seq, "/first")] = errors.as_slice() else {
+                        panic!("{id}: first error must be durable before preparation: {errors:?}");
+                    };
+                    next_gate.release();
+                    let response = tokio::time::timeout(limit, second).await.unwrap();
+                    assert_unreadable(response, id, "/second").await;
+                    assert!(native.requests().is_empty(), "{id}: both failures precede Native");
 
-            let (next_gate, next_parked) = RevertGate::arm(&format!("{id}#prepare"));
-            let second = launch(false);
-            tokio::pin!(second);
-            tokio::select! {
-                biased;
-                response = &mut second => panic!("{id}: spawn did not wait: {}", response.status()),
-                _ = std::future::ready(()) => {}
-            }
-            gate.release();
-            if let Some(first) = first {
-                let response = tokio::time::timeout(limit, first).await.unwrap().unwrap();
-                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "{id}");
-            }
-            tokio::select! {
-                response = &mut second => panic!("{id}: second spawn did not prepare: {}", response.status()),
-                parked = tokio::time::timeout(limit, next_parked) => {
-                    parked.expect("the second spawn reaches preparation").unwrap();
-                }
-            }
-            state.acp_supervisor.flush_events();
-            let events = state.acp_event_store.replay_from(id, 0).unwrap();
-            let errors = config_errors(&events);
-            let [(first_seq, "/first")] = errors.as_slice() else {
-                panic!("{id}: first error must be durable before preparation: {errors:?}");
-            };
-            next_gate.release();
-            let response = tokio::time::timeout(limit, second).await.unwrap();
-            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "{id}");
+                    let response = tokio::time::timeout(limit, launch(false)).await.unwrap();
+                    let (status, body) = response_body(response).await;
+                    assert!(
+                        status.is_success(),
+                        "{id}: third launch: {status}: {}",
+                        String::from_utf8_lossy(&body)
+                    );
+                    let worker = state
+                        .acp_supervisor
+                        .current_lease(id)
+                        .expect("worker installed");
+                    let client = scope.observe_external_resume(id.to_owned(), worker_events).await;
+                    client.ready().await;
+                    assert_eq!(client.lease, worker, "{id}");
+                    assert_eq!(native.requests(), ["initialize", "session/load"], "{id}");
 
-            let response = tokio::time::timeout(limit, launch(false)).await.unwrap();
-            assert!(
-                response.status().is_success(),
-                "{id}: {}",
-                response.status()
-            );
-            let worker = state
-                .acp_supervisor
-                .current_lease(id)
-                .expect("worker installed");
-            agent.started().await;
-
-            // Unlike upstream, Native admission refuses a live worker before preparing its sandbox.
-            let live = tokio::time::timeout(limit, launch(false)).await.unwrap();
-            assert_eq!(live.status(), StatusCode::CONFLICT, "{id}");
-            let body = axum::body::to_bytes(live.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            assert_eq!(
-                body.as_ref(),
-                b"structured view worker already running for session",
-                "{id}"
-            );
-            assert_eq!(
-                state.acp_supervisor.current_lease(id).as_ref(),
-                Some(&worker),
-                "{id}"
-            );
-            state.acp_supervisor.flush_events();
-            let events = state.acp_event_store.replay_from(id, 0).unwrap();
-            let errors = config_errors(&events);
-            assert!(
-                matches!(
-                    errors.as_slice(),
-                    [(seq, "/first"), (second_seq, "/second")] if seq == first_seq && second_seq > seq
-                ),
-                "{id}: {errors:?}"
-            );
-            agent.settle(&state.acp_supervisor, id).await;
+                    // Unlike upstream, Native admission refuses a live worker before preparing its sandbox.
+                    let live = tokio::time::timeout(limit, launch(false)).await.unwrap();
+                    let (status, body) = response_body(live).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::CONFLICT,
+                        "{id}: {}",
+                        String::from_utf8_lossy(&body)
+                    );
+                    assert_eq!(
+                        body.as_ref(),
+                        b"structured view worker already running for session",
+                        "{id}"
+                    );
+                    assert_eq!(
+                        state.acp_supervisor.current_lease(id).as_ref(),
+                        Some(&worker),
+                        "{id}"
+                    );
+                    state.acp_supervisor.flush_events();
+                    let events = state.acp_event_store.replay_from(id, 0).unwrap();
+                    let errors = config_errors(&events);
+                    assert!(
+                        matches!(
+                            errors.as_slice(),
+                            [(seq, "/first"), (second_seq, "/second")] if seq == first_seq && second_seq > seq
+                        ),
+                        "{id}: {errors:?}"
+                    );
+                    client.shutdown().await.unwrap();
+                })
+            })
+            .await;
         }
     }
 

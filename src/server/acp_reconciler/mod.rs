@@ -3694,12 +3694,23 @@ mod tests {
             tick.run(&state).await;
             failures.extend(newest().map(|error| format!("{folder}: {error}")));
             if parks {
-                for _ in 0..RECONCILER_MAX_RESPAWNS_IN_WINDOW + 1 {
-                    state.acp_supervisor.note_startup_failure(id);
+                let store = &state.acp_event_store;
+                assert_eq!(store.rate_limit_park_snapshot(id).unwrap().1, Known(None));
+                assert_eq!(open_turn_kinds(store, id).unwrap(), Known((false, false)));
+                assert_eq!(store.holds_live_work(id).unwrap(), Known(false));
+                // Preparation reports the error before there is a worker to requeue.
+                // Re-arm through the usual requeue signal without resetting the budget.
+                for _ in 0..RECONCILER_MAX_RESPAWNS_IN_WINDOW {
+                    state.acp_supervisor.note_startup_requeue(id);
                     tick.run(&state).await;
                 }
                 assert!(tick.parked.contains(id), "the respawn budget parks it");
                 failures.extend(newest().map(|error| format!("{folder} after the park: {error}")));
+                assert_eq!(
+                    startup_errors(&state, id),
+                    RECONCILER_MAX_RESPAWNS_IN_WINDOW,
+                    "each allowed attempt reports the preparation failure, and parking adds no error"
+                );
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");

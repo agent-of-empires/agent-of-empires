@@ -7318,15 +7318,21 @@ mod tests {
             Ok(rows.into_iter().find(|r| r.id == row.id).unwrap())
         };
         let switch = |row: &Instance, body: &'static [u8]| {
-            acp_disable(
+            Box::pin(acp_disable(
                 State(state.clone()),
                 Path(row.id.clone()),
                 axum::body::Bytes::from_static(body),
-            )
+            ))
+        };
+        let check = |row: &Instance| {
+            Box::pin(acp_terminal_check(
+                State(state.clone()),
+                Path(row.id.clone()),
+            ))
         };
 
         for row in [&unbound, &unborn, &cleared] {
-            let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let checked = check(row).await;
             let checked = response_json(checked).await?.1;
             assert_eq!(
                 checked["context"], "command_decides",
@@ -7339,12 +7345,12 @@ mod tests {
         // the switch both refuse before retirement, so nothing is left owed.
         let conflicting = [&held, &bound, &intended];
         for row in conflicting {
-            let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let checked = check(row).await;
             let checked = response_json(checked).await?.1;
             assert_eq!(checked["context"], "blocked", "{}: {checked}", row.title);
             assert_eq!(checked["reason"], "command_selector_conflict");
         }
-        let checked = acp_terminal_check(State(state.clone()), Path(archived.id.clone())).await;
+        let checked = check(&archived).await;
         assert_eq!(
             response_json(checked).await?.1["context"],
             "command_decides"
@@ -7448,7 +7454,7 @@ mod tests {
                 crate::daemon::RuntimeHealth::Healthy
             );
         }
-        let checked = acp_terminal_check(State(state.clone()), Path(reserved.id.clone())).await;
+        let checked = check(&reserved).await;
         assert_eq!(response_json(checked).await?.1["reason"], "handoff_pending");
         for body in [
             &br#"{"conversation":"fresh"}"#[..],
