@@ -336,6 +336,27 @@ test.describe("every page", () => {
   }
 });
 
+for (const target of ["words", "knob"] as const) {
+  test(`clicking Keep forever's ${target} with a typed amount saves only the 0`, async ({ page }) => {
+    await open(page, "idle-and-sleep", "Purge after");
+    const saves: unknown[] = [];
+    await page.route(
+      (url) => url.pathname.endsWith("/settings"),
+      (route) => {
+        if (route.request().method() !== "PATCH") return route.fallback();
+        saves.push(route.request().postDataJSON());
+        return route.fulfill({ json: route.request().postDataJSON() });
+      },
+    );
+    const r = row(page, "session.trash_retention_minutes");
+    await r.getByRole("spinbutton").fill("5");
+    // A 5 would be saved on the press, before the click's 0, so the first save decides.
+    await (target === "words" ? r.getByText("Keep forever", { exact: true }) : r.getByRole("switch")).click();
+    await expect.poll(() => saves.length).toBeGreaterThan(0);
+    expect(saves).toEqual([{ session: { trash_retention_minutes: 0 } }]);
+  });
+}
+
 for (const width of [375, 1280]) {
   test(`at ${width}px a unit picker, a zero switch and a plain number end at one edge, the box whole`, async ({
     page,

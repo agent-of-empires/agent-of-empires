@@ -24,6 +24,11 @@ describe("number units", () => {
   it("never offers a unit smaller than the stored one", () => {
     expect(unitScale("minutes")!.map(([w]) => w)).not.toContain("sec");
   });
+
+  it("shows a large whole count exactly", () => {
+    render(<UnitNumberField label="Tasks" value={4194304} onChange={vi.fn()} row={ROW} unit="tasks" />);
+    expect((screen.getByRole("spinbutton") as HTMLInputElement).value).toBe("4194304");
+  });
 });
 
 describe("one edit for the number, its unit and its 0", () => {
@@ -96,6 +101,26 @@ describe("one edit for the number, its unit and its 0", () => {
       },
       0,
     ],
+    // 1 h: type 4.1. Float error makes it 245.99999999999997 min; the Daemon takes whole numbers.
+    [
+      "type a decimal, leave",
+      60,
+      ({ box }) => {
+        fireEvent.change(box, { target: { value: "4.1" } });
+        fireEvent.focusOut(box, { relatedTarget: null });
+      },
+      246,
+    ],
+    // 30 days: type 0.001, 1.44 min. A real fraction is refused, like an amount out of range.
+    [
+      "type a fraction of the stored unit, leave",
+      43200,
+      ({ box }) => {
+        fireEvent.change(box, { target: { value: "0.001" } });
+        fireEvent.focusOut(box, { relatedTarget: null });
+      },
+      null,
+    ],
   ])("%s saves once, when the edit is done", (_, value, steps, saved) => {
     const f = field(value);
     steps(f);
@@ -141,6 +166,24 @@ describe("one edit for the number, its unit and its 0", () => {
     expect((screen.getByRole("spinbutton") as HTMLInputElement).value).toBe("3");
   });
 
+  it("drops an untouched pick when the saved value changes under it", () => {
+    const f = field(120);
+    fireEvent.change(f.picker, { target: { value: "1" } });
+    f.view.rerender(<UnitNumberField label="Wait" value={90} onChange={f.onChange} row={ROW} unit="minutes" />);
+    expect((f.box as HTMLInputElement).value).toBe("90");
+    fireEvent.focusOut(f.picker, { relatedTarget: null });
+    expect(f.onChange).not.toHaveBeenCalled();
+  });
+
+  it("says a fraction of the stored unit won't save", () => {
+    const f = field(43200);
+    fireEvent.change(f.box, { target: { value: "0.001" } });
+    expect([f.box.getAttribute("aria-invalid"), !!screen.queryByText("Must be a whole number of min")]).toEqual([
+      "true",
+      true,
+    ]);
+  });
+
   it("keeps a typed number and its unit when the saved value changes under it", () => {
     const f = field(120);
     fireEvent.change(f.box, { target: { value: "3" } });
@@ -149,10 +192,15 @@ describe("one edit for the number, its unit and its 0", () => {
     expect(f.onChange.mock.calls).toEqual([[180]]);
   });
 
-  it("saves no typed amount outside the range, and goes back to the saved value", () => {
+  it("saves no typed amount outside the range, says why, and goes back to the saved value", () => {
     const f = field(10, vi.fn(), 600);
     fireEvent.change(f.box, { target: { value: "1" } });
     fireEvent.change(f.picker, { target: { value: "1440" } });
+    fireEvent.keyDown(f.box, { key: "Enter" });
+    expect([f.box.getAttribute("aria-invalid"), screen.getByText("At most 10 h").id]).toEqual([
+      "true",
+      f.box.getAttribute("aria-describedby")?.split(" ").pop(),
+    ]);
     fireEvent.focusOut(f.picker, { relatedTarget: null });
     expect(f.onChange).not.toHaveBeenCalled();
     expect((f.box as HTMLInputElement).value).toBe("10");

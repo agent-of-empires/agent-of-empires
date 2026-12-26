@@ -7,8 +7,11 @@ import { Switch } from "./FormFields";
 import { rowInputProps, type RowLabel } from "./rowLabel";
 import { PlainRow } from "./SettingRow";
 
-/** An untouched amount in `factor`, short enough for the box. */
-const amountIn = (stored: number, factor: number) => String(Number((stored / factor).toPrecision(6)));
+/** An untouched amount in `factor`: exact when whole, else short enough for the box. */
+const amountIn = (stored: number, factor: number) => {
+  const n = stored / factor;
+  return String(Number.isInteger(n) ? n : Number(n.toPrecision(6)));
+};
 
 /**
  * A number in the compact cell: the box, then its unit (a picker for time and size, else a word), then a switch
@@ -47,15 +50,35 @@ export function UnitNumberField({
   if (seen !== value) {
     setSeen(value);
     if (value === 0 && zero !== undefined && draft) setDraft(null);
+    // An untouched draft (a pick, or leaving 0) would write its old base over the newer value, so it ends too.
+    else if (draft && draft.base !== null) setDraft(null);
   }
   const savedFactor = factorOf(value);
   const edit: Draft = draft ?? { amount: amountIn(value, savedFactor), factor: savedFactor, base: value };
-  const stored = edit.base ?? Number(edit.amount) * edit.factor;
+  // Stored values are whole: snap away float error (4.1 h is 245.99999999999997 min) and refuse a real fraction.
+  const raw = edit.base ?? Number(edit.amount) * edit.factor;
+  const stored = Math.abs(raw - Math.round(raw)) < 1e-6 ? Math.round(raw) : raw;
   // A typed amount in a large unit can land far past the range, so a picked one outside it is refused; a plain
   // number saves as typed, for the caller to clamp.
   const inRange = (min === undefined || stored >= min) && (max === undefined || stored <= max);
-  const valid = edit.amount.trim() !== "" && !Number.isNaN(stored) && (!scale || inRange);
+  const valid = edit.amount.trim() !== "" && Number.isInteger(stored) && (!scale || inRange);
   const atZero = zero !== undefined && value === 0 && !draft;
+  // Why an amount won't save, while it is typed: a fraction of the stored unit, or a picked amount out of range.
+  const inUnits = (v: number) => {
+    const at = shownIn(v, scale!);
+    return `${at.value} ${scale!.find(([, f]) => f === at.factor)?.[0] ?? ""}`;
+  };
+  const problem =
+    !draft || valid || edit.amount.trim() === "" || Number.isNaN(stored)
+      ? null
+      : !Number.isInteger(stored)
+        ? `Must be a whole number${unit ? ` of ${unitWord(unit)}` : ""}`
+        : min !== undefined && max !== undefined
+          ? `From ${inUnits(min)} to ${inUnits(max)}`
+          : min !== undefined
+            ? `At least ${inUnits(min)}`
+            : `At most ${inUnits(max!)}`;
+  const problemId = useId();
 
   const root = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLInputElement>(null);
@@ -99,7 +122,17 @@ export function UnitNumberField({
   const words = zero ? ZERO_LABEL[zero] : null;
   const wordsId = useId();
   const toggle = zero && (
-    <label className="flex shrink-0 items-center gap-2 whitespace-nowrap text-[13px] md:text-body text-text-secondary">
+    <label
+      className="flex shrink-0 items-center gap-2 whitespace-nowrap text-[13px] md:text-body text-text-secondary"
+      onMouseDown={(e) => {
+        // A press could blur the box and save its amount before the click's 0: the words and the gap can't take
+        // focus, nor can the button in Safari or macOS Firefox. Focusing the switch keeps focus in the control.
+        const knob = e.currentTarget.querySelector<HTMLElement>("[role=switch]");
+        if (!knob) return;
+        e.preventDefault();
+        knob.focus();
+      }}
+    >
       {words && <span id={wordsId}>{words}</span>}
       <Switch
         checked={words ? atZero : !atZero}
@@ -120,54 +153,62 @@ export function UnitNumberField({
   );
 
   return (
-    <div
-      ref={root}
-      className="flex items-center justify-end gap-2"
-      onBlur={(e) => {
-        if (!root.current?.contains(e.relatedTarget as Node | null)) save(false);
-      }}
-    >
-      {!atZero && (
-        <>
-          {/* 88px alone; beside a unit, 72px with narrow padding fits five digits, as 30 days in minutes needs. */}
-          <div className={`shrink-0 ${unit ? "w-[4.5rem]" : "w-[5.5rem]"}`}>
-            <input
-              ref={box}
-              type="number"
-              {...rowInputProps(row)}
-              value={edit.amount}
-              onChange={(e) => setDraft({ amount: e.target.value, factor: edit.factor, base: null })}
-              onKeyDown={onEnter}
-              aria-invalid={!valid || undefined}
-              min={min === undefined ? undefined : Math.ceil(min / edit.factor)}
-              max={max === undefined ? undefined : Math.floor(max / edit.factor)}
-              // No spin buttons: on hover they cover the value in a 64px box; arrow keys and unit pickers step it.
-              className={`${unit ? INPUT.replace("px-3", "px-2") : INPUT} text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none`}
-            />
-          </div>
-          {scale ? (
-            <div className="shrink-0">
-              {/* As wide as its longest unit, with the right padding kept clear for the native arrow. */}
-              <select
-                aria-label={`${label} unit`}
-                value={edit.factor}
-                onChange={(e) => pick(Number(e.target.value))}
+    <div className="flex flex-col items-end gap-1">
+      <div
+        ref={root}
+        className="flex items-center justify-end gap-2"
+        onBlur={(e) => {
+          if (!root.current?.contains(e.relatedTarget as Node | null)) save(false);
+        }}
+      >
+        {!atZero && (
+          <>
+            {/* 88px alone; beside a unit, 72px with narrow padding fits five digits, as 30 days in minutes needs. */}
+            <div className={`shrink-0 ${unit ? "w-[4.5rem]" : "w-[5.5rem]"}`}>
+              <input
+                ref={box}
+                type="number"
+                {...rowInputProps(row)}
+                aria-describedby={[row.describedBy, problem && problemId].filter(Boolean).join(" ") || undefined}
+                value={edit.amount}
+                onChange={(e) => setDraft({ amount: e.target.value, factor: edit.factor, base: null })}
                 onKeyDown={onEnter}
-                className={`${INPUT.replace("w-full", "w-auto")} pr-6`}
-              >
-                {scale.map(([word, f]) => (
-                  <option key={word} value={f}>
-                    {word}
-                  </option>
-                ))}
-              </select>
+                aria-invalid={!valid || undefined}
+                min={min === undefined ? undefined : Math.ceil(min / edit.factor)}
+                max={max === undefined ? undefined : Math.floor(max / edit.factor)}
+                // No spin buttons: on hover they cover the value in a 64px box; arrow keys and unit pickers step it.
+                className={`${unit ? INPUT.replace("px-3", "px-2") : INPUT} aria-invalid:border-status-error aria-invalid:focus:border-status-error text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none`}
+              />
             </div>
-          ) : (
-            unit && <span className="shrink-0 text-[13px] md:text-body text-text-secondary">{unitWord(unit)}</span>
-          )}
-        </>
+            {scale ? (
+              <div className="shrink-0">
+                {/* As wide as its longest unit, with the right padding kept clear for the native arrow. */}
+                <select
+                  aria-label={`${label} unit`}
+                  value={edit.factor}
+                  onChange={(e) => pick(Number(e.target.value))}
+                  onKeyDown={onEnter}
+                  className={`${INPUT.replace("w-full", "w-auto")} pr-6`}
+                >
+                  {scale.map(([word, f]) => (
+                    <option key={word} value={f}>
+                      {word}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              unit && <span className="shrink-0 text-[13px] md:text-body text-text-secondary">{unitWord(unit)}</span>
+            )}
+          </>
+        )}
+        {toggle}
+      </div>
+      {problem && (
+        <p id={problemId} className="text-[12px] md:text-meta text-status-error-text">
+          {problem}
+        </p>
       )}
-      {toggle}
     </div>
   );
 }
