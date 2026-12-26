@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { Maximize2, Minimize2, PanelBottom, PanelRight, Plus, X, type LucideIcon } from "lucide-react";
 import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
@@ -11,6 +11,8 @@ import { PaneIcon } from "./PaneIcon";
 
 export interface PaneDisplay {
   title: string;
+  /** The end of `title` that stays visible when the rest is truncated, e.g. a terminal's number. */
+  titleSuffix?: string;
   icon: LucideIcon;
   /** A plugin's manifest `icon_asset`, resolved to a fetchable URL. See
    *  `PaneIcon` for the precedence over `icon`. */
@@ -65,25 +67,50 @@ interface SortableTabProps {
   groupIndex: number;
   isActive: boolean;
   desc: PaneDisplay;
+  registerTabEl: (id: string, el: HTMLDivElement | null) => void;
   onActivate: (id: string) => void;
   onClose: (id: string) => void;
 }
 
 /** One draggable tab. */
-function SortableTab({ id, location, groupIndex, isActive, desc, onActivate, onClose }: SortableTabProps) {
+function SortableTab({
+  id,
+  location,
+  groupIndex,
+  isActive,
+  desc,
+  registerTabEl,
+  onActivate,
+  onClose,
+}: SortableTabProps) {
   const { setNodeRef, listeners, transform, transition, isDragging } = useSortable({
     id,
     data: { type: "pane-tab", dock: location, group: groupIndex } satisfies PaneTabData,
   });
+  const setRefs = useCallback(
+    (el: HTMLDivElement | null) => {
+      setNodeRef(el);
+      registerTabEl(id, el);
+    },
+    [id, registerTabEl, setNodeRef],
+  );
   const name = desc.title.toLowerCase();
+  const suffix = desc.titleSuffix ?? "";
+  const minWidth = suffix
+    ? desc.badge
+      ? "min-w-[8.75rem]"
+      : "min-w-[6.75rem]"
+    : desc.badge
+      ? "min-w-[7.5rem]"
+      : "min-w-[5.5rem]";
   const style = { transform: CSS.Transform.toString(transform), transition };
   return (
     <div
-      ref={setNodeRef}
+      ref={setRefs}
       style={style}
-      className={`group flex items-center transition-colors ${isDragging ? "opacity-40" : ""} ${
-        isActive ? "text-text-primary" : "text-text-dim hover:text-text-secondary"
-      }`}
+      className={`group relative flex items-center ${minWidth} transition-colors ${
+        isDragging ? "opacity-40" : ""
+      } ${isActive ? "text-text-primary" : "text-text-dim hover:text-text-secondary"}`}
     >
       {/* A real button so the tab is keyboard-reachable and Enter / Space
           activate it, not a click-only div. */}
@@ -92,12 +119,16 @@ function SortableTab({ id, location, groupIndex, isActive, desc, onActivate, onC
         role="tab"
         aria-selected={isActive}
         data-testid={`pane-tab-${id}`}
+        title={desc.title}
         onClick={() => onActivate(id)}
         {...listeners}
-        className="flex items-center gap-1 pl-2 pr-1 cursor-pointer min-w-0 touch-none"
+        className="flex items-center gap-1 pl-2 pr-1 cursor-pointer min-w-0 overflow-hidden touch-none"
       >
         <PaneIcon icon={desc.icon} iconAssetUrl={desc.iconAssetUrl} className="size-3.5 shrink-0" />
-        <span className="text-[11px] md:text-meta font-medium truncate max-w-[10rem]">{desc.title}</span>
+        <span className="flex min-w-0 max-w-[10rem] text-[11px] md:text-meta font-medium">
+          <span className="truncate">{desc.title.slice(0, desc.title.length - suffix.length)}</span>
+          {suffix && <span className="shrink-0 whitespace-pre">{suffix}</span>}
+        </span>
         {desc.badge && <span className="font-mono text-[10px] md:text-meta text-text-dim shrink-0">{desc.badge}</span>}
       </button>
       <button
@@ -167,8 +198,93 @@ export function Dock({
     id: `pane-group:${location}:${groupIndex}`,
     data: { type: "pane-group", dock: location, group: groupIndex },
   });
+  const activeId = tabs.length === 0 ? "" : active && tabs.includes(active) ? active : tabs[0]!;
+  const tabsLayoutKey = tabs
+    .map((id) => {
+      const d = descriptorFor(id);
+      return `${id}\x1f${d.title}\x1f${d.badge ?? ""}`;
+    })
+    .join("\0");
+
+  const stripRef = useRef<HTMLDivElement | null>(null);
+  const tabElsRef = useRef(new Map<string, HTMLDivElement>());
+  const isDragging = !!activeTab;
+  const isDraggingRef = useRef(isDragging);
+  /** The active tab last brought into view. */
+  const alignedIdRef = useRef("");
+  /** The strip's width and each tab's ends, as last seen by an alignment. */
+  const layoutRef = useRef({ width: 0, ends: new Map<HTMLElement, string>() });
+  /** A key press turns a mouse-focused tab `:focus-visible`, so how it got focus is recorded on arrival. */
+  const focusedByKeyboardRef = useRef(false);
+
+  const registerTabEl = useCallback((id: string, el: HTMLDivElement | null) => {
+    if (el) {
+      tabElsRef.current.set(id, el);
+    } else {
+      tabElsRef.current.delete(id);
+    }
+  }, []);
+
+  const alignActiveTab = useCallback(() => {
+    if (isDraggingRef.current) return;
+    const strip = stripRef.current;
+    const focused = focusedByKeyboardRef.current ? strip?.querySelector<HTMLElement>(":focus-visible") : null;
+    // Unless the active tab changed, a tab with keyboard focus is the one to keep in view.
+    const focusedTab = alignedIdRef.current === activeId ? focused?.parentElement : null;
+    const tab = focusedTab ?? tabElsRef.current.get(activeId);
+    if (!strip || !tab) return;
+    const width = strip.clientWidth;
+    // Offsets ignore the transform a drag leaves on a displaced tab; client rects include it.
+    // The tab is `relative`, so a control's offset counts from the tab.
+    const leftOf = (el: HTMLElement) => el.offsetLeft - strip.offsetLeft;
+    // A tab wider than the strip ends at its close button: a short title leaves blank space after it.
+    const rightOf = (el: HTMLElement) => {
+      const close = el.lastElementChild as HTMLElement;
+      return leftOf(el) + (el.offsetWidth > width ? close.offsetLeft + close.offsetWidth : el.offsetWidth);
+    };
+    const last = layoutRef.current;
+    const ends = new Map<HTMLElement, string>(
+      [...tabElsRef.current.values()].map((el) => [el, `${leftOf(el)} ${rightOf(el)}`]),
+    );
+    layoutRef.current = { width, ends };
+    // The user may have scrolled elsewhere, so an update that leaves this tab in place does not scroll.
+    if (alignedIdRef.current === activeId && last.width === width && last.ends.get(tab) === ends.get(tab)) return;
+    alignedIdRef.current = activeId;
+    // A tab wider than the strip cannot show all its controls, so the focused one goes first.
+    const control = tab.offsetWidth > width && focused?.parentElement === tab ? focused : null;
+    const elLeft = leftOf(tab) + (control?.offsetLeft ?? 0);
+    const elRight = control ? elLeft + control.offsetWidth : rightOf(tab);
+    const viewLeft = strip.scrollLeft;
+    if (elRight > viewLeft + width) {
+      strip.scrollLeft = elRight - width;
+    } else if (elLeft < viewLeft) {
+      // Anything wider than the strip keeps its right edge, where a tab's close button is.
+      strip.scrollLeft = Math.max(elLeft, elRight - width);
+    }
+  }, [activeId]);
+
+  useLayoutEffect(() => {
+    alignActiveTab();
+  }, [alignActiveTab, tabsLayoutKey]);
+
+  // Declared after the effect above, so a change landing with the drop is held back and aligned once here.
+  useLayoutEffect(() => {
+    isDraggingRef.current = isDragging;
+    if (!isDragging) alignActiveTab();
+  }, [isDragging, alignActiveTab]);
+
+  useEffect(() => {
+    const strip = stripRef.current;
+    // The tab's button, not the tab: at its minimum width a tab keeps its size while its close button moves.
+    const button = tabElsRef.current.get(activeId)?.querySelector<HTMLElement>("[role=tab]");
+    if (!strip || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(alignActiveTab);
+    observer.observe(strip);
+    if (button) observer.observe(button);
+    return () => observer.disconnect();
+  }, [activeId, alignActiveTab]);
+
   if (tabs.length === 0) return null;
-  const activeId = active && tabs.includes(active) ? active : tabs[0]!;
   const target: DockLocation = location === "right" ? "bottom" : "right";
   const MoveIcon = location === "right" ? PanelBottom : PanelRight;
   const activeName = descriptorFor(activeId).title.toLowerCase();
@@ -199,7 +315,13 @@ export function Dock({
         role="tablist"
         className="flex items-stretch h-8 shrink-0 px-1 border-b border-surface-700/30"
       >
-        <div className="flex items-stretch min-w-0 overflow-x-auto">
+        <div
+          ref={stripRef}
+          onFocus={(e) => {
+            focusedByKeyboardRef.current = e.target.matches(":focus-visible");
+          }}
+          className="flex items-stretch min-w-0 overflow-x-auto"
+        >
           <SortableContext items={tabs} strategy={horizontalListSortingStrategy}>
             {tabs.map((id, i) => (
               <Fragment key={id}>
@@ -210,6 +332,7 @@ export function Dock({
                   groupIndex={groupIndex}
                   isActive={id === activeId}
                   desc={descriptorFor(id)}
+                  registerTabEl={registerTabEl}
                   onActivate={onActivate}
                   onClose={onClose}
                 />
