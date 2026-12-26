@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import { saveToken } from "../lib/token";
 import { resetTokenExpired } from "../lib/fetchInterceptor";
 import { verifyToken } from "../lib/api";
-import { parseDeviceCode } from "../lib/deviceCode";
+import { DEVICE_CODE_HINT, isMistypedCode, parseDeviceCode } from "../lib/deviceCode";
 import { LOCK_INPUT, LockScreen } from "./LockScreen";
 
 interface Props {
@@ -41,6 +41,7 @@ export function TokenEntryPage({ onSuccess, onCode }: Props) {
     if (code) return onCode(code);
     const token = extractToken(value);
     if (loading || !token) return;
+    if (isMistypedCode(value)) return setError(DEVICE_CODE_HINT);
 
     setLoading(true);
     setError(null);
@@ -87,7 +88,7 @@ export function TokenEntryPage({ onSuccess, onCode }: Props) {
           autoComplete="off"
           spellCheck={false}
           className={`${LOCK_INPUT} font-mono`}
-          placeholder="Paste token or URL"
+          placeholder="Type a code or paste a URL"
         />
       }
       error={error}

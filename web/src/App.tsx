@@ -494,6 +494,11 @@ export default function App() {
     });
   }, [refreshAppSettings]);
 
+  const signedOut = tokenExpired || (loginRequired && !loginAuthenticated);
+  // A browser that is signed in has no use for a scanned code, also not after it signs out. `loginRequired` is true
+  // only when the Daemon said so, not after a failed request.
+  if (deviceSignIn && loginRequired && !signedOut) setDeviceSignIn(null);
+
   const handleTokenSuccess = () => {
     clearErrors();
     setTokenExpired(false);
@@ -535,8 +540,6 @@ export default function App() {
   // Only hydrate once the user is past every auth gate, so the request runs as
   // the authenticated user (and never against the login/token screens).
   // Token auth is the first factor; show token entry before anything else
-  const signedOut = tokenExpired || (loginRequired && !loginAuthenticated);
-  // A browser that is signed in already has no use for a code.
   if (signedOut && deviceSignIn) {
     return (
       <DeviceSignIn code={deviceSignIn.code} onSuccess={handleDeviceSignIn} onCancel={() => setDeviceSignIn(null)} />

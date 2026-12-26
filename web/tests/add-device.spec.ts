@@ -79,3 +79,20 @@ test("a scanned code leaves the address bar, shows its number and signs the phon
   await expect(page.locator("header").first()).toBeVisible();
   await expect(page.getByTestId("device-number")).toBeHidden();
 });
+
+test("a scanned code is dropped in a browser that is signed in, also after it signs out", async ({ page }) => {
+  await mockStaticApis(page);
+  await mockSettingsApis(page);
+  await page.route("**/api/login/status*", (r) => r.fulfill({ json: { required: true, authenticated: true } }));
+  await page.route("**/api/logout", (r) => r.fulfill({ json: { ok: true } }));
+  let claims = 0;
+  await page.route("**/api/login/device/claim", (r) => {
+    claims += 1;
+    return r.fulfill({ json: { number: 47 } });
+  });
+  await page.goto(`/login#code=${CODE}`);
+  await page.getByRole("button", { name: "More options" }).first().click();
+  await page.getByRole("menuitem", { name: /sign out|log out/i }).click();
+  await expect(page.getByLabel("Passphrase")).toBeVisible();
+  expect(claims).toBe(0);
+});

@@ -25,19 +25,22 @@ type Phase =
   /** The passphrase prompt is open, or was dismissed. */
   | { kind: "confirm" }
   | { kind: "code"; made: NewDeviceCode; secsLeft: number }
-  /** `confirm` waits for the passphrase after Allow was chosen. */
+  /** `confirm` waits for the passphrase after Allow was chosen; `lost` had no answer to it, so it may have worked. */
   | {
       kind: "claimed";
       id: string;
       device: Claimed;
       busy: boolean;
       confirm: boolean;
+      lost: boolean;
     }
   | { kind: "signing_in"; id: string; device: Claimed }
   | { kind: "signed_in"; device: Claimed }
   | { kind: "refused"; code: string | null; message: string };
 
 const TEXT = "text-[15px] md:text-body leading-normal text-text-primary";
+/** For what a step shows first: the button that had the focus is gone or disabled by then. */
+const takeFocus = (el: HTMLElement | null) => el?.focus();
 const clock = (secs: number) => `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
 
 interface Props {
@@ -87,15 +90,18 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
   }, [start]);
 
   const allow = useCallback(async (id: string, device: Claimed) => {
-    setPhase({ kind: "claimed", id, device, busy: true, confirm: false });
+    const claimed = { kind: "claimed", id, device, busy: false, confirm: false, lost: false } as const;
+    setPhase({ ...claimed, busy: true });
     const result = await allowDevice(id);
     if (!mounted.current) return;
-    if (result.ok) {
-      openCode.current = null;
-      setPhase({ kind: "signing_in", id, device });
-    } else if (result.code === "elevation_required")
-      setPhase({ kind: "claimed", id, device, busy: false, confirm: true });
-    else setPhase({ kind: "refused", code: result.code, message: result.error });
+    if (result.ok) openCode.current = null;
+    let after: Phase;
+    if (result.ok) after = { kind: "signing_in", id, device };
+    else if (result.code === "elevation_required") after = { ...claimed, confirm: true };
+    else if (result.code === null) after = { ...claimed, lost: true };
+    else after = { kind: "refused", code: result.code, message: result.error };
+    // A poll may have seen the outcome first.
+    setPhase((now) => (now.kind === "claimed" ? after : now));
   }, []);
 
   useEffect(() => {
@@ -115,6 +121,7 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
     const poll = async () => {
       const seen = await fetchDeviceCodeStatus(watched);
       if (!live) return;
+      if (seen.ok && (seen.value.state === "allowed" || seen.value.state === "signed_in")) openCode.current = null;
       setPhase((now) => next(now, seen));
       timer = setTimeout(() => void poll(), POLL_MS);
     };
@@ -156,7 +163,12 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
         </ConfirmButton>
       </>
     );
-  else if (phase.kind === "signed_in") footer = <ConfirmButton onClick={onClose}>Done</ConfirmButton>;
+  else if (phase.kind === "signed_in")
+    footer = (
+      <ConfirmButton buttonRef={takeFocus} onClick={onClose}>
+        Done
+      </ConfirmButton>
+    );
 
   return (
     <Dialog
@@ -193,9 +205,19 @@ function next(now: Phase, seen: Awaited<ReturnType<typeof fetchDeviceCodeStatus>
           device: status,
           busy: false,
           confirm: false,
+          lost: false,
         }
       : now;
-  return status.state === "signed_in" && now.kind === "signing_in" ? { kind: "signed_in", device: now.device } : now;
+  if (status.state === "too_many_guesses")
+    return {
+      kind: "refused",
+      code: "device_code_ended",
+      message: "Too many wrong codes were tried, so this code has ended.",
+    };
+  if (now.kind !== "claimed" && now.kind !== "signing_in") return now;
+  return status.state === "signed_in"
+    ? { kind: "signed_in", device: now.device }
+    : { kind: "signing_in", id: now.id, device: now.device };
 }
 
 function Body({ phase }: { phase: Phase }) {
@@ -261,11 +283,16 @@ function Body({ phase }: { phase: Phase }) {
             Allow it only if your new device shows the same number. It can then type into your sessions.
           </p>
           {phase.confirm && <p className={`${NOTE_TEXT} mt-3`}>Confirm your passphrase, then choose Allow.</p>}
+          {phase.lost && (
+            <p ref={takeFocus} tabIndex={-1} className={`${NOTE_TEXT} mt-3 outline-none`}>
+              No answer from the Daemon. If nothing changes here, choose Allow again.
+            </p>
+          )}
         </>
       );
     case "signing_in":
       return (
-        <p className={`${TEXT} flex items-center gap-2`}>
+        <p ref={takeFocus} tabIndex={-1} className={`${TEXT} flex items-center gap-2 outline-none`}>
           <Spinner /> Signing in {parseUserAgent(phase.device.user_agent)}…
         </p>
       );
@@ -277,7 +304,13 @@ function Body({ phase }: { phase: Phase }) {
         </p>
       );
     case "refused":
-      return phase.code === "device_code_unreachable" ? <Unreachable /> : <p className={TEXT}>{phase.message}</p>;
+      return phase.code === "device_code_unreachable" ? (
+        <Unreachable />
+      ) : (
+        <p ref={takeFocus} tabIndex={-1} className={`${TEXT} outline-none`}>
+          {phase.message}
+        </p>
+      );
   }
 }
 

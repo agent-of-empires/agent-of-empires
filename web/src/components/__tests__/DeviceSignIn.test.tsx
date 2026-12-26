@@ -33,6 +33,7 @@ it("shows the number for a typed code and signs in only after Allow", async () =
     target: { value: "bcdf ghjk" },
   });
   fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  expect(document.activeElement).not.toBe(document.body);
   await tick();
   expect(claimDeviceCode).toHaveBeenCalledExactlyOnceWith("BCDFGHJK");
   expect(screen.getByTestId("device-number").textContent).toBe("47");
@@ -54,6 +55,7 @@ it("stops when the other device refuses", async () => {
   await tick();
   await tick(1500);
   screen.getByText("That code has ended");
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Back" }));
   await tick(5000);
   expect(collectDeviceSignIn).toHaveBeenCalledOnce();
 });

@@ -3363,7 +3363,8 @@ export type DeviceCodeStatus =
       expires_in_secs: number;
     }
   | { state: "allowed" }
-  | { state: "signed_in" };
+  | { state: "signed_in" }
+  | { state: "too_many_guesses" };
 
 type DeviceCodeRefusal = { ok: false; code: string | null; error: string };
 

@@ -76,9 +76,24 @@ it("goes from the passphrase to a code, the number, Allow and signed in", async 
     value: { state: "signed_in" },
   });
   await tick(1000);
-  screen.getByRole("button", { name: "Done" });
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Done" }));
   unmount();
   expect(closeDeviceCode).not.toHaveBeenCalled();
+});
+
+it("keeps asking after an Allow without an answer, and says the device is signed in", async () => {
+  render(<AddDeviceDialog onClose={() => {}} />);
+  await tick();
+  await tick(1000);
+  vi.mocked(allowDevice).mockResolvedValue({ ok: false, code: null, error: "Network error" });
+  screen.getByRole("button", { name: "Allow" }).focus();
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await tick();
+  expect(document.activeElement).toBe(screen.getByText(/No answer from the Daemon/));
+
+  vi.mocked(fetchDeviceCodeStatus).mockResolvedValue({ ok: true, value: { state: "signed_in" } });
+  await tick(1000);
+  screen.getByText(/is signed in/);
 });
 
 it("ends the code when the dialog closes before Allow, also while the code is still on its way", async () => {
@@ -97,7 +112,7 @@ it("ends the code when the dialog closes before Allow, also while the code is st
   expect(closeDeviceCode).toHaveBeenLastCalledWith("two");
 });
 
-it("offers a new code when one has ended", async () => {
+it("offers a new code when one has ended, and says when wrong codes ended it", async () => {
   render(<AddDeviceDialog onClose={() => {}} />);
   await tick();
   vi.mocked(fetchDeviceCodeStatus).mockResolvedValue({
@@ -110,4 +125,7 @@ it("offers a new code when one has ended", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Get a new code" }));
   await tick();
   screen.getByText(MADE.code);
+  vi.mocked(fetchDeviceCodeStatus).mockResolvedValue({ ok: true, value: { state: "too_many_guesses" } });
+  await tick(1000);
+  screen.getByText(/Too many wrong codes/);
 });

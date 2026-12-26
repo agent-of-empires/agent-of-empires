@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { claimDeviceCode, collectDeviceSignIn } from "../lib/api";
-import { parseDeviceCode } from "../lib/deviceCode";
+import { DEVICE_CODE_HINT, parseDeviceCode } from "../lib/deviceCode";
 import { BUTTON_SECONDARY } from "../lib/surfaces";
 import { Spinner } from "./Dialog";
 import { LOCK_INPUT, LockScreen } from "./LockScreen";
@@ -32,7 +32,7 @@ function CodeEntry({ onCode, onCancel }: { onCode: (code: string) => void; onCan
     e.preventDefault();
     const code = parseDeviceCode(value);
     if (code) onCode(code);
-    else setError("A code has 8 letters, such as BCDF-GHJK.");
+    else setError(DEVICE_CODE_HINT);
   };
 
   return (
@@ -70,6 +70,9 @@ function CodeEntry({ onCode, onCancel }: { onCode: (code: string) => void; onCan
 function WaitForAllow({ code, onSuccess, onCancel }: { code: string; onSuccess: () => void; onCancel: () => void }) {
   const [number, setNumber] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const backRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => (error ? backRef : cardRef).current?.focus(), [error]);
   const done = useRef(onSuccess);
   useEffect(() => {
     done.current = onSuccess;
@@ -100,14 +103,16 @@ function WaitForAllow({ code, onSuccess, onCancel }: { code: string; onSuccess: 
   return (
     <div className="h-(--app-height) flex items-center justify-center bg-surface-900 p-4 safe-area-inset">
       <div
+        ref={cardRef}
+        tabIndex={-1}
         aria-live="polite"
-        className="w-full max-w-sm animate-slide-up bg-surface-800 border border-surface-700/40 rounded-xl p-8 text-center text-[15px] md:text-body text-text-primary phone-landscape:p-4"
+        className="outline-none w-full max-w-sm animate-slide-up bg-surface-800 border border-surface-700/40 rounded-xl p-8 text-center text-[15px] md:text-body text-text-primary phone-landscape:p-4"
       >
         {error ? (
           <>
             <h1 className="text-lg font-semibold">Not signed in</h1>
             <p className="mt-3">{error}</p>
-            <button type="button" onClick={onCancel} className={`${BUTTON_SECONDARY} mt-6 w-full`}>
+            <button ref={backRef} type="button" onClick={onCancel} className={`${BUTTON_SECONDARY} mt-6 w-full`}>
               Back
             </button>
           </>

@@ -10,7 +10,19 @@ export function parseDeviceCode(input: string): string | null {
   return FORM.test(code) ? code : null;
 }
 
-/** Takes a scanned code out of the address bar and the history entry, before anything else can read or keep it. */
+export const DEVICE_CODE_HINT = "A code has 8 letters, such as BCDF-GHJK.";
+
+/** The Daemon's tokens have 32 or 64 characters. */
+const SHORTEST_TOKEN = 32;
+
+/** Whether something that is no code was meant as one: a broken code link, or typing too short for any token. */
+export function isMistypedCode(input: string): boolean {
+  if (/[?&]token=/.test(input)) return false;
+  const typed = input.replace(/[\s-]/g, "");
+  return typed.includes("#code=") || (!typed.includes("/") && typed.length < SHORTEST_TOKEN);
+}
+
+/** Takes a scanned code out of the address bar and this tab's history entry. The browser's own history may keep the link. */
 function captureFromUrl(): string | null {
   if (typeof window === "undefined" || !window.location.hash.startsWith("#code=")) return null;
   const code = parseDeviceCode(window.location.hash);
