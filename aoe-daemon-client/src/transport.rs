@@ -185,7 +185,16 @@ pub fn response_deadline(response: &reqwest::Response) -> tokio::time::Instant {
 }
 
 pub fn request_error(error: reqwest::Error) -> DaemonClientError {
-    tracing::debug!(target: "daemon.client", %error, "daemon request failed");
+    tracing::debug!(
+        target: "daemon.client",
+        %error,
+        is_timeout = error.is_timeout(),
+        is_connect = error.is_connect(),
+        is_request = error.is_request(),
+        is_body = error.is_body(),
+        is_decode = error.is_decode(),
+        "daemon request failed"
+    );
     if error.is_timeout() {
         DaemonClientError::Timeout
     } else {
