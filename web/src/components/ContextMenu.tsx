@@ -78,17 +78,19 @@ export function ContextMenu({
     query?.addEventListener?.("change", onClose);
     return () => query?.removeEventListener?.("change", onClose);
   }, [sheetOnMobile, onClose]);
-  // The dialog the menu was opened from, if any.
-  const [openedIn] = useState(() => document.activeElement?.closest('[aria-modal="true"]') ?? null);
+  // The dialogs already open when the menu opened. Any other one is in front of it.
+  const [dialogsBehind] = useState(() => new Set(document.querySelectorAll('[aria-modal="true"]')));
   // A desktop menu leaves focus where it was, so its own onKeyDown never sees Escape. Listen in
   // the capture phase, so the key closes the menu and reaches nothing behind it.
   useEffect(() => {
     if (modal || !onClose) return;
     const closeOnEscape = (e: globalThis.KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      // A dialog opened over the menu, such as the command palette, is in front and takes Escape first.
-      const dialog = e.target instanceof Element ? e.target.closest('[aria-modal="true"]') : null;
-      if (dialog && dialog !== openedIn) return;
+      // A surface in front of the menu takes Escape first: a dialog, even one that left focus behind (Help),
+      // or the popover holding focus (the terminal switcher).
+      const popover = e.target instanceof Element ? e.target.closest('[data-owns-escape="open"]') : null;
+      if (popover && popover !== menuRef.current) return;
+      if ([...document.querySelectorAll('[aria-modal="true"]')].some((d) => !dialogsBehind.has(d))) return;
       e.preventDefault();
       e.stopPropagation();
       // Some callers focus their opener on close; focus already outside the menu stays put.
@@ -100,7 +102,7 @@ export function ContextMenu({
     // On window, so it runs before the app shortcuts, which capture on document.
     window.addEventListener("keydown", closeOnEscape, true);
     return () => window.removeEventListener("keydown", closeOnEscape, true);
-  }, [modal, menuRef, onClose, openedIn]);
+  }, [modal, menuRef, onClose, dialogsBehind]);
   // Focus enters on open and goes back to the trigger on close, unless the closing click
   // already focused something else.
   useLayoutEffect(() => {
