@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aoe_plugin_api::agent_integration::TranscriptLayout;
 
-use crate::agents::{native_definition, AgentDef};
+use crate::agents::{native_definition, AgentDef, SessionCaptureBackend};
 use crate::session::capture::is_valid_session_id;
 use crate::session::capture::store::{host_store, transcript_layout, transcripts_by_id};
 use crate::session::config::container_config;
@@ -42,16 +42,42 @@ pub struct ConversationCarry {
     required: bool,
 }
 
+/// A launch declared to capture through its extension records no store to carry from.
+fn declares_extension_sidecar(profile: &str, tool: &str) -> bool {
+    let session = resolve_config_or_warn(profile).session;
+    crate::plugin::agent_integration::declared_agent(
+        crate::plugin::registry(),
+        tool,
+        session
+            .custom_agents
+            .iter()
+            .filter(|(_, command)| !command.trim().is_empty())
+            .map(|(name, _)| name.as_str()),
+    )
+    .and_then(|declared| {
+        declared.with_definition(|agent| {
+            agent
+                .session_support
+                .and_then(|support| support.capture)
+                .is_some_and(|capture| capture.backend == SessionCaptureBackend::ExtensionSidecar)
+        })
+    })
+    .unwrap_or(false)
+}
+
 /// The agent whose conversation `tool` holds. A plugin takeover hides the built-in from
 /// listings, so fall back to its native identity.
 fn carry_agent(profile: &str, tool: &str, detect_as: &str) -> Option<&'static AgentDef<'static>> {
-    crate::session::resolved_agent_for(profile, tool, detect_as)
-        .or_else(|| native_definition(tool))
-        .or_else(|| {
+    crate::session::resolved_agent_for(profile, tool, detect_as).or_else(|| {
+        if declares_extension_sidecar(profile, tool) {
+            return None;
+        }
+        native_definition(tool).or_else(|| {
             native_definition(&crate::tmux::status_rules::effective_detect_as(
                 profile, tool, detect_as,
             ))
         })
+    })
 }
 
 /// Whether restarting on `new_tool` changes only which account the same agent
@@ -285,19 +311,17 @@ fn shared_account_roots_carry_the_selected_external_store() {
     );
 }
 
-/// A plugin takeover of `claude` that declares its store hides the built-in from listings.
+/// An isolated app where a plugin holds `claude`, with account `b` beside it.
 #[cfg(test)]
-#[test]
-#[serial_test::serial]
-fn a_takeover_of_claude_keeps_store_routing_and_account_carry() {
-    let _app = crate::session::test_support::isolate_app_dir();
+fn takeover_accounts(launch: &str) -> (impl Sized, PathBuf, String) {
+    let app_dir = crate::session::test_support::isolate_app_dir();
     let stub = tempfile::tempdir().unwrap();
-    let _claude = crate::session::test_support::install_login_shell_path_command(
+    let claude = crate::session::test_support::install_login_shell_path_command(
         stub.path(),
         "claude",
         "#!/bin/sh\nexit 1\n",
     );
-    let _plugin = crate::plugin::agent_integration::tests::take_over_claude_with_its_store();
+    let plugin = crate::plugin::agent_integration::tests::take_over_claude_with_its_store(launch);
     let home = dirs::home_dir().unwrap();
     let app = crate::session::get_app_dir().unwrap();
     std::fs::create_dir_all(&app).unwrap();
@@ -308,8 +332,42 @@ fn a_takeover_of_claude_keeps_store_routing_and_account_carry() {
     )
     .unwrap();
     let profile = crate::session::config::effective_profile("");
-    let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&profile);
+    let registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&profile);
     crate::session::config::profile_config::resolve_config_or_warn(&profile);
+    ((registry, plugin, claude, stub, app_dir), home, profile)
+}
+
+/// A takeover that captures through its extension records no store, so there is nothing to carry.
+#[cfg(test)]
+#[test]
+#[serial_test::serial]
+fn a_sidecar_takeover_of_claude_parks_account_swaps() {
+    let (_guards, home, profile) = takeover_accounts(
+        "[agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--resume\"\n\
+         [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+         host = \"pane_scoped\"\nsandbox = \"unsupported\"\n",
+    );
+    let mut instance = Instance::new("sidecar", home.to_str().unwrap());
+    instance.source_profile = profile.clone();
+    instance.agent_session_id = Some("11111111-2222-3333-4444-555555555555".into());
+    for (tool, detect_as, new_tool) in [("claude", "", "b"), ("b", "claude", "claude")] {
+        instance.tool = tool.into();
+        instance.detect_as = detect_as.into();
+        assert_eq!(
+            classify(&instance, &profile, new_tool),
+            ToolSwap::Park,
+            "{tool} -> {new_tool}"
+        );
+    }
+    assert_eq!(host_account_root(&instance, &profile, "claude"), None);
+}
+
+/// A plugin takeover of `claude` that declares its store hides the built-in from listings.
+#[cfg(test)]
+#[test]
+#[serial_test::serial]
+fn a_takeover_of_claude_keeps_store_routing_and_account_carry() {
+    let (_guards, home, profile) = takeover_accounts("");
     let project = home.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let sid = "11111111-2222-3333-4444-555555555555";
@@ -352,7 +410,7 @@ fn a_takeover_of_claude_keeps_store_routing_and_account_carry() {
 
 #[cfg(test)]
 #[test]
-fn a_carry_between_two_agents_writes_nothing() {
+fn a_carry_to_an_unfit_destination_writes_nothing() {
     let temp = tempfile::tempdir().unwrap();
     let (source, target) = (temp.path().join("source"), temp.path().join("target"));
     let layout = transcript_layout("claude").unwrap();
@@ -374,9 +432,14 @@ fn a_carry_between_two_agents_writes_nothing() {
         transcript_path: None,
         execution: Some(execution("claude", &source)),
     })];
-    let destination = execution("other", &target);
-    assert!(relocate_known_bindings(&destination, &mut bindings, layout).is_err());
-    assert!(!target.exists());
+    let storeless = ExecutionBinding {
+        stores: vec![],
+        ..execution("claude", &target)
+    };
+    for destination in [execution("other", &target), storeless] {
+        assert!(relocate_known_bindings(&destination, &mut bindings, layout).is_err());
+        assert!(!target.exists());
+    }
 }
 
 /// A fork onto a tool with another account's store resumes the parent's id
@@ -791,6 +854,10 @@ fn relocate_known_bindings(
         anyhow::ensure!(
             execution.filesystem == "host" && execution.stores.len() == 1,
             "conversation carry requires one host-accessible store"
+        );
+        anyhow::ensure!(
+            destination.stores.len() == 1,
+            "the incoming launch records no conversation store"
         );
         anyhow::ensure!(
             Instance::execution_matches_destination(execution, destination),
