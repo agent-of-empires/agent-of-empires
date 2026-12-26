@@ -6,7 +6,8 @@ import { STATUS_DOT_CLASS } from "../../lib/session";
 import { usePluginAttention } from "../../lib/pluginUiContext";
 import { useUnreadIndicatorEnabled } from "../../lib/unreadIndicator";
 import {
-  attentionBadgeText,
+  errorCountText,
+  needsYouCountText,
   workspaceAttentionCount,
   workspaceErrorCount,
   workspaceWaitingCount,
@@ -17,11 +18,12 @@ import { OFFLINE_TITLE } from "../../lib/connectionState";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ContextMenu";
 import { OwnerAvatar } from "../OwnerAvatar";
 import { Tooltip } from "../Tooltip";
+import { StatusGlyph } from "../StatusGlyph";
 import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
 import { useContextMenu } from "../useContextMenu";
 import { useLongPress } from "./useLongPress";
 import { FoldChevron, PlusIcon } from "../icons";
-import { COUNT_PILL, DISABLED_ICON_BUTTON } from "./styles";
+import { DISABLED_ICON_BUTTON } from "./styles";
 import { rowSessionCount, type SessionTest } from "./filterGroups";
 import { NAV_ITEM, onSidebarArrowKey, refocusNearbyWhenRemoved } from "./keyboardNav";
 import type { DragHandleProps } from "./types";
@@ -73,6 +75,11 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   });
   const compact = useSidebarCompact();
   const countsShown = useSidebarCountsShown();
+  const countPill = `shrink-0 rounded-full px-1.5 text-[11px] md:text-meta tabular-nums ${
+    compact
+      ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
+      : "inline-flex items-center gap-1 h-[18px] font-medium"
+  }`;
 
   const dotClass = STATUS_DOT_CLASS[group.status === "active" ? "Running" : "Idle"] ?? "bg-status-idle";
   // A straight edge: the header's rounding would curve the bar into a bracket.
@@ -102,9 +109,10 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
     0,
   );
   const errorCount = shown.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
-  // Waiting gets its own amber pill; the red one counts the rest of attention.
   const waitingCount = shown.reduce((n, v) => n + workspaceWaitingCount(v.workspace), 0);
-  const otherAttention = attentionCount - waitingCount;
+  // One count for the rest, in the waiting colour while a Session waits and in unread otherwise.
+  const needsYou = attentionCount - errorCount;
+  const needsYouText = needsYouCountText(needsYou, waitingCount);
 
   return (
     <>
@@ -212,34 +220,48 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           >
             {group.displayName}
           </span>
-          {/* The compact rail fits one badge's width, so there both stack and the amber one drops its dot. */}
+          {/* The compact rail fits one badge's width, so there both stack and the counts drop their dots, not the Waiting glyph. */}
           {/* A hidden Group needs you only through its rows' own markers. */}
-          {countsShown && !props.hidden && (otherAttention > 0 || waitingCount > 0) && (
+          {countsShown && !props.hidden && (errorCount > 0 || needsYou > 0) && (
             <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>
-              {otherAttention > 0 && (
-                <Tooltip text={attentionBadgeText(otherAttention, errorCount)}>
+              {errorCount > 0 && (
+                <Tooltip text={errorCountText(errorCount)}>
                   <span
-                    className={`${COUNT_PILL} bg-status-error text-white`}
-                    data-testid="sidebar-group-attention-badge"
-                    aria-label={`${otherAttention} needing attention`}
+                    className={`${countPill} bg-status-error-count text-status-error-count-text`}
+                    data-testid="sidebar-group-error-badge"
+                    aria-label={errorCountText(errorCount)}
                   >
-                    {otherAttention}
+                    {!compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-error" />}
+                    {errorCount}
                   </span>
                 </Tooltip>
               )}
-              {waitingCount > 0 && (
-                <Tooltip text={`${waitingCount} waiting for you`}>
+              {needsYou > 0 && (
+                <Tooltip text={needsYouText}>
                   <span
-                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] md:text-meta tabular-nums text-status-waiting-text ${
-                      compact
-                        ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
-                        : "inline-flex items-center gap-1 h-[18px] font-medium"
+                    className={`${countPill} ${
+                      waitingCount > 0
+                        ? "bg-status-waiting-count text-status-waiting-count-text"
+                        : "bg-status-unread-count text-status-unread-count-text"
                     }`}
-                    data-testid="sidebar-group-waiting-badge"
+                    data-testid="sidebar-group-needs-you-badge"
                   >
-                    {!compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-waiting" />}
-                    <span aria-hidden="true">{waitingCount}</span>
-                    <span className="sr-only">{waitingCount} waiting for you</span>
+                    {waitingCount > 0 ? (
+                      // The Waiting status glyph rows show, so a waiting count differs by more than colour.
+                      <span
+                        aria-hidden="true"
+                        className="font-mono leading-none"
+                        data-testid="sidebar-group-waiting-mark"
+                      >
+                        <StatusGlyph status="Waiting" createdAt={null} />
+                      </span>
+                    ) : (
+                      !compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-unread" />
+                    )}
+                    <span aria-hidden="true" data-count>
+                      {needsYou}
+                    </span>
+                    <span className="sr-only">{needsYouText}</span>
                   </span>
                 </Tooltip>
               )}

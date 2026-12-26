@@ -1,5 +1,5 @@
 // A Session waiting for you stands out in the sidebar (#6427): its row is tinted and says so to a screen
-// reader, and its group's header counts it in an amber pill that stays when the group is collapsed.
+// reader, and its group's header counts it in the waiting colour, a count that stays when the group is collapsed.
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
@@ -25,11 +25,11 @@ test("a waiting row stands out, and its group counts it even when collapsed", as
   await expect(row("Build")).not.toHaveAccessibleName(/waiting for you/);
 
   const header = page.getByTestId("sidebar-group-header").filter({ hasText: "shop" });
-  const pill = header.getByTestId("sidebar-group-waiting-badge");
+  const pill = header.getByTestId("sidebar-group-needs-you-badge");
   await expect(pill).toBeVisible();
   await expect(pill).toContainText("1 waiting for you");
   await expect(
-    page.getByTestId("sidebar-group-header").filter({ hasText: "docs" }).getByTestId("sidebar-group-waiting-badge"),
+    page.getByTestId("sidebar-group-header").filter({ hasText: "docs" }).getByTestId("sidebar-group-needs-you-badge"),
   ).toHaveCount(0);
 
   await header.locator("[aria-expanded]").first().click();
@@ -75,13 +75,13 @@ test("Settings turns the counts off at once, leaving a folded group's plain coun
   await page.goto("/");
   const header = page.getByTestId("sidebar-group-header").filter({ hasText: "shop" });
   await header.locator("[aria-expanded]").first().click();
-  await expect(header.getByTestId("sidebar-group-waiting-badge")).toBeVisible();
+  await expect(header.getByTestId("sidebar-group-needs-you-badge")).toBeVisible();
 
   await page.goto("/settings/layout");
   await page.getByRole("switch", { name: "Show counts in the sidebar" }).click();
   await page.getByRole("button", { name: "Back", exact: true }).click();
   await expect(header.getByTestId("sidebar-group-session-count")).toHaveText("(2)");
-  await expect(header.getByTestId("sidebar-group-waiting-badge")).toHaveCount(0);
+  await expect(header.getByTestId("sidebar-group-needs-you-badge")).toHaveCount(0);
   await header.locator("[aria-expanded]").first().click();
   await expect(page.getByTestId("sidebar-session-row").filter({ hasText: "Plan" })).toHaveAccessibleName(
     /waiting for you/,

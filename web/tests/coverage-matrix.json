@@ -1841,14 +1841,15 @@
         "src/components/__tests__/SidebarGroupHeader.test.tsx",
         "src/lib/__tests__/sidebarSort.test.ts",
         "src/hooks/useNeedsYouCount.test.tsx",
-        "tests/sidebar-waiting.spec.ts"
+        "tests/sidebar-waiting.spec.ts",
+        "tests/needs-you-colours.spec.ts"
       ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/RowBadges.tsx",
         "web/src/lib/sidebarCounts.ts"
       ],
-      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. `web.show_sidebar_counts` hides the counts on the headers and the sidebar toggle."
+      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. A header shows one count of these besides errors, in the unread colour, or in the waiting colour while one of them waits; errors keep a red pill (#7679). `web.show_sidebar_counts` hides the counts on the headers and the sidebar toggle."
     },
     {
       "id": "sidebar.group-expand",
@@ -1911,13 +1912,17 @@
       "id": "app-shell.topbar-needs-you-badge",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/TopBar.test.tsx", "src/hooks/useNeedsYouCount.test.tsx"],
+      "specs": [
+        "src/components/__tests__/TopBar.test.tsx",
+        "src/hooks/useNeedsYouCount.test.tsx",
+        "tests/needs-you-colours.spec.ts"
+      ],
       "components": [
         "web/src/components/TopBar.tsx",
         "web/src/hooks/useNeedsYouCount.ts",
         "web/src/lib/sidebarSort.ts"
       ],
-      "notes": "The sidebar toggle, and a phone's Show sessions button, show one needs-you count, counting what the headers count: Waiting, Error, urgent, plugin-flagged, and unread while the unread indicator is on (the TUI's needs_you). The desktop toggle shows it only while the sidebar is hidden; its accessible name and a persistent live region carry the count (#5896)."
+      "notes": "The sidebar toggle, and a phone's Show sessions button, show one needs-you count, counting what the headers count: Waiting, Error, urgent, plugin-flagged, and unread while the unread indicator is on (the TUI's needs_you). The desktop toggle shows it only while the sidebar is hidden; its accessible name and a persistent live region carry the count (#5896). Both badges draw it in the unread colour, as text that reads at 4.5:1 (#7679)."
     },
     {
       "id": "app-shell.topbar-header-start",
