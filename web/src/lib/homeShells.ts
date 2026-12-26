@@ -1,29 +1,41 @@
-import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
+import { safeGetItem, safeSetItem } from "./safeStorage";
 
-// The pane each home shell had when this browser last started or found it. Closing its tab ends that pane only, never
-// a later shell with the same number. Per browser, like the tabs, and it has to outlive a reload with them.
+// Closing a tab ends the pane this page got for it, never another one with the same number. `panes` is that pane, or
+// null once it ended. The stored copy only serves a page that has not shown the tab since it loaded. It is per browser,
+// like the tabs. It is never cleared: another page may have written it, and the Daemon ignores a pane that is gone.
+const panes = new Map<number, string | null>();
 const key = (index: number) => `aoe-home-shell:${index}`;
-
-// Panes that storage refused, so that their tabs still end them until a reload.
-const unstored = new Map<number, string>();
 
 const listeners = new Set<() => void>();
 
-/** `pane` is the Daemon's `input_pane`; without one the shell ended at once. */
-export function rememberHomeShell(index: number, pane: unknown): void {
-  unstored.delete(index);
-  if (!pane) safeRemoveItem(key(index));
-  else if (!safeSetItem(key(index), JSON.stringify(pane))) unstored.set(index, JSON.stringify(pane));
+function notify(): void {
   for (const listener of listeners) listener();
 }
 
-export function forgetHomeShell(index: number): void {
-  rememberHomeShell(index, null);
+/** `pane` is the Daemon's `input_pane`; without one the shell ended at once. */
+export function rememberHomeShell(index: number, pane: unknown): void {
+  const json = pane ? JSON.stringify(pane) : null;
+  panes.set(index, json);
+  if (json) safeSetItem(key(index), json);
+  notify();
 }
 
-/** The pane as JSON, or null when the shell ended or this browser never saw it. */
+/** This page saw its shell end. */
+export function homeShellEnded(index: number): void {
+  panes.set(index, null);
+  notify();
+}
+
+/** The tab is closed, so whatever opens with this number next is another shell. */
+export function homeShellClosed(index: number): void {
+  panes.delete(index);
+  notify();
+}
+
+/** The pane that closing the tab ends, as JSON, or null for none. */
 export function homeShellPane(index: number): string | null {
-  return unstored.get(index) ?? safeGetItem(key(index));
+  const pane = panes.get(index);
+  return pane === undefined ? safeGetItem(key(index)) : pane;
 }
 
 /** Runs `listener` when a home shell started, was found, or ended. */

@@ -58,10 +58,17 @@ pub fn open(index: u32, size: Option<(u16, u16)>, only_if_running: bool) -> Resu
         }
     };
     let input_pane = input_pane(shell.name());
-    if only_if_running && input_pane.is_none() {
-        // It ended since the probe.
-        anyhow::ensure!(pane_ended(shell.name()), "tmux did not answer");
-        return Err(PaneNotRunning.into());
+    if input_pane.is_none() {
+        if !pane_ended(shell.name()) {
+            if created {
+                // No Client could name this shell to end it.
+                let _ = shell.kill();
+            }
+            bail!("tmux did not answer");
+        }
+        if only_if_running {
+            return Err(PaneNotRunning.into());
+        }
     }
     Ok(Opened {
         input_pane,
@@ -142,5 +149,32 @@ mod tests {
         assert_eq!(running().unwrap(), [0, 1]);
         close(1, &reused).unwrap();
         assert_eq!(probe_pane(second.name()), PaneProbe::Missing);
+    }
+
+    /// Without its pane no Client could end the shell, and would take it for an ended one.
+    #[test]
+    #[serial_test::serial]
+    fn a_start_that_cannot_name_its_pane_fails_and_leaves_no_shell() {
+        require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _shell = TmuxTestSession::from_name(session_name(1).unwrap());
+        // A tmux that fails only when asked for the pane's identity.
+        let bin = tempfile::tempdir().unwrap();
+        let shim = bin.path().join("tmux");
+        let tmux = which::which("tmux").unwrap();
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *pane_start_command*) exit 1;; esac\nexec '{}' \"$@\"\n",
+            tmux.display()
+        );
+        std::fs::write(&shim, script).unwrap();
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&shim, executable).unwrap();
+        let mut path = std::ffi::OsString::from(bin.path());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        let _path = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
+
+        assert!(open(1, None, false).is_err());
+        assert!(running().unwrap().is_empty());
     }
 }

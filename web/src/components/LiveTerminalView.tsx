@@ -40,7 +40,7 @@ import {
   pasteImage,
   PasteImageError,
 } from "../lib/api";
-import { forgetHomeShell } from "../lib/homeShells";
+import { homeShellEnded } from "../lib/homeShells";
 import { reportError } from "../lib/toastBus";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
@@ -594,7 +594,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
 
   useEffect(() => {
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (surface === "home" && paneDead) forgetHomeShell(terminalIndex);
+    if (surface === "home" && paneDead) homeShellEnded(terminalIndex);
   }, [surface, paneDead, terminalIndex]);
 
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
