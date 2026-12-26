@@ -56,6 +56,15 @@ describe("openInNewTab", () => {
     expect(tab.location.href).toBe("");
   });
 
+  it("saves a file that the server does not have yet without a fetch, which the content policy refuses", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    expect(await openInNewTab("data:application/zip;base64,eA==", "cells.zip")).toEqual({ ok: true });
+    const link = click.mock.contexts[0] as HTMLAnchorElement;
+    expect([link.href, link.download]).toEqual(["data:application/zip;base64,eA==", "cells.zip"]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["the given name", "report.html", "report.html"],
     ["the URL's file name", undefined, "status page.html"],

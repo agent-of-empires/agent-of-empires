@@ -27,7 +27,8 @@ mod view;
 mod worker;
 
 pub(crate) use attachments::{
-    sniff_image_mime, validate_attachments, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES,
+    goes_inline, save_attachments, sniff_image_mime, validate_attachments, MAX_ATTACHMENTS,
+    MAX_TOTAL_ATTACHMENT_BYTES,
 };
 pub use config::{acp_set_config_option, acp_set_mode};
 pub use history::{

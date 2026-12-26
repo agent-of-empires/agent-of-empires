@@ -91,7 +91,7 @@ static INSPECTS: LazyLock<
 type InspectHook = Box<dyn Fn(&str) -> Option<InspectedContainer>>;
 #[cfg(test)]
 thread_local! {
-    static INSPECT_HOOK: std::cell::RefCell<Option<InspectHook>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static INSPECT_HOOK: std::cell::RefCell<Option<InspectHook>> = const { std::cell::RefCell::new(None) };
 }
 
 fn inspect_fresh(id: &str) -> Option<InspectedContainer> {
@@ -124,7 +124,7 @@ fn inspect_container(id: &str, cached: bool) -> Option<InspectedContainer> {
 /// `new_name` checks a folder as the parent receiving that entry, which may be a
 /// bind mount's own root; nothing may be mounted at the name. Otherwise the path
 /// is changed as a whole, so no other mount may sit inside it.
-pub(super) fn sandbox_reason(
+pub(crate) fn sandbox_reason(
     instance: &Instance,
     canonical: &FsPath,
     cached: bool,

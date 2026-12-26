@@ -1913,8 +1913,6 @@ pub enum PromptAttachmentKind {
     Image,
     Audio,
     Resource,
-    /// Saved in the Session's worktree; the agent gets its path.
-    File,
 }
 
 impl PromptAttachmentKind {
@@ -1925,7 +1923,6 @@ impl PromptAttachmentKind {
             Self::Image => "image",
             Self::Audio => "audio",
             Self::Resource => "resource",
-            Self::File => "file",
         }
     }
 
@@ -1937,7 +1934,6 @@ impl PromptAttachmentKind {
             "image" => Some(Self::Image),
             "audio" => Some(Self::Audio),
             "resource" => Some(Self::Resource),
-            "file" => Some(Self::File),
             _ => None,
         }
     }

@@ -2480,6 +2480,51 @@ async fn send_now_refuses_text_that_differs_from_a_user_row_too() {
     assert_eq!(queue[0].text, "stored");
 }
 
+/// A published prompt opens a turn that only the agent ends, so a prompt whose file cannot be
+/// saved is refused before that.
+#[tokio::test]
+async fn a_prompt_is_published_once_its_file_is_saved() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-attached-file";
+    let parent = tempfile::tempdir().unwrap();
+    let project = parent.path().join("project");
+    let mut row = structured_instance(id, true);
+    row.project_path = project.to_string_lossy().into_owned();
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    seed_native_row(&state).await;
+    let capabilities = Event::PromptCapabilities {
+        image: true,
+        audio: true,
+        embedded_context: true,
+        load_session: None,
+        steering: false,
+    };
+    state.acp_event_store.record(id, 1, &capabilities).unwrap();
+    state.acp_supervisor.hydrate_seqs([(id.to_string(), 1)]);
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(id)
+        .await;
+    for status in [StatusCode::CONFLICT, StatusCode::ACCEPTED] {
+        let mut request = prompt_req("read this").unwrap();
+        let file = crate::acp::protocol::PromptAttachmentUpload {
+            kind: crate::daemon::PromptAttachmentKind::Resource,
+            mime_type: "application/zip".into(),
+            data: "Y2VsbHM=".into(),
+            name: Some("cells.zip".into()),
+        };
+        request.attachments.push(file);
+        let (session, headers) = (Path(id.to_string()), axum::http::HeaderMap::new());
+        let response = acp_prompt(State(state.clone()), session, headers, Ok(request)).await;
+        assert_eq!(response.into_response().status(), status);
+        let sent = published(&state, id, |e| matches!(e, Event::UserPromptSent { .. }));
+        assert_eq!(sent, status == StatusCode::ACCEPTED);
+        std::fs::create_dir_all(&project).unwrap();
+    }
+    let saved = std::fs::read(project.join(".aoe-attachments/1/cells.zip"));
+    assert_eq!(saved.unwrap(), b"cells");
+}
+
 fn shot_ref() -> crate::daemon::PromptAttachmentRef {
     crate::daemon::PromptAttachmentRef {
         id: "att-1".into(),

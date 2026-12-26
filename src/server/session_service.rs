@@ -15,9 +15,11 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::acp::dispatch::PromptReceipt;
+use crate::acp::event_store::AttachmentBlob;
 use crate::acp::state::PromptHandoffFailure;
 use crate::daemon::{CreationPhase, CreationProgress, QueuedPromptEntry};
 use crate::server::session_spawn::{spawn_structured_session, SpawnOutcome, StructuredSessionSpec};
+use crate::session::attached_files::SavedFiles;
 use crate::session::{Instance, PluginCreateIdempotency, ScheduledPrompt};
 
 mod scheduled_prompts;
@@ -320,9 +322,6 @@ fn prompt_receipt(inst: &Instance, id: &str) -> Option<PromptReceipt> {
         .get(&prompt_receipt_key(id))
         .copied()
 }
-
-/// `error_code` of a plugin turn whose mode is refused: see [`SendTurnError::mode_refusal`].
-const MODE_NOT_APPLIED: &str = "mode_not_applied";
 
 fn has_unconfirmed_queued_prompt(inst: &Instance) -> bool {
     inst.prompt_receipts.is_some()
@@ -676,6 +675,8 @@ pub(crate) enum SendTurnError {
     /// Pre-publish: the adapter did not confirm the session's persisted
     /// explicit mode before a plugin-delivered turn, so the prompt is withheld.
     ModeApplication(crate::acp::supervisor::SupervisorError),
+    /// Pre-publish: a file for the agent could not be saved where it can read it.
+    AttachmentNotSaved(String),
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
     ResumeFailed(crate::acp::supervisor::SupervisorError),
@@ -706,13 +707,15 @@ pub(crate) enum SendTurnError {
 }
 
 impl SendTurnError {
-    /// The adapter refused the plugin turn's mode or does not advertise it, or the plugin's
-    /// grants do not cover it, so a retry cannot succeed. A timeout is not a refusal.
-    pub(crate) fn mode_refusal(&self) -> Option<String> {
+    /// The code of a refusal that only the user retries: a file could not be saved, or the adapter
+    /// refused the plugin turn's mode or does not advertise it, or the plugin's grants do not
+    /// cover it. A timeout is not a refusal.
+    pub(crate) fn refusal(&self) -> Option<&'static str> {
         match self {
             Self::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
                 crate::acp::acp_client::AcpError::ModeNotApplied(_),
-            )) => Some(self.to_string()),
+            )) => Some("mode_not_applied"),
+            Self::AttachmentNotSaved(_) => Some("attachment_not_saved"),
             _ => None,
         }
     }
@@ -782,6 +785,7 @@ impl std::fmt::Display for SendTurnError {
             Self::SessionNotFound => write!(f, "session not found"),
             Self::NotOwner => write!(f, "session was not created by the calling plugin"),
             Self::ModeApplication(e) => write!(f, "mode application failed: {e}"),
+            Self::AttachmentNotSaved(reason) => write!(f, "attached files not saved: {reason}"),
             Self::ResumeFailed(e) => write!(f, "worker resume failed: {e}"),
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
             Self::AgentChanged => write!(f, "the ready worker runs another agent"),
@@ -1857,6 +1861,8 @@ impl SessionService {
             (None, _) => self.acp_supervisor.execution_for_session(id, text).await,
         };
         let reset_yolo_mode_id = execution.yolo_mode_id.clone();
+        // First, because publishing the prompt opens a turn that only the agent ends.
+        let saved = self.save_files_for_agent(id, attachments).await?;
         let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
         if !prompt_ids.is_empty() || scheduled_prompt_id.is_some() {
             self.flush_prompt_outcome(id)
@@ -1911,6 +1917,7 @@ impl SessionService {
                 },
             )
             .await;
+        let saved = saved.map(SavedFiles::keep).unwrap_or_default();
         let journaled = published.seq.is_some();
         // Spawned before any await, so a dropped request cannot skip the claim.
         let claim = tokio::spawn({
@@ -1956,12 +1963,12 @@ impl SessionService {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
                     Some((client, _, _)) => client
-                        .send_prompt_as(forwarded, text, attachments)
+                        .send_prompt_as(forwarded, text, attachments, &saved)
                         .await
                         .map_err(Into::into),
                     None => {
                         self.acp_supervisor
-                            .send_prompt(id, forwarded, text, attachments)
+                            .send_prompt(id, forwarded, text, attachments, &saved)
                             .await
                     }
                 },
@@ -2049,6 +2056,34 @@ impl SessionService {
             }
             Err(e) => Err(SendTurnError::Send(e)),
         }
+    }
+
+    /// Saves the attachments that the agent cannot take inline.
+    async fn save_files_for_agent(
+        &self,
+        id: &str,
+        attachments: &[AttachmentBlob],
+    ) -> Result<Option<SavedFiles>, SendTurnError> {
+        use crate::server::api::{goes_inline, save_attachments};
+        let capabilities = self.acp_event_store.latest_prompt_capabilities(id);
+        let capabilities = capabilities.unwrap_or((true, true, true));
+        let files: Vec<_> = attachments
+            .iter()
+            .filter(|att| !goes_inline(att, capabilities))
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let instances = self.instances.read().await;
+        let instance = instances.iter().find(|i| i.id == id).cloned();
+        drop(instances);
+        let instance = instance.ok_or(SendTurnError::SessionNotFound)?;
+        tokio::task::spawn_blocking(move || save_attachments(&instance, &files))
+            .await
+            .unwrap_or_else(|error| Err(error.into()))
+            .map(Some)
+            .map_err(|error| SendTurnError::AttachmentNotSaved(format!("{error:#}")))
     }
 
     /// `text` with the configured default instructions prepended when it is the
@@ -2456,7 +2491,7 @@ impl SessionService {
     /// the turn cannot be published twice concurrently and a direct prompt
     /// cannot decide its own disposition mid-delivery. A delivery failure
     /// leaves the field set; the reconciler tick retries once the worker is
-    /// live, except after a mode refusal, which sets the turn's `error`. Clearing writes memory first,
+    /// live, except after a refusal, which sets the turn's `error`. Clearing writes memory first,
     /// then disk: a crash (or failed persist) between the forward and the
     /// disk clear re-delivers after restart, which is the documented
     /// at-least-once contract.
@@ -2560,7 +2595,8 @@ impl SessionService {
                     inst.abandon_first_turn_handoff(&turn_key);
                 }
             }
-            if let Some(reason) = e.mode_refusal() {
+            if let Some(code) = e.refusal() {
+                let reason = e.to_string();
                 tracing::warn!(target: "acp.supervisor", session = %id, "pending initial turn refused: {reason}");
                 self.mutate_instance_persisted(id, move |inst| {
                     if let Some(turn) = inst
@@ -2569,7 +2605,7 @@ impl SessionService {
                         .filter(|turn| turn.key() == turn_key)
                     {
                         turn.error = Some(reason);
-                        turn.error_code = Some(MODE_NOT_APPLIED.to_string());
+                        turn.error_code = Some(code.to_string());
                     }
                 })
                 .await;
@@ -3852,13 +3888,13 @@ impl SessionService {
             )
             .await
         {
-            if let Some(reason) = e.mode_refusal() {
-                // A retry cannot succeed. Retire the rows only once the rejection is stored, so
+            if let Some(code) = e.refusal() {
+                // Only the user retries this. Retire the rows only once the rejection is stored, so
                 // the prompt text survives a failed write and the next drain retries.
-                tracing::warn!(target: "acp.queue", session = %id, "queued prompts refused: {reason}");
+                tracing::warn!(target: "acp.queue", session = %id, "queued prompts refused: {e}");
                 if self.acp_supervisor.publish_prompt_rejected(
                     id,
-                    MODE_NOT_APPLIED,
+                    code,
                     combined,
                     &attachments,
                 ) {
@@ -9235,16 +9271,26 @@ ready_markers = ["ask anything"]
         }
     }
 
-    /// A refused mode keeps the queued attachment with the rejection, for Retry to reload. A
+    /// A refused prompt keeps its queued attachment with the rejection, for Retry to reload. A
     /// clear that fails is retried on the next drain without a second rejection.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_mode_refused_queued_prompt_keeps_its_attachment() {
+    async fn a_refused_queued_prompt_keeps_its_attachment() {
+        for (code, mode, mime) in [
+            ("mode_not_applied", Some("refused"), "text/plain"),
+            // The project of an idle test row does not exist.
+            ("attachment_not_saved", None, "application/zip"),
+        ] {
+            refuse_a_queued_attachment(code, mode, mime).await;
+        }
+    }
+
+    async fn refuse_a_queued_attachment(code: &str, mode: Option<&str>, mime: &str) {
         let _home = crate::session::test_support::isolate_app_dir();
-        let id = "session-mode-refused-attachment";
+        let id = "session-refused-attachment";
         let mut row = structured_idle_row(id, "claude");
         row.created_by_plugin = Some("cron".into());
-        row.acp_mode_id = Some("refused".into());
+        row.acp_mode_id = mode.map(str::to_string);
         let profile = row.source_profile.clone();
         let service = persisted_queue_service(row);
         service
@@ -9255,12 +9301,12 @@ ready_markers = ["ask anything"]
         let blob = crate::acp::event_store::AttachmentBlob {
             id: "att-1".into(),
             kind: crate::daemon::PromptAttachmentKind::Resource,
-            mime_type: "text/plain".into(),
+            mime_type: mime.into(),
             name: None,
             data: b"notes".to_vec(),
         };
         let sender = QueueSender {
-            plugin: Some("cron".into()),
+            plugin: mode.map(|_| "cron".into()),
             ..QueueSender::default()
         };
         let queued =
@@ -9281,8 +9327,13 @@ ready_markers = ["ask anything"]
             .into_iter()
             .filter_map(|(_, e)| match e {
                 crate::acp::Event::PromptRejected {
-                    mut attachments, ..
-                } => attachments.pop(),
+                    reason,
+                    mut attachments,
+                    ..
+                } => {
+                    assert_eq!(reason, code);
+                    attachments.pop()
+                }
                 _ => None,
             })
             .collect();

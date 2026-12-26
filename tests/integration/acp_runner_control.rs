@@ -1846,7 +1846,7 @@ async fn control_connection_loss_reattaches_the_live_runner_mid_command() {
         .await
         .unwrap();
     supervisor
-        .send_prompt(id, "keep going", "keep going", &[])
+        .send_prompt(id, "keep going", "keep going", &[], &Default::default())
         .await
         .unwrap();
     held.await_prompt_started().await;

@@ -3234,7 +3234,7 @@ mod tests {
             for text in case.prompts {
                 state
                     .acp_supervisor
-                    .send_prompt(&id, text, text, &[])
+                    .send_prompt(&id, text, text, &[], &Default::default())
                     .await
                     .expect("worker accepts the prompt");
             }

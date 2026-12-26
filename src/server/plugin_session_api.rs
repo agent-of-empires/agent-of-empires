@@ -1857,7 +1857,9 @@ fn map_send_error(e: SendTurnError) -> DispatchError {
             message,
         ),
         SendTurnError::Send(e) => DispatchError::internal(format!("prompt forward failed: {e}")),
-        e @ SendTurnError::PromptReceipt { .. } => DispatchError::internal(e.to_string()),
+        e @ (SendTurnError::AttachmentNotSaved(_) | SendTurnError::PromptReceipt { .. }) => {
+            DispatchError::internal(e.to_string())
+        }
     }
 }
 

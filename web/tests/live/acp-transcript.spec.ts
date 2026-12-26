@@ -91,6 +91,8 @@ test("a file that the agent cannot take inline reaches it as a path in the workt
   const path = fileURLToPath(/"uri":"(file:[^"]+)"/.exec(agentLog())![1]!);
   expect(readFileSync(path, "utf8")).toBe("cells");
 
+  // From the stored transcript.
+  await page.reload();
   const download = page.waitForEvent("download");
   await page.getByRole("button", { name: file.name }).click();
   expect((await download).suggestedFilename()).toBe(file.name);

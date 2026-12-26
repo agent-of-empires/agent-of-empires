@@ -77,7 +77,7 @@ use crate::acp::fs_handler::{FsPolicy, SandboxPathMap};
 use crate::acp::state::{AcpSessionId, Event, TurnIdentity};
 use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
-use crate::session::{attached_files, AnchoredDir};
+use crate::session::attached_files;
 use agent_client_protocol::v1::schema::{
     AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource, EmbeddedResourceResource,
     ImageContent, McpServer, ResourceLink, TextContent,
@@ -153,8 +153,6 @@ pub struct AcpClient {
     pre_assignment: Arc<PreAssignment>,
     /// Shared with the connection; `send_prompt` queues behind it during an adopted turn.
     carried_prompts: CarriedPrompts,
-    /// The Session's cwd, and its path for the agent.
-    worktree: Option<(Arc<AnchoredDir>, PathBuf)>,
 }
 
 /// What dialing the same runner again needs; resume sends no session/new or load.
@@ -397,10 +395,6 @@ impl Launch {
             &self.state,
         );
         resources.terminals = self.state.terminals.clone();
-        let worktree = resources
-            .fs_policy
-            .cwd_root()
-            .map(|root| (root, resources.agent_cwd()));
         let params = ConnectionParams {
             event_tx,
             cmd_rx,
@@ -446,7 +440,6 @@ impl Launch {
             turns: self.state.turns.clone(),
             pre_assignment,
             carried_prompts: self.carried_prompts,
-            worktree,
         };
         (client, ready_rx)
     }
@@ -475,7 +468,6 @@ impl AcpClient {
             turns: Arc::default(),
             pre_assignment: Arc::new(PreAssignment::new(true)),
             carried_prompts: CarriedPrompts::default(),
-            worktree: None,
         };
         (client, event_tx)
     }
@@ -1100,16 +1092,19 @@ impl AcpClient {
         text: &str,
         attachments: &[AttachmentBlob],
     ) -> Result<(), AcpError> {
-        self.send_prompt_as(text, text, attachments).await
+        self.send_prompt_as(text, text, attachments, &HashMap::new())
+            .await
     }
 
     /// Sends `text` to the agent while a refusal hands back `original`, so
     /// text added to the prompt never reaches the transcript or Retry.
+    /// An attachment whose id is in `saved` goes as a link to that path.
     pub async fn send_prompt_as(
         &self,
         text: &str,
         original: &str,
         attachments: &[AttachmentBlob],
+        saved: &HashMap<String, PathBuf>,
     ) -> Result<(), AcpError> {
         use base64::Engine as _;
         if self.cmd_tx.is_none() {
@@ -1120,21 +1115,26 @@ impl AcpClient {
             blocks.push(ContentBlock::Text(TextContent::new(text)));
         }
         for att in attachments {
-            let b64 = || base64::engine::general_purpose::STANDARD.encode(&att.data);
             let mime = att.mime_type.clone();
+            if let Some(path) = saved.get(&att.id) {
+                let name = att.name.as_deref().unwrap_or("file");
+                let link = ResourceLink::new(name, attached_files::file_uri(path))
+                    .mime_type(mime)
+                    .size(att.data.len() as i64);
+                blocks.push(ContentBlock::ResourceLink(link));
+                continue;
+            }
+            let data = base64::engine::general_purpose::STANDARD.encode(&att.data);
             blocks.push(match att.kind {
-                PromptAttachmentKind::Image => ContentBlock::Image(ImageContent::new(b64(), mime)),
-                PromptAttachmentKind::Audio => ContentBlock::Audio(AudioContent::new(b64(), mime)),
+                PromptAttachmentKind::Image => ContentBlock::Image(ImageContent::new(data, mime)),
+                PromptAttachmentKind::Audio => ContentBlock::Audio(AudioContent::new(data, mime)),
                 PromptAttachmentKind::Resource => {
                     // The bytes never leave the daemon; the uri only names them.
                     let uri = format!("attachment:///{}", att.id);
-                    let blob = BlobResourceContents::new(b64(), uri).mime_type(mime);
+                    let blob = BlobResourceContents::new(data, uri).mime_type(mime);
                     ContentBlock::Resource(EmbeddedResource::new(
                         EmbeddedResourceResource::BlobResourceContents(blob),
                     ))
-                }
-                PromptAttachmentKind::File => {
-                    ContentBlock::ResourceLink(self.save_file(att).await?)
                 }
             });
         }
@@ -1157,30 +1157,6 @@ impl AcpClient {
             self.pre_assignment.unregister(token);
         }
         sent
-    }
-
-    /// Saves an attachment in the worktree and links to it there.
-    async fn save_file(&self, att: &AttachmentBlob) -> Result<ResourceLink, AcpError> {
-        let name = att.name.clone().unwrap_or_else(|| "file".to_string());
-        let failed = |reason: String| AcpError::AttachmentNotSaved {
-            name: name.clone(),
-            reason,
-        };
-        let (root, agent_root) = self
-            .worktree
-            .clone()
-            .ok_or_else(|| failed("the directory is not available".to_string()))?;
-        let (session_id, blob) = (self.session_id.0.clone(), att.clone());
-        let path = tokio::task::spawn_blocking(move || {
-            attached_files::save(&root, &session_id, blob.name.as_deref(), &blob.data)
-        })
-        .await
-        .map_err(|e| failed(e.to_string()))?
-        .map_err(|e| failed(format!("{e:#}")))?;
-        let uri = attached_files::file_uri(&agent_root.join(path));
-        Ok(ResourceLink::new(name, uri)
-            .mime_type(att.mime_type.clone())
-            .size(att.data.len() as i64))
     }
 
     /// Prompts accepted before this client's session was assigned, in order,

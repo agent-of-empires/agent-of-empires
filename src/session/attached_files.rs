@@ -1,44 +1,107 @@
 //! Files sent with a prompt that the agent cannot take inline. They lie in the Session's worktree,
 //! which a sandbox mounts too, until the Session is deleted.
 
-use std::io::Write;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 use super::AnchoredDir;
+use crate::acp::event_store::AttachmentBlob;
 
-const DIR: &str = ".aoe-attachments";
-/// Claims a numbered directory for a Session.
+pub const DIR: &str = ".aoe-attachments";
+/// Names the Session and the file that a numbered directory was made for.
 const MARKER: &str = ".gitignore";
 
-/// Saves `data` in a numbered directory of its own and returns its path from the worktree. Codex
-/// does not copy a path that contains an id: it opens the first file of that type it finds.
-pub(crate) fn save(
-    worktree: &AnchoredDir,
-    session_id: &str,
-    name: Option<&str>,
-    data: &[u8],
-) -> Result<PathBuf> {
-    let mut number = 1;
-    let (dir, mut marker) = loop {
-        let dir = Path::new(DIR).join(number.to_string());
-        worktree.ensure_dir(&dir)?;
-        match worktree.create_new_regular(&dir.join(MARKER))? {
-            Some(marker) => break (dir, marker),
-            None => number += 1,
+/// The files of one prompt, deleted again unless they are kept.
+pub struct SavedFiles {
+    worktree: AnchoredDir,
+    agent_root: PathBuf,
+    /// Relative to the worktree, by attachment id.
+    paths: HashMap<String, PathBuf>,
+}
+
+impl SavedFiles {
+    /// Keeps the files until the Session is deleted. Returns where the agent finds each, by
+    /// attachment id.
+    pub fn keep(mut self) -> HashMap<String, PathBuf> {
+        let paths = std::mem::take(&mut self.paths).into_iter();
+        paths
+            .map(|(id, path)| (id, self.agent_root.join(path)))
+            .collect()
+    }
+}
+
+impl Drop for SavedFiles {
+    fn drop(&mut self) {
+        for path in self.paths.values() {
+            let _ = discard(&self.worktree, path);
         }
+    }
+}
+
+/// Saves each file in a numbered directory of its own: Codex does not copy a path that contains an
+/// id, it opens the first file of that type it finds. `agent_root` is the worktree's path for the
+/// agent.
+pub fn save(
+    worktree: AnchoredDir,
+    agent_root: PathBuf,
+    session_id: &str,
+    files: &[AttachmentBlob],
+) -> Result<SavedFiles> {
+    let mut saved = SavedFiles {
+        worktree,
+        agent_root,
+        paths: HashMap::new(),
     };
-    marker.write_all(owned_by(session_id).as_bytes())?;
-    let path = dir.join(file_name(name));
-    worktree.open_file(&path, true)?.write_all(data)?;
-    Ok(path)
+    for file in files {
+        let name = file_name(file.name.as_deref());
+        let (path, mut marker, mut copy) = create(&saved.worktree, &name)?;
+        saved.paths.insert(file.id.clone(), path);
+        marker.write_all(marker_text(session_id, &name).as_bytes())?;
+        copy.write_all(&file.data)?;
+    }
+    Ok(saved)
+}
+
+/// Makes the next numbered directory, with an empty marker and file. A directory that exists is
+/// never used, whatever is in it.
+fn create(worktree: &AnchoredDir, name: &str) -> Result<(PathBuf, File, File)> {
+    let files = worktree.create_child(Path::new(DIR))?;
+    let mut number = 0;
+    loop {
+        number += 1;
+        let dir = PathBuf::from(number.to_string());
+        if files.entry_stat(&dir)?.is_some() {
+            continue;
+        }
+        files.ensure_dir(&dir)?;
+        // `None` when another Session took the number just now.
+        let Some(marker) = files.create_new_regular(&dir.join(MARKER))? else {
+            continue;
+        };
+        let path = dir.join(name);
+        if let Some(copy) = files.create_new_regular(&path)? {
+            return Ok((Path::new(DIR).join(path), marker, copy));
+        }
+    }
 }
 
 /// `*` ignores the marker too, so git sees nothing of the directory.
-fn owned_by(session_id: &str) -> String {
-    format!("# Attached in session {session_id}\n*\n")
+fn marker_text(session_id: &str, name: &str) -> String {
+    format!("# Attached in session {session_id}: {name}\n*\n")
+}
+
+/// The file that this Session's marker names.
+fn marked_file(marker: &[u8], session_id: &str) -> Option<String> {
+    let name = std::str::from_utf8(marker)
+        .ok()?
+        .strip_prefix(&format!("# Attached in session {session_id}: "))?
+        .strip_suffix("\n*\n")?;
+    (name == file_name(Some(name))).then(|| name.to_string())
 }
 
 /// The end of `name`, without what a path or a shell treats specially.
@@ -74,43 +137,67 @@ pub(crate) fn file_uri(path: &Path) -> String {
     )
 }
 
-/// Removes what the Session saved in `worktree`.
+/// Removes the files that the Session saved in `worktree`, and nothing else that was put there.
 pub(crate) fn remove(worktree: &Path, session_id: &str) -> Result<()> {
-    if !worktree.join(DIR).exists() {
+    let worktree = match worktree.canonicalize() {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        found => AnchoredDir::open(&found?)?,
+    };
+    let is_dir = |path: &Path| worktree.directory_modified(path).map(|time| time.is_some());
+    if !is_dir(Path::new(DIR))? {
         return Ok(());
     }
-    let worktree = AnchoredDir::open(&worktree.canonicalize()?)?;
-    let files = worktree.child(Path::new(DIR))?;
-    let ours = owned_by(session_id);
-    for dir in files.read_dir(Path::new(""), usize::MAX)? {
-        let dir = Path::new(&dir);
-        let marker = files.read_regular(&dir.join(MARKER), ours.len());
-        if matches!(marker, Ok(Some(text)) if text == ours.as_bytes()) {
-            files.remove_staged_dir(dir)?;
+    for name in worktree.read_dir(Path::new(DIR), usize::MAX)? {
+        let dir = Path::new(DIR).join(name);
+        if !is_dir(&dir)? {
+            continue;
+        }
+        let marker = worktree.read_regular(&dir.join(MARKER), 1024)?;
+        if let Some(name) = marker.and_then(|marker| marked_file(&marker, session_id)) {
+            discard(&worktree, &dir.join(name))?;
         }
     }
-    // Stays while another Session has files there.
-    let _ = worktree.remove_empty_dir(Path::new(DIR));
+    Ok(())
+}
+
+/// Removes a saved file with its marker. The directories stay while anything else is in them.
+fn discard(worktree: &AnchoredDir, path: &Path) -> Result<()> {
+    worktree.remove_file(path)?;
+    worktree.remove_file(&path.with_file_name(MARKER))?;
+    for dir in path.ancestors().skip(1).take(2) {
+        let _ = worktree.remove_empty_dir(dir);
+    }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn save_in(repo: &Path, session_id: &str, name: Option<&str>) -> SavedFiles {
+        let file = AttachmentBlob {
+            id: "id".into(),
+            kind: crate::daemon::PromptAttachmentKind::Resource,
+            mime_type: "application/zip".into(),
+            name: name.map(str::to_string),
+            data: b"cells".to_vec(),
+        };
+        let worktree = AnchoredDir::open(repo).unwrap();
+        save(worktree, repo.into(), session_id, &[file]).unwrap()
+    }
 
     #[test]
     fn a_saved_file_stays_out_of_git() {
         let repo = tempfile::tempdir().unwrap();
         let git = git2::Repository::init(repo.path()).unwrap();
-        let worktree = AnchoredDir::open(repo.path()).unwrap();
         for (name, expected) in [
             (Some("../../Q3 (final).xlsx"), "1/Q3--final-.xlsx"),
             (Some(MARKER), "2/gitignore"),
             (None, "3/file"),
         ] {
-            let path = save(&worktree, "session", name, b"cells").unwrap();
-            assert_eq!(path, Path::new(DIR).join(expected));
-            assert_eq!(std::fs::read(repo.path().join(path)).unwrap(), b"cells");
+            let saved = save_in(repo.path(), "session", name).keep();
+            assert_eq!(saved["id"], repo.path().join(DIR).join(expected));
+            assert_eq!(std::fs::read(&saved["id"]).unwrap(), b"cells");
         }
         let mut untracked = git2::StatusOptions::new();
         untracked.include_untracked(true);
@@ -118,15 +205,43 @@ mod tests {
     }
 
     #[test]
+    fn only_the_sessions_own_files_are_written_and_deleted() {
+        let repo = tempfile::tempdir().unwrap();
+        let name = Some("a.csv");
+        drop(save_in(repo.path(), "session", name));
+        assert!(!repo.path().join(DIR).exists(), "the prompt was not sent");
+
+        // What an agent put there, also under a number and beside a file it got.
+        let files = repo.path().join(DIR);
+        std::fs::create_dir_all(files.join("1")).unwrap();
+        std::fs::write(files.join("1/a.csv"), "agent").unwrap();
+        save_in(repo.path(), "session", name).keep();
+        std::fs::write(files.join("2/out.csv"), "agent").unwrap();
+        save_in(repo.path(), "other", name).keep();
+        save_in(repo.path(), "session", name).keep();
+
+        remove(repo.path(), "session").unwrap();
+        for (path, expected) in [
+            ("1/a.csv", Some("agent")),
+            ("2/a.csv", None),
+            ("2/out.csv", Some("agent")),
+            ("3/a.csv", Some("cells")),
+            ("4", None),
+        ] {
+            let left = std::fs::read_to_string(files.join(path)).ok();
+            assert_eq!(left.as_deref(), expected, "{path}");
+        }
+    }
+
+    #[test]
     fn a_link_in_the_repo_leads_nowhere() {
         let (repo, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let theirs = AnchoredDir::open(outside.path()).unwrap();
-        save(&theirs, "session", None, b"x").unwrap();
+        save_in(outside.path(), "session", None).keep();
         let link = repo.path().join(DIR);
         std::os::unix::fs::symlink(outside.path().join(DIR), link).unwrap();
         let worktree = AnchoredDir::open(repo.path()).unwrap();
-        assert!(save(&worktree, "session", None, b"x").is_err());
-        assert!(remove(repo.path(), "session").is_err());
+        assert!(create(&worktree, "file").is_err());
+        remove(repo.path(), "session").unwrap();
         assert!(outside.path().join(DIR).join("1/file").exists());
     }
 }

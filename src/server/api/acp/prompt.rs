@@ -249,6 +249,9 @@ pub async fn acp_prompt(
             SendTurnError::ModeApplication(e) => {
                 supervisor_error_response("mode application failed", &e)
             }
+            SendTurnError::AttachmentNotSaved(_) => {
+                (StatusCode::CONFLICT, e.to_string()).into_response()
+            }
             SendTurnError::PromptReceipt { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
             }
@@ -903,7 +906,13 @@ pub async fn acp_prompt_diff_comments(
     };
     match state
         .acp_supervisor
-        .send_prompt(&id, &text, &req.assembled_markdown, &[])
+        .send_prompt(
+            &id,
+            &text,
+            &req.assembled_markdown,
+            &[],
+            &Default::default(),
+        )
         .await
     {
         Ok(()) => {

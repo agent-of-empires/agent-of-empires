@@ -49,7 +49,10 @@ pub(crate) use acp::{
     publish_startup_error_with_cause_if_current, recover_pending_terminal_handoffs,
     HandoffRecovery,
 };
-pub(crate) use acp::{structured_spawn_error_message, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES};
+pub(crate) use acp::{
+    goes_inline, save_attachments, structured_spawn_error_message, MAX_ATTACHMENTS,
+    MAX_TOTAL_ATTACHMENT_BYTES,
+};
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_keep, queue_list, queue_remove};
 pub(crate) use scheduled_prompts::{scheduled_prompts_list, scheduled_prompts_update};

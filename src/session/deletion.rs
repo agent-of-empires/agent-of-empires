@@ -1,6 +1,6 @@
 //! Shared session deletion logic used by CLI, TUI, and web server.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::time::Timestamp;
@@ -1651,9 +1651,6 @@ fn perform_deletion_core(
         };
     }
 
-    // Before the worktrees: a workspace directory with anything left in it is kept.
-    stage_remove_attached_files(request, &mut messages);
-
     let is_sandboxed = request
         .instance
         .sandbox_info
@@ -1720,6 +1717,10 @@ fn perform_deletion_core(
     }
 
     stage_cleanup_scratch(request, protection, &mut errors, &mut messages);
+    // Late, because a refused purge can leave the Session in use.
+    if errors.is_empty() {
+        stage_remove_attached_files(request, &mut errors);
+    }
     if container_gone && errors.is_empty() {
         stage_remove_agent_stores(request, config, &mut messages);
     }
@@ -1738,15 +1739,29 @@ fn perform_deletion_core(
 }
 
 /// The files sent with the Session's prompts, also in a checkout that stays, like the user's own.
-/// Attaching a repo moves a Session to a new directory, but not the files it already has.
-fn stage_remove_attached_files(request: &DeletionRequest, messages: &mut Vec<String>) {
+/// Attaching a repo moves a Session out of such a checkout, so every checkout of its repos counts.
+fn stage_remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
     let instance = &request.instance;
-    let mut checkouts = vec![&instance.project_path];
-    checkouts.extend(instance.all_repos().iter().map(|repo| &repo.main_repo_path));
-    for checkout in checkouts {
-        if let Err(error) = super::attached_files::remove(Path::new(checkout), &instance.id) {
-            messages.push(format!("Attached files kept in {checkout}: {error:#}"));
+    let mut checkouts = BTreeSet::from([PathBuf::from(&instance.project_path)]);
+    for repo in instance.all_repos() {
+        let main_repo = PathBuf::from(&repo.main_repo_path);
+        checkouts.insert(main_repo.clone());
+        match GitWorktree::new(main_repo).and_then(|git| git.list_worktrees()) {
+            Ok(worktrees) => checkouts.extend(worktrees.into_iter().map(|entry| entry.path)),
+            // The repo is gone, and no other checkout works without it.
+            Err(crate::git::error::GitError::NotAGitRepo) => {}
+            Err(error) => errors.push(format!("Attached files ({}): {error}", repo.name)),
         }
+    }
+    for checkout in checkouts {
+        remove_attached_files(request, &checkout, errors);
+    }
+}
+
+fn remove_attached_files(request: &DeletionRequest, checkout: &Path, errors: &mut Vec<String>) {
+    if let Err(error) = super::attached_files::remove(checkout, &request.instance.id) {
+        let checkout = checkout.display();
+        errors.push(format!("Attached files in {checkout}: {error:#}"));
     }
 }
 
@@ -2380,9 +2395,12 @@ fn stage_remove_worktrees_and_branches(
                         ws_path.display()
                     ));
                 } else if ws_path.exists() {
+                    if errors.is_empty() {
+                        remove_attached_files(request, &ws_path, errors);
+                    }
                     match std::fs::remove_dir(&ws_path) {
-                        // Normally unreachable: prune_empty_parent_dirs, run after each worktree
-                        // removal, already deletes the emptied workspace dir.
+                        // Reached when files were attached here. prune_empty_parent_dirs, run after
+                        // each worktree removal, already deletes an emptied workspace dir.
                         Ok(()) => messages.push("Workspace directory removed".to_string()),
                         // A non-empty dir still holds something that is not one of the managed
                         // worktrees: unrelated content under a mislaid record, or files written at
@@ -5489,6 +5507,7 @@ mod tests {
         #[test]
         #[serial_test::serial]
         fn two_sessions_sharing_a_workspace_clean_it_up_only_when_the_last_is_deleted() {
+            use crate::session::attached_files::tests::save_in;
             let _home = crate::session::test_support::isolate_app_dir();
             crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
                 .unwrap();
@@ -5524,13 +5543,14 @@ mod tests {
                 } else {
                     (fork, parent)
                 };
-                let checkout = Path::new(&repos[0].main_repo_path);
-                for dir in [workspace.as_path(), checkout] {
-                    let dir = crate::session::AnchoredDir::open(dir).unwrap();
-                    for (_, row) in [&first, &second] {
-                        crate::session::attached_files::save(&dir, &row.id, None, b"x").unwrap();
-                    }
-                }
+                let (main, member) = (&repos[0].main_repo_path, &repos[0].worktree_path);
+                let checkouts = [workspace.as_path(), Path::new(main), Path::new(member)];
+                let attached = [&first, &second].map(|(_, row)| {
+                    checkouts.map(|checkout| {
+                        let saved = save_in(checkout, &row.id, None).keep();
+                        saved["id"].clone()
+                    })
+                });
                 let all_present = |expected: bool, phase: &str| {
                     for repo in &repos {
                         let branch = git2::Repository::open(&repo.main_repo_path)
@@ -5554,11 +5574,8 @@ mod tests {
                         expected,
                         "parent_first={parent_first} {phase}: folder"
                     );
-                    assert_eq!(
-                        checkout.join(".aoe-attachments").exists(),
-                        expected,
-                        "parent_first={parent_first} {phase}: attached files"
-                    );
+                    assert!(attached[0].iter().all(|file| !file.exists()), "{phase}");
+                    assert!(attached[1].iter().all(|file| file.exists() == expected));
                 };
 
                 for (phase, expected, (profile, instance)) in [
@@ -6159,7 +6176,7 @@ mod tests {
         }
 
         /// A refused purge keeps the session row, so it must not point a user
-        /// at a live session's workspace as a leftover.
+        /// at a live session's workspace as a leftover, nor remove its files.
         #[test]
         fn refused_workspace_purge_writes_no_kept_record() {
             let _app_guard = crate::session::test_support::isolate_app_dir();
@@ -6208,12 +6225,20 @@ mod tests {
                 keep_scratch: false,
             };
 
+            let attached = crate::session::attached_files::tests::save_in(
+                &workspace,
+                &request.session_id,
+                None,
+            );
+            let attached = attached.keep()["id"].clone();
+
             let result = perform_deletion(&request);
             assert!(
                 !result.errors.is_empty(),
                 "a dirty worktree must be refused"
             );
             assert!(worktree.join("uncommitted.txt").exists());
+            assert!(attached.exists());
             assert!(!kept_workspace_record_path(&request.session_id)
                 .unwrap()
                 .exists());

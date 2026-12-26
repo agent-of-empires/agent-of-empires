@@ -1,18 +1,24 @@
-//! Prompt attachment validation.
+//! Prompt attachment validation, and the files an agent cannot take inline.
+
+use std::ffi::OsStr;
+use std::path::Path;
 
 use axum::http::StatusCode;
 
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::protocol::PromptAttachmentUpload;
 use crate::daemon::PromptAttachmentKind;
+use crate::server::api::sessions::sandbox_reason;
 use crate::server::AppState;
+use crate::session::attached_files::{self, SavedFiles};
+use crate::session::{AnchoredDir, Instance};
 
 pub(crate) const MAX_ATTACHMENTS: usize = 8;
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
-/// MIME types per kind that the agent gets inline. SVG is excluded (scriptable XML).
-fn goes_inline(kind: PromptAttachmentKind, mime: &str) -> bool {
+/// MIME types per kind that go inline and a browser may show. SVG is excluded (scriptable XML).
+fn mime_allowed(kind: PromptAttachmentKind, mime: &str) -> bool {
     match kind {
         PromptAttachmentKind::Image => {
             matches!(
@@ -28,35 +34,47 @@ fn goes_inline(kind: PromptAttachmentKind, mime: &str) -> bool {
             mime,
             "text/plain" | "text/markdown" | "application/json" | "application/pdf"
         ),
-        PromptAttachmentKind::File => false,
     }
 }
 
-/// How the agent gets an upload: inline when it takes that, otherwise as a file in the worktree.
-fn delivered_as(
-    kind: PromptAttachmentKind,
-    mime: &str,
-    (image_ok, audio_ok, embedded_ok): (bool, bool, bool),
-) -> PromptAttachmentKind {
-    let agent_takes = match kind {
-        PromptAttachmentKind::Image => image_ok,
-        PromptAttachmentKind::Audio => audio_ok,
-        PromptAttachmentKind::Resource => embedded_ok,
-        PromptAttachmentKind::File => false,
+/// Whether an agent with these capabilities gets `att` inline. Otherwise it gets a path.
+pub(crate) fn goes_inline(
+    att: &AttachmentBlob,
+    (image, audio, embedded): (bool, bool, bool),
+) -> bool {
+    let agent_takes = match att.kind {
+        PromptAttachmentKind::Image => image,
+        PromptAttachmentKind::Audio => audio,
+        PromptAttachmentKind::Resource => embedded,
     };
-    if agent_takes && goes_inline(kind, mime) {
-        kind
-    } else {
-        PromptAttachmentKind::File
-    }
+    agent_takes && mime_allowed(att.kind, &att.mime_type)
 }
 
-/// `mime` if a browser may render it under the dashboard's origin. Everything else is a download.
+/// Saves `files` where the Session's agent can read them, also in its Sandbox.
+pub(crate) fn save_attachments(
+    instance: &Instance,
+    files: &[AttachmentBlob],
+) -> anyhow::Result<SavedFiles> {
+    let root = Path::new(&instance.project_path).canonicalize()?;
+    let dir = Some(OsStr::new(attached_files::DIR));
+    if let Some(reason) = sandbox_reason(instance, &root, false, dir) {
+        anyhow::bail!(reason);
+    }
+    let agent_root = if instance.is_sandboxed() {
+        instance.container_workdir()
+    } else {
+        instance.project_path.clone()
+    };
+    let worktree = AnchoredDir::open(&root)?;
+    attached_files::save(worktree, agent_root.into(), &instance.id, files)
+}
+
+/// `mime` if a browser may show it under the dashboard's origin. Everything else is a download.
 pub(super) fn viewable_mime(mime: &str) -> Option<&str> {
     use PromptAttachmentKind::{Audio, Image, Resource};
     [Image, Audio, Resource]
         .into_iter()
-        .any(|kind| goes_inline(kind, mime))
+        .any(|kind| mime_allowed(kind, mime))
         .then_some(mime)
 }
 
@@ -105,18 +123,23 @@ pub(crate) fn validate_attachments(
             "too many attachments (max {MAX_ATTACHMENTS})"
         )));
     }
-    // `None` means the handshake has not reported capabilities yet.
-    let Some(capabilities) = state.acp_event_store.latest_prompt_capabilities(session_id) else {
+    let store = &state.acp_event_store;
+    if store.latest_prompt_capabilities(session_id).is_none() {
         return Err((
             StatusCode::CONFLICT,
             "agent capabilities not known yet; cannot accept attachments".to_string(),
         ));
-    };
+    }
 
     let mut blobs = Vec::with_capacity(uploads.len());
     let mut total = 0usize;
     for up in uploads {
-        let kind = delivered_as(up.kind, &up.mime_type, capabilities);
+        // An image or audio file that no browser may show is a plain file to every Client.
+        let kind = if mime_allowed(up.kind, &up.mime_type) {
+            up.kind
+        } else {
+            PromptAttachmentKind::Resource
+        };
         // Bail before decoding so a huge payload cannot force a large
         // allocation; +4 covers base64 padding.
         if up.data.len() > MAX_ATTACHMENT_BYTES / 3 * 4 + 4 {
@@ -166,38 +189,74 @@ pub(crate) fn validate_attachments(
 mod tests {
     use super::*;
 
-    #[test]
-    fn what_the_agent_cannot_take_inline_becomes_a_file() {
-        use PromptAttachmentKind::{Audio, File, Image, Resource};
-        let all = (true, true, true);
-        for (kind, mime, capabilities, expected) in [
-            (Image, "image/webp", all, Image),
-            (Image, "image/webp", (false, true, true), File),
-            (Image, "image/svg+xml", all, File),
-            (Audio, "audio/mpeg", all, Audio),
-            (Audio, "audio/mpeg", (true, false, true), File),
-            (Resource, "application/pdf", all, Resource),
-            (Resource, "application/pdf", (true, true, false), File),
-            (Resource, "application/zip", all, File),
-            (File, "image/webp", all, File),
-        ] {
-            assert_eq!(
-                delivered_as(kind, mime, capabilities),
-                expected,
-                "{kind:?} {mime} {capabilities:?}"
-            );
+    fn file(mime_type: &str) -> AttachmentBlob {
+        AttachmentBlob {
+            id: "id".into(),
+            kind: PromptAttachmentKind::Resource,
+            mime_type: mime_type.into(),
+            name: Some("a.zip".into()),
+            data: b"zip".to_vec(),
         }
     }
 
     #[test]
-    fn a_browser_never_renders_a_scriptable_type() {
-        assert_eq!(viewable_mime("application/pdf"), Some("application/pdf"));
-        assert_eq!(viewable_mime("text/html"), None);
-        assert_eq!(viewable_mime("image/svg+xml"), None);
+    fn a_sandboxed_agent_gets_a_path_it_can_read() {
+        use crate::containers::container_interface::{InspectedContainer, VolumeMount};
+        use crate::server::api::sessions::INSPECT_HOOK;
+        let (repo, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut instance = Instance::new("s", repo.path().to_str().unwrap());
+        let sandbox = serde_json::json!({
+            "enabled": true, "container_id": "box", "image": "", "container_name": "",
+            "container_workdir": "/workspace/repo",
+        });
+        instance.sandbox_info = serde_json::from_value(sandbox).unwrap();
+        let mount = |host: &tempfile::TempDir, container: &str| VolumeMount {
+            host_path: host.path().to_string_lossy().into_owned(),
+            container_path: container.into(),
+            read_only: false,
+        };
+        let mut container = InspectedContainer {
+            id: "box".into(),
+            running: true,
+            runtime_handler: None,
+            bind_mounts: vec![mount(&repo, "/workspace/repo")],
+            ordinary_mounts: vec![],
+            opaque_mounts: vec![],
+        };
+        let save = |container: &InspectedContainer| {
+            let container = container.clone();
+            INSPECT_HOOK.set(Some(Box::new(move |_| Some(container.clone()))));
+            let saved = save_attachments(&instance, &[file("application/zip")]);
+            INSPECT_HOOK.take();
+            Some(saved.ok()?.keep()["id"].clone())
+        };
+        let path = "/workspace/repo/.aoe-attachments/1/a.zip";
+        assert_eq!(save(&container), Some(path.into()));
+        let hiding = mount(&other, "/workspace/repo/.aoe-attachments");
+        container.bind_mounts.push(hiding);
+        assert_eq!(save(&container), None);
     }
 
     #[test]
-    fn image_types_are_read_from_the_bytes() {
+    fn attachment_mime_gates_allow_listed_kinds_and_sniffed_images() {
+        for (mime, agent_takes_files, inline) in [
+            ("application/pdf", true, true),
+            ("application/pdf", false, false),
+            ("application/zip", true, false),
+        ] {
+            let capabilities = (true, true, agent_takes_files);
+            assert_eq!(goes_inline(&file(mime), capabilities), inline, "{mime}");
+        }
+        assert!(mime_allowed(PromptAttachmentKind::Image, "image/png"));
+        assert!(mime_allowed(PromptAttachmentKind::Image, "image/webp"));
+        assert!(!mime_allowed(PromptAttachmentKind::Image, "image/svg+xml"));
+        assert!(!mime_allowed(PromptAttachmentKind::Image, "audio/mpeg"));
+        assert!(mime_allowed(PromptAttachmentKind::Audio, "audio/mpeg"));
+        assert!(mime_allowed(
+            PromptAttachmentKind::Resource,
+            "application/pdf"
+        ));
+        assert!(!mime_allowed(PromptAttachmentKind::Resource, "text/html"));
         let mut webp = b"RIFF".to_vec();
         webp.extend_from_slice(&[0, 0, 0, 0]);
         webp.extend_from_slice(b"WEBP");

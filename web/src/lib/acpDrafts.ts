@@ -247,7 +247,7 @@ export function clearScheduleAttempt(attempt: ScheduleAttempt): boolean {
 }
 
 function isPromptAttachmentKind(kind: unknown): kind is PromptAttachmentInput["kind"] {
-  return kind === "image" || kind === "audio" || kind === "resource" || kind === "file";
+  return kind === "image" || kind === "audio" || kind === "resource";
 }
 
 function isPromptAttachmentInput(v: unknown): v is PromptAttachmentInput {
