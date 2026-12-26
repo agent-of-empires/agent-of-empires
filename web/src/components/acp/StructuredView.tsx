@@ -54,6 +54,7 @@ import { adapterFix } from "./adapterProtocol";
 import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
+import { PromptActionsContext } from "./messageActions";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 import { NeedsYouBar } from "./NeedsYouBar";
@@ -321,6 +322,23 @@ function AcpChrome({
       }) === "generic",
   });
   const [composerCollapsed, setComposerCollapsed] = useState(false);
+  const { editPrompt, resendPrompt } = ctx;
+  // Off where the composer can't send: no box in a feed, or a reason blocking it.
+  const promptsOff = readOnly || !!view.serverReadOnly || feedOnly || !!session.reason?.blocking;
+  const promptActions = useMemo(
+    () =>
+      promptsOff
+        ? null
+        : {
+            edit: (id: string, onFree: () => void) => {
+              const result = editPrompt(id, onFree);
+              if (result === "put") setComposerCollapsed(false);
+              return result;
+            },
+            resend: resendPrompt,
+          },
+    [promptsOff, editPrompt, resendPrompt],
+  );
   const {
     viewportRef,
     belowViewportRef,
@@ -451,7 +469,9 @@ function AcpChrome({
 
               <DismissLabelledPromptContext.Provider value={ctx.dismissLabelledPrompt}>
                 <PutBackLabelledPromptContext.Provider value={ctx.putBackLabelledPrompt}>
-                  <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+                  <PromptActionsContext.Provider value={promptActions}>
+                    <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+                  </PromptActionsContext.Provider>
                 </PutBackLabelledPromptContext.Provider>
               </DismissLabelledPromptContext.Provider>
               <SendResultStatus

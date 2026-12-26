@@ -191,6 +191,32 @@ describe("UserMessage send labels", () => {
   });
 });
 
+describe("UserMessage diff-comments card", () => {
+  it("copies a legacy card's rebuilt prompt from the menu, as its Copy prompt does, not the sentinel", async () => {
+    vi.mocked(writeClipboard).mockClear();
+    const payload = {
+      intro: "Take a look:",
+      outro: "",
+      isMultiRepo: false,
+      comments: [
+        { id: "c1", filePath: "src/app.ts", side: "new", startLine: 3, endLine: 3, body: "Handle the error." },
+      ].map((c) => ({ ...c, capturedSnippet: "run();", createdAt: "2026-01-01T00:00:00Z" })),
+    };
+    const bin = String.fromCharCode(...new TextEncoder().encode(JSON.stringify(payload)));
+    const text = `<!-- aoe:diff-comments:v1 ${btoa(bin)} -->\nHandle the error.\n`;
+    const rows: ActivityRow[] = [{ id: "p1", kind: "user_prompt", text, at: "2026-10-06T00:00:00Z" }];
+    render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    fireEvent.click(screen.getByRole("button", { name: "Copy prompt" }));
+    fireEvent.contextMenu(screen.getByText("Handle the error."));
+    fireEvent.click(await screen.findByTestId("message-menu-copy"));
+    await waitFor(() => expect(writeClipboard).toHaveBeenCalledTimes(2));
+    const [card, menu] = vi.mocked(writeClipboard).mock.calls.map(([copied]) => copied);
+    expect(menu).toBe(card);
+    expect(menu).toContain("Handle the error.");
+    expect(menu).not.toContain("aoe:diff-comments");
+  });
+});
+
 describe("SendResultStatus", () => {
   const sent = (id: string, label?: "notSent" | "unconfirmed", promptSeq?: number): ActivityRow => ({
     id,

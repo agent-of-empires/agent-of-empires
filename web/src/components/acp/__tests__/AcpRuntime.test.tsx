@@ -2,7 +2,7 @@
 import { act, render } from "@testing-library/react";
 import { useAui } from "@assistant-ui/react";
 import { useEffect } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setDraft, setDraftAttachments, getDraftAttachments } from "../../../lib/acpDrafts";
 import { toastBus } from "../../../lib/toastBus";
@@ -134,6 +134,8 @@ describe("AcpRuntime", () => {
       browserLabel?: number | null,
       onFree?: () => void,
     ) => "put" | "busy";
+    editPrompt: (id: string, onFree: () => void) => "put" | "busy";
+    resendPrompt: (id: string) => void;
   };
   function Panel({ ctx, field }: { ctx: Ctx; field?: ComposerField }) {
     const thread = useAui().thread;
@@ -167,6 +169,18 @@ describe("AcpRuntime", () => {
           }}
         >
           put back
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            const button = e.currentTarget;
+            button.dataset.result = ctx.editPrompt("row-1", () => (button.dataset.free = "yes"));
+          }}
+        >
+          edit
+        </button>
+        <button type="button" onClick={() => ctx.resendPrompt("row-1")}>
+          resend
         </button>
       </>
     );
@@ -548,6 +562,129 @@ describe("AcpRuntime", () => {
       expect(field.load).not.toHaveBeenCalled();
       expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a sent prompt from its menu", () => {
+    const sent = (...urls: string[]) => [
+      {
+        ...row("row-1", "user_prompt", "go"),
+        attachments: urls.map((url, i) => {
+          return { id: `a${i}`, kind: "image" as const, mimeType: "image/png", name: `f${i}.png`, size: 3, url };
+        }),
+      },
+    ];
+    const notes = { info: [] as string[], error: [] as string[] };
+    let reads: (() => void)[] = [];
+    const serve = (...urls: string[]) => {
+      reads = [];
+      session.activity = sent(...urls);
+      session.optimistic = [];
+      notes.info = [];
+      notes.error = [];
+      toastBus.handler = {
+        push: () => {},
+        error: (m) => void notes.error.push(m),
+        info: (m) => void notes.info.push(m),
+        openLink: () => {},
+      };
+      // jsdom's FileReader reads only jsdom's Blob, not the one a Node Response gives.
+      vi.stubGlobal("fetch", async (url: string) => {
+        if (url.includes("slow")) await new Promise<void>((done) => reads.push(done));
+        return { ok: !url.includes("gone"), blob: async () => new Blob(["png"]) };
+      });
+    };
+    beforeEach(() => {
+      sendPrompt.mockClear();
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it.each([
+      ["an empty message box takes its text and files, sending nothing", "", "put", "f0.png", 0],
+      ["a message box in use is left as it was", "newer", "busy", "", 0],
+      ["a file that can't be reloaded stays behind, and a toast says so", "", "put", "f0.png", 1],
+    ] as const)("Edit and send again: %s", async (_label, text, result, files, missing) => {
+      serve("/api/a", ...(missing ? ["/api/gone"] : []));
+      const field = { occupied: () => text !== "", load: vi.fn() };
+      const view = mount(`sess-edit-${result}-${missing}`, field);
+      await flush();
+      await click(view, "edit");
+      expect(view.getByText("edit").dataset.result).toBe(result);
+      await vi.waitFor(() => expect(names(view)).toBe(files));
+      if (result === "put") expect(field.load).toHaveBeenCalledWith("go", true);
+      else expect(field.load).not.toHaveBeenCalled();
+      expect(notes.info).toEqual(missing ? [expect.stringContaining("without one attachment")] : []);
+      expect(sendPrompt).not.toHaveBeenCalled();
+    });
+
+    it("Edit and send again fills the box once its files are read, and only for the latest Edit", async () => {
+      serve("/api/slow");
+      const field = { occupied: () => false, load: vi.fn() };
+      const view = mount("sess-edit-slow", field);
+      await flush();
+      await click(view, "edit");
+      await click(view, "edit");
+      await vi.waitFor(() => expect(reads).toHaveLength(2));
+      // Nothing to send yet: the text waits for its file.
+      expect(field.load).not.toHaveBeenCalled();
+      for (const done of reads) done();
+      await vi.waitFor(() => expect(names(view)).toBe("f0.png"));
+      expect(field.load).toHaveBeenCalledTimes(1);
+      // The first Edit gave way, rather than filling the box and turning the second away.
+      expect(notes.info).toEqual([]);
+    });
+
+    it("a send while an Edit reads its files cancels the Edit, and says so once", async () => {
+      serve("/api/slow");
+      const field = { occupied: () => false, load: vi.fn() };
+      const view = mount("sess-edit-sent", field);
+      await flush();
+      await click(view, "edit");
+      await vi.waitFor(() => expect(reads).toHaveLength(1));
+      await click(view, "append");
+      await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalledWith("go", []));
+      reads[0]();
+      await flush();
+      expect(field.load).not.toHaveBeenCalled();
+      expect(names(view)).toBe("");
+      expect(notes.info).toEqual([expect.stringContaining("used meanwhile")]);
+    });
+
+    it.each([
+      ["goes out before a send made while its files are read", "/api/slow", 2],
+      ["lets that send go when a file can't be reloaded", "/api/slow-gone", 1],
+    ] as const)("Send again %s", async (_label, url, sends) => {
+      serve(url);
+      const view = mount(`sess-resend-order-${sends}`);
+      await flush();
+      await click(view, "resend");
+      await vi.waitFor(() => expect(reads).toHaveLength(1));
+      await click(view, "append");
+      await flush();
+      // The later send waits for the resend's place.
+      expect(sendPrompt).not.toHaveBeenCalled();
+      reads[0]();
+      await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalledTimes(sends));
+      const first = sends === 2 ? ["go", [expect.objectContaining({ name: "f0.png" })]] : ["go", []];
+      expect(sendPrompt.mock.calls[0]).toEqual(first);
+      expect(sendPrompt.mock.calls.at(-1)).toEqual(["go", []]);
+    });
+
+    it.each([
+      ["sends its text and every file", "/api/b", ["f0.png", "f1.png"]],
+      ["refuses when a file can't be reloaded, as Retry does", "/api/gone", null],
+    ] as const)("Send again %s", async (_label, second, sentFiles) => {
+      serve("/api/a", second);
+      const view = mount(`sess-resend-${second}`);
+      await flush();
+      await click(view, "resend");
+      if (sentFiles) {
+        const files = sentFiles.map((name) => expect.objectContaining({ name }));
+        await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalledWith("go", files));
+      } else {
+        await vi.waitFor(() => expect(notes.error).toEqual([expect.stringContaining("was not resent")]));
+        expect(sendPrompt).not.toHaveBeenCalled();
+      }
     });
   });
 });
