@@ -213,7 +213,8 @@ synced and atomically installed. The resulting physical-root certificate binds
 the store to its instance; an unproven store is never treated as disposable.
 
 When `session.agent_config_dir` points several agents at one directory, they
-share each session's store, so they must seed it the same way. If two of them
+share each session's store, so they must seed it the same way. An agent you never start counts when its
+default directory is the one you chose. If two of them
 treat a path differently (for example Claude keeps the sandbox's
 `settings.json` while another agent refreshes it at every start), AoE refuses
 to start the session. The error, which a remote dashboard leaves to the Daemon
