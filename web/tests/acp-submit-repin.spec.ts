@@ -55,6 +55,7 @@ test("neither the agent's own turn nor a reload moves a reader who scrolled up",
     document.addEventListener("scroll", record, true);
   });
   const takeTops = () => page.evaluate(() => (window as unknown as { takeTops: () => number[] }).takeTops());
+  const twoFrames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   const { mock, viewport } = await openHistory(page, "story-keep-place");
   await viewport.evaluate((el) => {
     el.scrollTop = 400;
@@ -63,7 +64,7 @@ test("neither the agent's own turn nor a reload moves a reader who scrolled up",
 
   mock.pushEvents(["ThinkingStarted", agentMessageChunk("\n\nwoken by a background task")]);
   await expect(viewport).toContainText("woken by a background task");
-  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await twoFrames();
   expect(await takeTops()).toEqual([]);
 
   mock.pushEvents([stopped()]);
@@ -71,5 +72,9 @@ test("neither the agent's own turn nor a reload moves a reader who scrolled up",
   await page.reload();
   await waitForComposerConnected(page);
   await expect(viewport).toContainText("woken by a background task");
+  const top = () => viewport.evaluate((el) => el.scrollTop);
+  await expect.poll(top).toBe(400);
+  await twoFrames();
+  expect(await top()).toBe(400);
   expect(Math.max(...(await takeTops()))).toBe(400);
 });
