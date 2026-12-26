@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { AgentPluginNotice } from "../../lib/api";
 
 const fetchAgentPluginNotices = vi.fn<() => Promise<AgentPluginNotice[] | null>>();
@@ -13,6 +13,8 @@ vi.mock("../../lib/api", () => ({
 import { AgentPluginBanner } from "../AgentPluginBanner";
 
 afterEach(cleanup);
+
+const one = { plugin_id: "acme/one", agent: "One", install_command: "aoe plugin install gh:acme/one" };
 
 it("shows one plugin at a time until it is dismissed or installed", async () => {
   const notice = (id: string, agent: string) => ({
@@ -34,4 +36,37 @@ it("shows one plugin at a time until it is dismissed or installed", async () => 
   fetchAgentPluginNotices.mockResolvedValue([]);
   fireEvent.focus(window);
   await waitFor(() => expect(screen.queryByRole("region"), "Two was installed").toBeNull());
+});
+
+it("shows the notice again when its dismissal was not saved, and returns focus when it goes", async () => {
+  fetchAgentPluginNotices.mockResolvedValue([one]);
+  render(
+    <>
+      <button type="button">Before</button>
+      <AgentPluginBanner />
+    </>,
+  );
+  const dismiss = () => screen.findByRole("button", { name: "Dismiss One plugin notice" });
+  const before = screen.getByRole("button", { name: "Before" });
+
+  let answer = (_saved: boolean) => {};
+  dismissAgentPluginNotice.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  before.focus();
+  (await dismiss()).focus();
+  fireEvent.click(await dismiss());
+  expect(screen.queryByRole("region")).toBeNull();
+  expect(document.activeElement).toBe(before);
+
+  answer(false);
+  expect(await dismiss()).toBeTruthy();
+});
+
+it("ignores a read that a later one overtook", async () => {
+  let late = (_notices: AgentPluginNotice[]) => {};
+  fetchAgentPluginNotices.mockReturnValueOnce(new Promise((resolve) => (late = resolve)));
+  render(<AgentPluginBanner />);
+  fetchAgentPluginNotices.mockResolvedValue([]);
+  fireEvent.focus(window);
+  await act(async () => late([one]));
+  expect(screen.queryByRole("region")).toBeNull();
 });
