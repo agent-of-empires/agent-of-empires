@@ -53,6 +53,7 @@ Updates use a locked read-modify-write operation, preserving concurrent changes.
 | `AGENT_OF_EMPIRES_DEBUG` | Legacy alias for `AOE_LOG_LEVEL=debug` |
 | `AOE_DEFER_SANDBOX_MIGRATION` | Start without moving sandboxed sessions' agent stores; retried later or by `aoe migrate`. See [Per-session agent stores](sandbox.md#per-session-agent-stores) |
 | `AOE_SERVE_PORT` | Port for a newly started `aoe serve` daemon, below `--port` and above `[serve] port`. See [Serve](#serve) |
+| `AOE_TMUX_SOCKET` | Path of the tmux socket AoE uses, over `tmux.socket_name`. Use an absolute path. See [Relative tmux paths](#relative-tmux-paths) |
 
 ## Theme
 
@@ -321,7 +322,7 @@ Give the agent an ACP launch command; it must speak the [Agent Client Protocol](
 
 The value is split into argv and executed with no shell, so wrap explicitly for shell features (`sh -lc '...'`). A matching `custom_agents` entry is needed only for the agent picker, not for an explicit ACP switch target. Built-in names take precedence.
 
-A structured session of such an agent can be forked when the agent also declares `agent_execution_as` and `agent_config_dir` for a built-in whose adapter forks (currently `claude`). The fork runs `session/fork` through the agent's own command and stays in the parent's profile, since another profile can give the same name another command and store. It fails, rather than starting an empty session, when that command's adapter does not advertise `session/fork`. `agent_detect_as` alone does not enable it.
+A structured session of such an agent can be forked when the agent also declares `agent_execution_as` and `agent_config_dir` for a built-in whose adapter forks (currently `claude`) and the session isn't sandboxed. The fork runs `session/fork` through the agent's own command and stays in the parent's profile, since another profile can give the same name another command and store. It fails, rather than starting an empty session, when that command's adapter does not advertise `session/fork`. `agent_detect_as` alone does not enable it.
 
 A wrapper around a supported agent needs no `agent_acp_cmd` at all: map it with `agent_detect_as` and it inherits the base agent's ACP adapter, which also lights up **Switch to structured view** on an existing terminal session. **The wrapper binary is never executed** in that case, so anything it does outside the CLI (selecting an account, gateway, or profile by setting env) does not apply. Inheritance works for bases with a built-in adapter (`claude`, `codex`, `opencode`, `gemini`, `vibe`, `pi`, `omp`, `kimi`, `prime-agent`) and for ACP agents an approved plugin provides, which keep their proxy, declared compatibility and failure policy.
 
@@ -499,6 +500,32 @@ vt_live = true
 Detection for the per-option modes (`mouse`, `clipboard`) reads `~/.tmux.conf`, `$XDG_CONFIG_HOME/tmux/tmux.conf`, and `~/.config/tmux/tmux.conf`, looking for a `set` / `setw` of the option. It is deliberately conservative: an option reached via `source-file`, wrapped in `if-shell`, guarded by a false `%if`, or set from inside a key binding (`bind m set -g mouse`) is not detected, and aoe applies its own value. Set the mode to `"disabled"` if you keep yours in one of those places. `/etc/tmux.conf` is not consulted; it is not your file.
 | `socket_name` | unset | Private tmux server name (`tmux -L <name>`), separating AoE from hand-managed sessions. Leave unset to share the default server. Bare names only; `/` or `\` is ignored. Applied at the next AoE start. Global/profile only. |
 | `vt_live` | `true` | Stream agent terminal output through a persistent [VT channel](live-mode.md#the-vt-live-transport). Disabling it switches rendering to `capture-pane` snapshots; it does not change managed input delivery. Applies on the next TUI capture cycle and when a web terminal reconnects. |
+
+### Relative tmux paths
+
+Use absolute paths for `AOE_TMUX_SOCKET` and `TMUX_TMPDIR` (tmux's own folder for its sockets). AoE runs tmux from its [app directory](#file-locations), so a relative path starts there. If a relative `TMUX_TMPDIR` folder doesn't exist there, tmux uses `/tmp` instead.
+
+Before v1.31.0 a relative path started from the folder you launched AoE in, so after an upgrade AoE can miss sessions that are still running. Recover them from a shell outside tmux, because inside tmux AoE can use the server it's in instead of the one in `TMUX_TMPDIR`. For an AoE that was started from `/srv/aoe`:
+
+- `TMUX_TMPDIR=sockets`: quit the TUI, run `aoe serve --stop`, then start AoE with `TMUX_TMPDIR=/srv/aoe/sockets`.
+- `AOE_TMUX_SOCKET=aoe.sock`: the absolute path finds the sessions, but AoE can't start or stop them, because that server reports its socket as `aoe.sock`.
+  1. Finish your work with `tmux -S /srv/aoe/aoe.sock attach`.
+  2. Run `tmux -S /srv/aoe/aoe.sock kill-server`. This ends the sessions left on it.
+  3. Quit the TUI, run `aoe serve --stop`, then start AoE with `AOE_TMUX_SOCKET=/srv/aoe/aoe.sock`.
+
+If a service manager runs the Daemon, set the variable in its service and restart that instead of `aoe serve --stop`. Export the same absolute path in every shell where you run `aoe` commands, because they don't read the service's environment.
+
+- **systemd**: a restart can stop the tmux server and its sessions, depending on `KillMode` and `survive_daemon_restart`. Check both under [systemd](#systemd), or finish your work in tmux first. After editing a user unit, run `systemctl --user daemon-reload`, then restart it.
+- **macOS LaunchAgent**: unload it with `launchctl bootout gui/$(id -u)/<label>`, where `<label>` is the `Label` in the plist you edited. Then load that file with `launchctl bootstrap gui/$(id -u) <path-to-plist>`.
+
+After the restart, check the tmux server itself, because `aoe list` shows saved sessions even when they aren't running:
+
+- `TMUX_TMPDIR`: run `TMUX_TMPDIR=/srv/aoe/sockets tmux -L <name> list-sessions`, where `<name>` is your `tmux.socket_name`, or `default` if it's unset. The sessions you expect to be running should be listed.
+- `AOE_TMUX_SOCKET`: start a new Terminal session in AoE, then run `tmux -S /srv/aoe/aoe.sock list-sessions`. The new session should be listed.
+
+If the absolute path is over about 100 bytes, tmux can't open it; use a shorter symlink to the folder.
+
+AoE started inside a pane of a server with a relative socket misses it too, even with neither variable set. Use the `AOE_TMUX_SOCKET` steps.
 
 ## systemd
 

@@ -1326,12 +1326,12 @@ describe("acpDisable", () => {
   });
 });
 
-it("pasteImage uploads raw base64 and returns the host path", async () => {
+it("pasteImage uploads raw base64 for the receiving terminal and returns its path", async () => {
   fetchSpy.mockResolvedValueOnce(json({ path: "/wt/img.png" }));
   const file = new File(["hi"], "img.png", { type: "image/png" });
-  expect(await api.pasteImage("s1", file, () => true)).toBe("/wt/img.png");
+  expect(await api.pasteImage("s1", file, "paired-host", () => true)).toBe("/wt/img.png");
   expect(lastCall().url).toBe("/api/sessions/s1/paste-image");
-  expect(bodyOf(lastCall().init)).toEqual({ mime_type: "image/png", data: btoa("hi") });
+  expect(bodyOf(lastCall().init)).toEqual({ mime_type: "image/png", data: btoa("hi"), surface: "paired-host" });
 });
 
 it.each([
@@ -1343,7 +1343,7 @@ it.each([
 ])("pasteImage throws a PasteImageError on %s", async (_name, reply, reason) => {
   fetchSpy.mockImplementationOnce(reply);
   const file = new File(["hi"], "img.png", { type: "image/png" });
-  const thrown = await api.pasteImage("s1", file, () => true).catch((e: unknown) => e);
+  const thrown = await api.pasteImage("s1", file, "agent", () => true).catch((e: unknown) => e);
   expect(thrown).toBeInstanceOf(api.PasteImageError);
   expect((thrown as InstanceType<typeof api.PasteImageError>).reason).toBe(reason);
 });
@@ -1362,7 +1362,7 @@ it("drops an image upload revoked during file decoding without replaying it", as
   );
   let readOnly = false;
   const file = new File(["hi"], "img.png", { type: "image/png" });
-  const pending = api.pasteImage("s1", file, () => !readOnly);
+  const pending = api.pasteImage("s1", file, "agent", () => !readOnly);
   readOnly = true;
   finish();
   expect(await pending).toBeNull();
@@ -1370,7 +1370,7 @@ it("drops an image upload revoked during file decoding without replaying it", as
   readOnly = false;
   expect(fetchSpy).not.toHaveBeenCalled();
   fetchSpy.mockResolvedValueOnce(json({ path: "/wt/new.png" }));
-  const fresh = api.pasteImage("s1", file, () => !readOnly);
+  const fresh = api.pasteImage("s1", file, "agent", () => !readOnly);
   finish();
   expect(await fresh).toBe("/wt/new.png");
   expect(fetchSpy).toHaveBeenCalledTimes(1);

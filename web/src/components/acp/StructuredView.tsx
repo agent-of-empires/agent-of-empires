@@ -402,6 +402,8 @@ function AcpChrome({
         <div className="relative flex min-h-0 flex-1 flex-col">
           <ThreadPrimitive.Viewport
             autoScroll={false}
+            scrollToBottomOnInitialize={false}
+            scrollToBottomOnRunStart={false}
             ref={viewportRef}
             data-testid="acp-viewport"
             {...(feedOnly ? { "data-focus-fallback": "transcript" } : {})}

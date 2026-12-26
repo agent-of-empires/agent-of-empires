@@ -12,6 +12,15 @@ use super::utils::strip_ansi;
 pub(crate) const LEGACY_RUNNING_HOOK_MAX_AGE: std::time::Duration =
     std::time::Duration::from_secs(900);
 
+impl HookObservation {
+    pub(crate) fn running_expired(self) -> bool {
+        self.status == Status::Running
+            && self
+                .age
+                .is_some_and(|age| age >= LEGACY_RUNNING_HOOK_MAX_AGE)
+    }
+}
+
 /// Configured rules for `(profile, tool)` outrank the built-in detector. `tool` alone cannot
 /// prove a plugin launched the pane, so a declaration never outranks core here; see
 /// [`detect_status_from_content_for`].
@@ -94,6 +103,7 @@ pub struct DetectionPlan<'a> {
     detector: Option<&'static Detector>,
     /// Reads the mode line even when configured rules decide the status.
     mode_detector: &'static Detector,
+    declared_fallback: bool,
     /// A declaration's pane rules read the status, and the mode line stays core's.
     owned: bool,
 }
@@ -105,11 +115,13 @@ impl<'a> DetectionPlan<'a> {
             return None;
         }
         let detector = super::detect::detector(agent)?;
+        let configured = super::status_rules::has_rules(profile, rules_tool);
         Some(Self {
             profile,
             rules_tool,
-            detector: (!super::status_rules::has_rules(profile, rules_tool)).then_some(detector),
+            detector: (!configured).then_some(detector),
             mode_detector: detector,
+            declared_fallback: !configured && !super::detect::has_manifest(agent),
             owned: false,
         })
     }
@@ -129,6 +141,7 @@ impl<'a> DetectionPlan<'a> {
                 .and_then(|owner| super::detect::declared_detector_of(agent, owner))
             {
                 plan.detector = Some(declared);
+                plan.declared_fallback = false;
                 plan.owned = true;
             }
         }
@@ -165,6 +178,15 @@ impl<'a> DetectionPlan<'a> {
             .into_iter()
             .flat_map(|detector| detector.hook_age_bounds())
             .chain(self.owned.then_some(LEGACY_RUNNING_HOOK_MAX_AGE))
+    }
+
+    pub(crate) fn declared_wait(&self, status: Option<Status>) -> bool {
+        self.declared_fallback && status == Some(Status::Waiting)
+    }
+
+    pub(crate) fn hook_before_pane(&self, hook: Option<HookObservation>) -> Option<Status> {
+        hook.filter(|hook| self.declared_fallback && !hook.running_expired())
+            .map(|hook| hook.status)
     }
 
     pub fn is_owned(&self) -> bool {
@@ -231,11 +253,9 @@ impl<'a> DetectionPlan<'a> {
                 // A declaration carries no hook rule: a declared pane rule that matches decides,
                 // else the hook does, unless it is a `running` write older than the bound.
                 let matched = detection.rule != Detection::idle_by_default().rule;
-                let hook = observation.hook().filter(|hook| {
-                    !matched
-                        && (hook.status != Status::Running
-                            || hook.age.is_none_or(|age| age < LEGACY_RUNNING_HOOK_MAX_AGE))
-                });
+                let hook = observation
+                    .hook()
+                    .filter(|hook| !matched && !hook.running_expired());
                 let mode = self.mode_detector.mode_label(clean);
                 match hook {
                     Some(hook) => Detection {

@@ -255,7 +255,10 @@ impl Session {
         };
         while self.lifecycle_rx.try_recv().is_ok() {}
 
-        let base_grace = silent_orphan_grace(self.source_profile.as_deref());
+        let base_grace = silent_orphan_grace(
+            self.source_profile.as_deref(),
+            shared.profile.silent_orphan_grace_floor,
+        );
         let orphan_check_period = silent_orphan_check_interval();
         let mut turn = Turn {
             epoch,
