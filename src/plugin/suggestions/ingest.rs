@@ -859,7 +859,7 @@ mod tests {
         assert!(claim_auto_attempt(&conn, "p", &p.id, "new")
             .unwrap()
             .is_none());
-        let candidates: Vec<_> = auto_candidates(&conn, "p", &p, "assigned")
+        let candidates: Vec<_> = auto_candidates(&conn, "p", &p, "assigned", &|_| false)
             .unwrap()
             .into_iter()
             .map(|item| item.id)
@@ -927,7 +927,7 @@ mod tests {
             .is_none());
 
         publish(&conn, "p", &[renamed("new", &["old"])]);
-        assert!(auto_candidates(&conn, "p", &p, "assigned")
+        assert!(auto_candidates(&conn, "p", &p, "assigned", &|_| false)
             .unwrap()
             .is_empty());
     }

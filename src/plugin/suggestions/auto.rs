@@ -187,6 +187,7 @@ pub fn auto_candidates(
     profile: &str,
     provider: &Provider,
     criterion: &str,
+    is_live: &dyn Fn(&str) -> bool,
 ) -> anyhow::Result<Vec<Suggestion>> {
     let dismissed: HashSet<String> = conn
         .prepare(
@@ -200,7 +201,7 @@ pub fn auto_candidates(
         )?
         .query_map(params![profile, provider.id], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    let linked: HashSet<String> = links(conn, profile, &|_| false)?
+    let linked: HashSet<String> = links(conn, profile, is_live)?
         .into_iter()
         .filter(|link| link.provider_id == provider.id)
         .map(|link| link.item_id)
@@ -324,7 +325,7 @@ mod tests {
     }
 
     fn candidates(conn: &Connection) -> Vec<String> {
-        auto_candidates(conn, "p", &provider(), "assigned")
+        auto_candidates(conn, "p", &provider(), "assigned", &|_| false)
             .unwrap()
             .into_iter()
             .map(|item| item.id)
@@ -447,7 +448,7 @@ mod tests {
         let conn = store();
         let p = provider();
         publish(&conn, "p", &[item("a", "assigned")]);
-        let selected = auto_candidates(&conn, "p", &p, "assigned")
+        let selected = auto_candidates(&conn, "p", &p, "assigned", &|_| false)
             .unwrap()
             .pop()
             .unwrap();
@@ -458,7 +459,7 @@ mod tests {
             .unwrap()
             .is_none());
         publish(&conn, "p", &[item("a", "assigned")]);
-        let selected = auto_candidates(&conn, "p", &p, "assigned")
+        let selected = auto_candidates(&conn, "p", &p, "assigned", &|_| false)
             .unwrap()
             .pop()
             .unwrap();

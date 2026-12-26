@@ -434,11 +434,22 @@ async fn sweep_criterion(
         cap,
         in_flight: in_flight_limit,
     } = start;
+    let live_ids: std::collections::HashSet<String> = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            .filter(|inst| !inst.is_trashed())
+            .map(|inst| inst.id.clone())
+            .collect()
+    };
     let candidates = {
         let (provider_id, criterion) = (provider.id.clone(), criterion.to_string());
         run(host, move |conn, profile| {
             let provider = find_provider(&provider_id)?;
-            suggestions::auto_candidates(conn, profile, &provider, &criterion).ok()
+            suggestions::auto_candidates(conn, profile, &provider, &criterion, &|id| {
+                live_ids.contains(id)
+            })
+            .ok()
         })
         .await
         .flatten()
