@@ -49,17 +49,9 @@ fn declaration_is(
     test: impl FnOnce(Option<SessionSupport>) -> bool,
 ) -> bool {
     let session = resolve_config_or_warn(profile).session;
-    crate::plugin::agent_integration::declared_agent(
-        crate::plugin::registry(),
-        tool,
-        session
-            .custom_agents
-            .iter()
-            .filter(|(_, command)| !command.trim().is_empty())
-            .map(|(name, _)| name.as_str()),
-    )
-    .and_then(|declared| declared.with_definition(|agent| test(agent.session_support)))
-    .unwrap_or(false)
+    crate::session::instance::declaration_in(tool, &session)
+        .and_then(|declared| declared.with_definition(|agent| test(agent.session_support)))
+        .unwrap_or(false)
 }
 
 /// A launch declared to capture through its extension records no store to carry from.
@@ -359,6 +351,9 @@ fn a_sidecar_takeover_of_claude_parks_account_swaps() {
     let mut instance = Instance::new("sidecar", home.to_str().unwrap());
     instance.source_profile = profile.clone();
     instance.agent_session_id = Some("11111111-2222-3333-4444-555555555555".into());
+    instance.tool = "claude".into();
+    let agents = crate::acp::AgentRegistry::with_defaults();
+    assert!(instance.terminal_resumes_acp_transcript(&agents, "claude"));
     for (tool, detect_as, new_tool) in [("claude", "", "b"), ("b", "claude", "claude")] {
         instance.tool = tool.into();
         instance.detect_as = detect_as.into();
@@ -394,6 +389,25 @@ fn a_resume_less_takeover_carries_only_a_structured_row_onto_claude() {
     }
     instance.view = crate::session::View::Structured;
     instance.acp_session_id = Some(sid.into());
+    let swap = classify(&instance, &profile, "claude");
+    assert!(
+        matches!(swap, ToolSwap::KeepConversation(Some(_))),
+        "{swap:?}"
+    );
+    let agents = crate::acp::AgentRegistry::with_defaults();
+    assert!(instance.acp_transcript_cli_resumable(&agents, "claude"));
+    assert!(!instance.terminal_resumes_acp_transcript(&agents, "claude"));
+
+    // An overridden command launches without the declaration, so it resumes.
+    crate::session::config::update_config(|config| {
+        let overrides = &mut config.session.agent_command_override;
+        overrides.insert("claude".into(), "claude".into());
+    })
+    .unwrap();
+    instance.view = crate::session::View::Terminal;
+    instance.tool = "b".into();
+    instance.detect_as = "claude".into();
+    instance.agent_name = None;
     let swap = classify(&instance, &profile, "claude");
     assert!(
         matches!(swap, ToolSwap::KeepConversation(Some(_))),

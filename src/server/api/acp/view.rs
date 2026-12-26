@@ -964,7 +964,8 @@ async fn agent_terminal_plan(
                 | TerminalContextResume::ForkPending
                 | TerminalContextResume::PreviousFailure
         );
-    if !instance.acp_transcript_cli_resumable(&crate::acp::AgentRegistry::with_defaults(), agent) {
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    if !instance.terminal_resumes_acp_transcript(&registry, agent) {
         return Ok(if resumes_earlier {
             TerminalPlan::ResumesEarlier
         } else {

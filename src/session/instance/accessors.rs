@@ -57,6 +57,37 @@ pub(super) fn hook_publisher_allowed(agent: &crate::agents::AgentDef, words: &[S
     })
 }
 
+/// The declaration `tool` launches through: none when its command is overridden.
+pub(crate) fn declaration_in(
+    tool: &str,
+    config: &crate::session::config::SessionConfig,
+) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+    if config
+        .agent_command_override
+        .get(tool)
+        .is_some_and(|command| !command.trim().is_empty())
+    {
+        return None;
+    }
+    claiming_declaration(tool, config)
+}
+
+/// The registry's claim on `tool`, whether or not an override hides it.
+fn claiming_declaration(
+    tool: &str,
+    config: &crate::session::config::SessionConfig,
+) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+    crate::plugin::agent_integration::declared_agent(
+        crate::plugin::registry(),
+        tool,
+        config
+            .custom_agents
+            .iter()
+            .filter(|(_, command)| !command.trim().is_empty())
+            .map(|(name, _)| name.as_str()),
+    )
+}
+
 impl Instance {
     pub fn new(title: &str, project_path: &str) -> Self {
         Self {
@@ -299,7 +330,7 @@ impl Instance {
         self.declared_agent().or_else(|| {
             let native = self.directly_launched_native_agent()?;
             let config = self.declaration_config()?;
-            self.claiming_declaration(&config.session)
+            claiming_declaration(&self.tool, &config.session)
                 .filter(|agent| agent.contribution().command.as_deref() == Some(native.binary))
         })
     }
@@ -483,6 +514,19 @@ impl Instance {
             || agent.contribution().command.as_deref() == Some(self.command.as_str())
     }
 
+    /// Whether a Terminal launch of this row resumes what `acp_agent` recorded.
+    pub fn terminal_resumes_acp_transcript(
+        &self,
+        registry: &crate::acp::AgentRegistry,
+        acp_agent: &str,
+    ) -> bool {
+        self.acp_transcript_cli_resumable(registry, acp_agent)
+            // A declaration with no `resume` cannot reopen it.
+            && self.declared_agent().and_then(|declared| {
+                declared.with_definition(|agent| agent.session_support.is_none())
+            }) != Some(true)
+    }
+
     fn tool_declaration_in(
         &self,
         config: &crate::session::config::SessionConfig,
@@ -490,30 +534,7 @@ impl Instance {
         if !self.may_be_declared() {
             return None;
         }
-        if config
-            .agent_command_override
-            .get(&self.tool)
-            .is_some_and(|command| !command.trim().is_empty())
-        {
-            return None;
-        }
-        self.claiming_declaration(config)
-    }
-
-    /// The registry's claim on this tool, whether or not an override hides it.
-    fn claiming_declaration(
-        &self,
-        config: &crate::session::config::SessionConfig,
-    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
-        crate::plugin::agent_integration::declared_agent(
-            crate::plugin::registry(),
-            &self.tool,
-            config
-                .custom_agents
-                .iter()
-                .filter(|(_, command)| !command.trim().is_empty())
-                .map(|(name, _)| name.as_str()),
-        )
+        declaration_in(&self.tool, config)
     }
 
     /// The owner recorded by a bundled or host Terminal takeover.
