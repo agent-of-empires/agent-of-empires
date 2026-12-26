@@ -11038,8 +11038,12 @@ async fn create_persists_initial_prompt_as_pending_turn() {
     assert_ne!(instances[0].source_profile, "default");
     assert_eq!(origin.profile.as_deref(), Some("default"));
     let host = state.plugin_host.clone().unwrap();
+    let live_ids: std::collections::HashSet<String> =
+        instances.iter().map(|i| i.id.clone()).collect();
     let links = host
-        .with_suggestions_db(crate::plugin::suggestions::links)
+        .with_suggestions_db(|conn, profile| {
+            crate::plugin::suggestions::links(conn, profile, &|id| live_ids.contains(id))
+        })
         .unwrap();
     let started = crate::plugin::suggestions::started_sessions(&links, instances.iter());
     assert_eq!(

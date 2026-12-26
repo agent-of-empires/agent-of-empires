@@ -3890,7 +3890,7 @@ mod tests {
         let mut request = tokio::spawn(crate::server::api::stop_acp_worker(
             State(state.clone()),
             Path(a.id.clone()),
-            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+            Ok(Json(StopAcpWorkerBody::stop(0))),
         ));
         tokio::select! {
             result = &mut request => {
@@ -3965,7 +3965,7 @@ mod tests {
             crate::server::api::stop_acp_worker(
                 State(state.clone()),
                 Path(a.id.clone()),
-                Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+                Ok(Json(StopAcpWorkerBody::stop(0))),
             ),
         )
         .await?;

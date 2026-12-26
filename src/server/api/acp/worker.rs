@@ -1165,6 +1165,7 @@ async fn stop_acp_worker_inner(
     let selected = StructuredStopTarget::Worker {
         runner,
         term_grace: Duration::from_secs(body.timeout_secs),
+        worker_only: body.worker_only,
         storage: bound.storage,
         profile_retention,
     };
@@ -1947,7 +1948,7 @@ mod tests {
             stop_acp_worker(
                 State(state.clone()),
                 Path(id.into()),
-                Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+                Ok(Json(StopAcpWorkerBody::stop(0))),
             )
         };
         let absent = request("exact").await;
@@ -2008,6 +2009,7 @@ mod tests {
         let selected = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&original),
             term_grace: std::time::Duration::ZERO,
+            worker_only: false,
             storage: bound.storage,
             profile_retention,
         };
@@ -2039,7 +2041,7 @@ mod tests {
         let refused = stop_acp_worker(
             State(state.clone()),
             Path(row.id.clone()),
-            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+            Ok(Json(StopAcpWorkerBody::stop(0))),
         )
         .await;
         assert_eq!(
@@ -2052,7 +2054,7 @@ mod tests {
         let refused = stop_acp_worker(
             State(state),
             Path(row.id.clone()),
-            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+            Ok(Json(StopAcpWorkerBody::stop(0))),
         )
         .await;
         assert_eq!(refused.headers()["AoE-Error-Code"], "stale_target");

@@ -438,7 +438,8 @@ async fn run(
         Some(Commands::Setup(args)) => return exit_zero(cli::setup::run(args).await),
         Some(Commands::Acp {
             command:
-                command @ (cli::acp::AcpCommands::Restart { .. }
+                command @ (cli::acp::AcpCommands::Kill { .. }
+                | cli::acp::AcpCommands::Restart { .. }
                 | cli::acp::AcpCommands::Stop { all: false, .. }),
         }) => return exit_zero(cli::acp::run(command).await),
         Some(Commands::Session {

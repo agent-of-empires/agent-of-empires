@@ -151,7 +151,7 @@ fn needs_nothing(
     id: &str,
     profile: &str,
 ) -> Result<String, String> {
-    let prefill = match prefill_for(host, provider, id) {
+    let prefill = match prefill_for(host, provider, id, None) {
         Ok(Some(Ok(prefill))) => prefill,
         Ok(Some(Err(PrepareRefusal::Stale))) | Ok(None) => {
             return Err("it is no longer open".into())
@@ -434,11 +434,22 @@ async fn sweep_criterion(
         cap,
         in_flight: in_flight_limit,
     } = start;
+    let live_ids: std::collections::HashSet<String> = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            .filter(|inst| !inst.is_trashed())
+            .map(|inst| inst.id.clone())
+            .collect()
+    };
     let candidates = {
         let (provider_id, criterion) = (provider.id.clone(), criterion.to_string());
         run(host, move |conn, profile| {
             let provider = find_provider(&provider_id)?;
-            suggestions::auto_candidates(conn, profile, &provider, &criterion).ok()
+            suggestions::auto_candidates(conn, profile, &provider, &criterion, &|id| {
+                live_ids.contains(id)
+            })
+            .ok()
         })
         .await
         .flatten()
@@ -541,15 +552,27 @@ async fn sweep_criterion(
             continue;
         }
         // Recorded before the create: a crash or a failed create must not start it twice.
-        let (provider_id, id) = (provider.id.clone(), item.id.clone());
-        let claimed = run(host, move |conn, profile| {
-            suggestions::claim_auto(conn, profile, &provider_id, &id).unwrap_or(false)
+        // The claim rechecks the exact occurrence the sweep selected, so a
+        // publish between admission and claim cannot spend it on another item.
+        let occurrence = suggestions::trigger_hash(&item);
+        let selected = item.clone();
+        let claim_provider = provider.clone();
+        let claim_criterion = criterion.to_string();
+        let attempt = run(host, move |conn, profile| {
+            suggestions::claim_auto_occurrence(
+                conn,
+                profile,
+                &claim_provider,
+                &claim_criterion,
+                &selected,
+            )
+            .unwrap_or(None)
         })
         .await
-        .unwrap_or(false);
-        if !claimed {
+        .flatten();
+        let Some(attempt) = attempt else {
             continue;
-        }
+        };
         *remaining -= 1;
         // The admitted path travels with the start, so a relink between the two
         // reads is refused rather than charged to the wrong Project.
@@ -558,6 +581,8 @@ async fn sweep_criterion(
             .map(|project_path| suggestions::AutoOrigin {
                 criterion: criterion.to_string(),
                 project_path: project_path.clone(),
+                attempt: Some(attempt),
+                occurrence: Some(occurrence),
             });
         let response = super::start_suggestion_with(
             state,
@@ -593,7 +618,16 @@ async fn sweep_criterion(
         }
         let (code, reason) = failure(response).await;
         // Started by hand between the check and the create.
-        if matches!(code.as_str(), "already_started" | "stale_suggestion") {
+        if code == "already_started" {
+            continue;
+        }
+        // A rename can move the attempt while the start still asks for the old id.
+        if code == "stale_suggestion" {
+            let provider_id = provider.id.clone();
+            run(host, move |conn, profile| {
+                suggestions::release_auto_attempt(conn, profile, &provider_id, attempt)
+            })
+            .await;
             continue;
         }
         // The item or its preset started needing the user between admission and
@@ -603,9 +637,9 @@ async fn sweep_criterion(
         if code == "eligibility_changed" {
             let note = format!("{SKIPPED}{reason}");
             skips.push((item.id.clone(), note.clone()));
-            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            let provider_id = provider.id.clone();
             run(host, move |conn, profile| {
-                suggestions::fail_auto(conn, profile, &provider_id, &id, &note)
+                suggestions::fail_auto_attempt(conn, profile, &provider_id, attempt, &note)
             })
             .await;
             continue;
@@ -618,9 +652,9 @@ async fn sweep_criterion(
                 item.id.clone(),
                 format!("{SKIPPED}its Project changed; the next refresh tries it again"),
             ));
-            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            let provider_id = provider.id.clone();
             run(host, move |conn, profile| {
-                suggestions::release_auto(conn, profile, &provider_id, &id)
+                suggestions::release_auto_attempt(conn, profile, &provider_id, attempt)
             })
             .await;
             continue;
@@ -629,10 +663,10 @@ async fn sweep_criterion(
             target: "plugin.suggestions",
             provider = %provider.id, item = %item.id, %reason, "auto start failed"
         );
-        let (provider_id, id) = (provider.id.clone(), item.id.clone());
+        let provider_id = provider.id.clone();
         let note = format!("Auto start failed: {reason}. Start it by hand.");
         run(host, move |conn, profile| {
-            suggestions::fail_auto(conn, profile, &provider_id, &id, &note)
+            suggestions::fail_auto_attempt(conn, profile, &provider_id, attempt, &note)
         })
         .await;
     }
