@@ -8,12 +8,14 @@ vi.mock("../../hooks/useWebSettings", () => ({
   useWebSettings: () => ({ settings: { mobileFontSize: 14, desktopFontSize: 14 }, update: vi.fn() }),
 }));
 
-stubElementSize({ clientWidth: () => 240, clientHeight: () => 600 });
+let width = 240;
+stubElementSize({ clientWidth: () => width, clientHeight: () => 600 });
 const observers = installResizeObserver();
 
 beforeEach(() => {
   vi.useFakeTimers();
   observers.clear();
+  width = 240;
 });
 afterEach(() => vi.useRealTimers());
 
@@ -54,4 +56,15 @@ it("links a URL Claude Code broke in its prompt, the cursor's row included", () 
     ["cccc/dddd/eeee/ffff/gggg", href],
     ["end", href],
   ]);
+});
+
+it("keeps the target of a URL while a narrower screen still shows the wider frame's rows", () => {
+  const lines = ["see https://example.com/abcd", "  run the tests next", "$ "];
+  width = 480;
+  const view = renderLiveTerminal({ frame: linesFrame(lines, { rows: 3 }) });
+  observers.settle();
+  width = 240;
+  observers.settle();
+  const anchors = [...view.container.querySelectorAll("a")];
+  expect(anchors.map((a) => a.getAttribute("href"))).toEqual(["https://example.com/abcd"]);
 });
