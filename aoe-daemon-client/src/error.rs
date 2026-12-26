@@ -193,6 +193,12 @@ pub enum ApiErrorCode {
     /// The connection was replaced or forgotten while a new one was being tested.
     SpeechChanged,
     SpeechBusy,
+    /// Adding a device needs a passphrase, so each one has its own sign-in.
+    DeviceCodeNeedsPassphrase,
+    /// No address another device can open.
+    DeviceCodeUnreachable,
+    /// The code is wrong, used, closed or too old; which one is not said.
+    DeviceCodeEnded,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -339,6 +345,9 @@ impl ApiErrorCode {
             Self::SpeechFailed => "speech_failed",
             Self::SpeechChanged => "speech_changed",
             Self::SpeechBusy => "speech_busy",
+            Self::DeviceCodeNeedsPassphrase => "device_code_needs_passphrase",
+            Self::DeviceCodeUnreachable => "device_code_unreachable",
+            Self::DeviceCodeEnded => "device_code_ended",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -404,6 +413,8 @@ impl ApiErrorCode {
             | Self::ReportChanged
             | Self::DaemonRestartUnavailable
             | Self::SpeechNotConfigured
+            | Self::DeviceCodeNeedsPassphrase
+            | Self::DeviceCodeUnreachable
             | Self::SpeechChanged
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
@@ -454,6 +465,7 @@ impl ApiErrorCode {
             | Self::ProfileNotFound
             | Self::McpServerNotFound
             | Self::McpLoginNotFound
+            | Self::DeviceCodeEnded
             | Self::PluginTerminalNotFound => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
             Self::McpLoginRateLimited | Self::SpeechBusy | Self::CleanupPlanCapacity => {
@@ -658,6 +670,9 @@ impl ApiErrorCode {
             b"speech_failed" => Self::SpeechFailed,
             b"speech_changed" => Self::SpeechChanged,
             b"speech_busy" => Self::SpeechBusy,
+            b"device_code_needs_passphrase" => Self::DeviceCodeNeedsPassphrase,
+            b"device_code_unreachable" => Self::DeviceCodeUnreachable,
+            b"device_code_ended" => Self::DeviceCodeEnded,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -1194,6 +1209,9 @@ mod tests {
             SpeechFailed,
             SpeechChanged,
             SpeechBusy,
+            DeviceCodeNeedsPassphrase,
+            DeviceCodeUnreachable,
+            DeviceCodeEnded,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

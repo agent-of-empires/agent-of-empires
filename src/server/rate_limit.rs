@@ -26,6 +26,8 @@ pub enum AuthBudget {
     Passphrase,
     /// Rejected passkey credential.
     Passkey,
+    /// Rejected one-time code for a new device.
+    DeviceCode,
 }
 
 struct FailureRecord {

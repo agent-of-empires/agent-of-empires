@@ -16,6 +16,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
+use super::device_code::DeviceCodes;
 use super::secure_store::{check_path_security, write_private};
 use super::AppState;
 pub(crate) use crate::util::binding_secret::decode_binding_secret;
@@ -88,6 +89,7 @@ pub struct LoginManager {
     sessions: RwLock<HashMap<String, LoginSession>>,
     /// Keyed by the SHA-256 of the ticket value; never persisted.
     page_tickets: RwLock<HashMap<[u8; 32], PageTicket>>,
+    pub(super) device_codes: DeviceCodes,
     /// Path to the on-disk session store, when persistence is enabled and an app dir is
     /// available.
     sessions_path: Option<PathBuf>,
@@ -119,6 +121,7 @@ impl LoginManager {
             passphrase_hash: passphrase.map(hash_passphrase),
             sessions: RwLock::new(HashMap::new()),
             page_tickets: RwLock::new(HashMap::new()),
+            device_codes: DeviceCodes::default(),
             sessions_path: None,
         }
     }
@@ -151,6 +154,7 @@ impl LoginManager {
             passphrase_hash,
             sessions: RwLock::new(sessions),
             page_tickets: RwLock::new(HashMap::new()),
+            device_codes: DeviceCodes::default(),
             sessions_path: Some(sessions_path),
         }
     }
@@ -430,6 +434,7 @@ impl LoginManager {
 
     /// Invalidate a session (logout).
     pub async fn invalidate_session(&self, session_id: &str) {
+        self.device_codes.close_for_session(session_id);
         let removed = self.sessions.write().await.remove(session_id).is_some();
         if removed {
             self.persist().await;
@@ -438,6 +443,7 @@ impl LoginManager {
 
     /// Revoke a single session by id from the connected-devices view.
     pub async fn revoke_session(&self, session_id: &str) -> bool {
+        self.device_codes.close_for_session(session_id);
         let removed = self.sessions.write().await.remove(session_id).is_some();
         if removed {
             self.persist().await;
@@ -447,6 +453,7 @@ impl LoginManager {
 
     /// Sign out every device.
     pub async fn logout_all(&self) -> usize {
+        self.device_codes.close_all();
         let count = {
             let mut sessions = self.sessions.write().await;
             let n = sessions.len();
@@ -776,7 +783,7 @@ pub struct LoginRequest {
 }
 
 /// Create a device-bound login session and build the success response (cookie and
-/// new-login push). Shared by passphrase and passkey login.
+/// new-login push). Shared by every way to sign in.
 pub(super) async fn issue_session(
     state: &Arc<AppState>,
     binding_bytes: &[u8],
