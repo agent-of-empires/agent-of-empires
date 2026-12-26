@@ -99,7 +99,7 @@ afterEach(() => {
 });
 
 describe("LiveTerminalView Restart with the real hook", () => {
-  it("keeps the close handler but drops clipboard messages while showing Error", async () => {
+  it("keeps the close handler but revokes the outgoing socket's clipboard access on Error", async () => {
     const writeText = vi.fn();
     Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
@@ -112,14 +112,18 @@ describe("LiveTerminalView Restart with the real hook", () => {
     old.deliver({ type: "clipboard", text: "visible" });
     view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
     old.deliver({ type: "clipboard", text: "hidden" });
+    view.rerender(<TerminalView session={{ ...session, status: "Starting" }} readOnly={false} />);
+    old.deliver({ type: "clipboard", text: "late" });
     expect(writeText.mock.calls).toEqual([["visible"]]);
     old.disconnect(4001);
-    view.rerender(<TerminalView session={{ ...session, status: "Starting" }} readOnly={false} />);
     expect(screen.getByText("Agent exited")).toBeTruthy();
     expect(FakeWS.sockets).toHaveLength(1);
     view.rerender(<TerminalView session={{ ...session, lifecycle_generation: 5 }} readOnly={false} />);
     expect(FakeWS.sockets).toHaveLength(2);
     FakeWS.sockets[1]!.open();
+    FakeWS.sockets[1]!.deliver({ type: "size_owner", is_owner: true });
+    FakeWS.sockets[1]!.deliver({ type: "clipboard", text: "fresh" });
+    expect(writeText.mock.calls).toEqual([["visible"], ["fresh"]]);
     FakeWS.sockets[1]!.deliver(frame("replacement agent"));
     expect(await screen.findByText("replacement agent")).toBeTruthy();
     expect(ensureSession).toHaveBeenCalledTimes(1);
@@ -181,9 +185,10 @@ describe("read-only live consumers with the real socket and terminal", () => {
     { initial: running, close: "before launch" },
     { initial: starting, close: "during launch" },
     { initial: running, close: "after launch" },
+    { initial: running, close: "after launch", capture: true },
     { initial: running, close: "after launch", retry: "before launch" },
     { initial: running, close: "after launch", retry: "after launch" },
-  ])("reconnects once ($close, retry $retry)", async ({ initial, close, retry }) => {
+  ])("reconnects once ($close, retry $retry, capture $capture)", async ({ initial, close, retry, capture }) => {
     const view = render(<TerminalView session={initial} readOnly />);
     const old = FakeWS.sockets[0]!;
     old.open();
@@ -196,18 +201,26 @@ describe("read-only live consumers with the real socket and terminal", () => {
       if (retry === "before launch") FakeWS.sockets[1]!.open();
     }
     const before = FakeWS.sockets.length;
-    view.rerender(<TerminalView session={replacement} readOnly />);
+    const launched = capture ? { ...replacement, lifecycle_generation: 6 } : replacement;
+    const reserved = { op: "capture" as const, generation: 6, at: "2026-01-01T00:01:01Z" };
+    view.rerender(
+      <TerminalView session={capture ? { ...launched, lifecycle_reservation: reserved } : launched} readOnly />,
+    );
     if (close === "after launch") {
       expect(FakeWS.sockets).toHaveLength(before);
       if (retry === "after launch") FakeWS.sockets[1]!.open();
       FakeWS.sockets.at(-1)!.disconnect(4001);
+    }
+    if (capture) {
+      expect(FakeWS.sockets).toHaveLength(before);
+      view.rerender(<TerminalView session={launched} readOnly />);
     }
     expect(FakeWS.sockets).toHaveLength(before + 1);
     const fresh = FakeWS.sockets.at(-1)!;
     fresh.open();
     expect(mutationControls(fresh)).toEqual([]);
     fresh.disconnect(4001);
-    view.rerender(<TerminalView session={{ ...replacement }} readOnly />);
+    view.rerender(<TerminalView session={{ ...launched }} readOnly />);
     expect(FakeWS.sockets).toHaveLength(before + 1);
     expect(ensureSession).not.toHaveBeenCalled();
   });
@@ -433,21 +446,48 @@ describe("read-only live consumers with the real socket and terminal", () => {
     },
   );
 
-  // A status change isn't a revocation. Read-only, a Session held in Error, and another Session or surface (callers
-  // key the view by both, so it unmounts) are.
-  type Change = (view: ReturnType<typeof render>, session: SessionResponse) => void;
+  type Change = (view: ReturnType<typeof render>, session: SessionResponse) => void | Promise<void>;
   const to =
     (over: Partial<SessionResponse>, readOnly = false): Change =>
     (view, session) =>
       view.rerender(<TerminalView session={{ ...session, ...over }} readOnly={readOnly} />);
-  it.each<[string, Change, boolean]>([
+  const restart = { lifecycle_generation: 1, agent_launch_at: "2026-01-01T00:01:00Z" };
+  const originalLaunch = "2026-01-01T00:00:00Z";
+  const retrySocket = async () => {
+    FakeWS.sockets[0]!.disconnect(1013);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
+    FakeWS.sockets[1]!.open();
+    FakeWS.sockets[1]!.deliver({ type: "size_owner", is_owner: true });
+  };
+  const transport = (agent_launch_at: string) =>
+    FakeWS.sockets.at(-1)!.deliver({ type: "transport", grid: false, agent_launch_at });
+  it.each<[string, Change, boolean, Change?]>([
     ["Running to Waiting", to({ status: "Waiting" }), true],
     ["Running to Idle", to({ status: "Idle" }), true],
     ["read-only", to({}, true), false],
     ["held in Error", to({ status: "Error" }), false],
-    ["agent restart", to({ lifecycle_generation: 1, agent_launch_at: "2026-01-01T00:01:00Z" }), false],
+    ["agent restart", to(restart), false],
+    ["socket retry before the list catches up", retrySocket, false],
+    [
+      "list catching up to the attached agent",
+      to(restart),
+      true,
+      async () => {
+        await retrySocket();
+        transport(restart.agent_launch_at);
+      },
+    ],
+    [
+      "transport catching up after ownership",
+      () => transport(restart.agent_launch_at),
+      true,
+      async (view, session) => {
+        to(restart)(view, session);
+        await retrySocket();
+      },
+    ],
     ["unmount", (view) => view.unmount(), false],
-  ])("an image read in progress across %s", async (_name, change, uploads) => {
+  ])("an image read in progress across %s", async (_name, change, uploads, prepare) => {
     let finishDecode!: () => void;
     let decoded!: () => void;
     const decodingStarted = new Promise<void>((resolve) => {
@@ -468,26 +508,27 @@ describe("read-only live consumers with the real socket and terminal", () => {
       .fn<typeof fetch>()
       .mockResolvedValue(new Response(JSON.stringify({ path: "/wt/kept.png" }), { status: 200 }));
     vi.stubGlobal("fetch", fetchSpy);
-    const session = makeSession({ id: "status-image", status: "Running" });
+    const session = makeSession({ id: "status-image", status: "Running", agent_launch_at: originalLaunch });
     const view = render(<TerminalView session={session} readOnly={false} />);
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
-    const socket = FakeWS.sockets[0]!;
-    socket.open();
-    socket.deliver({ type: "size_owner", is_owner: true });
+    FakeWS.sockets[0]!.open();
+    transport(originalLaunch);
+    FakeWS.sockets[0]!.deliver({ type: "size_owner", is_owner: true });
+    await prepare?.(view, session);
     const file = new File(["hi"], "img.png", { type: "image/png" });
     fireEvent.paste(screen.getByLabelText("Live terminal input"), {
       clipboardData: { getData: () => "caption", items: [{ kind: "file", type: file.type, getAsFile: () => file }] },
     });
     await decodingStarted;
     const pendingUpload = pasteImage.mock.results.at(-1)!.value as Promise<string | null>;
-    change(view, session);
+    await change(view, session);
     await act(async () => {
       finishDecode();
       await pendingUpload;
     });
     expect(await pendingUpload).toBe(uploads ? "/wt/kept.png" : null);
     expect(fetchSpy).toHaveBeenCalledTimes(uploads ? 1 : 0);
-    expect(socket.controls().filter(({ type }) => type === "paste")).toEqual(
+    expect(FakeWS.sockets.flatMap((socket) => socket.controls()).filter(({ type }) => type === "paste")).toEqual(
       uploads ? [{ type: "paste", text: " caption /wt/kept.png ", submit: false }] : [],
     );
   });

@@ -52,7 +52,7 @@
 //!     another `claim`.
 //!   `{"type":"transport","grid":bool,"reason"?:"pipe_owned","agent_launch_at"?:string}`
 //!     accompanies the first frame and each transport change. `agent_launch_at`
-//!     matches the session list's launch time at socket admission, when known.
+//!     matches the session list's launch time at pane binding, when known.
 //!     `grid: false` means capture fallback. `pipe_owned` means another process
 //!     owns `pipe-pane`. On taking the size lock the daemon retries the grid
 //!     for a few seconds and announces success on this socket. Losing the lock
@@ -708,15 +708,15 @@ fn clipboard_json(text: &str) -> String {
 /// reasons no user can see (an old tmux, a pane that would not seed, a split
 /// window), and the fallback tears where the grid does not, so a viewer
 /// debugging "it still tears" needs to know which one it has.
-fn transport_json(grid: bool, reason: Option<LiveTransportReason>, kind: LiveKind) -> String {
-    let agent_launch_at = match kind {
-        LiveKind::Agent { launch_at, .. } => launch_at.map(|time| time.to_rfc3339()),
-        LiveKind::Shell => None,
-    };
+fn transport_json(
+    grid: bool,
+    reason: Option<LiveTransportReason>,
+    launch_at: Option<crate::time::Timestamp>,
+) -> String {
     live_json(&LiveServerMessage::Transport {
         grid,
         reason,
-        agent_launch_at,
+        agent_launch_at: launch_at.map(|time| time.to_rfc3339()),
     })
 }
 
@@ -851,12 +851,8 @@ pub async fn live_terminal_ws(
             .on_upgrade(move |socket| async move {
                 let read_only =
                     daemon_read_only || (instance.is_archived() && !instance.is_trashed());
-                let wake = (!read_only).then_some((state, id));
                 let kind = LiveKind::Agent {
                     stopped: instance.status == crate::session::Status::Stopped,
-                    launch_at: instance
-                        .capture_started_at
-                        .map(crate::time::Timestamp::from),
                 };
                 let _ = work
                     .run(
@@ -866,7 +862,7 @@ pub async fn live_terminal_ws(
                             tmux_name,
                             LiveInput {
                                 read_only,
-                                wake,
+                                session: Some((state, id)),
                                 selected: (!read_only).then_some(InputSelection::Agent(instance)),
                                 kind,
                             },
@@ -1024,7 +1020,6 @@ async fn live_shell_ws(
     };
     let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
-    let wake = Some((state.clone(), id.clone()));
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| async move {
             let _ = work
@@ -1035,7 +1030,7 @@ async fn live_shell_ws(
                         tmux_name,
                         LiveInput {
                             read_only,
-                            wake,
+                            session: Some((state, id)),
                             selected,
                             kind: LiveKind::Shell,
                         },
@@ -1053,19 +1048,55 @@ async fn live_shell_ws(
 /// so accepted input clears that row's Ignore marker.
 struct LiveInput {
     read_only: bool,
-    wake: Option<(Arc<AppState>, String)>,
+    session: Option<(Arc<AppState>, String)>,
     selected: Option<InputSelection>,
     kind: LiveKind,
+}
+
+impl LiveInput {
+    async fn agent_launch_at(&self) -> anyhow::Result<Option<crate::time::Timestamp>> {
+        let (LiveKind::Agent { .. }, Some((state, id))) = (self.kind, &self.session) else {
+            return Ok(None);
+        };
+        let rows = state.instances.read().await;
+        let row = rows
+            .iter()
+            .find(|row| row.id == *id)
+            .ok_or(crate::session::SessionGone)?;
+        anyhow::ensure!(
+            row.status != crate::session::Status::Starting
+                || !row.lifecycle_reservation_is_owned(
+                    crate::session::LifecycleOperation::Launch,
+                    row.lifecycle_generation
+                ),
+            crate::session::LifecycleReservationError::Superseded
+        );
+        Ok(row.capture_started_at.map(crate::time::Timestamp::from))
+    }
+
+    async fn bind(
+        &mut self,
+        name: &str,
+    ) -> anyhow::Result<(Option<Arc<LiveInputRoute>>, Option<crate::time::Timestamp>)> {
+        let launch_at = self.agent_launch_at().await?;
+        let Some(selected) = self.selected.take() else {
+            return Ok((None, launch_at));
+        };
+        let name = name.to_owned();
+        let route = tokio::task::spawn_blocking(move || selected.bind(&name)).await??;
+        anyhow::ensure!(
+            self.agent_launch_at().await? == launch_at,
+            crate::tmux::InputTargetChanged
+        );
+        Ok((Some(Arc::new(route)), launch_at))
+    }
 }
 
 /// What a socket's pane belongs to, which decides how losing it is told to the browser.
 #[derive(Clone, Copy)]
 enum LiveKind {
     /// A Session's agent pane. A rename or a restart replaces it, which a redial finds.
-    Agent {
-        stopped: bool,
-        launch_at: Option<crate::time::Timestamp>,
-    },
+    Agent { stopped: bool },
     /// A paired shell. A Session rename leaves it alone, so a lost pane is a killed one.
     Shell,
 }
@@ -1244,19 +1275,15 @@ impl Drop for CaptureCycleWitness {
 async fn handle_live_ws_inner(
     mut socket: WebSocket,
     tmux_name: String,
-    input: LiveInput,
+    mut input: LiveInput,
     shutdown: tokio_util::sync::CancellationToken,
     transport: LiveTransport,
     enter_delay_ms: u64,
     #[cfg(test)] test_hooks: TestHooks,
 ) {
-    let LiveInput {
-        read_only,
-        wake,
-        selected,
-        kind,
-    } = input;
-    if matches!(kind, LiveKind::Agent { stopped: true, .. }) {
+    let kind = input.kind;
+    let read_only = input.read_only;
+    if matches!(kind, LiveKind::Agent { stopped: true }) {
         let name = tmux_name.clone();
         let absent =
             tokio::task::spawn_blocking(move || crate::tmux::session_confirmed_absent_live(&name))
@@ -1282,20 +1309,15 @@ async fn handle_live_ws_inner(
         }
     }
 
-    let route = if let Some(selected) = selected {
-        let name = tmux_name.clone();
-        match tokio::task::spawn_blocking(move || selected.bind(&name)).await {
-            Ok(Ok(route)) => Some(Arc::new(route)),
-            _ => {
-                close_early(&mut socket, CLOSE_CODE_TRY_AGAIN_LATER, "input_unavailable").await;
-                return;
-            }
-        }
-    } else {
-        None
+    let Ok((route, launch_at)) = input.bind(&tmux_name).await else {
+        close_early(&mut socket, CLOSE_CODE_TRY_AGAIN_LATER, "input_unavailable").await;
+        return;
     };
 
-    let wake = wake.map(|wake| InputWake::spawn(wake, route.clone(), tmux_name.clone()));
+    let wake = input
+        .session
+        .filter(|_| !read_only)
+        .map(|session| InputWake::spawn(session, route.clone(), tmux_name.clone()));
     let settings = Arc::new(LiveSettings::new());
     // Identifies this connection in the cross-process size-owner lock (shared
     // with the web PTY attach and the native TUI via tmux user options).
@@ -2205,7 +2227,7 @@ async fn handle_live_ws_inner(
                         last_sent = None;
                         if capture_tx
                             .send(Message::Text(
-                                transport_json(announce.0, announce.1, capture_kind).into(),
+                                transport_json(announce.0, announce.1, launch_at).into(),
                             ))
                             .await
                             .is_err()
@@ -3652,10 +3674,7 @@ mod tests {
             let target = crate::tmux::test_helpers::only_pane_id(&before);
             crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
             let kind = if agent {
-                LiveKind::Agent {
-                    stopped: false,
-                    launch_at: None,
-                }
+                LiveKind::Agent { stopped: false }
             } else {
                 LiveKind::Shell
             };
@@ -3731,10 +3750,7 @@ mod tests {
             (true, CLOSE_CODE_PTY_DEAD),
             (false, CLOSE_CODE_TRY_AGAIN_LATER),
         ] {
-            let kind = LiveKind::Agent {
-                stopped,
-                launch_at: None,
-            };
+            let kind = LiveKind::Agent { stopped };
             let name = crate::tmux::Session::generate_name("fedcba9876543210", "never_started");
             assert!(matches!(window_pane_lookup(&name), PaneLookup::Gone));
             assert!(crate::tmux::session_confirmed_absent_live(&name));
@@ -3820,7 +3836,7 @@ mod tests {
                                 name,
                                 LiveInput {
                                     read_only: true,
-                                    wake: None,
+                                    session: None,
                                     selected: None,
                                     kind: LiveKind::Shell,
                                 },
@@ -4019,7 +4035,7 @@ mod tests {
                             name,
                             LiveInput {
                                 read_only,
-                                wake: None,
+                                session: None,
                                 selected,
                                 kind,
                             },
@@ -4278,6 +4294,54 @@ mod tests {
                 .await;
             },
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn agent_transport_identifies_the_launch_that_became_ready() -> anyhow::Result<()> {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("restart", "/tmp");
+        row.source_profile = "default".into();
+        row.status = crate::session::Status::Running;
+        row.capture_started_at = Some(std::time::UNIX_EPOCH);
+        let id = row.id.clone();
+        let name = crate::tmux::Session::generate_name(&id, &row.title);
+        let guard = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let router = axum::Router::new()
+            .route("/{id}", axum::routing::get(live_terminal_ws))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{address}/{id}")).await?;
+        let launched = std::time::SystemTime::now();
+        state.instances.write().await[0].capture_started_at = Some(launched);
+        crate::tmux::Session::from_name(guard.name()).create(
+            "/tmp",
+            Some("exec cat"),
+            "default",
+        )?;
+        let transport = until(
+            &mut client,
+            crate::tmux::TMUX_COMMAND_TIMEOUT * 3,
+            "transport",
+            |value| value["type"] == "transport",
+        )
+        .await;
+        assert_eq!(
+            transport["agent_launch_at"],
+            crate::time::Timestamp::from(launched).to_rfc3339()
+        );
+        state.shutdown.cancel();
+        server.abort();
+        Ok(())
     }
 
     #[cfg(unix)]

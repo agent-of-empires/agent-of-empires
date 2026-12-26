@@ -92,10 +92,10 @@ function restartGeneration(
   attached?: string,
 ) {
   const { status, lifecycle_generation: generation, lifecycle_reservation: reservation } = session;
-  if (reservation && reservation.op !== "launch") return null;
+  if (reservation && reservation.op !== "launch" && reservation.op !== "capture") return null;
   if (status === "Error") return generation + 1;
   if (status === "Starting") {
-    if (reservation) return generation;
+    if (reservation?.op === "launch") return generation;
     return pending ?? previous.lifecycle_generation + 1;
   }
   if (session.agent_launch_at) {
@@ -103,6 +103,7 @@ function restartGeneration(
     const advanced = generation > previous.lifecycle_generation || previous.lifecycle_reservation?.op === "launch";
     if (advanced && session.agent_launch_at !== previous.agent_launch_at) return generation;
   }
+  if (reservation?.op === "capture" && pending !== null && pending > previous.lifecycle_generation) return null;
   return pending;
 }
 
@@ -194,7 +195,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     readOnly || ensureState === "ready" ? session.id : null,
     readOnly,
     wsPath,
-    errorHeld ? undefined : receiveAgentClipboard,
+    receiveAgentClipboard,
     clearPipeNoticeDismissal,
     (reason) => {
       if (reason === "unconfirmed") holdNotice("Terminal input was not confirmed.", true);
@@ -265,17 +266,19 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     return highlightsFreeTextOption(rows.slice(top).map(stripAnsi), freeText, wrapped);
   }, [freeText, frame]);
   // A new policy object revokes write admission, so only these fences replace it.
-  const launch = surface === "agent" ? session.agent_launch_at : undefined;
-  const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex, launch });
+  const { connectionId } = live.state;
+  const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex, connectionId });
   useLayoutEffect(() => {
-    policyRef.current = { readOnly, errorHeld, sessionId: session.id, surface, terminalIndex, launch };
+    policyRef.current = { readOnly, errorHeld, sessionId: session.id, surface, terminalIndex, connectionId };
     if (readOnly) inputRef.current?.blur();
-  }, [readOnly, errorHeld, session.id, surface, terminalIndex, launch]);
+  }, [readOnly, errorHeld, session.id, surface, terminalIndex, connectionId]);
   const awaitingStart = ensureAfterStart && session.status === "Starting";
-  const startRef = useRef({ status: session.status, awaitingStart });
+  const listedLaunch = surface === "agent" ? session.agent_launch_at : undefined;
+  const attachedLaunch = live.state.transport ? live.state.agentLaunchAt : undefined;
+  const startRef = useRef({ status: session.status, awaitingStart, listedLaunch, attachedLaunch });
   useLayoutEffect(() => {
-    startRef.current = { status: session.status, awaitingStart };
-  }, [session.status, awaitingStart]);
+    startRef.current = { status: session.status, awaitingStart, listedLaunch, attachedLaunch };
+  }, [session.status, awaitingStart, listedLaunch, attachedLaunch]);
   useLayoutEffect(
     () => () => {
       policyRef.current.readOnly = true;
@@ -460,8 +463,11 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const lastEnsuredSessionIdRef = useRef<string | null>(null);
   const captureWriteAdmission = useCallback(() => {
     const policy = policyRef.current;
+    const { listedLaunch } = startRef.current;
     return () =>
       policyRef.current === policy &&
+      (startRef.current.listedLaunch === listedLaunch ||
+        startRef.current.listedLaunch === startRef.current.attachedLaunch) &&
       !policy.readOnly &&
       policy.sessionId === session.id &&
       policy.surface === surface &&

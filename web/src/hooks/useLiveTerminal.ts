@@ -39,6 +39,7 @@ export type LiveFrame = Omit<FrameMessage, "type" | "seq" | "pane0"> & {
 
 export interface LiveTerminalState {
   connected: boolean;
+  connectionId: number;
   reconnecting: boolean;
   retryCount: number;
   frame: LiveFrame | null;
@@ -58,6 +59,7 @@ export interface LiveTerminalState {
 
 const INITIAL_STATE: LiveTerminalState = {
   connected: false,
+  connectionId: 0,
   reconnecting: false,
   retryCount: 0,
   frame: null,
@@ -94,6 +96,7 @@ export function useLiveTerminal(
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
   const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
+  const clipboardRevokedRef = useRef(false);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
@@ -124,13 +127,14 @@ export function useLiveTerminal(
   const readOnlyRef = useRef(writesBlocked);
   useLayoutEffect(() => {
     readOnlyRef.current = writesBlocked;
+    if (errorHeld) clipboardRevokedRef.current = true;
     if (writesBlocked) {
       pendingInputRef.current = [];
       desiredRef.current.resize = null;
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
     }
-  }, [writesBlocked, cancelDeferredClaim]);
+  }, [writesBlocked, errorHeld, cancelDeferredClaim]);
 
   const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
   const observing = state.connected || state.reconnecting || state.paneDead;
@@ -258,11 +262,13 @@ export function useLiveTerminal(
       discardPendingInput();
       ownerKnownRef.current = false;
       // A replaced socket's onclose returns early, so its ownership must not outlive it here.
-      setState((prev) =>
-        prev.ownerKnown || prev.isOwner || prev.ownerKind !== null
-          ? { ...prev, isOwner: false, ownerKnown: false, ownerKind: null }
-          : prev,
-      );
+      setState((prev) => ({
+        ...prev,
+        connectionId: prev.connectionId + 1,
+        isOwner: false,
+        ownerKnown: false,
+        ownerKind: null,
+      }));
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const url = wsPath.startsWith("/")
         ? `${proto}//${location.host}${wsPath}`
@@ -281,6 +287,7 @@ export function useLiveTerminal(
       ws.binaryType = "arraybuffer";
       firstSocketRef.current ??= ws;
       wsRef.current = ws;
+      clipboardRevokedRef.current = false;
 
       const flushPendingInput = () => {
         if (readOnlyRef.current || wsRef.current !== ws || !ownerKnownRef.current || ws.readyState !== WebSocket.OPEN)
@@ -360,7 +367,7 @@ export function useLiveTerminal(
           return;
         }
         if (msg.type === "clipboard") {
-          if (msg.text.length === 0) return;
+          if (readOnlyRef.current || clipboardRevokedRef.current || msg.text.length === 0) return;
           handleClipboard(msg.text);
           return;
         }
