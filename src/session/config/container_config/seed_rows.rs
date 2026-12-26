@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use super::{
-    content_role_agent, expand_content_roles, private_seed_files, resolve_active_agent,
-    AgentConfigMount, Credential, LaunchDeclaration,
+    agent_format_is_codex_json, content_role_agent, expand_content_roles, private_seed_files,
+    resolve_active_agent, AgentConfigMount, Credential, LaunchDeclaration,
 };
 use crate::migrations::v033_isolate_sandbox_content::{canonical_expected_path, ContentRoot};
 use crate::session::config::SessionConfig;
 
-/// What Hermes' own projections seed, which its row does not list.
+/// What Hermes' own projections seed, which its row does not list. Its skill
+/// controls go under `skills`.
 const HERMES_PROJECTIONS: &[&str] = &[
     "skills",
     "plugins",
@@ -38,14 +39,21 @@ pub(crate) struct SeedConflict {
     second_policy: String,
 }
 
+/// What a role writes at a path and when it writes it again.
 #[derive(Clone, Copy, PartialEq)]
-enum SeedKind {
+pub(super) enum SeedKind {
     File {
         preserve: bool,
     },
-    Dir,
-    /// A file a role's configuration names: copied once, whoever copies it first.
+    /// Copied once. `links` follows a top-level link out of the directory.
+    Dir {
+        links: bool,
+    },
+    /// A file a role's configuration names, kept once present like a preserved
+    /// one.
     Resource,
+    /// Codex's `config.toml`: refreshed around the hook trust the sandbox wrote.
+    CodexConfig,
     Content(&'static str),
     /// A credential or other file only `tool` may seed.
     Private(&'static str),
@@ -56,7 +64,8 @@ impl SeedKind {
         self == other
             || matches!(
                 (self, other),
-                (Self::Resource, Self::File { .. }) | (Self::File { .. }, Self::Resource)
+                (Self::Resource, Self::File { preserve: true })
+                    | (Self::File { preserve: true }, Self::Resource)
             )
     }
 }
@@ -66,8 +75,16 @@ impl fmt::Display for SeedKind {
         f.write_str(match self {
             Self::File { preserve: true } => "copies it once and keeps the sandbox's copy",
             Self::File { preserve: false } => "refreshes it from the host at every start",
-            Self::Dir => "copies it as a directory",
-            Self::Resource => "copies it because its configuration names it",
+            Self::Dir { links: true } => "copies it as a directory",
+            Self::Dir { links: false } => {
+                "copies it as a directory its configuration names, without following links out of it"
+            }
+            Self::Resource => {
+                "copies it once because its configuration names it and keeps the sandbox's copy"
+            }
+            Self::CodexConfig => {
+                "refreshes it from the host at every start and keeps the sandbox's hook trust"
+            }
             Self::Content(_) => "seeds it with AoE's own content",
             Self::Private(_) => "manages it itself",
         })
@@ -98,10 +115,18 @@ impl Claims {
         let mut claim = |name: &str, kind| paths.insert(fold(name), (name.to_owned(), kind));
         for name in &row.copy_files {
             let preserve = row.preserve_files.contains(name);
-            claim(name, SeedKind::File { preserve });
+            let codex = name == "config.toml" && agent_format_is_codex_json(row.tool_name);
+            claim(
+                name,
+                if codex {
+                    SeedKind::CodexConfig
+                } else {
+                    SeedKind::File { preserve }
+                },
+            );
         }
         for name in &row.copy_dirs {
-            claim(name, SeedKind::Dir);
+            claim(name, SeedKind::Dir { links: true });
         }
         for (name, content) in row.seed_files.iter().chain(&row.home_seed_files) {
             claim(name, SeedKind::Content(content));
@@ -139,19 +164,13 @@ impl Claims {
     }
 
     /// The one path `mount`'s configuration names at `relative`; `None` when its
-    /// row lists that path or the host has none.
-    fn named(mount: &AgentConfigMount, relative: &Path, input: &Path) -> Option<Self> {
+    /// row lists that path.
+    fn named(mount: &AgentConfigMount, relative: &Path, kind: SeedKind) -> Option<Self> {
         let mut own = Self::of(mount);
         let name = relative.to_string_lossy().into_owned();
-        let metadata = std::fs::metadata(input).ok()?;
         if own.covers(&fold(&name)) {
             return None;
         }
-        let kind = if metadata.is_dir() {
-            SeedKind::Dir
-        } else {
-            SeedKind::Resource
-        };
         own.paths = BTreeMap::from([(fold(&name), (name, kind))]);
         Some(own)
     }
@@ -228,17 +247,26 @@ impl Claims {
 
 /// The rows of every role on one config root, checked to seed no path two ways,
 /// so neither the role seeding first nor the one launching decides the store.
+#[derive(Default)]
 pub(crate) struct SeedRows {
     host: PathBuf,
+    store: PathBuf,
     rows: Vec<AgentConfigMount>,
+    /// Roles joining a store already certified for others.
+    added: BTreeSet<String>,
+    /// Roles that store is certified for whose agent left the root. Their rows
+    /// are compared with `added` ones only, over the paths the store holds.
+    left: BTreeSet<String>,
 }
 
 impl SeedRows {
     /// The rows of `root`: a role takes the first of `declarations` launching
-    /// its agent, else the declaration its agent would launch with.
+    /// its agent, else the declaration its agent would launch with. `certified`
+    /// names the roles an existing store was seeded for.
     pub(crate) fn resolve(
         root: &ContentRoot,
         declarations: &[&LaunchDeclaration],
+        certified: Option<&[String]>,
         home: &Path,
         session: &SessionConfig,
     ) -> Result<Self> {
@@ -251,7 +279,40 @@ impl SeedRows {
             let rows = declaration.rows();
             decided.extend(rows.iter().filter(|r| r.tool_name == agent.name).cloned());
         }
-        Self::checked(root, &decided, home, session)
+        let mut seeds = Self::checked(root, &decided, home, session)?;
+        if let Some(certified) = certified {
+            seeds.join(certified, session)?;
+        }
+        Ok(seeds)
+    }
+
+    /// Compare the roles joining a store with those that left it.
+    fn join(&mut self, certified: &[String], session: &SessionConfig) -> Result<()> {
+        let current: BTreeSet<_> = self
+            .rows
+            .iter()
+            .map(|r| r.container_suffix.clone())
+            .collect();
+        let certified: BTreeSet<_> = certified.iter().cloned().collect();
+        self.added = current.difference(&certified).cloned().collect();
+        if self.added.is_empty() {
+            return Ok(());
+        }
+        self.left = certified.difference(&current).cloned().collect();
+        let left: Vec<_> = self
+            .left
+            .iter()
+            .filter_map(|role| declared_row(role, session))
+            .collect();
+        for former in &left {
+            for row in self.rows.iter().filter(|row| self.compared(row, former)) {
+                if let Some(found) = self.claims(row).difference(&self.claims(former)) {
+                    return Err(conflict(&self.host, row, former, found).into());
+                }
+            }
+        }
+        self.rows.extend(left);
+        Ok(())
     }
 
     /// The rows of the root a launch of `mount` refreshes from `host`.
@@ -281,11 +342,11 @@ impl SeedRows {
         let mut rows: Vec<AgentConfigMount> = Vec::new();
         for role in &roots[0].roles {
             let of_role = |row: &&AgentConfigMount| row.container_suffix == *role;
-            let row = decided.iter().find(of_role).cloned().or_else(|| {
-                let agent = content_role_agent(role)?;
-                let declared = LaunchDeclaration::resolve(agent, None, session).rows();
-                declared.iter().find(of_role).cloned()
-            });
+            let row = decided
+                .iter()
+                .find(of_role)
+                .cloned()
+                .or_else(|| declared_row(role, session));
             rows.extend(row);
         }
         let host = root.host.clone();
@@ -309,7 +370,40 @@ impl SeedRows {
             row.host_process_markers.clone_from(&markers);
             row.native_state_paths.clone_from(&native);
         }
-        Ok(Self { host, rows })
+        Ok(Self {
+            host,
+            store: root.path.clone(),
+            rows,
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn added(&self, mount: &AgentConfigMount) -> bool {
+        self.added.contains(&mount.container_suffix)
+    }
+
+    pub(super) fn left(&self, mount: &AgentConfigMount) -> bool {
+        self.left.contains(&mount.container_suffix)
+    }
+
+    fn compared(&self, first: &AgentConfigMount, second: &AgentConfigMount) -> bool {
+        match (self.left(first), self.left(second)) {
+            (false, false) => first.container_suffix != second.container_suffix,
+            (true, true) => false,
+            (true, false) => self.added(second),
+            (false, true) => self.added(first),
+        }
+    }
+
+    /// What `row` lists; of a role that left, only what the store holds.
+    fn claims(&self, row: &AgentConfigMount) -> Claims {
+        let mut claims = Claims::of(row);
+        if self.left(row) {
+            let held = |name: &Path| self.store.join(name).symlink_metadata().is_ok();
+            claims.paths.retain(|_, (name, _)| held(Path::new(name)));
+            claims.rewrites.retain(|name, _| held(name));
+        }
+        claims
     }
 
     /// Whether another role seeds this root too, so a resource can conflict.
@@ -321,22 +415,19 @@ impl SeedRows {
         &self.rows
     }
 
-    /// Refuse a file or directory `mount`'s configuration names at `relative`
-    /// when another role seeds that path differently.
+    /// Refuse a `kind` `mount`'s configuration names at `relative` when another
+    /// role seeds that path differently.
     pub(super) fn admit_resource(
         &self,
         mount: &AgentConfigMount,
         relative: &Path,
-        input: &Path,
+        kind: SeedKind,
     ) -> Result<()> {
-        let Some(own) = Claims::named(mount, relative, input) else {
+        let Some(own) = Claims::named(mount, relative, kind) else {
             return Ok(());
         };
-        for other in &self.rows {
-            if other.container_suffix == mount.container_suffix {
-                continue;
-            }
-            if let Some(found) = own.difference(&Claims::of(other)) {
+        for other in self.rows.iter().filter(|row| self.compared(mount, row)) {
+            if let Some(found) = own.difference(&self.claims(other)) {
                 return Err(conflict(&self.host, mount, other, found).into());
             }
         }
@@ -346,39 +437,89 @@ impl SeedRows {
 
 /// What each role's configuration names on one root, in one check of it.
 #[derive(Default)]
-pub(super) struct NamedResources(RefCell<Vec<(AgentConfigMount, Claims)>>);
+pub(super) struct NamedResources {
+    claims: RefCell<Vec<(AgentConfigMount, Claims)>>,
+    /// Paths copied once that the store holds already.
+    held: RefCell<Vec<(AgentConfigMount, PathBuf)>>,
+}
 
 impl NamedResources {
     /// Drop what an interrupted read of `mount`'s configuration named.
     pub(super) fn forget(&self, mount: &AgentConfigMount) {
-        let mut named = self.0.borrow_mut();
-        named.retain(|(role, _)| role.container_suffix != mount.container_suffix);
+        let other = |role: &AgentConfigMount| role.container_suffix != mount.container_suffix;
+        self.claims.borrow_mut().retain(|(role, _)| other(role));
+        self.held.borrow_mut().retain(|(role, _)| other(role));
+    }
+
+    /// Record that the store holds `relative`, which `mount` would copy once
+    /// and may not have copied.
+    pub(super) fn hold(&self, mount: &AgentConfigMount, relative: &Path) {
+        let mut held = self.held.borrow_mut();
+        held.push((mount.clone(), relative.to_path_buf()));
+    }
+
+    /// Refuse a held path no other role accounts for: every role's claims have
+    /// agreed by now, so one that covers it seeded it the same way.
+    pub(super) fn check_held(&self, seeds: &SeedRows) -> Result<()> {
+        let claims = self.claims.borrow();
+        for (mount, relative) in self.held.borrow().iter() {
+            let path = fold(&relative.to_string_lossy());
+            let covers = |other: &AgentConfigMount, claims: &Claims| {
+                seeds.compared(mount, other) && claims.covers(&path)
+            };
+            if seeds.rows.iter().any(|row| covers(row, &seeds.claims(row)))
+                || claims.iter().any(|(role, claims)| covers(role, claims))
+            {
+                continue;
+            }
+            return Err(SeedConflict {
+                root: seeds.host.display().to_string(),
+                path: relative.display().to_string(),
+                first: role(mount),
+                first_policy: "would copy it from the host".into(),
+                second: "an agent that used this session's store before".into(),
+                second_policy: "left another copy there".into(),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Record what `mount`'s configuration names at `relative`, refusing it when
-    /// another role's names that path too and seeds it differently.
+    /// another role's names that path too and seeds it differently. `false` when
+    /// `mount`'s row lists it already.
     pub(super) fn admit(
         &self,
         seeds: &SeedRows,
         mount: &AgentConfigMount,
         relative: &Path,
-        input: &Path,
-    ) -> Result<()> {
-        let Some(own) = Claims::named(mount, relative, input) else {
-            return Ok(());
+        kind: SeedKind,
+    ) -> Result<bool> {
+        let Some(own) = Claims::named(mount, relative, kind) else {
+            return Ok(false);
         };
-        let mut named = self.0.borrow_mut();
-        for (other, theirs) in named.iter() {
-            if other.container_suffix == mount.container_suffix {
-                continue;
-            }
+        let mut named = self.claims.borrow_mut();
+        for (other, theirs) in named.iter().filter(|(row, _)| seeds.compared(mount, row)) {
             if let Some(found) = own.difference(theirs) {
                 return Err(conflict(&seeds.host, mount, other, found).into());
             }
         }
         named.push((mount.clone(), own));
-        Ok(())
+        Ok(true)
     }
+}
+
+/// The row `role`'s agent would launch with.
+fn declared_row(role: &str, session: &SessionConfig) -> Option<AgentConfigMount> {
+    let agent = content_role_agent(role)?;
+    let rows = LaunchDeclaration::resolve(agent, None, session).rows();
+    rows.iter()
+        .find(|row| row.container_suffix == role)
+        .cloned()
+}
+
+fn role(row: &AgentConfigMount) -> String {
+    format!("{} ({})", row.tool_name, row.container_suffix)
 }
 
 fn conflict(
@@ -387,7 +528,6 @@ fn conflict(
     second: &AgentConfigMount,
     found: Difference,
 ) -> SeedConflict {
-    let role = |row: &AgentConfigMount| format!("{} ({})", row.tool_name, row.container_suffix);
     SeedConflict {
         root: host.display().to_string(),
         path: found.path,
@@ -712,13 +852,21 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn a_directory_one_role_names_over_a_file_another_names_is_refused() {
-        for (certified, added) in [("omp", "pi"), ("pi", "omp")] {
+        const BOTH: &str = r#"{"extensions":["~/.pi/agent/ext","~/.omp/agent/ext/a.json"]}"#;
+        // An import takes files only, so omp publishes nothing at the directory.
+        const IMPORT: &str = r#"{"extensions":["~/.pi/agent/ext/a.json"]}"#;
+        for (certified, added, settings, instructions, refused) in [
+            ("omp", "pi", BOTH, "", true),
+            ("pi", "omp", BOTH, "", true),
+            ("omp", "pi", IMPORT, "@ext", false),
+            ("pi", "omp", IMPORT, "@ext", false),
+        ] {
             let temporary = tempfile::tempdir().unwrap();
             let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
             let home = dirs::home_dir().unwrap();
-            let settings = r#"{"extensions":["~/.pi/agent/ext","~/.omp/agent/ext/a.json"]}"#;
             let files = [
                 ("agent/settings.json", settings),
+                ("agent/AGENTS.md", instructions),
                 ("agent/ext/a.json", "{}"),
                 ("agent/ext/b.json", "{}"),
             ];
@@ -734,11 +882,177 @@ mod tests {
             let store = launch(&home, certified, &alone).unwrap();
             let seeded =
                 || ["a.json", "b.json"].map(|name| store.join("agent/ext").join(name).exists());
-            assert_eq!(seeded(), [true, certified == "pi"]);
-            let error = launch(&home, added, &both).unwrap_err();
+            let first = [refused || certified == "pi", refused && certified == "pi"];
+            assert_eq!(seeded(), first);
+            let launched = launch(&home, added, &both);
+            assert_eq!(launched.is_err(), refused, "{added}: {launched:?}");
+            if let Err(error) = launched {
+                let found = error.downcast_ref::<SeedConflict>().unwrap();
+                assert_eq!(found.path, "agent/ext/a.json", "{found}");
+                assert_eq!(seeded(), first);
+            } else {
+                assert_eq!(seeded(), [true, false]);
+            }
+        }
+    }
+
+    /// A file only a configuration names is copied once, so a role refreshing
+    /// it would overwrite the copy the other keeps.
+    #[test]
+    #[serial_test::serial]
+    fn a_file_one_role_names_is_shared_only_with_a_role_that_preserves_it() {
+        for (lists, refused) in [
+            ("copy_files = [\"notes.md\"]\n", true),
+            (
+                "copy_files = [\"notes.md\"]\npreserve_files = [\"notes.md\"]\n",
+                false,
+            ),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            take_over("claude", ".claude", &format!("{lists}{NO_REWRITE}"));
+            let files = [
+                ("settings.json", r#"{"context":{"fileName":"notes.md"}}"#),
+                ("notes.md", "v1"),
+            ];
+            let (host, both) = share(&home, "qwen", &files);
+            let mut alone = both.clone();
+            alone.session.agent_config_dir.remove("claude");
+            let store = launch(&home, "qwen", &alone).unwrap();
+            std::fs::write(store.join("notes.md"), "local").unwrap();
+            std::fs::write(host.join("notes.md"), "v2").unwrap();
+
+            let launched = launch(&home, "claude", &both);
+            assert_eq!(launched.is_err(), refused, "{launched:?}");
+            let id = store.file_name().unwrap().to_str().unwrap();
+            let roots = sandbox_content_roots("claude", None, &both.session, &home, id).unwrap();
+            let app = crate::session::get_app_dir().unwrap();
+            assert_eq!(roots_ready(&app, id, "claude", &roots).unwrap(), !refused);
+            if let Err(error) = launched {
+                let found = error.downcast_ref::<SeedConflict>().unwrap();
+                assert_eq!(found.path, "notes.md", "{found}");
+            }
+            let fold = CredentialFold::SeedOnly;
+            refresh_agent_configs_for_instance(&both, id, "claude", None, fold, false);
+            let kept = std::fs::read_to_string(store.join("notes.md")).unwrap();
+            assert_eq!(kept, "local");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bundled_roles_that_copy_a_path_under_other_policies_do_not_share_it() {
+        let config = ("config.toml", "");
+        let context = r#"{"context":{"fileName":"QWEN.md"}}"#;
+        let hooks = r#"{"extensions":["~/.pi/agent/hooks"]}"#;
+        for (first, second, files, path) in [
+            ("codex", "vibe", [config, config], "config.toml"),
+            ("codex", "kimi", [config, config], "config.toml"),
+            (
+                "claude",
+                "codex",
+                [("CLAUDE.md", "@AGENTS.md"), ("AGENTS.md", "")],
+                "AGENTS.md",
+            ),
+            (
+                "gemini",
+                "qwen",
+                [("settings.json", context), ("QWEN.md", "")],
+                "QWEN.md",
+            ),
+            (
+                "pi",
+                "omp",
+                [("agent/settings.json", hooks), ("agent/hooks/a", "")],
+                "agent/hooks",
+            ),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let (host, mut config) = share(&home, first, &files);
+            config.session.agent_config_dir.clear();
+            launch(&home, first, &config).unwrap();
+            for tool in [first, second] {
+                let dir = host.to_str().unwrap().to_owned();
+                config.session.agent_config_dir.insert(tool.into(), dir);
+            }
+            let error = launch(&home, second, &config).expect_err(path);
             let found = error.downcast_ref::<SeedConflict>().unwrap();
-            assert_eq!(found.path, "agent/ext/a.json", "{found}");
-            assert_eq!(seeded(), [true, certified == "pi"]);
+            assert_eq!(found.path, path, "{found}");
+        }
+    }
+
+    /// The document that named the file changed after omp copied it.
+    #[test]
+    #[serial_test::serial]
+    fn a_directory_the_store_holds_in_part_is_not_certified_for_an_added_role() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let named = |path: &str| format!(r#"{{"extensions":["{path}"]}}"#);
+        let settings = named("~/.omp/agent/ext/a.json");
+        let files = [
+            ("agent/settings.json", settings.as_str()),
+            ("agent/ext/a.json", "{}"),
+            ("agent/ext/b.json", "{}"),
+        ];
+        let (host, mut config) = share(&home, "omp", &files);
+        config.session.agent_config_dir.remove("claude");
+        launch(&home, "omp", &config).unwrap();
+        std::fs::write(host.join("agent/settings.json"), named("~/.pi/agent/ext")).unwrap();
+        let dir = host.to_str().unwrap().to_owned();
+        config.session.agent_config_dir.insert("pi".into(), dir);
+        let error = launch(&home, "pi", &config).unwrap_err();
+        let found = error.downcast_ref::<SeedConflict>().unwrap();
+        assert_eq!(found.path, "agent/ext", "{found}");
+    }
+
+    /// The store keeps what an earlier role copied, though nothing configured
+    /// now accounts for it.
+    #[test]
+    #[serial_test::serial]
+    fn a_role_added_to_a_store_is_checked_against_what_the_store_kept() {
+        let rewrite = "rewrite_home_paths = { files = [\"notes.json\"], keys = [\"p\"] }\n";
+        // (qwen leaves the root, qwen's document changes, Claude's rewrite, refused)
+        for (leaves, changes, rewrites, refused) in [
+            (true, false, rewrite, true),
+            (false, true, rewrite, true),
+            (true, true, NO_REWRITE, false),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let lists = "copy_files = [\"CLAUDE.md\"]\nfollow_imports_in = [\"CLAUDE.md\"]\n";
+            take_over("claude", ".claude", &format!("{lists}{rewrites}"));
+            let notes = format!(r#"{{"p":"{}/x"}}"#, home.display());
+            let files = [
+                ("CLAUDE.md", "@notes.json"),
+                ("settings.json", r#"{"context":{"fileName":"notes.json"}}"#),
+                ("notes.json", notes.as_str()),
+            ];
+            let (host, both) = share(&home, "qwen", &files);
+            let mut before = both.clone();
+            before.session.agent_config_dir.remove("claude");
+            let store = launch(&home, "qwen", &before).unwrap();
+            let mut after = both;
+            if leaves {
+                after.session.agent_config_dir.remove("qwen");
+            }
+            if changes {
+                std::fs::write(host.join("settings.json"), "{}").unwrap();
+            }
+            let launched = launch(&home, "claude", &after);
+            assert_eq!(launched.is_err(), refused, "{launched:?}");
+            if let Err(error) = launched {
+                let found = error.downcast_ref::<SeedConflict>().unwrap();
+                assert_eq!(found.path, "notes.json", "{found}");
+            }
+            let kept = std::fs::read_to_string(store.join("notes.json")).unwrap();
+            assert_eq!(kept, notes);
         }
     }
 
@@ -790,6 +1104,7 @@ mod tests {
             let seeds = SeedRows {
                 host: host.clone(),
                 rows,
+                ..SeedRows::default()
             };
             let store = home.join("absent");
             let checked =
@@ -842,6 +1157,7 @@ mod tests {
             let seeds = SeedRows {
                 host: host_dir.clone(),
                 rows: vec![claude, other],
+                ..SeedRows::default()
             };
             let session = &config.session;
             let checked =

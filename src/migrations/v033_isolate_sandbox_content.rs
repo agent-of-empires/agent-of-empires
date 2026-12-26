@@ -1613,15 +1613,19 @@ fn stage_parts(
     let mut seeds = Vec::with_capacity(receipt.roots.len());
     for part in &receipt.roots {
         // A stopped original is carried with the bundled rows, never refused.
-        seeds.push(match part.original {
-            Some(_) => None,
-            None => Some(container_config::SeedRows::resolve(
-                &part.root,
-                &declarations,
-                home,
-                &config.session,
-            )?),
-        });
+        if part.original.is_some() {
+            seeds.push(None);
+            continue;
+        }
+        let certified = owned_root(app, &receipt.instance, &part.root.path)?
+            .map(|certificate| certificate.root.roles);
+        seeds.push(Some(container_config::SeedRows::resolve(
+            &part.root,
+            &declarations,
+            certified.as_deref(),
+            home,
+            &config.session,
+        )?));
     }
     for (part, seeds) in receipt.roots.iter().zip(&seeds) {
         let Some(seeds) = seeds else { continue };

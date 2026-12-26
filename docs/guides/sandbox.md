@@ -217,7 +217,12 @@ share each session's store, so they must seed it the same way. An agent you neve
 default directory is the one you chose. If two of them
 treat a path differently (for example Claude keeps the sandbox's
 `settings.json` while another agent refreshes it at every start), AoE refuses
-to start the session. The error, which a remote dashboard leaves to the Daemon
+to start the session. A file or directory that only an agent's configuration
+names, such as an import in `CLAUDE.md`, is copied once, so AoE also refuses
+when another agent refreshes that file at every start (for example Claude
+importing `AGENTS.md` from a directory Codex uses too). An agent added to an
+existing store is also compared with what agents that used the store before
+left in it. The error, which a remote dashboard leaves to the Daemon
 log, names both agents, the directory and the path. Give one of them its own
 directory. A store that already exists is left as it is,
 and a stopped one is still carried forward, but it does not start until the

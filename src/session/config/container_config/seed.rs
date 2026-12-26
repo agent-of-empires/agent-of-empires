@@ -15,8 +15,8 @@ use crate::session::capture;
 use crate::session::config::SessionConfig;
 
 use super::{
-    agent_config_mounts, rewrite_value_home_paths, AgentConfigMount, NamedResources, SeedRows,
-    SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR, STORE_FILE_READ_MAX,
+    agent_config_mounts, rewrite_value_home_paths, AgentConfigMount, NamedResources, SeedKind,
+    SeedRows, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR, STORE_FILE_READ_MAX,
 };
 
 mod guard;
@@ -596,6 +596,53 @@ fn admit_source_file<'a>(
     }))
 }
 
+/// A source directory the boundary lets out, listed for copying.
+struct AdmittedDirectory<'a> {
+    source: AnchoredDir,
+    guard: guard::ReadGuard<'a>,
+    entries: Vec<std::ffi::OsString>,
+}
+
+/// Open `path` for copying; `None` when it is missing, unreadable or native
+/// state.
+fn admit_source_directory<'a>(
+    path: &Path,
+    boundary: &'a NativeStateBoundary,
+    access: ReadAccess<'a>,
+) -> Result<Option<AdmittedDirectory<'a>>> {
+    let Some(canonical) = canonical_source(path, boundary, true, access)? else {
+        return Ok(None);
+    };
+    let source = match open_canonical_dir(&canonical) {
+        Ok(source) => source,
+        Err(error) if matches!(access.exception, Exception::Carried { .. }) => {
+            return Err(error).context("opening carried native-state directory");
+        }
+        Err(error) => {
+            tracing::warn!(target: "session.profile", path = %canonical.display(), %error, "Skipping unreadable resource directory");
+            return Ok(None);
+        }
+    };
+    let mut guard = guard::ReadGuard::new(boundary, access)?;
+    guard.record_route(path, &canonical)?;
+    guard.record_directory(&source)?;
+    let entries = match source.read_dir(Path::new(""), usize::MAX) {
+        Ok(entries) => entries,
+        Err(error) if matches!(access.exception, Exception::Carried { .. }) => {
+            return Err(error).context("reading carried native-state directory");
+        }
+        Err(error) => {
+            tracing::warn!(target: "session.profile", path = %canonical.display(), %error, "Skipping unreadable resource directory");
+            return Ok(None);
+        }
+    };
+    Ok(Some(AdmittedDirectory {
+        source,
+        guard,
+        entries,
+    }))
+}
+
 fn publish_source_file(
     path: &Path,
     destination: &AnchoredDir,
@@ -1165,38 +1212,20 @@ fn seed_directory(
     if destination.regular_lookup(leaf)?.is_some() {
         return Ok(());
     }
-    let Some(canonical) = canonical_source(source, boundary, true, access)? else {
+    let Some(admitted) = admit_source_directory(source, boundary, access)? else {
         return Ok(());
     };
-    let lookup = source;
-    let source = match open_canonical_dir(&canonical) {
-        Ok(source) => source,
-        Err(error) if matches!(access.exception, Exception::Carried { .. }) => {
-            return Err(error).context("opening carried native-state directory");
-        }
-        Err(error) => {
-            tracing::warn!(target: "session.profile", path = %canonical.display(), %error, "Skipping unreadable resource directory");
-            return Ok(());
-        }
-    };
+    let AdmittedDirectory {
+        source,
+        guard,
+        entries,
+    } = admitted;
     let private = &boundary.private_stage;
     let stage_name = PathBuf::from(format!(".aoe-resource-{}", uuid::Uuid::new_v4()));
     let mut copy = ResourceCopy {
-        guard: guard::ReadGuard::new(boundary, access)?,
+        guard,
         ancestors: HashSet::new(),
         rewrite: rewrite.map(|rewrite| (rewrite, private.anchor.path().join(&stage_name))),
-    };
-    copy.guard.record_route(lookup, &canonical)?;
-    copy.guard.record_directory(&source)?;
-    let entries = match source.read_dir(Path::new(""), usize::MAX) {
-        Ok(entries) => entries,
-        Err(error) if matches!(access.exception, Exception::Carried { .. }) => {
-            return Err(error).context("reading carried native-state directory");
-        }
-        Err(error) => {
-            tracing::warn!(target: "session.profile", path = %canonical.display(), %error, "Skipping unreadable resource directory");
-            return Ok(());
-        }
     };
     let stage = private.anchor.create_child(&stage_name)?;
     copy.ancestors.insert(source.identity()?);
@@ -1708,6 +1737,9 @@ pub(super) fn seed_configured_resources(
         rewrite: rewrite.as_ref(),
         pass,
     };
+    if let ResourcePass::Check(seeds, named) = pass {
+        resources.check_held(seeds, named)?;
+    }
     match mount.tool_name {
         "pi" => {
             if let Some(settings) =
@@ -1914,7 +1946,7 @@ impl ResourceSeed<'_> {
     /// A document as the store holds it, or will once seeded; `None` when it is
     /// missing or too large to parse. `imported` says the walk itself seeds it.
     fn document(&self, relative: &Path, imported: bool) -> Result<Option<Vec<u8>>> {
-        if let ResourcePass::Check(..) = self.pass {
+        if let ResourcePass::Check(seeds, _) = self.pass {
             let parent = relative.parent().unwrap_or(Path::new(""));
             let leaf = Path::new(relative.file_name().context("document has no leaf")?);
             let existing = if self.destination.path().join(parent).is_dir() {
@@ -1923,7 +1955,10 @@ impl ResourceSeed<'_> {
                 None
             };
             let named = |list: &[String]| list.iter().any(|name| Path::new(name) == relative);
-            let copied = if named(&self.mount.copy_files) {
+            // No launch refreshes the document of a role that left the root.
+            let copied = if seeds.left(self.mount) {
+                false
+            } else if named(&self.mount.copy_files) {
                 copy_over(existing.as_ref(), named(&self.mount.preserve_files)).is_some()
             } else {
                 imported && existing.is_none()
@@ -1954,15 +1989,53 @@ impl ResourceSeed<'_> {
             .read_regular(relative, MAX_STORE_DOCUMENT_BYTES)
     }
 
-    /// Whether [`Self::seed`] has anything to copy from `input`.
-    fn publishes(&self, input: &Path, directory_allowed: bool) -> Result<bool> {
+    /// What [`Self::seed`] copies from `input` where the store has nothing.
+    fn admits(&self, input: &Path, directory_allowed: bool) -> Result<Option<SeedKind>> {
         let access = ReadAccess::default();
         if admit_source_file(input, self.boundary, access, None)?.is_some() {
-            return Ok(true);
+            return Ok(Some(SeedKind::Resource));
         }
-        Ok(directory_allowed
+        let directory = directory_allowed
             && input.is_dir()
-            && canonical_source(input, self.boundary, true, access)?.is_some())
+            && admit_source_directory(input, self.boundary, access)?.is_some();
+        Ok(directory.then_some(SeedKind::Dir { links: false }))
+    }
+
+    /// Record the files a role added to the store would keep there unrewritten.
+    /// A listed directory is not one: agents create those themselves.
+    fn check_held(&self, seeds: &SeedRows, named: &NamedResources) -> Result<()> {
+        if !seeds.added(self.mount) {
+            return Ok(());
+        }
+        for name in &self.mount.preserve_files {
+            if self.holds_unrewritten(Path::new(name))? {
+                named.hold(self.mount, Path::new(name));
+            }
+        }
+        Ok(())
+    }
+
+    fn holds(&self, relative: &Path) -> Result<bool> {
+        let parent = relative.parent().unwrap_or(Path::new(""));
+        let leaf = Path::new(relative.file_name().context("resource has no leaf")?);
+        Ok(self.destination.path().join(parent).is_dir()
+            && self.destination.child(parent)?.entry_stat(leaf)?.is_some())
+    }
+
+    /// Whether the store's copy of `relative` still names the host home where
+    /// this role's rewrite applies, so a role without that rewrite copied it.
+    fn holds_unrewritten(&self, relative: &Path) -> Result<bool> {
+        let Some(home) = self.rewrite else {
+            return Ok(false);
+        };
+        if !self.holds(relative)? {
+            return Ok(false);
+        }
+        let Some(mut held) = self.destination.open_regular(relative, usize::MAX)? else {
+            return Ok(false);
+        };
+        let rewrite = Rewrite { home, relative };
+        Ok(rewrite.bytes(relative, &mut held)?.is_some())
     }
 
     fn read_document(&self, relative: &Path, yaml: bool) -> Result<Option<serde_json::Value>> {
@@ -2031,21 +2104,29 @@ impl ResourceSeed<'_> {
 
     fn seed(&self, relative: &Path, directory_allowed: bool) -> Result<()> {
         let input = self.source.join(relative);
+        let Some(kind) = self.admits(&input, directory_allowed)? else {
+            return Ok(());
+        };
+        let directory = matches!(kind, SeedKind::Dir { .. });
         match self.pass {
             ResourcePass::Check(seeds, named) => {
-                let admitted = seeds
-                    .admit_resource(self.mount, relative, &input)
-                    .and_then(|()| named.admit(seeds, self.mount, relative, &input));
-                return match admitted {
-                    Err(error) if self.publishes(&input, directory_allowed)? => Err(error),
-                    _ => Ok(()),
+                seeds.admit_resource(self.mount, relative, kind)?;
+                let unlisted = named.admit(seeds, self.mount, relative, kind)?;
+                let stale = if directory {
+                    unlisted && seeds.added(self.mount) && self.holds(relative)?
+                } else {
+                    self.holds_unrewritten(relative)?
                 };
+                if stale {
+                    named.hold(self.mount, relative);
+                }
+                return Ok(());
             }
             // Checked before the first write, so what conflicts here is a host
             // edit since then, which the next start refuses, or named only by a
             // stored document the launch is about to refresh.
             ResourcePass::Write(Some(seeds)) => {
-                if let Err(error) = seeds.admit_resource(self.mount, relative, &input) {
+                if let Err(error) = seeds.admit_resource(self.mount, relative, kind) {
                     tracing::warn!(target: "session.profile", %error, "Skipping a configured resource");
                     return Ok(());
                 }
@@ -2063,28 +2144,14 @@ impl ResourceSeed<'_> {
         if parent.regular_lookup(leaf)?.is_some() {
             return Ok(());
         }
-        let rewrite = || self.rewrite.map(|home| Rewrite { home, relative });
-        if !publish_source_file(
-            &input,
-            &parent,
-            leaf,
-            self.boundary,
-            false,
-            ReadAccess::default(),
-            rewrite(),
-        )? && directory_allowed
-        {
-            seed_directory(
-                &input,
-                &parent,
-                leaf,
-                self.boundary,
-                false,
-                ReadAccess::default(),
-                rewrite(),
-            )?;
+        let rewrite = self.rewrite.map(|home| Rewrite { home, relative });
+        let access = ReadAccess::default();
+        if directory {
+            seed_directory(&input, &parent, leaf, self.boundary, false, access, rewrite)
+        } else {
+            publish_source_file(&input, &parent, leaf, self.boundary, false, access, rewrite)
+                .map(|_| ())
         }
-        Ok(())
     }
 
     fn follow_file_imports(
