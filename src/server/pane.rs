@@ -905,6 +905,14 @@ pub(crate) async fn ensure_native_container_terminal(
         )?;
         let prior_identity_publisher = instance.identity_publisher_launched;
         let mut minted_env = false;
+        let occupied = || {
+            use crate::acp::runner_lifecycle::WorkerPhase;
+            matches!(
+                worker_state.acp_supervisor.worker_owner(&worker_id).1,
+                WorkerPhase::Resuming | WorkerPhase::Running
+            )
+        };
+        instance.keep_container = occupied();
         let (terminal, created) = instance.start_container_terminal_with_hook_in(
             index,
             size,
@@ -930,14 +938,17 @@ pub(crate) async fn ensure_native_container_terminal(
                     drop(scope.take());
                     instance.mint_before_start_env(config)
                 },
-                |scope, _| {
+                |scope, instance| {
                     if scope.is_none() {
                         **scope = Some(acquire_scope());
+                        // A worker may have started while the guards were out.
+                        instance.keep_container = occupied();
                     }
                     Ok(())
                 },
             ),
         )?;
+        instance.keep_container = false;
         let (_ownership, receipt) = sample_auxiliary_after_ensure(
             &native,
             &mut instance,

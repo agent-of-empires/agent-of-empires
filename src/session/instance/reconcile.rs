@@ -42,10 +42,12 @@ impl Instance {
         // files this row no longer owns, and a window armed for it paces an
         // attempt this row never made.
         let preflight = self.terminal_destination_preflight;
+        let keep_container = self.keep_container;
         let prior = std::mem::replace(self, disk);
         self.inherit_runtime(prior, preserve_errors);
         // Only the pre-flight's own reload keeps it; an adoption into the canonical row must not.
         self.terminal_destination_preflight = preflight;
+        self.keep_container = keep_container;
         if preflight {
             // The store holds the Structured source; the pre-flight decides as the Terminal
             // launch will.

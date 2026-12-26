@@ -95,7 +95,6 @@ pub use instance::resume_profile_config;
 pub use instance::test_helpers::publish_host_pi_transcript;
 #[cfg(any(test, debug_assertions))]
 pub use instance::ActiveExecution;
-pub use instance::DestinationContainerDeferred;
 pub use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::MintedLaunch;
@@ -128,6 +127,7 @@ pub use instance::{
     sidecar_host_config_path_for, HostHookDisclosure,
 };
 pub use instance::{is_terminated, resolved_agent_for, UNBOUND_STORE_HINT};
+pub use instance::{ContainerHeldByWorker, DestinationContainerDeferred};
 pub use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
     PinnedLaunchExited, ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,

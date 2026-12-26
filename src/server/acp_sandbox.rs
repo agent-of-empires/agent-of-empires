@@ -1496,6 +1496,45 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
+    async fn a_container_terminal_leaves_another_workers_container() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let instance = construction_instance(&project);
+        let name = &instance.sandbox_info.as_ref().unwrap().container_name;
+        seed_running_resource(runtime.path(), "old", name);
+        let old = runtime.path().join("resources/old");
+        std::fs::write(old.join("agent"), "another-tool").unwrap();
+        std::fs::write(old.join("layer"), "").unwrap();
+        let (state, _store) = native(&instance).await;
+        state.acp_supervisor.test_insert_worker(&instance.id).await;
+
+        let error = crate::server::pane::ensure_native_container_terminal(
+            &state,
+            &instance.id,
+            0,
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect_err("the replacement is refused");
+        assert!(
+            error.is::<crate::session::ContainerHeldByWorker>(),
+            "{error:#}"
+        );
+        assert!(old.join("layer").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     async fn a_terminal_preflight_leaves_another_workers_container() {
         use crate::session::{DestinationContainerDeferred, LifecycleReservationError};
         // (the worker is Running, else Starting; the pick changed)

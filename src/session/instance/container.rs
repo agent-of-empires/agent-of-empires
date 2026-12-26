@@ -166,6 +166,13 @@ fn drop_if_stale(state: &mut Option<ResolvedBeforeStart>, fingerprint: u64) {
 #[error("the sandbox container of the running agent cannot be replaced before the switch")]
 pub struct DestinationContainerDeferred;
 
+/// A come-up would remove the container another worker is using.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the session's agent uses a sandbox container this would replace; stop the session, then retry"
+)]
+pub struct ContainerHeldByWorker;
+
 /// What the sandbox login admission of a launch ran with, kept on the row for the come-up
 /// of that launch. The request's environment may hold a key: it is never printed.
 #[derive(Clone)]
@@ -525,6 +532,11 @@ impl Instance {
         self.ensure_container_guarded(store, &cancel, None, run_hook, true)
     }
 
+    fn ensure_may_remove_container(&self) -> Result<()> {
+        anyhow::ensure!(!self.keep_container, ContainerHeldByWorker);
+        Ok(())
+    }
+
     /// `agent_launch` starts the agent, so a running container that does not hold its
     /// provider inputs is replaced; without it a running container is always reused.
     fn ensure_container_guarded(
@@ -607,6 +619,7 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
+                self.ensure_may_remove_container()?;
                 checkpoint()?;
                 container.remove(true)?;
             } else if let Err(error) = reloaded {
@@ -742,6 +755,7 @@ impl Instance {
             if acp_workspace_guard {
                 self.ensure_config_mounts_project(&config)?;
             }
+            self.ensure_may_remove_container()?;
             checkpoint()?;
             container.remove(true)?;
             recreate = true;
@@ -759,6 +773,7 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
+                self.ensure_may_remove_container()?;
                 checkpoint()?;
                 container.remove(false)?;
             } else {
@@ -788,6 +803,7 @@ impl Instance {
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
                     }
+                    self.ensure_may_remove_container()?;
                     checkpoint()?;
                     container.remove(false)?;
                 } else {

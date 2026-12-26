@@ -783,6 +783,13 @@ pub async fn ensure_container_terminal(
             if let Some(response) = lifecycle_rejection(&state, &error) {
                 return response;
             }
+            if error.is::<crate::session::ContainerHeldByWorker>() {
+                return crate::server::api::api_error(
+                    StatusCode::CONFLICT,
+                    "sandbox_container_in_use",
+                    error.to_string(),
+                );
+            }
             if error.is::<crate::session::NativeStoreUnavailable>() {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
