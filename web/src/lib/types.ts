@@ -7,13 +7,10 @@ export interface PoolExhausted {
   next_free?: { account: string; free_at: string };
 }
 
-interface PaneObservation {
+export interface AuxiliaryObservation {
+  target: { kind: "host"; index: number } | { kind: "container"; index: number } | { kind: "tool"; tool_name: string };
   state: "absent" | "alive" | "dead" | "unknown";
   tmux_session?: string | null;
-}
-
-export interface AuxiliaryObservation extends PaneObservation {
-  target: { kind: "host"; index: number } | { kind: "container"; index: number } | { kind: "tool"; tool_name: string };
 }
 
 /** Mirrors `AgentLifecycle` in src/agents.rs. */
@@ -128,7 +125,7 @@ export interface SessionResponse {
   /** Renaming also moves the worktree directory. */
   tie_workdir_to_name?: boolean;
   has_terminal: boolean;
-  agent_pane?: PaneObservation;
+  agent_launch_at?: string;
   /** The Daemon's latest look at the Session's paired shells and tool panes. */
   auxiliary?: AuxiliaryObservation[];
   profile: string;

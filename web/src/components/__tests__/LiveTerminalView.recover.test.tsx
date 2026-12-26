@@ -182,26 +182,23 @@ describe("LiveTerminalView after the agent exits", () => {
     live.state.paneDead = false;
     live.state.connected = true;
     live.state.transport = "snapshot";
-    const { rerender } = render(
-      <LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status: "Idle" })} />,
-    );
-    await waitFor(() => expect(live.ensureSession).toHaveBeenCalledTimes(1));
-    rerender(<LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status: "Running" })} />);
-    const auxiliary = makeSession({
+    const running = makeSession({
       id: "dead",
       status: "Running",
-      lifecycle_generation: 1,
-      agent_pane: { state: "alive" },
+      agent_launch_at: "2026-01-01T00:00:00Z",
     });
+    const { rerender } = render(<LiveTerminalView readOnly={false} session={{ ...running, status: "Idle" }} />);
+    await waitFor(() => expect(live.ensureSession).toHaveBeenCalledTimes(1));
+    rerender(<LiveTerminalView readOnly={false} session={running} />);
+    const auxiliary = { ...running, lifecycle_generation: 1 };
     rerender(<LiveTerminalView readOnly={false} session={auxiliary} />);
     live.state.connected = false;
     live.state.paneDead = true;
     rerender(<LiveTerminalView readOnly={false} session={auxiliary} />);
     await screen.findByRole("button", { name: "Restart" });
     expect(live.manualReconnect).not.toHaveBeenCalled();
-    const running = makeSession({ id: "dead", status: "Running", lifecycle_generation: 2 });
-    rerender(<LiveTerminalView readOnly={false} session={running} />);
-    const paired = { ...running, lifecycle_generation: 3, agent_pane: { state: "alive" as const } };
+    rerender(<LiveTerminalView readOnly={false} session={{ ...running, lifecycle_generation: 2 }} />);
+    const paired = { ...running, lifecycle_generation: 3 };
     const reservation = { op: "launch" as const, generation: 3, at: "2026-01-01T00:00:00Z" };
     rerender(<LiveTerminalView readOnly={false} session={{ ...paired, lifecycle_reservation: reservation }} />);
     rerender(<LiveTerminalView readOnly={false} session={paired} />);

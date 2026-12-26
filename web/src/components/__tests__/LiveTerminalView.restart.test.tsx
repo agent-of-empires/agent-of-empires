@@ -169,30 +169,38 @@ const mutationControls = (socket: FakeWS) =>
   socket.controls().filter(({ type }) => ["claim", "claim_if_vacant", "resize", "paste"].includes(String(type)));
 
 describe("read-only live consumers with the real socket and terminal", () => {
-  it.each(["missed launch", "opened during launch", "late close"])("reconnects once (%s)", async (order) => {
-    const running = makeSession({ status: "Running", lifecycle_generation: 4 });
-    const starting = makeSession({
-      status: "Starting",
-      lifecycle_generation: 5,
-      lifecycle_reservation: { op: "launch", generation: 5, at: "2026-01-01T00:00:00Z" },
-    });
-    const initial = order === "opened during launch" ? starting : running;
+  const running = makeSession({ status: "Running", lifecycle_generation: 4, agent_launch_at: "2026-01-01T00:00:00Z" });
+  const starting = makeSession({
+    ...running,
+    status: "Starting",
+    lifecycle_generation: 5,
+    lifecycle_reservation: { op: "launch", generation: 5, at: "2026-01-01T00:01:00Z" },
+  });
+  const replacement = { ...running, lifecycle_generation: 5, agent_launch_at: "2026-01-01T00:01:00Z" };
+  it.each([
+    { initial: running, close: "before launch" },
+    { initial: starting, close: "during launch" },
+    { initial: running, close: "after launch" },
+    { initial: running, close: "after launch", retry: "before launch" },
+    { initial: running, close: "after launch", retry: "after launch" },
+  ])("reconnects once ($close, retry $retry)", async ({ initial, close, retry }) => {
     const view = render(<TerminalView session={initial} readOnly />);
     const old = FakeWS.sockets[0]!;
     old.open();
-    const late = order === "late close";
-    if (late) {
-      old.deliver({ type: "transport", grid: false });
+    if (close === "after launch")
+      old.deliver({ type: "transport", grid: false, agent_launch_at: running.agent_launch_at });
+    else old.disconnect(4001);
+    if (retry) {
       old.disconnect(1013);
       await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
-      FakeWS.sockets[1]!.open();
-    } else old.disconnect(4001);
+      if (retry === "before launch") FakeWS.sockets[1]!.open();
+    }
     const before = FakeWS.sockets.length;
-    const replacement = { ...running, lifecycle_generation: 5, agent_pane: { state: "alive" as const } };
     view.rerender(<TerminalView session={replacement} readOnly />);
-    if (late) {
+    if (close === "after launch") {
       expect(FakeWS.sockets).toHaveLength(before);
-      FakeWS.sockets[1]!.disconnect(4001);
+      if (retry === "after launch") FakeWS.sockets[1]!.open();
+      FakeWS.sockets.at(-1)!.disconnect(4001);
     }
     expect(FakeWS.sockets).toHaveLength(before + 1);
     const fresh = FakeWS.sockets.at(-1)!;
@@ -202,6 +210,20 @@ describe("read-only live consumers with the real socket and terminal", () => {
     view.rerender(<TerminalView session={{ ...replacement }} readOnly />);
     expect(FakeWS.sockets).toHaveLength(before + 1);
     expect(ensureSession).not.toHaveBeenCalled();
+  });
+
+  it("does not redial a replacement the retry already attached to before the list caught up", async () => {
+    const view = render(<TerminalView session={running} readOnly />);
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    old.disconnect(1013);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
+    const retry = FakeWS.sockets[1]!;
+    retry.open();
+    retry.deliver({ type: "transport", grid: false, agent_launch_at: replacement.agent_launch_at });
+    view.rerender(<TerminalView session={replacement} readOnly />);
+    retry.disconnect(4001);
+    expect(FakeWS.sockets).toHaveLength(2);
   });
 
   it.each(["agent", "host", "container"] as const)(
@@ -423,6 +445,7 @@ describe("read-only live consumers with the real socket and terminal", () => {
     ["Running to Idle", to({ status: "Idle" }), true],
     ["read-only", to({}, true), false],
     ["held in Error", to({ status: "Error" }), false],
+    ["agent restart", to({ lifecycle_generation: 1, agent_launch_at: "2026-01-01T00:01:00Z" }), false],
     ["unmount", (view) => view.unmount(), false],
   ])("an image read in progress across %s", async (_name, change, uploads) => {
     let finishDecode!: () => void;

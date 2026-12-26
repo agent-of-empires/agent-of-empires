@@ -2211,6 +2211,8 @@ pub struct SessionResponse {
     pub idle_dormant_since: Option<String>,
     #[serde(default)]
     pub pane_dead_observed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_launch_at: Option<String>,
     #[serde(default)]
     pub agent_pane: crate::PaneObservation,
     #[serde(default)]

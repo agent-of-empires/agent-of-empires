@@ -48,6 +48,7 @@ export interface LiveTerminalState {
   /** Which kind of window holds control, when this socket isn't the owner and the Daemon says (#5543). */
   ownerKind: LiveOwnerKind | null;
   transport: "grid" | "snapshot" | null;
+  agentLaunchAt?: string;
   /** Why the server is on the snapshot fallback, when it said. */
   transportReason: "pipe_owned" | null;
   /** The agent exited and left a dead pane; redialing cannot help until it is restarted. */
@@ -119,16 +120,17 @@ export function useLiveTerminal(
     claimAfterResizeRef.current = undefined;
     pendingClaimRef.current = null;
   }, []);
-  const readOnlyRef = useRef(readOnly);
+  const writesBlocked = readOnly || errorHeld;
+  const readOnlyRef = useRef(writesBlocked);
   useLayoutEffect(() => {
-    readOnlyRef.current = readOnly;
-    if (readOnly) {
+    readOnlyRef.current = writesBlocked;
+    if (writesBlocked) {
       pendingInputRef.current = [];
       desiredRef.current.resize = null;
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
     }
-  }, [readOnly, cancelDeferredClaim]);
+  }, [writesBlocked, cancelDeferredClaim]);
 
   const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
   const observing = state.connected || state.reconnecting || state.paneDead;
@@ -342,10 +344,13 @@ export function useLiveTerminal(
         if (msg.type === "transport") {
           const transport = msg.grid ? "grid" : "snapshot";
           const transportReason = msg.grid ? null : (msg.reason ?? null);
+          const agentLaunchAt = msg.agent_launch_at;
           setState((prev) =>
-            prev.transport === transport && prev.transportReason === transportReason
+            prev.transport === transport &&
+            prev.transportReason === transportReason &&
+            prev.agentLaunchAt === agentLaunchAt
               ? prev
-              : { ...prev, transport, transportReason },
+              : { ...prev, transport, transportReason, agentLaunchAt },
           );
           if (msg.grid) handleGridTransport();
           return;
@@ -428,6 +433,7 @@ export function useLiveTerminal(
 
       ws.onclose = (event: CloseEvent) => {
         if (disposed || wsRef.current !== ws) return;
+        cancelDeferredClaim();
         discardPendingInput();
         disposeInflater();
         if (probedSocket === ws) stopProbe();

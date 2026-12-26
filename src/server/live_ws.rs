@@ -50,15 +50,13 @@
 //!     non-owner at fast cadence auto-reclaims the lock (claim, never
 //!     steal) once the holder releases it, so ownership returns without
 //!     another `claim`.
-//!   `{"type":"transport","grid":bool,"reason"?:"pipe_owned"}`: which transport
-//!     is producing frames, sent on the first frame and whenever it flips.
-//!     `false` means the capture fallback, which cannot suppress a half-drawn
-//!     repaint; `reason` is present when another process owns the pane's
-//!     `pipe-pane`. Once such a socket becomes the size owner (`claim`,
-//!     `claim_if_vacant`, `resize`, or auto-reclaim), the daemon keeps trying
-//!     to arm the grid on it for a few seconds (the other process frees the
-//!     pipe when it loses the lock), then sends `grid: true`; the client does
-//!     not reconnect. Losing the lock releases a grid armed this way.
+//!   `{"type":"transport","grid":bool,"reason"?:"pipe_owned","agent_launch_at"?:string}`
+//!     accompanies the first frame and each transport change. `agent_launch_at`
+//!     matches the session list's launch time at socket admission, when known.
+//!     `grid: false` means capture fallback. `pipe_owned` means another process
+//!     owns `pipe-pane`. On taking the size lock the daemon retries the grid
+//!     for a few seconds and announces success on this socket. Losing the lock
+//!     releases a grid armed this way.
 //!   `{"type":"clipboard","text":"..."}`: an OSC 52 clipboard write emitted
 //!     by the pane. The browser resolves it against the user gesture that
 //!     triggered the agent's copy action.
@@ -710,8 +708,16 @@ fn clipboard_json(text: &str) -> String {
 /// reasons no user can see (an old tmux, a pane that would not seed, a split
 /// window), and the fallback tears where the grid does not, so a viewer
 /// debugging "it still tears" needs to know which one it has.
-fn transport_json(grid: bool, reason: Option<LiveTransportReason>) -> String {
-    live_json(&LiveServerMessage::Transport { grid, reason })
+fn transport_json(grid: bool, reason: Option<LiveTransportReason>, kind: LiveKind) -> String {
+    let agent_launch_at = match kind {
+        LiveKind::Agent { launch_at, .. } => launch_at.map(|time| time.to_rfc3339()),
+        LiveKind::Shell => None,
+    };
+    live_json(&LiveServerMessage::Transport {
+        grid,
+        reason,
+        agent_launch_at,
+    })
 }
 
 /// Names pipe contention only when it is why the grid is not in use, not a split
@@ -848,6 +854,9 @@ pub async fn live_terminal_ws(
                 let wake = (!read_only).then_some((state, id));
                 let kind = LiveKind::Agent {
                     stopped: instance.status == crate::session::Status::Stopped,
+                    launch_at: instance
+                        .capture_started_at
+                        .map(crate::time::Timestamp::from),
                 };
                 let _ = work
                     .run(
@@ -1053,7 +1062,10 @@ struct LiveInput {
 #[derive(Clone, Copy)]
 enum LiveKind {
     /// A Session's agent pane. A rename or a restart replaces it, which a redial finds.
-    Agent { stopped: bool },
+    Agent {
+        stopped: bool,
+        launch_at: Option<crate::time::Timestamp>,
+    },
     /// A paired shell. A Session rename leaves it alone, so a lost pane is a killed one.
     Shell,
 }
@@ -2192,7 +2204,9 @@ async fn handle_live_ws_inner(
                         // sources, and carry their own scrollback depth with it.
                         last_sent = None;
                         if capture_tx
-                            .send(Message::Text(transport_json(announce.0, announce.1).into()))
+                            .send(Message::Text(
+                                transport_json(announce.0, announce.1, capture_kind).into(),
+                            ))
                             .await
                             .is_err()
                         {
@@ -3638,7 +3652,10 @@ mod tests {
             let target = crate::tmux::test_helpers::only_pane_id(&before);
             crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
             let kind = if agent {
-                LiveKind::Agent { stopped: false }
+                LiveKind::Agent {
+                    stopped: false,
+                    launch_at: None,
+                }
             } else {
                 LiveKind::Shell
             };
@@ -3714,7 +3731,10 @@ mod tests {
             (true, CLOSE_CODE_PTY_DEAD),
             (false, CLOSE_CODE_TRY_AGAIN_LATER),
         ] {
-            let kind = LiveKind::Agent { stopped };
+            let kind = LiveKind::Agent {
+                stopped,
+                launch_at: None,
+            };
             let name = crate::tmux::Session::generate_name("fedcba9876543210", "never_started");
             assert!(matches!(window_pane_lookup(&name), PaneLookup::Gone));
             assert!(crate::tmux::session_confirmed_absent_live(&name));

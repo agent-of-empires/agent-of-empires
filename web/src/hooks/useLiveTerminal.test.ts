@@ -886,7 +886,10 @@ describe("size owner", () => {
       );
       const ws = FakeWS.sockets[0]!;
       ws.open();
+      act(() => result.current.claimAfterResize(1000));
       rerender(true);
+      act(() => vi.advanceTimersByTime(1000));
+      expect(claims(ws)).toEqual(["claim_if_vacant"]);
       ws.readyState = FakeWS.CLOSED;
       act(() => ws.onclose?.(new CloseEvent("close", { code: 4001 })));
       expect(result.current.state).toMatchObject({ paneDead: true, reconnecting: false });

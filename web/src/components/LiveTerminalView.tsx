@@ -85,13 +85,23 @@ const SURFACES = {
   },
 };
 
-function restartGeneration(session: SessionResponse, previous: SessionResponse, pending: number | null) {
+function restartGeneration(
+  session: SessionResponse,
+  previous: SessionResponse,
+  pending: number | null,
+  attached?: string,
+) {
   const { status, lifecycle_generation: generation, lifecycle_reservation: reservation } = session;
   if (reservation && reservation.op !== "launch") return null;
   if (status === "Error") return generation + 1;
   if (status === "Starting") {
     if (reservation) return generation;
     return pending ?? previous.lifecycle_generation + 1;
+  }
+  if (session.agent_launch_at) {
+    if (session.agent_launch_at === attached) return null;
+    const advanced = generation > previous.lifecycle_generation || previous.lifecycle_reservation?.op === "launch";
+    if (advanced && session.agent_launch_at !== previous.agent_launch_at) return generation;
   }
   return pending;
 }
@@ -255,11 +265,12 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     return highlightsFreeTextOption(rows.slice(top).map(stripAnsi), freeText, wrapped);
   }, [freeText, frame]);
   // A new policy object revokes write admission, so only these fences replace it.
-  const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
+  const launch = surface === "agent" ? session.agent_launch_at : undefined;
+  const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex, launch });
   useLayoutEffect(() => {
-    policyRef.current = { readOnly, errorHeld, sessionId: session.id, surface, terminalIndex };
+    policyRef.current = { readOnly, errorHeld, sessionId: session.id, surface, terminalIndex, launch };
     if (readOnly) inputRef.current?.blur();
-  }, [readOnly, errorHeld, session.id, surface, terminalIndex]);
+  }, [readOnly, errorHeld, session.id, surface, terminalIndex, launch]);
   const awaitingStart = ensureAfterStart && session.status === "Starting";
   const startRef = useRef({ status: session.status, awaitingStart });
   useLayoutEffect(() => {
@@ -564,12 +575,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     return () => window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
   }, [active, focusSelf, focusTarget, focusIndex, focusSession]);
 
-  const { paneDead, connected } = live.state;
-  const awaitingPane = paneDead || live.state.reconnecting || (connected && live.state.transport === null);
+  const { paneDead, connected, agentLaunchAt } = live.state;
   const prevStatusRef = useRef({ session, connected });
   const startedRef = useRef(false);
   const restartAtRef = useRef<number | null>(session.status === "Starting" ? session.lifecycle_generation : null);
-  const disconnectedAtRef = useRef<number | null>(null);
   useEffect(() => {
     const { id, status, lifecycle_generation: generation, lifecycle_reservation: reservation } = session;
     const prev = prevStatusRef.current;
@@ -578,18 +587,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     const opened = connected && !prev.connected;
     if (reset || readOnly || opened) startedRef.current = false;
     else if (prev.session.status === "Stopped" && isSessionActive(status)) startedRef.current = true;
-    restartAtRef.current =
-      reset || (opened && status !== "Starting")
-        ? null
-        : restartGeneration(session, prev.session, restartAtRef.current);
-    if (reset || !awaitingPane || reservation) disconnectedAtRef.current = null;
-    else disconnectedAtRef.current ??= prev.session.lifecycle_generation;
-    const resynced =
-      disconnectedAtRef.current !== null &&
-      generation > disconnectedAtRef.current &&
-      session.agent_pane?.state === "alive";
+    restartAtRef.current = reset ? null : restartGeneration(session, prev.session, restartAtRef.current, agentLaunchAt);
     const restarted =
-      (resynced || (restartAtRef.current !== null && generation >= restartAtRef.current)) &&
+      restartAtRef.current !== null &&
+      generation >= restartAtRef.current &&
       !reservation &&
       (status === "Running" || status === "Waiting" || status === "Idle");
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
@@ -597,11 +598,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       const ensure = startedRef.current;
       startedRef.current = false;
       restartAtRef.current = null;
-      disconnectedAtRef.current = generation;
       if (ensure) void retryEnsure();
       else manualReconnect();
     }
-  }, [session, paneDead, connected, awaitingPane, surface, retryEnsure, manualReconnect, readOnly]);
+  }, [session, paneDead, connected, surface, retryEnsure, manualReconnect, readOnly, agentLaunchAt]);
 
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
   const openKeyboard = useCallback(() => {
