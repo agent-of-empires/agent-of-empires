@@ -1243,8 +1243,8 @@ impl Instance {
         self.record_launch_declaration(prepared.launch_declaration.take());
         if let Some(execution) = prepared.execution.take() {
             let attested = self.attested_claude_store_route(&execution);
-            let native_launch =
-                matches!(execution.agent, super::execution::NativeAgent::Builtin(_));
+            let plugin_captures = execution.agent.capture_backend()
+                == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
             let container_cwd = execution
                 .inputs
                 .container
@@ -1298,7 +1298,7 @@ impl Instance {
                         provenance: ConversationProvenance::Preallocated,
                         transcript_path: None,
                     });
-                if native_launch
+                if !plugin_captures
                     && matches!(prepared.expected_conversation.intent, ResumeIntent::Default)
                     && super::execution::transcript_confirms_reserved_claude_conversation(
                         &binding,
@@ -2036,6 +2036,40 @@ mod tests {
             assert_eq!(minted.session_id, sid);
             assert_eq!(minted.launch_id == launch_id, !resumes);
         }
+    }
+
+    /// A launch-only takeover captures nothing, so core still confirms the reserved id and takes
+    /// an explicit rebind.
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_only_takeover_leaves_the_conversation_to_core() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().canonicalize().unwrap();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let (_reload, _home, _path, _env, mut inst) = sidecar_takeover(tmp.path(), &store, sid);
+        crate::plugin::host_api::tests::install_plugin_manifest(
+            "aoe.capture",
+            "id = \"aoe.capture\"\nname = \"Launch\"\nversion = \"1.0.0\"\napi_version = 75\n\
+             [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n\
+             [agent_integrations.launch]\nmodel_flag = \"--model\"\n",
+        );
+        inst.agent_session_binding.as_mut().unwrap().provenance =
+            ConversationProvenance::Preallocated;
+
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        assert!(matches!(
+            prepared.execution.as_ref().unwrap().agent,
+            NativeAgent::Declared(_)
+        ));
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        assert!(inst.launch_declaration.is_some());
+        assert_eq!(
+            inst.agent_session_binding.as_ref().unwrap().provenance,
+            ConversationProvenance::Observed
+        );
+        inst.asserted_resume_binding(sid, None).unwrap();
     }
 
     /// A takeover that mints no id drops the unwritten one, since no launch of it could resume.

@@ -249,7 +249,7 @@ fn ensure_claude_store_root(
 ///
 /// `container_cwd` is the cwd a sandboxed agent sees, under which it names its project.
 ///
-/// Only for a launch that ran core's own definition: a plugin answers for its conversations.
+/// Not for a launch whose plugin captures: that plugin answers for its conversations.
 pub(super) fn transcript_confirms_reserved_claude_conversation(
     binding: &ConversationBinding,
     container_cwd: Option<&str>,
@@ -3200,14 +3200,16 @@ fn resume_contract(
         )
     };
     let builtin = crate::agents::native_definition(&execution.agent);
-    // The declaration names the backend of its own launches even where a retained
-    // built-in identity still answers. A binding without a store is always a
-    // declaration's; one with a store stays with the built-in reader otherwise.
+    // A binding without a store is always a declaration's. One with a store stays with
+    // the built-in reader unless a declaration that resumes its own launches made it.
     if execution.agent == own_tool {
-        if let Some(declared) =
-            declared.filter(|_| plugin_launch || builtin.is_none() || execution.stores.is_empty())
+        if let Some(answer) = declared
+            .map(|declared| declared.with_definition(contract).unwrap_or((false, None)))
+            .filter(|(resumes, _)| {
+                builtin.is_none() || execution.stores.is_empty() || (plugin_launch && *resumes)
+            })
         {
-            return declared.with_definition(contract).unwrap_or((false, None));
+            return answer;
         }
     }
     builtin.map_or((false, None), contract)
