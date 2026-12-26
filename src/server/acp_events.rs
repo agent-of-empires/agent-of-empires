@@ -4,6 +4,7 @@
 use crate::server::push::{publish_boot_seed, publish_status_change, StatusChange};
 use crate::session::Instance;
 use crate::session::Status;
+use anyhow::Context as _;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
@@ -1372,8 +1373,12 @@ async fn keep_logged_changes(state: &Arc<AppState>, id: &str) -> anyhow::Result<
     tokio::task::spawn_blocking(move || {
         keep_logged_changes_of(&owner, &row)?;
         let mut rows = owner.instances.blocking_write();
-        if let Some(row) = rows.iter_mut().find(|current| current.id == row.id) {
-            row.acp_log_matched = true;
+        // A reload may have replaced the row since; that one is still unmatched.
+        if let Some(current) = rows
+            .iter_mut()
+            .find(|current| current.id == row.id && current.acp_change_seq == row.acp_change_seq)
+        {
+            current.acp_log_matched = true;
         }
         Ok(())
     })
@@ -1406,10 +1411,11 @@ fn keep_logged_changes_of(state: &AppState, row: &Instance) -> anyhow::Result<()
     {
         let mut kept = unstored.lock().unwrap_or_else(|e| e.into_inner());
         if journaled.is_some() {
-            if let Some(entry) = kept.get_mut(&row.id) {
-                entry.changes.extend(changes);
-                entry.replayed = entry.changes.len();
-            }
+            let entry = kept
+                .get_mut(&row.id)
+                .context("the session's kept changes landed meanwhile")?;
+            entry.changes.extend(changes);
+            entry.replayed = entry.changes.len();
         } else {
             kept.remove(&row.id);
             if !changes.is_empty() {
