@@ -787,7 +787,7 @@ mod tests {
         };
         let mut antigravity = row("antigravity");
         antigravity.preserve_files.push("hooks.json".into());
-        for (file, refused) in [("hooks.json", true), ("other.json", false)] {
+        for (file, refused) in [("hooks.json", true), ("mcp_config.json", false)] {
             let mut claude = row("claude");
             claude.rewrite_home_paths.as_mut().unwrap().files = vec![file.into()];
             let seeds = SeedRows {
