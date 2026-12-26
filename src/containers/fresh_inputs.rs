@@ -379,13 +379,7 @@ pub(super) enum HostFiles {
 impl HostFiles {
     /// Whether the bind source `root` names the same file for the runtime as here.
     pub(super) fn include(self, root: &str) -> bool {
-        // Docker Desktop's VM names files this way, a Windows drive's too. It and Rancher Desktop
-        // stage each bind of a WSL distribution at a path of their own, which is not always
-        // mounted or readable, whatever the socket looks like.
-        let staged = root.starts_with("/run/desktop/mnt/host/")
-            || root.contains("/docker-desktop-bind-mounts/")
-            || root.contains("/rancher-desktop/run/docker-mounts/");
-        !staged
+        !is_staged(root)
             && match self {
                 Self::Same => true,
                 Self::Shared => Path::new(root).exists(),
@@ -393,6 +387,15 @@ impl HostFiles {
                 Self::Unseen => false,
             }
     }
+}
+
+/// Whether an engine made up the bind source `root`: Docker Desktop's VM names files this way, a
+/// Windows drive's too, and it and Rancher Desktop stage each bind of a WSL distribution at a path
+/// of their own, which is not always mounted or readable, whatever the socket looks like.
+pub(super) fn is_staged(root: &str) -> bool {
+    root.starts_with("/run/desktop/mnt/host/")
+        || root.contains("/docker-desktop-bind-mounts/")
+        || root.contains("/rancher-desktop/run/docker-mounts/")
 }
 
 /// Whether `path` is below the home directory, both as written and with links followed.
@@ -403,11 +406,13 @@ fn in_home(path: &str) -> bool {
     })
 }
 
-/// What a container's record keeps of the bind source AoE asked for.
+/// What a container's record keeps of the bind source AoE asked for: the path and the file it
+/// leads to here, so a link that leads elsewhere since is another source.
 pub(super) fn source_digest(source: &str) -> String {
     use sha2::{Digest, Sha256};
     let path = lexical_normalize(Path::new(source));
-    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+    let asked = format!("{}\0{}", path.display(), canonical(&path));
+    let digest = Sha256::digest(asked.as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

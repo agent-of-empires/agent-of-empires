@@ -83,7 +83,7 @@ To recreate a container, choose **More > Recreate container** in the session's c
 
 A Podman container created before AoE recorded these sources is also kept when it holds a provider variable or mount that a new one would not get: recreate it once. On Docker and Apple Container AoE replaces it.
 
-AoE recognizes an unchanged bind by a digest of its source that it records at creation, because an engine can report another path than the one it was given. A container without that record keeps a bind whose reported source is not a file AoE can see: recreate the container if you changed that source.
+AoE recognizes an unchanged bind by a digest of its source that it records at creation, because an engine can report another path than the one it was given. A container without that record keeps a bind when Docker Desktop or Rancher Desktop reports a path of its own making for it, as they do in a WSL distribution: recreate the container if you changed that source.
 
 If `containers.conf` also supplies a value or mount that you withdraw from AoE, or that an updated image drops, AoE replaces the container once and then refuses the next launch, because the new container holds it with no source AoE reads.
 

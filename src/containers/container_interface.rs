@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::error::{DockerError, Result};
 use super::fresh_inputs::{
-    covering, delivered, differ_in_depth, same_file_here, seen, source_digest, Delivered,
-    FreshImage, FreshInputs, HostFiles, MountSource, Mounted,
+    covering, delivered, differ_in_depth, is_staged, same_file_here, seen, source_digest,
+    Delivered, FreshImage, FreshInputs, HostFiles, MountSource, Mounted,
 };
 use super::runtime::RuntimeKind;
 
@@ -277,16 +277,16 @@ impl CreatedFor {
     }
 
     /// Whether the bind `held` was asked for with `source`, going by the record or, without
-    /// one, by the source the runtime reports. One that names no file of this machine counts as
-    /// unchanged: a new container could report such a path again.
-    fn asked_for(&self, held: &Mounted, source: &str, files: impl FnOnce() -> HostFiles) -> bool {
+    /// one, by the source the runtime reports. One the engine made up shows no change and counts
+    /// as unchanged: a new container would report such a path again.
+    fn asked_for(&self, held: &Mounted, source: &str) -> bool {
         let over = |name: &String| std::path::Path::new(name).starts_with(&held.path);
         match self {
             Self::Sources(sources) if sources.inputs.iter().any(over) => {
                 let asked = sources.asked.get(&*held.path.to_string_lossy());
                 asked.is_some_and(|asked| *asked == source_digest(source))
             }
-            _ => held.host().is_some_and(|held| !files().include(held)),
+            _ => held.host().is_some_and(is_staged),
         }
     }
 }
@@ -432,7 +432,7 @@ impl ContainerConfig {
                     continue;
                 };
                 let differs = mount.host().is_some_and(|held| held != source);
-                if differs && created_for.asked_for(mount, source, files) {
+                if differs && created_for.asked_for(mount, source) {
                     mount.set_host(source);
                 }
             }
@@ -1226,18 +1226,25 @@ mod tests {
     /// distribution, Rancher Desktop another one for every container.
     #[test]
     fn an_engines_own_path_for_a_bind_does_not_make_it_another_one() {
-        use HostFiles::{Same, Shared, Unseen};
+        use HostFiles::{Same, Shared, SharedHome, Unseen};
         let dir = tempfile::tempdir().unwrap();
         for file in ["a", "b", "key"] {
             std::fs::write(dir.path().join(file), "").unwrap();
         }
+        let relink = |file: &str| {
+            let link = dir.path().join("link");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(dir.path().join(file), link).unwrap();
+        };
         let desktop = "/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/1f";
         let drive = "/run/desktop/mnt/host/c/Users/me/a";
         let rancher = "/mnt/wsl/rancher-desktop/run/docker-mounts/6f9619ff";
         let (a, b, parent) = ("a=/root/key", "b=/root/key", "=/root");
+        let link = "link=/root/key";
         let (same, replaced) = (Some(true), Some(false));
-        // (files, reported source, whether the container has a record, the bind at creation and
-        // at the launch, reused)
+        // (files, reported source with @ for the directory, whether the container has a record,
+        // the bind at creation and at the launch, reused); `link` leads to `a` at the creation
+        // and to `b` at the launch.
         let rows = [
             // 680f284dbf replaced the unchanged ones on every launch, or refused the parent.
             (Same, desktop, true, a, a, same),
@@ -1251,13 +1258,20 @@ mod tests {
             (Same, desktop, true, parent, "", None),
             (Same, desktop, false, a, a, same),
             (Same, rancher, false, a, a, same),
-            (Shared, "/vm/a", false, a, a, same),
-            // Without a record such a source does not show a change either.
+            // Without a record such a source shows no change, unlike any other.
             (Same, desktop, false, a, b, same),
-            (Same, "/vm/a", false, a, b, replaced),
+            (Unseen, "/srv/a", false, a, b, replaced),
+            (Shared, "/srv/a", false, a, b, replaced),
+            (SharedHome, "@/a", false, a, b, replaced),
+            // d2771844ff kept these: an engine can report the file a link led to.
+            (Same, "@/a", true, link, link, replaced),
+            (Shared, "/srv/a", true, link, link, replaced),
+            (Same, desktop, true, link, link, replaced),
         ];
         for row in rows {
             let (files, reported, record, created, launched, reused) = row;
+            let reported = reported.replace('@', &dir.path().to_string_lossy());
+            relink("a");
             let plan = |bind: &str| ContainerConfig {
                 provider_inputs: ["/root/key".to_string()].into(),
                 volumes: Vec::from_iter(bind.split_once('=').map(|(file, path)| VolumeMount {
@@ -1273,13 +1287,14 @@ mod tests {
                 let sources = created.sources_at_create(RuntimeKind::Docker, no_other, |_| None);
                 let names = CreatedFor::Names(created.provider_inputs.clone());
                 let sources = sources.filter(|_| record);
+                relink("b");
                 let matched = plan(launched).provider_inputs_match(
                     RuntimeKind::Docker,
                     sources.map_or(names, CreatedFor::Sources),
                     || Ok(vec![]),
                     |_| Ok(FreshImage::default()),
                     |_| {
-                        let source = || MountSource::Host(reported.to_string());
+                        let source = || MountSource::Host(reported.clone());
                         let binds = created.volumes.iter();
                         let binds = binds.map(|v| Mounted::new(&v.container_path, source(), true));
                         Ok(binds.collect())
