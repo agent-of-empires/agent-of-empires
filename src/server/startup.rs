@@ -1858,7 +1858,12 @@ fn browser_url(
 /// Keeps the cached plugin update check fresh for every Client. A tick costs no
 /// network until a result is older than the AoE update interval.
 async fn refresh_plugin_updates_loop() {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+    // Not at once: the first check holds the plugin lock, and whatever started
+    // this Daemon may be about to take it.
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(3600),
+    );
     loop {
         tick.tick().await;
         if crate::session::get_update_settings()

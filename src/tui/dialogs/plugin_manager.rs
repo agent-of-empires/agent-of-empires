@@ -740,7 +740,11 @@ impl PluginManagerDialog {
             // safe update has nothing to dismiss, so `n` just closes.
             KeyCode::Char('n') => {
                 if review.consent.is_some() {
-                    match crate::plugin::install::dismiss_update(&review.id, &review.fingerprint) {
+                    match crate::plugin::install::dismiss_update(
+                        &review.id,
+                        &review.fingerprint,
+                        Some(&review.to_version),
+                    ) {
                         Ok(()) => {
                             // Flag the config write so an embedding surface
                             // resyncs and cannot clobber the dismissal.

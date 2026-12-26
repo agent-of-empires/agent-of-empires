@@ -1024,6 +1024,46 @@ pub(super) fn github_api_base() -> String {
         .unwrap_or_else(|_| crate::github::DEFAULT_GITHUB_API_BASE.to_string())
 }
 
+/// The release a fetched release-binary candidate downloads from, and the asset
+/// name it wants there.
+async fn find_release(
+    client: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    fetched: &FetchedPlugin,
+    asset_template: &str,
+) -> Result<(crate::github::GitHubRelease, String)> {
+    let release = match fetched.requested_ref.as_deref() {
+        Some(tag) => client
+            .release_by_tag(owner, repo, tag)
+            .await
+            .with_context(|| format!("no release tagged {tag:?} for {owner}/{repo}"))?,
+        None => client
+            .latest_release(owner, repo)
+            .await
+            .with_context(|| format!("no latest release for {owner}/{repo}"))?,
+    };
+    let wanted = render_asset_template(asset_template, &fetched.manifest.version).into();
+    Ok((release, wanted))
+}
+
+/// Whether the candidate can be downloaded here, without downloading it. True
+/// for a candidate that ships no release binary.
+pub(super) async fn has_release_asset(fetched: &FetchedPlugin) -> Result<bool> {
+    let (PluginSource::Github { owner, repo, .. }, Some(RuntimeSpec::ReleaseBinary { asset, .. })) =
+        (&fetched.source, &fetched.manifest.runtime)
+    else {
+        return Ok(true);
+    };
+    let client = GitHubClient::unauthenticated(GitHubClientConfig {
+        api_base: github_api_base(),
+        user_agent: DEFAULT_USER_AGENT.to_string(),
+        timeout: Duration::from_secs(60),
+    })?;
+    let (release, wanted) = find_release(&client, owner, repo, fetched, asset).await?;
+    Ok(release.assets.iter().any(|a| a.name == wanted))
+}
+
 async fn download_release_binary(
     fetched: FetchedPlugin,
     operation: Option<Arc<crate::session::StorageFlock>>,
@@ -1055,18 +1095,8 @@ async fn download_release_binary(
             timeout: Duration::from_secs(60),
         })?;
 
-        let release = match fetched.requested_ref.as_deref() {
-            Some(tag) => client
-                .release_by_tag(owner, repo, tag)
-                .await
-                .with_context(|| format!("no release tagged {tag:?} for {owner}/{repo}"))?,
-            None => client
-                .latest_release(owner, repo)
-                .await
-                .with_context(|| format!("no latest release for {owner}/{repo}"))?,
-        };
-
-        let wanted = render_asset_template(asset_template, &fetched.manifest.version);
+        let (release, wanted) =
+            find_release(&client, owner, repo, &fetched, asset_template).await?;
         let asset = release
             .assets
             .iter()

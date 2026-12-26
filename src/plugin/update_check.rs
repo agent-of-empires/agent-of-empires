@@ -60,14 +60,16 @@ pub async fn refresh_stale() {
     check_all(false).await;
 }
 
+/// Read from disk rather than the registry, which does not see an install made
+/// by another process until this one reloads.
 fn targets() -> Vec<Target> {
-    super::registry()
-        .all()
-        .iter()
-        .filter_map(|p| {
+    crate::session::Config::load_or_warn()
+        .plugins
+        .into_iter()
+        .filter_map(|(id, plugin)| {
             Some(Target {
-                id: p.id().to_string(),
-                source: p.source.clone()?,
+                id,
+                source: plugin.source?,
             })
         })
         .collect()
@@ -109,6 +111,14 @@ async fn check_all(force: bool) -> Vec<UpdateStatus> {
     }
     // With no lockfile nothing can be matched, so keep what is stored.
     if lock.is_ok() {
+        for (id, stored) in load_cache().entries {
+            if entries
+                .get(&id)
+                .is_some_and(|e| e.checked_at < stored.checked_at)
+            {
+                entries.insert(id, stored);
+            }
+        }
         save_cache(&Cache {
             aoe_version: env!("CARGO_PKG_VERSION").to_string(),
             entries,
@@ -193,9 +203,45 @@ fn announce(
         .filter(|s| !matches!(PluginSource::parse(&s.source), Ok(PluginSource::Local(_))))
         .filter_map(|s| {
             let version = s.available?;
-            (dismissed.get(&s.id) != Some(&version)).then_some(PendingUpdate { id: s.id, version })
+            let covered = dismissed.get(&s.id).is_some_and(|d| covers(d, &version));
+            (!covered).then_some(PendingUpdate { id: s.id, version })
         })
         .collect()
+}
+
+/// Whether dismissing `dismissed` also silences `version`: the same one, or an
+/// older one a stale cache still names.
+fn covers(dismissed: &str, version: &str) -> bool {
+    dismissed == version
+        || (crate::update::versions_are_orderable(dismissed, version)
+            && !is_newer_version(version, dismissed))
+}
+
+/// Silences the notice for a declined update. `reviewed` is the version the
+/// consent dialog showed, which may be newer than the cached one; a
+/// branch-tracked plugin is announced by commit, so only the cached one applies.
+pub fn dismiss_declined(id: &str, reviewed: Option<&str>) -> anyhow::Result<()> {
+    let Some(status) = cached().into_iter().find(|s| s.id == id) else {
+        return Ok(());
+    };
+    let by_release = matches!(
+        PluginSource::parse(&status.source),
+        Ok(PluginSource::Github {
+            reference: None,
+            ..
+        })
+    );
+    let Some(version) = reviewed
+        .filter(|_| by_release)
+        .map(str::to_string)
+        .or(status.available)
+    else {
+        return Ok(());
+    };
+    dismiss(&[PendingUpdate {
+        id: id.to_string(),
+        version,
+    }])
 }
 
 /// Stops announcing these versions; a newer one is announced again.
@@ -387,7 +433,6 @@ async fn github_available(
     // Staging is shared with installs, so a check holds the operation lease it
     // stages under, as preview and update do.
     let operation = super::install::begin_operation().map_err(|e| format!("{e:#}"))?;
-    *probed = Some(remote.clone());
     // The periodic check leaves the release binary to the update itself, so it
     // holds the operation lock briefly and can be abandoned at any point.
     let fetched = if with_binary {
@@ -398,10 +443,24 @@ async fn github_available(
     .map_err(|e| format!("{e:#}"))?;
     // The ref may have moved since the probe, so report the commit the reviewed
     // candidate actually resolved to.
-    let reported_commit = fetched.resolved_commit.clone().unwrap_or(remote);
+    let reported_commit = fetched
+        .resolved_commit
+        .clone()
+        .unwrap_or_else(|| remote.clone());
     let version = candidate_version(target, &fetched);
+    let downloadable = if with_binary {
+        Ok(true)
+    } else {
+        super::fetch::has_release_asset(&fetched).await
+    };
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
-    let Some(version) = version.map_err(|e| format!("{e:#}"))? else {
+    let downloadable = downloadable.map_err(|e| format!("{e:#}"))?;
+    // Only from here is the candidate judged; a failed fetch is retried.
+    *probed = Some(remote);
+    let Some(version) = version
+        .map_err(|e| format!("{e:#}"))?
+        .filter(|_| downloadable)
+    else {
         return Ok(None);
     };
     let moved = !reported_commit.eq_ignore_ascii_case(&current_commit);

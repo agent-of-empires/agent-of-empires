@@ -2335,7 +2335,7 @@ pub fn nudge_daemon_enabled(changes: Vec<(String, bool)>) {
     });
 }
 
-pub fn dismiss_update(id: &str, fingerprint: &str) -> Result<()> {
+pub fn dismiss_update(id: &str, fingerprint: &str, version: Option<&str>) -> Result<()> {
     let _operation = begin_operation()?;
     update_config(|config| {
         let Some(entry) = config.plugins.get_mut(id) else {
@@ -2347,10 +2347,8 @@ pub fn dismiss_update(id: &str, fingerprint: &str) -> Result<()> {
         entry.dismissed_update = Some(fingerprint.to_string());
         Ok(())
     })??;
-    // The update notice names a version, not a fingerprint: silence the one it shows.
-    let mut shown = super::update_check::pending();
-    shown.retain(|update| update.id == id);
-    super::update_check::dismiss(&shown)
+    // The update notice names a version, not a fingerprint.
+    super::update_check::dismiss_declined(id, version)
 }
 
 fn skip_reason(prepared: &Prepared) -> String {

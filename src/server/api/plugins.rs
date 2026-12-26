@@ -1382,6 +1382,9 @@ pub async fn apply_plugin_update(
 pub struct DismissUpdateBody {
     /// The fingerprint of the update the user declined, from the preview.
     pub fingerprint: String,
+    /// The version the user declined, so its update notice stops too.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// `POST /api/plugins/{id}/update/dismiss`: record that the user declined an
@@ -1400,7 +1403,7 @@ pub async fn dismiss_plugin_update(
     }
     let plugin = id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        plugin::install::dismiss_update(&id, &body.fingerprint)
+        plugin::install::dismiss_update(&id, &body.fingerprint, body.version.as_deref())
     })
     .await;
     match result {
