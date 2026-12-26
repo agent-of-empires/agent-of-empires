@@ -185,7 +185,7 @@ impl AgentRegistry {
             if crate::agents::fake_agent_enabled() {
                 defaults.push((
                     "fake-agent",
-                    "claude-agent-acp",
+                    "fake-agent-acp",
                     &[],
                     "Test-only agent, served by the fake ACP adapter",
                 ));
