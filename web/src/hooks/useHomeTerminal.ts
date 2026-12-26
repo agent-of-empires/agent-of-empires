@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 import { fetchHomeTerminals, killTerminal } from "../lib/api";
 import { subscribeHomeShells } from "../lib/homeShells";
@@ -24,7 +25,6 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
   const { panel, currentTabs, show, hide, closeTab } = usePagePanel();
   const [running, setRunning] = useState<number[]>([]);
   const mounted = useRef(true);
-  const closing = useRef(new Set<string>());
   const toggleRef = useRef<HTMLButtonElement>(null);
   const refresh = useCallback(async () => {
     const shells = await fetchHomeTerminals();
@@ -96,14 +96,18 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
       if (index === null) reportError("No more terminals can be opened. Close one first.");
       else open(homeTabId(index));
     },
-    /** Shell 0 of any owner only hides; the others end with their tab, which stays if the Daemon refuses. */
+    /** Shell 0 of any owner only hides; the others end with their tab, which stays if the Daemon refuses. Focus that
+     *  goes with the tab moves to the one in its place, or to the top bar's button after the last. */
     close: async (tabId: string) => {
-      // A second answer could close a new tab that took the number.
-      if (closing.current.has(tabId)) return;
-      closing.current.add(tabId);
       const { sessionId, index } = parseTerminalTabId(tabId)!;
-      if (index === 0 || (await killTerminal(sessionId, index))) closeTab(tabId);
-      closing.current.delete(tabId);
+      if (index >= 1 && !(await killTerminal(sessionId, index))) return;
+      const strip = () => [...document.querySelectorAll<HTMLElement>(`[${PAGE_PANEL_ATTR}] [role=tab]`)];
+      const focused = document.activeElement;
+      const at = strip().findIndex((tab) => tab.parentElement?.contains(focused));
+      flushSync(() => closeTab(tabId));
+      if (focused?.isConnected) return;
+      const left = strip();
+      (left.at(Math.min(at, left.length - 1)) ?? toggleRef.current)?.focus();
     },
     activate: show,
   };

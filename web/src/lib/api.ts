@@ -631,11 +631,21 @@ export async function pasteImage(
   throw new PasteImageError(reply.status === 400 ? "unsupported" : "failed");
 }
 
+const kills = new Map<string, Promise<boolean>>();
+
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
  *  is the primary terminal shared with the native TUI and cannot be killed
  *  from the web UI (the server rejects it); closing that tab only hides it. The home terminal's work alike, except
- *  that one which ended needs no request. */
-export async function killTerminal(id: string, index: number): Promise<boolean> {
+ *  that one which ended needs no request. A second close shares the first's answer: a later one of its own could close
+ *  a new tab with the same number. */
+export function killTerminal(id: string, index: number): Promise<boolean> {
+  const shell = `${id}:${index}`;
+  const kill = kills.get(shell) ?? sendKill(id, index).finally(() => kills.delete(shell));
+  kills.set(shell, kill);
+  return kill;
+}
+
+async function sendKill(id: string, index: number): Promise<boolean> {
   try {
     if (id !== HOME_OWNER) return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
     await homeStarts.get(index);

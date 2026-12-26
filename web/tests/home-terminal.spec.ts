@@ -77,8 +77,9 @@ test("Ctrl+` and the top bar open This computer on a page without a Session, and
 
   await page.getByRole("button", { name: "New terminal for This computer" }).click();
   await expect(page.getByTestId("pane-tab-terminal:home:2")).toHaveText("This computer · 3");
-  await page.getByRole("button", { name: "Close this computer · 3" }).click();
+  await page.getByRole("button", { name: "Close this computer · 3" }).press("Enter");
   await expect(page.getByTestId("pane-tab-terminal:home:2")).toHaveCount(0);
+  await expect(first).toBeFocused();
   expect(calls).toContain('DELETE?index=2{"input_pane":"?index=2#1"}');
 
   await toggle.click();
@@ -86,8 +87,9 @@ test("Ctrl+` and the top bar open This computer on a page without a Session, and
   await toggle.click();
   await expect(first).toBeVisible();
   // Shell 0 only hides: the TUI shows it too.
-  await page.getByRole("button", { name: "Close this computer", exact: true }).click();
+  await page.getByRole("button", { name: "Close this computer", exact: true }).press("Enter");
   await expect(first).toHaveCount(0);
+  await expect(toggle).toBeFocused();
   expect(calls.filter((c) => c.startsWith("DELETE?index=0"))).toEqual([]);
 });
 
@@ -143,9 +145,11 @@ test("two quick clicks on + start two shells, and none starts while the running 
 
 test("a second click on close, while the first waits, ends nothing more", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
-  const { calls, held, sockets } = await boot(page, "/settings");
+  // A Session's docks, which close a tab on their own.
+  const { calls, held, sockets } = await boot(page, "/session/pinch-test", [1]);
   await page.getByTestId("pane-toggle-terminal").click();
-  await page.getByRole("button", { name: "New terminal for This computer" }).click();
+  await page.getByTestId("terminal-switcher-toggle").click();
+  await page.getByTestId("terminal-switcher-item-home-1-host").click();
   await expect.poll(() => sockets.has("?index=1")).toBe(true);
   const deletes = () => calls.filter((c) => c.startsWith("DELETE")).length;
   const answer = Promise.withResolvers<void>();
