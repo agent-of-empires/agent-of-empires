@@ -1573,7 +1573,7 @@ impl Instance {
             None => {
                 resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                     profile,
-                    std::path::Path::new(&self.project_path),
+                    self.repo_config_path(),
                 )
                 .session;
                 &resolved
@@ -2530,15 +2530,40 @@ mod tests {
     #[serial_test::serial]
     fn login_admission_reads_repository_providers_in_both_views() {
         let _app = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(project.path().join(".agent-of-empires")).unwrap();
+        // The profile resolves a login agent; the launch repo of a workspace remaps it.
+        crate::session::config::update_config(|c| {
+            let detect_as = &mut c.session.agent_detect_as;
+            detect_as.insert("work-claude".to_string(), "codex".to_string())
+        })
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let checkout = workspace.path().join("app");
+        std::fs::create_dir_all(checkout.join(".agent-of-empires")).unwrap();
         std::fs::write(
-            project.path().join(".agent-of-empires/config.toml"),
+            checkout.join(".agent-of-empires/config.toml"),
             "[session]\nagent_detect_as = { work-claude = \"claude\" }\n",
         )
         .unwrap();
         let mut inst = sandboxed_instance("work-claude");
-        inst.project_path = project.path().to_string_lossy().into_owned();
+        inst.project_path = workspace.path().to_string_lossy().into_owned();
+        inst.workspace_info = Some(crate::session::WorkspaceInfo {
+            branch: "feat".to_string(),
+            workspace_dir: inst.project_path.clone(),
+            repos: vec![crate::session::WorkspaceRepo {
+                name: "app".to_string(),
+                source_path: checkout.to_string_lossy().into_owned(),
+                branch: "feat".to_string(),
+                worktree_path: checkout.to_string_lossy().into_owned(),
+                main_repo_path: checkout.to_string_lossy().into_owned(),
+                managed_by_aoe: true,
+                branch_preexisting: false,
+                base_branch: None,
+                base_branch_override: None,
+                diff_base_generation: 0,
+            }],
+            created_at: crate::time::Timestamp::now(),
+            cleanup_on_delete: true,
+        });
         inst.agent_provider = Some("vertex".to_string());
         let name = inst.effective_profile();
         let config =
