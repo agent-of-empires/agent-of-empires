@@ -85,7 +85,7 @@ An existing host session can still be read and deleted, but not started or resta
 - a Terminal view restart that was already under way when the setting turned on
 - a Daemon restart after which the Daemon can't reconnect to its Structured view worker, for example because an AoE update changed how they connect
 
-AoE checks the setting before most other stops it makes, but that is best effort. To keep a host session's work, finish it before you turn `required` on.
+AoE checks the setting before some stops, such as a Structured view restart you ask for, and refuses them instead, but that is best effort. To keep a host session's work, finish it before you turn `required` on.
 
 A message for a host session in Structured view is accepted only while its worker is running or can be reconnected. Otherwise prompts, queued messages and scheduled messages are refused and not kept. Messages saved earlier stay saved, and scheduled ones can still be cancelled.
 
