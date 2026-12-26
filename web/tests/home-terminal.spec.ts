@@ -143,24 +143,24 @@ test("two quick clicks on + start two shells, and none starts while the running 
   await expect(tabs).toHaveCount(3);
 });
 
-test("a second click on close, while the first waits, ends nothing more", async ({ page }) => {
+test("focus put back into a closing shell moves to the tab that takes its place", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
-  // A Session's docks, which close a tab on their own.
-  const { calls, held, sockets } = await boot(page, "/session/pinch-test", [1]);
+  const { calls, held } = await boot(page, "/settings");
   await page.getByTestId("pane-toggle-terminal").click();
-  await page.getByTestId("terminal-switcher-toggle").click();
-  await page.getByTestId("terminal-switcher-item-home-1-host").click();
-  await expect.poll(() => sockets.has("?index=1")).toBe(true);
-  const deletes = () => calls.filter((c) => c.startsWith("DELETE")).length;
+  const tab = (index: number) => page.getByTestId(`pane-tab-terminal:home:${index}`);
+  for (const index of [1, 2, 3]) {
+    await page.getByRole("button", { name: "New terminal for This computer" }).click();
+    await expect(tab(index)).toBeVisible();
+  }
+  await tab(1).click();
   const answer = Promise.withResolvers<void>();
   held.DELETE = answer.promise;
-  const close = page.getByRole("button", { name: "Close this computer · 2" });
-  await close.click();
-  await expect.poll(deletes).toBe(1);
-  await close.click();
+  await page.getByRole("button", { name: "Close this computer · 2" }).click();
+  await expect.poll(() => calls.some((c) => c.startsWith("DELETE"))).toBe(true);
+  await page.locator("[data-page-terminal-panel] textarea").focus();
   answer.resolve();
-  await expect(page.getByTestId("pane-tab-terminal:home:1")).toHaveCount(0);
-  expect(deletes()).toBe(1);
+  await expect(tab(1)).toHaveCount(0);
+  await expect(tab(2)).toBeFocused();
 });
 
 test("picking the other mode of the shell on screen leaves it ready to type", async ({ page }) => {

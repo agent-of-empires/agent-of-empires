@@ -101,12 +101,11 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
     close: async (tabId: string) => {
       const { sessionId, index } = parseTerminalTabId(tabId)!;
       if (index >= 1 && !(await killTerminal(sessionId, index))) return;
-      const strip = () => [...document.querySelectorAll<HTMLElement>(`[${PAGE_PANEL_ATTR}] [role=tab]`)];
+      const at = currentTabs().filter(tabAvailable).indexOf(tabId);
       const focused = document.activeElement;
-      const at = strip().findIndex((tab) => tab.parentElement?.contains(focused));
       flushSync(() => closeTab(tabId));
       if (focused?.isConnected) return;
-      const left = strip();
+      const left = [...document.querySelectorAll<HTMLElement>(`[${PAGE_PANEL_ATTR}] [role=tab]`)];
       (left.at(Math.min(at, left.length - 1)) ?? toggleRef.current)?.focus();
     },
     activate: show,

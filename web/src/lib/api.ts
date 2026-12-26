@@ -631,28 +631,28 @@ export async function pasteImage(
   throw new PasteImageError(reply.status === 400 ? "unsupported" : "failed");
 }
 
-const kills = new Map<string, Promise<boolean>>();
-
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
  *  is the primary terminal shared with the native TUI and cannot be killed
- *  from the web UI (the server rejects it); closing that tab only hides it. The home terminal's work alike, except
- *  that one which ended needs no request. A second close shares the first's answer: a later one of its own could close
- *  a new tab with the same number. */
+ *  from the web UI (the server rejects it); closing that tab only hides it. */
 export function killTerminal(id: string, index: number): Promise<boolean> {
-  const shell = `${id}:${index}`;
-  const kill = kills.get(shell) ?? sendKill(id, index).finally(() => kills.delete(shell));
-  kills.set(shell, kill);
+  if (id !== HOME_OWNER) return fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+  const kill = homeKills.get(index) ?? killHomeTerminal(index).finally(() => homeKills.delete(index));
+  homeKills.set(index, kill);
   return kill;
 }
 
-async function sendKill(id: string, index: number): Promise<boolean> {
+// Closes without an answer yet. A second one shares it: a later answer of its own could close a new tab with the number.
+const homeKills = new Map<number, Promise<boolean>>();
+
+/** Ends shell `index` of the home terminal. One that ended needs no request. */
+async function killHomeTerminal(index: number): Promise<boolean> {
   try {
-    if (id !== HOME_OWNER) return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
     await homeStarts.get(index);
     const pane = homeShellPane(index);
     if (pane !== null) {
-      const body = { input_pane: JSON.parse(pane) as unknown };
-      if (!(await fetchOk(`/api/home-terminal?index=${index}`, jsonInit("DELETE", body)))) return false;
+      const init = jsonInit("DELETE", { input_pane: JSON.parse(pane) as unknown });
+      const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
+      if (!(await fetchOk(`/api/home-terminal?index=${index}`, { ...init, signal }))) return false;
     }
     homeShellClosed(index);
     return true;
