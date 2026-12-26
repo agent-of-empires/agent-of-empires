@@ -1841,6 +1841,23 @@ describe("plugin results", () => {
   });
 });
 
+it("a device code whose claim hangs is given up, so the screen can go back", { timeout: 1000 }, async () => {
+  const stalls = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
+  try {
+    fetchSpy.mockImplementation(
+      (_, init) =>
+        new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("timeout")))),
+    );
+    const claim = api.claimDeviceCode("BCDFGHJK");
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+    stalls.abort();
+    expect(await claim).toEqual({ ok: false, error: "Network error" });
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
 it("an extension answer the Daemon never confirms counts as failed", { timeout: 1000 }, async () => {
   const stalls = new AbortController();
   const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);

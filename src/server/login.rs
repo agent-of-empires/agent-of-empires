@@ -16,7 +16,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use super::device_code::DeviceCodes;
+use super::device_code::{Collect, DeviceCodes, NewCode};
 use super::secure_store::{check_path_security, write_private};
 use super::AppState;
 pub(crate) use crate::util::binding_secret::decode_binding_secret;
@@ -67,6 +67,37 @@ struct LoginSession {
     user_agent: String,
     /// Deadline value at the last time this session was persisted to disk.
     last_persisted_expires_at: Instant,
+}
+
+impl LoginSession {
+    fn new(binding_secret_bytes: &[u8], created_ip: &str, user_agent: &str) -> Self {
+        let expires_at = Instant::now() + SESSION_LIFETIME;
+        Self {
+            expires_at,
+            binding_hash: hash_binding_secret(binding_secret_bytes),
+            elevated_until: None,
+            elevation_failures: 0,
+            elevation_locked_until: None,
+            created_at: SystemTime::now(),
+            created_ip: created_ip.to_string(),
+            user_agent: user_agent.to_string(),
+            last_persisted_expires_at: expires_at,
+        }
+    }
+}
+
+/// Adds a session; at capacity, the oldest makes room.
+fn add_session(sessions: &mut HashMap<String, LoginSession>, id: &str, session: LoginSession) {
+    if sessions.len() >= MAX_SESSIONS {
+        if let Some(oldest_id) = sessions
+            .iter()
+            .min_by_key(|(_, s)| s.expires_at)
+            .map(|(id, _)| id.clone())
+        {
+            sessions.remove(&oldest_id);
+        }
+    }
+    sessions.insert(id.to_string(), session);
 }
 
 /// A frame load cannot send the device-binding header or the token, so a signed-in request
@@ -180,38 +211,48 @@ impl LoginManager {
         user_agent: &str,
     ) -> String {
         let session_id = super::generate_token();
-        let now = Instant::now();
-        let session = LoginSession {
-            expires_at: now + SESSION_LIFETIME,
-            binding_hash: hash_binding_secret(binding_secret_bytes),
-            elevated_until: None,
-            elevation_failures: 0,
-            elevation_locked_until: None,
-            created_at: SystemTime::now(),
-            created_ip: created_ip.to_string(),
-            user_agent: user_agent.to_string(),
-            last_persisted_expires_at: now + SESSION_LIFETIME,
-        };
-
-        {
-            let mut sessions = self.sessions.write().await;
-
-            // Evict oldest if at capacity
-            if sessions.len() >= MAX_SESSIONS {
-                if let Some(oldest_id) = sessions
-                    .iter()
-                    .min_by_key(|(_, s)| s.expires_at)
-                    .map(|(id, _)| id.clone())
-                {
-                    sessions.remove(&oldest_id);
-                }
-            }
-
-            sessions.insert(session_id.clone(), session);
-        }
-
+        let session = LoginSession::new(binding_secret_bytes, created_ip, user_agent);
+        add_session(&mut self.sessions.write().await, &session_id, session);
         self.persist().await;
         session_id
+    }
+
+    /// Makes a one-time code, unless `owner` has signed out since its request was let in.
+    pub(super) async fn start_device_code(&self, owner: Option<&str>) -> Option<NewCode> {
+        // Signing out ends a session's codes under this lock, so none can slip in after it.
+        let sessions = self.sessions.read().await;
+        let signed_out = owner.is_some_and(|id| !sessions.contains_key(id));
+        (!signed_out).then(|| self.device_codes.start(owner, Instant::now()))
+    }
+
+    /// Signs the browser that claimed `code` in as `session_id`, once it is allowed. The code and
+    /// the session change under one lock, so neither knows of a login that the other does not.
+    pub(super) async fn sign_in_device(
+        &self,
+        code: &str,
+        binding_secret_bytes: &[u8],
+        session_id: &str,
+        ip: std::net::IpAddr,
+        user_agent: &str,
+    ) -> Collect {
+        let answer = {
+            let mut sessions = self.sessions.write().await;
+            let answer =
+                self.device_codes
+                    .collect(code, binding_secret_bytes, session_id, Instant::now());
+            let Collect::SignedIn { replaces } = &answer else {
+                return answer;
+            };
+            // First, so that at the limit it makes the room and no other device is signed out.
+            if let Some(last) = replaces {
+                sessions.remove(last);
+            }
+            let session = LoginSession::new(binding_secret_bytes, &ip.to_string(), user_agent);
+            add_session(&mut sessions, session_id, session);
+            answer
+        };
+        self.persist().await;
+        answer
     }
 
     /// Validate a session.
@@ -434,17 +475,16 @@ impl LoginManager {
 
     /// Invalidate a session (logout).
     pub async fn invalidate_session(&self, session_id: &str) {
-        self.device_codes.close_for_session(session_id);
-        let removed = self.sessions.write().await.remove(session_id).is_some();
-        if removed {
-            self.persist().await;
-        }
+        self.revoke_session(session_id).await;
     }
 
     /// Revoke a single session by id from the connected-devices view.
     pub async fn revoke_session(&self, session_id: &str) -> bool {
-        self.device_codes.close_for_session(session_id);
-        let removed = self.sessions.write().await.remove(session_id).is_some();
+        let removed = {
+            let mut sessions = self.sessions.write().await;
+            self.device_codes.close_for_session(session_id);
+            sessions.remove(session_id).is_some()
+        };
         if removed {
             self.persist().await;
         }
@@ -453,9 +493,9 @@ impl LoginManager {
 
     /// Sign out every device.
     pub async fn logout_all(&self) -> usize {
-        self.device_codes.close_all();
         let count = {
             let mut sessions = self.sessions.write().await;
+            self.device_codes.close_all();
             let n = sessions.len();
             sessions.clear();
             n
@@ -783,50 +823,48 @@ pub struct LoginRequest {
 }
 
 /// Create a device-bound login session and build the success response (cookie and
-/// new-login push).
+/// new-login push). Shared by the passphrase and passkeys.
 pub(super) async fn issue_session(
     state: &Arc<AppState>,
     binding_bytes: &[u8],
     client_ip: std::net::IpAddr,
     headers: &axum::http::HeaderMap,
 ) -> axum::response::Response {
-    issue_named_session(state, binding_bytes, client_ip, headers)
-        .await
-        .1
-}
-
-/// [`issue_session`], with the new session's id. Shared by every way to sign in.
-pub(super) async fn issue_named_session(
-    state: &Arc<AppState>,
-    binding_bytes: &[u8],
-    client_ip: std::net::IpAddr,
-    headers: &axum::http::HeaderMap,
-) -> (String, axum::response::Response) {
-    // Display-only, for the connected-devices label and the new-login push.
-    let user_agent = headers
-        .get(axum::http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
-
+    let user_agent = user_agent(headers);
     let session_id = state
         .login_manager
-        .create_session(binding_bytes, &client_ip.to_string(), &user_agent)
+        .create_session(binding_bytes, &client_ip.to_string(), user_agent)
         .await;
+    signed_in_response(state, &session_id, user_agent)
+}
 
+/// Display-only, for the connected-devices label and the new-login push.
+pub(super) fn user_agent(headers: &axum::http::HeaderMap) -> &str {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+}
+
+/// The answer that signs a browser in as `session_id`, and the push that tells the others.
+pub(super) fn signed_in_response(
+    state: &Arc<AppState>,
+    session_id: &str,
+    user_agent: &str,
+) -> axum::response::Response {
     // Fire-and-forget push to every existing subscriber.
-    let state_for_push = state.clone();
+    let (state_for_push, user_agent) = (state.clone(), user_agent.to_string());
     tokio::spawn(async move {
         trigger_new_login_push(&state_for_push, &user_agent).await;
     });
 
-    let cookie = build_login_cookie(&session_id, state.behind_tunnel);
+    let cookie = build_login_cookie(session_id, state.behind_tunnel);
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
         cookie.parse().expect("cookie format must be valid"),
     );
-    (session_id, response)
+    response
 }
 
 /// POST /api/login
@@ -1401,6 +1439,33 @@ mod tests {
 
     async fn session(mgr: &LoginManager, secret: &[u8]) -> String {
         mgr.create_session(secret, "127.0.0.1", "test-agent").await
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_at_the_session_limit_signs_no_other_device_out() {
+        let mgr = LoginManager::new(Some("example passphrase"));
+        let owner = session(&mgr, &binding(1)).await;
+        let new = mgr.start_device_code(Some(&owner)).await.unwrap();
+        let (phone, ip, now) = (binding(2), "203.0.113.7".parse().unwrap(), Instant::now());
+        mgr.device_codes
+            .claim(&new.code, &phone, "phone", ip, now)
+            .unwrap();
+        assert!(mgr.device_codes.allow(&new.id, Some(&owner), now));
+        for _ in 0..MAX_SESSIONS - 2 {
+            session(&mgr, &binding(3)).await;
+        }
+        for login in ["first", "second"] {
+            let answer = mgr
+                .sign_in_device(&new.code, &phone, login, ip, "phone")
+                .await;
+            assert!(matches!(answer, Collect::SignedIn { .. }));
+            assert!(mgr.session_live(login).await);
+            assert!(mgr.session_live(&owner).await, "the oldest");
+        }
+        assert!(!mgr.session_live("first").await);
+
+        assert!(mgr.revoke_session(&owner).await);
+        assert!(mgr.start_device_code(Some(&owner)).await.is_none());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // Signs in a new device from this one: a one-time code to scan or type, then a number to compare before Allow. The code
-// lives in component state only, and closing the dialog ends it.
+// lives in component state only, and closing the dialog before Allow ends it.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
@@ -94,14 +94,15 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
     setPhase({ ...claimed, busy: true });
     const result = await allowDevice(id);
     if (!mounted.current) return;
-    if (result.ok) openCode.current = null;
+    // The answer may come so late that a new code has taken over.
+    if (result.ok && openCode.current === id) openCode.current = null;
     let after: Phase;
     if (result.ok) after = { kind: "signing_in", id, device };
     else if (result.code === "elevation_required") after = { ...claimed, confirm: true };
     else if (result.code === null) after = { ...claimed, lost: true };
     else after = { kind: "refused", code: result.code, message: result.error };
     // A poll may have seen the outcome first.
-    setPhase((now) => (now.kind === "claimed" ? after : now));
+    setPhase((now) => (now.kind === "claimed" && now.id === id ? after : now));
   }, []);
 
   useEffect(() => {

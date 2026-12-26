@@ -857,7 +857,7 @@ pub struct CredentialFreeCaller(pub IpAddr);
 #[derive(Clone, Copy, Debug)]
 pub struct CallerAddress(pub IpAddr);
 
-fn rate_limited_response(remaining_secs: u64) -> Response {
+pub(super) fn rate_limited_response(remaining_secs: u64) -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
         [("Retry-After", remaining_secs.to_string())],

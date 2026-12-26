@@ -82,7 +82,7 @@ function WaitForAllow({ code, onSuccess, onCancel }: { code: string; onSuccess: 
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const ask = async () => {
-      const answer = await collectDeviceSignIn();
+      const answer = await collectDeviceSignIn(code);
       if (!live) return;
       if (answer.ok) done.current();
       else if (answer.waiting) timer = setTimeout(() => void ask(), POLL_MS);

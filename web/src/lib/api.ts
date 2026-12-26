@@ -3368,16 +3368,11 @@ export type DeviceCodeStatus =
 
 type DeviceCodeRefusal = { ok: false; code: string | null; error: string };
 
-/** Asking again only starts once the last question ended, so one that hangs is given up. */
-const DEVICE_POLL_DEADLINE_MS = 10_000;
+/** For a question whose answer the screen cannot go on without: one that hangs is given up. */
+const withDeadline = (init: RequestInit = {}): RequestInit => ({ ...init, signal: AbortSignal.timeout(10_000) });
 
-async function deviceCodeCall<T>(
-  path: string,
-  method: string,
-  body?: unknown,
-): Promise<{ ok: true; value: T } | DeviceCodeRefusal> {
+async function deviceCodeCall<T>(path: string, init: RequestInit): Promise<{ ok: true; value: T } | DeviceCodeRefusal> {
   try {
-    const init = method === "GET" ? { signal: AbortSignal.timeout(DEVICE_POLL_DEADLINE_MS) } : jsonInit(method, body);
     const { ok, status, payload } = await send(path, init);
     if (ok && payload) return { ok: true, value: payload as T };
     const code = typeof payload?.error === "string" ? payload.error : null;
@@ -3392,39 +3387,39 @@ async function deviceCodeCall<T>(
 }
 
 /** Make a one-time code for a new device. Elevation-gated; a 403 pops the passphrase prompt (fetch interceptor). */
-export const createDeviceCode = () => deviceCodeCall<NewDeviceCode>("/api/login/device-codes", "POST");
+export const createDeviceCode = () => deviceCodeCall<NewDeviceCode>("/api/login/device-codes", jsonInit("POST"));
 
 export const fetchDeviceCodeStatus = (id: string) =>
-  deviceCodeCall<DeviceCodeStatus>(`/api/login/device-codes/${encodeURIComponent(id)}`, "GET");
+  deviceCodeCall<DeviceCodeStatus>(`/api/login/device-codes/${encodeURIComponent(id)}`, withDeadline());
 
 /** Sign in the device that used the code. Elevation-gated, like making the code. */
 export const allowDevice = (id: string) =>
-  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}/allow`, "POST");
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}/allow`, jsonInit("POST"));
 
 export const closeDeviceCode = (id: string) =>
-  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}`, "DELETE");
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}`, jsonInit("DELETE"));
 
 /** Use a code on the new device. The number shows on both devices, for the person to compare. */
 export function claimDeviceCode(code: string): Promise<{ ok: true; number: number } | { ok: false; error: string }> {
   return withBindingSecret("Could not create device binding for this browser", async (secret) => {
-    const claimed = await deviceCodeCall<{ number: number }>("/api/login/device/claim", "POST", {
-      code,
-      device_binding_secret: secret,
-    });
+    const claimed = await deviceCodeCall<{ number: number }>(
+      "/api/login/device/claim",
+      withDeadline(jsonInit("POST", { code, device_binding_secret: secret })),
+    );
     return claimed.ok
       ? { ok: true as const, number: claimed.value.number }
       : { ok: false as const, error: claimed.error };
   });
 }
 
-/** Ask, on the new device, whether it was allowed; the answer that says so signs it in. A failure to reach the Daemon,
+/** Ask, on the new device, whether the code it used was allowed; the answer that says so signs it in. A failure to reach the Daemon,
  *  as when a phone sleeps, keeps it waiting: only the Daemon's own refusal ends the wait. */
-export function collectDeviceSignIn(): Promise<{ ok: boolean; waiting?: boolean; error?: string }> {
+export function collectDeviceSignIn(code: string): Promise<{ ok: boolean; waiting?: boolean; error?: string }> {
   return withBindingSecret("Could not access device binding for this browser", async (secret) => {
-    const reply = await send("/api/login/device/collect", {
-      ...jsonInit("POST", { device_binding_secret: secret }),
-      signal: AbortSignal.timeout(DEVICE_POLL_DEADLINE_MS),
-    }).catch(() => null);
+    const reply = await send(
+      "/api/login/device/collect",
+      withDeadline(jsonInit("POST", { code, device_binding_secret: secret })),
+    ).catch(() => null);
     if (!reply) return { ok: false, waiting: true };
     const { ok, status, payload } = reply;
     if (status === 202) return { ok: false, waiting: true };
