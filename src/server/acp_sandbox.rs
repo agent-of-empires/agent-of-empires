@@ -405,17 +405,6 @@ case "$1" in
         [ "$2" = inspect ]
         case "$*" in *Config.Env*) cat "$root/image-config" 2>/dev/null || echo '[null,null]' ;; esac ;;
     volume) [ "$2" = ls ]; exit 0 ;;
-    # Only what `containers.conf` adds, which here leaves out the volumes of an image.
-    create)
-        [ "$2" = --name ]
-        resource="$root/resources/probe"
-        mkdir "$resource"
-        printf '%s' "$3" > "$resource/name"
-        printf '%s' false > "$resource/running"
-        if [ -e "$root/unseen-env" ]; then cp "$root/unseen-env" "$resource/env"; fi
-        if [ -e "$root/unseen-mounts" ]; then cp "$root/unseen-mounts" "$resource/mounts"; fi
-        echo probe
-        ;;
     exec) exit 1 ;;
     run)
         shift
@@ -1040,7 +1029,7 @@ mod tests {
             ("unseen-mounts", UNSEEN_MOUNT, ("claude", vertex, (None, "", ""), (None, "", ""), refused)),
             // On Podman with `image_volume_mode = "ignore"`, the image now declares a volume
             // under a mount of the user's. e6bc56225b replaced it.
-            (IGNORED, "", ("claude", vertex, (None, "", ""), (None, "", ""), kept)),
+            (IGNORED, "", ("claude", vertex, (None, "", ""), (None, "", ""), refused)),
         ];
         let rows = rows.into_iter().map(|row| ("", "", row)).chain(unseen);
         for (row, running) in rows.flat_map(|row| [(row, false), (row, true)]) {

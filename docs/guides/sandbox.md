@@ -70,17 +70,19 @@ When the session's agent declares [model providers](../plugin-api.md#provider-ro
 - an `--env-file` that is missing, is not a regular file, or has a line the runtime refuses: fix the file or remove the argument;
 - a Podman `--secret` or `--env-merge` that sets a provider variable: pass that variable with `-e` or `environment` instead;
 - a mount of a provider's credential path that AoE also mounts, or one the runtime does not report in a form AoE can compare, such as a Podman overlay (`:O`) or a `--mount` of type `image`: remove it;
-- a directory bind over that path that gains or loses `bind-nonrecursive`: undo that, or remove the container;
+- a directory bind over that path that gains or loses `bind-nonrecursive`: undo that, or recreate the container;
 - a provider variable nothing sets while the session's image is not present locally, so the image may set it: pull the image;
 - a proxy variable a provider declares that Docker's `config.json` sets for some daemons only, or that a remote Podman may forward: set it with `-e`;
-- a provider variable the container holds that no source AoE reads set when it was created, such as `[containers] env` or `env_host` in Podman's `containers.conf`: set it with `environment` or `-e`, or take it out of that file and remove the container, which still holds it;
-- a mount over a provider's credential path with no such source, such as `volumes` or `mounts` in `containers.conf`: mount the file with `extra_volumes` instead, or take it out of that file and remove the container;
-- a difference that Podman's `containers.conf` could undo, when Podman does not say what it adds to a new container: solve the error, or remove the container;
-- a provider variable or mount that the container's own image may have brought, when that image can no longer be read: remove the container.
+- a provider variable the container holds that no source AoE reads set when it was created, such as `[containers] env` or `env_host` in Podman's `containers.conf`: set it with `environment` or `-e`, or take it out of that file and recreate the container, which still holds it;
+- a mount over a provider's credential path with no such source, such as `volumes` or `mounts` in `containers.conf`: mount the file with `extra_volumes` instead, or take it out of that file and recreate the container;
+- on Podman, a volume the image declares over a provider's credential path inside another mount, because `image_volume_mode` in `containers.conf` decides whether a new container gets it: state the mode with `--image-volume=<mode>` in `extra_run_args`;
+- a provider variable or mount that the container's own image may have brought, when that image can no longer be read: recreate the container.
 
-Before AoE replaces a Podman container for a difference `containers.conf` could undo, such as a variable that is no longer set or a volume the image now declares, it asks Podman: it creates a container named `aoe-probe-<sandbox>` from the image without starting it, reads its variables and mounts, and removes it. `image_volume_mode` is honored this way. The sandbox stays when a new one would hold the same.
+To recreate a container, choose **More > Recreate container** in the session's context menu in the web dashboard. The TUI and the CLI have no such action: there, remove the container with the runtime's own command and start the session again. Either way, what was written outside its mounts is lost.
 
-A Podman container created before AoE recorded these sources is also kept when it holds a provider variable or mount that a new one would not get: remove it once, and AoE creates a new one. On Docker and Apple Container AoE replaces it.
+A Podman container created before AoE recorded these sources is also kept when it holds a provider variable or mount that a new one would not get: recreate it once. On Docker and Apple Container AoE replaces it.
+
+If `containers.conf` also supplies a value or mount that you withdraw from AoE, or that an updated image drops, AoE replaces the container once and then refuses the next launch, because the new container holds it with no source AoE reads.
 
 AoE creates containers with `--init`, so PID 1 is a small init that cleans up orphaned processes and passes on the stop signal. An image whose `ENTRYPOINT` must itself be PID 1, such as s6-overlay or systemd, needs `extra_run_args = ["--init=false"]`. AoE also leaves `--init` out when `extra_run_args` sets `--pid` or `--systemd`. Podman takes its init program from the host, usually the `catatonit` package. If Podman finds no init program or shares the PID namespace through `containers.conf` or a pod, or if Apple Container is older than 0.10.0, AoE logs a warning and creates the container without an init.
 

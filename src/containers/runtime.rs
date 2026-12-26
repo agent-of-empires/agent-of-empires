@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use super::container_interface::{
-    docker_env_args, ContainerConfig, CreatedFor, ImageOf, InspectedContainer, InspectedMount,
-    ProviderSources, VolumeMount,
+    ContainerConfig, CreatedFor, ImageOf, InspectedContainer, InspectedMount, ProviderSources,
+    VolumeMount, RECREATE,
 };
-use super::error::{sanitize_stderr, DockerError, Result};
-use super::fresh_inputs::{self, Defaults, FreshImage, MountSource, Mounted};
+use super::error::{DockerError, Result};
+use super::fresh_inputs::{self, FreshImage, MountSource, Mounted};
 use super::image_pull;
 use super::image_update::LocalDigest;
 use super::runtime_base::RuntimeBase;
@@ -878,8 +878,7 @@ impl ContainerRuntime {
         let created_for = match label {
             Some(label) => serde_json::from_str(&label).map_err(|_| {
                 DockerError::InspectFailed(format!(
-                    "the provider-inputs label of {name} is malformed; remove the container to \
-                     create a new one"
+                    "the provider-inputs label of {name} is malformed; {RECREATE}"
                 ))
             })?,
             None => {
@@ -909,45 +908,7 @@ impl ContainerRuntime {
                 Some(other) => self.mounted(other, false),
             },
             |asked| self.podman_forwards_proxies(asked),
-            |args| self.defaults(name, image, config, args),
         )
-    }
-
-    /// What this runtime puts in a container from `image` when only `args` ask for anything:
-    /// read from one that is created beside the container `name`, never started, and removed.
-    /// Nothing else tells what `containers.conf` adds, above all that of a remote service.
-    fn defaults(
-        &self,
-        name: &str,
-        image: &str,
-        config: &ContainerConfig,
-        args: Vec<String>,
-    ) -> Result<Defaults> {
-        // Not under the prefix AoE lists its sandboxes by.
-        let probe = format!("aoe-probe-{name}");
-        // One a killed AoE left behind.
-        let _ = self.base.remove(&probe, true);
-        let mut create = self.base.command();
-        create.args(["create", "--name", &probe, "--pull=never"]);
-        create.args(args).args([image, "true"]);
-        // As the container's own `run` would have them, for `env_host`.
-        create.envs(docker_env_args(&config.environment).inherit);
-        let created = self.base.probe_output(&mut create).and_then(|output| {
-            if output.status.success() {
-                return Ok(());
-            }
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(DockerError::CreateFailed(sanitize_stderr(&stderr)))
-        });
-        let read =
-            created.and_then(|()| Ok((self.inspect_env(&probe)?, self.mounted(&probe, true)?)));
-        match self.base.remove(&probe, true) {
-            Ok(()) | Err(DockerError::ContainerNotFound(_)) => {}
-            Err(error) => {
-                tracing::warn!(target: "containers.runtime", %probe, %error, "leftover container");
-            }
-        }
-        read
     }
 
     /// `ContainerConfig::sources_at_create` for this runtime.

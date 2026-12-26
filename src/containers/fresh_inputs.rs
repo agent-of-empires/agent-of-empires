@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::container_interface::{docker_env_args, ContainerConfig, RuntimeEnvArgs};
+use super::container_interface::{docker_env_args, ContainerConfig, RuntimeEnvArgs, RECREATE};
 use super::error::{DockerError, Result};
 use super::runtime::RuntimeKind;
 use crate::git::template::lexical_normalize;
@@ -269,10 +269,6 @@ pub(super) enum MountSource {
     Unknown(Unknown),
 }
 
-/// What a runtime puts in a container no argument asks for anything: its `KEY=value` list
-/// and its mounts, the image's included.
-pub(super) type Defaults = (Vec<String>, Vec<Mounted>);
-
 /// Which of the plan's sources adds a mount. Podman's `containers.conf` volumes give way
 /// only to the first at the same path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,7 +522,7 @@ fn unseen_mount_reason(held: &Mounted) -> Unknown {
         "the container has a mount at {:?} that AoE did not see a source for when it was created, \
          such as `volumes` or `mounts` in Podman's containers.conf, so a new one may have it too; \
          mount the file with sandbox.extra_volumes instead, or take the mount out of the \
-         runtime's configuration and remove the container",
+         runtime's configuration, then {RECREATE}",
         held.path
     )
 }
@@ -762,19 +758,38 @@ impl<'a> FreshInputs<'a> {
     }
 
     /// Why a new container may hold at `path` what the existing one does, though the plan
-    /// differs: a source AoE does not read gave the container its mount. `None` when `known`
-    /// says one AoE reads did, or when the plan's own argument outranks it.
+    /// differs: a source AoE does not read is at work. `None` when a new one gets the plan.
+    ///
+    /// `known` tells whether a mount of the container came from a source AoE reads.
+    /// `declared` tells whether the image the container was created from declares a volume.
     pub(super) fn unseen_mount(
+        &self,
         path: &str,
         planned: &[Mounted],
         held: &[Mounted],
         known: impl FnOnce(&Mounted) -> std::result::Result<bool, Unknown>,
+        declared: impl FnOnce(&Path) -> std::result::Result<bool, Unknown>,
     ) -> std::result::Result<Option<Unknown>, Unknown> {
         let (new, old) = (covering(planned, path), covering(held, path));
         let old_depth = old.map(Mounted::depth);
         if let Some(new) = new {
+            let deeper = Some(new.depth()) > old_depth;
+            let stated = self.values("image-volume").next().is_some();
+            if new.origin == MountOrigin::Image && !stated {
+                // Docker always mounts the volume, so there only one the container lacks shows
+                // that Podman answers for it.
+                let podman = self.kind == RuntimeKind::Podman;
+                if podman || deeper && declared(&new.path)? {
+                    return Ok(Some(format!(
+                        "the image declares a volume at {:?}, and `image_volume_mode` in \
+                         Podman's containers.conf decides whether a new container mounts it; \
+                         state the mode with `--image-volume=<mode>` in sandbox.extra_run_args",
+                        new.path
+                    )));
+                }
+            }
             let level = Some(new.depth()) == old_depth;
-            if Some(new.depth()) > old_depth || level && new.origin == MountOrigin::Argument {
+            if deeper || level && new.origin == MountOrigin::Argument {
                 return Ok(None);
             }
             if level && new.origin == MountOrigin::VolumesFrom {
@@ -785,56 +800,6 @@ impl<'a> FreshInputs<'a> {
             Some(old) if !known(old)? => Ok(Some(unseen_mount_reason(old))),
             _ => Ok(None),
         }
-    }
-
-    /// Whether `planned` may not be what a new container gets at `path`: Podman's
-    /// `containers.conf` can add a mount under an argument's or drop the image's volumes, also
-    /// where Podman answers for Docker. An argument that mounts `path` itself is final.
-    pub(super) fn needs_defaults(&self, path: &str, planned: &[Mounted]) -> bool {
-        let new = covering(planned, path);
-        let own =
-            |new: &Mounted| new.origin == MountOrigin::Argument && new.path == Path::new(path);
-        match self.kind {
-            RuntimeKind::Podman => !new.is_some_and(own),
-            _ => new.is_some_and(|new| new.origin == MountOrigin::Image),
-        }
-    }
-
-    /// The arguments that change what the runtime adds on its own.
-    pub(super) fn default_args(&self) -> Vec<String> {
-        const FLAGS: &[&str] = &[
-            "env-host",
-            "http-proxy",
-            "image-volume",
-            "unsetenv",
-            "unsetenv-all",
-        ];
-        let flags = self.flags.iter().filter(|(flag, _)| FLAGS.contains(flag));
-        flags
-            .map(|(flag, value)| format!("--{flag}={value}"))
-            .collect()
-    }
-
-    /// `planned` with the mounts of [`Defaults`] in place of the image's volumes.
-    pub(super) fn with_defaults(planned: &[Mounted], defaults: &[Mounted]) -> Vec<Mounted> {
-        let asked = planned.iter().filter(|m| m.origin != MountOrigin::Image);
-        let mut mounts: Vec<_> = asked.cloned().collect();
-        for default in defaults {
-            // Only an image's volume gives way to `--volumes-from`.
-            let taken = |mount: &Mounted| {
-                let gives_way = mount.origin == MountOrigin::Argument || default.is_empty();
-                mount.path == default.path && gives_way
-            };
-            if mounts.iter().any(taken) {
-                continue;
-            }
-            let mut default = default.clone();
-            if default.is_empty() {
-                default.source = MountSource::Empty;
-            }
-            mounts.push(default);
-        }
-        mounts
     }
 
     /// Whether the container has a mount over `path` that its runtime does not report, a
