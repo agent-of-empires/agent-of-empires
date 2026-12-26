@@ -2541,7 +2541,10 @@ export async function editServerQueuedPrompt(
   text: string,
 ): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
   try {
-    const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+    const response = await fetch(queuePath(sessionId, promptId), {
+      ...jsonInit("PATCH", { text }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
     if (response.status === 204) return "saved";
     // The Daemon's reason is plain text; a proxy's page is not one to show.
     if (response.status === 409 && response.headers.get("Content-Type")?.startsWith("text/plain"))

@@ -1037,27 +1037,33 @@ describe("failure fallbacks", () => {
   });
 });
 
-it("callPluginWorker gives up on a reply whose body stalls, later than any declared call may run", async () => {
+/** Answers the next request with a body that never ends, and passes the call's deadline once it is being read. */
+async function stallBody<T>(call: () => Promise<T>, init?: ResponseInit) {
   const deadline = new AbortController();
   const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
   let reading = () => {};
   const read = new Promise<void>((resolve) => (reading = resolve));
-  fetchSpy.mockImplementationOnce(async (_url, init) => {
+  fetchSpy.mockImplementationOnce(async (_url, { signal } = {}) => {
     const body = new ReadableStream({
-      start: (c) => init?.signal?.addEventListener("abort", () => c.error(init.signal?.reason)),
+      start: (c) => signal?.addEventListener("abort", () => c.error(signal.reason)),
       pull: () => reading(),
     });
-    return new Response(body);
+    return new Response(body, init);
   });
   try {
-    const call = api.callPluginWorker("p", "picture", {});
+    const answer = call();
     await read;
     deadline.abort();
-    expect(await call).toEqual({ ok: false });
-    expect(timeout.mock.calls[0]![0]).toBeGreaterThan(60_000);
+    return { answer: await answer, deadlineMs: timeout.mock.calls[0]![0] };
   } finally {
     timeout.mockRestore();
   }
+}
+
+it("callPluginWorker gives up on a reply whose body stalls, later than any declared call may run", async () => {
+  const { answer, deadlineMs } = await stallBody(() => api.callPluginWorker("p", "picture", {}));
+  expect(answer).toEqual({ ok: false });
+  expect(deadlineMs).toBeGreaterThan(60_000);
 });
 
 describe("queue answers that are not the Daemon's", () => {
@@ -1073,6 +1079,12 @@ describe("queue answers that are not the Daemon's", () => {
   ])("an edit answered by %s", async (_, response, answer) => {
     fetchSpy.mockResolvedValueOnce(response);
     expect(await api.editServerQueuedPrompt("s1", "q1", "edited")).toBe(answer);
+  });
+
+  it.each([404, 409])("an edit gives up on a %s whose body stalls", async (status) => {
+    const init = { status, headers: { "Content-Type": "text/plain" } };
+    const { answer } = await stallBody(() => api.editServerQueuedPrompt("s1", "q1", "edited"), init);
+    expect(answer).toBe("failed");
   });
 
   it.each([
