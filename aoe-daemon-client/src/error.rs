@@ -28,6 +28,14 @@ pub enum ApiErrorCode {
     /// No installed plugin declares the page or its terminal view.
     PluginTerminalNotFound,
     PluginTerminalFailed,
+    /// No running worker for a plugin command's plugin.
+    NoWorker,
+    /// No active plugin command matches the requested id.
+    UnknownCommand,
+    /// The target session does not exist.
+    UnknownSession,
+    /// The plugin host is not running.
+    NoHost,
     /// Only the Daemon's owner on its Unix socket may ask for this.
     LocalOwnerRequired,
     /// A companion extension decision named a changed plugin, or a target AoE did not install.
@@ -197,6 +205,10 @@ impl ApiErrorCode {
             Self::PluginInactive => "plugin_inactive",
             Self::PluginTerminalNotFound => "plugin_terminal_not_found",
             Self::PluginTerminalFailed => "terminal_failed",
+            Self::NoWorker => "no_worker",
+            Self::UnknownCommand => "unknown_command",
+            Self::UnknownSession => "unknown_session",
+            Self::NoHost => "no_host",
             Self::LocalOwnerRequired => "local_owner_required",
             Self::AgentExtensionRefused => "agent_extension_refused",
             Self::AgentExtensionBusy => "agent_extension_busy",
@@ -393,7 +405,7 @@ impl ApiErrorCode {
             | Self::ProviderWorkerGone
             | Self::ProviderMethodNotFound
             | Self::ProviderRejected => StatusCode::BAD_GATEWAY,
-            Self::ProviderNoWorker | Self::ProviderQueueFull => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ProviderNoWorker | Self::ProviderQueueFull | Self::NoHost => StatusCode::SERVICE_UNAVAILABLE,
             Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
@@ -424,7 +436,10 @@ impl ApiErrorCode {
             | Self::ProfileNotFound
             | Self::McpServerNotFound
             | Self::McpLoginNotFound
-            | Self::PluginTerminalNotFound => StatusCode::NOT_FOUND,
+            | Self::PluginTerminalNotFound
+            | Self::NoWorker
+            | Self::UnknownCommand
+            | Self::UnknownSession => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
             Self::McpLoginRateLimited | Self::SpeechBusy => StatusCode::TOO_MANY_REQUESTS,
             Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded => StatusCode::CONFLICT,
@@ -500,6 +515,10 @@ impl ApiErrorCode {
             b"plugin_inactive" => Self::PluginInactive,
             b"plugin_terminal_not_found" => Self::PluginTerminalNotFound,
             b"terminal_failed" => Self::PluginTerminalFailed,
+            b"no_worker" => Self::NoWorker,
+            b"unknown_command" => Self::UnknownCommand,
+            b"unknown_session" => Self::UnknownSession,
+            b"no_host" => Self::NoHost,
             b"local_owner_required" => Self::LocalOwnerRequired,
             b"agent_extension_refused" => Self::AgentExtensionRefused,
             b"agent_extension_busy" => Self::AgentExtensionBusy,
@@ -936,6 +955,10 @@ mod tests {
             PluginInactive,
             PluginTerminalNotFound,
             PluginTerminalFailed,
+            NoWorker,
+            UnknownCommand,
+            UnknownSession,
+            NoHost,
             LocalOwnerRequired,
             AgentExtensionRefused,
             AgentExtensionBusy,

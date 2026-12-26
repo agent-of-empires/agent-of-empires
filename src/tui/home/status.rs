@@ -23,6 +23,12 @@ impl HomeView {
                 Err(crate::acp::client::HttpError::Transport) => {
                     self.flash_status("Plugin command outcome unknown");
                 }
+                Err(crate::acp::client::HttpError::NotSent) => {
+                    self.flash_status("Plugin command not sent");
+                }
+                Err(crate::acp::client::HttpError::PluginJobActive) => {
+                    self.flash_status("A plugin command is still running");
+                }
                 Err(error) => {
                     self.flash_status(format!("command failed: {error}"));
                 }

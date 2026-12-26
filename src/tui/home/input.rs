@@ -5144,8 +5144,8 @@ impl HomeView {
         }
         match self.plugin_ui.invoke_command(fqid, &session_id) {
             Ok(()) => {}
-            Err(crate::acp::client::HttpError::Transport) => {
-                self.flash_status("Plugin command outcome unknown");
+            Err(crate::acp::client::HttpError::PluginJobActive) => {
+                self.flash_status("A plugin command is still running");
             }
             Err(error) => {
                 self.flash_status(format!("command failed: {error}"));

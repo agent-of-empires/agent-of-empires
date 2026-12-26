@@ -1,8 +1,9 @@
 //! Plugin commands in the Home command palette.
 
 use super::*;
-use crate::acp::client::PluginCommandView;
+use crate::acp::client::{HttpError, PluginCommandView};
 use crate::tui::plugin_ui_poller::InvokeSeam;
+use crate::tui::worker::Worker;
 
 fn command(fqid: &str, title: &str, keybind: Option<&str>) -> PluginCommandView {
     PluginCommandView {
@@ -93,13 +94,23 @@ fn no_selection_shows_an_info_dialog() {
 #[serial]
 fn a_refused_invoke_shows_a_transient_status() {
     let mut env = create_test_env_with_sessions(1);
+    let selected = env.view.selected_session.clone().expect("session selected");
     env.view
         .plugin_ui
         .commands
         .push(command("plugin.acme.desks.open", "Open desks", None));
-    env.view.plugin_ui.invoke_seam = Some(std::sync::Arc::new(InvokeSeam::new(false)));
+    let worker = Worker::seeded_for_test(
+        "aoe-plugin-command-invoke",
+        Err(HttpError::Transport),
+    );
+    env.view.plugin_ui.pending_invoke = Some(worker);
 
-    open_palette_and_pick(&mut env, "open desks");
+    assert!(matches!(
+        env.view.plugin_ui.invoke_command("plugin.acme.desks.open", &selected),
+        Err(HttpError::PluginJobActive)
+    ));
+
+    env.view.apply_plugin_ui_updates();
 
     assert_eq!(
         env.view.status_flash_text(),

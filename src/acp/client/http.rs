@@ -128,6 +128,8 @@ pub struct HttpClient {
 pub enum HttpError {
     #[error("daemon HTTP request or response failed")]
     Transport,
+    #[error("plugin command not sent")]
+    NotSent,
     #[error("structured view session {0} not found on the daemon")]
     SessionNotFound(String),
     #[error(

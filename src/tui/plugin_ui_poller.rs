@@ -142,7 +142,7 @@ async fn invoke_plugin_command(fqid: &str, session_id: &str) -> Result<(), HttpE
         }
         Err(error) => {
             tracing::debug!(target: "tui.plugin_ui", error = %error, "daemon lookup failed");
-            return Err(HttpError::Transport);
+            return Err(HttpError::NotSent);
         }
     };
     let client = match HttpClient::new(endpoint) {
@@ -243,7 +243,7 @@ pub(crate) struct PluginUiState {
     pending: bool,
     stopped: bool,
     last_refresh: Instant,
-    pending_invoke: Option<Worker<(), Result<(), HttpError>>>,
+    pub(crate) pending_invoke: Option<Worker<(), Result<(), HttpError>>>,
     #[cfg(test)]
     pub(crate) invoke_seam: Option<std::sync::Arc<InvokeSeam>>,
 }
@@ -363,7 +363,7 @@ impl PluginUiState {
                         error = %error,
                         "plugin command runtime build failed"
                     );
-                    Err(HttpError::Transport)
+                    Err(HttpError::NotSent)
                 }
             }
         });
