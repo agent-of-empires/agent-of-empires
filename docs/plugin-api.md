@@ -87,8 +87,8 @@ These declarations require API 21 and a host that implements them. API 20 hosts 
 An approved, enabled `agent-of-empires.prime-agent` replaces the built-in launch for new host Terminal sessions with persistence and restarts of sessions it already owns. The declaration must name the installed `prime-agent` executable with no arguments, use an empty `launch` table, and declare no other agent behavior. AoE keeps the native launch options, conversation store, status and pane readiness. Ineligible declarations do not take over, and the CLI and TUI consent prompts say so. ACP, sandbox, explicit resume, fork, and configured command overrides remain native.
 
 A Prime session that has never been launched by the plugin stays native. An owned session retains its restart owner across a native launch without marking that pane plugin-owned. Ordinary restarts use Prime's native `--resume` for the bound conversation and use the recorded plugin only while its takeover grant remains valid. An explicit [conversation pin](guides/session-resume.md#pinning-or-resetting-a-conversation) remains sticky and uses the native route while armed.
-+
-+An existing pane launched under a previous Prime declaration can keep provider status and replies only while its recorded plugin and command match an active, separately approved status integration. The launch-only declaration does not grant those capabilities.
+
+An existing pane launched under a previous Prime declaration can keep provider status and replies only while its recorded plugin and command match an active, separately approved status integration. The launch-only declaration does not grant those capabilities.
 
 AoE validates saved arguments against native Prime rules. Requests for `--no-session` or `--mode rpc`, `--mode daemon`, or `--mode acp` remain native. AoE checks approval when it spawns the tmux client, before waiting for a pane receipt. If approval no longer applies at dispatch, AoE launches the same native command once without assigning plugin ownership. Later revocation does not change ownership recorded for a launch already dispatched; each restart checks approval again.
 
