@@ -1317,24 +1317,17 @@ async fn check_switch_target(
     Ok(from_agent)
 }
 
-async fn complete_agent_switch(
-    state: &Arc<AppState>,
-    store: Arc<crate::server::session_store::NativeSessionStore>,
-    id: &str,
-    target: &str,
-    model: Option<&str>,
-    launch_epoch: u64,
-) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
-    let exclusion =
-        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await?;
-    anyhow::ensure!(
-        state
-            .acp_supervisor
-            .is_current_launch(id, launch_epoch)
-            .await,
-        crate::session::LifecycleReservationError::Superseded
-    );
-    persist_agent_switch(store, id, target, model, exclusion).await
+/// What the switch commit overwrites, kept to undo it if the target fails to launch.
+#[derive(Default)]
+struct PreviousAgent {
+    agent_name: Option<String>,
+    acp_session_id: Option<String>,
+    import_pending: Option<bool>,
+    acp_effort: Option<String>,
+    acp_mode_id: Option<String>,
+    acp_model_config: std::collections::BTreeMap<String, String>,
+    agent_model: Option<String>,
+    terminal_rebind_pending: bool,
 }
 
 async fn persist_agent_switch(
@@ -1343,30 +1336,83 @@ async fn persist_agent_switch(
     target: &str,
     model: Option<&str>,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
-) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
+) -> anyhow::Result<(PreviousAgent, crate::server::acp_sandbox::LaunchExclusion)> {
     use crate::session::SessionStore;
     let id = id.to_owned();
     let target = target.to_owned();
     let model = model.map(str::to_owned);
     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let mut previous = PreviousAgent::default();
         store.commit(&mut |rows, _| {
             let instance = rows
                 .iter_mut()
                 .find(|row| row.id == id)
                 .ok_or(crate::session::SessionGone)?;
-            instance.agent_name = Some(target.clone());
-            instance.acp_session_id = None;
-            instance.import_pending = None;
-            instance.acp_effort = None;
+            previous = PreviousAgent {
+                agent_name: instance.agent_name.replace(target.clone()),
+                acp_session_id: instance.acp_session_id.take(),
+                import_pending: instance.import_pending.take(),
+                acp_effort: instance.acp_effort.take(),
+                acp_mode_id: instance.acp_mode_id.clone(),
+                acp_model_config: std::mem::take(&mut instance.acp_model_config),
+                agent_model: std::mem::replace(&mut instance.agent_model, model.clone()),
+                terminal_rebind_pending: instance.terminal_rebind_pending,
+            };
             if !instance.yolo_mode {
                 instance.acp_mode_id = None;
             }
-            instance.acp_model_config.clear();
-            instance.agent_model = model.clone();
             instance.terminal_rebind_pending = true;
             Ok(())
         })?;
-        Ok(exclusion)
+        Ok((previous, exclusion))
+    })
+    .await?
+}
+
+/// Undo the switch commit after a failed launch, unless another launch or
+/// lifecycle change has taken the session since.
+async fn restore_previous_agent(
+    state: &Arc<AppState>,
+    launched: &crate::session::Instance,
+    target: &str,
+    previous: PreviousAgent,
+) -> anyhow::Result<()> {
+    use crate::session::SessionStore;
+    let id = launched.id.clone();
+    let generation = launched.lifecycle_generation;
+    let target = target.to_owned();
+    let exclusion =
+        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await?;
+    if state.acp_supervisor.current_lease(&id).is_some() {
+        return Ok(());
+    }
+    let profile = launched.source_profile.clone();
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _exclusion = exclusion;
+        // Not the launch store: it refuses a row archived during the launch.
+        let store = crate::server::session_store::NativeSessionStore::open(
+            state,
+            &profile,
+            Some(id.clone()),
+        )?;
+        store.commit(&mut |rows, _| {
+            if let Some(row) = rows.iter_mut().find(|row| {
+                row.id == id
+                    && row.lifecycle_generation == generation
+                    && row.agent_name.as_deref() == Some(target.as_str())
+            }) {
+                row.agent_name = previous.agent_name.clone();
+                row.acp_session_id = previous.acp_session_id.clone();
+                row.import_pending = previous.import_pending;
+                row.acp_effort = previous.acp_effort.clone();
+                row.acp_mode_id = previous.acp_mode_id.clone();
+                row.acp_model_config = previous.acp_model_config.clone();
+                row.agent_model = previous.agent_model.clone();
+                row.terminal_rebind_pending = previous.terminal_rebind_pending;
+            }
+            Ok(())
+        })
     })
     .await?
 }
@@ -1472,8 +1518,8 @@ pub async fn switch_acp_agent(
         }
     }
 
-    // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
-    // changes only after the spawn, in `persist_agent_switch`.
+    // Admitted on the allowlist of `target`: the row names the old agent until
+    // `persist_agent_switch`.
     let (sandbox_info, exclusion) =
         match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
             native.clone(),
@@ -1535,21 +1581,36 @@ pub async fn switch_acp_agent(
         Ok(reservation) => reservation,
         Err(e) => return supervisor_error_response("spawn failed", &e),
     };
-    let launch_epoch = reservation.lease().epoch();
+    // Saved before the launch, so nothing the target reports is overwritten.
+    let (previous, exclusion) =
+        match persist_agent_switch(native, &id, &target, model.as_deref(), exclusion).await {
+            Ok(saved) => saved,
+            Err(error) => {
+                drop(reservation);
+                if is_store_write_failure(&error) {
+                    return persist_failure_response(&state, &id, "agent switch", &error).await;
+                }
+                return launch_error_response("agent switch", &error);
+            }
+        };
     drop(exclusion);
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        return supervisor_error_response("spawn failed", &e);
-    }
-    let _exclusion =
-        match complete_agent_switch(&state, native, &id, &target, model.as_deref(), launch_epoch)
-            .await
-        {
-            Ok(exclusion) => exclusion,
+        match restore_previous_agent(&state, &instance, &target, previous).await {
             Err(error) if is_store_write_failure(&error) => {
-                return persist_failure_response(&state, &id, "agent switch", &error).await;
+                tracing::error!(target: "http.api.acp", session = %id,
+                    "failed to restore the previous agent: {error:#}");
+                return super::super::api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persist_failed",
+                    format!(
+                        "spawn failed ({e}) and the previous agent was not restored \
+                         ({error:#}); the session stays on {target}"
+                    ),
+                );
             }
-            Err(error) => return launch_error_response("agent switch completion", &error),
-        };
+            _ => return supervisor_error_response("spawn failed", &e),
+        }
+    }
     crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
 
     let reason = req
@@ -3562,12 +3623,66 @@ mod tests {
         }
     }
 
-    /// The target spawns, then the stored write fails on a valid row: the
-    /// caller gets the 500, the new worker is stopped, nothing announces a
-    /// switch, and neither store moves. Once storage recovers the retry lands.
+    /// The target's row is saved before it launches, so the id it reports is never
+    /// erased, and a failed launch puts the old agent and conversation back.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_failed_agent_switch_write_stops_the_target_and_a_retry_recovers() {
+    async fn an_agent_switch_saves_the_target_before_launch_and_restores_on_failure() {
+        use crate::server::test_support as support;
+        let profile = "default";
+        let stored_pick = move || {
+            let rows = support::load_instances_from_disk_for_test(profile);
+            (rows[0].agent_name.clone(), rows[0].acp_session_id.clone())
+        };
+        let old = (Some("claude".to_string()), Some("acp-old".to_string()));
+        for launch_fails in [false, true] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let project = tempfile::tempdir().unwrap();
+            let mut inst =
+                crate::session::Instance::new("claude", project.path().to_str().unwrap());
+            inst.view = crate::session::View::Structured;
+            inst.source_profile = profile.to_string();
+            (inst.agent_name, inst.acp_session_id) = old.clone();
+            let id = inst.id.clone();
+            support::seed_instances_on_disk_for_test(profile, vec![inst.clone()]);
+            let seen = Arc::new(std::sync::Mutex::new(None));
+            let launched = seen.clone();
+            let succeed = support::succeeding_launcher();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+                *launched.lock().unwrap() = Some(stored_pick());
+                if launch_fails {
+                    Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+                } else {
+                    succeed(config, id)
+                }
+            });
+            let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let request = crate::acp::protocol::SwitchAgentRequest {
+                target: "codex".to_string(),
+                model: None,
+                reason: None,
+            };
+            let resp = switch_acp_agent(State(state), Path(id), Ok(Json(request)))
+                .await
+                .into_response();
+
+            let target = (Some("codex".to_string()), None);
+            assert_eq!(resp.status().is_success(), !launch_fails);
+            assert_eq!(*seen.lock().unwrap(), Some(target.clone()), "at launch");
+            assert_eq!(
+                stored_pick(),
+                if launch_fails { old.clone() } else { target }
+            );
+        }
+    }
+
+    /// The stored write fails on a valid row: the caller gets the 500, no target
+    /// launches, nothing announces a switch, and neither store moves. Once
+    /// storage recovers the retry lands.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_agent_switch_write_launches_nothing_and_a_retry_recovers() {
         use crate::server::test_support as support;
         let profile = "default";
         let _tmp = crate::session::test_support::isolate_app_dir();
@@ -3580,8 +3695,8 @@ mod tests {
         inst.acp_effort = Some("high".to_string());
         let id = inst.id.clone();
         support::seed_instances_on_disk_for_test(profile, vec![inst.clone()]);
-        let state =
-            support::build_test_app_state_with_launcher(vec![inst], support::succeeding_launcher());
+        let (launcher, launched) = support::succeeding_launcher_with_senders();
+        let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
         support::refresh_canonical_metadata_for_test(&state).await;
         state.acp_supervisor.test_insert_worker(&id).await;
         let switch = || async {
@@ -3623,8 +3738,9 @@ mod tests {
         assert_eq!(
             state.acp_supervisor.worker_state(&id).await,
             crate::daemon::AcpWorkerState::Absent,
-            "the target worker is stopped"
+            "no worker is left"
         );
+        assert!(launched.lock().unwrap().is_empty());
         assert_eq!(switched(), 0);
         assert_eq!(
             state
