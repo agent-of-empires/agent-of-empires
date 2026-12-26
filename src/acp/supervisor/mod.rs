@@ -137,6 +137,8 @@ struct SpawnRequestState {
     /// Admission fences distinguish a temporary purge from an explicit stop.
     stop_fences: HashMap<String, SpawnFence>,
     switches: HashMap<String, usize>,
+    /// Sessions whose claimed switch changes the agent.
+    agent_switches: HashSet<String>,
     /// Stops that may cancel a launch, per session. Unlike the disk intent it is set
     /// before the stop cancels or waits on anything.
     launch_cancelling_stops: HashMap<String, u64>,
@@ -410,12 +412,16 @@ pub struct PendingSpawnGuard {
 
 pub struct SwitchRequestGuard {
     session_id: String,
+    agent: bool,
     requests: SpawnRequests,
 }
 
 impl Drop for SwitchRequestGuard {
     fn drop(&mut self) {
         let mut requests = lock_recover(&self.requests);
+        if self.agent {
+            requests.agent_switches.remove(&self.session_id);
+        }
         if let Some(count) = requests.switches.get_mut(&self.session_id) {
             *count -= 1;
             if *count == 0 {
@@ -1086,10 +1092,20 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Err(SupervisorError::SwitchInProgress(session_id.to_string()));
         }
         *requests.switches.entry(session_id.to_string()).or_default() += 1;
+        if exclusive {
+            requests.agent_switches.insert(session_id.to_string());
+        }
         Ok(SwitchRequestGuard {
             session_id: session_id.to_string(),
+            agent: exclusive,
             requests: Arc::clone(&self.spawn_requests),
         })
+    }
+
+    pub fn agent_switch_in_progress(&self, session_id: &str) -> bool {
+        lock_recover(&self.spawn_requests)
+            .agent_switches
+            .contains(session_id)
     }
 
     /// Fence replacement admission and cancel every spawn that has not yet

@@ -1718,6 +1718,14 @@ async fn terminal_handoff_request(
         if let Some(refused) = crate::server::api::refuse_host_launch(durable.is_sandboxed()) {
             return refused;
         }
+        // An agent switch claims before it takes the exclusion held here, and reservation
+        // refuses a row it has saved since this read.
+        if state.acp_supervisor.agent_switch_in_progress(&id) {
+            return supervisor_error_response(
+                "view switch failed",
+                &crate::acp::supervisor::SupervisorError::SwitchInProgress(id),
+            );
+        }
         if cached.is_structured()
             && (cached.view != durable.view
                 || cached.acp_session_id != durable.acp_session_id

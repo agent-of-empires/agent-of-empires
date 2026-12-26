@@ -3872,6 +3872,29 @@ mod tests {
         assert!(body.contains("previous agent was not restored"), "{body}");
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_view_switch_is_refused_while_an_agent_switch_is_in_progress() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (_project, state, id) =
+            switch_fixture(crate::server::test_support::succeeding_launcher()).await;
+        let _switch = state
+            .acp_supervisor
+            .begin_agent_switch_request(&id)
+            .unwrap();
+        let resp = crate::server::api::acp::acp_disable(State(state), Path(id), Default::default())
+            .await
+            .into_response();
+
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.starts_with("switch_in_progress"), "{body}");
+    }
+
     /// The stored write fails on a valid row: the caller gets the 500, no target
     /// launches, nothing announces a switch, and neither store moves. Once
     /// storage recovers the retry lands.
