@@ -116,10 +116,16 @@ fn detect_status_owned(profile: &str, content: &str, tool: &str, owner: Option<&
     if let Some(status) = super::status_rules::detect(profile, tool, &clean) {
         return status;
     }
-    if let Some(detection) =
-        owner.and_then(|plugin| super::detect::declared_detection(tool, Some(plugin), &clean))
-    {
-        return detection.status.unwrap_or(Status::Idle);
+    if let Some(plugin) = owner {
+        if let Some(detection) = super::detect::declared_detection(tool, Some(plugin), &clean) {
+            if tool == "omp"
+                && detection.rule == Detection::idle_by_default().rule
+                && crate::plugin::agent_integration::omp_plugin_id_predates(plugin, "0.9.1")
+            {
+                return Status::Waiting;
+            }
+            return detection.status.unwrap_or(Status::Idle);
+        }
     }
     let native =
         crate::agents::get_agent(tool).or_else(|| crate::plugin::bundled_agents::definition(tool));
@@ -167,6 +173,9 @@ pub struct DetectionPlan<'a> {
     declared_fallback: bool,
     /// A declaration's pane rules read the status, and the mode line stays core's.
     owned: bool,
+    /// An OMP session launched by a plugin older than 0.9.1 whose declared pane
+    /// rules did not match: treat an undecided screen as Waiting (ADR 0008).
+    legacy_omp_undecided: bool,
 }
 
 impl<'a> DetectionPlan<'a> {
@@ -184,6 +193,7 @@ impl<'a> DetectionPlan<'a> {
             mode_detector: detector,
             declared_fallback: !configured && !super::detect::has_manifest(agent),
             owned: false,
+            legacy_omp_undecided: false,
         })
     }
 
@@ -204,6 +214,8 @@ impl<'a> DetectionPlan<'a> {
                 plan.detector = Some(declared);
                 plan.declared_fallback = false;
                 plan.owned = true;
+                plan.legacy_omp_undecided = agent == "omp"
+                    && crate::plugin::agent_integration::omp_plugin_predates(instance, "0.9.1");
             }
         }
         Some(plan)
@@ -270,7 +282,9 @@ impl<'a> DetectionPlan<'a> {
         let dialog = self
             .mode_detector
             .detect(visible, &Observation::new("", None));
-        if dialog.status == Some(Status::Waiting) {
+        if dialog.status == Some(Status::Waiting)
+            || (self.legacy_omp_undecided && dialog.rule == Detection::idle_by_default().rule)
+        {
             return Some((Status::Waiting, dialog.rule));
         }
         if !idle {
@@ -326,7 +340,15 @@ impl<'a> DetectionPlan<'a> {
                         diagnostic: None,
                         mode,
                     },
-                    None => Detection { mode, ..detection },
+                    None => {
+                        let mut detection = Detection { mode, ..detection };
+                        if self.legacy_omp_undecided
+                            && detection.rule == Detection::idle_by_default().rule
+                        {
+                            detection.status = Some(Status::Waiting);
+                        }
+                        detection
+                    }
                 }
             },
         )

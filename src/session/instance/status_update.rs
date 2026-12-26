@@ -1356,7 +1356,7 @@ impl Instance {
         let live_owned =
             !policy.observe_ownership || self.live_pane_owned(session, metadata, None, is_dead);
         let ownership = policy.observe_ownership.then_some(live_owned);
-        let observation = tmux::Observation::new(osc_title, hook.map(HookRead::observation));
+        let observation = tmux::Observation::new(osc_title, observed_hook);
         let observation_key = plan.observation_key(&observation);
         // Configured rules never reuse a hook stamp, so removing them recaptures.
         let hook_stamp = hook

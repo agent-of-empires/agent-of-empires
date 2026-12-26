@@ -2331,6 +2331,49 @@ fn takeover_allows_provider(instance: &Instance, provider: Option<&super::Loaded
     })
 }
 
+/// Whether `version` is older than `min_version` (compared as numeric release
+/// components, so `0.10.0` is not older than `0.9.1`).
+pub(crate) fn version_less_than(version: &str, min_version: &str) -> bool {
+    let parse = |value: &str| -> Vec<u64> {
+        value
+            .split('.')
+            .filter_map(|part| part.split('-').next()?.parse().ok())
+            .collect()
+    };
+    let left = parse(version);
+    let right = parse(min_version);
+    let len = left.len().max(right.len());
+    for index in 0..len {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        if a != b {
+            return a < b;
+        }
+    }
+    false
+}
+
+/// Whether the plugin that launched `instance`'s OMP session predates the first
+/// release whose declared pane rules cover the OMP ask-form dialog (`0.9.1`).
+pub(crate) fn omp_plugin_predates(instance: &Instance, min_version: &str) -> bool {
+    if instance.tool != "omp" {
+        return false;
+    }
+    let Some(declaration) = instance.launch_declaration.as_ref() else {
+        return false;
+    };
+    omp_plugin_id_predates(&declaration.plugin, min_version)
+}
+
+/// Whether the installed plugin with `plugin_id` predates `min_version`.
+pub(crate) fn omp_plugin_id_predates(plugin_id: &str, min_version: &str) -> bool {
+    let registry = super::registry();
+    let Some(plugin) = registry.get(plugin_id) else {
+        return false;
+    };
+    version_less_than(&plugin.manifest.version, min_version)
+}
+
 /// Whether the declaration that owns `tool` reads panes when it has no report.
 fn declares_pane_fallback(plugin: &super::LoadedPlugin, tool: &str) -> bool {
     plugin.manifest.agent_integrations.iter().any(|entry| {
