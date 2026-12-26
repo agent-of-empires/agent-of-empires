@@ -1733,6 +1733,7 @@ pub(crate) enum StructuredStopTarget {
     Worker {
         runner: crate::acp::runner_lifecycle::RunnerIdentity,
         term_grace: std::time::Duration,
+        preserve_container: bool,
         storage: crate::session::Storage,
         profile_retention: crate::server::state::WorkerProfileRetention,
     },
@@ -1756,6 +1757,7 @@ struct StructuredStopCommit {
     target: crate::acp::supervisor::RetirementTarget,
     publication: anyhow::Result<()>,
     worker_fence: Option<ExactWorkerStopFence>,
+    preserve_container: bool,
 }
 
 struct ExactWorkerStopFence {
@@ -1795,6 +1797,13 @@ fn commit_structured_user_stop(
 ) -> anyhow::Result<StructuredStopCommit> {
     use crate::server::session_store::NativeSessionStore;
     use crate::session::SessionStore;
+    let preserve_container = matches!(
+        selected,
+        StructuredStopTarget::Worker {
+            preserve_container: true,
+            ..
+        }
+    );
     let (native, worker, turn, highest_seq) = match selected {
         StructuredStopTarget::Session { turn, highest_seq } => (
             NativeSessionStore::open(state.clone(), profile, Some(id.to_owned()))?,
@@ -1807,6 +1816,7 @@ fn commit_structured_user_stop(
             term_grace,
             storage,
             profile_retention,
+            ..
         } => (
             NativeSessionStore::from_bound_storage(state.clone(), storage, id.to_owned())?,
             Some((runner, term_grace, profile_retention)),
@@ -1894,6 +1904,7 @@ fn commit_structured_user_stop(
         target,
         publication,
         worker_fence,
+        preserve_container,
     })
 }
 
@@ -1909,6 +1920,7 @@ async fn finish_structured_user_stop(
         target,
         publication,
         worker_fence,
+        preserve_container,
     } = committed;
     let retirement = state
         .acp_supervisor
@@ -1944,7 +1956,7 @@ async fn finish_structured_user_stop(
                     }) else {
                         return;
                     };
-                    if let Err(error) = release_structured_stop(native, id.clone(), generation).await {
+                    if let Err(error) = release_structured_stop(native, id.clone(), generation, preserve_container).await {
                     tracing::warn!(target: "http.api.sessions", session = %id, %error, "settled Worker stop could not release its reservation");
                 } else {
                     clear_structured_stop_revival(&pending, &id, generation).await;
@@ -1958,7 +1970,8 @@ async fn finish_structured_user_stop(
         publication.map_err(|error| structured_lifecycle_error(state, error))?;
         return Err(api_error(StatusCode::CONFLICT, "teardown_pending", message));
     }
-    let released = release_structured_stop(native, id.to_owned(), generation).await;
+    let released =
+        release_structured_stop(native, id.to_owned(), generation, preserve_container).await;
     publication.map_err(|error| structured_lifecycle_error(state, error))?;
     released.map_err(|error| structured_lifecycle_error(state, error))?;
     clear_structured_stop_revival(state, id, generation).await;
@@ -1969,6 +1982,7 @@ async fn release_structured_stop(
     native: crate::server::session_store::NativeSessionStore,
     id: String,
     generation: u64,
+    preserve_container: bool,
 ) -> anyhow::Result<()> {
     use crate::session::SessionStore;
     tokio::task::spawn_blocking(move || {
@@ -1977,8 +1991,10 @@ async fn release_structured_stop(
         let rows = native.storage().load()?;
         if let Some(row) = rows.iter().find(|row| row.id == id && row.lifecycle_generation == generation) {
             crate::hooks::cleanup_hook_status_dir(&id);
-            if let Err(error) = crate::session::worktree_edit::stop_pinned_sandbox_container(row) {
-                tracing::warn!(target: "containers.runtime", session = %id, %error, "sandbox container stop after structured stop failed");
+            if !preserve_container {
+                if let Err(error) = crate::session::worktree_edit::stop_pinned_sandbox_container(row) {
+                    tracing::warn!(target: "containers.runtime", session = %id, %error, "sandbox container stop after structured stop failed");
+                }
             }
         }
         native.release_lifecycle_reservation(
@@ -6411,7 +6427,13 @@ mod durable_stop_tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn structured_stop_stops_the_pinned_container_only_for_the_committed_generation() {
-        for superseded in [false, true] {
+        use crate::acp::protocol::StopAcpWorkerBody;
+        for (kill, superseded) in [
+            (None, false),
+            (None, true),
+            (Some(false), false),
+            (Some(true), false),
+        ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let project = tempfile::tempdir().unwrap();
             let runtime = tempfile::tempdir().unwrap();
@@ -6442,32 +6464,50 @@ mod durable_stop_tests {
             );
             let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            let worker_state = state.clone();
-            let id = row.id.clone();
-            let mut committed = tokio::task::spawn_blocking(move || {
-                commit_structured_user_stop(
-                    worker_state,
-                    "default",
-                    &id,
-                    StructuredStopTarget::SESSION,
+            if let Some(kill) = kill {
+                let body = if kill {
+                    StopAcpWorkerBody::kill()
+                } else {
+                    StopAcpWorkerBody::stop(0)
+                };
+                let (mut child, _) = live_runner(&row).await;
+                let response = crate::server::api::stop_acp_worker(
+                    State(state),
+                    Path(row.id.clone()),
+                    Ok(Json(body)),
                 )
-            })
-            .await
-            .unwrap()
-            .unwrap();
-            if superseded {
-                committed.generation += 1;
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(child.try_wait().unwrap().is_some());
+                assert!(worker_registry::load_strict(&row.id).unwrap().is_none());
+            } else {
+                let worker_state = state.clone();
+                let id = row.id.clone();
+                let mut committed = tokio::task::spawn_blocking(move || {
+                    commit_structured_user_stop(
+                        worker_state,
+                        "default",
+                        &id,
+                        StructuredStopTarget::SESSION,
+                    )
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                if superseded {
+                    committed.generation += 1;
+                }
+                let _ = finish_structured_user_stop(&state, &row.id, committed, None).await;
             }
-            let _ = finish_structured_user_stop(&state, &row.id, committed, None).await;
             let log = std::fs::read_to_string(&calls).unwrap_or_default();
             assert_eq!(
                 log.trim(),
-                if superseded {
+                if superseded || kill == Some(true) {
                     ""
                 } else {
                     "inspect --format {{json .Config.Entrypoint}}|{{json .HostConfig.Init}}|{{json .Config.StopTimeout}}|{{json .State.Pid}} c1\nstop c1"
                 },
-                "superseded={superseded}"
+                "superseded={superseded}, kill={kill:?}"
             );
         }
     }
@@ -6551,6 +6591,7 @@ mod durable_stop_tests {
         let target = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&record),
             term_grace: std::time::Duration::ZERO,
+            preserve_container: false,
             profile_retention: bound.retain_for_worker(&state).unwrap(),
             storage: bound.storage,
         };
@@ -6590,7 +6631,7 @@ mod durable_stop_tests {
         let response = crate::server::api::stop_acp_worker(
             State(state),
             Path(row.id.clone()),
-            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+            Ok(Json(StopAcpWorkerBody::stop(0))),
         )
         .await;
 
@@ -6624,6 +6665,7 @@ mod durable_stop_tests {
         let target = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&record),
             term_grace: std::time::Duration::ZERO,
+            preserve_container: false,
             profile_retention: bound.retain_for_worker(&state).unwrap(),
             storage: bound.storage,
         };
@@ -6821,6 +6863,7 @@ mod durable_stop_tests {
                     StructuredStopTarget::Worker {
                         runner,
                         term_grace: std::time::Duration::ZERO,
+                        preserve_container: false,
                         storage: bound.storage,
                         profile_retention,
                     },

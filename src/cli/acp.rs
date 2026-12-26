@@ -922,9 +922,9 @@ enum WorkerShutdown {
 }
 
 async fn shut_down_worker(id: &str, shutdown: WorkerShutdown) -> Result<()> {
-    let (action, timeout_secs) = match shutdown {
-        WorkerShutdown::Stop { timeout_secs } => ("stop", timeout_secs),
-        WorkerShutdown::Kill => ("kill", 0),
+    let (action, body) = match shutdown {
+        WorkerShutdown::Stop { timeout_secs } => ("stop", StopAcpWorkerBody::stop(timeout_secs)),
+        WorkerShutdown::Kill => ("kill", StopAcpWorkerBody::kill()),
     };
     crate::process::worker::validate_id(id)?;
     if let Some(raw) = std::env::var_os("AOE_DAEMON_URL") {
@@ -932,7 +932,7 @@ async fn shut_down_worker(id: &str, shutdown: WorkerShutdown) -> Result<()> {
         anyhow::ensure!(!url.trim().is_empty(), "AOE_DAEMON_URL must not be empty");
     }
     let client = HttpClient::new(require_daemon().await?)?;
-    match (shutdown, client.stop_acp_worker(id, timeout_secs).await) {
+    match (shutdown, client.stop_acp_worker(id, body).await) {
         (WorkerShutdown::Stop { .. }, Ok(Some(pid))) => {
             println!("Stopped agent worker for {id} (PID {pid}).")
         }
@@ -948,7 +948,7 @@ async fn shut_down_worker(id: &str, shutdown: WorkerShutdown) -> Result<()> {
                 format!("ACP {action} committed for {id}; Worker retirement is pending. Check the worker on the selected Daemon before retrying")
             });
         }
-        (_, Err(err @ HttpError::AcpWorkerStopUnsupported | err @ HttpError::ReadOnly | err @ HttpError::Unauthorized)) => return Err(err.into()),
+        (_, Err(err @ (HttpError::AcpWorkerStopUnsupported | HttpError::AcpWorkerKillUnsupported | HttpError::ReadOnly | HttpError::Unauthorized))) => return Err(err.into()),
         (_, Err(err @ HttpError::Server { status, .. })) if status.is_client_error() => return Err(err.into()),
         (_, Err(err)) => return Err(err).with_context(|| {
             format!("ACP {action} outcome unknown for {id}; check the worker on the selected Daemon before retrying")
@@ -1122,7 +1122,7 @@ async fn restart(session: &str) -> Result<()> {
 }
 
 use crate::acp::client::{HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
-use crate::acp::protocol::ApprovalDecisionWire;
+use crate::acp::protocol::{ApprovalDecisionWire, StopAcpWorkerBody};
 use crate::cli::daemon_start::require_daemon;
 
 async fn history(

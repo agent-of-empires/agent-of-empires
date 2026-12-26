@@ -304,7 +304,7 @@ async fn acp_stop_and_kill_worker_never_replay_or_use_local_store() {
             delete({
                 let seen = seen.clone();
                 move |Path(id): Path<String>| {
-                    seen.lock().unwrap().push((id, None));
+                    seen.lock().unwrap().push((id, None, None));
                     async { StatusCode::NO_CONTENT }
                 }
             }),
@@ -314,9 +314,12 @@ async fn acp_stop_and_kill_worker_never_replay_or_use_local_store() {
             post({
                 let seen = seen.clone();
                 move |Path(id): Path<String>, Json(body): Json<Value>| {
-                    seen.lock()
-                        .unwrap()
-                        .push((id.clone(), body["timeout_secs"].as_u64()));
+                    let preserve_container = body["preserve_container"].as_bool();
+                    seen.lock().unwrap().push((
+                        id.clone(),
+                        body["timeout_secs"].as_u64(),
+                        preserve_container,
+                    ));
                     async move {
                         match id.as_str() {
                             "exact" => {
@@ -340,6 +343,9 @@ async fn acp_stop_and_kill_worker_never_replay_or_use_local_store() {
                                 json!({"outcome": "stopped", "session_id": "neighbor", "pid": 42}),
                             )
                             .into_response(),
+                            "legacy" if preserve_container == Some(true) => {
+                                StatusCode::UNPROCESSABLE_ENTITY.into_response()
+                            }
                             _ => StatusCode::NOT_FOUND.into_response(),
                         }
                     }
@@ -402,10 +408,14 @@ async fn acp_stop_and_kill_worker_never_replay_or_use_local_store() {
     }
     assert_eq!(
         *seen.lock().unwrap(),
-        cases.map(|(verb, id, secs)| (
-            id.into(),
-            Some(secs.unwrap_or(if verb == "kill" { 0 } else { 5 }))
-        ))
+        cases.map(|(verb, id, secs)| {
+            let kill = verb == "kill";
+            (
+                id.into(),
+                Some(secs.unwrap_or(if kill { 0 } else { 5 })),
+                kill.then_some(true),
+            )
+        })
     );
     let unused = tokio::net::TcpSocket::new_v4().unwrap();
     unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
