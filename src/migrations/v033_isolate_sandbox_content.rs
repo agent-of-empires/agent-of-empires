@@ -2214,6 +2214,58 @@ fn detached_writer_live(app: &Path, id: &str) -> Result<bool> {
     Ok(crate::process::worker::is_pid_alive(record.pid))
 }
 
+/// What defers the move of `id`'s content before anything is staged.
+fn content_deferral(
+    app: &Path,
+    id: &str,
+    roots: &[ContentRoot],
+    running: &dyn Fn(&str) -> Result<bool>,
+    exposure: &ExposureProbe<'_>,
+) -> Result<Option<String>> {
+    if running(id)? || detached_writer_live(app, id)? {
+        return Ok(Some(
+            "stop its container and structured runner to isolate native history".to_owned(),
+        ));
+    }
+    Ok(
+        recovery_exposure(app, &migration_targets(app, roots)?, exposure)?
+            .refusal(None)
+            .map(|message| format!("{message}; this sandbox stays pending")),
+    )
+}
+
+/// What would defer [`migrate_instance`] for `tool` once `id`'s own container
+/// is stopped. Changes nothing.
+pub(crate) fn launch_deferral(id: &str, tool: &str) -> Result<Option<String>> {
+    let app = crate::session::get_app_dir()?;
+    let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
+    for path in layout::registry_paths(&app)? {
+        let Some(row) = read_row(&path, id)? else {
+            continue;
+        };
+        let profile = layout::profile_for_registry(&app, &path);
+        let config = crate::session::config::profile_config::resolve_config(&profile)?;
+        let mut roots = row_roots(&row, tool, &home, &config)?;
+        if roots.is_empty() || roots_ready(&app, id, tool, &roots)? {
+            continue;
+        }
+        container_config::expand_content_roles(&mut roots, &home, &config.session)?;
+        // Its own mounts can be proven only after the stop.
+        let exposure = |member: &str| {
+            if member == id {
+                Ok(Vec::new())
+            } else {
+                live_bind_sources(member)
+            }
+        };
+        let deferral = content_deferral(&app, id, &roots, &|_| Ok(false), &exposure)?;
+        if deferral.is_some() {
+            return Ok(deferral);
+        }
+    }
+    Ok(None)
+}
+
 fn checked_receipt(
     app: &Path,
     row: &Value,
@@ -2362,17 +2414,8 @@ fn migrate_target_with(
     {
         return Ok(false);
     }
-    if running(id)? || detached_writer_live(app, id)? {
-        progress::sandbox_deferred(
-            id,
-            "stop its container and structured runner to isolate native history",
-        );
-        return Ok(false);
-    }
-    if let Some(message) =
-        recovery_exposure(app, &migration_targets(app, &roots)?, exposure)?.refusal(None)
-    {
-        progress::sandbox_deferred(id, format_args!("{message}; this sandbox stays pending"));
+    if let Some(message) = content_deferral(app, id, &roots, running, exposure)? {
+        progress::sandbox_deferred(id, message);
         return Ok(false);
     }
     let (path, mut receipt) = checked_receipt(app, &row, tool, &roots)?;

@@ -632,6 +632,14 @@ impl Instance {
                     container_config::ConfigPass::Check,
                 )?;
                 ready_image = Some(ensure_image()?);
+                if running {
+                    crate::migrations::ensure_sandbox_store_can_move(
+                        &self.id,
+                        store,
+                        container.runtime(),
+                        plan.declaration.tool(),
+                    )?;
+                }
                 // Also refuses a superseded launch.
                 let _launch_locks = launch_generation
                     .map(|generation| {
@@ -860,6 +868,7 @@ impl Instance {
                 let force = wrong_tool
                     && container.agent_tool_matches(&self.container_agent_identity()?)?
                         == Some(false);
+                checkpoint()?;
                 container.remove(force)?;
             } else {
                 if acp_workspace_guard {
@@ -3414,7 +3423,7 @@ mod tests {
              case \"$*\" in\n\
              *agent-tool*) cat tool;;\n\
              *sandbox-store-generation*) cat generation;;\n\
-             *State.Running*) cat running;;\n\
+             *State.Running*) case \"$*\" in *\"$(cat peer)\"*) echo true;; *) cat running;; esac;;\n\
              *) [ \"$#\" -ne 3 ] || echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]';;\n\
              esac\n",
             temp.path().display()
@@ -3447,6 +3456,8 @@ mod tests {
             ("pending", ("codex", "2", "true"), true),
             ("legacy hook", ("codex", "1", "true"), false),
             ("legacy", ("codex", "1", "true"), true),
+            // A running session sharing the store defers the move.
+            ("legacy peer", ("codex", "1", "true"), false),
             ("hook", wrong_tool, false),
             ("hook", ("claude", "1", "false"), false),
             ("image", wrong_tool, false),
@@ -3502,10 +3513,20 @@ mod tests {
                 std::fs::create_dir_all(store).unwrap();
             }
             assert!(instance.sandbox_store_move_pending());
+            let mut rows_on_disk = vec![instance.clone()];
+            let mut peer_name = "no-peer".to_owned();
+            if case.ends_with("peer") {
+                let mut peer = Instance::new("peer", path("project").to_str().unwrap());
+                peer.sandbox_info = instance.sandbox_info.clone();
+                peer.sandbox_store_generation = 0;
+                peer_name = DockerContainer::generate_name(&peer.id);
+                rows_on_disk.push(peer);
+            }
+            std::fs::write(path("peer"), peer_name).unwrap();
             let storage = Storage::new_unwatched(&instance.effective_profile()).unwrap();
             storage
                 .update(|rows, _| {
-                    *rows = vec![instance.clone()];
+                    *rows = rows_on_disk.clone();
                     Ok(())
                 })
                 .unwrap();
@@ -3517,6 +3538,13 @@ mod tests {
             assert_eq!(path("removed").exists(), removed, "{case}");
             let created = calls.lines().any(|call| call.starts_with("run "));
             assert_eq!(created, removed, "{case}");
+            let stopped = calls.lines().any(|call| call.starts_with("stop"));
+            assert!(removed || !stopped, "{case}");
+            assert_eq!(
+                error.is::<crate::migrations::SandboxMigrationError>(),
+                case.starts_with("legacy peer"),
+                "{case}"
+            );
             let conflict = case.contains("shared root ");
             assert_eq!(
                 error.is::<container_config::SeedConflict>(),

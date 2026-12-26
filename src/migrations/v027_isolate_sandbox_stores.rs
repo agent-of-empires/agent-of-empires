@@ -602,6 +602,36 @@ pub(crate) fn migrate_instance(
     )
 }
 
+/// Why the live cohort of `id` would defer [`migrate_instance`] once `id`'s own
+/// container is stopped. Changes nothing.
+pub(crate) fn launch_deferral(
+    id: &str,
+    store: &dyn crate::session::SessionStore,
+    runtime: &crate::containers::ContainerRuntime,
+) -> Result<Option<String>> {
+    let app_dir = crate::session::get_app_dir()?;
+    if !transition_may_be_pending(&app_dir, false)? {
+        return Ok(None);
+    }
+    let running = batched_running_probe(runtime, false);
+    let outcome = run_pass(
+        &app_dir,
+        &dirs::home_dir().context("home directory unavailable for sandbox migration")?,
+        &|member| Ok(member != id && running(member)?),
+        None,
+        defer_requested(),
+        false,
+        MigrationScope {
+            only: Some(id),
+            store: Some(store),
+        },
+    )?;
+    Ok(match outcome {
+        PassOutcome::Deferred(message) => Some(message),
+        PassOutcome::Done | PassOutcome::WaitFor(_) => None,
+    })
+}
+
 /// `migrate_instance` with the container probes injected, so a test can
 /// drive the launch-time move end to end with no container runtime.
 #[cfg(any(test, debug_assertions))]
@@ -797,12 +827,12 @@ fn run_in(
             app_dir,
             home,
             is_running,
-            reap,
+            Some(reap),
             defer_stores,
             announce,
             scope,
         )? {
-            PassOutcome::Done => return Ok(()),
+            PassOutcome::Done | PassOutcome::Deferred(_) => return Ok(()),
             PassOutcome::WaitFor(root) => {
                 progress::step(format!(
                     "waiting for another process to finish moving {}",
@@ -826,10 +856,32 @@ const SCOPED_RETRIES: usize = 3;
 
 /// A pass that finished, or one that found the named root mid-transition in
 /// another process and, being scoped to a row under it, must wait for that
-/// process before looking again.
+/// process before looking again. Only a pass without a reaper reports `Deferred`.
 enum PassOutcome {
     Done,
     WaitFor(PathBuf),
+    Deferred(String),
+}
+
+/// Why `cohort` cannot move while one of its members is live.
+fn live_cohort(
+    cohort: &[Target],
+    is_running: &RunningProbe<'_>,
+    defer_stores: bool,
+) -> Result<Option<String>> {
+    let ids: BTreeSet<&str> = cohort.iter().map(|target| target.id.as_str()).collect();
+    let mut live_ids: Vec<&str> = Vec::new();
+    for id in ids {
+        if defer_stores || is_running(id)? {
+            live_ids.push(id);
+        }
+    }
+    Ok((!live_ids.is_empty()).then(|| {
+        format!(
+            "session(s) {} running or unverified; stop their containers to isolate its agent store",
+            live_ids.join(", ")
+        )
+    }))
 }
 
 /// The lock a pass holds on one legacy root while it copies and publishes the
@@ -890,11 +942,12 @@ fn copy_gate(root: &Path) {
 /// One pass over the registries: plan under the transition and registry
 /// locks, copy under the cohort locks alone, then reacquire the former,
 /// revalidate the plan against the registries as they are now, and publish.
+/// Without `reap`, only report whether a live cohort defers the scoped row.
 fn run_pass(
     app_dir: &Path,
     home: &Path,
     is_running: &RunningProbe<'_>,
-    reap: &ReapProbe<'_>,
+    reap: Option<&ReapProbe<'_>>,
     defer_stores: bool,
     announce: bool,
     scope: MigrationScope<'_>,
@@ -1136,6 +1189,16 @@ fn run_pass(
             }
         }
     }
+    let Some(reap) = reap else {
+        for cohort in cohorts.values() {
+            if cohort.iter().any(|target| only == Some(target.id.as_str())) {
+                if let Some(message) = live_cohort(cohort, is_running, defer_stores)? {
+                    return Ok(PassOutcome::Deferred(message));
+                }
+            }
+        }
+        return Ok(PassOutcome::Done);
+    };
     // The rows this pass will actually publish. Derived from the targets, so a
     // row cannot be marked ready without a target that says it may move.
     let movable_rows: BTreeSet<(usize, usize)> = cohorts
@@ -1385,7 +1448,6 @@ fn run_pass(
     // Cohorts this pass copied, to be asked about once more before publishing.
     let mut copied_cohorts: Vec<&PathBuf> = Vec::new();
     for (shared, cohort) in &cohorts {
-        let ids: BTreeSet<&str> = cohort.iter().map(|target| target.id.as_str()).collect();
         let busy = cohort
             .iter()
             .any(|target| busy_roots.contains(&target.cleanup_root));
@@ -1400,17 +1462,7 @@ fn run_pass(
             pending.push(shared.to_string_lossy().into_owned());
             continue;
         }
-        let mut live_ids: Vec<&str> = Vec::new();
-        for id in &ids {
-            if defer_stores || is_running(id)? {
-                live_ids.push(id);
-            }
-        }
-        if !live_ids.is_empty() {
-            let message = format!(
-                "session(s) {} running or unverified; stop their containers to isolate its agent store",
-                live_ids.join(", ")
-            );
+        if let Some(message) = live_cohort(cohort, is_running, defer_stores)? {
             for target in cohort {
                 ready_rows.remove(&(target.registry, target.row));
                 blocked_roots.insert(target.cleanup_root.clone());

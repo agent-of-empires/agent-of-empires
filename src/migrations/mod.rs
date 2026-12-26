@@ -482,6 +482,25 @@ pub fn migrate_sandbox_store_for_with(
     v033_isolate_sandbox_content::migrate_instance(id, runtime, planned)
 }
 
+/// Refuse with [`SandboxMigrationError::Deferred`] when
+/// [`migrate_sandbox_store_for_with`] would leave the store of a launch of `tool`
+/// pending even with the session's own container stopped.
+pub(crate) fn ensure_sandbox_store_can_move(
+    id: &str,
+    store: &dyn crate::session::SessionStore,
+    runtime: &crate::containers::ContainerRuntime,
+    tool: &str,
+) -> Result<()> {
+    let deferral = match v027_isolate_sandbox_stores::launch_deferral(id, store, runtime)? {
+        Some(message) => Some(message),
+        None => v033_isolate_sandbox_content::launch_deferral(id, tool)?,
+    };
+    match deferral {
+        Some(message) => Err(anyhow::Error::new(SandboxMigrationError::Deferred).context(message)),
+        None => Ok(()),
+    }
+}
+
 /// A live daemon or concurrent migration blocks the schema write. Callers
 /// downcast to offer a restart.
 #[derive(Debug, thiserror::Error)]
