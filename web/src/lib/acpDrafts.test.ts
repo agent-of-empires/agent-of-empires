@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetDraftPersistFailureNotifications,
   clearDraft,
+  clearSentAttachments,
   clearSentDraft,
   clearSessionDraft,
   getDraft,
@@ -21,7 +22,7 @@ import {
   sweepOrphanDrafts,
 } from "./acpDrafts";
 import type { PromptAttachmentInput } from "./acpTypes";
-import { deleteAttachmentsUpTo, listAttachmentSessionIds, loadState } from "./attachmentStore";
+import { deleteAttachmentsUpTo, listAttachmentSessionIds, loadState, nextRevision } from "./attachmentStore";
 import { toastBus } from "./toastBus";
 
 // Lets a test hold a save in flight so queued-write ordering is exercised without sleeps.
@@ -205,6 +206,97 @@ describe("sweepOrphanDrafts", () => {
 });
 
 describe("attachment drafts (#2493)", () => {
+  describe("clearSentAttachments", () => {
+    // Issued after this tab's last revision, so the clear this tab would issue next is newer and wipes it unless refused.
+    const otherTabSaves = async (sessionId: string, files: PromptAttachmentInput[], marker = true) => {
+      const real = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
+      const rev = [nextRevision()[0], "other-tab"] as const;
+      if (marker) localStorage.setItem(`acp:draft-attachments-v2:${sessionId}`, `S:${rev[0]}:${rev[1]}`);
+      await real.saveAttachments(sessionId, files, rev);
+    };
+
+    it("clears files this tab stored", async () => {
+      await setDraftAttachments("s-1", [img("MINE")]);
+      await clearSentAttachments("s-1");
+      expect(hasDraftAttachments("s-1")).toBe(false);
+      expect(await storedIds()).toEqual([]);
+    });
+
+    it("clears files this tab restored", async () => {
+      await setDraftAttachments("s-1", [img("MINE")]);
+      vi.resetModules();
+      const fresh = await import("./acpDrafts");
+      expect(await fresh.getDraftAttachments("s-1")).toEqual([img("MINE")]);
+      await fresh.clearSentAttachments("s-1");
+      expect(fresh.hasDraftAttachments("s-1")).toBe(false);
+    });
+
+    it("leaves files another tab stored after this tab's last write, now and on the next send", async () => {
+      await setDraftAttachments("s-1", [img("MINE")]);
+      await otherTabSaves("s-1", [img("THEIRS")]);
+      await clearSentAttachments("s-1");
+      await clearSentAttachments("s-1");
+      expect(await getDraftAttachments("s-1")).toEqual([img("THEIRS")]);
+    });
+
+    it("leaves files another tab stored when this tab never held any", async () => {
+      expect(await getDraftAttachments("s-never")).toEqual([]);
+      await otherTabSaves("s-never", [img("THEIRS")]);
+      await clearSentAttachments("s-never");
+      expect(await getDraftAttachments("s-never")).toEqual([img("THEIRS")]);
+    });
+
+    describe("another tab stores between the ownership check and the clear", () => {
+      const storeBetween = async () => {
+        await setDraftAttachments("s-1", [img("MINE")]);
+        const own = (await loadState("s-1"))!.rev;
+        const real = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
+        saveGate.onClear = async () => {
+          saveGate.onClear = null;
+          await real.saveAttachments("s-1", [img("THEIRS")], [own[0] + 0.0005, "other-tab"]);
+        };
+      };
+
+      it("leaves their files and resolves false", async () => {
+        await storeBetween();
+        expect(await clearSentAttachments("s-1")).toBe(false);
+        expect(await getDraftAttachments("s-1")).toEqual([img("THEIRS")]);
+      });
+
+      it("does not overwrite the marker of a newer save in this tab", async () => {
+        await storeBetween();
+        const cleared = clearSentAttachments("s-1");
+        void setDraftAttachments("s-1", [img("NEWER")]);
+        const newerMarker = localStorage.getItem("acp:draft-attachments-v2:s-1");
+        await cleared;
+        expect(localStorage.getItem("acp:draft-attachments-v2:s-1")).toBe(newerMarker);
+      });
+    });
+
+    it("leaves files another tab stored whose marker this tab has not seen yet", async () => {
+      await setDraftAttachments("s-1", [img("MINE")]);
+      await otherTabSaves("s-1", [img("THEIRS")], false);
+      await clearSentAttachments("s-1");
+      expect(await storedIds()).toEqual(["s-1"]);
+    });
+
+    it("clears only the files this tab restored when another tab's save lands after the restore read", async () => {
+      const t = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(t);
+      await setDraftAttachments("s-1", [img("OLD")]);
+      vi.resetModules();
+      const fresh = await import("./acpDrafts");
+      const real = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
+      const rev = [t + 1000, "other-tab"] as const;
+      localStorage.setItem("acp:draft-attachments-v2:s-1", `S:${rev[0]}:${rev[1]}`);
+      expect(await fresh.getDraftAttachments("s-1")).toEqual([img("OLD")]);
+      await real.saveAttachments("s-1", [img("THEIRS")], rev);
+      clock.mockReturnValue(t + 2000);
+      await fresh.clearSentAttachments("s-1");
+      expect(await storedIds()).toEqual(["s-1"]);
+    });
+  });
+
   it("round-trip per session and light hasDraft without text", async () => {
     expect([await getDraftAttachments("s-1"), hasDraftAttachments("s-1"), hasDraft("s-1")]).toEqual([[], false, false]);
     await setDraftAttachments("s-1", [img("ONE", "shot.png")]);
@@ -393,7 +485,7 @@ describe("attachment drafts (#2493)", () => {
     }
     expect(clears).toBe(2);
     expect(await loadState("s-1")).toMatchObject({ saved: false });
-    expect(await real.loadAttachments("s-1")).toEqual([]);
+    expect((await real.loadAttachments("s-1"))?.attachments).toEqual([]);
     expect(localStorage.getItem("acp:draft-attachments-v2:s-1")).toBe(clearMarker);
   });
 
@@ -414,7 +506,7 @@ describe("attachment drafts (#2493)", () => {
       saveGate.onClear = null;
     }
     expect(clears).toBe(2);
-    expect(await real.loadAttachments("s-1")).toEqual([img("NEWER")]);
+    expect((await real.loadAttachments("s-1"))?.attachments).toEqual([img("NEWER")]);
   });
 
   it("reconciles the marker under a per-session cross-tab lock when the browser has one", async () => {
