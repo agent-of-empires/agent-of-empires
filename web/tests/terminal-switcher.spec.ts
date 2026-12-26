@@ -50,8 +50,8 @@ test("a terminal tab keeps its Session's shell across a sidebar switch, and the 
 
   await page.getByTestId("terminal-switcher-toggle").click();
   const menu = page.getByTestId("terminal-switcher-menu");
-  // The selected Session lists first.
-  await expect(menu.getByRole("group")).toHaveText([/^beta/, /^alpha/]);
+  // The selected Session lists first, then the home terminal.
+  await expect(menu.getByRole("group")).toHaveText([/^beta/, /^This computer/, /^alpha/]);
   await expect(menu.getByTestId("terminal-switcher-item-alpha-0-host")).toContainText("open");
   await expect(menu.getByTestId("terminal-switcher-item-beta-2-host")).toBeVisible();
   await expect(menu.getByTestId("terminal-switcher-new")).toHaveText("New terminal for beta");

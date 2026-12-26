@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "./api";
 import { reportError } from "./logger";
@@ -2142,4 +2142,55 @@ it.each([
   fetchSpy.mockResolvedValueOnce(reply());
   expect(await api.mintPluginPageTicket("/api/plugins/a/pages/b")).toBe(address);
   expect(lastCall().url).toBe("/api/plugins/a/pages/b/ticket");
+});
+
+it.each([
+  ["", () => {}],
+  [
+    " when storage refuses its pane",
+    () => vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => assert.fail()),
+  ],
+])("closing a home tab before its shell answered ends that shell%s", async (_name, arrange) => {
+  arrange();
+  let answer!: (response: Response) => void;
+  fetchSpy.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  void api.ensureHomeTerminal(3);
+  const closed = api.killTerminal("home", 3);
+  answer(json({ input_pane: "%3" }));
+  expect(await closed).toBe(true);
+  expect(lastCall().url).toBe("/api/home-terminal?index=3");
+  expect(lastCall().init?.method).toBe("DELETE");
+  expect(bodyOf(lastCall().init)).toEqual({ input_pane: "%3" });
+  vi.restoreAllMocks();
+});
+
+describe("closing a home tab after another page started a newer shell with its number", () => {
+  const start = async (pane: string) => {
+    fetchSpy.mockResolvedValueOnce(json({ input_pane: pane }));
+    await api.ensureHomeTerminal(4);
+  };
+  const deletes = () =>
+    fetchSpy.mock.calls.filter(([, init]) => init?.method === "DELETE").map(([, init]) => bodyOf(init));
+  const newer = () => localStorage.setItem("aoe-home-shell:4", '"newer"');
+
+  it("ends the pane this page showed", async () => {
+    await start("own");
+    newer();
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.killTerminal("home", 4)).toBe(true);
+    expect(deletes()).toEqual([{ input_pane: "own" }]);
+  });
+
+  it("leaves the newer shell's stored pane, so that its own tab still ends it", async () => {
+    await start("own");
+    fetchSpy.mockImplementationOnce(async () => {
+      newer();
+      return new Response(null, { status: 204 });
+    });
+    await api.killTerminal("home", 4);
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await api.killTerminal("home", 4);
+    expect(deletes()).toEqual([{ input_pane: "own" }, { input_pane: "newer" }]);
+  });
 });

@@ -2301,10 +2301,10 @@ mod tests {
         }
     }
 
-    /// A session's own `/mcp` credential is scoped to `/mcp`; it must not also authenticate
-    /// unrelated REST API routes, which are a much larger surface than the MCP tool set.
+    /// Session and plugin credentials are scoped to `/mcp`; they must not also authenticate
+    /// unrelated REST API routes, least of all the home terminal, a host shell outside any sandbox.
     #[tokio::test]
-    async fn session_credential_does_not_authenticate_non_mcp_routes() {
+    async fn session_and_plugin_credentials_do_not_authenticate_non_mcp_routes() {
         use crate::server::session_credential::McpSessionSecret;
         use crate::session::Instance;
         use tower::ServiceExt;
@@ -2314,7 +2314,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let secret = McpSessionSecret::load_or_generate(&dir.path().join("mcp_session_secret"))
             .expect("load_or_generate");
-        let bearer = secret.credential_for(&id);
+        let bearers = [
+            secret.credential_for(&id),
+            secret.scoped_mcp_credential_for(&id),
+            secret.plugin_server_credential_for("acme.desks", "main", &id),
+        ];
         let state = crate::server::test_support::build_test_app_state_with_policy_configured(
             vec![inst],
             vec!["localhost".to_string()],
@@ -2324,22 +2328,28 @@ mod tests {
         );
         let app = crate::server::test_support::build_router_for_test(state);
 
-        let mut req = Request::builder()
-            .uri("/api/sessions")
-            .header("host", "localhost")
-            .header("authorization", format!("Bearer {bearer}"))
-            .header("x-aoe-session", &id)
-            .body(axum::body::Body::empty())
-            .unwrap();
-        req.extensions_mut().insert(ConnectInfo(
-            "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
-        ));
-        let status = app.oneshot(req).await.unwrap().status();
-
-        assert_eq!(
-            status,
-            StatusCode::UNAUTHORIZED,
-            "a valid /mcp session credential must not authenticate /api/sessions"
-        );
+        for bearer in &bearers {
+            for (method, uri) in [
+                ("GET", "/api/sessions"),
+                ("GET", "/api/home-terminal"),
+                ("POST", "/api/home-terminal"),
+                ("DELETE", "/api/home-terminal?index=1"),
+                ("GET", "/api/home-terminal/live-ws"),
+            ] {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .header("authorization", format!("Bearer {bearer}"))
+                    .header("x-aoe-session", &id)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(
+                    "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
+                ));
+                let status = app.clone().oneshot(req).await.unwrap().status();
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            }
+        }
     }
 }
