@@ -850,6 +850,36 @@ pub fn admit_sandbox_store(inst: &crate::session::Instance) {
     drop(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(inst).unwrap());
 }
 
+#[cfg(unix)]
+pub struct BlockedFolder(pub PathBuf);
+
+#[cfg(unix)]
+impl Drop for BlockedFolder {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Gives the host a config file to seed and closes `folder`, relative to `home`, to everyone.
+#[cfg(unix)]
+pub fn block_config_folder(
+    home: &Path,
+    inst: &crate::session::Instance,
+    folder: &str,
+) -> BlockedFolder {
+    use std::os::unix::fs::PermissionsExt;
+    admit_sandbox_store(inst);
+    std::fs::create_dir_all(home.join(".claude")).expect("create host config");
+    std::fs::write(home.join(".claude/CLAUDE.md"), "host").expect("write host file");
+    let folder = home.join(folder);
+    std::fs::create_dir_all(&folder).expect("create folder");
+    let folder = folder.canonicalize().expect("canonical folder");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000))
+        .expect("block folder");
+    BlockedFolder(folder)
+}
+
 /// Writes a fake Claude credential valid for an hour, as a login would.
 pub fn write_fake_shared_credential(shared: &Path) {
     let expires_at = crate::time::Timestamp::now().as_millis() + 3_600_000;

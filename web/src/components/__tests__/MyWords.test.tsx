@@ -443,6 +443,7 @@ it("gives up on a change without an answer, and lets the next one through", asyn
   fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
   const deadline = new AbortController();
   vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  fireEvent.change(heardField(), { target: { value: "murge" } });
   press("Save");
   await waitFor(() => expect(AbortSignal.timeout).toHaveBeenCalled());
   deadline.abort();
@@ -485,6 +486,8 @@ it("looks whether a delete without an answer went through, and then offers Undo"
   toastBus.handler = { error: vi.fn(), info: vi.fn(), infoAction };
   render(<MyWords />);
   fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
+  // Another browser changed its capitals; the Daemon takes it for the same word.
+  words = [{ word: "Merge", heard: [] }];
   press("Delete");
   expect((await screen.findByRole("alert")).textContent).toBe("Could not reach the Daemon.");
   expect(infoAction).not.toHaveBeenCalled();
@@ -492,4 +495,25 @@ it("looks whether a delete without an answer went through, and then offers Undo"
   press("Delete");
   await waitFor(() => expect(infoAction).toHaveBeenCalledWith("Deleted merge", "Undo", expect.any(Function)));
   await waitFor(() => expect(screen.queryByLabelText("Word")).toBeNull());
+});
+
+it("counts a save without an answer as done once the list has it as sent", async () => {
+  const merge = { word: "merge", heard: ["murge"] };
+  let words = [merge];
+  server.use(
+    http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: 1 })),
+    http.put("*/api/speech/words", () => HttpResponse.error()),
+  );
+  const error = vi.fn();
+  toastBus.handler = { error, info: vi.fn(), infoAction: vi.fn() };
+  render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit merge/ }));
+  fireEvent.change(screen.getByLabelText("Word"), { target: { value: " rebase " } });
+  fireEvent.change(heardField(), { target: { value: "re  base, Re base, rebase" } });
+  press("Save");
+  expect((await screen.findByRole("alert")).textContent).toBe("Could not reach the Daemon.");
+  words = [{ word: "rebase", heard: ["re base"] }];
+  press("Save");
+  await waitFor(() => expect(rows()).toEqual(["Edit rebase, always written for re base"]));
+  expect(error).not.toHaveBeenCalled();
 });
