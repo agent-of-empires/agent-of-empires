@@ -80,13 +80,14 @@ function ownerKindOf(msg: object): LiveOwnerKind | null {
 }
 
 export function useLiveTerminal(
-  sessionId: string | null,
+  targetId: string | null,
   readOnly: boolean,
   wsPath: string = "live-ws",
   onClipboard?: (text: string) => void,
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
   onInputFailure?: (reason: InputFailure) => void,
+  errorHeld = false,
 ) {
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
@@ -130,6 +131,8 @@ export function useLiveTerminal(
   }, [readOnly, cancelDeferredClaim]);
 
   const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
+  const observing = state.connected || state.reconnecting || state.paneDead;
+  const sessionId = errorHeld && !observing ? null : targetId;
 
   const sendIfOpen = useCallback((data: string | ArrayBufferView<ArrayBuffer>) => {
     const ws = wsRef.current;
@@ -470,7 +473,7 @@ export function useLiveTerminal(
     // asks an OPEN socket to prove itself and replaces a CONNECTING one outright.
     const tryAutoReconnect = (resumed = false) => {
       // A pending redial reconnects from its socket's onclose, after the server releases the old claim.
-      if (redialRef.current) return;
+      if (redialRef.current || read().paneDead) return;
       const ws = wsRef.current;
       const readyState = ws?.readyState;
       const now = Date.now();

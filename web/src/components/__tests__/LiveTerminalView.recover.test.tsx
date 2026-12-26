@@ -97,6 +97,53 @@ describe("LiveTerminalView slower-updates notice in the top bar", () => {
 });
 
 describe("LiveTerminalView after the agent exits", () => {
+  it.each(["close first", "launch first", "launch into Idle"])(
+    "redials once after an external restart (%s)",
+    async (order) => {
+      const original = makeSession({ status: "Running", lifecycle_generation: 4 });
+      const launched = makeSession({
+        status: order === "launch into Idle" ? "Idle" : "Running",
+        lifecycle_generation: 5,
+      });
+      const view = (session: typeof original) => <LiveTerminalView session={session} readOnly={false} />;
+      const setDead = (dead: boolean) => {
+        live.state.connected = !dead;
+        live.state.paneDead = dead;
+      };
+      setDead(false);
+      const { rerender } = render(view(original));
+      await screen.findByLabelText("Live terminal input");
+      if (order !== "launch first") {
+        setDead(true);
+        rerender(view(original));
+        rerender(view({ ...original, status: "Error" }));
+        rerender(view(original));
+        expect(live.manualReconnect).not.toHaveBeenCalled();
+      }
+      if (order !== "close first") {
+        rerender(view({ ...original, status: "Starting" }));
+        rerender(view(original));
+      }
+      rerender(
+        view({ ...launched, lifecycle_reservation: { op: "launch", generation: 5, at: "2026-01-01T00:00:00Z" } }),
+      );
+      expect(live.manualReconnect).not.toHaveBeenCalled();
+      rerender(view(launched));
+      if (order === "launch first") {
+        expect(live.manualReconnect).not.toHaveBeenCalled();
+        setDead(true);
+        rerender(view(launched));
+      }
+      expect(live.manualReconnect).toHaveBeenCalledTimes(1);
+      setDead(false);
+      rerender(view(launched));
+      setDead(true);
+      rerender(view(launched));
+      expect(live.manualReconnect).toHaveBeenCalledTimes(1);
+      expect(live.ensureSession).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("keeps the Start edge until the dead-pane close arrives", async () => {
     live.state.paneDead = false;
     live.state.connected = true;
@@ -112,7 +159,7 @@ describe("LiveTerminalView after the agent exits", () => {
     await waitFor(() => expect(live.ensureSession).toHaveBeenCalledTimes(2));
   });
 
-  it("does not treat Idle to Running as a Start, so a later exit is not auto-restarted", async () => {
+  it("ignores a generation change and Idle to Running without a launch", async () => {
     live.state.paneDead = false;
     live.state.connected = true;
     const { rerender } = render(
@@ -124,6 +171,13 @@ describe("LiveTerminalView after the agent exits", () => {
     live.state.paneDead = true;
     rerender(<LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status: "Running" })} />);
     await screen.findByRole("button", { name: "Restart" });
+    const running = makeSession({ id: "dead", status: "Running", lifecycle_generation: 1 });
+    rerender(<LiveTerminalView readOnly={false} session={running} />);
+    const paired = { ...running, lifecycle_generation: 2 };
+    const reservation = { op: "launch" as const, generation: 2, at: "2026-01-01T00:00:00Z" };
+    rerender(<LiveTerminalView readOnly={false} session={{ ...paired, lifecycle_reservation: reservation }} />);
+    rerender(<LiveTerminalView readOnly={false} session={paired} />);
     expect(live.ensureSession).toHaveBeenCalledTimes(1);
+    expect(live.manualReconnect).not.toHaveBeenCalled();
   });
 });

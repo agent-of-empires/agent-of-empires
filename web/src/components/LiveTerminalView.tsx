@@ -85,6 +85,13 @@ const SURFACES = {
   },
 };
 
+function restartOrigin(session: SessionResponse, previous: SessionResponse, pending: number | null) {
+  if (session.lifecycle_reservation && session.lifecycle_reservation.op !== "launch") return null;
+  if (session.status === "Error") return session.lifecycle_generation;
+  if (session.status === "Starting") return pending ?? previous.lifecycle_generation;
+  return pending;
+}
+
 /** Touch-device agent terminal: chrome around the capture-snapshot live pane (MobileLiveTerminal). */
 export function LiveTerminalView({ session, readOnly, active = true, surface = "agent", terminalIndex = 0 }: Props) {
   const base = SURFACES[surface];
@@ -170,7 +177,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   );
   // Read-only live routes observe existing panes; their backend fences forbid creation, claims and resizing.
   const live = useLiveTerminal(
-    !errorHeld && (readOnly || ensureState === "ready") ? session.id : null,
+    readOnly || ensureState === "ready" ? session.id : null,
     readOnly,
     wsPath,
     receiveAgentClipboard,
@@ -180,6 +187,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       else if (reason === "not_owner") holdNotice("Not sent. Take control to type.");
       else holdNotice("Not sent: terminal not connected.");
     },
+    errorHeld,
   );
   // The viewport hook supplies the iOS-regular-Safari bottom inset and the occlusion-based keyboardOpen used to
   // gate the pane's sizing latch (occlusion is what shrinks the container, whichever element is focused).
@@ -552,28 +560,36 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     return () => window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
   }, [active, focusSelf, focusTarget, focusIndex, focusSession]);
 
-  // Stop then Start leaves a dead pane's closed socket behind. Latch the Start edge until the 4001 close
-  // arrives (either order), consume it once so a crash-looping agent cannot retrigger it, and drop it
-  // once a healthy replacement socket connects, so a later exit is not auto-restarted. The old socket may still be
-  // open when Start lands, so only a false to true edge clears it.
-  const prevStatusRef = useRef({ id: session.id, status: session.status });
-  const startedRef = useRef(false);
-  const wasConnectedRef = useRef(false);
-  const sessionActive = isSessionActive(session.status);
   const { paneDead, connected } = live.state;
+  const prevStatusRef = useRef({ session, connected });
+  const startedRef = useRef(false);
+  const restartFromRef = useRef<number | null>(null);
   useEffect(() => {
+    const { id, status, lifecycle_generation: generation, lifecycle_reservation: reservation } = session;
     const prev = prevStatusRef.current;
-    prevStatusRef.current = { id: session.id, status: session.status };
-    if (readOnly || prev.id !== session.id) startedRef.current = false;
-    else if (prev.status === "Stopped" && sessionActive) startedRef.current = true;
-    if (connected && !wasConnectedRef.current) startedRef.current = false;
-    wasConnectedRef.current = connected;
-    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (surface === "agent" && paneDead && startedRef.current) {
+    prevStatusRef.current = { session, connected };
+    if (prev.session.id !== id || surface !== "agent" || (connected && !prev.connected) || status === "Stopped") {
       startedRef.current = false;
-      void retryEnsure();
+      restartFromRef.current = null;
+    } else {
+      if (readOnly) startedRef.current = false;
+      else if (prev.session.status === "Stopped" && isSessionActive(status)) startedRef.current = true;
+      restartFromRef.current = restartOrigin(session, prev.session, restartFromRef.current);
     }
-  }, [session.id, session.status, sessionActive, paneDead, connected, surface, retryEnsure, readOnly]);
+    const restarted =
+      restartFromRef.current !== null &&
+      generation > restartFromRef.current &&
+      !reservation &&
+      (status === "Running" || status === "Waiting" || status === "Idle");
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (paneDead && (startedRef.current || restarted)) {
+      const ensure = startedRef.current;
+      startedRef.current = false;
+      restartFromRef.current = null;
+      if (ensure) void retryEnsure();
+      else manualReconnect();
+    }
+  }, [session, paneDead, connected, surface, retryEnsure, manualReconnect, readOnly]);
 
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
   const openKeyboard = useCallback(() => {

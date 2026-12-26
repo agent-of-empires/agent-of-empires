@@ -877,13 +877,24 @@ describe("size owner", () => {
     act(() => ws.onclose?.(new CloseEvent("close")));
     expect(result.current.state).toMatchObject({ isOwner: true, ownerKnown: true });
   });
-  it("flags a dead pane on close 4001 without redialing, and clears it when a socket opens again", () => {
+  it("keeps a 4001 close through the Error panel until a replacement socket opens", () => {
     vi.useFakeTimers();
     try {
-      const { result, ws } = mount();
+      const { result, rerender } = renderHook(
+        (held) => useLiveTerminal("s1", false, "live-ws", undefined, undefined, undefined, held),
+        { initialProps: false },
+      );
+      const ws = FakeWS.sockets[0]!;
+      ws.open();
+      rerender(true);
       ws.readyState = FakeWS.CLOSED;
       act(() => ws.onclose?.(new CloseEvent("close", { code: 4001 })));
       expect(result.current.state).toMatchObject({ paneDead: true, reconnecting: false });
+      rerender(false);
+      rerender(true);
+      act(() => window.dispatchEvent(new Event("online")));
+      rerender(false);
+      act(() => window.dispatchEvent(new Event("pageshow")));
       act(() => vi.advanceTimersByTime(60_000));
       expect(FakeWS.sockets).toHaveLength(1);
 
