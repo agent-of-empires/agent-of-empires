@@ -1375,6 +1375,7 @@ async fn restore_previous_agent(
     state: &Arc<AppState>,
     launched: &crate::session::Instance,
     target: &str,
+    launch_epoch: u64,
     previous: PreviousAgent,
 ) -> anyhow::Result<()> {
     use crate::session::SessionStore;
@@ -1382,7 +1383,12 @@ async fn restore_previous_agent(
     let target = target.to_owned();
     let exclusion =
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await?;
-    if state.acp_supervisor.current_lease(&id).is_some() {
+    // The failed launch's own lease stays while its teardown is unproven.
+    if state
+        .acp_supervisor
+        .current_lease(&id)
+        .is_some_and(|lease| lease.epoch() != launch_epoch)
+    {
         return Ok(());
     }
     let profile = launched.source_profile.clone();
@@ -1612,8 +1618,11 @@ async fn switch_acp_agent_inner(
             }
         };
     drop(exclusion);
+    let launch_epoch = reservation.lease().epoch();
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        if let Err(error) = restore_previous_agent(&state, &instance, &target, previous).await {
+        let restored =
+            restore_previous_agent(&state, &instance, &target, launch_epoch, previous).await;
+        if let Err(error) = restored {
             tracing::error!(target: "http.api.acp", session = %id,
                 "failed to restore the previous agent: {error:#}");
             if is_store_write_failure(&error) {
@@ -3791,6 +3800,37 @@ mod tests {
         within("switch returns", switch).await.unwrap();
 
         assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_restore_skips_only_a_launch_that_replaced_the_failed_one() {
+        for (replaced, expected) in [
+            (true, pick("codex", None)),
+            (false, pick("claude", Some("acp-old"))),
+        ] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let launcher = crate::server::test_support::succeeding_launcher();
+            let (_project, state, id) = switch_fixture(launcher).await;
+            let row = find_instance(&state, &id).await.unwrap();
+            let exclusion =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
+                    .await
+                    .unwrap();
+            let (native, exclusion) = launch_store_for(&state, &row, exclusion).await.unwrap();
+            let (previous, exclusion) = persist_agent_switch(native, &id, "codex", None, exclusion)
+                .await
+                .unwrap();
+            drop(exclusion);
+            state.acp_supervisor.test_insert_worker(&id).await;
+            let held = state.acp_supervisor.current_lease(&id).unwrap().epoch();
+            let failed = held + u64::from(replaced);
+            restore_previous_agent(&state, &row, "codex", failed, previous)
+                .await
+                .unwrap();
+
+            assert_eq!(stored_pick(), expected, "replaced: {replaced}");
+        }
     }
 
     /// The stored write fails on a valid row: the caller gets the 500, no target
