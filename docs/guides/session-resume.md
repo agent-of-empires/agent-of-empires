@@ -218,6 +218,8 @@ TUI and CLI forks inherit the parent tool, working directory, and conversation b
 
 The child gets its own AoE ID and native conversation. The parent row and transcript remain unchanged.
 
+Only Prime Agent can fork into a sandbox. A CLI fork keeps the source's sandbox, so for any other agent, `aoe add --fork-from` on a sandboxed session is refused. To fork a sandboxed Claude session in Terminal view, use the TUI or the API with the sandbox off. See [Common managed resume and fork refusals](#common-managed-resume-and-fork-refusals).
+
 After a Claude terminal fork copies a transcript to a different physical store, the child's prepared launch determines credential routing. The parent's default-store export provenance does not carry over.
 
 Current-generation OpenCode store forks validate the returned child in the prepared active store after the short-lived server is stopped, before adoption. Local control requests bypass ambient proxies; provider traffic keeps the selected environment. Shutdown preserves the process group's grace period even if a shim exits first, then escalates and bounds direct-child reaping.
