@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -663,7 +664,7 @@ pub fn install_plugin(
         || adapter.package_bin(&final_dir).is_ok(),
         |staged| {
             adapter.package_bin(staged)?;
-            let grant = lock_grant(app_dir).map_err(std::io::Error::other)?;
+            let grant = lock_grant(app_dir).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
             // An update, rollback or uninstall since the caller read the grant.
             if approved_now().as_deref() != Some(expected_digest) {
                 return Err(AdapterError::LockMismatch(
@@ -706,6 +707,7 @@ pub(crate) const GRANT_LOCK: &str = ".plugin-grant.lock";
 /// recheck and publish. Taken after `.install.lock`, never before it.
 pub(crate) fn lock_grant(app_dir: &Path) -> anyhow::Result<StorageFlock> {
     crate::session::acquire_storage_flock(app_dir, GRANT_LOCK)
+        .with_context(|| format!("locking {}", app_dir.join(GRANT_LOCK).display()))
 }
 
 /// Lock `parent/.install.lock`. An uninstall unlinks the file, so after locking, check the
