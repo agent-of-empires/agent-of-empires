@@ -17,9 +17,10 @@ import {
 import { TopBarPluginStrip } from "../TopBarPluginStrip";
 import { composerDraftOperation } from "../composerDraftOperation";
 
-const { entriesRef, revisionRef, pokeMock, invokeMock, fetchPaneMock } = vi.hoisted(() => ({
+const { entriesRef, revisionRef, generationRef, pokeMock, invokeMock, fetchPaneMock } = vi.hoisted(() => ({
   entriesRef: { current: [] as PluginUiEntry[] },
   revisionRef: { current: 0 },
+  generationRef: { current: 0 },
   pokeMock: vi.fn(),
   fetchPaneMock: vi.fn(async (): Promise<Record<string, unknown> | null> => null),
   invokeMock: vi.fn(async (): Promise<{ baselineRevision: number | null } | null> => ({ baselineRevision: 0 })),
@@ -28,7 +29,7 @@ vi.mock("../../../lib/pluginUiContext", () => ({
   usePluginUiEntries: () => entriesRef.current,
   usePluginUiRefreshing: () => false,
   usePluginUiRevision: () => revisionRef.current,
-  usePluginUiGeneration: () => 0,
+  usePluginUiGeneration: () => generationRef.current,
   usePluginUiPoke: () => pokeMock,
   usePluginPages: () => null,
 }));
@@ -62,6 +63,7 @@ const spinner = (c: HTMLElement) => c.querySelector("svg.animate-spin");
 beforeEach(() => {
   entriesRef.current = [];
   revisionRef.current = 0;
+  generationRef.current = 0;
   pokeMock.mockClear();
   fetchPaneMock.mockReset();
   fetchPaneMock.mockResolvedValue(null);
@@ -612,6 +614,73 @@ describe("lazy pane", () => {
     await act(async () => finishFirst(content("Older")));
     expect(await screen.findByText("Newer")).toBeTruthy();
     expect(fetchPaneMock).toHaveBeenCalledTimes(2);
+  });
+
+  describe("keyboard focus across a reload", () => {
+    const action = (label: string, pr = 12) => ({ kind: "action", label, method: "kit.run", params: { pr } });
+    const button = (name: string) => screen.getByRole("button", { name });
+
+    async function mount(...blocks: Record<string, unknown>[]) {
+      let answer: (payload: Record<string, unknown>) => void = () => {};
+      fetchPaneMock.mockImplementation(() => new Promise((resolve) => (answer = resolve)));
+      const entry = stub();
+      const { rerender } = render(<PluginPaneBody entry={entry} />);
+      const load = (...next: Record<string, unknown>[]) => act(async () => answer({ blocks: next }));
+      const show = (session_id = "s1") => rerender(<PluginPaneBody entry={{ ...entry, session_id }} />);
+      const restart = () => {
+        generationRef.current += 1;
+        show();
+        expect(screen.queryByRole("button")).toBeNull();
+      };
+      const update = () => {
+        revisionRef.current += 1;
+        show();
+      };
+      await load(...blocks);
+      return { load, show, restart, update };
+    }
+
+    it("goes back to the same control, and never to another session's", async () => {
+      const { load, show, restart } = await mount(action("Retry"), action("Merge"));
+      button("Merge").focus();
+      restart();
+      await load(action("Approve"), action("Retry"), action("Merge"));
+      expect(document.activeElement).toBe(button("Merge"));
+
+      show("s2");
+      await load(action("Merge"));
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it.each([
+      ["another item's button of the same name", [action("Merge")], [action("Merge", 13)]],
+      ["one of several that were alike", [action("Merge"), action("Merge")], [action("Merge")]],
+    ])("does not go to %s", async (_, before, after) => {
+      const { load, restart } = await mount(...before);
+      screen.getAllByRole("button")[0]!.focus();
+      restart();
+      await load(...after);
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it.each(["restart", "update"] as const)("is not given back later when the control was gone after: %s", async (how) => {
+      const pane = await mount(action("Merge"));
+      button("Merge").focus();
+      pane[how]();
+      await pane.load({ kind: "heading", text: "Merged" });
+      pane.update();
+      await pane.load(action("Merge"));
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it("is not given back after a click elsewhere during the reload", async () => {
+      const { load, restart } = await mount(action("Merge"));
+      button("Merge").focus();
+      restart();
+      fireEvent.pointerDown(document.body);
+      await load(action("Merge"));
+      expect(document.activeElement).toBe(document.body);
+    });
   });
 
   describe("switching sessions", () => {

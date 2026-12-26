@@ -30,6 +30,9 @@ function children(block: Obj): Obj[] {
   return Array.isArray(block.children) ? block.children.filter(isObject) : [];
 }
 
+/** Tells apart controls of one name, so focus does not move to another item's (`PluginPane.tsx`). */
+const actionIdentity = (method: string, block: Obj) => JSON.stringify([method, actionParams(block)]);
+
 /** `label`, suffixed with "externally" unless `href` stays inside aoe. */
 function linkSuffix(href: string, label: string): string {
   return isInternalHref(href) ? label : `${label} externally`;
@@ -186,6 +189,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
         <button
           type="button"
           onClick={() => run(method, actionParams(block))}
+          data-pane-action={actionIdentity(method, block)}
           disabled={busy}
           aria-busy={busy || undefined}
           aria-pressed={selected}
@@ -255,6 +259,7 @@ function BlockAction({ block, pluginId, sessionId, stretch = false }: BlockProps
     <button
       type="button"
       onClick={method ? () => run(method, actionParams(block)) : undefined}
+      data-pane-action={method && actionIdentity(method, block)}
       disabled={busy || disabled || !method}
       aria-busy={busy || undefined}
       title={tooltip}
