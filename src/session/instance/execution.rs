@@ -300,10 +300,19 @@ pub(super) struct ReservedClaudeConfirmation {
 
 impl ReservedClaudeConfirmation {
     pub(super) fn for_instance(instance: &Instance) -> Option<Self> {
-        // A plugin confirms its own launches with `session.capture.exists`.
-        if !matches!(instance.resume_intent, ResumeIntent::Default)
-            || instance.launch_declaration.is_some()
-        {
+        // A plugin that captures confirms its own launches with `session.capture.exists`.
+        let plugin_captures = instance.launch_declaration.is_some()
+            && instance.declared_agent().is_some_and(|agent| {
+                agent
+                    .with_definition(|agent| {
+                        agent
+                            .session_support
+                            .and_then(|support| support.capture)
+                            .is_some()
+                    })
+                    .unwrap_or(false)
+            });
+        if !matches!(instance.resume_intent, ResumeIntent::Default) || plugin_captures {
             return None;
         }
         let active = instance.active_execution.as_ref()?;
@@ -5376,15 +5385,6 @@ sandbox = "unsupported"
             confirmation.observe(None, || None),
             None,
             "latched after a /clear"
-        );
-
-        inst.launch_declaration = Some(crate::session::LaunchDeclaration {
-            plugin: "aoe.capture".into(),
-            command: "claude".into(),
-        });
-        assert!(
-            ReservedClaudeConfirmation::for_instance(&inst).is_none(),
-            "a plugin answers for its own launch"
         );
     }
 

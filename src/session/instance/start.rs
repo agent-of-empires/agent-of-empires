@@ -2003,7 +2003,13 @@ mod tests {
                 Some(recorded.to_str().unwrap().into())
             )));
             inst.apply_prepared_launch_state(&mut prepared, None);
-            assert_eq!(inst.agent_session_binding.unwrap().provenance, provenance);
+            assert_eq!(
+                inst.agent_session_binding.as_ref().unwrap().provenance,
+                provenance
+            );
+            assert!(
+                super::super::execution::ReservedClaudeConfirmation::for_instance(&inst).is_none()
+            );
         }
     }
 
@@ -2070,6 +2076,10 @@ mod tests {
             ConversationProvenance::Observed
         );
         inst.asserted_resume_binding(sid, None).unwrap();
+        // The poller too: the transcript can appear after the launch.
+        inst.agent_session_binding.as_mut().unwrap().provenance =
+            ConversationProvenance::Preallocated;
+        assert!(super::super::execution::ReservedClaudeConfirmation::for_instance(&inst).is_some());
     }
 
     /// A takeover that mints no id drops the unwritten one, since no launch of it could resume.
