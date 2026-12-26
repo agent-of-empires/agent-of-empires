@@ -1252,7 +1252,8 @@ pub async fn revoke_session_handler(
 ) -> axum::response::Response {
     let is_self = extract_login_session(&request).as_deref() == Some(id.as_str());
     let revoked = state.login_manager.revoke_session(&id).await;
-    end_notifications(&state, false).await;
+    // One not linked yet may belong to the revoked device.
+    end_notifications(&state, revoked).await;
     tracing::info!(target: "auth.passphrase", revoked, is_self, "revoked device session");
 
     let mut response = Json(serde_json::json!({ "ok": true, "revoked": revoked })).into_response();

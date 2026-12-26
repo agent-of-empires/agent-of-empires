@@ -2590,34 +2590,36 @@ mod tests {
         assert_eq!(reloaded.snapshot().await.len(), 1);
     }
 
-    /// Signing everybody out also removes the ones not linked to a login yet. Without passphrase
-    /// login both leave every subscription alone.
+    /// With those not linked to a login yet, which may belong to the device signed out. Without
+    /// passphrase login every subscription stays.
     #[tokio::test]
     #[serial_test::serial]
     async fn signing_devices_out_removes_their_subscriptions_at_once() {
         use super::super::login::{logout_all_handler, revoke_session_handler};
         let _home = crate::session::test_support::isolate_app_dir();
-        for (passphrase, kept) in [(Some("example"), 0), (None, 2)] {
+        for (passphrase, after_revoke, after_all) in [(Some("example"), 1, 0), (None, 3, 3)] {
             let tmp = tempfile::tempdir().unwrap();
             let state = push_test_state(tmp.path(), passphrase);
             let store = &state.push.as_ref().unwrap().store;
-            let id = state.login_manager.create_session(&[1; 32], "", "").await;
+            let phone = state.login_manager.create_session(&[1; 32], "", "").await;
+            let desktop = state.login_manager.create_session(&[2; 32], "", "").await;
             for (endpoint, login) in [
-                ("https://p/phone", Some(id.as_str())),
+                ("https://p/phone", Some(phone.as_str())),
+                ("https://p/desktop", Some(desktop.as_str())),
                 ("https://p/old", None),
             ] {
                 store.upsert(sub_of_login(endpoint, login)).await.unwrap();
             }
             let request = axum::extract::Request::new(axum::body::Body::empty());
-            let _ = revoke_session_handler(State(state.clone()), axum::extract::Path(id), request)
-                .await;
-            assert_eq!(store.get("https://p/phone").await.is_some(), kept > 0);
+            let id = axum::extract::Path(phone);
+            let _ = revoke_session_handler(State(state.clone()), id, request).await;
+            assert_eq!(store.snapshot().await.len(), after_revoke);
+            assert!(store.get("https://p/desktop").await.is_some());
+
+            let old = sub_of_login("https://p/old", None);
+            store.upsert(old).await.unwrap();
             let _ = logout_all_handler(State(state.clone())).await;
-            assert_eq!(store.snapshot().await.len(), kept, "{passphrase:?}");
-            assert_eq!(
-                live_endpoints(store, &state.login_manager).await.len(),
-                kept
-            );
+            assert_eq!(store.snapshot().await.len(), after_all);
         }
     }
 
