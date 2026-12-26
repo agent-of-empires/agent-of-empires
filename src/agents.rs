@@ -1865,7 +1865,7 @@ pub fn acp_transcript_cli_resumable(
 ) -> bool {
     registry.resolved(acp_agent).is_some_and(|agent| {
         agent.transcript_shared_with_cli && agent.paired_tool.as_deref() == Some(execution_agent)
-    })
+    }) && crate::session::capture::store::transcript_layout(execution_agent).is_some()
 }
 
 fn configured_status_map<'a>(

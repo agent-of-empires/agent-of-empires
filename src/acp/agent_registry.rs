@@ -963,6 +963,12 @@ mod tests {
                 want,
                 "{plugin} {declared:?}"
             );
+            // Without a declared transcript layout the flag has no effect.
+            assert_eq!(
+                crate::agents::acp_transcript_cli_resumable(&registry, tool, tool),
+                want && tool == "claude",
+                "{plugin} {declared:?}"
+            );
         }
     }
 

@@ -3266,7 +3266,7 @@ fn tool_is_host_only(tool: &str, profile: &str) -> bool {
 fn park_refusal(tool: &str) -> String {
     format!(
         "Cannot switch to '{tool}' without losing the conversation. Both tools must run the \
-         same agent with a known transcript layout (Claude), the session needs a recorded \
+         same agent with a declared transcript layout, the session needs a recorded \
          conversation, and a sandboxed session must not have a store move pending. Nothing changed."
     )
 }
