@@ -982,6 +982,10 @@ pub fn session_summary(i: &crate::session::Instance) -> Value {
             "managed_by_aoe": w.managed_by_aoe,
         });
     }
+    // The launch `session.capture.exists` checks a report against.
+    if let Some(launch_id) = super::agent_integration::active_launch(i) {
+        row["launch_id"] = json!(launch_id);
+    }
     // The suggestion this Session was started from. `source_url` is what the item
     // pointed at, stamped by the host when it claimed the link, so a provider can
     // recognise its own item and bind the thing the Session is about (a pull
@@ -2498,10 +2502,16 @@ method = "{tool}.session_id"
         let dir = crate::plugin::plugins_dir().unwrap().join(plugin_id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        // Only a dev install may use the reserved namespace here.
+        let reserved = aoe_plugin_api::PluginId::new(plugin_id)
+            .unwrap()
+            .is_reserved_namespace();
         crate::session::update_config(|config| {
             config.plugins.insert(
                 plugin_id.to_string(),
                 crate::session::PluginConfig {
+                    dev: reserved,
+                    source: reserved.then(|| "local".to_owned()),
                     grant: Some(crate::session::CapabilityGrant {
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
@@ -2907,6 +2917,8 @@ method = "{tool}.session_id"
             "an Error row with no live pane"
         );
         assert_eq!(row(&stopped).unwritten_pin.unwrap().launch_id, "launch-1");
+        assert_eq!(session_summary(&row(&stopped))["launch_id"], "launch-1");
+        assert!(session_summary(&row(&unbound)).get("launch_id").is_none());
         assert_eq!(
             report(&state, &stopped, "launch-0", true).unwrap(),
             json!({ "applied": false, "reason": "stale" }),
