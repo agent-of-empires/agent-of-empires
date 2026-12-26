@@ -62,6 +62,21 @@ it("stops when the other device refuses", async () => {
   expect(collectDeviceSignIn).toHaveBeenCalledOnce();
 });
 
+it("offers Back while the code is checked and while the Daemon can't be reached", async () => {
+  let claimed!: (value: { ok: true; number: number }) => void;
+  vi.mocked(claimDeviceCode).mockReturnValue(new Promise((resolve) => (claimed = resolve)));
+  vi.mocked(collectDeviceSignIn).mockResolvedValue({ ok: false, waiting: true });
+  render(<DeviceSignIn code="BCDFGHJK" onSuccess={() => {}} onCancel={() => {}} />);
+  screen.getByText(/Checking the code/);
+  screen.getByRole("button", { name: "Back" });
+  claimed({ ok: true, number: 47 });
+  await tick();
+  await tick(5000);
+  screen.getByText(/Waiting for Allow/);
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  screen.getByLabelText("Code");
+});
+
 it("goes back to an empty code field while waiting, and a late Allow signs nobody in", async () => {
   const onSuccess = vi.fn();
   let answer!: (value: { ok: boolean }) => void;

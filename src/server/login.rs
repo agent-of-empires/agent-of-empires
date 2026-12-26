@@ -2144,8 +2144,16 @@ mod tests {
         let id = {
             let mgr = LoginManager::with_persistence(Some("pass"), dir.path());
             let id = session(&mgr, &secret).await;
+            let (codes, phone, now) = (&mgr.device_codes, binding(0xE6), Instant::now());
+            let ip = IpAddr::from([203, 0, 113, 7]);
+            let new = mgr.start_device_code(Some(&id)).await.unwrap();
+            codes.claim(&new.code, &phone, "", ip, now).unwrap();
+            assert!(codes.allow(&new.id, Some(&id), now));
+
             assert_eq!(mgr.logout_all().await, vec![id.clone()]);
             assert!(!mgr.validate_session(&id, &secret).await);
+            let late = mgr.sign_in_device(&new.code, &phone, ip, "").await;
+            assert_eq!(late, Collect::Ended, "an allowed code signs nobody in");
             id
         };
 
