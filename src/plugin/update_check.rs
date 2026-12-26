@@ -248,9 +248,14 @@ pub fn dismiss_declined(id: &str, reviewed: Option<&str>) -> anyhow::Result<()> 
 pub fn dismiss(updates: &[PendingUpdate]) -> anyhow::Result<()> {
     crate::session::update_app_state(|state| {
         for update in updates {
-            state
-                .dismissed_plugin_updates
-                .insert(update.id.clone(), update.version.clone());
+            // A stale Client must not lower what another one dismissed.
+            let dismissed = &mut state.dismissed_plugin_updates;
+            let newer = dismissed
+                .get(&update.id)
+                .is_some_and(|d| d != &update.version && covers(d, &update.version));
+            if !newer {
+                dismissed.insert(update.id.clone(), update.version.clone());
+            }
         }
     })
 }
@@ -448,19 +453,21 @@ async fn github_available(
         .clone()
         .unwrap_or_else(|| remote.clone());
     let version = candidate_version(target, &fetched);
-    let downloadable = if with_binary {
-        Ok(true)
-    } else {
-        super::fetch::has_release_asset(&fetched).await
-    };
+    let asset = (!with_binary)
+        .then(|| super::fetch::ReleaseAsset::of(&fetched))
+        .flatten();
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
-    let downloadable = downloadable.map_err(|e| format!("{e:#}"))?;
+    let downloadable = match asset {
+        Some(asset) => asset.exists().await.map_err(|e| format!("{e:#}"))?,
+        None => true,
+    };
     // Only from here is the candidate judged; a failed fetch is retried.
     *probed = Some(remote);
-    let Some(version) = version
-        .map_err(|e| format!("{e:#}"))?
-        .filter(|_| downloadable)
-    else {
+    // An error, so the verdict is not reused: assets can arrive after the tag.
+    if !downloadable {
+        return Err("the release has no asset for this platform yet".to_string());
+    }
+    let Some(version) = version.map_err(|e| format!("{e:#}"))? else {
         return Ok(None);
     };
     let moved = !reported_commit.eq_ignore_ascii_case(&current_commit);

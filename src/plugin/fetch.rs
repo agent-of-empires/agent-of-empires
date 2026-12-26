@@ -1024,16 +1024,13 @@ pub(super) fn github_api_base() -> String {
         .unwrap_or_else(|_| crate::github::DEFAULT_GITHUB_API_BASE.to_string())
 }
 
-/// The release a fetched release-binary candidate downloads from, and the asset
-/// name it wants there.
 async fn find_release(
     client: &GitHubClient,
     owner: &str,
     repo: &str,
-    fetched: &FetchedPlugin,
-    asset_template: &str,
-) -> Result<(crate::github::GitHubRelease, String)> {
-    let release = match fetched.requested_ref.as_deref() {
+    tag: Option<&str>,
+) -> Result<crate::github::GitHubRelease> {
+    Ok(match tag {
         Some(tag) => client
             .release_by_tag(owner, repo, tag)
             .await
@@ -1042,26 +1039,46 @@ async fn find_release(
             .latest_release(owner, repo)
             .await
             .with_context(|| format!("no latest release for {owner}/{repo}"))?,
-    };
-    let wanted = render_asset_template(asset_template, &fetched.manifest.version).into();
-    Ok((release, wanted))
+    })
 }
 
-/// Whether the candidate can be downloaded here, without downloading it. True
-/// for a candidate that ships no release binary.
-pub(super) async fn has_release_asset(fetched: &FetchedPlugin) -> Result<bool> {
-    let (PluginSource::Github { owner, repo, .. }, Some(RuntimeSpec::ReleaseBinary { asset, .. })) =
-        (&fetched.source, &fetched.manifest.runtime)
-    else {
-        return Ok(true);
-    };
-    let client = GitHubClient::unauthenticated(GitHubClientConfig {
-        api_base: github_api_base(),
-        user_agent: DEFAULT_USER_AGENT.to_string(),
-        timeout: Duration::from_secs(60),
-    })?;
-    let (release, wanted) = find_release(&client, owner, repo, fetched, asset).await?;
-    Ok(release.assets.iter().any(|a| a.name == wanted))
+/// The release asset a candidate's binary would come from, held apart from the
+/// staging tree so it can be looked up after the operation lock is released.
+pub(super) struct ReleaseAsset {
+    owner: String,
+    repo: String,
+    tag: Option<String>,
+    name: String,
+}
+
+impl ReleaseAsset {
+    /// `None` for a candidate that ships no release binary.
+    pub(super) fn of(fetched: &FetchedPlugin) -> Option<Self> {
+        let (
+            PluginSource::Github { owner, repo, .. },
+            Some(RuntimeSpec::ReleaseBinary { asset, .. }),
+        ) = (&fetched.source, &fetched.manifest.runtime)
+        else {
+            return None;
+        };
+        Some(Self {
+            owner: owner.clone(),
+            repo: repo.clone(),
+            tag: fetched.requested_ref.clone(),
+            name: render_asset_template(asset, &fetched.manifest.version).into(),
+        })
+    }
+
+    /// Whether the release has this platform's asset, without downloading it.
+    pub(super) async fn exists(&self) -> Result<bool> {
+        let client = GitHubClient::unauthenticated(GitHubClientConfig {
+            api_base: github_api_base(),
+            user_agent: DEFAULT_USER_AGENT.to_string(),
+            timeout: Duration::from_secs(60),
+        })?;
+        let release = find_release(&client, &self.owner, &self.repo, self.tag.as_deref()).await?;
+        Ok(release.assets.iter().any(|a| a.name == self.name))
+    }
 }
 
 async fn download_release_binary(
@@ -1095,8 +1112,8 @@ async fn download_release_binary(
             timeout: Duration::from_secs(60),
         })?;
 
-        let (release, wanted) =
-            find_release(&client, owner, repo, &fetched, asset_template).await?;
+        let release = find_release(&client, owner, repo, fetched.requested_ref.as_deref()).await?;
+        let wanted = render_asset_template(asset_template, &fetched.manifest.version);
         let asset = release
             .assets
             .iter()

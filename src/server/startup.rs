@@ -1853,8 +1853,6 @@ fn browser_url(
     chosen.map(|(_, url)| url.as_str())
 }
 
-/// Only `--remote` rotates: tailnet-only serving is not public exposure and
-/// reuses its token across restarts while its file is fresh.
 /// Keeps the cached plugin update check fresh for every Client. A tick costs no
 /// network until a result is older than the AoE update interval.
 async fn refresh_plugin_updates_loop() {
@@ -1875,6 +1873,8 @@ async fn refresh_plugin_updates_loop() {
     }
 }
 
+/// Only `--remote` rotates: tailnet-only serving is not public exposure and
+/// reuses its token across restarts while its file is fresh.
 fn dashboard_token_rotates(remote: bool, tailnet: bool) -> bool {
     remote && !tailnet
 }
