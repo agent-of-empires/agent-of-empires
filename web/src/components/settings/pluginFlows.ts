@@ -4,6 +4,7 @@ import {
   applyPluginUpdate,
   discoverPlugins,
   dismissPluginUpdate,
+  fetchCachedPluginUpdates,
   fetchPluginUpdates,
   fetchPlugins,
   previewPluginInstall,
@@ -14,10 +15,12 @@ import {
   type PluginListResponse,
   type PluginUpdateChangelog,
   type PluginUpdateConsent,
+  type PluginUpdateStatus,
   type PluginView,
 } from "../../lib/api";
 import { reportInfo } from "../../lib/toastBus";
-import { loadUpdateCheck, saveUpdateCheck, startUpdateCheck } from "./installedPlugins";
+import { PLUGIN_UPDATES_CHANGED } from "../../hooks/usePluginUpdateNotice";
+import type { CheckedUpdate } from "./installedPlugins";
 
 export interface PluginJobRef {
   id: string;
@@ -72,8 +75,27 @@ export function usePluginList(shown = true) {
 export type PluginList = ReturnType<typeof usePluginList>;
 
 /** On-demand update checks and the preview, review and apply flow. */
-export function usePluginUpdates(setError: (e: string | null) => void, startJob: (job: PluginJobRef) => void) {
-  const [lastCheck, setLastCheck] = useState(loadUpdateCheck);
+/** Stamps each status with the installed revision, so a later reinstall or update retires it. */
+const checkedAgainst = (statuses: PluginUpdateStatus[], plugins: PluginView[]) => {
+  const installed = new Map(plugins.map((p) => [p.id, p.revision]));
+  return Object.fromEntries(
+    statuses.flatMap((s) => {
+      const revision = installed.get(s.id);
+      return revision === undefined ? [] : [[s.id, { ...s, installed: revision }] as const];
+    }),
+  );
+};
+
+const announceChange = () => window.dispatchEvent(new Event(PLUGIN_UPDATES_CHANGED));
+
+export function usePluginUpdates(
+  plugins: PluginView[] | undefined,
+  setError: (e: string | null) => void,
+  startJob: (job: PluginJobRef) => void,
+) {
+  const [lastCheck, setLastCheck] = useState<{ at: number | null; updates: Record<string, CheckedUpdate> } | null>(
+    null,
+  );
   const updates = lastCheck?.updates ?? {};
   const [checking, setChecking] = useState(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
@@ -81,37 +103,43 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
   const [busy, setBusy] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
 
+  // The Daemon's check, read again whenever what is installed changes. A check made here is newer.
+  const checkedHere = useRef(false);
+  const installedKey = plugins?.map((p) => `${p.id}:${p.revision}`).join();
+  useEffect(() => {
+    if (!plugins) return;
+    let cancelled = false;
+    void fetchCachedPluginUpdates().then((res) => {
+      announceChange();
+      if (cancelled || checkedHere.current || !res || res.updates.length === 0) return;
+      const at = res.checked_at ? Date.parse(res.checked_at) : null;
+      setLastCheck({ at, updates: checkedAgainst(res.updates, plugins) });
+    });
+    return () => {
+      cancelled = true;
+    };
+    // `installedKey` is what `plugins` changes that matters here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [installedKey]);
+
   const clearBadge = (id: string) =>
     setLastCheck((last) => {
       if (!last?.updates[id]) return last;
       const next = { ...last, updates: { ...last.updates } };
       delete next.updates[id];
-      saveUpdateCheck(next);
       return next;
     });
 
-  /** `plugins` is the list the check ran against, so a later reinstall or update retires its result. */
+  /** `plugins` is the list the check ran against. */
   const check = async (plugins: PluginView[]) => {
-    const seq = startUpdateCheck();
+    checkedHere.current = true;
     setChecking(true);
     setError(null);
     try {
       const res = await fetchPluginUpdates();
       if (res.kind === "ok") {
-        // A check started later, in this tab or another, has already saved its result; keep it.
-        const stored = loadUpdateCheck();
-        if (stored && (stored.seq ?? 0) > seq) {
-          setLastCheck(stored);
-          return;
-        }
-        const installed = new Map(plugins.map((p) => [p.id, p.revision]));
-        const updates = res.updates.flatMap((s) => {
-          const revision = installed.get(s.id);
-          return revision === undefined ? [] : [[s.id, { ...s, installed: revision }] as const];
-        });
-        const next = { at: Date.now(), seq, updates: Object.fromEntries(updates) };
-        setLastCheck(next);
-        saveUpdateCheck(next);
+        setLastCheck({ at: Date.now(), updates: checkedAgainst(res.updates, plugins) });
+        announceChange();
       } else {
         // The last check that worked still stands.
         setError(res.message);
@@ -186,6 +214,7 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
       const res = await dismissPluginUpdate(review.plugin.id, review.consent!.fingerprint);
       if (res.kind !== "ok") return setReviewError(res.message);
       clearBadge(review.plugin.id);
+      announceChange();
       setReview(null);
     });
 

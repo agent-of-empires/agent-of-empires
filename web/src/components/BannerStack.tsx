@@ -4,6 +4,7 @@ import type { AboutWatch } from "../hooks/useAboutWatch";
 import { useAuthLockout } from "../lib/connectionState";
 import { useErrorLog } from "../lib/errorLog";
 import { useSandboxImage } from "../hooks/useSandboxImage";
+import { usePluginUpdateNotice } from "../hooks/usePluginUpdateNotice";
 import { useUpdateBanner } from "../hooks/useUpdateBanner";
 import { DashboardUpdateBanner } from "./DashboardUpdateBanner";
 import { AuthLockoutBanner, DisconnectBanner } from "./DisconnectBanner";
@@ -13,6 +14,7 @@ import { PushHealthBanner } from "./PushHealthBanner";
 import { ReplacedBinaryBanner } from "./ReplacedBinaryBanner";
 import { SandboxImageBanner } from "./SandboxImageBanner";
 import { ServerSettingsBanner } from "./ServerSettingsBanner";
+import { PluginUpdateBanner } from "./PluginUpdateBanner";
 import { UpdateBanner } from "./UpdateBanner";
 import { UsageCountsBanner } from "./UsageCountsBanner";
 
@@ -45,6 +47,7 @@ export function BannerStack({
   const authLockout = useAuthLockout();
   const errorShown = useErrorLog().line && connection === null && authLockout === null;
   const update = useUpdateBanner();
+  const plugins = usePluginUpdateNotice();
   const sandbox = useSandboxImage();
   const sandboxImage = sandbox?.banner.view ?? null;
 
@@ -66,6 +69,7 @@ export function BannerStack({
     );
   else if (about.dashboardVersion !== null) top = <DashboardUpdateBanner version={about.dashboardVersion} />;
   else if (update) top = <UpdateBanner status={update.status} onDismiss={update.dismiss} />;
+  else if (plugins) top = <PluginUpdateBanner updates={plugins.updates} onDismiss={plugins.dismiss} />;
   const higherShown = top !== null;
   if (!higherShown && sandboxImage) top = <SandboxImageBanner view={sandboxImage} />;
 

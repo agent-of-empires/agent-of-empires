@@ -10,6 +10,7 @@ import type { ConnectionBannerState } from "../../hooks/useConnectionBanner";
 vi.mock("../../lib/api", () => ({
   fetchSpeech: async () => null,
   fetchUpdateStatus: vi.fn(),
+  fetchCachedPluginUpdates: async () => null,
   fetchAbout: vi.fn(),
   dismissUpdate: () => Promise.resolve(true),
   fetchSandboxImageStatus: () => Promise.resolve(null),

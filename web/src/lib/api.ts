@@ -991,6 +991,32 @@ export async function fetchPluginUpdates(): Promise<PluginUpdatesResult> {
   }
 }
 
+/** An update the Daemon's last check says to announce. */
+export interface PluginUpdateNotice {
+  id: string;
+  version: string;
+}
+
+export interface CachedPluginUpdates {
+  updates: PluginUpdateStatus[];
+  pending: PluginUpdateNotice[];
+  checked_at: string | null;
+}
+
+/** The Daemon's last plugin update check, with no network on its side; null when it can't be read. */
+export async function fetchCachedPluginUpdates(): Promise<CachedPluginUpdates | null> {
+  const res = await fetchJson<CachedPluginUpdates>("/api/plugins/updates/cached");
+  return res && Array.isArray(res.updates) && Array.isArray(res.pending) ? res : null;
+}
+
+export async function dismissPluginUpdateNotice(updates: PluginUpdateNotice[]): Promise<boolean> {
+  try {
+    return await fetchOk("/api/plugins/updates/dismiss", jsonInit("POST", { updates }));
+  } catch {
+    return false;
+  }
+}
+
 /** One discovery result (`GET /api/plugins/discover`). Repo-level: the dashboard
  *  has no install path, so it shows `install_command` for the user to copy. */
 export interface PluginDiscoveryResult {

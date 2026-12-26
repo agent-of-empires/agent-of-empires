@@ -79,7 +79,7 @@ export function PluginsSettings({
   };
   const [confirmWebOff, setConfirmWebOff] = useState<PluginView | null>(null);
   const [job, setJob] = useState<PluginJobRef | null>(null);
-  const updates = usePluginUpdates(setError, setJob);
+  const updates = usePluginUpdates(data?.plugins, setError, setJob);
   const market = usePluginMarketplace(setJob, initialMarketplaceFilter === "suggestions");
   const { discover } = market;
 

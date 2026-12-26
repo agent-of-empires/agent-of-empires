@@ -18,6 +18,7 @@ const api = vi.hoisted(() => ({
   fetchPlugins: vi.fn(),
   setPluginEnabled: vi.fn(),
   fetchPluginUpdates: vi.fn(),
+  fetchCachedPluginUpdates: vi.fn(),
   discoverPlugins: vi.fn(),
   fetchPluginDetails: vi.fn(),
   previewPluginUpdate: vi.fn(),
@@ -128,6 +129,7 @@ beforeEach(() => {
   reportInfo.mockReset();
   api.fetchPlugins.mockResolvedValue(list());
   api.fetchPluginUpdates.mockResolvedValue({ kind: "ok", updates: [] });
+  api.fetchCachedPluginUpdates.mockResolvedValue(null);
   api.discoverPlugins.mockResolvedValue({ kind: "ok", results: [WIDGET] });
   api.fetchPluginDetails.mockResolvedValue({
     kind: "ok",
@@ -414,44 +416,21 @@ describe("updates", () => {
     }
   });
 
-  it("lists your plugins apart from built-in ones, and keeps the last check for the next visit", async () => {
-    outdated({});
-    const first = renderWith();
-    await click("plugins-check-updates");
-    const yours = await screen.findByTestId("plugins-yours");
-    await waitFor(() => expect(yours.textContent).toContain("1 update available"));
-    expect(within(yours).getByTestId("plugin-update-example.plugin").textContent).toBe("Update to def5678");
+  it("lists your plugins apart from built-in ones, with the Daemon's last check", async () => {
+    const update = { id: "example.plugin", source: "gh:example/plugin", current: "abc1234", available: "def5678" };
+    api.fetchCachedPluginUpdates.mockResolvedValue({
+      updates: [{ ...update, needs_update: true, error: null }],
+      pending: [],
+      checked_at: new Date().toISOString(),
+    });
+    renderWith();
+    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to def5678");
+    const yours = screen.getByTestId("plugins-yours");
+    expect(yours.textContent).toContain("1 update available");
     const builtIn = screen.getByTestId("plugins-built-in");
     expect(within(builtIn).getByTestId("plugin-aoe.status").textContent).not.toContain(STATUS.version);
-    first.unmount();
-
-    // A later visit shows the stored result without checking again, until the plugin is reinstalled, even at the same version.
-    api.fetchPluginUpdates.mockClear();
-    const second = renderWith();
-    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to def5678");
     expect(screen.getByText("Checked just now")).toBeTruthy();
     expect(api.fetchPluginUpdates).not.toHaveBeenCalled();
-    second.unmount();
-    renderWith([STATUS, { ...EXAMPLE, revision: "def5678" }]);
-    await screen.findByTestId("plugin-example.plugin");
-    expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
-    expect(screen.getByTestId("plugins-yours").textContent).not.toContain("update available");
-  });
-
-  it("a check another tab started later keeps its result, whatever its clock said", async () => {
-    let finish!: (res: unknown) => void;
-    api.fetchPluginUpdates.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
-    renderWith();
-    await click("plugins-check-updates");
-    // Another tab starts a check after this one and saves an update, stamped earlier by its clock.
-    const later = Number(localStorage.getItem("aoe-plugin-update-checks-started")) + 1;
-    localStorage.setItem("aoe-plugin-update-checks-started", String(later));
-    const update = { id: "example.plugin", source: "gh:example/plugin", current: "abc1234", available: "def5678" };
-    const saved = { ...update, needs_update: true, error: null, installed: EXAMPLE.revision };
-    const check = { at: 0, seq: later, updates: { [update.id]: saved } };
-    localStorage.setItem("aoe-plugin-update-check", JSON.stringify(check));
-    finish({ kind: "ok", updates: [] });
-    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to def5678");
   });
 
   it("a safe update reviews a truncated changelog before applying", async () => {
