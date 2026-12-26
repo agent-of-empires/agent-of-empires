@@ -97,11 +97,7 @@ export function useLiveTerminal(
   const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
   const agentRef = useRef(agent);
-  const clipboardRevokedRef = useRef(false);
-  useLayoutEffect(() => {
-    if (agentRef.current?.errorHeld && agent?.starting) clipboardRevokedRef.current = true;
-    agentRef.current = agent;
-  }, [agent]);
+  const outgoingAgentRef = useRef<typeof agent>(undefined);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
@@ -149,6 +145,20 @@ export function useLiveTerminal(
     const ws = wsRef.current;
     if (ws?.readyState === WebSocket.OPEN) ws.send(data);
   }, []);
+
+  useLayoutEffect(() => {
+    const previous = agentRef.current;
+    agentRef.current = agent;
+    if (previous?.errorHeld && agent?.starting) outgoingAgentRef.current = previous;
+    if (readOnly || !previous || !agent || previous.errorHeld === agent.errorHeld) return;
+    const ws = wsRef.current;
+    if (ws?.readyState !== WebSocket.OPEN) return;
+    if (agent.errorHeld) {
+      ownerKnownRef.current = true;
+      setState((prev) => ({ ...prev, isOwner: false, ownerKnown: true, ownerKind: null }));
+    }
+    ws.send(encodeControl({ type: agent.errorHeld ? "release" : "claim_if_vacant" }));
+  }, [agent, readOnly, setState]);
 
   const sendMutationIfOpen = useCallback(
     (data: string | ArrayBufferView<ArrayBuffer>) => {
@@ -292,7 +302,7 @@ export function useLiveTerminal(
       ws.binaryType = "arraybuffer";
       firstSocketRef.current ??= ws;
       wsRef.current = ws;
-      clipboardRevokedRef.current = false;
+      outgoingAgentRef.current = undefined;
       const launchAtDial = agentRef.current?.launchAt;
 
       const flushPendingInput = () => {
@@ -342,7 +352,7 @@ export function useLiveTerminal(
           return;
         }
         if (msg.type === "size_owner") {
-          const owner = msg.is_owner;
+          const owner = msg.is_owner && !agentRef.current?.errorHeld;
           const ownerKind = owner ? null : ownerKindOf(msg);
           ownerKnownRef.current = true;
           setState((prev) =>
@@ -373,9 +383,12 @@ export function useLiveTerminal(
           return;
         }
         if (msg.type === "clipboard") {
-          if (readOnlyRef.current || clipboardRevokedRef.current || msg.text.length === 0) return;
+          if (readOnlyRef.current || msg.text.length === 0) return;
           const listed = agentRef.current?.launchAt;
-          if (listed !== launchAtDial && listed !== read().agentLaunchAt) return;
+          const outgoing = outgoingAgentRef.current;
+          if (outgoing) {
+            if (!listed || listed === outgoing.launchAt || listed !== msg.agent_launch_at) return;
+          } else if (listed !== launchAtDial && listed !== msg.agent_launch_at) return;
           handleClipboard(msg.text);
           return;
         }

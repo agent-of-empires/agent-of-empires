@@ -57,9 +57,8 @@
 //!     owns `pipe-pane`. On taking the size lock the daemon retries the grid
 //!     for a few seconds and announces success on this socket. Losing the lock
 //!     releases a grid armed this way.
-//!   `{"type":"clipboard","text":"..."}`: an OSC 52 clipboard write emitted
-//!     by the pane. The browser resolves it against the user gesture that
-//!     triggered the agent's copy action.
+//!   `{"type":"clipboard","text":"...","agent_launch_at"?:string}` carries
+//!     the bound launch because OSC 52 can precede `transport`.
 //!
 //! Client -> server:
 //!   Binary frames: raw bytes for the pane (keystrokes, escape
@@ -75,6 +74,8 @@
 //!     `window-size latest` restored) when the owner disconnects.
 //!   `{"type":"claim"}`: explicit take-over from a non-owner; steals the
 //!     lock even from a live holder and sizes the window to this client.
+//!   `{"type":"release"}` gives up control and forgets the requested grid
+//!     while the socket continues to observe the pane.
 //!   `{"type":"window","lines":N}`: total capture window (history +
 //!     screen). Clamped to [screen rows, MAX_WINDOW_LINES].
 //!   `{"type":"cadence","fast":bool}`: capture cadence. Fast while the
@@ -352,6 +353,7 @@ struct LiveSettings {
     /// dimensions feed the drift re-assert below.
     screen_rows: AtomicU64,
     screen_cols: AtomicU64,
+    reclaim: tokio::sync::Mutex<()>,
     /// True while this connection holds the cross-process size-owner lock.
     /// Only the owner resizes the tmux window and accepts input; the capture
     /// loop flips this false when the lock is lost to another client.
@@ -383,6 +385,7 @@ impl LiveSettings {
             fast: AtomicBool::new(true),
             screen_rows: AtomicU64::new(0),
             screen_cols: AtomicU64::new(0),
+            reclaim: tokio::sync::Mutex::new(()),
             is_owner: AtomicBool::new(false),
             deflate: AtomicBool::new(false),
             patch: AtomicBool::new(false),
@@ -507,6 +510,16 @@ impl LiveSizing {
         } else {
             session.release_size_owner(owner);
         }
+    }
+
+    async fn release_control(self: &Arc<Self>, name: &str, owner: &str) {
+        let sizing = self.clone();
+        let name = name.to_owned();
+        let owner = owner.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            sizing.release(&crate::tmux::Session::from_name(&name), &owner);
+        })
+        .await;
     }
 }
 
@@ -700,8 +713,11 @@ async fn refresh_size_holder(
     }
 }
 
-fn clipboard_json(text: &str) -> String {
-    live_json(&LiveServerMessage::Clipboard { text: text.into() })
+fn clipboard_json(text: String, launch_at: Option<crate::time::Timestamp>) -> String {
+    live_json(&LiveServerMessage::Clipboard {
+        text,
+        agent_launch_at: launch_at.map(|time| time.to_rfc3339()),
+    })
 }
 
 /// Which transport is producing frames. The grid can be unavailable for
@@ -1953,6 +1969,7 @@ async fn handle_live_ws_inner(
                         && capture_settings.fast.load(Ordering::Relaxed)
                         && last_reclaim.elapsed() >= SIZE_OWNER_HEARTBEAT
                     {
+                        let _reclaim = capture_settings.reclaim.lock().await;
                         let cols = capture_settings.screen_cols.load(Ordering::Relaxed) as u16;
                         let rows = capture_settings.screen_rows.load(Ordering::Relaxed) as u16;
                         if cols > 0 && rows > 0 {
@@ -2117,7 +2134,7 @@ async fn handle_live_ws_inner(
                         if clipboard_forward && capture_settings.is_owner.load(Ordering::Relaxed) {
                             if let Some(text) = clipboard {
                                 if capture_tx
-                                    .send(Message::Text(clipboard_json(&text).into()))
+                                    .send(Message::Text(clipboard_json(text, launch_at).into()))
                                     .await
                                     .is_err()
                                 {
@@ -2544,6 +2561,17 @@ async fn handle_live_ws_inner(
                                     nudge.notify_one();
                                 }
                             }
+                            LiveClientMessage::Release => {
+                                if read_only {
+                                    continue;
+                                }
+                                let _reclaim = settings.reclaim.lock().await;
+                                settings.screen_rows.store(0, Ordering::Relaxed);
+                                settings.screen_cols.store(0, Ordering::Relaxed);
+                                settings.is_owner.store(false, Ordering::Relaxed);
+                                sizing.release_control(&tmux_name, &owner_id).await;
+                                send_size_owner(&out_tx, &settings, &tmux_name, false, &owner_id).await;
+                            }
                             LiveClientMessage::ClaimIfVacant => {
                                 if read_only {
                                     send_size_owner(&out_tx, &settings, &tmux_name, false, &owner_id).await;
@@ -2690,16 +2718,7 @@ async fn handle_live_ws_inner(
         wake.stop().await;
     }
 
-    // Release only this viewer's size lease. The last owner restores
-    // window-size latest; another viewer's lease remains untouched.
-    {
-        let name = tmux_name.clone();
-        let who = owner_id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            sizing.release(&crate::tmux::Session::from_name(&name), &who);
-        })
-        .await;
-    }
+    sizing.release_control(&tmux_name, &owner_id).await;
     debug!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "live ws closed");
 }
 
@@ -4857,6 +4876,16 @@ mod tests {
                     &[r#"{"type":"claim_if_vacant"}"#],
                     timeout,
                 )
+                .await;
+                use tokio_tungstenite::tungstenite::Message as Ws;
+                ws_send(owner, Ws::Text(r#"{"type":"release"}"#.into())).await;
+                until(owner, timeout, "owner released control", |v| {
+                    v["type"] == "size_owner" && v["is_owner"] == false
+                })
+                .await;
+                until(viewer, timeout, "viewer took control", |v| {
+                    v["type"] == "size_owner" && v["is_owner"] == true
+                })
                 .await;
             },
         ));

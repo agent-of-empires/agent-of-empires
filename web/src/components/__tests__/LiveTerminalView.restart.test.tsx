@@ -123,9 +123,9 @@ describe("LiveTerminalView Restart with the real hook", () => {
     expect(writeText.mock.calls).toEqual([["visible"], ["restored"]]);
     view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
     view.rerender(<TerminalView session={{ ...session, status: "Starting" }} readOnly={false} />);
-    old.deliver({ type: "clipboard", text: "starting" });
+    old.deliver({ type: "clipboard", text: "starting", agent_launch_at: session.agent_launch_at });
     view.rerender(<TerminalView session={session} readOnly={false} />);
-    old.deliver({ type: "clipboard", text: "late" });
+    old.deliver({ type: "clipboard", text: "late", agent_launch_at: session.agent_launch_at });
     expect(writeText.mock.calls).toEqual([["visible"], ["restored"]]);
     expect(FakeWS.sockets).toHaveLength(1);
     old.disconnect(4001);
@@ -182,7 +182,9 @@ const frame = (content: string, seq = 1) => ({
   pane0: null,
 });
 const mutationControls = (socket: FakeWS) =>
-  socket.controls().filter(({ type }) => ["claim", "claim_if_vacant", "resize", "paste"].includes(String(type)));
+  socket
+    .controls()
+    .filter(({ type }) => ["claim", "claim_if_vacant", "release", "resize", "paste"].includes(String(type)));
 
 describe("read-only live consumers with the real socket and terminal", () => {
   const running = makeSession({ status: "Running", lifecycle_generation: 4, agent_launch_at: "2026-01-01T00:00:00Z" });

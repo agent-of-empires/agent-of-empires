@@ -53,7 +53,7 @@ If the WebSocket drops (network blip, tunnel re-auth, daemon restart), the termi
 
 If you restart the same session from the CLI with `aoe session restart <id>`, an open terminal showing **Agent exited** reconnects once the new agent is running. The dashboard does not start another process or replay keystrokes from the old pane.
 
-Keystrokes typed during a redial are not queued for the new pane.
+Keystrokes typed during a redial are not queued for the new pane. If the terminal reconnects during an image upload, the file may already be in the worktree, but the dashboard will not paste its path or caption into the new connection. Check the prompt before pasting again.
 
 ### Terminal WebSocket close codes
 

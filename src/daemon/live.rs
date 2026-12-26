@@ -131,7 +131,12 @@ pub enum LiveServerMessage {
     InputUnconfirmed,
     /// An OSC 52 copy from the pane, for the viewer's own clipboard.
     #[serde(rename = "clipboard")]
-    Clipboard { text: String },
+    Clipboard {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(debug_assertions, ts(optional))]
+        agent_launch_at: Option<String>,
+    },
     /// `false` is the capture fallback, which cannot suppress a half-drawn repaint.
     #[serde(rename = "transport")]
     Transport {
@@ -166,6 +171,8 @@ pub enum LiveClientMessage {
     /// Take over from a live holder.
     #[serde(rename = "claim")]
     Claim,
+    #[serde(rename = "release")]
+    Release,
     /// `deflate` switches frames to the compressed binary stream; `patch`
     /// enables row patches.
     #[serde(rename = "caps")]
@@ -288,8 +295,9 @@ mod tests {
             (
                 LiveServerMessage::Clipboard {
                     text: "copied\n".into(),
+                    agent_launch_at: Some("2026-01-01T00:00:00Z".into()),
                 },
-                serde_json::json!({"type": "clipboard", "text": "copied\n"}),
+                serde_json::json!({"type": "clipboard", "text": "copied\n", "agent_launch_at": "2026-01-01T00:00:00Z"}),
             ),
             (
                 LiveServerMessage::Transport {
@@ -341,6 +349,10 @@ mod tests {
             (
                 LiveClientMessage::Claim,
                 serde_json::json!({"type": "claim"}),
+            ),
+            (
+                LiveClientMessage::Release,
+                serde_json::json!({"type": "release"}),
             ),
             (
                 LiveClientMessage::Caps {
