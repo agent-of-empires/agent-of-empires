@@ -785,7 +785,11 @@ impl std::fmt::Display for SendTurnError {
             Self::SessionNotFound => write!(f, "session not found"),
             Self::NotOwner => write!(f, "session was not created by the calling plugin"),
             Self::ModeApplication(e) => write!(f, "mode application failed: {e}"),
-            Self::AttachmentNotSaved(reason) => write!(f, "attached files not saved: {reason}"),
+            Self::AttachmentNotSaved(cause) => write!(
+                f,
+                "The attached files could not be saved for the agent. Send the message again, or \
+                 remove the files first. ({cause})"
+            ),
             Self::ResumeFailed(e) => write!(f, "worker resume failed: {e}"),
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
             Self::AgentChanged => write!(f, "the ready worker runs another agent"),

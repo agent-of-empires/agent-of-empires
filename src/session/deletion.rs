@@ -1750,7 +1750,9 @@ fn stage_remove_attached_files(request: &DeletionRequest, errors: &mut Vec<Strin
             Ok(worktrees) => checkouts.extend(worktrees.into_iter().map(|entry| entry.path)),
             // The repo is gone, and no other checkout works without it.
             Err(crate::git::error::GitError::NotAGitRepo) => {}
-            Err(error) => errors.push(format!("Attached files ({}): {error}", repo.name)),
+            Err(error) => {
+                errors.push(format!("Attached files in {} not deleted: {error}", repo.name));
+            }
         }
     }
     for checkout in checkouts {
@@ -1761,7 +1763,7 @@ fn stage_remove_attached_files(request: &DeletionRequest, errors: &mut Vec<Strin
 fn remove_attached_files(request: &DeletionRequest, checkout: &Path, errors: &mut Vec<String>) {
     if let Err(error) = super::attached_files::remove(checkout, &request.instance.id) {
         let checkout = checkout.display();
-        errors.push(format!("Attached files in {checkout}: {error:#}"));
+        errors.push(format!("Attached files in {checkout} not deleted: {error:#}"));
     }
 }
 
