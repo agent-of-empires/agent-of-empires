@@ -17,6 +17,16 @@ pub(super) fn managed_resume_cause(error: &anyhow::Error) -> ManagedResumeCause 
     }
 }
 
+/// The saved row resumes by default, so a refusal of its restored fork keeps the managed recovery
+/// message.
+pub(super) fn refuse_restored_fork(restored: bool, error: anyhow::Error) -> anyhow::Error {
+    if !restored {
+        return error;
+    }
+    let cause = managed_resume_cause(&error);
+    error.context(ManagedResumeRefused(cause))
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{}", .0.message())]
 pub struct ManagedResumeRefused(pub ManagedResumeCause);
@@ -928,52 +938,53 @@ impl Instance {
         )
     }
 
-    fn drop_spent_fork_parent(&mut self) {
-        if !matches!(self.resume_intent, ResumeIntent::Default) || self.resume_binding.is_none() {
-            return;
-        }
-        if self.conversation_state().pending_fork_parent().is_none()
-            || self
-                .minted_launch
-                .as_ref()
-                .is_some_and(|minted| minted.confirmed)
-            || self.fork_child_on_disk() == Some(true)
-        {
-            self.resume_binding = None;
-        }
+    /// The last launch, when its plugin reported that `sid` was never written.
+    pub(super) fn launch_reported_unwritten(&self, sid: &str) -> Option<&ActiveExecution> {
+        let pin = self.unwritten_pin.as_ref()?;
+        self.active_execution
+            .as_ref()
+            .filter(|active| pin.session_id == sid && active.launch_id == pin.launch_id)
     }
 
     /// Drops a spent fork parent, and returns a pending one whose child is absent.
     pub(crate) fn unwritten_fork_parent(&mut self) -> Option<ConversationBinding> {
-        self.drop_spent_fork_parent();
-        let (ResumeIntent::Default, Some(parent)) = (&self.resume_intent, &self.resume_binding)
-        else {
+        if !self.resume_intent.is_default() || self.resume_binding.is_none() {
             return None;
-        };
-        let reported_unwritten = self.unwritten_pin.as_ref().is_some_and(|pin| {
-            self.agent_session_id.as_ref() == Some(&pin.session_id)
-                && self
-                    .active_execution
-                    .as_ref()
-                    .is_some_and(|active| active.launch_id == pin.launch_id)
-        });
-        (reported_unwritten || self.fork_child_on_disk() == Some(false)).then(|| parent.clone())
+        }
+        let on_disk = self.fork_child_on_disk();
+        let spent = self.acp_session_id.is_some()
+            || self.conversation_state().pending_fork_parent().is_none()
+            || self
+                .minted_launch
+                .as_ref()
+                .is_some_and(|minted| minted.confirmed)
+            || on_disk == Some(true);
+        if spent {
+            self.resume_binding = None;
+        }
+        let absent = on_disk == Some(false)
+            || self
+                .agent_session_id
+                .as_deref()
+                .is_some_and(|child| self.launch_reported_unwritten(child).is_some());
+        self.resume_binding.clone().filter(|_| absent)
     }
 
-    pub(super) fn restore_unwritten_fork(&mut self) -> Result<()> {
+    /// Returns whether an unwritten fork was restored.
+    pub(super) fn restore_unwritten_fork(&mut self) -> Result<bool> {
         let Some(parent) = self.unwritten_fork_parent() else {
-            return Ok(());
+            return Ok(false);
         };
         let from = parent.session_id;
         if let Some(store) = parent
             .execution
             .as_ref()
-            .filter(|execution| execution.agent == "claude" && execution.filesystem == "host")
+            .filter(|execution| execution.filesystem == "host")
             .and_then(|execution| execution.stores.first())
         {
             if crate::session::conversation_carry::claude_transcript_missing_from(store, &from) {
                 return Err(anyhow::anyhow!(
-                    "this fork was never written and its parent conversation {from} is missing from {}; launch refused without replacing it; restore the parent, or start fresh with aoe session set-session-id {} \"\"",
+                    "this fork has no conversation of its own and its parent conversation {from} is missing from {}; launch refused without replacing it; restore the parent, or start fresh with aoe session set-session-id {} \"\"",
                     store.display(),
                     self.id
                 )
@@ -981,22 +992,30 @@ impl Instance {
             }
         }
         self.resume_intent = ResumeIntent::Fork { from };
-        Ok(())
+        Ok(true)
     }
 
     /// Validate a requested resume independently of the cascade's retry policy.
     pub(super) fn preflight_resume_launch(&self) -> Result<()> {
+        if self.resume_binding.is_none() || !self.resume_intent.is_default() {
+            return self.preflight_conversation_target();
+        }
         let mut row = self.clone();
-        row.restore_unwritten_fork()?;
-        if row.conversation_target().is_some() {
-            if let Some(execution) = row.resolve_launch_execution()? {
-                let validate_target = !matches!(row.resume_intent, ResumeIntent::Default)
-                    || row
+        let restored = row.restore_unwritten_fork()?;
+        row.preflight_conversation_target()
+            .map_err(|error| refuse_restored_fork(restored, error))
+    }
+
+    fn preflight_conversation_target(&self) -> Result<()> {
+        if self.conversation_target().is_some() {
+            if let Some(execution) = self.resolve_launch_execution()? {
+                let validate_target = !matches!(self.resume_intent, ResumeIntent::Default)
+                    || self
                         .conversation_target()
                         .and_then(|(_, binding, _)| binding)
                         .is_some_and(ConversationBinding::is_known);
-                if validate_target && !row.validate_prime_fork_handoff(&execution)? {
-                    row.validate_conversation_target(
+                if validate_target && !self.validate_prime_fork_handoff(&execution)? {
+                    self.validate_conversation_target(
                         &execution.binding,
                         execution.target_session_id.as_deref(),
                     )?;
@@ -1147,6 +1166,7 @@ impl Instance {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
+        let saved_default = self.resume_intent.is_default();
         let sandbox_prior = self
             .sandbox_info
             .as_ref()
@@ -1176,10 +1196,14 @@ impl Instance {
             Err(failure) => {
                 let LaunchFailure { error, born } = *failure;
                 if let Some(&cause) = error.downcast_ref::<LaunchIndeterminateCause>() {
+                    let mut expected = self.conversation_state();
+                    if saved_default {
+                        expected.intent = ResumeIntent::Default;
+                    }
                     let probe = LaunchProbe {
                         tmux_session: self.tmux_session()?.name().to_owned(),
                         pane: None,
-                        expected: self.conversation_state(),
+                        expected,
                     };
                     let outcome = self.preserve_indeterminate_launch(
                         storage,

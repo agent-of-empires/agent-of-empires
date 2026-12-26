@@ -806,7 +806,7 @@ pub enum ManagedResumeCause {
     OmpTranscriptBindingRequired,
     #[error("Codex conversation cannot be verified in this context")]
     CodexConversationUnverified,
-    #[error("the parent of an unwritten fork is missing")]
+    #[error("the parent of a fork with no conversation of its own is missing")]
     ForkParentMissing,
     #[error("native execution context cannot be attested")]
     ExecutionContextUnattested,
@@ -859,7 +859,7 @@ impl ManagedResumeCause {
                 "Restart, then run /resume <native-id> once Codex is idle."
             ),
             Self::ForkParentMissing => concat!(
-                "Managed resume refused: this fork was never written and\n",
+                "Managed resume refused: this fork has no conversation of its own and\n",
                 "its parent conversation is gone. Restore the parent, then retry.\n",
                 fresh_recovery_footer!()
             ),

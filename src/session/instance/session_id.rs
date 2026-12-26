@@ -241,18 +241,13 @@ impl Instance {
                     if declared.preassigns_in(execution.inputs.container.is_some()))
             });
             let reported_unwritten = preassigns
-                && self.unwritten_pin.as_ref().is_some_and(|pin| {
-                    pin.session_id == stored
-                        && self.active_execution.as_ref().is_some_and(|reported| {
-                            reported.launch_id == pin.launch_id
-                                && execution.is_some_and(|execution| {
-                                    Self::execution_identity_matches(
-                                        &reported.binding,
-                                        &execution.binding,
-                                    )
-                                })
+                && self
+                    .launch_reported_unwritten(&stored)
+                    .is_some_and(|reported| {
+                        execution.is_some_and(|execution| {
+                            Self::execution_identity_matches(&reported.binding, &execution.binding)
                         })
-                });
+                    });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
             // a container's store counts only when it is a host directory.
             let absent = backend == Some(crate::agents::SessionCaptureBackend::Claude)

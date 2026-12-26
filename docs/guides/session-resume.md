@@ -173,7 +173,7 @@ switch pending and do not resume the conversation elsewhere.
 
 An explicit pin or fork that migration left unqualified resumes against the store current configuration resolves. Agents that resolve their store or transcript before that check still refuse, for the reasons listed in [Supported managed contexts](#supported-managed-contexts). An armed pin is the exception to the rule above: no capture qualifies the binding it names.
 
-An agent that publishes its own conversation spends the pin at launch; its recorded binding remains unqualified until a capture qualifies it. A spent pin follows the `Default` failed-probe policy above. An agent without such a publisher keeps its persistent `Use` pin armed, including after a failed probe; that pin remains retryable without another assertion. Each retry still validates the resolved execution context and any qualified binding. A dispatched fork is spent whether or not it resumes, with two exceptions: a fork whose agent mints the child stays pending until that child is captured, and a Claude fork keeps its parent until the child is written. In both, a later start forks the parent again. `set-session-id` is the only way to assert a store without launching:
+An agent that publishes its own conversation spends the pin at launch; its recorded binding remains unqualified until a capture qualifies it. A spent pin follows the `Default` failed-probe policy above. An agent without such a publisher keeps its persistent `Use` pin armed, including after a failed probe; that pin remains retryable without another assertion. Each retry still validates the resolved execution context and any qualified binding. A dispatched fork is spent whether or not it resumes, with two exceptions: a fork whose agent mints the child stays pending until that child is captured, and a Claude fork keeps its parent until the child is written. In both, a later start forks the parent again, unless `auto_resume_on_restart = false` makes a restart start fresh. `set-session-id` is the only way to assert a store without launching:
 
 For Claude, `--store` selects its configuration directory:
 
@@ -218,7 +218,7 @@ TUI and CLI forks inherit the parent tool, working directory, and conversation b
 
 The child gets its own AoE ID and native conversation. The parent row and transcript remain unchanged.
 
-A Claude terminal fork stopped before its first prompt forks from the parent again on the next start, using the parent as it is then. The start is refused if the parent conversation is gone.
+A Claude terminal fork stopped before its first prompt forks from the parent again on the next start, using the parent as it is then. A fork on another account uses the copy made when it was forked or moved there. The start is refused if the parent conversation is gone, or if the project folder or configuration no longer matches the parent. With `auto_resume_on_restart = false`, a restart starts an empty conversation instead.
 
 Only Prime Agent can fork into a sandbox. A CLI fork keeps the source's sandbox, so for any other agent, `aoe add --fork-from` on a sandboxed session is refused. To fork a sandboxed Claude session in Terminal view, use the TUI or the API with the sandbox off. See [Common managed resume and fork refusals](#common-managed-resume-and-fork-refusals).
 

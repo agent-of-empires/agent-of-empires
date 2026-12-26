@@ -2197,7 +2197,9 @@ preassign = true
             row.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
             SidPersistOutcome::Published
         );
-        (prepared.command.unwrap(), storage.load().unwrap().remove(0))
+        let saved = storage.load().unwrap().remove(0);
+        assert!(row.published_launch_conversation().matches(&saved));
+        (prepared.command.unwrap(), saved)
     }
 
     fn assert_forks_parent(command: &str) {
@@ -2217,6 +2219,22 @@ preassign = true
         seed_pending_fork(&mut row);
         let (first, mut stopped) = launch_and_reload(&mut row);
         assert_forks_parent(&first);
+        let forked = stopped.conversation_state();
+        let mut cleared = forked.clone();
+        cleared.session_id = Some("after-clear".into());
+        let mut rebound = forked.clone();
+        rebound.binding.as_mut().unwrap().session_id = "structured".into();
+        let mut pi = forked.clone();
+        let pi_binding = pi.binding.as_mut().unwrap();
+        pi_binding.execution.as_mut().unwrap().agent = "pi".into();
+        for (case, state, pending) in [
+            ("claude", forked, true),
+            ("cleared", cleared, false),
+            ("rebound", rebound, false),
+            ("pi", pi, false),
+        ] {
+            assert_eq!(state.pending_fork_parent().is_some(), pending, "{case}");
+        }
 
         let (second, mut restarted) = launch_and_reload(&mut stopped);
         assert_forks_parent(&second);
@@ -2237,21 +2255,56 @@ preassign = true
         let (mut row, _env) = claude_row_in(directory.path());
         super::super::test_helpers::seed_claude_transcript(&mut row, FORK_PARENT);
         seed_pending_fork(&mut row);
-        let (_, stopped) = launch_and_reload(&mut row);
-        let parent_transcript = directory
-            .path()
-            .join(".claude/projects")
-            .join(crate::session::capture::encode_claude_project_path(
-                &stopped.project_path,
-            ))
-            .join(format!("{FORK_PARENT}.jsonl"));
-        std::fs::remove_file(parent_transcript).unwrap();
+        let (_, mut stopped) = launch_and_reload(&mut row);
+        let projects = directory.path().join(".claude/projects");
+        let shared = directory.path().join("shared-projects");
+        std::fs::rename(&projects, &shared).unwrap();
+        std::os::unix::fs::symlink(&shared, &projects).unwrap();
+        stopped.preflight_resume_launch().unwrap();
 
-        let error = stopped.preflight_resume_launch().unwrap_err();
-        assert!(error.is::<ManagedResumeRefused>(), "{error:#}");
-        assert!(format!("{error:#}").contains(FORK_PARENT), "{error:#}");
-        let parent = stopped.resume_binding.map(|binding| binding.session_id);
-        assert_eq!(parent.as_deref(), Some(FORK_PARENT));
+        std::fs::remove_dir_all(&shared).unwrap();
+        let live_pane = stopped.preflight_resume_launch().unwrap_err();
+        let launch = stopped
+            .prepare_launch_command(stopped.conversation_state())
+            .err()
+            .unwrap();
+        for error in [live_pane, launch] {
+            let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
+            assert_eq!(refusal.0, ManagedResumeCause::ForkParentMissing);
+            assert!(format!("{error:#}").contains(FORK_PARENT), "{error:#}");
+        }
+        let storage = crate::session::Storage::new_unwatched(&stopped.source_profile).unwrap();
+        for row in [stopped, storage.load().unwrap().remove(0)] {
+            assert_eq!(row.resume_binding.unwrap().session_id, FORK_PARENT);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unwritten_fork_in_another_project_is_refused_with_a_reason() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        super::super::test_helpers::seed_claude_transcript(&mut row, FORK_PARENT);
+        seed_pending_fork(&mut row);
+        let (_, mut stopped) = launch_and_reload(&mut row);
+        let moved = directory.path().join("moved");
+        std::fs::create_dir(&moved).unwrap();
+        stopped.project_path = moved.to_str().unwrap().into();
+
+        let live_pane = stopped.preflight_resume_launch().unwrap_err();
+        let launch = stopped
+            .prepare_launch_command(stopped.conversation_state())
+            .err()
+            .unwrap();
+        for error in [live_pane, launch] {
+            let refusal = error.downcast_ref::<ManagedResumeRefused>();
+            let cause = refusal.map(|refusal| refusal.0);
+            assert_eq!(
+                cause,
+                Some(ManagedResumeCause::ExecutionContextUnattested),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]
@@ -2283,9 +2336,9 @@ preassign = true
         assert_forks_parent(&second);
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn an_unwritten_fork_follows_an_account_swap() {
+    fn swap_forked_account(
+        prepare: impl FnOnce(&mut Instance),
+    ) -> (Instance, String, Result<PreparedLaunch>) {
         use crate::session::conversation_carry::{classify, ToolSwap};
         let directory = tempfile::tempdir().unwrap();
         let (mut row, _env) = claude_row_in(directory.path());
@@ -2303,6 +2356,7 @@ preassign = true
         let (_, mut stopped) = launch_and_reload(&mut row);
         stopped.agent_session_binding.as_mut().unwrap().provenance =
             ConversationProvenance::Observed;
+        prepare(&mut stopped);
 
         let ToolSwap::KeepConversation(Some(carry)) =
             classify(&stopped, &stopped.source_profile, "other")
@@ -2311,18 +2365,66 @@ preassign = true
         };
         stopped.swap_account_from("other", false);
         carry.run_for(&mut stopped).unwrap();
-        let prepared = stopped
-            .prepare_launch_command(stopped.conversation_state())
-            .unwrap();
-        assert_forks_parent(&prepared.command.unwrap());
-        assert_eq!(
-            prepared.execution.unwrap().binding.stores,
-            [directory
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join("other-account")]
+        let other = directory.path().canonicalize().unwrap();
+        let carried = std::fs::read_dir(other.join("other-account/projects"))
+            .unwrap()
+            .flat_map(|project| std::fs::read_dir(project.unwrap().path()).unwrap())
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(carried.len(), 1, "{carried:?}");
+        let carried = carried[0].trim_end_matches(".jsonl").to_owned();
+        let launch = stopped
+            .clone()
+            .prepare_launch_command(stopped.conversation_state());
+        (stopped, carried, launch)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_account_swap_carries_the_conversation_a_fork_continues() {
+        use crate::session::instance::test_helpers::write_reserved_claude_transcript;
+        let (unwritten, carried, launch) = swap_forked_account(|_| {});
+        let launch = launch.unwrap();
+        assert_forks_parent(&launch.command.unwrap());
+        assert!(launch.execution.unwrap().binding.stores[0].ends_with("other-account"));
+        assert_eq!(carried, FORK_PARENT);
+        let parent = unwritten.resume_binding.unwrap().execution.unwrap();
+        assert!(parent.stores[0].ends_with("other-account"));
+
+        let (_, carried, launch) = swap_forked_account(|row| {
+            let parent = row.resume_binding.as_mut().unwrap();
+            parent.execution = None;
+            parent.provenance = ConversationProvenance::Unknown;
+        });
+        assert_eq!(carried, FORK_PARENT);
+        assert_forks_parent(&launch.unwrap().command.unwrap());
+
+        let (written, carried, launch) = swap_forked_account(|row| {
+            write_reserved_claude_transcript(row, FORK_CHILD);
+            let parent = row.resume_binding.as_ref().unwrap().execution.as_ref();
+            let projects = parent.unwrap().stores[0].join("projects");
+            for project in std::fs::read_dir(projects).unwrap() {
+                let transcript = project.unwrap().path().join(format!("{FORK_PARENT}.jsonl"));
+                std::fs::remove_file(transcript).unwrap();
+            }
+        });
+        assert_eq!(carried, FORK_CHILD);
+        assert_eq!(written.resume_binding, None);
+        let command = launch.unwrap().command.unwrap();
+        assert!(
+            command.contains(&format!("--resume {FORK_CHILD}")),
+            "{command}"
         );
+
+        let structured = "33333333-4444-4555-8666-777777777777";
+        let (row, carried, _) = swap_forked_account(|row| {
+            write_reserved_claude_transcript(row, structured);
+            row.agent_session_binding.as_mut().unwrap().session_id = structured.into();
+            row.acp_session_id = Some(structured.into());
+        });
+        assert_eq!(carried, structured);
+        let live = row.agent_session_binding.unwrap().execution.unwrap();
+        assert!(live.stores[0].ends_with("other-account"));
     }
 
     /// Legacy OpenCode's `--fork` mints a child no capture path records, so the

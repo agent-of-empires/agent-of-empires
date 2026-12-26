@@ -590,8 +590,8 @@ impl ConversationCarry {
 
     pub fn run_for(&self, instance: &mut Instance) -> Result<bool> {
         let destination = instance.attested_carry_destination()?;
-        // A spent fork parent must neither refuse the carry nor stand in for the child.
-        let unwritten_fork = instance.unwritten_fork_parent().is_some();
+        let fork_parent = instance.unwritten_fork_parent();
+        let unwritten_fork = fork_parent.is_some();
         let mut bindings = [
             instance
                 .agent_session_binding
@@ -607,6 +607,16 @@ impl ConversationCarry {
             }
             instance.resume_binding = resume;
         } else if !bindings.iter().flatten().any(|binding| binding.is_known()) {
+            if let Some(parent) = fork_parent {
+                let mut carry = self.clone();
+                carry.retarget(vec![parent.session_id.clone()]);
+                anyhow::ensure!(
+                    carry.execute()?.contains(&parent.session_id),
+                    "could not carry the fork's parent conversation {} to the new account",
+                    parent.session_id
+                );
+                return Ok(relocated);
+            }
             if self.required && !self.session_ids.is_empty() {
                 self.execute()
                     .context("could not carry the conversation to the new account")?;
@@ -897,10 +907,18 @@ fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<(Vec<P
     Ok((found, capped))
 }
 
+/// Follows links, as Claude does. A lookup that can't tell isn't missing.
 pub(crate) fn claude_transcript_missing_from(store: &Path, session_id: &str) -> bool {
-    AnchoredDir::open(store)
-        .and_then(|root| claude_transcripts_for(&root, session_id))
-        .is_ok_and(|(found, capped)| found.is_empty() && !capped)
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let leaf = format!("{session_id}.jsonl");
+    match std::fs::read_dir(store.join("projects")) {
+        Ok(mut projects) => projects.all(|project| {
+            project
+                .and_then(|project| std::fs::metadata(project.path().join(&leaf)))
+                .is_err_and(|error| matches!(error.kind(), NotFound | NotADirectory))
+        }),
+        Err(error) => error.kind() == NotFound,
+    }
 }
 
 /// Copy `relative` from `source` to `target`.
