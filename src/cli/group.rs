@@ -253,10 +253,32 @@ mod tests {
     /// The local config may name another default than the connected Daemon's.
     #[tokio::test]
     async fn an_omitted_profile_is_the_connected_daemons_default() {
-        let app = axum::Router::new().route(
-            "/api/runtime/snapshot",
-            axum::routing::get(|| async {
-                axum::Json(serde_json::json!({
+        use std::io::{Read, Write};
+
+        // Serve the mock daemon on a dedicated OS thread instead of a tokio task.
+        // Under load the test's single-threaded runtime can starve a spawned
+        // server task, so its response never arrives within the client timeout.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = ready_tx.send(());
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0u8; 4096];
+                let mut request = Vec::new();
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            request.extend_from_slice(&buffer[..read]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let body = serde_json::json!({
                     "cursor": {"epoch": "e", "revision": 1},
                     "health": {"state": "healthy"},
                     "capabilities": {"mutations": true, "native_interaction": true},
@@ -265,12 +287,21 @@ mod tests {
                     "profiles": [],
                     "workspace_ordering": [],
                     "global_projects": [],
-                }))
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("mock daemon thread did not start");
+
         let client = DaemonClient::new(&format!("http://{address}"), None).unwrap();
 
         for (given, expected) in [("", "remote"), ("work", "work")] {
@@ -282,6 +313,5 @@ mod tests {
         }
         let replaced = group_location(&client, "checked earlier", "", "team").await;
         assert!(replaced.is_err(), "another Daemon's default is not used");
-        server.abort();
     }
 }
