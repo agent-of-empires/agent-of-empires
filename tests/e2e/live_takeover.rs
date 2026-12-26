@@ -108,6 +108,11 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
     // A deadline only bounds failure, so the startup waits allow a cold start after a
     // build. The claim-to-grid wait below is bound by the daemon's re-arm window instead.
     const STARTUP: Duration = Duration::from_secs(30);
+    // The debug TUI publishes the owner of each VT channel it adopts into this directory, and
+    // holds its first arm until the release file exists.
+    let gate = h.home_path().join("vt-arm-gate");
+    std::fs::create_dir(&gate).expect("create VT arm gate");
+    std::fs::write(gate.join("attempt-1-release"), b"").expect("release the first VT arm");
     h.spawn_tui();
     let runtime_state = h.home_path().join("runtime-state");
     crate::harness::wait_until(
@@ -125,24 +130,23 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         .into_iter()
         .find(|name| name.starts_with("aoe_dev_") && !name.starts_with("aoe_e2e_"))
         .expect("agent tmux session exists");
-    let pipe_owner_other_than = |previous: &str| {
+    // `@aoe_vt_owner` is set when an arm starts, so wait for the adopted channel instead.
+    let adopted_pipe_other_than = |previous: &str| {
         crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
-            let owner = show_option(&socket, &agent_session, "@aoe_vt_owner");
-            if owner.is_empty() || owner == previous {
-                Err(format!(
-                    "the TUI never armed a new VT pipe; holder is {owner:?}"
-                ))
-            } else {
-                Ok(owner)
+            match std::fs::read_to_string(gate.join("adopted-owner")) {
+                Ok(owner) if owner != previous => Ok(owner),
+                last => Err(format!(
+                    "the TUI never adopted a new VT pipe; last is {last:?}"
+                )),
             }
         })
     };
     // Entering live mode drops the preview's pipe and arms a new one. A Web socket opened
-    // between the two would take the free pipe, so wait for the new owner.
-    let preview_pipe = pipe_owner_other_than("");
+    // between the two would take the free pipe, so wait for the new one.
+    let preview_pipe = adopted_pipe_other_than("");
     h.send_keys("Enter");
     h.wait_for_timeout("LIVE", STARTUP);
-    let tui_pipe = pipe_owner_other_than(&preview_pipe);
+    let tui_pipe = adopted_pipe_other_than(&preview_pipe);
     // The live worker takes the size lock on its own thread, so wait for it too: a Web
     // resize on a vacant lock would claim it.
     crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
