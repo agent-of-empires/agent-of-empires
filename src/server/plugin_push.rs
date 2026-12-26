@@ -389,7 +389,7 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example".into(),
-            login_session: None,
+            login: None,
             registration: "reg-1".into(),
             client: None,
         }
@@ -410,7 +410,7 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example".into(),
-                login_session: None,
+                login: None,
                 registration: "reg-1".into(),
                 client: None,
             })
@@ -537,7 +537,7 @@ mod tests {
         let logins = &state.login_manager;
         let login = logins.create_session(&[1; 32], "203.0.113.7", "UA").await;
         let mut device = sub("https://push.example/a");
-        device.login_session = Some(login.clone());
+        device.login = Some(crate::server::push::login_binding(&login));
         push.store.upsert(device.clone()).await.unwrap();
         let clear = PhonePush {
             clear: true,

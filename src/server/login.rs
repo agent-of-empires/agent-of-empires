@@ -381,6 +381,16 @@ impl LoginManager {
             .is_some_and(|s| Instant::now() < s.expires_at)
     }
 
+    /// [`Self::session_live`] for what a push subscription stores of its login.
+    pub(super) async fn binding_live(&self, binding: &str) -> bool {
+        let now = Instant::now();
+        self.sessions
+            .read()
+            .await
+            .iter()
+            .any(|(id, s)| now < s.expires_at && super::push::login_binding(id) == binding)
+    }
+
     /// Whether a session missing here has ended for certain.
     pub(super) fn knows_every_login(&self) -> bool {
         !self.store_unread
@@ -1535,7 +1545,7 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
-                login_session: Some(login.into()),
+                login: Some(crate::server::push::login_binding(login)),
                 registration: "reg-1".into(),
                 client: None,
             }
@@ -1691,7 +1701,7 @@ mod tests {
                     created_at: crate::time::Timestamp::now(),
                     generation: 0,
                     origin: "https://aoe.example.test".into(),
-                    login_session: Some(sid.clone()),
+                    login: Some(crate::server::push::login_binding(&sid)),
                     registration: "reg-1".into(),
                     client: None,
                 })

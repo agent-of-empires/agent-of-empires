@@ -2811,7 +2811,7 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
-                login_session: None,
+                login: None,
                 registration: String::new(),
                 client: None,
             })

@@ -339,10 +339,11 @@ pub struct Subscription {
     /// #1188; the send path skips those with a one-time info log.
     #[serde(default)]
     pub origin: String,
-    /// Login session that subscribed this device. Revoking it drops the subscription and
-    /// stops notification actions from resolving; `None` when login is disabled.
+    /// [`login_binding`] of the login that subscribed this device, never its id, which is the
+    /// cookie value. Revoking that login drops the subscription and stops notification actions
+    /// from resolving; `None` when login is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub login_session: Option<String>,
+    pub login: Option<String>,
     /// Random id minted for this registration. Notification action tokens bind it so a button
     /// from before an unsubscribe or re-register cannot resolve on the replacement row.
     #[serde(default)]
@@ -594,15 +595,12 @@ impl SubscriptionStore {
 
     /// Drop the subscriptions of the login sessions in `sessions`.
     pub async fn drop_login_sessions(&self, sessions: &[String]) -> anyhow::Result<usize> {
+        let ended: Vec<String> = sessions.iter().map(|id| login_binding(id)).collect();
         let dropped = {
             let mut guard = self.subs.write().await;
             let dropped: Vec<String> = guard
                 .values()
-                .filter(|s| {
-                    s.login_session
-                        .as_deref()
-                        .is_some_and(|id| sessions.iter().any(|gone| gone == id))
-                })
+                .filter(|s| s.login.as_ref().is_some_and(|login| ended.contains(login)))
                 .map(|s| s.endpoint.clone())
                 .collect();
             for endpoint in &dropped {
@@ -673,7 +671,7 @@ impl SubscriptionStore {
                 // unsubscribe that retires the row between a lookup and the insert cannot
                 // make this upsert revive the retired identity.
                 if existing.owner_token_hash == sub.owner_token_hash
-                    && existing.login_session == sub.login_session
+                    && existing.login == sub.login
                     && existing.p256dh == sub.p256dh
                     && existing.auth == sub.auth
                     && !existing.registration.is_empty()
@@ -1773,9 +1771,9 @@ pub(crate) async fn live_subscriptions(
     }
     let mut live = Vec::with_capacity(subs.len());
     for sub in subs {
-        let (is_live, stale) = match sub.login_session.as_deref() {
-            Some(session) => {
-                let is_live = login.session_live(session).await;
+        let (is_live, stale) = match sub.login.as_deref() {
+            Some(bound) => {
+                let is_live = login.binding_live(bound).await;
                 (is_live, !is_live && login.knows_every_login())
             }
             None => (false, true),
@@ -1802,14 +1800,14 @@ pub(crate) async fn subscription_is_current(
         return false;
     };
     if current.generation != observed.generation
-        || current.login_session != observed.login_session
+        || current.login != observed.login
         || current.registration != observed.registration
     {
         return false;
     }
     !login.is_enabled()
-        || match current.login_session.as_deref() {
-            Some(session) => login.session_live(session).await,
+        || match current.login.as_deref() {
+            Some(bound) => login.binding_live(bound).await,
             None => false,
         }
 }
@@ -2055,8 +2053,11 @@ async fn subscription_status(
     // nothing to rebind to, so a stored binding is not stale.
     let session_bound = !push.store.has_unsaved_changes_for(endpoint)
         && (!login.is_enabled()
-            || match sub.as_ref().and_then(|s| s.login_session.as_deref()) {
-                Some(id) => login.session_live(id).await && current_login == Some(id),
+            || match sub.as_ref().and_then(|s| s.login.as_deref()) {
+                Some(bound) => {
+                    current_login.is_some_and(|id| login_binding(id) == bound)
+                        && login.binding_live(bound).await
+                }
                 None => false,
             });
     serde_json::json!({
@@ -2170,7 +2171,7 @@ pub async fn subscribe(
         created_at: Timestamp::now(),
         generation: 0,
         origin,
-        login_session,
+        login: login_session.as_deref().map(login_binding),
         registration: new_registration_id(),
         client: Some(client),
     };
@@ -2385,8 +2386,7 @@ pub async fn action(
     // The button belongs to the login that minted it: a re-registered endpoint can carry a
     // different one, and the old capability must not answer for the new login. The token names
     // that login by binding, so the cookie value never leaves the daemon.
-    let bound_login = subscription.login_session.as_deref().map(login_binding);
-    if payload.login() != bound_login.as_deref() {
+    if payload.login() != subscription.login.as_deref() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     // A capability also belongs to the token that authorized its subscription: a replacement
@@ -2416,8 +2416,8 @@ pub async fn action(
     // stored before that binding existed is unbound, not exempt, until it re-registers.
     // Without a passphrase a row an earlier run left bound still works: nothing gates it.
     let may_act = !state.login_manager.is_enabled()
-        || match subscription.login_session.as_deref() {
-            Some(subscribed_by) => state.login_manager.session_live(subscribed_by).await,
+        || match subscription.login.as_deref() {
+            Some(bound) => state.login_manager.binding_live(bound).await,
             None => false,
         };
     if !may_act {
@@ -2601,7 +2601,7 @@ mod tests {
         }
     }
 
-    fn subscription(endpoint: &str, login_session: Option<&str>) -> Subscription {
+    fn subscription(endpoint: &str, login: Option<&str>) -> Subscription {
         Subscription {
             endpoint: endpoint.to_string(),
             p256dh: "pk".into(),
@@ -2611,7 +2611,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example.test".into(),
-            login_session: login_session.map(str::to_string),
+            login: login.map(login_binding),
             registration: TEST_REGISTRATION.into(),
             client: None,
         }
@@ -2804,6 +2804,63 @@ mod tests {
             .snapshot()
             .await
             .is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn subscribing_never_writes_the_login_id() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_state(dir.path(), |state| {
+            state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
+        });
+        let logins = &state.login_manager;
+        let id = logins.create_session(&[1; 32], "203.0.113.7", "UA").await;
+        let status = subscribe(
+            State(state.clone()),
+            super::super::peer::ConnectionPeer::Tcp("127.0.0.1:1".parse().unwrap()),
+            Some(Extension(AuthenticatedTokenHash([0u8; 32]))),
+            Some(Extension(super::super::auth::AuthenticatedBrowserSession(
+                id.clone(),
+            ))),
+            None,
+            HeaderMap::new(),
+            Ok(Json(SubscribeBody {
+                endpoint: "https://example.com/push".into(),
+                keys: SubscribeKeys {
+                    p256dh: "pk".into(),
+                    auth: "auth".into(),
+                },
+            })),
+        )
+        .await;
+        assert_eq!(status.ok(), Some(StatusCode::NO_CONTENT));
+        let file = std::fs::read_to_string(dir.path().join(SUBSCRIPTIONS_FILE)).unwrap();
+        assert!(file.contains(&login_binding(&id)));
+        assert!(!file.contains(&id));
+    }
+
+    /// Main builds before this field stored the login's id itself, as `login_session`.
+    #[tokio::test]
+    async fn a_row_with_a_stored_login_id_is_removed_and_its_id_erased() {
+        let (dir, push) = push_state();
+        let login = crate::server::login::LoginManager::new(Some("pass"));
+        let id = login.create_session(&[1; 32], "203.0.113.7", "UA").await;
+        let old = subscription("https://p/a", None);
+        push.store.upsert(old).await.unwrap();
+        let path = dir.path().join(SUBSCRIPTIONS_FILE);
+        let mut rows: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        rows[0]["login_session"] = id.clone().into();
+        std::fs::write(&path, rows.to_string()).unwrap();
+
+        let push = PushState::init(dir.path()).unwrap();
+        let subs = push.store.snapshot().await;
+        assert_eq!(subs.len(), 1);
+        assert!(live_subscriptions(&push, &login, subs).await.is_empty());
+        assert!(push.store.snapshot().await.is_empty());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&id));
     }
 
     #[tokio::test]
@@ -3394,7 +3451,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3433,7 +3490,7 @@ mod tests {
                 created_at: Timestamp::now(),
                 generation: 0,
                 origin: "http://localhost:8080".into(),
-                login_session: None,
+                login: None,
                 registration: String::new(),
                 client: None,
             })
@@ -3498,7 +3555,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example".into(),
-            login_session: None,
+            login: None,
             registration: "reg-1".into(),
             client,
         };
@@ -3568,7 +3625,7 @@ mod tests {
                 created_at: Timestamp::now(),
                 generation: 0,
                 origin: String::new(),
-                login_session: None,
+                login: None,
                 registration: String::new(),
                 client: None,
             };
@@ -3614,7 +3671,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3657,7 +3714,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3707,7 +3764,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3741,7 +3798,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:42041".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3762,7 +3819,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example.com/".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3783,7 +3840,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: String::new(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -4144,7 +4201,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
-            login_session: None,
+            login: None,
             registration: "reg-test".into(),
             client: None,
         };
