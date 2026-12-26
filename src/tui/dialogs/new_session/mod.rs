@@ -2917,6 +2917,9 @@ impl NewSessionDialog {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if self.confirm_create_dir.is_some() || self.confirm_host_fork.is_some() {
+            return;
+        }
         // An open picker is on top and owns typing, so it owns a paste too.
         for picker in [
             &mut self.group_picker,

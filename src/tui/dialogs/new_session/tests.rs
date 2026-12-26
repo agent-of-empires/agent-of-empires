@@ -189,6 +189,19 @@ fn a_pasted_prompt_keeps_its_newlines_but_other_fields_stay_single_line() {
 }
 
 #[test]
+fn an_open_confirm_ignores_a_paste_into_the_path_it_asks_about() {
+    for (create_dir, host_fork) in [(Some(false), None), (None, Some(false))] {
+        let mut dialog = single_tool_dialog();
+        focus(&mut dialog, |f| f.path);
+        let asked_about = dialog.path.value().to_string();
+        dialog.confirm_create_dir = create_dir;
+        dialog.confirm_host_fork = host_fork;
+        dialog.handle_paste("/other");
+        assert_eq!(dialog.path.value(), asked_about);
+    }
+}
+
+#[test]
 fn hostile_suggestion_text_is_neutralised_and_a_blank_one_is_omitted() {
     let mut dialog = single_tool_dialog();
     dialog.set_suggestion("run \u{1b}[31mnow\nthen stop".to_string(), github_origin());
