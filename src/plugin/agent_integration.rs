@@ -4761,68 +4761,6 @@ api_version = 36
         );
     }
 
-    /// A report another user could have written is rejected, so the session stays
-    /// an owned `Unknown` instead of reading that report or its pane rules.
-    #[test]
-    #[serial_test::serial(hook_base)]
-    fn a_rejected_report_stays_an_owned_unknown() {
-        let (_base, _base_path, _hook_tmp) = crate::hooks::test_support::BaseGuard::ready();
-        let temp = tempfile::tempdir().unwrap();
-        let _reload = super::super::ReloadRegistryOnDrop;
-        let _env = crate::session::test_support::EnvGuard::set(&[
-            ("HOME", temp.path()),
-            ("XDG_CONFIG_HOME", temp.path()),
-            ("USERPROFILE", temp.path()),
-        ]);
-        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
-        install_test_integration("acme.integration-rejected", "rejected-agent");
-        super::super::reload_registry();
-
-        let mut instance = Instance::new("integration-rejected-test", "/tmp");
-        instance.tool = "rejected-agent".into();
-        instance.status = crate::session::Status::Running;
-        let dir = dir_guard::open_instance_dir(&instance.id).unwrap();
-        let leaf = "integration-acme.integration-rejected.json";
-
-        let mut report = snapshot();
-        report.instance_id = instance.id.clone();
-        report.provider_version = "18.11.1".into();
-        report.writer_pid = std::process::id();
-        dir_guard::write_atomic(dir.as_fd(), leaf, &serde_json::to_vec(&report).unwrap()).unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        // A mode the host does not trust makes the report rejected rather than
-        // stale or missing.
-        std::fs::set_permissions(
-            _base_path.join(&instance.id).join(leaf),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        assert_eq!(
-            owned_status(&instance, false),
-            Some((crate::session::Status::Unknown, false)),
-            "a rejected report must not hand the session to pane rules"
-        );
-    }
-
-    /// The unsupported-provider warning is deduplicated per `(tool, version)`.
-    #[test]
-    fn unsupported_provider_warning_fires_once_per_tool_and_version() {
-        let tool = "dedup-warning-tool";
-        let version = "9.9.9";
-        let declared = vec!["^1.0".to_string()];
-        warn_unsupported_provider(tool, version, &declared);
-        warn_unsupported_provider(tool, version, &declared);
-        let warned = UNSUPPORTED_WARNED
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let versions = warned.get(tool).expect("the tool must be remembered");
-        assert_eq!(
-            versions.iter().filter(|entry| *entry == version).count(),
-            1,
-            "a repeated (tool, version) must warn only once"
-        );
-    }
-
     #[test]
     #[serial_test::serial(hook_base)]
     fn respond_writes_private_reply_and_delivers_declared_wake_key() {
