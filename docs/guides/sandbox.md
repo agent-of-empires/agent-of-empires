@@ -74,7 +74,8 @@ When the session's agent declares [model providers](../plugin-api.md#provider-ro
 - a proxy variable a provider declares that Docker's `config.json` sets for some daemons only, or that a remote Podman may forward: set it with `-e`;
 - a provider variable the container holds that no source AoE reads set when it was created, such as `[containers] env` or `env_host` in Podman's `containers.conf`: set it with `environment` or `-e`, or take it out of that file and remove the container, which still holds it;
 - a mount over a provider's credential path with no such source, such as `volumes` or `mounts` in `containers.conf`: mount the file with `extra_volumes` instead, or take it out of that file and remove the container;
-- a volume the image declares over that path and the container lacks, as with `image_volume_mode` in `containers.conf`: state the mode with `--image-volume=<mode>`.
+- a volume the image declares over that path and the container lacks, as with `image_volume_mode` in `containers.conf`: state the mode with `--image-volume=<mode>`;
+- a provider variable or mount that the container's own image may have brought, when that image can no longer be read: remove the container.
 
 A Podman container created before AoE recorded these sources is also kept when it holds a provider variable or mount that a new one would not get: remove it once, and AoE creates a new one. On Docker and Apple Container AoE replaces it.
 

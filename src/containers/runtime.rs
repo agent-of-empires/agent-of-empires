@@ -1058,12 +1058,8 @@ impl ContainerRuntime {
         }
     }
 
-    /// What the image the container `name` was created from brought.
+    /// What the image the Docker or Podman container `name` was created from brought.
     fn created_from(&self, name: &str) -> Result<FreshImage> {
-        if self.kind == RuntimeKind::AppleContainer {
-            let reason = "Apple Container cannot inspect an image it has replaced";
-            return Err(DockerError::InspectFailed(reason.into()));
-        }
         let id = self.inspect_format("container", "{{.Image}}", name)?;
         self.fresh_image(name, String::from_utf8_lossy(&id).trim())
     }

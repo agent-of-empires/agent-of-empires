@@ -673,34 +673,38 @@ impl<'a> FreshInputs<'a> {
         path: &str,
         planned: &[Mounted],
         held: &[Mounted],
-        known: impl FnOnce(&Mounted) -> bool,
-        declared: impl FnOnce(&Path) -> bool,
-    ) -> Option<Unknown> {
+        known: impl FnOnce(&Mounted) -> std::result::Result<bool, Unknown>,
+        declared: impl FnOnce(&Path) -> std::result::Result<bool, Unknown>,
+    ) -> std::result::Result<Option<Unknown>, Unknown> {
         let (new, old) = (covering(planned, path), covering(held, path));
         let old_depth = old.map(Mounted::depth);
         if let Some(new) = new {
             let deeper = Some(new.depth()) > old_depth;
             if deeper && new.origin == MountOrigin::Image {
                 let stated = self.values("image-volume").next().is_some();
-                let ignored = !stated && (self.kind == RuntimeKind::Podman || declared(&new.path));
-                return ignored.then(|| {
+                // One a newer image declares is an ordinary change.
+                let ignored = !stated && declared(&new.path)?;
+                return Ok(ignored.then(|| {
                     format!(
                         "the image declares a volume at {:?} that the container lacks, as with \
                          `image_volume_mode` in Podman's containers.conf; state the mode with \
                          `--image-volume=<mode>` in sandbox.extra_run_args",
                         new.path
                     )
-                });
+                }));
             }
             let level = Some(new.depth()) == old_depth;
             if deeper || level && new.origin == MountOrigin::Argument {
-                return None;
+                return Ok(None);
             }
             if level && new.origin == MountOrigin::VolumesFrom {
-                return old.map(unseen_mount_reason);
+                return Ok(old.map(unseen_mount_reason));
             }
         }
-        old.filter(|old| !known(old)).map(unseen_mount_reason)
+        match old {
+            Some(old) if !known(old)? => Ok(Some(unseen_mount_reason(old))),
+            _ => Ok(None),
+        }
     }
 
     /// Whether the container has a mount over `path` that its runtime does not report, a
