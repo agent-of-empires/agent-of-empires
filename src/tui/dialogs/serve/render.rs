@@ -7,6 +7,7 @@ use ratatui::widgets::*;
 
 use crossterm::event::{KeyCode, KeyEvent};
 
+use super::device::DeviceStep;
 use super::{
     funnel_reset_applies, Flash, LinkChange, Logins, PendingConfirm, RestartEffect, ServeMode,
     ServeMouse, ServeView, ServeViewState, TransportStatus, TunnelTransport, Unasked, FLASH_TTL,
@@ -568,17 +569,60 @@ fn render_qr(_url: &str) -> String {
 const HANDOFF_INSTALL: &str = "Scan with your phone's camera, or open the link on any phone or computer. For notifications, install it (iPhone: Share › Add to Home Screen; Android and desktop: the browser's Install app), open it, sign in with the passphrase, and turn them on.";
 const HANDOFF_QUICK_TUNNEL: &str = "Scan with your phone's camera, or open the link on any phone or computer. The address changes on restart, so an installed app stops working; use Tailscale Funnel for that.";
 
+const HANDOFF_CODE: &str = "Scan with your phone's camera, or open the address on any device and type the code, then choose Allow here. For notifications, install it first (iPhone: Share › Add to Home Screen; Android and desktop: the browser's Install app), open it, and type a new code there.";
+const HANDOFF_CODE_QUICK_TUNNEL: &str = "Scan with your phone's camera, or open the address on any device and type the code, then choose Allow here. The address changes on restart: add the device again then, or use Tailscale Funnel.";
+
 /// The line above the QR code. Tunnel only, because install and push need HTTPS. The host
 /// rather than the transport spots a quick tunnel, since a reattached Daemon has no transport.
-fn handoff_line(mode: ServeMode, url: &str, scannable: bool) -> Option<&'static str> {
+fn handoff_line(
+    mode: ServeMode,
+    url: &str,
+    scannable: bool,
+    one_time: bool,
+) -> Option<&'static str> {
     if mode != ServeMode::Tunnel || !scannable || !cfg!(feature = "web") {
         return None;
     }
     let quick = super::link_host(url).is_some_and(|host| host.ends_with(".trycloudflare.com"));
-    Some(if quick {
-        HANDOFF_QUICK_TUNNEL
-    } else {
-        HANDOFF_INSTALL
+    Some(match (one_time, quick) {
+        (true, true) => HANDOFF_CODE_QUICK_TUNNEL,
+        (true, false) => HANDOFF_CODE,
+        (false, true) => HANDOFF_QUICK_TUNNEL,
+        (false, false) => HANDOFF_INSTALL,
+    })
+}
+
+/// What the view says in place of the QR code once a new device has used the code.
+fn device_lines(step: &DeviceStep, theme: &Theme) -> Option<Vec<Line<'static>>> {
+    let text = Style::default().fg(theme.text);
+    let strong = Style::default().fg(theme.accent).bold();
+    Some(match step {
+        DeviceStep::Unavailable | DeviceStep::Code { .. } => return None,
+        DeviceStep::Asking {
+            number, device, ip, ..
+        } => vec![
+            Line::styled("Allow this device?", strong),
+            Line::from(""),
+            Line::styled(format!("{device} used your code, from {ip}."), text),
+            Line::from(""),
+            Line::styled(number.to_string(), strong),
+            Line::from(""),
+            Line::styled(
+                "Allow it only if your new device shows the same number. It can then type into your sessions.",
+                text,
+            ),
+        ],
+        DeviceStep::TooManyGuesses => vec![Line::styled(
+            "Too many wrong codes were tried, so that code ended. A new one follows.",
+            text,
+        )],
+        DeviceStep::SigningIn { device } => {
+            vec![Line::styled(format!("Signing in {device}..."), text)]
+        }
+        DeviceStep::SignedIn { device } => vec![Line::styled(
+            format!("{device} is signed in. Sign it out in the dashboard: Settings, Devices & passkeys."),
+            text,
+        )],
     })
 }
 
@@ -705,14 +749,56 @@ fn render_active(
             None,
         ));
     }
-    if !withdrawn {
-        let qr_lines: Vec<Line> = render_qr(url)
+    let device_lines = device_lines(&view.device, theme);
+    let one_time = match &view.device {
+        // Another address picked with Tab keeps its own QR code.
+        DeviceStep::Code {
+            code,
+            link,
+            address,
+        } if !withdrawn && super::link_host(address) == super::link_host(url) => {
+            Some((code, link.as_str()))
+        }
+        _ => None,
+    };
+    let scannable = !withdrawn && device_lines.is_none();
+    if let Some(lines) = device_lines {
+        let width = content.width.saturating_sub(2);
+        let height: usize = lines
+            .iter()
+            .map(|line| crate::tui::components::text::wrapped_line_count(line, width))
+            .sum();
+        rows.push((
+            height as u16,
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: true })
+                .alignment(Alignment::Center),
+            None,
+        ));
+    }
+    if scannable {
+        let qr_lines: Vec<Line> = render_qr(one_time.map_or(url, |(_, link)| link))
             .lines()
             .map(|l| Line::styled(l.to_owned(), Style::default().fg(theme.text)))
             .collect();
         rows.push((
             qr_lines.len() as u16,
             Paragraph::new(qr_lines).alignment(Alignment::Center),
+            None,
+        ));
+    }
+    if let Some((code, _)) = one_time {
+        rows.push((
+            1,
+            labeled("Code: ", code.clone(), accent.bold()),
+            Some(("Code: ", code.chars().count() as u16, code.clone())),
+        ));
+        rows.push((
+            1,
+            center(Line::styled(
+                "Works once, for two minutes. A new one follows.",
+                dimmed,
+            )),
             None,
         ));
     }
@@ -774,7 +860,7 @@ fn render_active(
 
     let mut total: u16 = rows.iter().map(|(h, _, _)| h).sum();
     // Drawn only when it fits, so a short terminal drops it before the QR code.
-    if let Some(text) = handoff_line(*mode, url, !withdrawn) {
+    if let Some(text) = handoff_line(*mode, url, scannable, one_time.is_some()) {
         let line = Line::from(text);
         let height = crate::tui::components::text::wrapped_line_count(
             &line,
@@ -897,6 +983,9 @@ fn render_active(
         }
         None => {
             let mut keys = Vec::new();
+            if matches!(view.device, DeviceStep::Asking { .. }) {
+                keys.extend([("A", ": allow  "), ("N", ": not mine  ")]);
+            }
             if urls.len() > 1 {
                 keys.push(("Tab", ": URL  "));
             }
@@ -955,7 +1044,7 @@ fn render_help_overlay(
 ) {
     let is_tunnel = mode == ServeMode::Tunnel;
     let width = 72.min(area.width.saturating_sub(4));
-    let height = (if is_tunnel { 20 } else { 15 }).min(area.height.saturating_sub(4));
+    let height = (if is_tunnel { 21 } else { 15 }).min(area.height.saturating_sub(4));
     let dialog_area = centered_rect(area, width, height);
 
     let heading = Style::default()
@@ -976,6 +1065,7 @@ fn render_help_overlay(
     let restart = restart_help(effect);
     let mut shortcuts = Vec::new();
     if is_tunnel {
+        shortcuts.push(("A / N", "Allow or refuse a new device, when one asks"));
         shortcuts.push(("G", "New passphrase (signs every Device out)"));
     }
     shortcuts.extend([
@@ -1235,6 +1325,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_tunnel_shows_a_one_time_code_then_asks_and_sends_the_answer() {
+        use super::super::device::{Answer, DeviceCodes};
+        let mut view = view(ServeViewState::Active {
+            mode: ServeMode::Tunnel,
+            transport: Some(TunnelTransport::Tailscale),
+            urls: vec![ServeUrl {
+                label: None,
+                url: "https://host.tailnet.ts.net/?token=t".to_owned(),
+            }],
+            url_index: 0,
+            passphrase: Some("correct-horse".to_string()),
+            funnel: crate::server::tunnel::FunnelReach::Ours,
+            opened_at: Instant::now(),
+            log_offset: 0,
+        });
+        let (codes, mut answers) = DeviceCodes::for_test();
+        view.device_codes = Some(codes);
+        view.device = DeviceStep::Code {
+            code: "BCDF-GHJK".to_owned(),
+            link: "https://host.tailnet.ts.net/login#code=BCDF-GHJK".to_owned(),
+            address: "https://host.tailnet.ts.net".to_owned(),
+        };
+        let buf = draw(&view);
+        assert!(draws_qr(&buf));
+        assert!(text_in(&buf, buf.area).contains("Code: BCDF-GHJK"));
+        view.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        assert!(answers.try_recv().is_err(), "nothing asked yet");
+
+        view.device = DeviceStep::Asking {
+            id: "one".to_owned(),
+            number: 47,
+            device: "Safari · iOS".to_owned(),
+            ip: "203.0.113.7".to_owned(),
+        };
+        let buf = draw_at(&view, 60);
+        let screen = text_in(&buf, buf.area);
+        assert!(!draws_qr(&buf));
+        for shown in [
+            "Safari · iOS used your code, from 203.0.113.7.",
+            " 47 ",
+            "A: allow",
+        ] {
+            assert!(screen.contains(shown), "{shown}: {screen}");
+        }
+        view.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        view.handle_key(KeyEvent::from(KeyCode::Char('n')));
+        assert_eq!(answers.try_recv(), Ok(Answer::Allow("one".to_owned())));
+        assert_eq!(answers.try_recv(), Ok(Answer::Refuse("one".to_owned())));
     }
 
     #[test]
