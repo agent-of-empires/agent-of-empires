@@ -96,6 +96,26 @@ it("keeps asking after an Allow without an answer, and says the device is signed
   screen.getByText(/is signed in/);
 });
 
+it("lets a late answer to Allow change nothing about the code that came after", async () => {
+  let answer = (_: Awaited<ReturnType<typeof allowDevice>>) => {};
+  vi.mocked(allowDevice).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  const { unmount } = render(<AddDeviceDialog onClose={() => {}} />);
+  await tick();
+  await tick(1000);
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  vi.mocked(fetchDeviceCodeStatus).mockResolvedValueOnce({ ok: false, code: "device_code_ended", error: "" });
+  await tick(1000);
+  vi.mocked(createDeviceCode).mockResolvedValue({ ok: true, value: { ...MADE, id: "two" } });
+  fireEvent.click(screen.getByRole("button", { name: "Get a new code" }));
+  await tick();
+  await tick(1000);
+  answer({ ok: true, value: {} });
+  await tick();
+  screen.getByRole("button", { name: "Allow" });
+  unmount();
+  expect(closeDeviceCode).toHaveBeenCalledExactlyOnceWith("two");
+});
+
 it("ends the code when the dialog closes before Allow, also while the code is still on its way", async () => {
   const shown = render(<AddDeviceDialog onClose={() => {}} />);
   await tick();

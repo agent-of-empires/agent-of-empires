@@ -42,6 +42,7 @@ it("shows the number for a typed code and signs in only after Allow", async () =
 
   vi.mocked(collectDeviceSignIn).mockResolvedValue({ ok: true });
   await tick(1500);
+  expect(collectDeviceSignIn).toHaveBeenLastCalledWith("BCDFGHJK");
   expect(onSuccess).toHaveBeenCalledOnce();
 });
 
