@@ -566,6 +566,7 @@ mod tests {
             exported_default_store: None,
         };
         inst.active_execution = Some(ActiveExecution {
+            capture_plugin: None,
             launch_id: launch.into(),
             binding: binding.clone(),
             capture: Some(CaptureContext::Pi {

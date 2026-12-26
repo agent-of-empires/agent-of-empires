@@ -131,7 +131,10 @@ pub use suggestions::{
 };
 pub(crate) use suggestions::{push_agent_suggestion, spawn_auto_start};
 
-pub use speech::{delete_speech, get_speech, get_speech_models, put_speech, transcribe_speech};
+pub use speech::{
+    delete_speech, delete_speech_word, get_speech, get_speech_models, get_speech_words, put_speech,
+    put_speech_word, transcribe_speech,
+};
 pub use system::{
     apply_cityhall_bundle, browse_filesystem, create_profile, default_profile, delete_profile,
     dismiss_update, docker_status, filesystem_home, get_about, get_agent_default_model,
@@ -763,7 +766,12 @@ mod tests {
         (
             "push.rs",
             include_str!("../push.rs"),
-            &["push::subscribe", "push::test", "push::unsubscribe"],
+            &[
+                "push::action",
+                "push::subscribe",
+                "push::test",
+                "push::unsubscribe",
+            ],
         ),
         (
             "telemetry.rs",
@@ -838,7 +846,13 @@ mod tests {
         (
             "speech.rs",
             include_str!("speech.rs"),
-            &["delete_speech", "put_speech", "transcribe_speech"],
+            &[
+                "delete_speech",
+                "delete_speech_word",
+                "put_speech",
+                "put_speech_word",
+                "transcribe_speech",
+            ],
         ),
         (
             "groups.rs",

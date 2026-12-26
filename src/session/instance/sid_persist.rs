@@ -664,6 +664,7 @@ mod tests {
             assert!(expected.matches(&storage.load().unwrap()[0]));
             assert!(matches!(inst.resume_intent, ResumeIntent::Fork { .. }));
             inst.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
                 launch_id: "new-launch".into(),
                 binding,
                 capture: None,
@@ -851,6 +852,7 @@ mod tests {
                 exported_default_store: None,
             };
             claimant.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
                 launch_id: "qualified".into(),
                 binding: source.clone(),
                 capture: None,

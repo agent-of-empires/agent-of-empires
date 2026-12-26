@@ -16,6 +16,7 @@ use crate::daemon::ApiErrorCode;
 use crate::util::secure_store::{check_path_security, write_private};
 
 mod providers;
+pub mod words;
 pub use providers::{Cloud, Strategy};
 
 /// Five minutes of 16 kHz mono WAV, rounded up.
@@ -528,28 +529,33 @@ fn echoes(text: &str, hints: &[String]) -> bool {
     hints.len() > 1 && bare(text).eq(hints.iter().flat_map(|hint| bare(hint)))
 }
 
-/// Hints come from what is on screen, such as the title of somebody's pull request, followed by
-/// the common words. The first spelling of a word wins.
-pub fn clean_hints(text: &str) -> Vec<String> {
+fn clean_hint(line: &str) -> String {
+    let kept: String = line
+        .chars()
+        .map(|c| {
+            // ElevenLabs refuses `<>[]{}\`; `|` is part of Whisper's control tokens.
+            if c.is_control() || "<>[]{}|\\".contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    words.chars().take(MAX_HINT_CHARS).collect()
+}
+
+/// My words, then what is on screen, such as the title of somebody's pull request, then the common
+/// words. The first spelling of a word wins.
+pub fn clean_hints(my_words: &[String], shown: &str) -> Vec<String> {
     let mut total = 0;
     let mut seen = std::collections::HashSet::new();
-    text.lines()
+    my_words
+        .iter()
+        .map(String::as_str)
+        .chain(shown.lines())
         .chain(COMMON_WORDS.iter().copied())
-        .map(|line| {
-            let kept: String = line
-                .chars()
-                .map(|c| {
-                    // ElevenLabs refuses `<>[]{}\`; `|` is part of Whisper's control tokens.
-                    if c.is_control() || "<>[]{}|\\".contains(c) {
-                        ' '
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
-            words.chars().take(MAX_HINT_CHARS).collect::<String>()
-        })
+        .map(clean_hint)
         .filter(|hint| !hint.is_empty() && seen.insert(hint.to_lowercase()))
         .take(MAX_HINTS)
         .take_while(|hint| {

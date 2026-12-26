@@ -664,6 +664,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(push::unsubscribe).layer(read_only.clone()),
         )
         .route("/api/push/test", post(push::test).layer(read_only.clone()))
+        .route(
+            "/api/push/action",
+            post(push::action).layer(read_only.clone()),
+        )
         // Login (second-factor auth)
         .route("/api/login", post(login::login_handler))
         .route("/api/login/elevate", post(login::elevate_handler))
@@ -716,6 +720,13 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .layer(read_only.clone()),
         )
         .route("/api/speech/models", get(api::get_speech_models))
+        .route(
+            "/api/speech/words",
+            get(api::get_speech_words)
+                .put(api::put_speech_word)
+                .delete(api::delete_speech_word)
+                .layer(read_only.clone()),
+        )
         .route(
             "/api/speech/transcriptions",
             post(api::transcribe_speech)
