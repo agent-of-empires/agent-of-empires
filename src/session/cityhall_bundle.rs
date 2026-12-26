@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use super::config::settings_schema::{
     apply_changed_leaves, merge_json, schema, strip_local_only, validate_patch, Scope,
 };
-use super::config::{update_config, Config};
+use super::config::{update_config, Config, PluginConfig};
 use super::get_app_dir;
 use super::mcp::mcp_overrides::reconcile_cityhall_servers;
 use super::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
@@ -384,7 +384,19 @@ pub async fn apply_plugins(
                 } else {
                     report
                         .failures
-                        .push(changed_pin_failure(source, &id, &installed, approval));
+                        .push(changed_pin_failure_one(source, &id, &installed, approval));
+                    true
+                }
+            }
+            InstalledPlugin::DifferentPins { ids } => {
+                if repo_key.as_ref().is_some_and(|key| {
+                    seen_repos.contains(key) || repo_counts.get(key).copied().unwrap_or(0) > 1
+                }) {
+                    false
+                } else {
+                    report
+                        .failures
+                        .push(changed_pin_failure_many(source, ids, approval));
                     true
                 }
             }
@@ -445,9 +457,12 @@ pub async fn apply_plugins(
                 match recovered {
                     InstalledPlugin::Same(_) => report.preserved.push(source.to_string()),
                     InstalledPlugin::DifferentPin { id, installed } => {
-                        report.failures.push(changed_pin_failure(
+                        report.failures.push(changed_pin_failure_one(
                             source, &id, &installed, approval,
                         ));
+                    }
+                    InstalledPlugin::DifferentPins { .. } => {
+                        // Recovery uses a single colliding id, so this variant cannot occur here.
                     }
                     InstalledPlugin::None => report.failures.push(format!(
                         "plugins: {source}: {e:#}; the installed plugin is not an eligible match for this source"
@@ -533,7 +548,7 @@ fn repo_key_of(source: &str) -> Option<String> {
 }
 
 /// Format the refusal for a bundle plugin installed from a different ref pin.
-fn changed_pin_failure(
+fn changed_pin_failure_one(
     source: &str,
     id: &str,
     installed: &str,
@@ -552,6 +567,23 @@ fn changed_pin_failure(
     }
 }
 
+/// Format the refusal when several installed ids share the repository, so no single id is safe
+/// to name in an uninstall command.
+fn changed_pin_failure_many(source: &str, ids: Vec<String>, approval: PluginApproval) -> String {
+    if let Some(refusal) = plugin_source_refusal(source) {
+        return refusal;
+    }
+    let ids = ids.join(", ");
+    match approval {
+        PluginApproval::Interactive => format!(
+            "plugins: {source}: repository is already installed as {ids} at a different ref; uninstall the conflicting plugin, then `aoe plugin install {source}` to review and approve it"
+        ),
+        PluginApproval::Publisher => format!(
+            "plugins: {source}: repository is already installed as {ids} at a different ref; uninstall the conflicting plugin and apply the bundle again"
+        ),
+    }
+}
+
 #[derive(Debug)]
 enum InstalledPlugin {
     None,
@@ -562,6 +594,11 @@ enum InstalledPlugin {
     DifferentPin {
         id: String,
         installed: String,
+    },
+    /// More than one installed id shares the repository, so no single id is safe to name in
+    /// uninstall advice.
+    DifferentPins {
+        ids: Vec<String>,
     },
 }
 
@@ -575,21 +612,38 @@ fn installed_plugin(source: &str) -> InstalledPlugin {
     let Ok(dir) = crate::plugin::plugins_dir() else {
         return InstalledPlugin::None;
     };
+    let entries: Vec<(String, &PluginConfig)> = config
+        .plugins
+        .iter()
+        .map(|(id, entry)| (id.clone(), entry))
+        .collect();
+    classify_installed(&wanted, source, &entries, &dir, &config)
+}
+
+/// Classify `source` against the supplied config entries (all of them, or only the colliding id).
+fn classify_installed(
+    wanted: &crate::plugin::source::PluginSource,
+    source: &str,
+    entries: &[(String, &PluginConfig)],
+    plugins_dir: &std::path::Path,
+    config: &Config,
+) -> InstalledPlugin {
     // Prefer an exact, loader-eligible installation with matching provenance before reporting
     // a different pin, so one repository installed under two manifest ids is not refused wrongly.
-    let eligible_exact = config.plugins.iter().any(|(id, entry)| {
+    let eligible_exact = entries.iter().any(|(id, entry)| {
         entry
             .source
             .as_deref()
             .map(str::trim)
             .is_some_and(|installed| same_source(installed, source))
-            && crate::plugin::registry::installed_plugin_state(&config, id, &dir.join(id)).is_some()
+            && crate::plugin::registry::installed_plugin_state(config, id, &plugins_dir.join(id))
+                .is_some()
     });
     if eligible_exact {
         return InstalledPlugin::Same(source.to_string());
     }
     if wanted.reference().is_none() {
-        let satisfied = config.plugins.iter().any(|(id, entry)| {
+        let satisfied = entries.iter().any(|(id, entry)| {
             let Some(installed) = entry.source.as_deref().map(str::trim) else {
                 return false;
             };
@@ -599,25 +653,38 @@ fn installed_plugin(source: &str) -> InstalledPlugin {
             let Ok(parsed) = crate::plugin::source::PluginSource::parse(installed) else {
                 return false;
             };
-            same_repository(&parsed, &wanted)
-                && crate::plugin::registry::installed_plugin_state(&config, id, &dir.join(id))
-                    .is_some()
+            same_repository(&parsed, wanted)
+                && crate::plugin::registry::installed_plugin_state(
+                    config,
+                    id,
+                    &plugins_dir.join(id),
+                )
+                .is_some()
         });
         if satisfied {
             return InstalledPlugin::Same(source.to_string());
         }
     }
-    let different_pin = config.plugins.iter().find_map(|(id, entry)| {
-        let installed = entry.source.as_deref()?.trim();
-        if same_source(installed, source) {
-            return None;
-        }
-        let parsed = crate::plugin::source::PluginSource::parse(installed).ok()?;
-        same_repository(&parsed, &wanted).then(|| (id.clone(), installed.to_string()))
-    });
-    match different_pin {
-        Some((id, installed)) => InstalledPlugin::DifferentPin { id, installed },
-        None => InstalledPlugin::None,
+    let matches: Vec<(String, String)> = entries
+        .iter()
+        .filter_map(|(id, entry)| {
+            let installed = entry.source.as_deref()?.trim();
+            if same_source(installed, source) {
+                return None;
+            }
+            let parsed = crate::plugin::source::PluginSource::parse(installed).ok()?;
+            same_repository(&parsed, wanted).then(|| (id.clone(), installed.to_string()))
+        })
+        .collect();
+    if matches.is_empty() {
+        return InstalledPlugin::None;
+    }
+    if matches.len() == 1 {
+        let (id, installed) = matches.into_iter().next().unwrap();
+        return InstalledPlugin::DifferentPin { id, installed };
+    }
+    InstalledPlugin::DifferentPins {
+        ids: matches.into_iter().map(|(id, _)| id).collect(),
     }
 }
 
@@ -637,39 +704,8 @@ fn installed_plugin_for(source: &str, colliding_id: &str) -> InstalledPlugin {
     let Some(entry) = config.plugins.get(colliding_id) else {
         return InstalledPlugin::None;
     };
-    let Some(installed) = entry.source.as_deref().map(str::trim) else {
-        return InstalledPlugin::None;
-    };
-    let dir = plugins_dir.join(colliding_id);
-    if same_source(installed, source)
-        && crate::plugin::registry::installed_plugin_state(&config, colliding_id, &dir).is_some()
-    {
-        return InstalledPlugin::Same(source.to_string());
-    }
-    if wanted.reference().is_none() {
-        if let Ok(parsed) = crate::plugin::source::PluginSource::parse(installed) {
-            if same_repository(&parsed, &wanted)
-                && crate::plugin::registry::installed_plugin_state(&config, colliding_id, &dir)
-                    .is_some()
-            {
-                return InstalledPlugin::Same(source.to_string());
-            }
-        }
-    }
-    if !same_source(installed, source) {
-        if let Ok(parsed) = crate::plugin::source::PluginSource::parse(installed) {
-            if same_repository(&parsed, &wanted)
-                && crate::plugin::registry::installed_plugin_state(&config, colliding_id, &dir)
-                    .is_some()
-            {
-                return InstalledPlugin::DifferentPin {
-                    id: colliding_id.to_string(),
-                    installed: installed.to_string(),
-                };
-            }
-        }
-    }
-    InstalledPlugin::None
+    let entries = vec![(colliding_id.to_string(), entry)];
+    classify_installed(&wanted, source, &entries, &plugins_dir, &config)
 }
 
 /// Why a bundle plugin source cannot be installed without prompts, if it cannot.
@@ -1658,14 +1694,13 @@ source = "gh:acme/widget"
 
         let first_source = format!("gh:acme/widget@{}", sha1);
         let second_source = format!("gh:acme/widget@{}", sha2);
-        for sources in [
-            vec![first_source.clone(), second_source.clone()],
-            vec![second_source.clone(), first_source.clone()],
-        ] {
+
+        // Forward order on a fresh app dir installs both plugins.
+        {
             let _home = crate::session::test_support::isolate_app_dir();
             let bundle = CityHallBundle {
                 schema_version: PLUGINS_SCHEMA_VERSION,
-                plugins: sources
+                plugins: vec![first_source.clone(), second_source.clone()]
                     .into_iter()
                     .map(|source| BundlePlugin { source })
                     .collect(),
@@ -1686,6 +1721,62 @@ source = "gh:acme/widget"
             );
             assert!(
                 report.plugins_installed.contains(&"acme.two".to_string()),
+                "{:?}",
+                report
+            );
+            assert!(report.failures.is_empty(), "{:?}", report.failures);
+        }
+
+        // Preinstalled case on the same app dir: install the first plugin, then apply a bundle
+        // listing the second followed by the first. The second must install while the first is
+        // preserved; without repo_counts the second is refused as a changed pin.
+        {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let bundle = CityHallBundle {
+                schema_version: PLUGINS_SCHEMA_VERSION,
+                plugins: vec![BundlePlugin {
+                    source: first_source.clone(),
+                }],
+                ..Default::default()
+            };
+            let mut report = ApplyReport::default();
+            apply_plugins(
+                &bundle.plugins,
+                PluginApproval::Publisher,
+                &mut report,
+                &crate::plugin::install::OperationLog::Inherit,
+            )
+            .await;
+            assert!(
+                report.plugins_installed.contains(&"acme.one".to_string()),
+                "{:?}",
+                report
+            );
+            assert!(report.failures.is_empty(), "{:?}", report.failures);
+
+            let bundle = CityHallBundle {
+                schema_version: PLUGINS_SCHEMA_VERSION,
+                plugins: vec![second_source.clone(), first_source.clone()]
+                    .into_iter()
+                    .map(|source| BundlePlugin { source })
+                    .collect(),
+                ..Default::default()
+            };
+            let mut report = ApplyReport::default();
+            apply_plugins(
+                &bundle.plugins,
+                PluginApproval::Publisher,
+                &mut report,
+                &crate::plugin::install::OperationLog::Inherit,
+            )
+            .await;
+            assert!(
+                report.plugins_installed.contains(&"acme.two".to_string()),
+                "{:?}",
+                report
+            );
+            assert!(
+                report.preserved.iter().any(|s| s == &first_source),
                 "{:?}",
                 report
             );
