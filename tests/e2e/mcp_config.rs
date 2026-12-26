@@ -194,6 +194,33 @@ fn assert_mcp_connects(h: &TuiTestHarness) {
     });
 }
 
+#[cfg(feature = "web")]
+#[test]
+#[parallel]
+fn default_acquisition_stays_private_with_web_plugin_enabled() {
+    if !crate::serve::isolated_local_network() {
+        return;
+    }
+    let mut h = TuiTestHarness::new_in_tmp("default_private_web");
+    h.stop_daemon_on_drop();
+    let port = crate::harness::pick_free_port();
+    h.set_env("AOE_SERVE_PORT", port.to_string());
+
+    let plugin = h.run_cli_ok(&["plugin", "info", "aoe.web"]);
+    assert!(
+        plugin
+            .lines()
+            .any(|line| line.split_whitespace().eq(["state:", "enabled"])),
+        "{plugin}"
+    );
+
+    h.run_cli_ok(&["profile", "list"]);
+    assert!(!app_dir_in(h.home_path()).join("serve.url").exists());
+    assert!(!h.home_path().join("browser-opens.txt").exists());
+    let _probe = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+        .expect("default autostart must not open TCP");
+}
+
 #[test]
 #[parallel]
 fn cli_and_tui_autostart_reuse_the_saved_port() {
