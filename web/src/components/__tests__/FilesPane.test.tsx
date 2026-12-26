@@ -264,6 +264,24 @@ describe("FilesPane", () => {
     expect(await screen.findByRole("button", { name: "lib/new.rs" })).toBeTruthy();
   });
 
+  it("ignores a listing an unmounted pane started, so it keeps the new pane's open folders", async () => {
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    let late!: (listing: api.DirListing) => void;
+    vi.mocked(api.listSessionDir).mockImplementationOnce(() => new Promise((r) => (late = r)));
+    const { unmount } = render(<FilesPane sessionId="s19" onOpenFile={vi.fn()} />);
+    unmount();
+    vi.mocked(api.listSessionDir).mockImplementation(base);
+
+    const second = render(<FilesPane sessionId="s19" onOpenFile={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    await screen.findByRole("button", { name: "main.rs" });
+    await act(async () => late(listing([{ name: ".env", kind: "file" }])));
+    second.unmount();
+
+    render(<FilesPane sessionId="s19" onOpenFile={vi.fn()} />);
+    expect((await screen.findByRole("button", { name: "src" })).getAttribute("aria-expanded")).toBe("true");
+  });
+
   it("drops a listing still loading for a folder a refresh closed", async () => {
     render(<FilesPane sessionId="s10" onOpenFile={vi.fn()} />);
     const base = vi.mocked(api.listSessionDir).getMockImplementation()!;

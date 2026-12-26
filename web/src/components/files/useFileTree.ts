@@ -103,6 +103,9 @@ export function useFileTree(sessionId: string) {
 
   useEffect(() => {
     for (const path of ["", ...(expandedBySession.get(sessionId) ?? [])]) fetchFolder(path);
+    // A listing landing after unmount must not close folders in the shared open set a newer pane relies on.
+    const pending = requests.current;
+    return () => pending.clear();
   }, [fetchFolder, sessionId]);
 
   // Opening reloads, so a folder the agent changed while it was closed is current; old rows stay until then.
