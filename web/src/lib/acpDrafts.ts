@@ -132,8 +132,12 @@ const yielded = new Map<string, string>();
 
 /** Whether storage took the write. */
 export function setDraft(sessionId: string, text: string): boolean {
+  return draftWritten(sessionId, text, text.length === 0 || storeDraftItem(draftKey(sessionId), text));
+}
+
+/** What follows a draft write; `ok` is whether it fit. */
+function draftWritten(sessionId: string, text: string, ok: boolean): boolean {
   // A refused removal isn't "storage full", so only a refused write toasts.
-  const ok = text.length === 0 || storeDraftItem(draftKey(sessionId), text);
   const stored = text.length === 0 ? safeRemoveItem(draftKey(sessionId)) : ok;
   if (!ok) {
     // Surface one toast per session so the user knows unsent text is at risk.
@@ -168,12 +172,12 @@ export function saveOwnDraft(sessionId: string, text: string, late = false): voi
     else yielded.delete(sessionId);
     return notify(sessionId);
   }
+  if (!late || !text) return void setDraft(sessionId, text);
   // Another tab can save while this one makes room, so late text checks again before each try.
   const key = draftKey(sessionId);
-  if (late && text && !safeSetItem(key, text) && evictOldestPersistedAcpState(key)) {
-    return saveOwnDraft(sessionId, text, late);
-  }
-  setDraft(sessionId, text);
+  const ok = safeSetItem(key, text);
+  if (!ok && evictOldestPersistedAcpState(key)) return saveOwnDraft(sessionId, text, late);
+  draftWritten(sessionId, text, ok);
 }
 
 /** Clears the draft just sent: in storage only while storage still holds what this tab last loaded or stored, so a

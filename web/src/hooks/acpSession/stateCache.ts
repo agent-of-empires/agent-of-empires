@@ -61,13 +61,15 @@ function keysWithPrefix(prefix: string): string[] {
 const persistedKeys = () => keysWithPrefix(STORAGE_KEY_PREFIX);
 
 /** Whether a transcript has the only copy of a pending row, a dismissed label or a rejected prompt. */
-function holdsOnlyCopy(key: string, { state }: PersistedEntry): boolean {
+function holdsOnlyCopy(key: string, { savedAt, state }: PersistedEntry): boolean {
   const sessionId = key.slice(STORAGE_KEY_PREFIX.length);
+  // Anything older goes with the next sweep, a transcript as well as a dismissal's marker.
+  const since = Date.now() - STATE_TTL_MS;
+  if (savedAt < since) return false;
   try {
     return (
       state.queuedPrompts.some((q) => q.pending && !isDurable(sessionId, q.id)) ||
-      // An expired marker goes with the next sweep.
-      (state.dismissedLabels ?? []).some((id) => !isDismissal(labelledKey(sessionId, id), Date.now() - STATE_TTL_MS)) ||
+      (state.dismissedLabels ?? []).some((id) => !isDismissal(labelledKey(sessionId, id), since)) ||
       // A replay reads only the latest events, which may no longer hold the rejection.
       state.rejectedPrompts.length > 0
     );
@@ -98,8 +100,9 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
     const [victim, raw] = firstCorrupt ?? oldest ?? [];
     if (!victim) return false;
     const now = window.localStorage.getItem(victim);
-    // Another tab saved it since: choose again. One it removed has made room already.
-    if (now !== null && now !== raw) return evictOldestPersistedAcpState(currentKey);
+    // Another tab removed it since, which made room, or saved it: then choose again.
+    if (now === null) return true;
+    if (now !== raw) return evictOldestPersistedAcpState(currentKey);
     window.localStorage.removeItem(victim);
     return true;
   } catch {

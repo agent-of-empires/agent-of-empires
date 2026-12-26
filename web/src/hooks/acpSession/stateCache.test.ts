@@ -418,7 +418,10 @@ describe("pending queued rows", () => {
     writeEntry("pr-copies", state);
     writeEntry("pr-row", { ...withRows(row("a")) });
     writeEntry("pr-label", { ...withRows(), dismissedLabels: ["d"] });
-    writeEntry("pr-rejected", { ...withRows(), rejectedPrompts: [{ id: "r", text: "again" }] });
+    const rejected = { ...withRows(), rejectedPrompts: [{ id: "r", text: "again" }] };
+    writeEntry("pr-rejected", rejected);
+    // Too old to load again, so it holds nothing.
+    writeEntry("pr-expired", rejected, Date.now() - 8 * DAY_MS);
     writeEntry("pr-malformed", { queuedPrompts: [null] });
     while (evictOldestPersistedAcpState(""));
     const left = Object.keys(localStorage).filter((k) => k.startsWith(STORAGE_KEY_PREFIX));
