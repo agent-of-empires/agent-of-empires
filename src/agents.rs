@@ -1743,6 +1743,10 @@ const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(
 /// Whether the e2e harness asked for the Fake Agent.
 #[cfg(debug_assertions)]
 pub(crate) fn fake_agent_enabled() -> bool {
+    // Unit tests that share a process toggle the variable, so they read it each time.
+    if cfg!(test) {
+        return std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
+    }
     static ENABLED: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("AOE_E2E_FAKE_AGENT").is_some());
     *ENABLED
@@ -1772,7 +1776,7 @@ static AGENTS_WITH_FAKE_STORE: std::sync::LazyLock<Vec<AgentDef<'static>>> =
                 default_dir: ".fake-agent".into(),
                 export_default: false,
                 pin_per_conversation: true,
-                transcript: Some("threads/{cwd}/{id}.log".into()),
+                transcript: Some("state/threads/{cwd}/{id}.log".into()),
             },
         )));
         agents
@@ -2590,6 +2594,7 @@ mod tests {
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
     #[test]
+    #[serial_test::serial]
     fn fake_agent_stays_hidden_without_the_e2e_harness() {
         // A developer's shell may export the harness variable.
         let harness = cfg!(debug_assertions) && std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
