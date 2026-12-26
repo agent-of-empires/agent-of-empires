@@ -3085,6 +3085,16 @@ mod dead_pane_tests {
             "Do you want to proceed?\n  \u{276f} 1. Yes\n    2. No\n\n  Esc to cancel";
         let home = crate::session::test_support::isolate_app_dir();
         let frame = home.path().join("frame.txt");
+        let _registry = crate::plugin::install_test_registry(Vec::new());
+        crate::tmux::detect::install_declared_pane_rules(vec![(
+            "hookprobe".into(),
+            "test.hookprobe".into(),
+            vec![crate::tmux::detect::DeclaredRule {
+                status: Status::Waiting,
+                contains: Some("proceed?".into()),
+                regex: None,
+            }],
+        )]);
         // (agent, last frame, status before, dead, want); kiro has no manifest.
         for (tool, screen, before, dead, want) in [
             ("claude", VIEWER, Status::Running, true, Status::Error),
@@ -3093,6 +3103,14 @@ mod dead_pane_tests {
             ("claude", DIALOG, Status::Idle, false, Status::Waiting),
             ("kiro", "Kiro", Status::Running, true, Status::Error),
             ("kiro", "Kiro", Status::Running, false, Status::Idle),
+            (
+                "hookprobe",
+                "HOOK_READY",
+                Status::Idle,
+                false,
+                Status::Running,
+            ),
+            ("hookprobe", "HOOK_READY", Status::Idle, true, Status::Error),
         ] {
             let case = format!("{tool} dead={dead} {screen:?}");
             // tmux scrolls the top line away when it reports the death.
@@ -3133,9 +3151,14 @@ mod dead_pane_tests {
             }
             crate::tmux::refresh_session_cache();
 
+            if tool == "hookprobe" {
+                let dir = crate::hooks::ensure_instance_dir_path(&inst.id).unwrap();
+                std::fs::write(dir.join("status"), "running").unwrap();
+            }
             let raw = session.capture_pane(50).unwrap();
             let captured = captured_status("default", &inst, &session, &raw, 50);
             inst.update_status_with_metadata(None, Some(session.name()));
+            crate::hooks::cleanup_hook_status_dir(&inst.id);
             assert_eq!((inst.status, captured), (want, want), "{case}: {raw}");
         }
     }
