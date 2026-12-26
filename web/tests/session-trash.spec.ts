@@ -126,6 +126,18 @@ test.describe("Multi-session workspace trash", () => {
       .toEqual([expect.objectContaining({ session_ids: ["sess-a"], delete_worktree: false, delete_branch: false })]);
   });
 
+  test("Escape closes the trash row menu and leaves Trash open", async ({ page }) => {
+    await install(page, workspace({ id: "sess-a", groupPath: "alpha", trashed: true }));
+    await page.goto("/");
+    await openTrash(page);
+    await trashRows(page).first().click({ button: "right" });
+    const menu = page.getByTestId("sidebar-trash-context-menu");
+    await expect(menu).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    await expect(page.getByTestId("sidebar-trash-menu")).toBeVisible();
+  });
+
   test("permanent Delete purges every session of a trashed workspace (#2530)", async ({ page }) => {
     const handle = await install(
       page,

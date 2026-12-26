@@ -215,7 +215,7 @@ export function TrashMenu({
           document.body,
         )}
       {open && menu && (
-        <ContextMenu menu={menu} menuRef={menuRef} testId="sidebar-trash-context-menu">
+        <ContextMenu menu={menu} menuRef={menuRef} testId="sidebar-trash-context-menu" onClose={closeMenu}>
           <MenuItem
             onClick={() => {
               closeMenu();
