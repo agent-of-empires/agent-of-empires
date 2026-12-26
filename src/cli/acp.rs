@@ -431,6 +431,19 @@ fn config_adds_env(config: &crate::session::Config) -> bool {
         || !config.environment.is_empty()
 }
 
+/// Whether the plugin that declares `spec` gives its command variables aoe's own agent for
+/// that command doesn't get.
+fn plugin_adds_env(spec: &crate::acp::agent_registry::AgentSpec) -> bool {
+    let builtin = crate::acp::install_hints::env_allowlist_for(&spec.command);
+    spec.plugin_env.as_ref().is_some_and(|env| {
+        !env.defaults.is_empty()
+            || env
+                .allowlist
+                .iter()
+                .any(|key| !builtin.contains(&key.as_str()))
+    })
+}
+
 /// The version issue and handshake-only notes for `row`. `probe` is for a tool the user
 /// installs; a pinned copy is judged by its pin. `configured_env` is [`config_adds_env`].
 fn version_verdict(
@@ -500,11 +513,11 @@ fn version_verdict(
         return (None, notes);
     }
 
+    let adds_env = configured_env || plugin_adds_env(&row.spec);
     let reason = match probe {
         None | Some(ProbeStatus::Missing) => None,
-        Some(ProbeStatus::Version { parsed }) if !too_old(parsed) => None,
-        Some(ProbeStatus::Version { parsed }) if !configured_env => {
-            Some(format!("installed {parsed}; {requires}"))
+        Some(ProbeStatus::Version { parsed }) if !adds_env => {
+            too_old(parsed).then(|| format!("installed {parsed}; {requires}"))
         }
         Some(inconclusive) => {
             let why = match inconclusive {
@@ -515,9 +528,9 @@ fn version_verdict(
                 ProbeStatus::Failed { message } => format!("version probe failed: {message}"),
                 _ => "version probe timed out".to_string(),
             };
-            if configured_env {
+            if adds_env {
                 notes.push(format!(
-                    "{why}, without the variables your config adds; only a session's handshake checks >={min}"
+                    "{why}, without the variables your config or the plugin adds; only a session's handshake checks >={min}"
                 ));
                 None
             } else if plugin.is_some() {
@@ -1655,11 +1668,11 @@ mod tests {
             weird.as_ref(),
         );
         assert!(unknown.0.is_none() && unknown.1.len() == 1, "{unknown:?}");
-        for (probe, deferred) in [(weird, true), (ver(OPENCODE_MIN_VERSION), false)] {
-            let (issue, notes) = version_verdict(opencode, true, false, true, probe.as_ref());
-            assert!(issue.is_none(), "{issue:?}");
-            assert_eq!(notes.len(), usize::from(deferred), "{notes:?}");
-        }
+        let deferred = version_verdict(opencode, true, false, true, weird.as_ref());
+        assert!(
+            deferred.0.is_none() && deferred.1.len() == 1,
+            "{deferred:?}"
+        );
         let mut launcher = tool("npx", min("2.0.0"));
         launcher.spec.args = vec!["@acme/acme-acp".into()];
         let deferred = version_verdict(&launcher, true, false, false, ver("1.0.0").as_ref());
@@ -1694,22 +1707,46 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn doctor_defers_an_old_version_when_a_wrapper_may_pick_another_copy() {
+    async fn doctor_defers_the_version_when_a_wrapper_may_pick_another_copy() {
         use std::os::unix::fs::PermissionsExt;
-        let _env = crate::session::test_support::EnvGuard::set(&[("ACME_OPENCODE", "1.16.0")]);
-        let dir = tempfile::tempdir().unwrap();
-        let wrapper = dir.path().join("opencode");
-        std::fs::write(&wrapper, "#!/bin/sh\necho \"${ACME_OPENCODE:-1.15.0}\"\n").unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let probe =
-            crate::acp::version_probe::probe_binary_version(wrapper.to_str().unwrap()).await;
-
+        let _env = crate::session::test_support::EnvGuard::set(&[("ACME_OPENCODE", "9.9.9")]);
         let reg =
             AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
         let opencode = reg.resolved("opencode").unwrap();
-        let (issue, notes) = version_verdict(opencode, true, false, true, Some(&probe));
-        assert!(issue.is_none(), "{issue:?}");
-        assert!(notes[0].contains("1.15.0"), "{notes:?}");
+        let declaring = |allowlist: &[String], defaults: &[(&str, &str)]| {
+            let mut row = opencode.clone();
+            row.spec.plugin_env = Some(aoe_plugin_api::agent_integration::AcpEnv {
+                allowlist: allowlist.to_vec(),
+                defaults: defaults
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                ..Default::default()
+            });
+            row
+        };
+        let forwards = declaring(&["ACME_OPENCODE".into()], &[]);
+        let sets = declaring(&[], &[("ACME_OPENCODE", "9.9.9")]);
+        let builtin_keys = declaring(opencode.spec.env_allowlist.as_deref().unwrap(), &[]);
+
+        let dir = tempfile::tempdir().unwrap();
+        for (host, too_old) in [("1.15.0", true), ("1.16.0", false)] {
+            let wrapper = dir.path().join(format!("opencode-{host}"));
+            let script = format!("#!/bin/sh\necho \"${{ACME_OPENCODE:-{host}}}\"\n");
+            std::fs::write(&wrapper, script).unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let probe =
+                crate::acp::version_probe::probe_binary_version(wrapper.to_str().unwrap()).await;
+            for (row, configured_env) in [(opencode, true), (&forwards, false), (&sets, false)] {
+                let (issue, notes) =
+                    version_verdict(row, true, false, configured_env, Some(&probe));
+                assert!(issue.is_none(), "{issue:?}");
+                assert!(notes[0].contains(host), "{notes:?}");
+            }
+            let (issue, notes) = version_verdict(&builtin_keys, true, false, false, Some(&probe));
+            assert_eq!(issue.is_some(), too_old, "{issue:?}");
+            assert!(notes.is_empty(), "{notes:?}");
+        }
     }
 
     #[test]
