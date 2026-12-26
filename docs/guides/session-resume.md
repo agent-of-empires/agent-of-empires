@@ -125,7 +125,7 @@ Pin a terminal session to a specific native conversation:
 aoe session set-session-id <session-name-or-id> <native-session-id>
 ```
 
-The Daemon resolves `--store` on its host. Pi/OMP transcript rebinding is host-only.
+An explicit `--store` requires the Daemon's local Unix socket. Pi/OMP transcript rebinding is host-only.
 For other agents that support sandboxed pinning, keep the container running so AoE
 can resolve its environment and canonical paths.
 

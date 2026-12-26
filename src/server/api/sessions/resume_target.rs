@@ -35,8 +35,14 @@ pub async fn set_resume_target(
     if let Some(response) = read_only_block(&state).or_else(|| cityhall_block(&state)) {
         return response;
     }
-    if caller(&headers, principal, login, token).is_none() {
+    let Some((principal, _, _)) = caller(&headers, principal, login, token) else {
         return denied(&headers);
+    };
+    if body.store.is_some() && !principal.is_local_peer() {
+        return api_error_with_code_header(
+            ApiErrorCode::LocalOwnerRequired,
+            "An explicit --store requires the Daemon's local Unix socket",
+        );
     }
     let intent = match parse_intent(&body.session_id) {
         Ok(intent) => intent,
@@ -399,6 +405,59 @@ mod session_mutation_tests {
             })
             .unwrap();
         (storage, id)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn remote_resume_target_can_clear_but_cannot_select_a_host_store() {
+        use super::*;
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("remote target", home.path().to_str().unwrap());
+        row.resume_intent = ResumeIntent::Use(SID_A.into());
+        let id = row.id.clone();
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+        let storage = Storage::open_unwatched("default").unwrap();
+        let before = std::fs::read(storage.sessions_path()).unwrap();
+        let request = |store: Option<std::path::PathBuf>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                crate::daemon::RUNTIME_EPOCH_HEADER,
+                axum::http::HeaderValue::from_static("test"),
+            );
+            set_resume_target(
+                State(state.clone()),
+                Path(id.clone()),
+                headers,
+                Some(Extension(Principal::TokenHolder)),
+                None,
+                Some(Extension(AuthenticatedTokenHash([1; 32]))),
+                Json(SetSessionIdBody {
+                    expected_profile: "default".into(),
+                    expected_title: row.title.clone(),
+                    expected_created_at: row.created_at.to_rfc3339(),
+                    expected_generation: row.lifecycle_generation,
+                    expected_view: row.view,
+                    session_id: if store.is_some() {
+                        SID_B.into()
+                    } else {
+                        String::new()
+                    },
+                    store,
+                }),
+            )
+        };
+        let denied = request(Some(home.path().join("another-claude-store"))).await;
+        assert_eq!(
+            ApiErrorCode::from_headers(denied.status(), denied.headers(), false),
+            Some(ApiErrorCode::LocalOwnerRequired)
+        );
+        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+        let cleared = request(None).await;
+        assert!(cleared.status().is_success(), "{cleared:?}");
+        assert_eq!(stored(&storage, &id).resume_intent, ResumeIntent::Cleared);
     }
 
     fn stored(storage: &Storage, id: &str) -> Instance {
