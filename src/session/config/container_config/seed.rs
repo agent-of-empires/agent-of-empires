@@ -15,7 +15,7 @@ use crate::session::capture;
 use crate::session::config::SessionConfig;
 
 use super::{
-    agent_config_mounts, rewrite_value_home_paths, AgentConfigMount, SeedRows,
+    agent_config_mounts, rewrite_value_home_paths, AgentConfigMount, NamedResources, SeedRows,
     SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR, STORE_FILE_READ_MAX,
 };
 
@@ -1849,7 +1849,7 @@ pub(super) fn seed_configured_resources(
                 }
             }
         }
-        "hermes" if !matches!(pass, ResourcePass::Check(_)) => {
+        "hermes" if !matches!(pass, ResourcePass::Check(..)) => {
             // Native Hermes configuration lives beside conversation state, so
             // only the declared projections and authored collections cross.
             if let Some(scope) = boundary.hermes.source {
@@ -1905,7 +1905,7 @@ struct ResourceSeed<'a> {
 pub(super) enum ResourcePass<'a> {
     /// Refuse a conflict, writing nothing. Every document is read as the
     /// launch's refresh would leave it.
-    Check(&'a SeedRows),
+    Check(&'a SeedRows, &'a NamedResources),
     /// Seed them; `None` carries a stopped original.
     Write(Option<&'a SeedRows>),
 }
@@ -1914,7 +1914,7 @@ impl ResourceSeed<'_> {
     /// A document as the store holds it, or will once seeded; `None` when it is
     /// missing or too large to parse. `imported` says the walk itself seeds it.
     fn document(&self, relative: &Path, imported: bool) -> Result<Option<Vec<u8>>> {
-        if let ResourcePass::Check(_) = self.pass {
+        if let ResourcePass::Check(..) = self.pass {
             let parent = relative.parent().unwrap_or(Path::new(""));
             let leaf = Path::new(relative.file_name().context("document has no leaf")?);
             let existing = if self.destination.path().join(parent).is_dir() {
@@ -2032,8 +2032,11 @@ impl ResourceSeed<'_> {
     fn seed(&self, relative: &Path, directory_allowed: bool) -> Result<()> {
         let input = self.source.join(relative);
         match self.pass {
-            ResourcePass::Check(seeds) => {
-                return match seeds.admit_resource(self.mount, relative, &input) {
+            ResourcePass::Check(seeds, named) => {
+                let admitted = seeds
+                    .admit_resource(self.mount, relative, &input)
+                    .and_then(|()| named.admit(seeds, self.mount, relative, &input));
+                return match admitted {
                     Err(error) if self.publishes(&input, directory_allowed)? => Err(error),
                     _ => Ok(()),
                 };

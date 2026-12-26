@@ -23,6 +23,7 @@ use crate::session::instance::SandboxInfo;
 mod seed;
 use seed::{sync_agent_config, NativeStateBoundary};
 mod seed_rows;
+use seed_rows::NamedResources;
 pub(crate) use seed_rows::{SeedConflict, SeedRows};
 /// Subdirectory name inside each agent's config dir for sandbox config.
 const SANDBOX_SUBDIR: &str = "sandbox";
@@ -1883,7 +1884,8 @@ fn seed_content_roles(
 }
 
 /// Refuse a resource the configuration of any role of the root names that
-/// another role seeds or rewrites differently, before `store` is written.
+/// another role lists or names too and seeds differently, before `store` is
+/// written.
 pub(crate) fn check_configured_resources(
     seeds: &SeedRows,
     host: &Path,
@@ -1901,11 +1903,13 @@ pub(crate) fn check_configured_resources(
     let empty = scratch.path().join("store");
     std::fs::create_dir(&empty)?;
     let store = if store.is_dir() { store } else { &empty };
+    let named = NamedResources::default();
     for mount in seeds.rows() {
         seed::retry_source_change(|| {
+            named.forget(mount);
             let boundary =
                 NativeStateBoundary::new(host, mount, home, session, &empty)?.for_store(store)?;
-            let pass = seed::ResourcePass::Check(seeds);
+            let pass = seed::ResourcePass::Check(seeds, &named);
             seed::seed_configured_resources(mount, host, store, home, workspace, &boundary, pass)
         })?;
     }

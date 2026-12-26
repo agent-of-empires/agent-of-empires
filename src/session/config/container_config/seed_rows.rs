@@ -1,5 +1,6 @@
 //! One seed policy per path across every role sharing a config root.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -135,6 +136,24 @@ impl Claims {
             })
             .collect();
         Self { paths, rewrites }
+    }
+
+    /// The one path `mount`'s configuration names at `relative`; `None` when its
+    /// row lists that path or the host has none.
+    fn named(mount: &AgentConfigMount, relative: &Path, input: &Path) -> Option<Self> {
+        let mut own = Self::of(mount);
+        let name = relative.to_string_lossy().into_owned();
+        let metadata = std::fs::metadata(input).ok()?;
+        if own.covers(&fold(&name)) {
+            return None;
+        }
+        let kind = if metadata.is_dir() {
+            SeedKind::Dir
+        } else {
+            SeedKind::Resource
+        };
+        own.paths = BTreeMap::from([(fold(&name), (name, kind))]);
+        Some(own)
     }
 
     /// The path above `path` this row seeds whole.
@@ -310,20 +329,9 @@ impl SeedRows {
         relative: &Path,
         input: &Path,
     ) -> Result<()> {
-        let mut own = Claims::of(mount);
-        let name = relative.to_string_lossy().into_owned();
-        let Ok(metadata) = std::fs::metadata(input) else {
+        let Some(own) = Claims::named(mount, relative, input) else {
             return Ok(());
         };
-        if own.covers(&fold(&name)) {
-            return Ok(());
-        }
-        let kind = if metadata.is_dir() {
-            SeedKind::Dir
-        } else {
-            SeedKind::Resource
-        };
-        own.paths = BTreeMap::from([(fold(&name), (name, kind))]);
         for other in &self.rows {
             if other.container_suffix == mount.container_suffix {
                 continue;
@@ -332,6 +340,43 @@ impl SeedRows {
                 return Err(conflict(&self.host, mount, other, found).into());
             }
         }
+        Ok(())
+    }
+}
+
+/// What each role's configuration names on one root, in one check of it.
+#[derive(Default)]
+pub(super) struct NamedResources(RefCell<Vec<(AgentConfigMount, Claims)>>);
+
+impl NamedResources {
+    /// Drop what an interrupted read of `mount`'s configuration named.
+    pub(super) fn forget(&self, mount: &AgentConfigMount) {
+        let mut named = self.0.borrow_mut();
+        named.retain(|(role, _)| role.container_suffix != mount.container_suffix);
+    }
+
+    /// Record what `mount`'s configuration names at `relative`, refusing it when
+    /// another role's names that path too and seeds it differently.
+    pub(super) fn admit(
+        &self,
+        seeds: &SeedRows,
+        mount: &AgentConfigMount,
+        relative: &Path,
+        input: &Path,
+    ) -> Result<()> {
+        let Some(own) = Claims::named(mount, relative, input) else {
+            return Ok(());
+        };
+        let mut named = self.0.borrow_mut();
+        for (other, theirs) in named.iter() {
+            if other.container_suffix == mount.container_suffix {
+                continue;
+            }
+            if let Some(found) = own.difference(theirs) {
+                return Err(conflict(&seeds.host, mount, other, found).into());
+            }
+        }
+        named.push((mount.clone(), own));
         Ok(())
     }
 }
@@ -659,6 +704,41 @@ mod tests {
                 let found = error.downcast_ref::<SeedConflict>().unwrap();
                 assert_eq!(found.path, "notes.json", "{found}");
             }
+        }
+    }
+
+    /// A directory is seeded only while absent, so a file another role put
+    /// inside it would leave the rest of it out.
+    #[test]
+    #[serial_test::serial]
+    fn a_directory_one_role_names_over_a_file_another_names_is_refused() {
+        for (certified, added) in [("omp", "pi"), ("pi", "omp")] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let settings = r#"{"extensions":["~/.pi/agent/ext","~/.omp/agent/ext/a.json"]}"#;
+            let files = [
+                ("agent/settings.json", settings),
+                ("agent/ext/a.json", "{}"),
+                ("agent/ext/b.json", "{}"),
+            ];
+            let (host, mut both) = share(&home, "omp", &files);
+            both.session.agent_config_dir.remove("claude");
+            let mut alone = both.clone();
+            let dir = host.to_str().unwrap().to_owned();
+            both.session.agent_config_dir.insert("pi".into(), dir);
+            if certified == "pi" {
+                alone = both.clone();
+                alone.session.agent_config_dir.remove("omp");
+            }
+            let store = launch(&home, certified, &alone).unwrap();
+            let seeded =
+                || ["a.json", "b.json"].map(|name| store.join("agent/ext").join(name).exists());
+            assert_eq!(seeded(), [true, certified == "pi"]);
+            let error = launch(&home, added, &both).unwrap_err();
+            let found = error.downcast_ref::<SeedConflict>().unwrap();
+            assert_eq!(found.path, "agent/ext/a.json", "{found}");
+            assert_eq!(seeded(), [true, certified == "pi"]);
         }
     }
 
