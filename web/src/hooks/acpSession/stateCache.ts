@@ -78,22 +78,24 @@ function holdsOnlyCopy(key: string, { state }: PersistedEntry): boolean {
 export function evictOldestPersistedAcpState(currentKey: string): boolean {
   if (typeof window === "undefined") return false;
   try {
-    let oldestKey: string | null = null;
+    let oldest: [key: string, raw: string] | null = null;
     let oldestTime = Infinity;
-    let firstCorruptKey: string | null = null;
+    let firstCorrupt: [key: string, raw: string] | null = null;
     for (const k of persistedKeys()) {
       if (k === currentKey) continue;
       const raw = window.localStorage.getItem(k);
       if (raw === null) continue;
       const parsed = parseEntry(raw);
-      if (!parsed) firstCorruptKey ??= k;
+      if (!parsed) firstCorrupt ??= [k, raw];
       else if (parsed.savedAt < oldestTime && !holdsOnlyCopy(k, parsed)) {
         oldestTime = parsed.savedAt;
-        oldestKey = k;
+        oldest = [k, raw];
       }
     }
-    const victim = firstCorruptKey ?? oldestKey;
+    const [victim, raw] = firstCorrupt ?? oldest ?? [];
     if (!victim) return false;
+    // Another tab saved or removed it since: choose again.
+    if (window.localStorage.getItem(victim) !== raw) return evictOldestPersistedAcpState(currentKey);
     window.localStorage.removeItem(victim);
     return true;
   } catch {

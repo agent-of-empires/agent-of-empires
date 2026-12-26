@@ -458,6 +458,20 @@ describe("eviction on quota (#1345)", () => {
     expect(localStorage.getItem("aoe-resolved-theme")).toBe("themedata");
     expect(localStorage.getItem(CURRENT)).not.toBeNull();
   });
+
+  it("chooses again when another tab saves the oldest entry meanwhile", () => {
+    writeEntry("sess-old", undefined, Date.now() - DAY_MS);
+    writeEntry("sess-new");
+    const { getItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "getItem").mockImplementationOnce(function (this: Storage, k) {
+      const raw = getItem.call(this, k);
+      writeEntry("sess-old", undefined, Date.now() + 1);
+      return raw;
+    });
+    expect(evictOldestPersistedAcpState(CURRENT)).toBe(true);
+    expect(localStorage.getItem(key("sess-old"))).not.toBeNull();
+    expect(localStorage.getItem(key("sess-new"))).toBeNull();
+  });
 });
 
 describe("persistState (#1833)", () => {
