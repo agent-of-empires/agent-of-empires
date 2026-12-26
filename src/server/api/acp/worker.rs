@@ -573,7 +573,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
                     agent: preflight_agent,
                     status: "running",
                 })
-                .into_response()
+                .into_response();
             }
             Ok((false, recovery)) => recovery,
             Err(response) => return response,
@@ -1535,7 +1535,7 @@ async fn stop_acp_worker_inner(
             return Json(StopAcpWorkerReceipt::Absent { session_id: id }).into_response();
         }
         Ok(Ok(None)) => {
-            return worker_stop_refused("Worker ownership is not available; nothing changed")
+            return worker_stop_refused("Worker ownership is not available; nothing changed");
         }
         Ok(Err(error)) => {
             tracing::warn!(target: "http.api.sessions", session = %id, %error, "worker selection refused");
@@ -2057,7 +2057,7 @@ pub async fn switch_acp_agent(
             && !retirement.has_deferred()
             && retirement
                 .establishment_projection()
-                .is_none_or(|projection| projection.seal_unissued_proxy_failure())
+                .is_none_or(|projection| projection.seal_unissued_agent_switch(&attempt, producer))
         {
             return restore_unissued_agent_switch(native, attempt, producer, response).await;
         }
@@ -2551,7 +2551,9 @@ mod tests {
         let config = crate::session::get_app_dir().unwrap().join("config.toml");
         std::fs::write(
             config,
-            format!("[host_hooks]\nbefore_session = \"curl --max-time 10 -fsS http://{address}/hook\"\n"),
+            format!(
+                "[host_hooks]\nbefore_session = \"curl --max-time 10 -fsS http://{address}/hook\"\n"
+            ),
         )
         .unwrap();
         let mut spawning = {
@@ -3390,6 +3392,8 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_failed_agent_switch_before_native_rpc_restores_the_original_selection() {
+        use crate::acp::establishment::EstablishmentBlockReason;
+        use crate::acp::event_sender::{EventSender, ProjectionState};
         use crate::session::{Instance, Status, Storage, View};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3413,11 +3417,25 @@ mod tests {
             vec![row.clone()],
             Arc::new({
                 let launches = launches.clone();
-                move |_, _| {
+                move |config, _| {
                     launches.fetch_add(1, Ordering::SeqCst);
-                    Box::pin(async {
+                    Box::pin(async move {
+                        let lease = config.launch_lease.unwrap();
+                        let attempt = lease.admission().unwrap().establishment.unwrap();
+                        let projection = Arc::new(ProjectionState::new(Some(attempt)));
+                        lease
+                            .retirement()
+                            .retain_establishment_projection(Arc::clone(&projection));
+
+                        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                        let events = EventSender::tracked(tx, projection, None);
+                        events
+                            .close_establishment(Some(EstablishmentBlockReason::NotIssued))
+                            .await;
+                        assert!(rx.try_recv().is_ok());
+
                         Err(crate::acp::acp_client::AcpError::Spawn(
-                            "destination did not start".into(),
+                            "destination initialize failed".into(),
                         ))
                     })
                 }

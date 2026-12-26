@@ -583,6 +583,13 @@ pub async fn reconcile_acp_workers(
             })
             .await;
             match refusal {
+                Ok(Ok(Some((refusal, _))))
+                    if worker_state == AcpWorkerState::Absent
+                        && target.stored_acp_session_id.is_some()
+                        && resume::may_replace_v5(&refusal) =>
+                {
+                    // Let the normal resume path attest and try replacement before publishing refusal.
+                }
                 Ok(Ok(Some((refusal, epoch)))) => {
                     defer_control_refusal(state, &id, scope, refusal, epoch, resume_deferred).await;
                     attempted.remove(&id);
@@ -1599,11 +1606,15 @@ mod tests {
                 })
                 .map_err(|error| format!("{error:#}"));
             let health = state.canonical_health.read().await.clone();
-            let diagnostics = format!("expected_sid={expected_sid:?}; memory_sid={memory_sid:?}; disk_sid={disk_sid:?}; health={health:?}");
+            let diagnostics = format!(
+                "expected_sid={expected_sid:?}; memory_sid={memory_sid:?}; disk_sid={disk_sid:?}; health={health:?}"
+            );
             agent.settle(&state.acp_supervisor, id).await;
             drop(agent);
-            assert!(matches!(stopped, Ok(Ok(()))),
-                    "Stop must claim a deferred owned constructor without a vanished producer: {stopped:?}; {diagnostics}");
+            assert!(
+                matches!(stopped, Ok(Ok(()))),
+                "Stop must claim a deferred owned constructor without a vanished producer: {stopped:?}; {diagnostics}"
+            );
             assert!(
                 !still_alive,
                 "the accepted stop must physically retire the original runner"
@@ -1623,7 +1634,10 @@ mod tests {
                 );
             }
             if let Some(settled) = cli_custody_settled {
-                assert!(settled, "the real daemon tick must settle a CLI-killed deferred constructor without an installed handle");
+                assert!(
+                    settled,
+                    "the real daemon tick must settle a CLI-killed deferred constructor without an installed handle"
+                );
                 assert_eq!(
                     cli_stop_preserved,
                     Some(true),
@@ -1638,8 +1652,10 @@ mod tests {
                 );
             }
             if expected_sid.is_some() {
-                assert!(retired_identity_checkpointed,
-                        "the real retirement consumer must checkpoint the exact original Native receipt and SID without readiness");
+                assert!(
+                    retired_identity_checkpointed,
+                    "the real retirement consumer must checkpoint the exact original Native receipt and SID without readiness"
+                );
             } else {
                 assert!(
                     !any_assignment_before_cleanup,
@@ -1647,8 +1663,10 @@ mod tests {
                 );
             }
             if let Some(preserved) = selected_identity_preserved {
-                assert!(preserved,
-                        "the native controller must preserve the original queued SID in memory and on disk before fixture cleanup; {diagnostics}");
+                assert!(
+                    preserved,
+                    "the native controller must preserve the original queued SID in memory and on disk before fixture cleanup; {diagnostics}"
+                );
             }
             assert_eq!(
                 calls

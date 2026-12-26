@@ -29,7 +29,7 @@ pub(super) struct ResumeTarget {
     tool: String,
     agent_override: Option<String>,
     pub(super) project_path: String,
-    stored_acp_session_id: Option<String>,
+    pub(super) stored_acp_session_id: Option<String>,
     pub(super) source_profile: String,
     pub(super) in_flight_turn: bool,
     pub(super) historical_control_known: bool,
@@ -277,6 +277,14 @@ fn refused_admission(id: &str, what: &str, error: SupervisorError) -> ResumeOutc
     }
 }
 
+pub(super) fn may_replace_v5(refusal: &worker_registry::ControlAdmissionRefusal) -> bool {
+    use worker_registry::ControlRefusalReason;
+    matches!(
+        refusal.reason,
+        ControlRefusalReason::ProtocolIncompatible | ControlRefusalReason::ProtocolUnknown
+    ) && refusal.declared_protocol.is_none_or(|version| version == 5)
+}
+
 /// Old journal frames can rule out retirement. They never qualify a prompt for delivery.
 async fn legacy_idle_frontier(
     state: &AppState,
@@ -341,15 +349,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
             worker_registry::try_registry_lock(&probe_id)?.ok_or(worker_registry::RegistryBusy)?;
         let admission = registry.control_admission();
         let legacy = match &admission {
-            Err(refusal)
-                if matches!(
-                    refusal.reason,
-                    worker_registry::ControlRefusalReason::ProtocolIncompatible
-                        | worker_registry::ControlRefusalReason::ProtocolUnknown
-                ) && refusal.declared_protocol.is_none_or(|version| version == 5) =>
-            {
-                registry.record()?
-            }
+            Err(refusal) if may_replace_v5(refusal) => registry.record()?,
             _ => None,
         };
         Ok((admission, legacy))
@@ -377,13 +377,13 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
             }
         }
         Ok(Err(error)) if error.is::<worker_registry::RegistryBusy>() => {
-            return ResumeOutcome::RegistryBusy
+            return ResumeOutcome::RegistryBusy;
         }
         Ok(Err(_)) => {
             return target.unavailable(
                 worker_registry::ControlAdmissionRefusal::unconfirmed(None),
                 None,
-            )
+            );
         }
         Err(error) => {
             tracing::warn!(target: "acp.supervisor", session = %id, %error,
@@ -443,7 +443,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                 message: error.to_string(),
                 source_profile: target.source_profile,
                 lifecycle_generation: target.lifecycle_generation,
-            }
+            };
         }
         Err(error) => return refused_admission(&id, "resume", error),
     };
@@ -496,10 +496,10 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                         return ResumeOutcome::Attached;
                     }
                     Ok(Err(error)) if error.is_registry_busy() => {
-                        return ResumeOutcome::RegistryBusy
+                        return ResumeOutcome::RegistryBusy;
                     }
                     Ok(Err(SupervisorError::SpawnCancelled(_))) => {
-                        return ResumeOutcome::SpawnFinished
+                        return ResumeOutcome::SpawnFinished;
                     }
                     Ok(Err(SupervisorError::Acp(
                         crate::acp::acp_client::AcpError::RetainedRuntimeUnavailable(refusal),
@@ -556,7 +556,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                             message: error.to_string(),
                             source_profile: target.source_profile,
                             lifecycle_generation: target.lifecycle_generation,
-                        }
+                        };
                     }
                     Err(error) => return refused_admission(&id, "fallback spawn", error),
                 };
@@ -650,7 +650,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                 message: e.to_string(),
                 source_profile: target.source_profile,
                 lifecycle_generation: target.lifecycle_generation,
-            }
+            };
         }
         Err(SupervisorError::TeardownPending(_)) => return ResumeOutcome::Retry,
         // The supervisor already parked the session; a startup error would bury it.
@@ -1005,7 +1005,7 @@ pub(crate) async fn ensure_rate_limit_worker(
                 .await?
             {
                 ResumeTrigger::NotFound => {
-                    return Err(SupervisorError::UnknownSession(id.to_owned()))
+                    return Err(SupervisorError::UnknownSession(id.to_owned()));
                 }
                 ResumeTrigger::Started | ResumeTrigger::AlreadyResuming => {}
             }
@@ -1624,6 +1624,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn only_attested_idle_v5_retires_before_loading_the_retained_sid() {
+        use super::super::test_fixtures::Tick;
         use crate::acp::event_sender::{EventMetadata, EventScope};
         use tokio::io::AsyncBufReadExt as _;
         if std::process::Command::new("python3")
@@ -1749,12 +1750,11 @@ while True:
                 1
             };
             state.acp_supervisor.hydrate_seqs([(row.id.clone(), head)]);
-            let mut target = ResumeTarget::from_instance(&row);
-            target.historical_control_known = false;
-            let outcome = resume_one(state.clone(), target).await;
+            let mut tick = Tick::default();
+            tick.run(&state).await;
 
             if case == "idle" {
-                assert!(matches!(outcome, ResumeOutcome::SpawnFinished));
+                assert!(!tick.resume_deferred.contains_key(&row.id));
                 let loaded_sid = launched.try_recv().unwrap_or_else(|error| {
                     let events = store.replay_from(&row.id, 0).unwrap();
                     let events: Vec<_> = events.iter().map(|entry| entry.event.as_ref()).collect();
@@ -1766,7 +1766,7 @@ while True:
                     .unwrap()
                     .unwrap();
             } else {
-                assert!(matches!(outcome, ResumeOutcome::Unavailable { .. }));
+                assert!(tick.resume_deferred.contains_key(&row.id));
                 assert!(old.try_wait().unwrap().is_none());
                 assert!(launched.try_recv().is_err());
                 old.kill().await.unwrap();

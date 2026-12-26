@@ -786,6 +786,31 @@ impl ProjectionState {
         true
     }
 
+    /// Initialize may close the window with NotIssued before sending any establishment RPC.
+    pub fn seal_unissued_agent_switch(
+        &self,
+        attempt: &EstablishmentAttempt,
+        producer: uuid::Uuid,
+    ) -> bool {
+        let mut emissions = self.emissions.lock().expect("SDK projection lock");
+        let Some(window) = emissions.window.as_mut() else {
+            return false;
+        };
+        if !window.original
+            || window.rpc_possible
+            || !window.attempt.same_attempt(attempt)
+            || window.attempt.producer != Some(producer)
+            || window.receipt.is_some()
+            || window.delivery.as_ref().is_some_and(|delivery| {
+                delivery.failure != Some(EstablishmentBlockReason::NotIssued)
+            })
+        {
+            return false;
+        }
+        window.sealed = true;
+        true
+    }
+
     pub fn observe_original_invocation(&self, attempt: Arc<EstablishmentAttempt>) -> bool {
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         let first = emissions.next;
@@ -2136,6 +2161,7 @@ mod metadata_tests {
         let binding = NativeBindingState::capture(&row);
         let context: NativeEventContext =
             serde_json::from_value(serde_json::to_value([0_u8; 32]).unwrap()).unwrap();
+        let producer = uuid::Uuid::new_v4();
         let attempt = Arc::new(EstablishmentAttempt {
             id: uuid::Uuid::new_v4().to_string().parse().unwrap(),
             profile: "default".into(),
@@ -2148,7 +2174,7 @@ mod metadata_tests {
             destination: binding,
             target: EstablishmentTarget::New,
             origin: EstablishmentOrigin::Fresh,
-            producer: None,
+            producer: Some(producer),
             switch_source: None,
         });
 
@@ -2159,10 +2185,13 @@ mod metadata_tests {
         let possibly_issued = ProjectionState::new(Some(Arc::clone(&attempt)));
         assert!(possibly_issued.rpc_may_be_issued(attempt.id));
         assert!(!possibly_issued.seal_unissued_proxy_failure());
+        assert!(!possibly_issued.seal_unissued_agent_switch(&attempt, producer));
 
         let verified = ProjectionState::new(Some(Arc::clone(&attempt)));
         verified.observe_verified_proxy();
         assert!(!verified.seal_unissued_proxy_failure());
+        assert!(!verified.seal_unissued_agent_switch(&attempt, uuid::Uuid::nil()));
+        assert!(verified.seal_unissued_agent_switch(&attempt, producer));
 
         assert!(!ProjectionState::read_only(Some(attempt)).seal_unissued_proxy_failure());
     }
