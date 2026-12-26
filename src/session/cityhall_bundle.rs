@@ -337,19 +337,6 @@ pub async fn apply_plugins(
     report: &mut ApplyReport,
     log: &crate::plugin::install::OperationLog,
 ) {
-    // Repositories that appear more than once in this bundle: a second plugin from the same
-    // repository may be a distinct plugin id installed from a different pin, so do not treat it
-    // as a changed pin of the first before its manifest id is known. Decide this from the whole
-    // bundle up front so the result does not depend on bundle order.
-    let mut repo_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    for plugin in wanted {
-        if let Some(key) = repo_key_of(plugin.source.trim()) {
-            *repo_counts.entry(key).or_insert(0) += 1;
-        }
-    }
-    // Repositories handled earlier in this run.
-    let mut seen_repos: std::collections::HashSet<String> = std::collections::HashSet::new();
     for plugin in wanted {
         let source = plugin.source.trim();
         if source.is_empty() {
@@ -364,45 +351,20 @@ pub async fn apply_plugins(
             ));
             continue;
         }
-        let repo_key = repo_key_of(source);
-        let is_changed_pin = match installed_plugin(source) {
+        // Keep the exact-source fast path: a loader-eligible installation with matching
+        // provenance is preserved without a fetch. Any other repository match (a different
+        // pin, or several ids sharing the repository) is not enough to report a collision,
+        // because the repository alone does not identify the candidate; fetch it to learn its
+        // manifest id first. The installer then reports a collision only when that id is
+        // already installed.
+        let skip_fetch = match installed_plugin(source) {
             InstalledPlugin::Same(source) => {
                 report.preserved.push(source);
-                if let Some(key) = &repo_key {
-                    seen_repos.insert(key.clone());
-                }
-                continue;
+                true
             }
-            InstalledPlugin::DifferentPin { id, installed } => {
-                // A bundle may carry two plugins from one repository at different pins, possibly
-                // in either order, or a repository already handled earlier in this run may be a
-                // distinct id; fetch to learn its id instead of refusing before it is known.
-                if repo_key.as_ref().is_some_and(|key| {
-                    seen_repos.contains(key) || repo_counts.get(key).copied().unwrap_or(0) > 1
-                }) {
-                    false
-                } else {
-                    report
-                        .failures
-                        .push(changed_pin_failure_one(source, &id, &installed, approval));
-                    true
-                }
-            }
-            InstalledPlugin::DifferentPins { ids } => {
-                if repo_key.as_ref().is_some_and(|key| {
-                    seen_repos.contains(key) || repo_counts.get(key).copied().unwrap_or(0) > 1
-                }) {
-                    false
-                } else {
-                    report
-                        .failures
-                        .push(changed_pin_failure_many(source, ids, approval));
-                    true
-                }
-            }
-            InstalledPlugin::None => false,
+            _ => false,
         };
-        if is_changed_pin {
+        if skip_fetch {
             continue;
         }
         if let Some(refusal) = plugin_source_refusal(source) {
@@ -434,9 +396,6 @@ pub async fn apply_plugins(
         .await
         {
             Ok(install) => {
-                if let Some(key) = &repo_key {
-                    seen_repos.insert(key.clone());
-                }
                 report.plugins_installed.push(install.id);
             }
             Err(e)
@@ -460,9 +419,6 @@ pub async fn apply_plugins(
                         report.failures.push(changed_pin_failure_one(
                             source, &id, &installed, approval,
                         ));
-                    }
-                    InstalledPlugin::DifferentPins { .. } => {
-                        // Recovery uses a single colliding id, so this variant cannot occur here.
                     }
                     InstalledPlugin::None => report.failures.push(format!(
                         "plugins: {source}: {e:#}; the installed plugin is not an eligible match for this source"
@@ -534,19 +490,6 @@ fn same_source(a: &str, b: &str) -> bool {
     }
 }
 
-/// Normalized `owner/repo` key for tracking repositories handled in one apply run.
-fn repo_key_of(source: &str) -> Option<String> {
-    let parsed = crate::plugin::source::PluginSource::parse(source).ok()?;
-    match parsed {
-        crate::plugin::source::PluginSource::Github { owner, repo, .. } => Some(format!(
-            "{}/{}",
-            owner.to_ascii_lowercase(),
-            repo.to_ascii_lowercase()
-        )),
-        _ => None,
-    }
-}
-
 /// Format the refusal for a bundle plugin installed from a different ref pin.
 fn changed_pin_failure_one(
     source: &str,
@@ -567,23 +510,6 @@ fn changed_pin_failure_one(
     }
 }
 
-/// Format the refusal when several installed ids share the repository, so no single id is safe
-/// to name in an uninstall command.
-fn changed_pin_failure_many(source: &str, ids: Vec<String>, approval: PluginApproval) -> String {
-    if let Some(refusal) = plugin_source_refusal(source) {
-        return refusal;
-    }
-    let ids = ids.join(", ");
-    match approval {
-        PluginApproval::Interactive => format!(
-            "plugins: {source}: repository is already installed as {ids} at a different ref; uninstall the conflicting plugin, then `aoe plugin install {source}` to review and approve it"
-        ),
-        PluginApproval::Publisher => format!(
-            "plugins: {source}: repository is already installed as {ids} at a different ref; uninstall the conflicting plugin and apply the bundle again"
-        ),
-    }
-}
-
 #[derive(Debug)]
 enum InstalledPlugin {
     None,
@@ -594,11 +520,6 @@ enum InstalledPlugin {
     DifferentPin {
         id: String,
         installed: String,
-    },
-    /// More than one installed id shares the repository, so no single id is safe to name in
-    /// uninstall advice.
-    DifferentPins {
-        ids: Vec<String>,
     },
 }
 
@@ -683,9 +604,9 @@ fn classify_installed(
         let (id, installed) = matches.into_iter().next().unwrap();
         return InstalledPlugin::DifferentPin { id, installed };
     }
-    InstalledPlugin::DifferentPins {
-        ids: matches.into_iter().map(|(id, _)| id).collect(),
-    }
+    // Several installed ids share the repository; the candidate id is not known pre-fetch,
+    // so do not name an uninstall target here. Fetching identifies it.
+    InstalledPlugin::None
 }
 
 /// Resolve the installed state for `source` using `colliding_id` (the id reported by
@@ -1885,19 +1806,60 @@ source = "gh:acme/widget"
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_changed_pin_reports_an_update_failure_without_fetching() {
+    async fn a_changed_pin_reports_an_update_failure_after_identifying_the_candidate() {
         let cases = [
-            (PluginApproval::Publisher, "apply the bundle again", false),
-            (
-                PluginApproval::Interactive,
-                "aoe plugin install gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                true,
-            ),
+            (PluginApproval::Publisher, false),
+            (PluginApproval::Interactive, true),
         ];
-        for (approval, expected, interactive) in cases {
+        for (approval, interactive) in cases {
             let _home = crate::session::test_support::isolate_app_dir();
-            let installed = "gh:acme/widget@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-            let wanted = "gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let base = tempfile::tempdir().unwrap();
+            let run_git = crate::git::test_support::run_git;
+            let work = base.path().join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            run_git(&work, &["init", "-q", "-b", "main"]);
+            run_git(&work, &["config", "user.email", "t@t.test"]);
+            run_git(&work, &["config", "user.name", "Test"]);
+            std::fs::write(
+                work.join("aoe-plugin.toml"),
+                "id = \"acme.widget\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
+            )
+            .unwrap();
+            run_git(&work, &["add", "."]);
+            run_git(&work, &["commit", "-q", "-m", "first"]);
+            let sha1 = run_git(&work, &["rev-parse", "HEAD"]).trim().to_string();
+            std::fs::write(
+                work.join("aoe-plugin.toml"),
+                "id = \"acme.widget\"\nname = \"Widget\"\nversion = \"1.0.1\"\napi_version = 2\n",
+            )
+            .unwrap();
+            run_git(&work, &["add", "."]);
+            run_git(&work, &["commit", "-q", "-m", "second"]);
+            let sha2 = run_git(&work, &["rev-parse", "HEAD"]).trim().to_string();
+            let bare = base.path().join("acme").join("widget.git");
+            std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+            run_git(
+                base.path(),
+                &[
+                    "clone",
+                    "-q",
+                    "--bare",
+                    work.to_str().unwrap(),
+                    bare.to_str().unwrap(),
+                ],
+            );
+            run_git(&work, &["push", "-q", bare.to_str().unwrap(), "main"]);
+
+            let clone_base = format!("file://{}", base.path().display());
+            let _env = crate::session::test_support::EnvGuard::set(&[
+                ("AOE_GITHUB_CLONE_BASE", clone_base.as_str()),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ])
+            .and_unset(&["AOE_FEATURED_INDEX_PATH"]);
+
+            let installed = format!("gh:acme/widget@{sha1}");
+            let wanted = format!("gh:acme/widget@{sha2}");
             let path = super::super::config::config_path().unwrap();
             let config = format!("[plugins.\"acme.widget\"]\nsource = \"{installed}\"\n");
             std::fs::write(&path, &config).unwrap();
@@ -1912,7 +1874,7 @@ source = "gh:acme/widget"
             let bundle = CityHallBundle {
                 schema_version: PLUGINS_SCHEMA_VERSION,
                 plugins: vec![BundlePlugin {
-                    source: wanted.into(),
+                    source: wanted.clone(),
                 }],
                 ..Default::default()
             };
@@ -1928,8 +1890,7 @@ source = "gh:acme/widget"
             assert!(report.plugins_installed.is_empty());
             assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
             assert!(
-                report.failures[0].contains("aoe plugin uninstall acme.widget")
-                    && report.failures[0].contains(expected),
+                report.failures[0].contains("aoe plugin uninstall acme.widget"),
                 "{:?}",
                 report.failures
             );
@@ -1952,6 +1913,95 @@ source = "gh:acme/widget"
                 "the installed plugin stays unchanged"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_one_entry_bundle_for_plugin_b_installs_beside_installed_plugin_a() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let base = tempfile::tempdir().unwrap();
+        let run_git = crate::git::test_support::run_git;
+        let work = base.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&work, &["init", "-q", "-b", "main"]);
+        run_git(&work, &["config", "user.email", "t@t.test"]);
+        run_git(&work, &["config", "user.name", "Test"]);
+        std::fs::write(
+            work.join("aoe-plugin.toml"),
+            "id = \"acme.one\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
+        )
+        .unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-q", "-m", "first"]);
+        let sha1 = run_git(&work, &["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(
+            work.join("aoe-plugin.toml"),
+            "id = \"acme.two\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
+        )
+        .unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-q", "-m", "second"]);
+        let sha2 = run_git(&work, &["rev-parse", "HEAD"]).trim().to_string();
+        let bare = base.path().join("acme").join("widget.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        run_git(
+            base.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                work.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        run_git(&work, &["push", "-q", bare.to_str().unwrap(), "main"]);
+
+        let clone_base = format!("file://{}", base.path().display());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("AOE_GITHUB_CLONE_BASE", clone_base.as_str()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ])
+        .and_unset(&["AOE_FEATURED_INDEX_PATH"]);
+
+        let installed_a = format!("gh:acme/widget@{sha1}");
+        fixture_plugin(
+            "acme.one",
+            &widget_manifest("acme.one"),
+            &installed_a,
+            true,
+            true,
+        );
+        let wanted_b = format!("gh:acme/widget@{sha2}");
+        let bundle = CityHallBundle {
+            schema_version: PLUGINS_SCHEMA_VERSION,
+            plugins: vec![BundlePlugin {
+                source: wanted_b.clone(),
+            }],
+            ..Default::default()
+        };
+        let mut report = apply_base(&bundle).unwrap();
+        apply_plugins(
+            &bundle.plugins,
+            PluginApproval::Publisher,
+            &mut report,
+            &crate::plugin::install::OperationLog::Inherit,
+        )
+        .await;
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert!(
+            report.plugins_installed.contains(&"acme.two".to_string()),
+            "{:?}",
+            report.plugins_installed
+        );
+        assert!(
+            !report
+                .failures
+                .iter()
+                .any(|f| f.contains("aoe plugin uninstall acme.one")),
+            "{:?}",
+            report.failures
+        );
     }
 
     #[test]
