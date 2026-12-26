@@ -406,3 +406,39 @@ test("Escape closes Help in front of a group menu first", async ({ page }) => {
   await page.keyboard.press("Escape");
   await expect(groupMenu).toBeHidden();
 });
+
+test("a held Escape closes the command palette and leaves the group menu", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette.getByRole("combobox")).toBeFocused();
+
+  await page.keyboard.down("Escape");
+  await expect(palette).toBeHidden();
+  // A second keydown without a keyup is a repeat.
+  await page.keyboard.down("Escape");
+  await page.keyboard.up("Escape");
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("Escape closes a group menu before clearing the focused sidebar filter", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await page.getByTestId("sidebar-view-toggle").click();
+  await page.getByTestId("sidebar-filter-toggle").click();
+  const filter = page.getByTestId("sidebar-filter-input");
+  await filter.fill("repo");
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+  await filter.focus();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+  await expect(filter).toHaveValue("repo");
+});

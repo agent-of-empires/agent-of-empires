@@ -81,6 +81,8 @@ test("Escape closes the keyboard switcher in front of a group menu first", async
   await page.keyboard.press("ControlOrMeta+Shift+Backquote");
   const switcher = page.getByTestId("terminal-switcher-menu");
   await expect(switcher).toBeVisible();
+  // Focus can leave the switcher while it stays open; it is still in front.
+  await switcher.locator(":focus").blur();
 
   await page.keyboard.press("Escape");
   await expect(switcher).toBeHidden();

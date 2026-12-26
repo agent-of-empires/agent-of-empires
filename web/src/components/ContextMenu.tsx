@@ -87,12 +87,17 @@ export function ContextMenu({
     const closeOnEscape = (e: globalThis.KeyboardEvent) => {
       if (e.key !== "Escape") return;
       // A surface in front of the menu takes Escape first: a dialog, even one that left focus behind (Help),
-      // or the popover holding focus (the terminal switcher).
+      // an open dropdown, even after focus tabbed out of it (the terminal switcher), or the popover holding
+      // focus. A text field behind the menu, such as the sidebar filter, waits its turn.
       const popover = e.target instanceof Element ? e.target.closest('[data-owns-escape="open"]') : null;
-      if (popover && popover !== menuRef.current) return;
+      if (popover && popover !== menuRef.current && !popover.matches("input")) return;
+      const dropdowns = [...document.querySelectorAll('[role="menu"][data-owns-escape="open"]')];
+      if (dropdowns.some((d) => d !== menuRef.current)) return;
       if ([...document.querySelectorAll('[aria-modal="true"]')].some((d) => !dialogsBehind.has(d))) return;
       e.preventDefault();
       e.stopPropagation();
+      // A held key closes one surface only: each needs its own press.
+      if (e.repeat) return;
       // Some callers focus their opener on close; focus already outside the menu stays put.
       const active = document.activeElement;
       const outside = active instanceof HTMLElement && active !== document.body && !menuRef.current?.contains(active);
