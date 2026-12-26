@@ -97,6 +97,7 @@ pub use instance::test_helpers::{frozen_test_helper, install_running_codex_sandb
 pub use instance::test_helpers::{publish_host_pi_transcript, seed_claude_transcript};
 #[cfg(any(test, debug_assertions))]
 pub use instance::ActiveExecution;
+pub(crate) use instance::CaptureContext;
 pub use instance::DestinationContainerDeferred;
 pub use instance::FirstTurnHandoff;
 pub use instance::LastError;

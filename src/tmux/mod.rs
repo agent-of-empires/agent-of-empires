@@ -3,6 +3,7 @@
 pub mod composite;
 pub mod detect;
 pub mod env;
+pub mod home_terminal;
 pub mod osc8;
 mod session;
 mod session_kind;
@@ -343,6 +344,7 @@ struct Prefixes {
     container_terminal: &'static str,
     tool: &'static str,
     page: &'static str,
+    home_terminal: &'static str,
 }
 
 const fn prefixes(kind: BuildKind) -> Prefixes {
@@ -353,6 +355,7 @@ const fn prefixes(kind: BuildKind) -> Prefixes {
             container_terminal: "aoe_cterm_",
             tool: "aoe_tool_",
             page: "aoe_pluginpage_",
+            home_terminal: "aoe_hometerm_",
         },
         BuildKind::Debug => Prefixes {
             session: "aoe_dev_",
@@ -360,6 +363,7 @@ const fn prefixes(kind: BuildKind) -> Prefixes {
             container_terminal: "aoe_dev_cterm_",
             tool: "aoe_dev_tool_",
             page: "aoe_dev_pluginpage_",
+            home_terminal: "aoe_dev_hometerm_",
         },
     }
 }
@@ -370,6 +374,7 @@ pub const TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).terminal;
 pub const CONTAINER_TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).container_terminal;
 pub const TOOL_PREFIX: &str = prefixes(BUILD_KIND).tool;
 pub const PAGE_PREFIX: &str = prefixes(BUILD_KIND).page;
+pub const HOME_TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).home_terminal;
 
 #[derive(Debug, Clone)]
 pub enum ToolPaneOwner {

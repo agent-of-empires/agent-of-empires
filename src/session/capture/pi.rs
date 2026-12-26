@@ -368,6 +368,7 @@ mod tests {
             exported_default_store: None,
         };
         let active = crate::session::instance::ActiveExecution {
+            capture_plugin: None,
             launch_id: launch.into(),
             binding: binding.clone(),
             capture: Some(crate::session::instance::CaptureContext::Pi {

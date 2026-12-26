@@ -395,6 +395,7 @@ pub(super) fn reserved_claude_instance(root: &std::path::Path, sid: &str) -> Ins
     let mut instance = Instance::new("reserved-claude", cwd.to_str().unwrap());
     instance.tool = "claude".into();
     instance.active_execution = Some(ActiveExecution {
+        capture_plugin: None,
         launch_id: uuid::Uuid::new_v4().to_string(),
         binding: execution.clone(),
         capture: None,

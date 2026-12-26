@@ -265,6 +265,25 @@
       "notes": "The right dock keeps Diff, Files, Background, plugins, then terminals in that order. A file picked in Diff or Files opens behind an Agent | file tab strip in the main area; Agent keeps the file open, the file tab returns to it, and its close button closes it. The right dock maximizes over the main area and restores. Between 768px and 1100px it is a modal sheet that takes focus, closes on Escape or a backdrop click, returns focus to its opener, and closes when a file is picked."
     },
     {
+      "id": "terminal.home-terminal",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": [
+        "tests/home-terminal.spec.ts",
+        "src/lib/__tests__/paneLayout.test.ts",
+        "src/hooks/__tests__/useOrphanSweep.test.tsx"
+      ],
+      "components": [
+        "web/src/components/HomeTerminalPage.tsx",
+        "web/src/hooks/useHomeTerminal.ts",
+        "web/src/lib/homeShells.ts",
+        "web/src/lib/paneLayout.ts",
+        "src/tmux/home_terminal.rs",
+        "src/server/api/home_terminal.rs"
+      ],
+      "notes": "Desktop opens the home terminal in a bottom panel on a page without a Session, by the top bar button or Cmd/Ctrl+`; + asks the Daemon for the running shells and takes a free index, and closing shell 0 or one that ended never sends a DELETE. A phone opens it full screen from the header's menu. Its tabs stay out of the Sessions' docks, while a Session's terminal tab opened or closed in either place follows in the other. The refusals (not signed in, plugin and Session credentials, read-only, CityHall) are Rust tests."
+    },
+    {
       "id": "terminal.paired-shell-switcher",
       "kind": "mocked-playwright",
       "risk": "medium",
@@ -1591,6 +1610,14 @@
       "specs": ["src/components/__tests__/SpeechSetup.test.tsx"],
       "components": ["web/src/components/SpeechSetup.tsx"],
       "notes": "One question, then one field: the key is asked for only after the server refused, and a failed attempt keeps the form."
+    },
+    {
+      "id": "settings.speech.my-words",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/MyWords.test.tsx", "tests/my-words.spec.ts"],
+      "components": ["web/src/components/MyWords.tsx"],
+      "notes": "One field searches the words and what they replace, and adds what is not there. A row opens in place to edit or delete, with Undo, and a refusal keeps the form and its focus."
     },
     {
       "id": "settings.suggestions",

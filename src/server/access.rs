@@ -502,6 +502,8 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/terminal"),
     ("DELETE", "/api/sessions/{id}/terminal"),
     ("POST", "/api/sessions/{id}/container-terminal"),
+    ("POST", "/api/home-terminal"),
+    ("DELETE", "/api/home-terminal"),
     // Files pane editor.
     ("PUT", "/api/sessions/{id}/file"),
     ("POST", "/api/sessions/{id}/files"),
@@ -553,6 +555,8 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     // Speech input: CityHall would have to supply each user's connection first.
     ("PUT", "/api/speech"),
     ("DELETE", "/api/speech"),
+    ("PUT", "/api/speech/words"),
+    ("DELETE", "/api/speech/words"),
     ("POST", "/api/speech/transcriptions"),
     // Skills mutations.
     ("POST", "/api/skills"),
@@ -1904,6 +1908,9 @@ mod tests {
         ("POST", "/api/daemon/replaced-binary", Elevation::NotElevated, "{}"),
         ("POST", "/api/daemon/restart", Elevation::Elevated, "{}"),
         ("PATCH", "/api/default-profile", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/home-terminal", Elevation::NotElevated, "{}"),
+        // Starts no shell, which would outlive the test.
+        ("POST", "/api/home-terminal", Elevation::NotElevated, r#"{"only_if_running": true}"#),
         ("POST", "/api/hooks/approve", Elevation::Elevated, "{}"),
         ("DELETE", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("DELETE", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
@@ -1982,6 +1989,8 @@ mod tests {
         ("POST", "/api/sandbox/image-pull/cancel", Elevation::NotElevated, "{}"),
         ("PUT", "/api/speech", Elevation::Elevated, "{}"),
         ("DELETE", "/api/speech", Elevation::Elevated, "{}"),
+        ("PUT", "/api/speech/words", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/speech/words", Elevation::NotElevated, "{}"),
         ("POST", "/api/speech/transcriptions", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
