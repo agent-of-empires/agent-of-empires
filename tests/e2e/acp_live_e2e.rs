@@ -209,7 +209,7 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
         }
     });
     assert!(blocked.contains("Choose a recovery option before sending again."));
-    match std::fs::read_to_string(log) {
+    match std::fs::read_to_string(&log) {
         Ok(contents) => {
             assert!(!contents.contains("session/prompt prompt="), "{contents}");
             assert!(
@@ -220,6 +220,124 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => panic!("read adapter log: {error}"),
     }
+}
+
+#[test]
+#[parallel]
+fn acp_explicit_retry_after_daemon_exit_reuses_only_the_unissued_attempt() {
+    require_tmux!();
+    require_node!();
+    let (h, _, _, session_id) = asserted_claude_store_harness("unissued_restart");
+    std::fs::write(
+        h.home_path().join("agent.json"),
+        r#"{"turns":[],"holdInitialize":true}"#,
+    )
+    .unwrap();
+    let port = start_daemon(&h);
+    let app = app_dir_in(h.home_path());
+    let log = app.join("fake-acp.log");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = reqwest::Client::new();
+    runtime.block_on(async {
+        let response = client
+            .post(format!(
+                "http://127.0.0.1:{port}/api/sessions/{session_id}/acp/enable"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+    });
+    wait_until(Duration::from_secs(30), Duration::from_millis(50), || {
+        let messages = std::fs::read_to_string(&log).unwrap_or_default();
+        messages
+            .contains("initialize held")
+            .then_some(())
+            .ok_or(messages)
+    });
+
+    let rows = h.read_sessions();
+    let pending = &rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == session_id)
+        .unwrap()["acp_establishment"];
+    assert_eq!(pending["dispatch"], "unissued");
+    let attempt = pending["attempt"]["id"].clone();
+    assert!(attempt.is_string());
+    assert!(pending["attempt"]["producer"].is_string());
+
+    let daemon_pid: i32 = std::fs::read_to_string(app.join("serve.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(daemon_pid > 1);
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon_pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .is_err()
+            .then_some(())
+            .ok_or("the original Daemon still accepts connections")
+    });
+    std::fs::write(h.home_path().join("agent.json.initialize-release"), "").unwrap();
+    let port = start_daemon(&h);
+    runtime.block_on(async {
+        let base = format!("http://127.0.0.1:{port}/api/sessions/{session_id}/acp");
+        let response = client
+            .post(format!("{base}/restart"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+        let sent = client
+            .post(format!("{base}/prompt"))
+            .json(&serde_json::json!({"text": "after explicit retry"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(sent.status().is_success(), "{}", sent.text().await.unwrap());
+    });
+    let requests = wait_until(Duration::from_secs(15), Duration::from_millis(100), || {
+        let contents = std::fs::read_to_string(&log).unwrap_or_default();
+        contents
+            .contains("session/prompt prompt=")
+            .then_some(contents)
+            .ok_or_else(|| "retry never reached Native".to_owned())
+    });
+    assert_eq!(
+        requests
+            .matches("handleRequest method=session/load")
+            .count(),
+        1
+    );
+    assert!(
+        !requests.contains("handleRequest method=session/new"),
+        "{requests}"
+    );
+    assert_eq!(requests.matches("session/prompt prompt=").count(), 1);
+    let rows = h.read_sessions();
+    let applied = &rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == session_id)
+        .unwrap()["acp_establishment"];
+    assert_eq!(applied["attempt_id"], attempt);
 }
 
 fn env_value(capture: &str, key: &str) -> Option<String> {

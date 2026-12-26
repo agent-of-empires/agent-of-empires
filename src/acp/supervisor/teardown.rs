@@ -1329,7 +1329,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             delivery.resolve(EstablishmentResolution::Retiring);
             return Ok(Some(checkpoint.destination.clone()));
         }
-        if let Some(AcpEstablishment::Pending { attempt: successor }) = &row.acp_establishment {
+        if let Some(AcpEstablishment::Pending {
+            attempt: successor, ..
+        }) = &row.acp_establishment
+        {
             if successor.id != delivery.attempt.id {
                 let prior_applied = delivery
                     .receipt

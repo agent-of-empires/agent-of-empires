@@ -118,7 +118,7 @@ async fn agent_request_during_session_new_does_not_deadlock_the_runner() {
             );
             let pending = durable_control_row(&client.id);
             let attempt = match pending.acp_establishment {
-                Some(AcpEstablishment::Pending { attempt }) => attempt,
+                Some(AcpEstablishment::Pending { attempt, .. }) => attempt,
                 other => panic!("actual Native New must remain Pending: {other:?}"),
             };
             assert_eq!(attempt.target, EstablishmentTarget::New);
@@ -136,7 +136,7 @@ async fn agent_request_during_session_new_does_not_deadlock_the_runner() {
                 "original pending New must authorize its own I/O: {reply}"
             );
             assert!(matches!(durable_control_row(&client.id).acp_establishment,
-            Some(AcpEstablishment::Pending { attempt: current }) if current == attempt));
+            Some(AcpEstablishment::Pending { attempt: current, .. }) if current == attempt));
             native
                 .send(json!({"jsonrpc":"2.0","id":new_id,"result":{"sessionId":"callback-native"}}))
                 .await;
@@ -398,7 +398,7 @@ async fn resumed_client_uses_reset_committed_after_reattach() {
         assert_eq!(Some(issued.request_id), reset_id.as_i64());
         let expected = issued.receipt.attempt.clone();
         assert!(matches!(durable_control_row(&original.id).acp_establishment,
-            Some(AcpEstablishment::Pending { attempt }) if attempt.as_ref() == expected.as_ref()));
+            Some(AcpEstablishment::Pending { attempt, .. }) if attempt.as_ref() == expected.as_ref()));
         assert_eq!(expected.target, EstablishmentTarget::New);
         assert_eq!(expected.origin, EstablishmentOrigin::LiveFresh);
         assert_ne!(expected.id, old_receipt.attempt.id);
@@ -434,7 +434,7 @@ async fn resumed_client_uses_reset_committed_after_reattach() {
         assert_eq!(reply["id"], "pending-original-read");
         assert_eq!(reply["result"]["content"], "original pending IO", "rebase={rebase}: {reply}");
         assert!(matches!(durable_control_row(&client.id).acp_establishment,
-            Some(AcpEstablishment::Pending { attempt })
+            Some(AcpEstablishment::Pending { attempt, .. })
                 if attempt.same_source(&expected) && attempt.destination == expected.destination));
         native.send(json!({"jsonrpc":"2.0","method":"session/update","params":{
             "sessionId":"reset-new","update":{"sessionUpdate":"agent_message_chunk",

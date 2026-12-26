@@ -162,7 +162,7 @@ fn native_registration_guard(
         .find(|row| row.id == args.session_id)
         .ok_or(crate::session::SessionGone)?;
     row.ensure_startable()?;
-    let Some(crate::acp::establishment::AcpEstablishment::Pending { attempt }) =
+    let Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. }) =
         &row.acp_establishment
     else {
         anyhow::bail!(crate::acp::establishment::EstablishmentRefusal::Unresolved);

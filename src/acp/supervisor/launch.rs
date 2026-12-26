@@ -3287,7 +3287,7 @@ async fn capture_durable_launch(
         };
         let establishment = if capture_store {
             match row.acp_establishment.as_ref() {
-                Some(crate::acp::establishment::AcpEstablishment::Pending { attempt })
+                Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. })
                     if attempt.producer.is_some() =>
                 {
                     Some(std::sync::Arc::new(attempt.as_ref().clone()))
@@ -3460,7 +3460,9 @@ async fn prepare_establishment(
                 None => row.arm_acp_establishment(store.storage(), None)?,
             };
             let attempt = match producer {
-                Some(producer) => row.bind_acp_producer(store.storage(), &attempt, producer)?,
+                Some(producer) => {
+                    row.bind_acp_launch_producer(store.storage(), &attempt, producer)?
+                }
                 None => attempt,
             };
             let scope = crate::acp::state::NativeObservationScope::capture(row, store.storage())?;
@@ -3604,7 +3606,7 @@ pub async fn with_durable_launch<T: Send + 'static>(
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
                 use crate::acp::establishment::{AcpEstablishment, EstablishmentRefusal};
                 match (&row.acp_establishment, &admission.establishment) {
-                    (Some(AcpEstablishment::Pending { attempt }), Some(expected))
+                    (Some(AcpEstablishment::Pending { attempt, .. }), Some(expected))
                         if attempt.as_ref() == expected.as_ref() => {}
                     (Some(AcpEstablishment::Applied { attempt_id }), Some(expected))
                         if *attempt_id == expected.id => {}

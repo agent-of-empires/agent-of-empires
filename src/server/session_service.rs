@@ -1625,7 +1625,7 @@ impl SessionService {
                         .ok_or(crate::acp::establishment::EstablishmentRefusal::Unresolved)?;
                     anyhow::ensure!(
                         matches!(&row.acp_establishment,
-                            Some(crate::acp::establishment::AcpEstablishment::Pending { attempt })
+                            Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. })
                                 if attempt.same_source(original)),
                         crate::acp::establishment::EstablishmentRefusal::Superseded
                     );
@@ -1943,7 +1943,7 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                 initial_candidate = resume_reservation.is_none()
                     && matches!(
                         &inst.acp_establishment,
-                        Some(crate::acp::establishment::AcpEstablishment::Pending { attempt })
+                        Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. })
                             if matches!(attempt.origin,
                                 crate::acp::establishment::EstablishmentOrigin::Creation {
                                     stage: crate::acp::establishment::CreationStage::Admitted
@@ -1952,7 +1952,7 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                 if !initial_candidate
                     && !original.is_some_and(|original| {
                         matches!(&inst.acp_establishment,
-                        Some(crate::acp::establishment::AcpEstablishment::Pending { attempt })
+                        Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. })
                             if attempt.same_source(original))
                     })
                 {

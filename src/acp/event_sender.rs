@@ -1470,7 +1470,7 @@ impl ProjectionState {
                 && delivery.attempt.generation == row.lifecycle_generation
                 && row.matches_restored_acp_establishment(&delivery.attempt);
             let pending_matches = matches!(&row.acp_establishment,
-                Some(AcpEstablishment::Pending { attempt })
+                Some(AcpEstablishment::Pending { attempt, .. })
                     if attempt.same_source(&delivery.attempt)
                         && attempt.context == destination.context
                         && attempt.generation == row.lifecycle_generation
@@ -1543,7 +1543,7 @@ impl ProjectionState {
                 EstablishmentResolution::Blocked
             } else {
                 let current = match &row.acp_establishment {
-                    Some(AcpEstablishment::Pending { attempt })
+                    Some(AcpEstablishment::Pending { attempt, .. })
                         if attempt.same_source(&delivery.attempt) =>
                     {
                         attempt.as_ref().clone()

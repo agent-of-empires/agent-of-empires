@@ -1192,7 +1192,9 @@ impl PurgeOwner {
             .context("Permanent purge journal has no exact removal request")?;
         let row = &request.instance;
         let source_matches = match &row.acp_establishment {
-            Some(AcpEstablishment::Pending { attempt: recorded })
+            Some(AcpEstablishment::Pending {
+                attempt: recorded, ..
+            })
             | Some(AcpEstablishment::Blocked {
                 attempt: recorded, ..
             }) => attempt.same_source(recorded) && attempt.destination == recorded.destination,

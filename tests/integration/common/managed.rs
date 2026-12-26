@@ -1844,7 +1844,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             .find(|row| row.id == original.id)
             .expect("actual pending native row");
         assert!(matches!(&row.acp_establishment,
-        Some(AcpEstablishment::Pending { attempt })
+        Some(AcpEstablishment::Pending { attempt, .. })
             if attempt.same_source(expected) && attempt.destination == expected.destination
                 && attempt.matches_pending(&row, &storage).unwrap()));
         assert_eq!(expected.session_id, row.id);
@@ -2108,6 +2108,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             &self.state,
             stopped,
             Some(crate::acp::supervisor::ResumeKind::Spawn),
+            None,
         )
         .await;
         let (row, reservation) = match resumed {

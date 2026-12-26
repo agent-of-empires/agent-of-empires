@@ -155,11 +155,20 @@ pub enum EstablishmentBlockReason {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstablishmentDispatch {
+    Unissued,
+    MayHaveIssued,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AcpEstablishment {
     Pending {
         attempt: Box<EstablishmentAttempt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch: Option<EstablishmentDispatch>,
     },
     Blocked {
         attempt: Box<EstablishmentAttempt>,
@@ -171,9 +180,16 @@ pub enum AcpEstablishment {
 }
 
 impl AcpEstablishment {
+    fn unissued(attempt: Box<EstablishmentAttempt>) -> Self {
+        Self::Pending {
+            attempt,
+            dispatch: Some(EstablishmentDispatch::Unissued),
+        }
+    }
+
     pub fn key(&self) -> AuthorityKey {
         match self {
-            Self::Pending { attempt } => AuthorityKey {
+            Self::Pending { attempt, .. } => AuthorityKey {
                 id: attempt.id,
                 phase: AuthorityPhase::Pending,
             },
@@ -194,7 +210,7 @@ impl AcpEstablishment {
 
     pub fn attempt(&self) -> Option<&EstablishmentAttempt> {
         match self {
-            Self::Pending { attempt } | Self::Blocked { attempt, .. } => Some(attempt),
+            Self::Pending { attempt, .. } | Self::Blocked { attempt, .. } => Some(attempt),
             Self::Applied { .. } => None,
         }
     }
@@ -2374,6 +2390,17 @@ impl EstablishmentAttempt {
             Some(storage.bound_profile_identity()?),
         )
     }
+    /// Caller holds native lifecycle exclusion before making the establishment RPC possible.
+    pub(crate) fn persist_dispatch(&self, storage: &Storage) -> anyhow::Result<()> {
+        storage.update_complete(|rows, _| {
+            let row = rows
+                .iter_mut()
+                .find(|row| row.id == self.session_id)
+                .ok_or(crate::session::SessionGone)?;
+            row.claim_acp_dispatch(storage, self)
+        })
+    }
+
     pub fn applied_fence(
         &self,
         postimage: &EstablishmentPostimage,
@@ -2410,7 +2437,7 @@ impl EstablishmentAttempt {
         storage: &Storage,
     ) -> anyhow::Result<bool> {
         Ok(
-            matches!(&row.acp_establishment, Some(AcpEstablishment::Pending { attempt })
+            matches!(&row.acp_establishment, Some(AcpEstablishment::Pending { attempt, .. })
             if self.same_source(attempt) && self.destination == attempt.destination)
                 && self.matches_physical_source(row, storage)?
                 && self.destination.matches(row),
@@ -2419,7 +2446,7 @@ impl EstablishmentAttempt {
 
     pub fn matches_pending(&self, row: &Instance, storage: &Storage) -> anyhow::Result<bool> {
         Ok(
-            matches!(&row.acp_establishment, Some(AcpEstablishment::Pending { attempt })
+            matches!(&row.acp_establishment, Some(AcpEstablishment::Pending { attempt, .. })
                 if attempt.as_ref() == self)
                 && self.profile == storage.profile()
                 && self.session_id == row.id
@@ -2447,7 +2474,7 @@ pub fn insert_created_instance(
     );
     if row.is_structured() {
         row.arm_establishment(storage, true, None)?;
-        let Some(AcpEstablishment::Pending { attempt }) = row.acp_establishment.as_mut() else {
+        let Some(AcpEstablishment::Pending { attempt, .. }) = row.acp_establishment.as_mut() else {
             unreachable!("absent-row creation was armed");
         };
         attempt.origin = EstablishmentOrigin::Creation {
@@ -2465,7 +2492,7 @@ impl Instance {
         }
         if self.launch_is_finalized()
             && matches!(&self.acp_establishment,
-                Some(AcpEstablishment::Pending { attempt })
+                Some(AcpEstablishment::Pending { attempt, .. })
                     if attempt.awaits_creation_admission())
         {
             return Ok(());
@@ -2483,8 +2510,12 @@ impl Instance {
     /// An explicit launch may resume this unbound choice; prompt delivery may not.
     pub fn prepared_acp_retry(&self) -> Option<&EstablishmentAttempt> {
         match &self.acp_establishment {
-            Some(AcpEstablishment::Pending { attempt })
-                if self.launch_is_finalized() && attempt.awaits_explicit_retry() =>
+            Some(AcpEstablishment::Pending { attempt, dispatch })
+                if self.launch_is_finalized()
+                    && (attempt.awaits_explicit_retry()
+                        || (*dispatch == Some(EstablishmentDispatch::Unissued)
+                            && attempt.producer.is_some()
+                            && attempt.can_retry_unissued())) =>
             {
                 Some(attempt)
             }
@@ -2530,24 +2561,34 @@ impl Instance {
         storage: &Storage,
         recovery: Option<&EstablishmentRecovery>,
     ) -> anyhow::Result<EstablishmentAttempt> {
+        if recovery.is_none() {
+            if let Some(attempt) = self
+                .prepared_acp_retry()
+                .filter(|attempt| attempt.producer.is_none())
+            {
+                anyhow::ensure!(
+                    attempt.matches_pending(self, storage)?,
+                    EstablishmentRefusal::Superseded
+                );
+                return Ok(attempt.clone());
+            }
+        }
         match self.acp_establishment.as_ref() {
-            Some(AcpEstablishment::Pending { attempt })
-                if recovery.is_none()
-                    && (attempt.awaits_creation_admission() || attempt.awaits_explicit_retry()) =>
+            Some(AcpEstablishment::Pending { attempt, .. })
+                if recovery.is_none() && attempt.awaits_creation_admission() =>
             {
                 anyhow::ensure!(
                     self.launch_is_finalized() && attempt.matches_pending(self, storage)?,
                     EstablishmentRefusal::Superseded
                 );
-                let Some(AcpEstablishment::Pending { attempt }) = self.acp_establishment.as_mut()
+                let Some(AcpEstablishment::Pending { attempt, .. }) =
+                    self.acp_establishment.as_mut()
                 else {
                     unreachable!("checked pending launch");
                 };
-                if matches!(attempt.origin, EstablishmentOrigin::Creation { .. }) {
-                    attempt.origin = EstablishmentOrigin::Creation {
-                        stage: CreationStage::Admitted,
-                    };
-                }
+                attempt.origin = EstablishmentOrigin::Creation {
+                    stage: CreationStage::Admitted,
+                };
                 Ok(attempt.as_ref().clone())
             }
             _ => self.arm_establishment(storage, false, recovery),
@@ -2674,9 +2715,7 @@ impl Instance {
             producer: None,
             switch_source: None,
         };
-        self.acp_establishment = Some(AcpEstablishment::Pending {
-            attempt: Box::new(attempt.clone()),
-        });
+        self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
         Ok(attempt)
     }
     pub fn arm_acp_agent_switch(
@@ -2714,9 +2753,7 @@ impl Instance {
         };
         let mut attempt = self.arm_acp_establishment(storage, Some(&recovery))?;
         attempt.switch_source = switch_source;
-        self.acp_establishment = Some(AcpEstablishment::Pending {
-            attempt: Box::new(attempt.clone()),
-        });
+        self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
         Ok(attempt)
     }
 
@@ -2726,7 +2763,8 @@ impl Instance {
         proposed: &EstablishmentAttempt,
         producer: Option<Uuid>,
     ) -> anyhow::Result<()> {
-        let Some(AcpEstablishment::Pending { attempt }) = self.acp_establishment.as_ref() else {
+        let Some(AcpEstablishment::Pending { attempt, .. }) = self.acp_establishment.as_ref()
+        else {
             return Ok(());
         };
         if !attempt.same_attempt(proposed)
@@ -2748,6 +2786,10 @@ impl Instance {
         expected: &EstablishmentAttempt,
     ) -> anyhow::Result<()> {
         let unissued = match self.acp_establishment.as_ref() {
+            Some(AcpEstablishment::Pending {
+                dispatch: Some(EstablishmentDispatch::MayHaveIssued),
+                ..
+            }) => false,
             Some(AcpEstablishment::Blocked {
                 attempt,
                 reason: EstablishmentBlockReason::NotIssued,
@@ -2768,7 +2810,7 @@ impl Instance {
         if expected.origin != EstablishmentOrigin::Selection {
             let mut attempt = match self.acp_establishment.take() {
                 Some(
-                    AcpEstablishment::Pending { attempt }
+                    AcpEstablishment::Pending { attempt, .. }
                     | AcpEstablishment::Blocked { attempt, .. },
                 ) => attempt,
                 _ => unreachable!("matched unissued establishment"),
@@ -2783,7 +2825,7 @@ impl Instance {
                 id: attempt.id,
                 phase: AuthorityPhase::Pending,
             });
-            self.acp_establishment = Some(AcpEstablishment::Pending { attempt });
+            self.acp_establishment = Some(AcpEstablishment::unissued(attempt));
             return Ok(());
         }
         let previous = expected.preimage.authority;
@@ -2836,9 +2878,7 @@ impl Instance {
             EstablishmentRefusal::Superseded
         );
         self.clear_acp_selection_for_fresh();
-        self.acp_establishment = Some(AcpEstablishment::Pending {
-            attempt: Box::new(proposed.clone()),
-        });
+        self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(proposed.clone())));
         anyhow::ensure!(
             proposed.matches_pending(self, storage)?,
             EstablishmentRefusal::Superseded
@@ -2868,9 +2908,7 @@ impl Instance {
         };
         let mut attempt = expected.clone();
         attempt.origin = EstablishmentOrigin::Creation { stage };
-        self.acp_establishment = Some(AcpEstablishment::Pending {
-            attempt: Box::new(attempt.clone()),
-        });
+        self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
         Ok(attempt)
     }
     /// A qualified terminal fallback discards the unused ACP creation permission
@@ -2911,7 +2949,8 @@ impl Instance {
         let context = NativeEventContext::capture(self, storage)?;
         match self.acp_establishment.as_mut() {
             Some(
-                AcpEstablishment::Pending { attempt } | AcpEstablishment::Blocked { attempt, .. },
+                AcpEstablishment::Pending { attempt, .. }
+                | AcpEstablishment::Blocked { attempt, .. },
             ) => {
                 attempt.context = context;
                 attempt.generation = self.lifecycle_generation;
@@ -3015,13 +3054,64 @@ impl Instance {
             EstablishmentRefusal::Superseded
         );
         anyhow::ensure!(expected.allows_effects(), EstablishmentRefusal::Unresolved);
-        let Some(AcpEstablishment::Pending { attempt }) = &mut self.acp_establishment else {
+        let Some(AcpEstablishment::Pending { attempt, .. }) = &mut self.acp_establishment else {
             unreachable!("checked Pending");
         };
         anyhow::ensure!(
             attempt.producer.is_none_or(|original| original == producer),
             EstablishmentRefusal::Superseded
         );
+        attempt.producer = Some(producer);
+        Ok(attempt.as_ref().clone())
+    }
+
+    fn claim_acp_dispatch(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            expected.producer.is_some() && expected.matches_pending(self, storage)?,
+            EstablishmentRefusal::Superseded
+        );
+        let Some(AcpEstablishment::Pending { dispatch, .. }) = self.acp_establishment.as_mut()
+        else {
+            unreachable!("checked pending effect");
+        };
+        anyhow::ensure!(
+            *dispatch != Some(EstablishmentDispatch::MayHaveIssued),
+            EstablishmentRefusal::Unconfirmed
+        );
+        *dispatch = Some(EstablishmentDispatch::MayHaveIssued);
+        Ok(())
+    }
+
+    /// The new launch owns its reservation. An old producer can no longer issue once this CAS wins.
+    pub(super) fn bind_acp_launch_producer(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+        producer: Uuid,
+    ) -> anyhow::Result<EstablishmentAttempt> {
+        if expected.producer.is_none_or(|bound| bound == producer) {
+            return self.bind_acp_producer(storage, expected, producer);
+        }
+        anyhow::ensure!(
+            expected.can_retry_unissued()
+                && expected.matches_pending(self, storage)?
+                && matches!(
+                    self.acp_establishment,
+                    Some(AcpEstablishment::Pending {
+                        dispatch: Some(EstablishmentDispatch::Unissued),
+                        ..
+                    })
+                ),
+            EstablishmentRefusal::Unconfirmed
+        );
+        let Some(AcpEstablishment::Pending { attempt, .. }) = self.acp_establishment.as_mut()
+        else {
+            unreachable!("checked unissued effect");
+        };
         attempt.producer = Some(producer);
         Ok(attempt.as_ref().clone())
     }
@@ -3056,7 +3146,7 @@ impl Instance {
             return Ok(postimage);
         }
         let pending = match &self.acp_establishment {
-            Some(AcpEstablishment::Pending { attempt }) => attempt,
+            Some(AcpEstablishment::Pending { attempt, .. }) => attempt,
             _ => anyhow::bail!(EstablishmentRefusal::Superseded),
         };
         anyhow::ensure!(
@@ -3382,6 +3472,71 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn only_a_durable_unissued_attempt_can_move_to_a_replacement_producer() {
+        use super::*;
+        use crate::session::{Status, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("durable-launch", home.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.view = View::Structured;
+        row.status = Status::Idle;
+        row.acp_session_id = Some("retained".into());
+        let initial = row.arm_acp_establishment(&storage, None).unwrap();
+        let original = row
+            .bind_acp_producer(&storage, &initial, Uuid::new_v4())
+            .unwrap();
+        let replacement = Uuid::new_v4();
+        storage
+            .update_complete(|rows, _| {
+                rows.push(row);
+                Ok(())
+            })
+            .unwrap();
+        let read = || {
+            Storage::open_reference("default")
+                .unwrap()
+                .load_instances_complete()
+                .unwrap()
+                .remove(0)
+        };
+
+        let mut legacy = read();
+        let Some(AcpEstablishment::Pending { dispatch, .. }) = &mut legacy.acp_establishment else {
+            unreachable!("saved Pending attempt");
+        };
+        *dispatch = None;
+        let mut legacy: Instance =
+            serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(legacy.prepared_acp_retry().is_none());
+        assert!(legacy
+            .bind_acp_launch_producer(&storage, &original, replacement)
+            .is_err());
+
+        let _lifecycle = storage
+            .acquire_instance_lifecycle_lock(&original.session_id)
+            .unwrap();
+        let current = storage
+            .update_complete(|rows, _| {
+                assert_eq!(rows[0].prepared_acp_retry(), Some(&original));
+                rows[0].bind_acp_launch_producer(&storage, &original, replacement)
+            })
+            .unwrap();
+        assert_eq!(current.id, original.id);
+        assert_eq!(current.target, original.target);
+        assert!(original.persist_dispatch(&storage).is_err());
+        current.persist_dispatch(&storage).unwrap();
+        assert!(current.persist_dispatch(&storage).is_err());
+        let mut reopened = read();
+        assert!(reopened.prepared_acp_retry().is_none());
+        assert!(reopened
+            .bind_acp_launch_producer(&storage, &current, Uuid::new_v4())
+            .is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn deferred_creation_admits_its_first_original_once_without_replacing_consent() {
         use super::{
             insert_created_instance, AcpEstablishment, CreationStage, EstablishmentBlockReason,
@@ -3396,7 +3551,7 @@ mod tests {
         let mut rows = Vec::new();
         row.status = Status::Idle;
         insert_created_instance(&mut rows, &mut row, &storage).unwrap();
-        let Some(AcpEstablishment::Pending { attempt }) = row.acp_establishment.as_mut() else {
+        let Some(AcpEstablishment::Pending { attempt, .. }) = row.acp_establishment.as_mut() else {
             unreachable!("absent-row creation owns its initial permission");
         };
         attempt.origin = EstablishmentOrigin::Creation {
@@ -3432,7 +3587,7 @@ mod tests {
                     candidate.resume_intent = ResumeIntent::Use("another-conversation".into());
                 }
                 "preparing" | "already-admitted" => {
-                    let Some(AcpEstablishment::Pending { attempt }) =
+                    let Some(AcpEstablishment::Pending { attempt, .. }) =
                         candidate.acp_establishment.as_mut()
                     else {
                         unreachable!();

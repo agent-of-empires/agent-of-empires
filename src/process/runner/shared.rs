@@ -113,8 +113,10 @@ impl NativeWriteAuthority {
         match &self.scope {
             NativeWriteScope::Pending(attempt) => {
                 matches!(&row.acp_establishment,
-                    Some(crate::acp::establishment::AcpEstablishment::Pending { attempt: current })
-                        if current.as_ref() == attempt.as_ref())
+                    Some(crate::acp::establishment::AcpEstablishment::Pending {
+                        attempt: current,
+                        dispatch: Some(crate::acp::establishment::EstablishmentDispatch::MayHaveIssued),
+                    }) if current.as_ref() == attempt.as_ref())
                     && attempt.allows_effects()
                     && attempt.destination.matches(row)
             }
@@ -2962,8 +2964,7 @@ impl RunnerShared {
             let shared = Arc::clone(self);
             let original = Arc::clone(&attempt);
             let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                // Native I/O and registry reads precede all small runner locks.
-                // Keep both exclusions until the cache swap has linearized.
+                // Keep native and registry exclusion through the durable claim and cache swap.
                 let fence = original.effect_fence()?;
                 let storage = crate::session::Storage::open_reference(&original.profile)?;
                 let _native = fence.lock_observation_matching(|row| {
@@ -3081,6 +3082,7 @@ impl RunnerShared {
                     }
                     _ => anyhow::bail!("native establishment cache changed"),
                 }
+                original.persist_dispatch(&storage)?;
                 let scope = crate::acp::establishment::NativeRequestScope::Original {
                     attempt: Arc::clone(&original),
                     owner,

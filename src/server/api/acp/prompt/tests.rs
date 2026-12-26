@@ -398,7 +398,7 @@ async fn initial_host_admission_waits_without_retargeting() {
                         .update(|rows, _| {
                             let row = rows.iter_mut().find(|row| row.id == *id).unwrap();
                             let original = row.acp_establishment.clone();
-                            let Some(AcpEstablishment::Pending { attempt }) =
+                            let Some(AcpEstablishment::Pending { attempt, .. }) =
                                 &mut row.acp_establishment
                             else {
                                 panic!("original session/new remains in flight");

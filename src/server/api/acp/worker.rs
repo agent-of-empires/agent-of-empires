@@ -320,7 +320,7 @@ async fn spawn_acp_inner(
     };
     let origin = retry_origin(&instance);
     let (instance, resume_reservation) = match Box::pin(
-        crate::server::api::sessions::resume_structured_stop(&state, instance, retry.clone()),
+        crate::server::api::sessions::resume_structured_stop(&state, instance, None, retry.clone()),
     )
     .await
     {
@@ -1306,7 +1306,10 @@ async fn retire_restart_worker(
                 .iter_mut()
                 .find(|row| row.id == prepare_id)
                 .ok_or(crate::session::SessionGone)?;
-            attempt = Some(row.arm_acp_establishment(native.storage(), recovery.as_ref())?);
+            attempt = Some(match (&recovery, row.prepared_acp_retry()) {
+                (None, Some(prepared)) => prepared.clone(),
+                _ => row.arm_acp_establishment(native.storage(), recovery.as_ref())?,
+            });
             Ok(())
         })?;
         let attempt = attempt
@@ -3013,7 +3016,7 @@ mod tests {
             assert_reconstructed_stop_does_not_resume(stopped.clone()).await;
 
             let (resumed, reservation) =
-                crate::server::api::sessions::resume_structured_stop(&state, stopped, None)
+                crate::server::api::sessions::resume_structured_stop(&state, stopped, None, None)
                     .await
                     .unwrap_or_else(|response| panic!("resume failed: {}", response.status()));
             assert_eq!(resumed.status, Status::Idle);
@@ -3494,9 +3497,10 @@ mod tests {
             .unwrap()
             .remove(0);
         assert!(newer.lifecycle_generation > observed.lifecycle_generation);
-        let response = crate::server::api::sessions::resume_structured_stop(&state, observed, None)
-            .await
-            .expect_err("stale explicit resume must retain newer stop");
+        let response =
+            crate::server::api::sessions::resume_structured_stop(&state, observed, None, None)
+                .await
+                .expect_err("stale explicit resume must retain newer stop");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let retained = Storage::open_unwatched("default")
             .unwrap()
@@ -3510,9 +3514,10 @@ mod tests {
             .unwrap()
             .join(format!("{}.stop", row.id));
         std::fs::write(&stop_path, b"undecodable stop intent").unwrap();
-        let response = crate::server::api::sessions::resume_structured_stop(&state, newer, None)
-            .await
-            .expect_err("undecodable intent cannot authorize resume");
+        let response =
+            crate::server::api::sessions::resume_structured_stop(&state, newer, None, None)
+                .await
+                .expect_err("undecodable intent cannot authorize resume");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             std::fs::read(stop_path).unwrap(),
@@ -5279,7 +5284,7 @@ mod tests {
                 assert_eq!(retained.acp_effort, None);
                 assert_eq!(retained.acp_session_id, None);
                 assert!(
-                    matches!(&retained.acp_establishment, Some(AcpEstablishment::Pending { attempt: recorded })
+                    matches!(&retained.acp_establishment, Some(AcpEstablishment::Pending { attempt: recorded, .. })
                     if recorded.as_ref() == attempt.as_ref())
                 );
                 assert!(

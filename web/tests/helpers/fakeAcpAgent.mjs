@@ -451,6 +451,12 @@ async function handleRequest(msg) {
 
   switch (method) {
     case "initialize": {
+      if (script.holdInitialize === true) {
+        fakeDebug("initialize held");
+        while (!existsSync(`${process.env.FAKE_ACP_SCRIPT}.initialize-release`)) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
       // script.promptCapabilities overrides the all-false defaults.
       const result = script.promptCapabilities
         ? {

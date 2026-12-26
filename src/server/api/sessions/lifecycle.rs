@@ -2253,10 +2253,11 @@ struct PendingResume {
 pub(crate) async fn resume_structured_stop(
     state: &Arc<AppState>,
     expected: Instance,
+    kind: Option<crate::acp::supervisor::ResumeKind>,
     establishment: Option<Arc<crate::acp::establishment::EstablishmentAttempt>>,
 ) -> Result<(Instance, Option<crate::acp::supervisor::ResumeReservation>), axum::response::Response>
 {
-    resume_structured_stop_with_restart(state, expected, None, None, establishment, true).await
+    resume_structured_stop_with_restart(state, expected, kind, None, establishment, true).await
 }
 
 pub(crate) async fn resume_structured_stop_with_restart(
@@ -2415,7 +2416,7 @@ async fn begin_structured_resume(
             if let Some(original) = &probe_establishment {
                 anyhow::ensure!(
                     matches!(&row.acp_establishment,
-                        Some(crate::acp::establishment::AcpEstablishment::Pending { attempt })
+                        Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. })
                             if attempt.same_source(original) && attempt.matches_pending(&row, native.storage())?),
                     crate::acp::establishment::EstablishmentRefusal::Superseded
                 );
@@ -2580,7 +2581,7 @@ async fn begin_structured_resume(
             if let Some(original) = &establishment {
                 anyhow::ensure!(
                     matches!(&row.acp_establishment,
-                        Some(crate::acp::establishment::AcpEstablishment::Pending { attempt })
+                        Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. })
                             if attempt.same_source(original) && attempt.matches_pending(row, native.storage())?),
                     crate::acp::establishment::EstablishmentRefusal::Superseded
                 );
@@ -7363,7 +7364,7 @@ mod durable_stop_tests {
                 let submission = state.session_service.prompt_submission(&id).await;
                 let lock = state.instance_lock(&id).await;
                 let guard = lock.lock().await;
-                let refused = resume_structured_stop(&state, stopped, None)
+                let refused = resume_structured_stop(&state, stopped, None, None)
                     .await
                     .expect_err("a real other worker fills capacity one");
                 assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);

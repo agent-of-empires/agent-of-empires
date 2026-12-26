@@ -879,7 +879,7 @@ impl EventStore {
             .ok_or(EstablishmentRefusal::Unconfirmed)?;
         let sealed_attempt_id = match authority {
             AcpEstablishment::Applied { attempt_id } => *attempt_id,
-            AcpEstablishment::Pending { attempt }
+            AcpEstablishment::Pending { attempt, .. }
                 if attempt.origin == EstablishmentOrigin::LiveFresh
                     && attempt.target == EstablishmentTarget::New
                     && attempt.producer.is_some() =>
@@ -907,7 +907,7 @@ impl EventStore {
             AcpEstablishment::Applied { .. } => {
                 receipt.current_applied_postimage(row, storage, owner)?;
             }
-            AcpEstablishment::Pending { attempt } => {
+            AcpEstablishment::Pending { attempt, .. } => {
                 anyhow::ensure!(
                     attempt.matches_pending_source(row, storage)?
                         && receipt.attempt.matches_physical_source(row, storage)?

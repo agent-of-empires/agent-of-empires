@@ -1279,6 +1279,15 @@ impl AcpClient {
             return Ok(pending.take_client());
         }
 
+        let dispatch = Arc::clone(&establishment);
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let storage = crate::session::Storage::open_reference(&dispatch.profile)?;
+            let _lifecycle = storage.acquire_instance_lifecycle_lock(&dispatch.session_id)?;
+            dispatch.persist_dispatch(&storage)
+        })
+        .await
+        .map_err(|error| AcpError::Spawn(error.to_string()))?
+        .map_err(|error| AcpError::Spawn(error.to_string()))?;
         let (mut child, native_store, prime_runtime, adapter_lease) = spawn_subprocess(&config)?;
         let stdin = child
             .stdin
