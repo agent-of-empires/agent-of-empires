@@ -919,6 +919,46 @@ pub async fn update_settings(
     .await
 }
 
+/// Stage an exposure change that must outlive the Daemon serving this request.
+pub(crate) async fn update_serve_settings(
+    State(state): State<Arc<AppState>>,
+    principal: Option<Extension<Principal>>,
+    Json(change): Json<crate::cli::serve::ServeSettingsChange>,
+) -> axum::response::Response {
+    use crate::daemon::{lifecycle::TransactionBusy, ApiErrorCode};
+
+    if let Some(response) = super::cityhall_block(&state) {
+        return response;
+    }
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if !principal.is_some_and(|Extension(principal)| principal.is_local_peer()) {
+        return super::api_error_with_code_header(
+            ApiErrorCode::LocalOwnerRequired,
+            "Web serving settings require the local Daemon owner",
+        );
+    }
+
+    match tokio::task::spawn_blocking(move || crate::cli::serve::stage_serve_settings(change)).await
+    {
+        Ok(Ok((id, mut child))) => {
+            tokio::spawn(async move { child.wait().await });
+            (StatusCode::ACCEPTED, Json(id)).into_response()
+        }
+        Ok(Err(error)) if error.is::<TransactionBusy>() => {
+            super::api_error_with_code_header(ApiErrorCode::LifecycleLocked, error.to_string())
+        }
+        Ok(Err(error)) => {
+            super::api_error_with_code_header(ApiErrorCode::DaemonRestartFailed, error.to_string())
+        }
+        Err(error) => {
+            tracing::error!(target: "http.api.system", "Web serving settings handoff failed: {error}");
+            internal_error()
+        }
+    }
+}
+
 /// Removes `telemetry.enabled` from a machine patch, dropping an emptied section. A null
 /// leaf resets to the default, off.
 fn take_telemetry_consent(machine: &mut serde_json::Value) -> Option<bool> {

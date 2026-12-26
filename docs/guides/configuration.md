@@ -590,6 +590,8 @@ Checks hit GitHub at most once a day; the dashboard re-polls the cached status h
 
 ## Serve
 
+Background `aoe serve` with `--remote`, `--host`, `--port`, or `--auth` updates a running managed Daemon. A successful replacement saves the Web exposure for future CLI and TUI autostarts. To remove that TCP opt-in, stop the Daemon and remove the `[serve.bootstrap]` table. With no saved exposure or other TCP opt-in, autostart remains Unix-socket only. See [Web dashboard recovery](web-dashboard.md#private-api-and-recovery) for failed replacements and credential requirements.
+
 ```toml
 [serve]
 port = 8080               # debug builds default to 8081

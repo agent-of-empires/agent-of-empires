@@ -36,6 +36,123 @@ fn seed_orphan_cleanup(h: &TuiTestHarness, names: &[&str]) -> PathBuf {
     path
 }
 
+#[test]
+#[parallel]
+fn serve_settings_survive_autostart_and_failed_replacement() {
+    let mut h = TuiTestHarness::new_in_tmp("serve_settings");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_SERVE_PORT");
+    h.set_env("AOE_SERVE_PASSPHRASE", "fixture-serve-settings-passphrase");
+    let bin = h.install_path_command("cloudflared");
+    std::fs::write(
+        bin.join("cloudflared"),
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n\
+         echo 'https://fixture.trycloudflare.com' >&2\nexec sleep 3600\n",
+    )
+    .unwrap();
+    let app = app_dir_in(h.home_path());
+    let config = app.join("config.toml");
+    let read_launch = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(daemon_launch_path(&h)).unwrap()).unwrap()
+    };
+
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let core_pid = daemon_pid(&h).unwrap();
+    let port = pick_free_port().to_string();
+    h.run_cli_ok(&[
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port,
+        "--auth",
+        "passphrase",
+        "--no-open",
+    ]);
+    assert_ne!(daemon_pid(&h), Some(core_pid));
+    assert_eq!(read_launch()["host"], "127.0.0.1");
+    assert_eq!(read_launch()["auth_mode"], "passphrase");
+    assert!(wait_for_port(port.parse().unwrap(), Duration::from_secs(2)));
+
+    h.run_cli_ok(&["serve", "--remote", "--no-tailscale", "--auth", "token"]);
+    assert!(primary_serve_url(&h)
+        .unwrap()
+        .starts_with("https://fixture.trycloudflare.com/"));
+    let saved = std::fs::read(&config).unwrap();
+    let predecessor = read_launch();
+    let blocked = bind_saved_port(Ipv4Addr::LOCALHOST);
+    let error = h.run_cli_err(&[
+        "serve",
+        "--port",
+        &blocked.local_addr().unwrap().port().to_string(),
+    ]);
+    assert!(error.contains("aoe serve --rollback"), "{error}");
+    assert_eq!(std::fs::read(&config).unwrap(), saved);
+    assert!(!daemon_pid_path(&h).exists());
+    let retained: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(app.join("serve.rollback.launch")).unwrap()).unwrap();
+    assert_eq!(retained, predecessor);
+    h.run_cli_ok(&["serve", "--rollback"]);
+    assert_eq!(read_launch()["port"], predecessor["port"]);
+
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.run_cli_ok(&["list"]);
+    let autostart = read_launch();
+    for field in [
+        "core_only",
+        "host",
+        "port",
+        "auth_mode",
+        "remote",
+        "no_tailscale",
+    ] {
+        assert_eq!(autostart[field], predecessor[field], "{field}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn serve_settings_refuse_pre_transport_daemon_without_disk_fallback() {
+    use std::os::unix::process::CommandExt;
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let h = TuiTestHarness::new_in_tmp("serve_settings_legacy");
+    let app = app_dir_in(h.home_path());
+    let config = app.join("config.toml");
+    let before = std::fs::read(&config).unwrap();
+    nix::unistd::mkfifo(
+        &h.home_path().join("serve"),
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    let child = ChildGuard(
+        std::process::Command::new("cat")
+            .arg0("aoe")
+            .arg("serve")
+            .current_dir(h.home_path())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    std::fs::write(daemon_pid_path(&h), pid.to_string()).unwrap();
+    let error = h.run_cli_err(&["serve", "--host", "localhost", "--port", "43210"]);
+    assert!(
+        error.contains("does not support updating Web serving settings"),
+        "{error}"
+    );
+    assert!(pid_alive(pid as i32));
+    assert_eq!(daemon_pid(&h), Some(pid));
+    assert_eq!(std::fs::read(config).unwrap(), before);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[parallel]

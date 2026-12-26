@@ -485,7 +485,11 @@ async fn run(
     let serve_lock = match &mut cli.command {
         Some(Commands::Serve(args)) => {
             args.take_cli_secrets()?;
-            cli::serve::lock_for_startup(&profile, args, true).await?
+            let startup = cli::serve::lock_for_startup(&profile, args, true).await?;
+            if startup.is_none() {
+                return Ok(0);
+            }
+            startup
         }
         _ => None,
     };

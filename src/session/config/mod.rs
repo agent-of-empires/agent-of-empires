@@ -2921,6 +2921,11 @@ const fn default_serve_port() -> u16 {
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "serve", category = "Web")]
 pub struct ServeConfig {
+    /// The last exposure policy committed by the Daemon's managed settings update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[setting(skip)]
+    pub bootstrap: Option<ServeBootstrap>,
+
     /// TCP port for a newly started `aoe serve` daemon. `--port` and the
     /// `AOE_SERVE_PORT` environment variable take precedence. A running daemon
     /// keeps its recorded port across `--restart`.
@@ -3000,6 +3005,7 @@ pub struct ServeConfig {
 impl Default for ServeConfig {
     fn default() -> Self {
         Self {
+            bootstrap: None,
             port: DEFAULT_SERVE_PORT,
             funnel_port: FunnelPort::default(),
             remote: false,
@@ -3008,6 +3014,19 @@ impl Default for ServeConfig {
             no_tailscale: false,
         }
     }
+}
+
+/// Companion policy needed to autostart the last configured Web exposure safely.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServeBootstrap {
+    pub host: String,
+    pub auth: crate::daemon::serve_launch::AuthMode,
+    pub behind_proxy: bool,
+    pub tailnet: bool,
+    pub read_only: bool,
+    pub cityhall: bool,
+    pub allowed_host: Vec<String>,
+    pub allowed_origin: Vec<String>,
 }
 
 /// The ports Tailscale Funnel can listen on.
