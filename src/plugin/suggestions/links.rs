@@ -314,8 +314,15 @@ pub struct Link {
 }
 
 /// Every primary link of `profile`. A claim still provisioning names a Session
-/// that is not recorded yet, so a join to live Sessions drops it.
-pub fn links(conn: &Connection, profile: &str) -> rusqlite::Result<Vec<Link>> {
+/// that is not recorded yet, so a join to live Sessions drops it. `is_live`
+/// answers whether a Session still exists, the same predicate `claim_link`
+/// uses, so listing applies the same live-Session decision while recovering
+/// an abandoned displaced link.
+pub fn links(
+    conn: &Connection,
+    profile: &str,
+    is_live: &dyn Fn(&str) -> bool,
+) -> rusqlite::Result<Vec<Link>> {
     // A start that was abandoned (its Starting marker dropped without a
     // release) leaves a row whose claim moved a destination link on rename.
     // Restore that displaced destination so it is not hidden by the dead claim.
@@ -339,6 +346,19 @@ pub fn links(conn: &Connection, profile: &str) -> rusqlite::Result<Vec<Link>> {
             .optional()?
             .unwrap_or_default();
         if holder.is_empty() || is_starting(&holder) {
+            continue;
+        }
+        if is_live(&holder) {
+            // The incoming Session was persisted but never settled: it is the
+            // primary, as `claim_link` decides. Do not restore the displaced
+            // destination over it.
+            conn.execute(
+                "UPDATE suggestion_links SET pending = 0, displaced_holder = NULL,
+                        displaced_pending = NULL, displaced_started_via = NULL,
+                        displaced_started_prompt = NULL
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                params![profile, provider_id, item_id],
+            )?;
             continue;
         }
         conn.execute(
@@ -557,7 +577,7 @@ mod tests {
         assert_eq!(claim("made"), Claim::Won);
         drop(starting);
         assert_eq!(claim("dup"), Claim::Session("made".into()));
-        let rows = links(&conn, "p").unwrap();
+        let rows = links(&conn, "p", &|_| false).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].session_id, "made");
         assert_eq!(rows[0].started_via, StartedVia::Wizard);
@@ -599,7 +619,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(claim, Claim::Stale);
-        assert!(links(&conn, "p").unwrap().is_empty());
+        assert!(links(&conn, "p", &|_| false).unwrap().is_empty());
     }
 
     #[test]
@@ -631,7 +651,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(claim, Claim::Stale);
-        assert!(links(&conn, "p").unwrap().is_empty());
+        assert!(links(&conn, "p", &|_| false).unwrap().is_empty());
     }
 
     #[test]
@@ -687,7 +707,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(claim, Claim::Stale);
-        assert!(links(&conn, "p").unwrap().is_empty());
+        assert!(links(&conn, "p", &|_| false).unwrap().is_empty());
     }
 
     #[test]
@@ -726,7 +746,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(claim, Claim::Stale);
-        assert!(links(&conn, "p").unwrap().is_empty());
+        assert!(links(&conn, "p", &|_| false).unwrap().is_empty());
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM suggestion_auto_sessions", [], |r| r
                 .get::<_, i64>(
@@ -776,7 +796,7 @@ mod tests {
         let mut moved = item("b", "assigned");
         moved.previous_ids = vec!["a".into()];
         publish(&conn, "p", &[moved]);
-        let rows = links(&conn, "p").unwrap();
+        let rows = links(&conn, "p", &|_| false).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
             (rows[0].item_id.as_str(), rows[0].session_id.as_str()),
@@ -830,7 +850,7 @@ mod tests {
         moved.previous_ids = vec!["a".into()];
         publish(&conn, "p", &[moved]);
         release_link(&conn, "p", "acme.github", "incoming").unwrap();
-        let rows = links(&conn, "p").unwrap();
+        let rows = links(&conn, "p", &|_| false).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
             (rows[0].item_id.as_str(), rows[0].session_id.as_str()),
@@ -889,7 +909,7 @@ mod tests {
         // Abandon the in-flight create by dropping its Starting marker, without
         // calling release_link.
         drop(starting);
-        let rows = links(&conn, "p").unwrap();
+        let rows = links(&conn, "p", &|_| false).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
             (rows[0].item_id.as_str(), rows[0].session_id.as_str()),

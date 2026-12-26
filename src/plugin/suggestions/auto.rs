@@ -200,7 +200,7 @@ pub fn auto_candidates(
         )?
         .query_map(params![profile, provider.id], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    let linked: HashSet<String> = links(conn, profile)?
+    let linked: HashSet<String> = links(conn, profile, &|_| false)?
         .into_iter()
         .filter(|link| link.provider_id == provider.id)
         .map(|link| link.item_id)

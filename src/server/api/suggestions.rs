@@ -188,6 +188,14 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
     let profile = host.suggestions_profile();
     let refreshing = host.refreshing_suggestions();
     let reported_profile = profile.clone();
+    let live_ids: std::collections::HashSet<String> = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            .filter(|inst| !inst.is_trashed())
+            .map(|inst| inst.id.clone())
+            .collect()
+    };
     let result = tokio::task::spawn_blocking(move || {
         let providers = suggestions::providers();
         // Disk reads stay off the store lock.
@@ -199,7 +207,7 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
                 Ok::<_, anyhow::Error>((
                     snapshot,
                     suggestions::load_mappings(conn, profile)?,
-                    suggestions::links(conn, profile)?,
+                    suggestions::links(conn, profile, &|id| live_ids.contains(id))?,
                     suggestions::presets(conn, profile)?,
                 ))
             })?;
