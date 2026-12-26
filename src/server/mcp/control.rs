@@ -1161,13 +1161,43 @@ fn readiness_in(
     };
     let (detected, input_line, screen) =
         instance.detect_pane_and_input_line_now(&instance.source_profile, session, &pane);
-    let declared = screen.is_some_and(|screen| {
-        TerminalPromptBlocker::declared(&instance.blocked_markers(), &screen).is_some()
+    let declared = screen.as_deref().is_some_and(|screen| {
+        TerminalPromptBlocker::declared(&instance.blocked_markers(), screen).is_some()
     });
-    let readiness = readiness_of(detected, input_line, declared);
+    let readiness = match detected {
+        Some(detected) => readiness_of(Some(detected), input_line, declared),
+        None => readiness_without_detector(instance, screen.as_deref(), input_line, declared),
+    };
     #[cfg(test)]
     crate::tmux::test_helpers::after_input_check(&pane);
     (readiness, Some(receipt))
+}
+
+/// Readiness when no detection plan existed for the session, using configured
+/// rules and refusing an undecided bundled fallback without a pane detector.
+fn readiness_without_detector(
+    instance: &Instance,
+    screen: Option<&str>,
+    input_line: crate::tmux::InputLine,
+    declared_block: bool,
+) -> PaneReadiness {
+    if declared_block {
+        return PaneReadiness::DeclaredBlock;
+    }
+    match crate::tmux::no_detector_verdict(
+        &instance.source_profile,
+        &instance.tool,
+        &instance.detect_as,
+        screen,
+    ) {
+        crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::Waiting,
+        crate::tmux::NoDetectorVerdict::Allowed if input_line == crate::tmux::InputLine::Draft => {
+            PaneReadiness::Drafted
+        }
+        crate::tmux::NoDetectorVerdict::Allowed => PaneReadiness::AtPrompt,
+        crate::tmux::NoDetectorVerdict::NotYet => PaneReadiness::NotYet,
+        crate::tmux::NoDetectorVerdict::NoRule => PaneReadiness::NoPromptRule,
+    }
 }
 
 /// MCP `send` refuses a pane whose status rules detect a dialog, one whose screen matches a
@@ -1778,6 +1808,7 @@ blocked_markers = ["reached the concurrent session limit"]
                 false,
                 PaneReadiness::NoPromptRule,
             ),
+            ("omp-no-detector", "omp", 0, false, PaneReadiness::Waiting),
         ] {
             let mut instance = Instance::new(
                 &format!("mcp-one-capture-{case}"),
