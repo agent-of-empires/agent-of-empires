@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { dismissPluginUpdateNotice, fetchCachedPluginUpdates, type PluginUpdateNotice } from "../lib/api";
 
@@ -11,13 +11,15 @@ const POLL_MINUTES = 60;
 export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismiss: () => void } | null {
   const [updates, setUpdates] = useState<PluginUpdateNotice[]>([]);
 
+  // Moved on by each read and by a dismissal, so an older answer is dropped.
+  const latest = useRef(0);
+
   useEffect(() => {
     let cancelled = false;
-    let latest = 0;
     const read = async () => {
-      const seq = ++latest;
+      const seq = ++latest.current;
       const res = await fetchCachedPluginUpdates();
-      if (!cancelled && seq === latest && res) setUpdates(res.pending);
+      if (!cancelled && seq === latest.current && res) setUpdates(res.pending);
     };
     const onVisibility = () => {
       if (document.visibilityState === "visible") void read();
@@ -36,6 +38,7 @@ export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismis
   }, []);
 
   const dismiss = useCallback(() => {
+    latest.current += 1;
     void dismissPluginUpdateNotice(updates);
     setUpdates([]);
   }, [updates]);
