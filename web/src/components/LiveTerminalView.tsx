@@ -93,7 +93,6 @@ function restartGeneration(
 ) {
   const { status, lifecycle_generation: generation, lifecycle_reservation: reservation } = session;
   if (reservation && reservation.op !== "launch" && reservation.op !== "capture") return null;
-  if (status === "Error") return generation + 1;
   if (status === "Starting") {
     if (reservation?.op === "launch") return generation;
     return pending ?? previous.lifecycle_generation + 1;
@@ -103,6 +102,7 @@ function restartGeneration(
     const advanced = generation > previous.lifecycle_generation || previous.lifecycle_reservation?.op === "launch";
     if (advanced && session.agent_launch_at !== previous.agent_launch_at) return generation;
   }
+  if (status === "Error") return pending ?? generation + 1;
   if (reservation?.op === "capture" && pending !== null && pending > previous.lifecycle_generation) return null;
   return pending;
 }
@@ -202,7 +202,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       else if (reason === "not_owner") holdNotice("Not sent. Take control to type.");
       else holdNotice("Not sent: terminal not connected.");
     },
-    errorHeld,
+    surface === "agent"
+      ? { errorHeld, starting: session.status === "Starting", launchAt: session.agent_launch_at }
+      : undefined,
   );
   // The viewport hook supplies the iOS-regular-Safari bottom inset and the occlusion-based keyboardOpen used to
   // gate the pane's sizing latch (occlusion is what shrinks the container, whichever element is focused).

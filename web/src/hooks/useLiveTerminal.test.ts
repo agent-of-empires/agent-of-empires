@@ -168,6 +168,29 @@ describe("mouse forwarding", () => {
 });
 
 describe("clipboard", () => {
+  it("forwards a new pane's copy before the list catches up but drops it after another launch", () => {
+    const copy = vi.fn();
+    const { rerender } = renderHook(
+      (launchAt) =>
+        useLiveTerminal("s", false, "live-ws", copy, undefined, undefined, {
+          errorHeld: false,
+          starting: false,
+          launchAt,
+        }),
+      { initialProps: "2026-01-01T00:00:00Z" },
+    );
+    const socket = FakeWS.sockets[0]!;
+    socket.open();
+    socket.deliver({ type: "size_owner", is_owner: true });
+    socket.deliver({ type: "transport", grid: true, agent_launch_at: "2026-01-01T00:01:00Z" });
+    socket.deliver({ type: "clipboard", text: "early" });
+    rerender("2026-01-01T00:01:00Z");
+    socket.deliver({ type: "clipboard", text: "current" });
+    rerender("2026-01-01T00:02:00Z");
+    socket.deliver({ type: "clipboard", text: "late" });
+    expect(copy.mock.calls).toEqual([["early"], ["current"]]);
+  });
+
   it("delivers every event, even repeated text, to the latest callback without reconnecting", () => {
     const first = vi.fn();
     const second = vi.fn();
@@ -881,7 +904,8 @@ describe("size owner", () => {
     vi.useFakeTimers();
     try {
       const { result, rerender } = renderHook(
-        (held) => useLiveTerminal("s1", false, "live-ws", undefined, undefined, undefined, held),
+        (errorHeld) =>
+          useLiveTerminal("s1", false, "live-ws", undefined, undefined, undefined, { errorHeld, starting: false }),
         { initialProps: false },
       );
       const ws = FakeWS.sockets[0]!;
@@ -897,7 +921,6 @@ describe("size owner", () => {
       rerender(true);
       act(() => window.dispatchEvent(new Event("online")));
       rerender(false);
-      act(() => window.dispatchEvent(new Event("pageshow")));
       act(() => vi.advanceTimersByTime(60_000));
       expect(FakeWS.sockets).toHaveLength(1);
 

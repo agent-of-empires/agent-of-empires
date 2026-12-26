@@ -99,31 +99,43 @@ afterEach(() => {
 });
 
 describe("LiveTerminalView Restart with the real hook", () => {
-  it("keeps the close handler but revokes the outgoing socket's clipboard access on Error", async () => {
+  it("restores clipboard after a transient Error but rejects the outgoing agent's late writes", async () => {
     const writeText = vi.fn();
     Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    const session = makeSession({ status: "Running", lifecycle_generation: 4 });
+    const session = makeSession({
+      status: "Running",
+      lifecycle_generation: 4,
+      agent_launch_at: "2026-01-01T00:00:00Z",
+    });
+    const replacement = { ...session, lifecycle_generation: 5, agent_launch_at: "2026-01-01T00:01:00Z" };
     const view = render(<TerminalView session={session} readOnly={false} />);
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
     const old = FakeWS.sockets[0]!;
     old.open();
+    old.deliver({ type: "transport", grid: false, agent_launch_at: session.agent_launch_at });
     old.deliver({ type: "size_owner", is_owner: true });
     old.deliver({ type: "clipboard", text: "visible" });
     view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
     old.deliver({ type: "clipboard", text: "hidden" });
+    view.rerender(<TerminalView session={session} readOnly={false} />);
+    old.deliver({ type: "clipboard", text: "restored" });
+    expect(writeText.mock.calls).toEqual([["visible"], ["restored"]]);
+    view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
     view.rerender(<TerminalView session={{ ...session, status: "Starting" }} readOnly={false} />);
+    old.deliver({ type: "clipboard", text: "starting" });
+    view.rerender(<TerminalView session={session} readOnly={false} />);
     old.deliver({ type: "clipboard", text: "late" });
-    expect(writeText.mock.calls).toEqual([["visible"]]);
+    expect(writeText.mock.calls).toEqual([["visible"], ["restored"]]);
+    expect(FakeWS.sockets).toHaveLength(1);
     old.disconnect(4001);
     expect(screen.getByText("Agent exited")).toBeTruthy();
-    expect(FakeWS.sockets).toHaveLength(1);
-    view.rerender(<TerminalView session={{ ...session, lifecycle_generation: 5 }} readOnly={false} />);
+    view.rerender(<TerminalView session={replacement} readOnly={false} />);
     expect(FakeWS.sockets).toHaveLength(2);
     FakeWS.sockets[1]!.open();
     FakeWS.sockets[1]!.deliver({ type: "size_owner", is_owner: true });
     FakeWS.sockets[1]!.deliver({ type: "clipboard", text: "fresh" });
-    expect(writeText.mock.calls).toEqual([["visible"], ["fresh"]]);
+    expect(writeText.mock.calls).toEqual([["visible"], ["restored"], ["fresh"]]);
     FakeWS.sockets[1]!.deliver(frame("replacement agent"));
     expect(await screen.findByText("replacement agent")).toBeTruthy();
     expect(ensureSession).toHaveBeenCalledTimes(1);
@@ -181,6 +193,33 @@ describe("read-only live consumers with the real socket and terminal", () => {
     lifecycle_reservation: { op: "launch", generation: 5, at: "2026-01-01T00:01:00Z" },
   });
   const replacement = { ...running, lifecycle_generation: 5, agent_launch_at: "2026-01-01T00:01:00Z" };
+  it.each(["Error", "Running"] as const)("keeps a new launch first seen as %s through Error", (status) => {
+    const view = render(<TerminalView session={running} readOnly />);
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    old.deliver({ type: "transport", grid: false, agent_launch_at: running.agent_launch_at });
+    if (status === "Running") view.rerender(<TerminalView session={replacement} readOnly />);
+    view.rerender(<TerminalView session={{ ...replacement, status: "Error" }} readOnly />);
+    old.disconnect(4001);
+    expect(FakeWS.sockets).toHaveLength(1);
+    view.rerender(<TerminalView session={replacement} readOnly />);
+    expect(FakeWS.sockets).toHaveLength(2);
+    expect(ensureSession).not.toHaveBeenCalled();
+  });
+
+  it("redials a dead agent on resume outside Starting without asking to start it", () => {
+    const view = render(<TerminalView session={running} readOnly />);
+    FakeWS.sockets[0]!.open();
+    FakeWS.sockets[0]!.disconnect(4001);
+    view.rerender(<TerminalView session={{ ...running, status: "Starting" }} readOnly />);
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(FakeWS.sockets).toHaveLength(1);
+    view.rerender(<TerminalView session={running} readOnly />);
+    expect(FakeWS.sockets).toHaveLength(1);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(FakeWS.sockets).toHaveLength(2);
+    expect(ensureSession).not.toHaveBeenCalled();
+  });
   it.each([
     { initial: running, close: "before launch" },
     { initial: starting, close: "during launch" },

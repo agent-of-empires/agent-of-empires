@@ -90,13 +90,18 @@ export function useLiveTerminal(
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
   onInputFailure?: (reason: InputFailure) => void,
-  errorHeld = false,
+  agent?: { errorHeld: boolean; starting: boolean; launchAt?: string },
 ) {
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
   const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
+  const agentRef = useRef(agent);
   const clipboardRevokedRef = useRef(false);
+  useLayoutEffect(() => {
+    if (agentRef.current?.errorHeld && agent?.starting) clipboardRevokedRef.current = true;
+    agentRef.current = agent;
+  }, [agent]);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
@@ -123,18 +128,18 @@ export function useLiveTerminal(
     claimAfterResizeRef.current = undefined;
     pendingClaimRef.current = null;
   }, []);
+  const errorHeld = agent?.errorHeld ?? false;
   const writesBlocked = readOnly || errorHeld;
   const readOnlyRef = useRef(writesBlocked);
   useLayoutEffect(() => {
     readOnlyRef.current = writesBlocked;
-    if (errorHeld) clipboardRevokedRef.current = true;
     if (writesBlocked) {
       pendingInputRef.current = [];
       desiredRef.current.resize = null;
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
     }
-  }, [writesBlocked, errorHeld, cancelDeferredClaim]);
+  }, [writesBlocked, cancelDeferredClaim]);
 
   const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
   const observing = state.connected || state.reconnecting || state.paneDead;
@@ -288,6 +293,7 @@ export function useLiveTerminal(
       firstSocketRef.current ??= ws;
       wsRef.current = ws;
       clipboardRevokedRef.current = false;
+      const launchAtDial = agentRef.current?.launchAt;
 
       const flushPendingInput = () => {
         if (readOnlyRef.current || wsRef.current !== ws || !ownerKnownRef.current || ws.readyState !== WebSocket.OPEN)
@@ -368,6 +374,8 @@ export function useLiveTerminal(
         }
         if (msg.type === "clipboard") {
           if (readOnlyRef.current || clipboardRevokedRef.current || msg.text.length === 0) return;
+          const listed = agentRef.current?.launchAt;
+          if (listed !== launchAtDial && listed !== read().agentLaunchAt) return;
           handleClipboard(msg.text);
           return;
         }
@@ -486,7 +494,8 @@ export function useLiveTerminal(
     // asks an OPEN socket to prove itself and replaces a CONNECTING one outright.
     const tryAutoReconnect = (resumed = false) => {
       // A pending redial reconnects from its socket's onclose, after the server releases the old claim.
-      if (redialRef.current || (wsPath === "live-ws" && read().paneDead)) return;
+      if (redialRef.current) return;
+      if (read().paneDead && (agentRef.current?.errorHeld || agentRef.current?.starting)) return;
       const ws = wsRef.current;
       const readyState = ws?.readyState;
       const now = Date.now();
