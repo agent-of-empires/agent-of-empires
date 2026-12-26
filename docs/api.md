@@ -523,7 +523,9 @@ Only a verified local Unix peer may use absolute local directories or `dev`,
 including updates whose recorded source is local. Other principals receive
 `403` with `AoE-Error-Code: local_plugin_source_required`, even over loopback TCP.
 Preview and apply retain read-only and CityHall restrictions; apply also requires
-elevation. See [plugin consent and job recovery](plugins.md#installing-external-plugins).
+elevation. `POST /api/cityhall/apply` with `[[plugins]]` shares the same admission:
+it answers `409` with `AoE-Error-Code: plugin_job_active` while another plugin
+operation is running. See [plugin consent and job recovery](plugins.md#installing-external-plugins).
 
 ## Sandbox login
 

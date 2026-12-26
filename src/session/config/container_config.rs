@@ -2508,7 +2508,7 @@ pub fn refresh_agent_configs_for_instance<'a>(
                 }
             }
             Err(error) => tracing::warn!(target: "session.profile",
-                "Failed to refresh isolated {} config for {}: {}",
+                "Failed to refresh isolated {} config for {}: {:#}",
                 agent.name, instance_id, error
             ),
         }

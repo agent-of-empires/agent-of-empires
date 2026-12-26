@@ -91,8 +91,8 @@ mod types;
 
 pub use accessors::{resolved_agent_for, UNBOUND_STORE_HINT};
 pub use flags::{
-    sandbox_login_command, SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket,
-    StartBlocked,
+    sandbox_login_command, SandboxConfigUnreadable, SandboxLoginRequired, SandboxLoginUnsupported,
+    SessionBucket, StartBlocked,
 };
 pub use lifecycle::lifecycle_in_progress_reason;
 pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservationError};
