@@ -84,6 +84,45 @@ fn running_program() -> TmuxTestSession {
     pane
 }
 
+/// Its row leads the plugins', and opening it types into the shell the Daemon answers with.
+#[tokio::test]
+#[serial]
+async fn the_home_terminal_opens_above_the_plugin_rows() {
+    require_tmux!();
+    let pane = running_program();
+    let answer = serde_json::json!({
+        "tmux_session": pane.name(), "status": "created",
+        "input_pane": crate::tmux::utils::input_pane(pane.name()),
+    });
+    let open = axum::routing::post(|| async move { axum::Json(answer) });
+    let app = axum::Router::new().route("/api/home-terminal", open);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut env = env_with_rows();
+    let client = crate::daemon::DaemonClient::new(&url, None).unwrap();
+    env.view.session_feed.connect_for_test(client);
+    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
+    pages.push(crate::plugin::ui_state::TerminalPage::home_terminal(None));
+    env.view.refresh_projection_presentation();
+    assert!(
+        matches!(&env.view.flat_items[0], Item::PluginPage { page, .. } if page.is_home_terminal())
+    );
+
+    env.view.open_home_terminal();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while env.view.take_plugin_page().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let live = env.view.live_send.as_ref().unwrap();
+    assert_eq!((&live.session_id, &*live.tmux_name), (&None, pane.name()));
+    server.abort();
+}
+
 /// Enter on Desks, with the Daemon's answer already there.
 fn open_desks(env: &mut TestEnv, pane: &TmuxTestSession) {
     select_row(env, "Desks");

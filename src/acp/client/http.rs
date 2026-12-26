@@ -20,7 +20,7 @@ use crate::acp::protocol::{
     SwitchProviderRequest, SwitchProviderResponse,
 };
 use crate::daemon::DaemonEndpoint;
-use crate::plugin::ui_state::UiSnapshot;
+use crate::plugin::ui_state::{TerminalPage, UiSnapshot};
 
 /// The daemon revives, waits for readiness and delivers before it answers a terminal send.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -605,6 +605,26 @@ impl HttpClient {
         let res = self.execute(self.http.get(&url)).await?;
         let res = check_global_status(res)?;
         Ok(crate::daemon::decode_json::<UiSnapshot>(res).await?)
+    }
+
+    /// The home terminal's row. `None` when the Daemon refuses one (read-only, CityHall) or
+    /// predates it.
+    pub async fn home_terminal_page(&self) -> Result<Option<TerminalPage>, HttpError> {
+        let url = format!("{}/api/home-terminal", self.endpoint.base_url);
+        let res = self.execute(self.http.get(&url)).await?;
+        // An older Daemon answers an unknown path with the dashboard's page.
+        let json = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
+        if !json || matches!(res.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+            return Ok(None);
+        }
+        let res = check_global_status(res)?;
+        let shells = crate::daemon::decode_json::<crate::daemon::HomeTerminals>(res).await?;
+        let first = shells.running.contains(&0);
+        let name = first.then(|| crate::tmux::home_terminal::session_name(0).ok());
+        Ok(Some(TerminalPage::home_terminal(name.flatten())))
     }
 
     /// `GET /api/sandbox/image-status` for the configured image. `fresh` skips the cached

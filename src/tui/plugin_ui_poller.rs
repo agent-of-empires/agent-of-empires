@@ -85,7 +85,13 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
             return PluginUiUpdate::failed();
         }
     };
-    match client.plugin_ui_state().await {
+    let fetched = async {
+        let mut snapshot = client.plugin_ui_state().await?;
+        let terminal = client.home_terminal_page().await?;
+        snapshot.terminal_pages.extend(terminal);
+        Ok::<_, HttpError>(snapshot)
+    };
+    match fetched.await {
         Ok(snapshot) => PluginUiUpdate::snapshot(snapshot),
         Err(HttpError::Unauthorized) => {
             tracing::debug!(

@@ -211,7 +211,7 @@ A shell tmux session attached to a Session, on the host or inside its Sandbox.
 _Avoid_: terminal (unqualified), cterm, host terminal
 
 **Home terminal**:
-Shell tmux sessions that belong to no Session: they run on the Daemon's host, outside any Sandbox, and start in the home folder. The dashboard labels it "This computer".
+Shell tmux sessions that belong to no Session: they run on the Daemon's host, outside any Sandbox, and start in the home folder. The dashboard labels it "This computer", the TUI "Terminal".
 _Avoid_: host terminal, global terminal, orchestrator
 
 **Tool session**:

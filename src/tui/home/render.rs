@@ -13,9 +13,9 @@ use super::hover_preview::HoverBody;
 use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
-    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_IDLE, ICON_PINNED,
-    ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION,
-    ICON_UNKNOWN, ICON_UNREAD,
+    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_HOME_TERMINAL,
+    ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
+    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
 };
 use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
@@ -2209,7 +2209,11 @@ impl HomeView {
                     .bold(),
             ),
             Item::PluginPage { page, .. } => (
-                ICON_PLUGIN_PAGE,
+                if page.is_home_terminal() {
+                    ICON_HOME_TERMINAL
+                } else {
+                    ICON_PLUGIN_PAGE
+                },
                 Cow::Borrowed(page.title.as_str()),
                 Style::default().fg(if page.state == TerminalPageState::NeedsApproval {
                     theme.dimmed
@@ -3396,15 +3400,16 @@ impl HomeView {
     }
 
     /// The tmux session a passive-resize key stands for: a session's ID, or the tmux name of a
-    /// plugin page's view, which belongs to no session.
+    /// plugin page's view or of the home terminal, which belong to no session.
     fn passive_tmux_name(&self, key: &str) -> Option<String> {
         match self.get_instance(key) {
             Some(inst) => Some(crate::tmux::Session::resolve_name_for_display(
                 key,
                 &inst.title,
             )),
-            None => key
-                .starts_with(crate::tmux::PAGE_PREFIX)
+            None => [crate::tmux::PAGE_PREFIX, crate::tmux::HOME_TERMINAL_PREFIX]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
                 .then(|| key.to_owned()),
         }
     }

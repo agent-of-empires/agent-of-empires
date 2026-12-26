@@ -6,7 +6,7 @@ use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
 use super::bindings::{self, ActionId};
-use super::plugin_pages::{PageIntent, PageKey, PAGE_ENDED};
+use super::plugin_pages::{PageIntent, PageKey};
 use super::{
     live_send, DragKind, HomeView, NamespaceIntent, PendingExtensionDecision,
     PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, TerminalMode, ViewMode,
@@ -4980,6 +4980,16 @@ impl HomeView {
                         },
                     });
                 }
+                Item::PluginPage { page, .. } if page.is_home_terminal() => {
+                    entries.push(PaletteCommand {
+                        id: "home-terminal",
+                        title: "Terminal: a shell on this computer".to_string(),
+                        group: PaletteGroup::Actions,
+                        keywords: vec!["shell", "home", "host"],
+                        hotkey: String::new(),
+                        payload: PaletteAction::OpenHomeTerminal,
+                    });
+                }
                 Item::Suggested { .. } | Item::PluginPage { .. } => {}
             }
         }
@@ -5090,6 +5100,10 @@ impl HomeView {
             }
             PaletteAction::OpenWebDashboard => {
                 self.open_web_dashboard();
+                None
+            }
+            PaletteAction::OpenHomeTerminal => {
+                self.open_home_terminal();
                 None
             }
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
@@ -5954,9 +5968,14 @@ impl HomeView {
                 }
             }
             if let super::Item::PluginPage { page, .. } = &self.flat_items[idx] {
-                let approved = page.state != TerminalPageState::NeedsApproval;
+                let menu = if page.is_home_terminal() {
+                    ContextMenuDialog::for_home_terminal(anchor)
+                } else {
+                    let approved = page.state != TerminalPageState::NeedsApproval;
+                    ContextMenuDialog::for_plugin_page(anchor, approved)
+                };
                 self.exit_live_send_if_active();
-                self.context_menu = Some(ContextMenuDialog::for_plugin_page(anchor, approved));
+                self.context_menu = Some(menu);
                 return true;
             }
             // The Suggested row has no session or group actions to offer.
@@ -7669,7 +7688,7 @@ impl HomeView {
             let is_live = |item: &Item| matches!(item, Item::PluginPage { page, .. } if PageKey::of(page) == *live);
             !self.flat_items.iter().any(is_live)
         });
-        let page_message = page_gone.then_some("Live mode ended: the plugin page is gone");
+        let page_message = page_gone.then_some("Live mode ended: its row is gone");
         let Some(message) = page_message.or_else(|| {
             instance.and_then(|inst| {
                 if self.hidden_by_filter(inst) {
@@ -7794,8 +7813,8 @@ impl HomeView {
                 && crate::tmux::probe_session_existence(&state.tmux_name)
                     == crate::tmux::SessionExistence::Absent
         };
-        if matches!(state.target, live_send::LiveSendTarget::Page(_)) {
-            return pane_gone().then_some(PAGE_ENDED);
+        if let live_send::LiveSendTarget::Page(key) = &state.target {
+            return pane_gone().then_some(key.ended());
         }
         let instance = self.get_instance(state.session_id.as_deref()?);
         if let Some(reason) = Self::live_send_projection_drift_reason(instance, state) {
@@ -7878,8 +7897,8 @@ impl HomeView {
             self.teardown_live_send();
             self.info_dialog = Some(InfoDialog::new(
                 "Live mode ended",
-                if matches!(state.target, live_send::LiveSendTarget::Page(_)) {
-                    PAGE_ENDED
+                if let live_send::LiveSendTarget::Page(key) = &state.target {
+                    key.ended()
                 } else if shell_took_over {
                     "The agent is gone. Its pane now runs a shell."
                 } else {
