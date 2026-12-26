@@ -635,6 +635,12 @@ fn an_agent_plugin_notice_waits_behind_a_setting_notice_and_goes_when_dismissed(
     assert!(!render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"));
 
     env.view.handle_key(key(KeyCode::Char('.')), None);
+    env.view.session_feed.set_read_only_for_test(true);
+    assert!(
+        !render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"),
+        "a read-only Daemon cannot save the dismissal"
+    );
+    env.view.session_feed.set_read_only_for_test(false);
     let shown = render_home_to_string(&mut env.view, 200, 24);
     assert!(
         shown.contains("Zed Agent support is moving to a plugin. Install it with: aoe plugin install gh:acme/zz"),

@@ -58,17 +58,24 @@ impl HomeView {
         if let Some(notice) = self.setting_notices.first() {
             return setting_notice_text(notice);
         }
-        let offer = self.agent_plugin_notices.first()?;
+        let offer = self.agent_plugin_offer()?;
         Some(format!(
             "{} support is moving to a plugin. Install it with: {}",
             offer.agent, offer.install_command
         ))
     }
 
+    /// Hidden while the Daemon would refuse to save the dismissal.
+    fn agent_plugin_offer(&self) -> Option<&crate::plugin::agent_integration::AgentPluginOffer> {
+        self.agent_plugin_notices
+            .first()
+            .filter(|_| self.sidebar_view_lock().is_none())
+    }
+
     pub(super) fn dismiss_setting_notice(&mut self) {
         self.setting_notice_dismiss = None;
         if self.setting_notices.is_empty() {
-            if !self.agent_plugin_notices.is_empty() {
+            if self.agent_plugin_offer().is_some() {
                 let offer = self.agent_plugin_notices.remove(0);
                 crate::tui::agent_plugin_notices::dismiss(offer.plugin_id);
             }
