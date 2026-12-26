@@ -26,6 +26,9 @@ pub(crate) struct LaunchExclusion {
     lease: Option<crate::acp::runner_lifecycle::Lease>,
     /// See [`Self::occupied`].
     occupied: bool,
+    /// Set once this launch may replace the container, so [`Self::reacquire`] refuses it
+    /// when another lease owns the worker.
+    replacing: bool,
 }
 
 impl LaunchExclusion {
@@ -57,6 +60,7 @@ impl LaunchExclusion {
             cancelled: CancellationToken::new(),
             lease: None,
             occupied: false,
+            replacing: false,
         })
     }
 
@@ -120,12 +124,15 @@ impl LaunchExclusion {
             submission,
             &self.cancelled,
         ));
-        let lease = self.lease.take();
+        let (lease, replacing) = (self.lease.take(), self.replacing);
         *self = acquired.context("the launch was cancelled during its hook")??;
-        self.lease = lease;
+        (self.lease, self.replacing) = (lease, replacing);
         validate_launch(store, instance)?;
         let now = self.state.acp_supervisor.worker_owner(&instance.id);
-        if owner.is_some_and(|before| before != now)
+        // A worker reserved before the hook is in `owner` already, hence `replacing`.
+        let changed = owner.is_some_and(|before| before != now);
+        if now.0 != self.lease
+            && (self.replacing || changed)
             && matches!(now.1, WorkerPhase::Resuming | WorkerPhase::Running)
         {
             return Err(crate::session::LifecycleReservationError::Superseded.into());
@@ -321,6 +328,8 @@ fn ensure_container_blocking(
         record_provider_pick(instance, &**store)?;
         return Err(crate::session::DestinationContainerDeferred.into());
     }
+    // A preflight never replaces a running container, so another worker does not stop it.
+    exclusion.replacing = !instance.terminal_destination_preflight;
     instance.ensure_workspace_mount_is_project(&**store, false)?;
     record_provider_pick(instance, &**store)?;
     // The one place that decides whether the container is kept. A hook run gives the
@@ -1393,6 +1402,38 @@ mod tests {
             "{error:#}"
         );
         assert!(old.join("layer").exists());
+    }
+
+    /// A worker reserved after the ownership check but before the hook is in the owner the
+    /// hook release records, so the change alone does not show it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worker_reserved_before_the_hook_supersedes_a_replacing_launch() {
+        for replacing in [true, false] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            let instance = sandboxed(None);
+            let (state, store) = native(&instance).await;
+            let id = instance.id.clone();
+            let mut exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
+                .await
+                .unwrap();
+            exclusion.replacing = replacing;
+            let _other = state
+                .acp_supervisor
+                .reserve_spawn(
+                    &id,
+                    crate::acp::supervisor::ResumeKind::SpawnFirst,
+                    crate::process::worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .unwrap();
+            exclusion.release_for_hook(&id);
+            let taken_back =
+                tokio::task::spawn_blocking(move || exclusion.reacquire(&instance, &store))
+                    .await
+                    .unwrap();
+            assert_eq!(taken_back.is_err(), replacing);
+        }
     }
 
     #[cfg(unix)]
