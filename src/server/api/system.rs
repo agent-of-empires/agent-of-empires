@@ -1938,7 +1938,7 @@ pub async fn dismiss_agent_plugin_notice(
             "No featured plugin has that id",
         ),
         Ok(Err(e)) => {
-            tracing::warn!(target: "http.api.system", "Dismissing an agent plugin notice failed: {}", e);
+            tracing::warn!(target: "http.api.system", error = %e, "could not dismiss an agent plugin notice");
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "save_failed",
@@ -1946,7 +1946,7 @@ pub async fn dismiss_agent_plugin_notice(
             )
         }
         Err(e) => {
-            tracing::error!(target: "http.api.system", "Dismissing an agent plugin notice panicked: {}", e);
+            tracing::error!(target: "http.api.system", error = %e, "agent plugin notice dismissal task failed");
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
