@@ -43,6 +43,8 @@ export function useLastSessionRestore(params: {
 
   // Still on the entry the app started with. The key alone does not tell: Back to that entry has "default" again.
   const launching = useRef(true);
+  /** What was stored when the app started. */
+  const launchedWith = useRef<string | null>(null);
 
   useEffect(() => {
     if (location.pathname !== "/" || location.key !== "default") launching.current = false;
@@ -56,14 +58,23 @@ export function useLastSessionRestore(params: {
   useEffect(() => {
     /* eslint-disable react-you-might-not-need-an-effect/no-event-handler */
     if (!launching.current || !isStandalone()) return;
+    const forget = () => {
+      launching.current = false;
+      safeRemoveItem(LAST_SESSION_KEY);
+    };
     const saved = safeGetItem(LAST_SESSION_KEY);
-    if (!saved) return;
+    launchedWith.current ??= saved;
+    if (!saved || saved !== launchedWith.current) {
+      // Ends the launch: what another window stores must neither open here nor be deleted.
+      launching.current = false;
+      return;
+    }
     if (saved.startsWith(PLUGIN_PAGE_PREFIX)) {
       if (pluginPages === null) return;
       if (isListedPage(pluginPages, saved)) {
         navigate(saved, { replace: true });
       } else {
-        safeRemoveItem(LAST_SESSION_KEY);
+        forget();
       }
       return;
     }
@@ -76,7 +87,7 @@ export function useLastSessionRestore(params: {
       // Kept while the trash lookup is pending or failing; the rows landing re-run this effect.
       loadTrash();
     } else {
-      safeRemoveItem(LAST_SESSION_KEY);
+      forget();
     }
   }, [
     location.key,
