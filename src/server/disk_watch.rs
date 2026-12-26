@@ -51,6 +51,7 @@ pub(super) async fn build_disk_watch_entry(
         }
     };
     let signal = state.disk_changed.clone();
+    let dirty = state.disk_watch_dirty.clone();
     let profile = profile.to_owned();
     let shutdown = state.shutdown.clone();
     let join = crate::task_util::spawn_supervised(
@@ -61,7 +62,22 @@ pub(super) async fn build_disk_watch_entry(
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     ev = rx.recv() => match ev {
-                        Some(_) => signal.notify_one(),
+                        Some(event) => {
+                            let is_sessions_upsert =
+                                event.kind == crate::file_watch::FileEventKind::Upserted
+                                    && event.path.file_name().and_then(|n| n.to_str())
+                                        == Some("sessions.json");
+                            let mut guard = dirty
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if is_sessions_upsert {
+                                guard.profiles.insert(profile.clone());
+                            } else {
+                                guard.all = true;
+                            }
+                            drop(guard);
+                            signal.notify_one();
+                        }
                         None => break,
                     }
                 }
@@ -168,6 +184,11 @@ pub(crate) async fn add_profile_disk_watch(state: &Arc<AppState>, profile: &str)
 /// Remove the disk-watch subscription for `profile` (no-op if absent).
 pub(crate) async fn remove_profile_disk_watch(state: &Arc<AppState>, profile: &str) {
     let mut handles = state.disk_watch_handles.lock().await;
+    state
+        .disk_watch_self_writes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(profile);
     if let Some(entry) = handles.remove(profile) {
         drop_disk_watch_entry(entry);
         tracing::debug!(
@@ -191,6 +212,14 @@ pub(crate) async fn rename_profile_disk_watch(state: &Arc<AppState>, old: &str, 
         return;
     }
     let mut handles = state.disk_watch_handles.lock().await;
+    {
+        let mut self_writes = state
+            .disk_watch_self_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self_writes.remove(old);
+        self_writes.remove(new);
+    }
     if let Some(entry) = handles.remove(old) {
         drop_disk_watch_entry(entry);
     }
@@ -235,6 +264,13 @@ pub(super) async fn init_disk_watch_subscriptions_inner<F>(
         add_profile_disk_watch(&state, profile).await;
         hook(profile);
     }
+    {
+        let mut dirty = state
+            .disk_watch_dirty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        dirty.all = true;
+    }
     state.disk_changed.notify_one();
     let suffix = if with_hook { " (with hook)" } else { "" };
     tracing::info!(
@@ -244,11 +280,92 @@ pub(super) async fn init_disk_watch_subscriptions_inner<F>(
     );
 }
 
+/// Check whether `root/rel` is a regular file whose exact bytes match `expected`.
+/// Rejects non-regular files (such as FIFOs or symlinks) before reading so a
+/// replaced registry path can never block or bypass reload.
+fn regular_file_matches_digest(
+    root: &std::path::Path,
+    rel: &std::path::Path,
+    expected: super::state::SelfWriteDigest,
+) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(root.join(rel)) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() != expected.len {
+        return false;
+    }
+    let Ok(Some(bytes)) = crate::session::read_file_no_follow_bytes(root, rel) else {
+        return false;
+    };
+    if bytes.len() as u64 != expected.len {
+        return false;
+    }
+    use sha2::{Digest, Sha256};
+    let actual: [u8; 32] = Sha256::digest(&bytes).into();
+    actual == expected.sha256
+}
+
+fn should_skip_self_write_reload(
+    dirty: super::state::DiskWatchDirty,
+    self_writes: &std::sync::Mutex<
+        std::collections::HashMap<String, super::state::SelfWriteDigest>,
+    >,
+    resolve_profile_dir: impl Fn(&str) -> Option<std::path::PathBuf>,
+) -> bool {
+    if dirty.all || dirty.profiles.is_empty() {
+        return false;
+    }
+    let expected: Vec<(String, super::state::SelfWriteDigest)> = {
+        let map = self_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::with_capacity(dirty.profiles.len());
+        for profile in &dirty.profiles {
+            let Some(&digest) = map.get(profile) else {
+                return false;
+            };
+            out.push((profile.clone(), digest));
+        }
+        out
+    };
+    let rel = std::path::Path::new("sessions.json");
+    let mut mismatched = Vec::new();
+    for (profile, digest) in expected {
+        let matched = resolve_profile_dir(&profile)
+            .is_some_and(|dir| regular_file_matches_digest(&dir, rel, digest));
+        if !matched {
+            mismatched.push(profile);
+        }
+    }
+    if mismatched.is_empty() {
+        return true;
+    }
+    let mut map = self_writes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for profile in mismatched {
+        map.remove(&profile);
+    }
+    false
+}
+
 /// Background task: reload `state.instances` from disk on every wake of
 /// `state.disk_changed`. Mirrors `status_poll_loop`'s lock-acquisition
 /// pattern but does NOT touch tmux or `state.status_tx`. Polling stays
 /// canonical; this task is pure latency reduction.
 pub(super) async fn disk_watcher_consumer(state: Arc<AppState>) {
+    disk_watcher_consumer_observed(
+        state,
+        #[cfg(test)]
+        None,
+    )
+    .await;
+}
+
+pub(super) async fn disk_watcher_consumer_observed(
+    state: Arc<AppState>,
+    #[cfg(test)] events: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
+) {
     let mut retry = ReadRetry::default();
     let mut retry_in = None;
     let mut sessions_cache = super::reload::ProfileSessionsCache::default();
@@ -258,15 +375,51 @@ pub(super) async fn disk_watcher_consumer(state: Arc<AppState>) {
             _ = state.disk_changed.notified() => true,
             _ = tokio::time::sleep(retry_in.unwrap_or_default()), if retry_in.is_some() => false,
         };
+        let was_retrying = retry_in.is_some();
         retry_in = None;
         if state.shutdown.is_cancelled() {
             break;
         }
+        let dirty = {
+            let mut guard = state
+                .disk_watch_dirty
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
         let started = std::time::Instant::now();
+        if fresh_wake && !was_retrying && !dirty.all && !dirty.profiles.is_empty() {
+            let self_writes = state.disk_watch_self_writes.clone();
+            let skip = tokio::task::spawn_blocking(move || {
+                should_skip_self_write_reload(dirty, &self_writes, |profile| {
+                    crate::session::get_profile_dir_path(profile).ok()
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if skip {
+                tracing::trace!(
+                    target: "server.file_watch",
+                    "skipped self-write disk_watch echo reload"
+                );
+                #[cfg(test)]
+                if let Some(tx) = &events {
+                    let _ = tx.send(true);
+                }
+                continue;
+            }
+        }
         let namespace = state.profile_namespace.read().await;
         let reload_lane = state.reload_lane.lock().await;
         let lifecycle_turn = state.lifecycle.lock_reads().await;
         let snapshot_guard = state.session_service.disk_reload_guard().await;
+        // Clear retained self-write digests on every non-skipped reload so a
+        // digest never outlives the snapshot it describes.
+        state
+            .disk_watch_self_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let read_epoch = state
             .mutation_epoch
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -317,6 +470,10 @@ pub(super) async fn disk_watcher_consumer(state: Arc<AppState>) {
         .await;
         drop(reload_lane);
         drop(namespace);
+        #[cfg(test)]
+        if let Some(tx) = &events {
+            let _ = tx.send(false);
+        }
         tracing::trace!(
             target: "server.file_watch",
             latency_us = started.elapsed().as_micros() as u64,
@@ -596,5 +753,173 @@ mod tests {
             !titles.contains(&"doomed".to_string()),
             "a reload that was already waiting on the lock when the delete landed must still drop: {titles:?}"
         );
+    }
+
+    #[test]
+    fn self_write_echo_skips_matching_repeats_and_fails_open_on_edit_or_fifo() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let original = br#"[{"id":"aaa"}]"#;
+        std::fs::write(&path, original).unwrap();
+        let digest = super::super::state::SelfWriteDigest {
+            len: original.len() as u64,
+            sha256: Sha256::digest(original).into(),
+        };
+        let self_writes = std::sync::Mutex::new(std::collections::HashMap::from([(
+            "default".to_string(),
+            digest,
+        )]));
+        let dirty = || super::super::state::DiskWatchDirty {
+            all: false,
+            profiles: std::collections::HashSet::from(["default".to_string()]),
+        };
+        let resolve = |_: &str| Some(dir.path().to_path_buf());
+        assert!(should_skip_self_write_reload(
+            dirty(),
+            &self_writes,
+            resolve
+        ));
+        assert!(should_skip_self_write_reload(
+            dirty(),
+            &self_writes,
+            resolve
+        ));
+
+        std::fs::write(&path, br#"[{"id":"bbb"}]"#).unwrap();
+        assert!(!should_skip_self_write_reload(
+            dirty(),
+            &self_writes,
+            resolve
+        ));
+        assert!(self_writes.lock().unwrap().is_empty());
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("fifo.json");
+            nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            assert!(!regular_file_matches_digest(
+                dir.path(),
+                std::path::Path::new("fifo.json"),
+                digest
+            ));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disk_watcher_consumer_skips_passive_flush_and_reloads_external_delete() {
+        use crate::session::lifecycle::LifecycleKind;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _ = crate::session::get_profile_dir("echo-e2e").expect("profile dir");
+        let live = FileWatchService::new().expect("live svc");
+        let state = test_support::build_test_app_state_configured(Vec::new(), |state| {
+            test_support::replace_file_watch(state, live);
+        });
+        let mut rx_life = state.lifecycle.subscribe();
+        let (tx_ev, mut rx_ev) = tokio::sync::mpsc::unbounded_channel();
+        init_disk_watch_subscriptions(state.clone()).await;
+        let consumer = tokio::spawn(disk_watcher_consumer_observed(state.clone(), Some(tx_ev)));
+        // Consume bootstrap reload (false = full reload).
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx_ev.recv())
+            .await
+            .expect("bootstrap reload")
+            .expect("closed");
+        assert!(!first);
+
+        let mut a = Instance::new("a", "/tmp/a");
+        a.source_profile = "echo-e2e".to_string();
+        let mut b = Instance::new("b", "/tmp/b");
+        b.source_profile = "echo-e2e".to_string();
+        let seed_a = a.clone();
+        let seed_b = b.clone();
+        crate::session::Storage::new_unwatched("echo-e2e")
+            .expect("storage")
+            .update(move |rows, _| {
+                *rows = vec![seed_a, seed_b];
+                Ok(())
+            })
+            .expect("seed");
+        // Consume seed reload so lifecycle baseline has [a, b].
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(5), rx_ev.recv())
+                .await
+                .expect("seed reload")
+                .expect("closed")
+        );
+
+        let mut instances = vec![a.clone(), b.clone()];
+        let mut metadata = crate::server::reload::load_all_profiles(&state.file_watch)
+            .unwrap()
+            .metadata;
+        let publication = tokio::sync::RwLock::new(());
+        let transition = Arc::new(crate::session::StorageTransition::acquire().unwrap());
+        let guard = publication.write().await;
+        let mut bundles = std::collections::HashMap::new();
+        bundles.insert(
+            "echo-e2e".to_string(),
+            crate::server::status_poll::PassiveTransitionWrites::for_test_unread(vec![a
+                .id
+                .clone()]),
+        );
+        crate::server::status_poll::flush_passive_transition_writes(
+            state.file_watch.clone(),
+            &mut instances,
+            &mut metadata,
+            bundles,
+            &transition,
+            &guard,
+            Some(&state.disk_watch_self_writes),
+        )
+        .await
+        .unwrap();
+        drop(guard);
+        let echo_ev = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let ev = rx_ev.recv().await.expect("closed");
+                if ev {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("echo wake");
+        assert!(echo_ev, "pure passive flush echo must be skipped");
+
+        // External delete of b must fail open, reload, and report Deleted.
+        let keep_a = a.clone();
+        crate::session::Storage::new_unwatched("echo-e2e")
+            .expect("storage")
+            .update(move |rows, _| {
+                *rows = vec![keep_a];
+                Ok(())
+            })
+            .expect("delete b");
+        let del_ev = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let ev = rx_ev.recv().await.expect("closed");
+                if !ev {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("delete wake");
+        assert!(!del_ev, "external delete must trigger full reload");
+        let mut saw_deleted = false;
+        while let Ok(Ok(change)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx_life.recv()).await
+        {
+            if change.kind == LifecycleKind::Deleted && change.session_id == b.id {
+                saw_deleted = true;
+                break;
+            }
+        }
+        assert!(
+            saw_deleted,
+            "lifecycle subscribers must observe Deleted for b"
+        );
+        consumer.abort();
     }
 }

@@ -1441,6 +1441,7 @@ pub(super) async fn reload_state_instances_from_disk(
             passive,
             transition,
             &_publication,
+            Some(&state.disk_watch_self_writes),
         )
         .await
         {
