@@ -218,7 +218,7 @@ TUI and CLI forks inherit the parent tool, working directory, and conversation b
 
 The child gets its own AoE ID and native conversation. The parent row and transcript remain unchanged.
 
-A Claude terminal fork stopped before its first prompt forks from the parent again on the next start, using the parent as it is then. A fork on another account uses the copy made when it was forked or moved there. The start is refused if the parent conversation is gone, or if the project folder or configuration no longer matches the parent. With `auto_resume_on_restart = false`, starting or restarting it gives an empty conversation instead.
+A Claude terminal fork stopped before its first prompt forks from the parent again on the next start, using the parent as it is then. A fork on another account uses the copy made when it was forked or moved there. The start is refused if the parent conversation is gone, if the project folder or configuration no longer matches the parent, or if AoE can't read Claude's `projects` folder well enough to tell whether the fork has its own conversation. With `auto_resume_on_restart = false`, starting or restarting it gives an empty conversation instead.
 
 Only Prime Agent can fork into a sandbox. A CLI fork keeps the source's sandbox, so for any other agent, `aoe add --fork-from` on a sandboxed session is refused. To fork a sandboxed Claude session in Terminal view, use the TUI or the API with the sandbox off. See [Common managed resume and fork refusals](#common-managed-resume-and-fork-refusals).
 

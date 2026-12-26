@@ -130,31 +130,38 @@ pub fn claude_transcript_lookup_in(
     }
 }
 
-/// [`claude_transcript_lookup_in`], then every other project directory: `/cd` moves a transcript to
-/// another one, and `--resume` still finds it there. Another directory that denies access counts as
-/// missing, or one folder left by `sudo` would fail every session that was never prompted.
+/// [`claude_transcript_lookup_in`] over every project directory: `/cd` moves a transcript to another
+/// one, and `--resume` still finds it there. A directory that denies access counts as missing unless
+/// it is the launch one, or one folder left by `sudo` would fail every session never prompted.
 pub fn claude_transcript_lookup_in_store(
     store: &Path,
     agent_cwd: &str,
     session_id: &str,
 ) -> Option<bool> {
     use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
-    let in_launch_folder = claude_transcript_lookup_in(store, agent_cwd, session_id);
-    if in_launch_folder != Some(false) {
-        return in_launch_folder;
-    }
     let projects = match std::fs::read_dir(store.join("projects")) {
         Ok(projects) => projects,
         Err(error) => return (error.kind() == NotFound).then_some(false),
     };
+    let launch_folder = store
+        .join("projects")
+        .join(encode_claude_project_path(agent_cwd));
     let leaf = format!("{session_id}.jsonl");
     let mut unreadable = false;
     for project in projects {
-        match project.and_then(|project| std::fs::metadata(project.path().join(&leaf))) {
+        let Ok(project) = project else {
+            unreadable = true;
+            continue;
+        };
+        match std::fs::metadata(project.path().join(&leaf)) {
             Ok(metadata) if metadata.is_file() => return Some(true),
             Ok(_) => {}
             Err(error) => {
-                unreadable |= !matches!(error.kind(), NotFound | NotADirectory | PermissionDenied);
+                unreadable |= match error.kind() {
+                    NotFound | NotADirectory => false,
+                    PermissionDenied => project.path() == launch_folder,
+                    _ => true,
+                }
             }
         }
     }
@@ -211,6 +218,8 @@ mod tests {
         let missing = "99999999-2222-4333-8444-555555555555";
         let in_store = |cwd, sid| claude_transcript_lookup_in_store(store.path(), cwd, sid);
         assert_eq!(in_store("/moved-from", sid), Some(true));
+        let too_long_for_a_folder = format!("/{}", "long".repeat(80));
+        assert_eq!(in_store(&too_long_for_a_folder, sid), Some(true));
         assert_eq!(
             in_store("/missing", missing),
             None,
