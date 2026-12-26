@@ -512,3 +512,41 @@ test.describe("Long-press menu (mobile)", () => {
     expect(page.url()).toBe(urlBefore);
   });
 });
+
+test("Escape closes the command palette in front of a group menu first", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette.getByRole("combobox")).toBeFocused();
+
+  await page.keyboard.press("Escape");
+  await expect(palette).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("Escape closes Help in front of a group menu first", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("?");
+  const help = page.getByRole("dialog", { name: "Help" });
+  await expect(help).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});

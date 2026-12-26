@@ -184,7 +184,7 @@ const ProjectRow = memo(function ProjectRow({
       </div>
 
       {canModify && menu && (
-        <ContextMenu menu={menu} menuRef={menuRef} testId="sidebar-project-context-menu">
+        <ContextMenu menu={menu} menuRef={menuRef} testId="sidebar-project-context-menu" onClose={closeMenu}>
           {project.registeredProjects.map((reg) => (
             <MenuItem
               key={`${reg.scope}:${reg.path}`}
