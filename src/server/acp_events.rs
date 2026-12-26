@@ -1125,12 +1125,17 @@ fn holds_kept(
             .is_some_and(|last| landed == Some(last) || changes.iter().any(|(seq, _)| *seq == last))
 }
 
-/// The conversation id a landed `change` leaves on its row.
-fn conversation_after(change: &AcpSessionChange) -> Option<String> {
-    match change {
-        AcpSessionChange::Assigned(id) => Some(id.clone()),
-        AcpSessionChange::Reset(_) | AcpSessionChange::Cleared => None,
-    }
+/// The conversation id the landed `changes` leave on a row that held `prior`.
+fn conversation_after(changes: &[KeptChange], prior: &Option<String>) -> Option<String> {
+    changes
+        .iter()
+        .rev()
+        .find_map(|(_, change)| match change {
+            AcpSessionChange::Assigned(id) => Some(Some(id.clone())),
+            AcpSessionChange::Reset(_) | AcpSessionChange::Cleared => Some(None),
+            AcpSessionChange::Dropped => None,
+        })
+        .unwrap_or_else(|| prior.clone())
 }
 
 /// The leading changes a restart replayed and the conversation id they were kept against.
@@ -1148,15 +1153,21 @@ fn apply_kept_changes(row: &mut Instance, changes: &[KeptChange], replayed: &Rep
         changes[..replayed.count].partition_point(|(seq, _)| row.acp_change_seq >= Some(*seq));
     let moved_on = match changes[..landed].last() {
         None => row.acp_session_id != replayed.prior,
-        Some((seq, change)) if row.acp_change_seq == Some(*seq) => {
-            row.acp_session_id != conversation_after(change)
+        Some((seq, _)) if row.acp_change_seq == Some(*seq) => {
+            row.acp_session_id != conversation_after(&changes[..landed], &replayed.prior)
         }
         // The row recorded a later change, which the rest still follow.
         Some(_) => false,
     };
     let id = row.id.clone();
-    for (seq, change) in &changes[if moved_on { replayed.count } else { landed }..] {
-        apply_acp_session_change(row, &id, Some(change), false, false);
+    let from = if moved_on { replayed.count } else { landed };
+    for (at, (seq, change)) in changes.iter().enumerate().skip(from) {
+        // Only the fork's own launch logs an assignment for a row still waiting for one.
+        let forked = at < replayed.count
+            && row.fork_pending.is_some()
+            && row.acp_session_id.is_none()
+            && matches!(row.resume_intent, crate::session::ResumeIntent::Default);
+        apply_acp_session_change(row, &id, Some(change), forked, forked);
         row.acp_change_seq = Some(*seq);
     }
 }
@@ -1430,9 +1441,9 @@ fn logged_changes(
     Ok(changes)
 }
 
-/// The changes logged after `saved` that `row` does not reflect. A view or agent switch sets the
-/// conversation without an event, so a row that holds one owes only what follows its last logged
-/// assignment, and nothing when that is not in the log since `saved`.
+/// The changes logged after `saved` that `row` does not reflect. A row that holds a conversation
+/// owes what follows its last logged assignment, or, when that is not in the log since `saved`,
+/// the first clear and what follows it.
 fn owed_changes(
     store: &crate::acp::event_store::EventStore,
     row: &Instance,
@@ -1444,7 +1455,13 @@ fn owed_changes(
         Some(held) => changes
             .iter()
             .rposition(|(_, change)| matches!(change, AcpSessionChange::Assigned(id) if id == held))
-            .map_or(changes.len(), |at| at + 1),
+            .map(|at| at + 1)
+            .or_else(|| {
+                changes.iter().position(|(seq, change)| {
+                    *seq > saved && !matches!(change, AcpSessionChange::Assigned(_))
+                })
+            })
+            .unwrap_or(changes.len()),
     };
     Ok(changes.split_off(owed))
 }
@@ -1747,8 +1764,32 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
                     tracing::warn!(target: "acp.event_listener", session = %id,
                         profile = %entry.profile, generation = entry.generation,
                         "dropping identity changes kept for a launch the row no longer holds");
-                    kept.remove(&id);
-                    false
+                    let entry = kept.remove(&id).expect("found above");
+                    let queued = entry.assignment.map(|(frame, ..)| frame.seq);
+                    let last = queued.or(entry.changes.last().map(|(seq, _)| *seq));
+                    // An empty row records the drop, or a restart takes them from the event log.
+                    let empty = instances.iter().find(|row| {
+                        row.id == id && row.is_structured() && row.acp_session_id.is_none()
+                    });
+                    match empty.zip(last) {
+                        Some((row, last)) if row.acp_change_seq < Some(last) => {
+                            kept.insert(
+                                id.clone(),
+                                UnstoredSessionChange {
+                                    profile: row.source_profile.clone(),
+                                    generation: row.lifecycle_generation,
+                                    changes: vec![(last, AcpSessionChange::Dropped)],
+                                    assignment: None,
+                                    writing: false,
+                                    prior: None,
+                                    landed: None,
+                                    replayed: 0,
+                                },
+                            );
+                            true
+                        }
+                        _ => false,
+                    }
                 }
                 _ => false,
             }
@@ -2086,15 +2127,27 @@ async fn persist_assignment(
     from_replay: bool,
     behind: Option<(String, u64)>,
 ) -> Option<(String, crate::time::Timestamp)> {
+    if frame.worker_generation.is_some_and(|issued| {
+        state
+            .acp_supervisor
+            .current_lease(&frame.session_id)
+            .is_some_and(|lease| lease.epoch() != issued)
+    }) {
+        settle_assignment(state, frame, from_replay).await;
+        return None;
+    }
     // What the row holds once they landed, as the flush then drops the entry.
     let (landed, left) = state
         .unstored_session_changes
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&frame.session_id)
-        .map_or((None, None), |entry| match entry.changes.last() {
-            Some((seq, change)) => (Some(*seq), conversation_after(change)),
-            None => (entry.landed, entry.prior.clone()),
+        .map_or((None, None), |entry| {
+            let last = entry.changes.last().map(|(seq, _)| *seq);
+            (
+                last.or(entry.landed),
+                conversation_after(&entry.changes, &entry.prior),
+            )
         });
     // A kept clear must land before this assignment, or its retry would erase it.
     flush_unstored_session_changes(state, &frame.session_id).await;
@@ -2153,7 +2206,7 @@ async fn persist_assignment(
     }
     match save_assignment(state, frame, assigned_id, from_replay).await {
         Ok(idle) => {
-            settle_queued_assignment(state, frame, from_replay).await;
+            settle_assignment(state, frame, from_replay).await;
             idle
         }
         Err(error) => {
@@ -2164,81 +2217,66 @@ async fn persist_assignment(
     }
 }
 
-/// Record in the row that `frame`'s assignment was dropped, so a restart does not bring it back
-/// from the journal or the event log. A replay that was not queued drops nothing.
-async fn record_dropped_assignment(
+/// Forget `frame`'s assignment once its write landed or proved superseded. A dropped one is kept
+/// as a change of its own until the row records it, so neither a retry nor a restart brings it
+/// back. A replay that was not queued drops nothing.
+async fn settle_assignment(
     state: &Arc<AppState>,
     frame: &crate::acp::protocol::AcpBroadcastFrame,
     from_replay: bool,
 ) {
-    use crate::session::SessionStore;
     let (id, seq) = (frame.session_id.clone(), frame.seq);
-    let unrecorded = state
+    let row = state
         .instances
         .read()
         .await
         .iter()
-        .find(|row| row.id == id && row.acp_change_seq < Some(seq))
-        .map(|row| row.source_profile.clone());
-    let profile = match state
-        .unstored_session_changes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&id)
-    {
-        None if from_replay => return,
-        // The marker would pass a change still kept ahead of it.
-        Some(entry) if !entry.awaits_only(seq) => return,
-        _ => unrecorded,
-    };
-    let Some(profile) = profile else {
-        return;
-    };
-    let owner = state.clone();
-    let marked = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let native =
-            crate::server::session_store::NativeSessionStore::open_own_profile(owner, &profile)?;
-        let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
-        native.commit_metadata(&mut |rows, _| {
-            if let Some(row) = rows
-                .iter_mut()
-                .find(|row| row.id == id && row.acp_change_seq < Some(seq))
-            {
-                row.acp_change_seq = Some(seq);
-            }
-            Ok(())
-        })
-    })
-    .await;
-    if let Err(error) = marked
-        .map_err(anyhow::Error::from)
-        .and_then(|marked| marked)
-    {
-        tracing::warn!(target: "acp.event_listener", session = %frame.session_id,
-            "dropped assignment not recorded in the row: {error:#}");
-    }
-}
-
-/// Drop `frame`'s own queued copy once its write landed or proved superseded.
-async fn settle_queued_assignment(
-    state: &Arc<AppState>,
-    frame: &crate::acp::protocol::AcpBroadcastFrame,
-    from_replay: bool,
-) {
-    record_dropped_assignment(state, frame, from_replay).await;
-    {
+        .find(|row| row.id == id)
+        .cloned();
+    let dropped = {
         let mut kept = state
             .unstored_session_changes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if kept
-            .get(&frame.session_id)
-            .is_some_and(|entry| entry.awaits_only(frame.seq))
-        {
-            kept.remove(&frame.session_id);
+        let recorded = row
+            .as_ref()
+            .is_none_or(|row| row.acp_change_seq >= Some(seq));
+        match kept.get(&id) {
+            Some(entry) if entry.awaits_only(seq) && recorded => {
+                kept.remove(&id);
+                None
+            }
+            Some(entry) => {
+                // A later change or assignment supersedes it anyway.
+                let last = entry.changes.last().map(|(last, _)| *last);
+                let later = last >= Some(seq)
+                    || entry.assignment.as_ref().is_some_and(|(f, ..)| f.seq > seq);
+                (!recorded && !later)
+                    .then(|| (entry.profile.clone(), entry.generation, entry.prior.clone()))
+            }
+            None => row.filter(|_| !recorded && !from_replay).map(|row| {
+                (
+                    row.source_profile,
+                    row.lifecycle_generation,
+                    row.acp_session_id,
+                )
+            }),
         }
+    };
+    let Some((profile, generation, prior)) = dropped else {
+        store_unstored_session_changes(state).await;
+        return;
+    };
+    let owner = state.clone();
+    let recorded = tokio::task::spawn_blocking(move || {
+        let change = Some((seq, AcpSessionChange::Dropped));
+        persist_or_keep(&owner, profile, &id, generation, change, prior)
+    })
+    .await;
+    if let Err(error) = recorded.map_err(anyhow::Error::from).and_then(|done| done) {
+        tracing::warn!(target: "acp.event_listener", session = %frame.session_id,
+            "dropped assignment not recorded yet, kept for retry: {error:#}");
     }
-    store_unstored_session_changes(state).await;
 }
 
 /// Write the assignment; `Ok` once it landed or proved superseded, `Err` on a refusal.
@@ -3632,6 +3670,7 @@ pub(super) fn apply_acp_session_change(
                 inst.import_pending = None;
             }
         }
+        AcpSessionChange::Dropped => return None,
         AcpSessionChange::Cleared => {
             tracing::info!(
                 target: "acp.event_listener",
@@ -3676,6 +3715,8 @@ pub(super) enum AcpSessionChange {
     /// restart starts a fresh `session/new` instead of resurrecting the
     /// pre-clear conversation via `session/load`. See #3080.
     Cleared,
+    /// An assignment that was dropped. It changes nothing; only its seq is recorded.
+    Dropped,
 }
 
 pub(super) fn derive_acp_session_change(event: &crate::acp::Event) -> Option<AcpSessionChange> {
@@ -5283,6 +5324,8 @@ mod tests {
             ("queued", true),
             // After its worker was replaced, before and after the clear lands.
             ("kept", false),
+            ("kept, replacement gone", false),
+            ("kept, crash", false),
             ("landed", false),
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
@@ -5292,17 +5335,27 @@ mod tests {
             if observed == "queued" {
                 observe().await;
             }
-            let journal = std::fs::read(journal_path().unwrap()).unwrap();
+            let mut journal = std::fs::read(journal_path().unwrap()).unwrap();
             state.acp_supervisor.test_respawn_worker(&id).await;
-            if observed == "kept" {
+            if observed.starts_with("kept") {
                 observe().await;
             }
-            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
-            retry_unstored_session_changes(&state).await;
-            if observed == "landed" {
-                observe().await;
+            if observed == "kept, replacement gone" {
+                state.acp_supervisor.test_remove_worker(&id).await;
+                assert!(state.acp_supervisor.current_lease(&id).is_none());
             }
-            assert!(state.unstored_session_changes.lock().unwrap().is_empty());
+            if observed == "kept, crash" {
+                journal = std::fs::read(journal_path().unwrap()).unwrap();
+            } else {
+                *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+                retry_unstored_session_changes(&state).await;
+                if observed == "landed" {
+                    observe().await;
+                }
+                assert!(state.unstored_session_changes.lock().unwrap().is_empty());
+                let disk = test_support::load_instances_from_disk_for_test("default");
+                assert_eq!(disk[0].acp_session_id, None, "{observed}");
+            }
             drop(state);
 
             let state = restart_on_journal(&journal).await;
@@ -5340,8 +5393,7 @@ mod tests {
         assert_eq!(state.acp_supervisor.latest_seq(&id), 50);
     }
 
-    /// Changes that reached only the event log before a crash land after the restart, unless the
-    /// row holds a conversation the log does not lead to.
+    /// Changes that reached only the event log before a crash land after the restart.
     #[tokio::test]
     #[serial_test::serial]
     async fn logged_changes_land_after_a_crash_before_their_save() {
@@ -5362,8 +5414,11 @@ mod tests {
             (NEW, Some(1), true, NEW),
             // The assignment at 3 was dropped.
             (None, Some(3), true, None),
-            (Some("carried"), Some(1), false, Some("carried")),
-            (Some("carried"), Some(0), false, Some("carried")),
+            // A switch that carries a conversation in records the log's end.
+            (Some("carried"), Some(2), false, Some("carried")),
+            (Some("carried"), Some(2), true, Some("carried")),
+            // The change at 1 was dropped, so the clear after it is still owed.
+            (Some("kept"), Some(1), false, None),
             (OLD, Some(2), false, OLD),
             (OLD, None, false, OLD),
             (None, None, true, None),
@@ -5394,6 +5449,60 @@ mod tests {
             assert!(disk[0].fork_pending.is_none(), "{case}");
             assert!(state.unstored_session_changes.lock().unwrap().is_empty());
         }
+    }
+
+    /// A fork's logged first assignment completes the fork after a crash before its save.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_logged_fork_assignment_completes_the_fork_after_a_crash() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("fork", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.fork_pending = Some("parent".into());
+        let id = row.id.clone();
+        let state = test_support::build_native_test_app_state(vec![row]).await;
+        let store = &state.acp_event_store;
+        store
+            .record(&id, 1, &assigned(&id, 1, "child", 1).event)
+            .unwrap();
+        recover_logged_changes(&state).await;
+        retry_unstored_session_changes(&state).await;
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id.as_deref(), Some("child"));
+        assert!(disk[0].fork_pending.is_none());
+    }
+
+    /// Changes dropped with the launch they were kept for do not return to an empty row from the
+    /// event log.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn changes_dropped_with_their_launch_do_not_return_from_the_log() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id, epoch) = refused_clear_behind_a_worker().await;
+        let frame = assigned(&id, 3, "new", epoch);
+        persist_assigned_observation(&state, &frame, "new".into(), false).await;
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                rows[0].lifecycle_generation += 1;
+                rows[0].acp_session_id = None;
+                rows[0].acp_change_seq = Some(1);
+                Ok(())
+            })
+            .unwrap();
+        let rows = test_support::load_instances_from_disk_for_test("default");
+        *state.instances.write().await = rows;
+        test_support::refresh_canonical_metadata_for_test(&state).await;
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+        retry_unstored_session_changes(&state).await;
+        assert!(state.unstored_session_changes.lock().unwrap().is_empty());
+
+        let store = &state.acp_event_store;
+        store.record(&id, 3, &frame.event).unwrap();
+        recover_logged_changes(&state).await;
+        retry_unstored_session_changes(&state).await;
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id, None);
     }
 
     /// A Daemon that dies once a kept clear landed and left the journal, with the assignment

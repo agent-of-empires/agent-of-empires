@@ -223,6 +223,7 @@ async fn commit_structured_view(
     let inst_for_transition = instance.clone();
     let profile = instance.source_profile.clone();
     let commit_state = state.clone();
+    let logged = state.acp_supervisor.latest_seq(&instance.id);
     let binding_for_transition = selected_binding.cloned();
     let acp_agent = agent_name.to_owned();
     let transition = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
@@ -280,6 +281,8 @@ async fn commit_structured_view(
             );
             slot.ensure_startable()?;
             slot.view = View::Structured;
+            // What an earlier Structured view logged is not owed to this one.
+            slot.acp_change_seq = slot.acp_change_seq.max(Some(logged));
             slot.resume_intent = ResumeIntent::Default;
             if let Some(binding) = &binding_for_transition {
                 slot.agent_session_id = Some(binding.session_id.clone());
@@ -5117,7 +5120,11 @@ mod tests {
                 make_transcripts_unreadable(home.path());
             }
             let (mut state, mut launches) = state_recording_launches(row.clone()).await;
+            // An earlier Structured view logged up to here.
+            state.acp_supervisor.observe_stored_seq(&row.id, 9);
             commit_switch(&state, &row).await;
+            let logged = state.instances.read().await[0].acp_change_seq;
+            assert_eq!(logged, Some(9), "{case}");
             if restarted {
                 let mut stored = crate::session::Storage::open_unwatched("default")
                     .unwrap()

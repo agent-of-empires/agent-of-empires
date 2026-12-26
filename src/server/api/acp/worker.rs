@@ -1267,6 +1267,7 @@ async fn complete_agent_switch(
     target: &str,
     model: Option<&str>,
     launch_epoch: u64,
+    before_seq: u64,
 ) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     let exclusion =
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await?;
@@ -1277,7 +1278,7 @@ async fn complete_agent_switch(
             .await,
         crate::session::LifecycleReservationError::Superseded
     );
-    persist_agent_switch(store, id, target, model, exclusion).await
+    persist_agent_switch(store, id, target, model, before_seq, exclusion).await
 }
 
 async fn persist_agent_switch(
@@ -1285,6 +1286,7 @@ async fn persist_agent_switch(
     id: &str,
     target: &str,
     model: Option<&str>,
+    before_seq: u64,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     use crate::session::SessionStore;
@@ -1299,6 +1301,8 @@ async fn persist_agent_switch(
                 .ok_or(crate::session::SessionGone)?;
             instance.agent_name = Some(target.clone());
             instance.acp_session_id = None;
+            // What the previous agent logged is not owed to this one.
+            instance.acp_change_seq = instance.acp_change_seq.max(Some(before_seq));
             instance.import_pending = None;
             instance.acp_effort = None;
             if !instance.yolo_mode {
@@ -1478,16 +1482,23 @@ pub async fn switch_acp_agent(
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
         return supervisor_error_response("spawn failed", &e);
     }
-    let _exclusion =
-        match complete_agent_switch(&state, native, &id, &target, model.as_deref(), launch_epoch)
-            .await
-        {
-            Ok(exclusion) => exclusion,
-            Err(error) if is_store_write_failure(&error) => {
-                return persist_failure_response(&state, &id, "agent switch", &error).await;
-            }
-            Err(error) => return launch_error_response("agent switch completion", &error),
-        };
+    let _exclusion = match complete_agent_switch(
+        &state,
+        native,
+        &id,
+        &target,
+        model.as_deref(),
+        launch_epoch,
+        before_seq,
+    )
+    .await
+    {
+        Ok(exclusion) => exclusion,
+        Err(error) if is_store_write_failure(&error) => {
+            return persist_failure_response(&state, &id, "agent switch", &error).await;
+        }
+        Err(error) => return launch_error_response("agent switch completion", &error),
+    };
     crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
 
     let reason = req
@@ -3382,7 +3393,7 @@ mod tests {
             let (native, exclusion) = launch_store_for(&state, &launch_row, exclusion)
                 .await
                 .unwrap();
-            let _exclusion = persist_agent_switch(native, &id, "codex", requested, exclusion)
+            let _exclusion = persist_agent_switch(native, &id, "codex", requested, 7, exclusion)
                 .await
                 .unwrap();
 
@@ -3395,6 +3406,7 @@ mod tests {
                 "requested {requested:?}: the disk row is what a restart reads"
             );
             assert_eq!(stored.acp_session_id, None);
+            assert_eq!(stored.acp_change_seq, Some(7));
             assert_eq!(stored.acp_effort, None);
             // yolo keeps the explicit mode, else the new agent's bypass mode wins
             let kept = yolo.then(|| "plan".to_string());
