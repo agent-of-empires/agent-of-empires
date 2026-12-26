@@ -3419,6 +3419,40 @@ mod tests {
         assert!(!store.has_unsaved_changes());
     }
 
+    #[tokio::test]
+    async fn no_op_cleanup_retry_persists_a_deletion_whose_write_was_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("push.subscriptions.json");
+        let store = SubscriptionStore::load_or_empty(path.clone());
+        store
+            .upsert(subscription("https://p/a", Some("gone-session")))
+            .await
+            .unwrap();
+        assert!(!store.has_unsaved_changes());
+
+        // A cleanup drops the row in memory, then its queued write never runs: the writer
+        // that held the lock clears the store-wide flag before the cleanup can write.
+        {
+            let mut guard = store.subs.write().await;
+            guard.remove("https://p/a");
+            store.mark_dirty(&["https://p/a".to_string()]);
+        }
+        store.pending_persist.store(false, Ordering::SeqCst);
+
+        // A retry for a session no longer in memory drops nothing, yet the deletion is
+        // still unsaved and must reach disk.
+        assert_eq!(
+            store
+                .drop_login_sessions(&["unrelated".to_string()])
+                .await
+                .unwrap(),
+            0
+        );
+        let on_disk: Vec<Subscription> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(on_disk.is_empty());
+    }
+
     #[test]
     fn session_pushes_target_the_active_dashboard_device_and_fall_back() {
         let sub = |endpoint: &str, client: Option<[u8; 32]>| Subscription {
