@@ -150,4 +150,23 @@ test.describe("Sidebar project pin/unpin", () => {
     await page.keyboard.press("Escape");
     await expect(menu).toBeHidden();
   });
+
+  test("Escape closes Help first while a project menu item holds focus", async ({ page }) => {
+    await mockApis(page, [], [{ name: "repo-b", path: "/tmp/repo-b", scope: "global", pinned: false }]);
+    await page.goto("/");
+    await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+    await page.getByTestId("sidebar-project-row").filter({ hasText: "repo-b" }).click({ button: "right" });
+    const menu = page.getByTestId("sidebar-project-context-menu");
+    await page.getByTestId("sidebar-project-context-menu-edit").focus();
+    await page.keyboard.press("?");
+    const help = page.getByRole("dialog", { name: "Help" });
+    await expect(help).toBeVisible();
+
+    await page.keyboard.press("Escape");
+    await expect(help).toBeHidden();
+    await expect(menu).toBeVisible();
+
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+  });
 });

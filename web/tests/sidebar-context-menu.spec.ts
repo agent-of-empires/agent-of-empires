@@ -465,3 +465,21 @@ test("a held Escape keeps the row menu when the palette returns focus to the row
   await page.keyboard.press("Escape");
   await expect(menu(page)).toBeHidden();
 });
+
+test("Escape closes Help first while a group menu item holds focus", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await groupMenu.getByRole("button").first().focus();
+  await page.keyboard.press("?");
+  const help = page.getByRole("dialog", { name: "Help" });
+  await expect(help).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});

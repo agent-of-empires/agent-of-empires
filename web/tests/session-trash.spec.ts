@@ -133,8 +133,11 @@ test.describe("Multi-session workspace trash", () => {
     await trashRows(page).first().click({ button: "right" });
     const menu = page.getByTestId("sidebar-trash-context-menu");
     await expect(menu).toBeVisible();
-    await page.keyboard.press("Escape");
+    await page.keyboard.down("Escape");
     await expect(menu).toBeHidden();
+    // A second keydown without a keyup is a repeat.
+    await page.keyboard.down("Escape");
+    await page.keyboard.up("Escape");
     await expect(page.getByTestId("sidebar-trash-menu")).toBeVisible();
   });
 

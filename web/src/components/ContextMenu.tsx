@@ -31,6 +31,23 @@ import { moveMenuFocus } from "./menuFocus";
 
 // Below Tailwind's `md`, where `sheetOnMobile` docks the menu as a sheet.
 const MOBILE_QUERY = "(max-width: 767.98px)";
+
+/** The Escape that closed a menu stays that menu's until its keyup: its repeats reach nothing underneath. */
+function keepHeldEscape() {
+  const swallow = (e: globalThis.KeyboardEvent) => {
+    if (e.key !== "Escape" || !e.repeat) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  };
+  const release = (e: globalThis.KeyboardEvent) => {
+    if (e.key !== "Escape") return;
+    window.removeEventListener("keydown", swallow, true);
+    window.removeEventListener("keyup", release, true);
+  };
+  window.addEventListener("keydown", swallow, true);
+  window.addEventListener("keyup", release, true);
+}
+
 /** A phone's floating menu is frosted; a menu docked as a sheet takes SHEET instead. */
 /** MENU_HEADING's type, for a heading row that sets its own padding. */
 
@@ -106,6 +123,7 @@ export function ContextMenu({
       // Some callers focus their opener on close; focus already outside the menu stays put.
       const active = document.activeElement;
       const outside = active instanceof HTMLElement && active !== document.body && !menuRef.current?.contains(active);
+      keepHeldEscape();
       onClose();
       if (outside) active.focus({ preventScroll: true });
     };
@@ -154,6 +172,7 @@ export function ContextMenu({
         onKeyDown={(e) => {
           if (e.key === "Escape" && onClose) {
             e.preventDefault();
+            keepHeldEscape();
             onClose();
           }
         }}
