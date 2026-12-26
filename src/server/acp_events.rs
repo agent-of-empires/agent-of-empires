@@ -1125,6 +1125,14 @@ fn holds_kept(
             .is_some_and(|last| landed == Some(last) || changes.iter().any(|(seq, _)| *seq == last))
 }
 
+/// The conversation id a landed `change` leaves on its row.
+fn conversation_after(change: &AcpSessionChange) -> Option<String> {
+    match change {
+        AcpSessionChange::Assigned(id) => Some(id.clone()),
+        AcpSessionChange::Reset(_) | AcpSessionChange::Cleared => None,
+    }
+}
+
 /// The leading changes a restart replayed and the conversation id they were kept against.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Replayed {
@@ -1141,11 +1149,7 @@ fn apply_kept_changes(row: &mut Instance, changes: &[KeptChange], replayed: &Rep
     let moved_on = match changes[..landed].last() {
         None => row.acp_session_id != replayed.prior,
         Some((seq, change)) if row.acp_change_seq == Some(*seq) => {
-            let left = match change {
-                AcpSessionChange::Assigned(id) => Some(id),
-                AcpSessionChange::Reset(_) | AcpSessionChange::Cleared => None,
-            };
-            row.acp_session_id.as_ref() != left
+            row.acp_session_id != conversation_after(change)
         }
         // The row recorded a later change, which the rest still follow.
         Some(_) => false,
@@ -1345,8 +1349,9 @@ static JOURNAL_WRITES_FAIL: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Keep the clears the last Daemon logged but died before saving or journaling, with what
-/// followed them. Only a row still holding the conversation of its last saved change is matched
-/// to the log. Run before anything launches.
+/// followed them. A journaled entry gains every later logged change; otherwise only a row still
+/// holding the conversation of its last saved change is matched to the log. Run before anything
+/// launches.
 pub(crate) async fn recover_logged_clears(state: &Arc<AppState>) {
     let rows: Vec<_> = state
         .instances
@@ -1358,8 +1363,27 @@ pub(crate) async fn recover_logged_clears(state: &Arc<AppState>) {
         .collect();
     let owner = state.clone();
     let _ = tokio::task::spawn_blocking(move || {
+        let store = &owner.acp_event_store;
+        for (id, entry) in owner
+            .unstored_session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            let Some((last, _)) = entry.changes.last() else {
+                continue;
+            };
+            match logged_changes(store, id, *last) {
+                Ok(later) => {
+                    entry.changes.extend(later);
+                    entry.replayed = entry.changes.len();
+                }
+                Err(error) => tracing::warn!(target: "acp.event_listener", session = %id,
+                    "could not look for later changes in the event log: {error:#}"),
+            }
+        }
         for (row, saved) in rows {
-            match logged_changes_after(&owner.acp_event_store, &row, saved) {
+            match logged_clear(store, &row, saved) {
                 Ok(changes) if changes.is_empty() => {}
                 Ok(changes) => {
                     tracing::info!(target: "acp.event_listener", session = %row.id,
@@ -1389,8 +1413,24 @@ pub(crate) async fn recover_logged_clears(state: &Arc<AppState>) {
     .await;
 }
 
+/// The identity changes logged after seq `after`, oldest first.
+fn logged_changes(
+    store: &crate::acp::event_store::EventStore,
+    id: &str,
+    after: u64,
+) -> anyhow::Result<Vec<KeptChange>> {
+    let mut changes = Vec::new();
+    let mut through = i64::MAX as u64;
+    while let Some((seq, event)) = store.handoff_context_event(id, after, through)? {
+        changes.extend(derive_acp_session_change(&event).map(|change| (seq, change)));
+        through = seq - 1;
+    }
+    changes.reverse();
+    Ok(changes)
+}
+
 /// The first clear or reset logged after seq `saved`, and the identity changes behind it.
-fn logged_changes_after(
+fn logged_clear(
     store: &crate::acp::event_store::EventStore,
     row: &Instance,
     saved: u64,
@@ -1400,13 +1440,7 @@ fn logged_changes_after(
     if held != row.acp_session_id.clone().map(AcpSessionChange::Assigned) {
         return Ok(Vec::new());
     }
-    let mut changes = Vec::new();
-    let mut through = i64::MAX as u64;
-    while let Some((seq, event)) = store.handoff_context_event(&row.id, saved, through)? {
-        changes.extend(derive_acp_session_change(&event).map(|change| (seq, change)));
-        through = seq - 1;
-    }
-    changes.reverse();
+    let mut changes = logged_changes(store, &row.id, saved)?;
     let clear = changes
         .iter()
         .position(|(_, change)| !matches!(change, AcpSessionChange::Assigned(_)));
@@ -2059,12 +2093,16 @@ async fn persist_assignment(
         settle_queued_assignment(state, frame).await;
         return None;
     }
-    let landed = state
+    // What the row holds once they landed, as the flush then drops the entry.
+    let (landed, left) = state
         .unstored_session_changes
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&frame.session_id)
-        .and_then(|entry| entry.changes.last().map(|(seq, _)| *seq).or(entry.landed));
+        .map_or((None, None), |entry| match entry.changes.last() {
+            Some((seq, change)) => (Some(*seq), conversation_after(change)),
+            None => (entry.landed, entry.prior.clone()),
+        });
     // A kept clear must land before this assignment, or its retry would erase it.
     flush_unstored_session_changes(state, &frame.session_id).await;
     let save = 'queue: {
@@ -2094,7 +2132,7 @@ async fn persist_assignment(
             Some((profile, generation)) => {
                 let prior = kept
                     .get(&frame.session_id)
-                    .and_then(|entry| entry.prior.clone());
+                    .map_or(left, |entry| entry.prior.clone());
                 // A change kept meanwhile drops it, as it follows this assignment.
                 kept.insert(
                     frame.session_id.clone(),
@@ -5310,6 +5348,92 @@ mod tests {
             assert_eq!(disk[0].acp_session_id.as_deref(), expected, "{case}");
             assert!(state.unstored_session_changes.lock().unwrap().is_empty());
         }
+    }
+
+    /// A clear that reached only the event log follows an assignment the journal still owed, so a
+    /// restart does not bring back the conversation it cleared.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_logged_clear_follows_the_journaled_assignment() {
+        for (landed, reassigned) in [(false, false), (true, false), (true, true)] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (state, id, epoch) = refused_clear_behind_a_worker().await;
+            let frame = assigned(&id, 1, "new", epoch);
+            persist_assigned_observation(&state, &frame, "new".into(), false).await;
+            let journal = std::fs::read(journal_path().unwrap()).unwrap();
+            if landed {
+                *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+                assert!(!flush_unstored_session_changes(&state, &id).await);
+            }
+            drop(state);
+
+            let state = restart_on_journal(&journal).await;
+            let store = &state.acp_event_store;
+            store.record(&id, 1, &frame.event).unwrap();
+            store
+                .record(&id, 2, &crate::acp::Event::SessionCleared)
+                .unwrap();
+            if reassigned {
+                let next = assigned(&id, 3, "next", epoch);
+                store.record(&id, 3, &next.event).unwrap();
+            }
+            recover_logged_clears(&state).await;
+            retry_unstored_session_changes(&state).await;
+            let disk = test_support::load_instances_from_disk_for_test("default");
+            let expected = reassigned.then_some("next");
+            assert_eq!(disk[0].acp_session_id.as_deref(), expected, "{landed}");
+            assert!(!journal_path().unwrap().exists());
+        }
+    }
+
+    /// An assignment that lands a replayed one ahead of it survives a crash before its own save.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_assignment_behind_a_replayed_one_outlives_a_crash() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id, epoch) = refused_clear_behind_a_worker().await;
+        let frame = assigned(&id, 1, "new", epoch);
+        persist_assigned_observation(&state, &frame, "new".into(), false).await;
+        drop(state);
+
+        let journal = std::fs::read(journal_path().unwrap()).unwrap();
+        let state = restart_on_journal(&journal).await;
+        let next = assigned(&id, 2, "next", epoch);
+        let queued = || {
+            let kept = state.unstored_session_changes.lock().unwrap();
+            kept.get(&id).is_some_and(|entry| entry.awaits_only(2))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut save = Box::pin(persist_assigned_observation(
+            &state,
+            &next,
+            "next".into(),
+            false,
+        ));
+        // Not polled again once it is queued, so its save never starts.
+        while !queued() {
+            assert!(std::time::Instant::now() < deadline, "never queued");
+            assert!(futures_util::FutureExt::now_or_never(&mut save).is_none());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let journal = loop {
+            assert!(std::time::Instant::now() < deadline, "never journaled");
+            let journal = std::fs::read_to_string(journal_path().unwrap()).unwrap_or_default();
+            if journal.contains("next") {
+                break journal;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        drop(save);
+        drop(state);
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
+
+        let state = restart_on_journal(journal.as_bytes()).await;
+        retry_unstored_session_changes(&state).await;
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id.as_deref(), Some("next"));
+        assert!(!journal_path().unwrap().exists());
     }
 
     /// A journal that cannot be written neither blocks a clear nor drops a refused one.
