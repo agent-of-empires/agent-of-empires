@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 
 use super::AppState;
 use crate::acp::event_store::EventStore;
+use crate::acp::state::StartupCause;
 use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
@@ -38,6 +39,7 @@ use resume::{resume_one, ResumeTarget};
 /// Crash-loop budget (#1945): temporary admission and capacity refusals refund their entry.
 /// Exhaustion parks a session until explicit retry.
 const RECONCILER_MAX_RESPAWNS_IN_WINDOW: usize = 5;
+const PARK_NOTICE_ATTEMPTS: usize = 5;
 const RECONCILER_RESPAWN_WINDOW: Duration = Duration::from_secs(60);
 
 /// Parallel resume cap; each claude-agent-acp boot is memory-heavy (#1088).
@@ -100,6 +102,43 @@ fn park_message(project_path: &str) -> String {
     } else {
         format!("{base} Retry from the dashboard once the underlying issue is fixed.")
     }
+}
+
+/// Publishes the park notice, unless the newest startup error names a folder to fix: the notice
+/// would replace the only banner that says how. The seq check covers a Retry from a Stopped row,
+/// whose error is published without the instance lock.
+async fn publish_park_notice(state: &Arc<AppState>, id: &str, message: String) {
+    let supervisor = &state.acp_supervisor;
+    let notice = crate::acp::Event::AgentStartupError {
+        message,
+        cause: None,
+        scheduled_wake: false,
+    };
+    for _ in 0..PARK_NOTICE_ATTEMPTS {
+        let Some(seq) = supervisor.settled_seq(id) else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        };
+        let newest = query_flushed(
+            supervisor,
+            &state.acp_event_store,
+            id,
+            "startup error",
+            EventStore::unassigned_startup_error,
+        )
+        .await
+        .flatten();
+        #[cfg(test)]
+        crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#park")).await;
+        if matches!(
+            newest,
+            Some((_, _, Some(StartupCause::SandboxConfigUnreadable { .. })))
+        ) || supervisor.publish_if_seq(id, &notice, seq)
+        {
+            return;
+        }
+    }
+    tracing::warn!(target: "acp.supervisor", session = %id, "park notice not published");
 }
 
 /// Banner for a session whose queued prompts wait behind a durable stop.
@@ -545,14 +584,16 @@ pub async fn reconcile_acp_workers(
                 "structured-view worker respawn budget exhausted; parking session"
             );
             if parked.insert(id.clone()) {
-                crate::server::api::publish_startup_error_if_current(
+                let admission = crate::server::api::admit_startup_error(
                     state,
                     &id,
                     &target.source_profile,
                     target.lifecycle_generation,
-                    park_message(&target.project_path),
                 )
                 .await;
+                if admission.is_some() {
+                    publish_park_notice(state, &id, park_message(&target.project_path)).await;
+                }
             }
             attempted.insert(id);
             continue;
@@ -1060,6 +1101,7 @@ mod tests {
         );
         tick.run(&state).await;
         assert!(tick.parked.contains(&id));
+        assert_eq!(test_fixtures::startup_errors(&state, &id), 1, "park notice");
 
         restart_fixture(state.clone(), &id).await;
         assert_eq!(
@@ -1853,6 +1895,87 @@ mod tests {
                 assert!(commands.lock().unwrap().contains(&"reset_session"));
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_folder_the_daemon_cannot_open_is_named_in_the_startup_error() {
+        use crate::server::acp_sandbox::test_support as docker;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let id = "s-unreadable-config";
+        let inside = format!(".claude/sandbox-v2/{id}/sessions");
+        let mut failures = Vec::new();
+        for (folder, in_store) in [(&*inside, true), (".claude/projects/blocked", false)] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let (_runtime, _path) = docker::construction_runtime();
+            let _hooks = docker::ConstructionHookCleanup(id.into());
+            let project = tempfile::TempDir::new().unwrap();
+            let project_path = project.path().to_string_lossy();
+            let inst = test_fixtures::sandboxed_instance(home.path(), id, &project_path, true);
+            let blocked =
+                crate::session::test_support::block_config_folder(home.path(), &inst, folder);
+            let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+            let path = blocked.0.to_str().unwrap();
+            let cause = serde_json::json!({"kind": "sandbox_config_unreadable", "path": path});
+            let newest = || {
+                let (message, _, got) =
+                    (state.acp_event_store.unassigned_startup_error(id)).unwrap_or_default();
+                let got = serde_json::to_value(got).unwrap();
+                let named = message.contains(path) && message.contains("Permission denied");
+                (!(named && got == cause)).then(|| format!("{message:?} cause {got}"))
+            };
+
+            let mut tick = Tick::default();
+            tick.run(&state).await;
+            failures.extend(newest().map(|e| format!("in_store={in_store}: {e}")));
+            if in_store {
+                for _ in 0..RECONCILER_MAX_RESPAWNS_IN_WINDOW + 1 {
+                    state.acp_supervisor.note_startup_failure(id);
+                    tick.run(&state).await;
+                }
+                assert!(tick.parked.contains(id), "the respawn budget parks it");
+                failures.extend(newest().map(|e| format!("after the park: {e}")));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_park_keeps_the_folder_error_of_a_retry_that_fails_meanwhile() {
+        use crate::server::acp_events::retry_test_gate::RevertGate;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "s-park-race";
+        let project = tempfile::TempDir::new().unwrap();
+        let inst = test_fixtures::structured_instance(id, &project.path().to_string_lossy());
+        let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+        let cause = StartupCause::SandboxConfigUnreadable {
+            path: "/blocked".into(),
+            repair: None,
+        };
+        let mut tick = Tick::default();
+        let spent = vec![Instant::now(); RECONCILER_MAX_RESPAWNS_IN_WINDOW];
+        tick.respawn_history.insert(id.into(), spent);
+
+        let (gate, read) = RevertGate::arm(&format!("{id}#park"));
+        tokio::join!(tick.run(&state), async {
+            read.await.unwrap();
+            (state.acp_supervisor).publish_launch_error(
+                id,
+                "blocked".into(),
+                Some(cause.clone()),
+                false,
+            );
+            gate.release();
+        });
+
+        assert!(tick.parked.contains(id));
+        let newest = state.acp_event_store.unassigned_startup_error(id).unwrap();
+        assert_eq!((newest.0.as_str(), newest.2), ("blocked", Some(cause)));
     }
 
     /// A sandboxed row in `separate_login` mode with a `{}` shared credential,

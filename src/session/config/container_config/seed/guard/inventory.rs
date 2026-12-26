@@ -9,6 +9,7 @@ use super::super::canonical_expected_path;
 use super::super::policy::Exception;
 use super::{Changed, DirectoryIdentity, NativeStateBoundary, ReadAccess, StateOrigin};
 use crate::session::anchored_fs::AnchoredDir;
+use crate::session::SandboxConfigUnreadable;
 
 pub(super) struct Inventory<'a> {
     boundary: &'a NativeStateBoundary,
@@ -154,6 +155,10 @@ impl<'a> Inventory<'a> {
                         lookup.display()
                     ))
                     .into()
+                } else if error.downcast_ref() == Some(&nix::errno::Errno::EACCES) {
+                    let path = directory.path().join(leaf);
+                    let repair = chown_repair(&self.boundary.own_store, &path, stat.st_uid);
+                    error.context(SandboxConfigUnreadable { path, repair })
                 } else {
                     error
                 }
@@ -224,6 +229,26 @@ fn identity(stat: &nix::sys::stat::FileStat) -> (u64, u64) {
     (device, stat.st_ino)
 }
 
+/// The command that gives `store` back to the Daemon's user, when it is sure to name the store
+/// and to help. A folder of the host's root shows the container's root isn't remapped, so it can
+/// still read the store afterwards. `--from=0` leaves an Agent running as another user its files,
+/// and a chown outside the Session's own store could hit the user's own.
+fn chown_repair(store: &Path, denied: &Path, owner: libc::uid_t) -> Option<String> {
+    let user = nix::unistd::geteuid();
+    if owner != 0
+        || user.is_root()
+        || !denied.starts_with(store)
+        || !std::fs::symlink_metadata(store).is_ok_and(|store| store.is_dir())
+    {
+        return None;
+    }
+    Some(format!(
+        "sudo chown -R --from=0 {user}:{} {}",
+        nix::unistd::getegid(),
+        shell_words::quote(store.to_str()?)
+    ))
+}
+
 fn missing(error: &anyhow::Error) -> bool {
     error.downcast_ref::<std::io::Error>().is_some_and(|error| {
         matches!(
@@ -238,4 +263,43 @@ fn missing(error: &anyhow::Error) -> bool {
                 nix::errno::Errno::ENOENT | nix::errno::Errno::ENOTDIR
             )
         })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn chown_is_offered_only_for_the_inspected_store_and_a_root_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let store = home.join("my store");
+        let unnameable = home.join(std::ffi::OsStr::from_bytes(b"store-\xff"));
+        let linked = home.join("linked");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::create_dir(&unnameable).unwrap();
+        std::os::unix::fs::symlink(&store, &linked).unwrap();
+        let user = nix::unistd::geteuid();
+        if user.is_root() {
+            return;
+        }
+        let root = 0;
+
+        let offered = chown_repair(&store, &store.join("sessions"), root);
+        let group = nix::unistd::getegid();
+        let expected = format!(
+            "sudo chown -R --from=0 {user}:{group} '{}'",
+            store.display()
+        );
+        assert_eq!(offered, Some(expected));
+        for (case, store, denied, owner) in [
+            ("a remapped user", &store, store.join("sessions"), 100_999),
+            ("outside the store", &store, home.join("other"), root),
+            ("not UTF-8", &unnameable, unnameable.join("sessions"), root),
+            ("a symlink", &linked, linked.join("sessions"), root),
+        ] {
+            assert_eq!(chown_repair(store, &denied, owner), None, "{case}");
+        }
+    }
 }

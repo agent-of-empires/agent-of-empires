@@ -119,6 +119,24 @@ impl LaunchExclusion {
     }
 }
 
+/// The published text of a launch error: its chain, without a pull's runtime output or the
+/// source lines a config parse error quotes.
+pub(crate) fn launch_error_text(error: &anyhow::Error) -> String {
+    use crate::containers::error::DockerError;
+    let mut parts = Vec::new();
+    for cause in error.chain() {
+        if cause.is::<toml::de::Error>() {
+            break;
+        }
+        if let Some(DockerError::ImagePullFailed { runtime, image, .. }) = cause.downcast_ref() {
+            parts.push(format!("{runtime} couldn't pull image {image}"));
+            break;
+        }
+        parts.push(cause.to_string());
+    }
+    parts.join(": ")
+}
+
 /// The sandbox login admission of a launch, without bringing anything up: a refusal leaves
 /// the session's worker and container as they are. It resolves a `before_start` hook the
 /// cheap decision cannot see, once per session, so the launch that follows finds the
@@ -478,6 +496,19 @@ mod tests {
     use crate::containers::Teardown;
     use crate::session::SandboxInfo;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_config_parse_error_is_published_without_its_source_line() {
+        let parsed = toml::from_str::<toml::Table>("token = hunter2");
+        let error = parsed
+            .context("Failed to parse config.toml")
+            .context("ensuring sandbox container")
+            .unwrap_err();
+        assert_eq!(
+            launch_error_text(&error),
+            "ensuring sandbox container: Failed to parse config.toml"
+        );
+    }
 
     fn sandboxed(built_for: Option<&str>) -> Instance {
         let mut instance = Instance::new("claude", "/tmp/aoe-provider-stamp");

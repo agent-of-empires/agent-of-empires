@@ -590,8 +590,11 @@ async fn build_spawn_request(
             {
                 return Err(PrepFailure::Raced);
             }
-            let message = format!("sandbox container ensure failed: {e}");
-            tracing::warn!(target: "acp.supervisor", session = %target.id, "reconciler container ensure failed: {message}");
+            let message = format!(
+                "sandbox container ensure failed: {}",
+                crate::server::acp_sandbox::launch_error_text(&e)
+            );
+            tracing::warn!(target: "acp.supervisor", session = %target.id, "reconciler container ensure failed: {e:#}");
             // The failed start gave the guards up, so this waits for them again.
             let publish = crate::server::api::publish_startup_error_with_cause_if_current(
                 &state,
@@ -599,7 +602,7 @@ async fn build_spawn_request(
                 &target.source_profile,
                 target.lifecycle_generation,
                 message,
-                crate::session::SandboxLoginUnsupported::cause_of(&e),
+                crate::acp::state::StartupCause::of_launch_error(&e),
                 target.scheduled_wake,
             );
             let published = cancelled

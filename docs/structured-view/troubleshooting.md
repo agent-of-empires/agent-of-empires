@@ -77,6 +77,7 @@ Some adapters finish a turn, stream the final message and end-of-turn usage, but
 - A repeatedly-failing worker is parked with a red "session parked" banner: retry from the dashboard or run `aoe acp restart <session>`.
   `aoe acp restart` rejects a blank `AOE_DAEMON_URL` instead of selecting the local
   Daemon. Unset the variable to use the local Daemon.
+- A banner that says AoE can't open a folder is a permission problem, not a connector one. A sandbox container runs as root and can leave folders only root can open. If the banner shows a `chown` command, run it where the Daemon runs. If not, give the Daemon's user access to the folder it names without changing its owner, because the Agent may need to keep it: use `chmod u+rwx` when the Daemon's user already owns it, or `setfacl` when another user does. Then retry.
 
 The view auto-reconnects with exponential backoff if the WebSocket drops and resumes the transcript where it left off. A **Reconnecting…** line shows only once a drop outlasts two seconds, and not while the dashboard's Daemon unreachable banner already says so; once the attempts are exhausted, a **Connection lost** card at the end of the transcript offers **Reconnect**, and returning the tab to the foreground reconnects immediately. The card doesn't show while the Daemon itself is unreachable, since its banner says so; while an out-of-date adapter or a gone container has its card, **Reconnect** shows in the line above the transcript instead.
 

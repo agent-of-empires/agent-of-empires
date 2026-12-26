@@ -293,6 +293,34 @@ describe("StartupErrorBanner cause", () => {
     const { container } = renderBanner({ cause });
     expect(container.textContent).toContain(repair);
   });
+
+  it.each([
+    {
+      label: "with the Daemon's chown line",
+      path: "/home/u/.agent-of-empires/sandbox/s-1/.claude/projects",
+      repair: "sudo chown -R 1000:1000 /home/u/.agent-of-empires/sandbox/s-1/.claude",
+    },
+    { label: "without one", path: "/home/u/.claude/skills", repair: undefined },
+  ])("names an unreadable sandbox config folder, not the connector: $label", async ({ path, repair }) => {
+    stubApi({ info: json(claude({ sandboxed: true, install_allowed: !repair })) });
+    const cause = { kind: "sandbox_config_unreadable", path, repair } satisfies StartupCause;
+    const { container, queryByTestId, findByText } = renderBanner({ cause });
+    await findByText("Claude couldn't start in Structured view");
+    expect(container.textContent).toContain(path);
+    expect(queryByTestId("startup-error-banner-command")?.textContent ?? null).toBe(repair ?? null);
+    expect(container.textContent).not.toMatch(/connector.*didn't start|isn't installed/i);
+    expect(queryByTestId("startup-error-banner-install")).toBeNull();
+    expect(queryByTestId("startup-error-banner-sandbox-note")).toBeNull();
+  });
+
+  it("doesn't read a container failure that mentions a login as a missing sign-in", () => {
+    stubApi({ info: json(claude({ sandboxed: true })) });
+    const message =
+      "sandbox container ensure failed: ensuring sandbox container: Docker permission denied. Add your user to the docker group and re-login";
+    const { container } = renderBanner({ message });
+    expect(container.textContent).toContain("Docker permission denied");
+    expect(container.textContent).not.toContain("signed in");
+  });
 });
 
 describe("StartupErrorBanner auth remediation", () => {
