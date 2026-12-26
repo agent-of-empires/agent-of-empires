@@ -3467,10 +3467,17 @@ mod tests {
             ("legacy exposed", ("claude", "1", "false"), false),
             ("pending recovery", ("claude", "2", "false"), false),
             ("legacy orphan", ("claude", "1", "true"), false),
-            // The move finishes the journal another tool left on the root.
+            // The move finishes the journal a parked tool left on the root, and
+            // forgets the one of a tool an account switch drops from the row.
             ("pending journal aaa", ("claude", "2", "false"), true),
             ("pending journal zzz", ("claude", "2", "false"), true),
             ("fresh journal aaa", ("codex", "2", "false"), true),
+            (
+                "pending account journal aaa",
+                ("claude", "2", "false"),
+                true,
+            ),
+            ("fresh account journal aaa", ("codex", "2", "false"), true),
             ("legacy hook", ("codex", "1", "true"), false),
             ("legacy", ("codex", "1", "true"), true),
             // A running session sharing the store defers the move.
@@ -3599,6 +3606,16 @@ mod tests {
                 let mut before = instance.clone();
                 before.tool = prior.into();
                 before.command = "claude".into();
+                before.agent_session_id = Some("prior".into());
+                instance = before.clone();
+                let account = case.contains("account");
+                if account {
+                    instance.swap_account_from("claude", false);
+                } else {
+                    instance.swap_tool("claude");
+                }
+                let parked = instance.prior_tool_session_ids.contains_key(prior);
+                assert_eq!(parked, !account, "{case}");
                 let save = |row: &Instance| {
                     let update = |rows: &mut Vec<Instance>, _: &mut _| {
                         *rows = vec![row.clone()];
@@ -3617,8 +3634,6 @@ mod tests {
                 let app = crate::session::get_app_dir().unwrap();
                 let pending = crate::migrations::v033_isolate_sandbox_content::has_pending_content;
                 assert!(pending(&app, &instance.id).unwrap(), "{case}: {refused:#}");
-                let ids = Default::default();
-                instance.prior_tool_session_ids.insert(prior.into(), ids);
                 save(&instance);
             }
 

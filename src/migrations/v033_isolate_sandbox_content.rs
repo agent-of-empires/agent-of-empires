@@ -1755,16 +1755,13 @@ fn drop_planned_receipt(receipt: &Receipt, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Drop a stage that was built while a writer could still appear and return the
-/// journal to `Planned`, so the next pass seeds from a source it has proven
-/// stopped instead of publishing content a container may have written to.
-fn discard_stage(app: &Path, receipt: &mut Receipt, path: &Path) -> Result<()> {
+/// Whether `receipt` renamed a root it has yet to journal.
+fn mid_publication(app: &Path, receipt: &Receipt) -> Result<bool> {
     // A part whose root no longer holds what it was planned from, or whose
     // owned root is no longer certified, has already begun publishing: the
     // retention rename, the stage rename, and the journal write that records
     // them are three steps a crash can separate, and the stage is what the
     // resume path needs in every one of those states.
-    let mut mid_publication = false;
     for part in &receipt.roots {
         // A part that was planned from an original has begun publishing the
         // moment its root stops holding that original, whether or not the
@@ -1781,11 +1778,42 @@ fn discard_stage(app: &Path, receipt: &mut Receipt, path: &Path) -> Result<()> {
             }
         };
         if renamed {
-            mid_publication = true;
-            break;
+            return Ok(true);
         }
     }
-    if receipt.phase != Phase::Staged || mid_publication {
+    Ok(false)
+}
+
+/// Forget the journals over `roots` of tools `row` no longer names: no pass
+/// finishes them. One that began publishing stays, and is refused.
+fn forget_unnamed_journals(
+    app: &Path,
+    row: &Value,
+    tool: &str,
+    roots: &[ContentRoot],
+) -> Result<()> {
+    let id = row
+        .get("id")
+        .and_then(Value::as_str)
+        .context("sandbox row has no id")?;
+    for other in journals_over(app, id, tool, roots)?.difference(&row_tools(row)) {
+        let path = receipt_path(app, id, other)?;
+        let Some(mut receipt) = read_receipt(&path)? else {
+            continue;
+        };
+        discard_stage(app, &mut receipt, &path)?;
+        if receipt.phase == Phase::Planned {
+            drop_planned_receipt(&receipt, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Drop a stage that was built while a writer could still appear and return the
+/// journal to `Planned`, so the next pass seeds from a source it has proven
+/// stopped instead of publishing content a container may have written to.
+fn discard_stage(app: &Path, receipt: &mut Receipt, path: &Path) -> Result<()> {
+    if receipt.phase != Phase::Staged || mid_publication(app, receipt)? {
         return Ok(());
     }
     // Journal first: a stage that a later pass finds named but already gone is
@@ -2281,15 +2309,28 @@ pub(crate) fn launch_deferral(id: &str, tool: &str) -> Result<Option<String>> {
         for root in &roots {
             retires |= root.path.exists() && owned_root(&app, id, &root.path)?.is_none();
         }
-        // The move finishes these first, and removes the container for them.
-        let first = journals_over(&app, id, tool, &roots)?;
-        if !retires && first.is_empty() {
+        let journals = journals_over(&app, id, tool, &roots)?;
+        if !retires && journals.is_empty() {
             // The launch's own admission fills these roots, before any removal.
             continue;
         }
-        guard_other_transactions(&app, id, tool, &roots, &row_tools(&row))?;
+        let named = row_tools(&row);
+        let mut cleared = named.clone();
+        for other in journals.difference(&named) {
+            // The move forgets one that published nothing.
+            let Some(journal) = read_receipt(&receipt_path(&app, id, other)?)? else {
+                continue;
+            };
+            if journal.phase == Phase::Planned
+                || (journal.phase == Phase::Staged && !mid_publication(&app, &journal)?)
+            {
+                cleared.insert(other.clone());
+            }
+        }
+        guard_other_transactions(&app, id, tool, &roots, &cleared)?;
         unfinished_receipt(&app, id, tool, &roots)?;
-        for other in &first {
+        // The move finishes these first, and removes the container for them.
+        for other in journals.intersection(&named) {
             let mut planned = row_roots(&row, other, &home, &config)?;
             container_config::expand_content_roles(&mut planned, &home, &config.session)?;
             guard_other_transactions(&app, id, other, &planned, &BTreeSet::new())?;
@@ -2481,6 +2522,7 @@ fn migrate_target_with(
         progress::sandbox_deferred(id, message);
         return Ok(false);
     }
+    forget_unnamed_journals(app, &row, tool, &roots)?;
     let (path, mut receipt) = checked_receipt(app, &row, tool, &roots)?;
     if receipt.phase == Phase::Committed {
         certify_receipt(app, &receipt)?;
