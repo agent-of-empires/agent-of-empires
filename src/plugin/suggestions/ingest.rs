@@ -205,7 +205,8 @@ fn apply_item_renames(
 /// row, unless only the source claim is still in flight: a rename must not drop
 /// the holder of a create that is provisioning this item. That displaced
 /// destination is kept until the incoming claim settles, so a failed create
-/// leaves it as the primary again.
+/// leaves it as the primary again. A row stashes only one displaced destination:
+/// a second rename in the same create keeps the first stash.
 fn move_link_row(
     tx: &rusqlite::Transaction<'_>,
     profile: &str,
@@ -239,11 +240,14 @@ fn move_link_row(
         return Ok(());
     }
     if let Some((displaced_holder, displaced_pending, started_via, started_prompt)) = destination {
+        // A row stashes only one displaced destination: keep the stash an earlier
+        // rename in the same create already wrote instead of overwriting it.
         tx.execute(
             "UPDATE suggestion_links
              SET displaced_holder = ?4, displaced_pending = ?5,
                  displaced_started_via = ?6, displaced_started_prompt = ?7
-             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3
+               AND displaced_holder IS NULL",
             params![
                 profile,
                 provider_id,
@@ -1100,6 +1104,44 @@ mod tests {
         publish(&conn, "p", &[renamed("a", &["b"]), renamed("b", &["a"])]);
         assert!(claim_auto_attempt(&conn, "p", P, "b").unwrap().is_none());
         assert!(claim_auto_attempt(&conn, "p", P, "a").unwrap().is_some());
+    }
+
+    #[test]
+    fn double_rename_preserves_displaced_stash() {
+        let conn = store();
+        let tx = conn.unchecked_transaction().unwrap();
+        const P: &str = "acme.github";
+        // Link rows: a is in-flight (holder s1, pending true), b settled (holder s2),
+        // c settled (holder s3).
+        tx.execute(
+            "INSERT INTO suggestion_links (profile, provider_id, item_id, holder, pending, started_via)
+             VALUES ('p', ?1, 'a', 's1', 1, 'start'),
+                    ('p', ?1, 'b', 's2', 0, 'start'),
+                    ('p', ?1, 'c', 's3', 0, 'start')",
+            params![P],
+        )
+        .unwrap();
+        // Mark s1 as still starting so a's claim is "in flight".
+        let _starting = mark_starting("s1");
+        // Two renames inside one create: a->b then b->c.
+        apply_item_renames(
+            &tx,
+            "p",
+            P,
+            &[("a".into(), "b".into()), ("b".into(), "c".into())],
+            &HashMap::new(),
+        )
+        .unwrap();
+        // Without the fix, c's holder "s3" would overwrite "s2" in the stash.
+        let displaced_holder = tx.query_row(
+            "SELECT displaced_holder FROM suggestion_links WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+            params!["p", P, "c"],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .unwrap()
+        .flatten();
+        assert_eq!(displaced_holder, Some("s2".to_string()));
     }
 
     #[test]
