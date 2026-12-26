@@ -617,8 +617,19 @@ fn load_external_dirs(
         });
     }
 
-    // Deterministic order by plugin id, independent of filesystem order.
-    pending.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.dir.cmp(&b.dir)));
+    // Deterministic order by plugin id, independent of filesystem order. Equal ids prefer the
+    // canonical install tree (plugins/<id>, whose leaf equals the plugin id), so a stale copy
+    // never outranks the copy the plugin manager updated in place.
+    pending.sort_by(|a, b| {
+        a.id.cmp(&b.id).then_with(|| {
+            let canonical =
+                |p: &Pending| p.dir.file_name().and_then(|n| n.to_str()) == Some(p.id.as_str());
+            // Canonical first; fall back to directory order.
+            canonical(b)
+                .cmp(&canonical(a))
+                .then_with(|| a.dir.cmp(&b.dir))
+        })
+    });
 
     for candidate in pending {
         let id = candidate.id.clone();
@@ -871,7 +882,7 @@ package_dir = "adapter"
     #[test]
     #[serial_test::serial]
     fn external_plugins_load_in_id_order_regardless_of_dir_order() {
-        use crate::session::{update_config, CapabilityGrant, Config, PluginConfig};
+        use crate::session::Config;
 
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = crate::session::test_support::isolate_app_dir();
@@ -890,30 +901,9 @@ package_dir = "adapter"
                  [[ui]]\nslot = \"page\"\nid = \"page\"\ntitle = \"{id} page\"\nentry = \"index.html\"\n"
             );
             std::fs::write(d.join("aoe-plugin.toml"), &manifest_str).unwrap();
-            let manifest = aoe_plugin_api::PluginManifest::from_toml_str(&manifest_str).unwrap();
-            let manifest_hash = aoe_plugin_api::PluginManifest::hash_bytes(manifest_str.as_bytes());
-            let run_files = crate::plugin::run_files::read(&d, &manifest).unwrap();
-            update_config(|config| {
-                config.plugins.insert(
-                    id.to_string(),
-                    PluginConfig {
-                        grant: Some(CapabilityGrant {
-                            manifest_hash: manifest_hash.clone(),
-                            capabilities: Vec::new(),
-                            env_policy: None,
-                            run_files: run_files.clone(),
-                            takeover_policy: None,
-                            adapter_digests: Default::default(),
-                            granted_at: crate::time::Timestamp::now(),
-                        }),
-                        ..PluginConfig::default()
-                    },
-                );
-            })
-            .unwrap();
         }
 
-        let config = Config::load().unwrap_or_default();
+        let config = Config::default();
         let mut loaded = Vec::new();
         let mut load_errors = Vec::new();
         let mut paused = Vec::new();
@@ -929,5 +919,54 @@ package_dir = "adapter"
         assert!(load_errors.is_empty(), "{load_errors:?}");
         let ids: Vec<&str> = loaded.iter().map(|p| p.id()).collect();
         assert_eq!(ids, vec!["alpha.plugin", "zeta.plugin"]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn external_duplicate_ids_prefer_canonical_dir() {
+        use crate::session::Config;
+
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+
+        let plugins = crate::plugin::plugins_dir().unwrap();
+        let id = "dup.plugin";
+        // canonical leaf == id; stale leaf sorts before it lexicographically.
+        let canonical = plugins.join(id);
+        let stale = plugins.join("aaa-stale");
+        let manifest_str =
+            format!("id = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\napi_version = 64\n");
+        for d in [&canonical, &stale] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("aoe-plugin.toml"), &manifest_str).unwrap();
+        }
+
+        for dirs in [
+            [canonical.clone(), stale.clone()],
+            [stale.clone(), canonical.clone()],
+        ] {
+            let config = Config::default();
+            let mut loaded = Vec::new();
+            let mut load_errors = Vec::new();
+            let mut paused = Vec::new();
+            let featured = FeaturedIndex::default();
+            load_external_dirs(
+                &config,
+                &featured,
+                &mut loaded,
+                &mut load_errors,
+                &mut paused,
+                dirs,
+            );
+            assert_eq!(loaded.len(), 1, "{load_errors:?}");
+            assert_eq!(loaded[0].id(), id);
+            assert_eq!(loaded[0].dir.as_ref(), Some(&canonical));
+            assert!(
+                load_errors
+                    .iter()
+                    .any(|e| e.contains("aaa-stale") && e.contains("collides")),
+                "{load_errors:?}"
+            );
+        }
     }
 }
