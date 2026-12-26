@@ -192,7 +192,7 @@ pub struct PluginManagerDialog {
     #[cfg(test)]
     observation_finished: Option<oneshot::Receiver<()>>,
     loading: Option<&'static str>,
-    /// Update statuses from the last `c` check, driving the per-row marker.
+    /// Update statuses from the last check, driving the per-row marker.
     updates: HashMap<String, UpdateStatus>,
     discover_rows: Vec<DiscoveryResult>,
     discover_selected: usize,
@@ -470,7 +470,10 @@ impl PluginManagerDialog {
             #[cfg(test)]
             observation_finished: None,
             loading: None,
-            updates: HashMap::new(),
+            updates: crate::plugin::update_check::cached()
+                .into_iter()
+                .map(|s| (s.id.clone(), s))
+                .collect(),
             discover_rows: Vec::new(),
             discover_selected: 0,
             discover_query: String::new(),

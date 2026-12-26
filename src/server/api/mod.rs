@@ -73,7 +73,8 @@ pub use mcp_auth::{
 pub use plugin_files::serve_plugin_page_file;
 pub use plugin_settings::resolve_options;
 pub use plugins::{
-    apply_plugin_update, dismiss_plugin_update, invoke_plugin_action, invoke_plugin_command,
+    apply_plugin_update, cached_plugin_updates, dismiss_plugin_update,
+    dismiss_plugin_update_notice, invoke_plugin_action, invoke_plugin_command,
     invoke_plugin_provider_call, list_plugins, mint_plugin_page_ticket, open_plugin_page_terminal,
     plugin_commands, plugin_details, plugin_discover, plugin_job_status, plugin_pane,
     plugin_sessions, plugin_ui_state, plugin_update_preview, plugin_updates,
@@ -835,6 +836,7 @@ mod tests {
             &[
                 "apply_plugin_update",
                 "dismiss_plugin_update",
+                "dismiss_plugin_update_notice",
                 "invoke_plugin_action",
                 "invoke_plugin_command",
                 "invoke_plugin_provider_call",

@@ -824,6 +824,57 @@ pub async fn plugin_updates(State(state): State<std::sync::Arc<AppState>>) -> Re
     Json(json!({ "updates": plugin::update_check::outdated().await })).into_response()
 }
 
+/// `GET /api/plugins/updates/cached`: the Daemon's last check, with no network,
+/// and `pending`: the updates to announce (checks on, not dismissed).
+pub async fn cached_plugin_updates(State(state): State<std::sync::Arc<AppState>>) -> Response {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let read = tokio::task::spawn_blocking(|| {
+        (
+            plugin::update_check::cached(),
+            plugin::update_check::pending(),
+            plugin::update_check::last_checked(),
+        )
+    })
+    .await;
+    match read {
+        Ok((updates, pending, checked_at)) => {
+            Json(json!({ "updates": updates, "pending": pending, "checked_at": checked_at }))
+                .into_response()
+        }
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DismissUpdatesBody {
+    pub updates: Vec<plugin::update_check::PendingUpdate>,
+}
+
+/// `POST /api/plugins/updates/dismiss`: hide the update notice for these versions.
+/// A display preference like the AoE update dismissal, so no elevation.
+pub async fn dismiss_plugin_update_notice(
+    State(state): State<std::sync::Arc<AppState>>,
+    Json(body): Json<DismissUpdatesBody>,
+) -> Response {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    match tokio::task::spawn_blocking(move || plugin::update_check::dismiss(&body.updates)).await {
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Ok(Err(e)) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "save_failed",
+            format!("{e:#}"),
+        ),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct DiscoverQuery {
     #[serde(default)]
@@ -1349,7 +1400,12 @@ pub async fn dismiss_plugin_update(
     }
     let plugin = id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        plugin::install::dismiss_update(&id, &body.fingerprint)
+        plugin::install::dismiss_update(&id, &body.fingerprint)?;
+        let declined: Vec<_> = plugin::update_check::pending()
+            .into_iter()
+            .filter(|u| u.id == id)
+            .collect();
+        plugin::update_check::dismiss(&declined)
     })
     .await;
     match result {

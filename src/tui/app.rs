@@ -20,6 +20,7 @@ use super::image_pull::{
 };
 use super::styles::Theme;
 use crate::containers::image_update::ImageUpdate;
+use crate::plugin::update_check::PendingUpdate;
 use crate::session::config::AppStateConfig;
 use crate::session::{get_update_settings, update_app_state, Config};
 use crate::tmux::AvailableTools;
@@ -142,6 +143,9 @@ pub struct App {
     update_status_rx: Option<tokio::sync::oneshot::Receiver<anyhow::Result<()>>>,
     /// Snoozed via Ctrl+x until a newer release ships.
     dismissed_update_version: Option<String>,
+    /// The plugin updates the Daemon says to announce.
+    plugin_updates: Vec<PendingUpdate>,
+    plugin_updates_rx: Option<tokio::sync::oneshot::Receiver<Vec<PendingUpdate>>>,
     image_update: Option<ImageUpdate>,
     pull: PullWatch,
     /// The pull request in flight and where its answer arrives.
@@ -427,6 +431,8 @@ impl App {
             update_status: None,
             update_status_rx: None,
             dismissed_update_version,
+            plugin_updates: Vec::new(),
+            plugin_updates_rx: None,
             image_update: None,
             pull_image: String::new(),
             cancel_after_start: false,
@@ -794,6 +800,8 @@ impl App {
             } else {
                 None
             };
+
+        self.spawn_plugin_updates_poll();
 
         // Exit cleanly when the terminal is force-quit, preventing PTY slot leaks.
         #[cfg(unix)]
@@ -1658,6 +1666,7 @@ impl App {
 
             if last_update_eval.elapsed() >= UPDATE_CHECK_THROTTLE_GAP {
                 last_update_eval = std::time::Instant::now();
+                self.spawn_plugin_updates_poll();
                 let settings = get_update_settings();
                 if should_spawn_periodic_update_check(
                     last_update_check.map(|t| t.elapsed()),
@@ -1741,6 +1750,7 @@ impl App {
                 self.pull.line(),
                 live.as_deref(),
                 self.update_info.as_ref(),
+                &self.plugin_updates,
                 self.image_update.as_ref(),
                 self.pull.holds_line(),
             )
@@ -1797,6 +1807,41 @@ impl App {
             }
             let _ = tx.send(result);
         });
+    }
+
+    /// A cached read on the Daemon's side, so it costs no network.
+    fn spawn_plugin_updates_poll(&mut self) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.plugin_updates_rx = Some(rx);
+        tokio::spawn(async move {
+            // No Daemon, or an older one without the route: keep the last answer.
+            if let Some(client) = daemon_client().await {
+                if let Ok(updates) = client.pending_plugin_updates().await {
+                    let _ = tx.send(updates);
+                }
+            }
+        });
+    }
+
+    fn poll_plugin_updates(&mut self) -> bool {
+        let Some(rx) = self.plugin_updates_rx.as_mut() else {
+            return false;
+        };
+        let answer = rx.try_recv();
+        if matches!(
+            answer,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            return false;
+        }
+        self.plugin_updates_rx = None;
+        match answer {
+            Ok(updates) if updates != self.plugin_updates => {
+                self.plugin_updates = updates;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// True when the update banner or an open changelog needs a redraw.
@@ -1878,6 +1923,25 @@ impl App {
                     self.update_info = None;
                 }
             }
+            DrawnBar::PluginUpdates(drawn) => {
+                if &self.plugin_updates == drawn {
+                    let dismissed = std::mem::take(&mut self.plugin_updates);
+                    // A read already in flight predates the dismissal.
+                    self.plugin_updates_rx = None;
+                    tokio::spawn(async move {
+                        let saved = match daemon_client().await {
+                            Some(client) => client.dismiss_plugin_updates(&dismissed).await.is_ok(),
+                            None => false,
+                        };
+                        if !saved {
+                            tracing::warn!(
+                                target: "update.snooze",
+                                "failed to persist the plugin update dismissal"
+                            );
+                        }
+                    });
+                }
+            }
             DrawnBar::ImageUpdate { digest } => {
                 if self
                     .image_update
@@ -1923,7 +1987,10 @@ impl App {
     /// repaint: a full clear would flash the screen.
     fn poll_banners(&mut self) -> BannerRedraw {
         BannerRedraw {
-            clear: self.poll_update_check() | self.poll_update_status() | self.poll_image_dismiss(),
+            clear: self.poll_update_check()
+                | self.poll_plugin_updates()
+                | self.poll_update_status()
+                | self.poll_image_dismiss(),
             repaint: self.poll_pull(),
         }
     }
@@ -2234,6 +2301,11 @@ impl App {
         }
         Ok(())
     }
+}
+
+async fn daemon_client() -> Option<crate::acp::client::HttpClient> {
+    let endpoint = crate::acp::client::locate_daemon().await.ok()?;
+    crate::acp::client::HttpClient::new(endpoint).ok()
 }
 
 fn persist_dismissed_update_version(version: Option<String>) {

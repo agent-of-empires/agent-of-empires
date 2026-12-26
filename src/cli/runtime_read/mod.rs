@@ -298,7 +298,14 @@ async fn finish(
     match result {
         Ok(projection) => {
             let notice = if projection.session_table {
-                bounded_notice(UPDATE_NOTICE_BUDGET, crate::update::update_notice()).await
+                let core =
+                    bounded_notice(UPDATE_NOTICE_BUDGET, crate::update::update_notice()).await;
+                // The plugin cache describes this machine, not a remote Daemon's.
+                let plugins = (source.explicit_url.is_none() && !source.env_url_is_set())
+                    .then(crate::plugin::update_check::update_notice)
+                    .flatten();
+                (core.is_some() || plugins.is_some())
+                    .then(|| core.into_iter().chain(plugins).collect::<String>())
             } else {
                 None
             };

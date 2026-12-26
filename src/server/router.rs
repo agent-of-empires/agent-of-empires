@@ -530,6 +530,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/plugins/ui-state", get(api::plugin_ui_state))
         .route("/api/plugins/updates", get(api::plugin_updates))
+        .route(
+            "/api/plugins/updates/cached",
+            get(api::cached_plugin_updates),
+        )
+        .route(
+            "/api/plugins/updates/dismiss",
+            post(api::dismiss_plugin_update_notice).layer(read_only.clone()),
+        )
         .route("/api/plugins/discover", get(api::plugin_discover))
         .route("/api/plugins/details", get(api::plugin_details))
         .route(

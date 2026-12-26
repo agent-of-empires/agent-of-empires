@@ -1473,6 +1473,30 @@ impl HttpClient {
         Ok(crate::daemon::decode_json(response).await?)
     }
 
+    /// The plugin updates the Daemon's last check says to announce. No network on its side.
+    pub async fn pending_plugin_updates(
+        &self,
+    ) -> Result<Vec<crate::plugin::update_check::PendingUpdate>, HttpError> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            pending: Vec<crate::plugin::update_check::PendingUpdate>,
+        }
+        let url = format!("{}/api/plugins/updates/cached", self.endpoint.base_url);
+        let res = self.execute(self.http.get(&url)).await?;
+        let res = check_global_status(res)?;
+        Ok(crate::daemon::decode_json::<Body>(res).await?.pending)
+    }
+
+    pub async fn dismiss_plugin_updates(
+        &self,
+        updates: &[crate::plugin::update_check::PendingUpdate],
+    ) -> Result<(), HttpError> {
+        let url = format!("{}/api/plugins/updates/dismiss", self.endpoint.base_url);
+        let body = serde_json::json!({ "updates": updates });
+        check_global_status(self.execute(self.http.post(&url).json(&body)).await?)?;
+        Ok(())
+    }
+
     pub async fn preview_plugin_update(
         &self,
         id: &str,

@@ -297,6 +297,12 @@ async fn sensitive_routes_are_blocked() {
         (Method::GET, "/api/plugins/commands", ""),
         (Method::GET, "/api/plugins/ui-state", ""),
         (Method::GET, "/api/plugins/updates", ""),
+        (Method::GET, "/api/plugins/updates/cached", ""),
+        (
+            Method::POST,
+            "/api/plugins/updates/dismiss",
+            r#"{"updates":[]}"#,
+        ),
         (Method::GET, "/api/plugins/discover", ""),
         (Method::GET, "/api/plugins/details?source=gh%3Ao%2Fr", ""),
         (Method::GET, "/api/plugins/jobs/job-1", ""),

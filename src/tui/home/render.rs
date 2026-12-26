@@ -5529,6 +5529,13 @@ impl HomeView {
                 " update available {} → {}  [{update_key}] update  [{dismiss_key}] dismiss  ·  running sessions stay safe",
                 info.current_version, info.latest_version
             ),
+            UpdateBar::PluginUpdates(updates) => {
+                let ids: Vec<&str> = updates.iter().map(|u| u.id.as_str()).collect();
+                format!(
+                    " plugin updates: {}  [{dismiss_key}] dismiss  ·  review in Plugins (command palette)",
+                    ids.join(", ")
+                )
+            }
             // The pull key is the Update binding: this line only shows with no AoE update pending.
             UpdateBar::ImageUpdate(_) => {
                 format!(" sandbox image update available  [{update_key}] pull  [{dismiss_key}] dismiss")

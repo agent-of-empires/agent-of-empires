@@ -93,6 +93,7 @@ pub(crate) fn app_state() -> Value {
         "last_seen_version": "1.2.3",
         "dismissed_update_version": "1.2.4",
         "dismissed_image_digest": "sha256:abc",
+        "dismissed_plugin_updates": {"acme.demo": "1.1.0"},
         "home_list_width": 40_000_u16,
         "home_list_height": 50_000_u16,
         "home_sidebar_collapsed": true,

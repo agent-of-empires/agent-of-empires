@@ -1570,6 +1570,9 @@ pub(crate) async fn start_server(
     // Signal completion so bundle provisioning can wait out the sweep before taking the
     // plugin storage lock.
     let (auto_update_complete_tx, auto_update_complete_rx) = tokio::sync::oneshot::channel::<()>();
+    let update_check_shutdown = state.shutdown.clone();
+    // CityHall manages plugins itself and serves no plugin update routes.
+    let announce_plugin_updates = !state.cityhall_mode;
     let update_notifier = state
         .plugin_host
         .clone()
@@ -1584,6 +1587,11 @@ pub(crate) async fn start_server(
             )
             .await;
             let _ = auto_update_complete_tx.send(());
+            if announce_plugin_updates {
+                update_check_shutdown
+                    .run_until_cancelled(refresh_plugin_updates_loop())
+                    .await;
+            }
         });
 
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
@@ -1847,6 +1855,21 @@ fn browser_url(
 
 /// Only `--remote` rotates: tailnet-only serving is not public exposure and
 /// reuses its token across restarts while its file is fresh.
+/// Keeps the cached plugin update check fresh for every Client. A tick costs no
+/// network until a result is older than the AoE update interval.
+async fn refresh_plugin_updates_loop() {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        if crate::session::get_update_settings()
+            .update_check_mode
+            .is_enabled()
+        {
+            crate::plugin::update_check::refresh_stale().await;
+        }
+    }
+}
+
 fn dashboard_token_rotates(remote: bool, tailnet: bool) -> bool {
     remote && !tailnet
 }

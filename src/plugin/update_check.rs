@@ -1,14 +1,16 @@
 //! Update-availability checks for installed external plugins.
 
-use serde::Serialize;
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 
 use super::fetch::FetchedPlugin;
 use super::install::ReservedNamespaceRefusal;
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::source::PluginSource;
-use crate::update::is_newer_version;
+use crate::update::{is_newer_version, UPDATE_CHECK_INTERVAL_HOURS};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateStatus {
     pub id: String,
     pub source: String,
@@ -18,13 +20,48 @@ pub struct UpdateStatus {
     pub error: Option<String>,
 }
 
+/// An update worth telling the user about, and the version a dismissal is keyed on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingUpdate {
+    pub id: String,
+    pub version: String,
+}
+
+/// The last successful check of each plugin, shared by the Daemon and every Client.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Cache {
+    aoe_version: String,
+    entries: BTreeMap<String, Entry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Entry {
+    checked_at: crate::time::Timestamp,
+    /// The lockfile commit and tree the verdict was judged against.
+    installed: String,
+    /// The candidate commit probed, so it is staged once and not at every check.
+    remote: Option<String>,
+    status: UpdateStatus,
+}
+
 struct Target {
     id: String,
     source: String,
 }
 
+/// Checks every installed external plugin now.
 pub async fn outdated() -> Vec<UpdateStatus> {
-    let targets: Vec<Target> = super::registry()
+    check_all(true).await
+}
+
+/// The periodic check: probes only the plugins whose cached result is older than
+/// the AoE update interval.
+pub async fn refresh_stale() {
+    check_all(false).await;
+}
+
+fn targets() -> Vec<Target> {
+    super::registry()
         .all()
         .iter()
         .filter_map(|p| {
@@ -33,30 +70,203 @@ pub async fn outdated() -> Vec<UpdateStatus> {
                 source: p.source.clone()?,
             })
         })
-        .collect();
+        .collect()
+}
 
+async fn check_all(force: bool) -> Vec<UpdateStatus> {
+    let targets = targets();
     let lock = Lockfile::load();
+    let mut cache = load_cache();
+    let now = crate::time::Timestamp::now();
+    let max_age = crate::time::Duration::hours(UPDATE_CHECK_INTERVAL_HOURS as i64);
     let mut out = Vec::with_capacity(targets.len());
+    let mut entries = BTreeMap::new();
     for target in targets {
-        out.push(check_one(&target, lock.as_ref()).await);
+        let installed = lock.as_ref().ok().and_then(|l| installed(l, &target.id));
+        let previous = cache
+            .entries
+            .remove(&target.id)
+            .filter(|e| e.matches(&target.source, installed.as_deref()));
+        let status = match previous {
+            Some(entry) if !force && now - entry.checked_at < max_age => {
+                out.push(entry.status.clone());
+                entries.insert(target.id, entry);
+                continue;
+            }
+            previous => {
+                // A forced check judges the candidate again.
+                let known = previous.as_ref().filter(|_| !force);
+                let (status, remote) = check_one(&target, lock.as_ref(), known).await;
+                match (&status.error, installed) {
+                    (None, Some(installed)) => {
+                        let entry = Entry {
+                            checked_at: now,
+                            installed,
+                            remote,
+                            status: status.clone(),
+                        };
+                        entries.insert(target.id, entry);
+                    }
+                    // Keep the old verdict and its age, so the next tick retries.
+                    _ => {
+                        if let Some(entry) = previous {
+                            entries.insert(target.id, entry);
+                        }
+                    }
+                }
+                status
+            }
+        };
+        out.push(status);
     }
+    save_cache(&Cache {
+        aoe_version: env!("CARGO_PKG_VERSION").to_string(),
+        entries,
+    });
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
-async fn check_one(target: &Target, lock: Result<&Lockfile, &anyhow::Error>) -> UpdateStatus {
+/// The cached results that still describe what is installed. No network.
+pub fn cached() -> Vec<UpdateStatus> {
+    let Ok(lock) = Lockfile::load() else {
+        return Vec::new();
+    };
+    let mut cache = load_cache();
+    let mut out: Vec<UpdateStatus> = targets()
+        .into_iter()
+        .filter_map(|t| {
+            let installed = installed(&lock, &t.id);
+            cache
+                .entries
+                .remove(&t.id)
+                .filter(|e| e.matches(&t.source, installed.as_deref()))
+                .map(|e| e.status)
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// The oldest of the cached checks, so "checked" never claims more than is true.
+pub fn last_checked() -> Option<crate::time::Timestamp> {
+    load_cache().entries.values().map(|e| e.checked_at).min()
+}
+
+/// The cached updates to announce: none with checks off, none the user dismissed.
+pub fn pending() -> Vec<PendingUpdate> {
+    if !crate::session::get_update_settings()
+        .update_check_mode
+        .is_enabled()
+    {
+        return Vec::new();
+    }
+    let dismissed = crate::session::Config::load_or_warn()
+        .app_state
+        .dismissed_plugin_updates;
+    announce(cached(), &dismissed)
+}
+
+fn announce(
+    statuses: Vec<UpdateStatus>,
+    dismissed: &BTreeMap<String, String>,
+) -> Vec<PendingUpdate> {
+    statuses
+        .into_iter()
+        .filter(|s| s.needs_update)
+        // A local source only ever reports "modified", which is not a new version.
+        .filter(|s| !matches!(PluginSource::parse(&s.source), Ok(PluginSource::Local(_))))
+        .filter_map(|s| {
+            let version = s.available?;
+            (dismissed.get(&s.id) != Some(&version)).then_some(PendingUpdate { id: s.id, version })
+        })
+        .collect()
+}
+
+/// Stops announcing these versions; a newer one is announced again.
+pub fn dismiss(updates: &[PendingUpdate]) -> anyhow::Result<()> {
+    crate::session::update_app_state(|state| {
+        for update in updates {
+            state
+                .dismissed_plugin_updates
+                .insert(update.id.clone(), update.version.clone());
+        }
+    })
+}
+
+/// The line a CLI command appends after its output, like the AoE update notice.
+pub fn update_notice() -> Option<String> {
+    notice(&pending())
+}
+
+fn notice(pending: &[PendingUpdate]) -> Option<String> {
+    if pending.is_empty() {
+        return None;
+    }
+    let ids: Vec<&str> = pending.iter().map(|u| u.id.as_str()).collect();
+    Some(format!(
+        "\n💡 Plugin updates: {} (run: aoe plugin outdated)\n",
+        ids.join(", ")
+    ))
+}
+
+impl Entry {
+    fn matches(&self, source: &str, installed: Option<&str>) -> bool {
+        self.status.source == source && installed == Some(self.installed.as_str())
+    }
+}
+
+fn installed(lock: &Lockfile, id: &str) -> Option<String> {
+    let locked = lock.get(id)?;
+    Some(format!(
+        "{} {}",
+        locked.resolved_commit.as_deref().unwrap_or_default(),
+        locked.tree_hash
+    ))
+}
+
+fn cache_path() -> anyhow::Result<std::path::PathBuf> {
+    Ok(crate::session::get_app_dir()?.join("plugin_update_cache.json"))
+}
+
+/// A cache from another AoE build is void: its featured index pins other releases.
+fn load_cache() -> Cache {
+    cache_path()
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|content| serde_json::from_str::<Cache>(&content).ok())
+        .filter(|cache| cache.aoe_version == env!("CARGO_PKG_VERSION"))
+        .unwrap_or_default()
+}
+
+fn save_cache(cache: &Cache) {
+    let saved = cache_path()
+        .and_then(|path| crate::session::atomic_write(&path, &serde_json::to_vec_pretty(cache)?));
+    if let Err(e) = saved {
+        tracing::warn!(target: "plugin.install", "failed to save the plugin update cache: {e:#}");
+    }
+}
+
+async fn check_one(
+    target: &Target,
+    lock: Result<&Lockfile, &anyhow::Error>,
+    known: Option<&Entry>,
+) -> (UpdateStatus, Option<String>) {
     let lock = match lock {
         Ok(lock) => lock,
-        Err(e) => return failure(target, format!("reading plugins.lock: {e:#}")),
+        Err(e) => {
+            return (
+                failure(target, format!("reading plugins.lock: {e:#}")),
+                None,
+            )
+        }
     };
     let Some(locked) = lock.get(&target.id) else {
-        return failure(
-            target,
-            format!(
-                "no lockfile entry for {}; reinstall to record one",
-                target.id
-            ),
+        let message = format!(
+            "no lockfile entry for {}; reinstall to record one",
+            target.id
         );
+        return (failure(target, message), None);
     };
 
     let source = PluginSource::parse(&target.source);
@@ -72,20 +282,27 @@ async fn check_one(target: &Target, lock: Result<&Lockfile, &anyhow::Error>) -> 
         _ => locked.version.clone(),
     };
     let available = match source {
-        Ok(source @ PluginSource::Github { .. }) => github_available(target, &source, locked).await,
-        Ok(PluginSource::Local(path)) => local_available(&path, locked).await,
+        Ok(source @ PluginSource::Github { .. }) => {
+            github_available(target, &source, locked, known).await
+        }
+        Ok(PluginSource::Local(path)) => local_available(&path, locked)
+            .await
+            .map(|available| (available, None)),
         Err(e) => Err(format!("unparseable source {:?}: {e:#}", target.source)),
     };
     match available {
-        Ok(available) => UpdateStatus {
-            id: target.id.clone(),
-            source: target.source.clone(),
-            current,
-            needs_update: available.is_some(),
-            available,
-            error: None,
-        },
-        Err(msg) => failure(target, msg),
+        Ok((available, remote)) => (
+            UpdateStatus {
+                id: target.id.clone(),
+                source: target.source.clone(),
+                current,
+                needs_update: available.is_some(),
+                available,
+                error: None,
+            },
+            remote,
+        ),
+        Err(msg) => (failure(target, msg), None),
     }
 }
 
@@ -105,14 +322,15 @@ async fn github_available(
     target: &Target,
     source: &PluginSource,
     locked: &LockedPlugin,
-) -> Result<Option<String>, String> {
+    known: Option<&Entry>,
+) -> Result<(Option<String>, Option<String>), String> {
     let PluginSource::Github {
         owner,
         repo,
         reference,
     } = source
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let Some(url) = source.github_clone_url() else {
         return Err("github source without a clone url".to_string());
@@ -129,7 +347,7 @@ async fn github_available(
             .map_err(|e| format!("{e:#}"))?
         {
             Some(tag) => tag,
-            None => return Ok(None),
+            None => return Ok((None, None)),
         },
     };
     let probe = target_ref.clone();
@@ -138,7 +356,10 @@ async fn github_available(
         .map_err(|e| format!("ls-remote task failed: {e}"))?
         .map_err(|e| format!("{e:#}"))?;
     if remote.eq_ignore_ascii_case(&current_commit) {
-        return Ok(None);
+        return Ok((None, Some(remote)));
+    }
+    if let Some(entry) = known.filter(|e| e.remote.as_deref() == Some(remote.as_str())) {
+        return Ok((entry.status.available.clone(), Some(remote)));
     }
 
     let candidate = PluginSource::Github {
@@ -154,22 +375,21 @@ async fn github_available(
         .map_err(|e| format!("{e:#}"))?;
     // The ref may have moved since the probe, so report the commit the reviewed
     // candidate actually resolved to.
-    let reported_commit = fetched.resolved_commit.clone().unwrap_or(remote);
+    let reported_commit = fetched
+        .resolved_commit
+        .clone()
+        .unwrap_or_else(|| remote.clone());
     let version = candidate_version(target, &fetched);
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
     let Some(version) = version.map_err(|e| format!("{e:#}"))? else {
-        return Ok(None);
+        return Ok((None, Some(remote)));
     };
-    match reference {
-        Some(_) => Ok((!reported_commit.eq_ignore_ascii_case(&current_commit))
-            .then(|| short(&reported_commit))),
-        None => Ok(release_is_newer(
-            &version,
-            &locked.version,
-            !reported_commit.eq_ignore_ascii_case(&current_commit),
-        )
-        .then_some(version)),
-    }
+    let moved = !reported_commit.eq_ignore_ascii_case(&current_commit);
+    let available = match reference {
+        Some(_) => moved.then(|| short(&reported_commit)),
+        None => release_is_newer(&version, &locked.version, moved).then_some(version),
+    };
+    Ok((available, Some(remote)))
 }
 
 /// Whether the fetched release is an update of the locked one. A manifest may
@@ -285,9 +505,53 @@ mod tests {
         };
         let cause =
             anyhow::anyhow!("clone https://user:hunter2@example.com/o/r failed token=hunter2");
-        let status = check_one(&target, Err(&cause)).await;
+        let (status, _) = check_one(&target, Err(&cause), None).await;
         let error = status.error.unwrap();
         assert!(!error.contains("hunter2"), "{error}");
         assert!(error.contains("reading plugins.lock"), "{error}");
+    }
+
+    fn status(id: &str, source: &str, available: Option<&str>) -> UpdateStatus {
+        UpdateStatus {
+            id: id.into(),
+            source: source.into(),
+            current: "1.0.0".into(),
+            available: available.map(Into::into),
+            needs_update: available.is_some(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_dismissed_version_stays_quiet_until_a_newer_one() {
+        let statuses = vec![
+            status("dismissed", "gh:o/a", Some("1.1.0")),
+            status("newer", "gh:o/b", Some("1.2.0")),
+            status("current", "gh:o/c", None),
+            status("local", "/tmp/plugin", Some("modified")),
+        ];
+        let dismissed = BTreeMap::from([
+            ("dismissed".to_string(), "1.1.0".to_string()),
+            ("newer".to_string(), "1.1.0".to_string()),
+        ]);
+        let pending = announce(statuses, &dismissed);
+        assert_eq!(
+            notice(&pending).unwrap(),
+            "\n💡 Plugin updates: newer (run: aoe plugin outdated)\n"
+        );
+    }
+
+    #[test]
+    fn a_cached_verdict_is_void_once_the_install_changes() {
+        let entry = Entry {
+            checked_at: crate::time::Timestamp::now(),
+            installed: "commit-a tree-a".into(),
+            remote: None,
+            status: status("p", "gh:o/r", Some("1.1.0")),
+        };
+        assert!(entry.matches("gh:o/r", Some("commit-a tree-a")));
+        assert!(!entry.matches("gh:o/r", Some("commit-b tree-b")));
+        assert!(!entry.matches("gh:other/r", Some("commit-a tree-a")));
+        assert!(!entry.matches("gh:o/r", None));
     }
 }

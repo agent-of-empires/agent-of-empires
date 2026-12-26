@@ -288,6 +288,10 @@ remains disabled and does not need repair.
 
 `aoe plugin list` and `aoe plugin info <id>` show each plugin's validation (`builtin`, `featured`, `community`, `local`, or `dev`) and whether it is granted.
 
+The Daemon checks installed plugins every 24 hours and announces new versions in
+the terminal app, the dashboard and after `aoe list` and `aoe status`, unless
+`updates.update_check_mode` is `off`. Dismissing hides a version; nothing installs.
+
 `aoe plugin outdated` and the dashboard's update check only report a release this
 build can install. A newer upstream release is not an update when the featured
 index does not pin its version and source-tree hash, so a reserved-namespace
