@@ -69,11 +69,59 @@ export function setPageSurface(surface: PageSurface): void {
   paintThemeColor();
 }
 
+const BADGE_TEXT = "--color-status-unread-badge-text";
+
+/** Whether black reads better than white on a `#rgb` or `#rrggbb` colour, by WCAG contrast; null for anything else. */
+function blackReads(color: string | undefined): boolean | null {
+  const m = color?.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)?.[1];
+  if (!m) return null;
+  const hex = m.length === 3 ? [...m].map((c) => c + c).join("") : m;
+  const [r, g, b] = [0, 2, 4].map((i) => {
+    const v = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  });
+  const lum = 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+  return (lum + 0.05) / 0.05 >= 1.05 / (lum + 0.05);
+}
+const readableOn = (color: string | undefined) => {
+  const black = blackReads(color);
+  return black === null ? null : black ? "#000000" : "#ffffff";
+};
+
+/**
+ * A projection cached by an older release has no count colours, and their CSS defaults reuse its status text, which
+ * need not read on a count's fill. Fill in each one missing as resolved.rs does where no tint reads: the toggle's
+ * count black or white on the page, a group count's fill its hue opaque under black or white.
+ */
+export function withCountFallbacks(vars: Record<string, string>): Record<string, string> {
+  const out = { ...vars };
+  const badge = readableOn(vars["--color-surface-900"]);
+  if (!(BADGE_TEXT in vars) && badge) out[BADGE_TEXT] = badge;
+  for (const role of ["error", "unread", "waiting"]) {
+    const fill = `--color-status-${role}-count`;
+    const hue = vars[`--color-status-${role}`];
+    const text = readableOn(hue);
+    if (fill in vars || `${fill}-text` in vars || !hue || !text) continue;
+    out[fill] = hue;
+    out[`${fill}-text`] = text;
+  }
+  return out;
+}
+
+/** Before the first render: the bootstrap painted the cached projection, without the count colours an older one lacks. */
+export function fillCachedCountColours(): void {
+  const vars = readCachedResolvedTheme()?.web?.cssVars;
+  if (!vars) return;
+  for (const [name, value] of Object.entries(withCountFallbacks(vars))) {
+    if (!(name in vars)) document.documentElement.style.setProperty(name, value);
+  }
+}
+
 /** Paints `theme` on <html> and notifies subscribers; `persist` is false when another window already cached it. */
 export function setResolvedTheme(theme: ResolvedTheme, persist = true): void {
   // setProperty needs no CSP allowance and repaints Tailwind utilities immediately.
   const root = document.documentElement;
-  for (const [name, value] of Object.entries({ ...theme.web.cssVars, ...theme.terminal.cssVars })) {
+  for (const [name, value] of Object.entries({ ...withCountFallbacks(theme.web.cssVars), ...theme.terminal.cssVars })) {
     root.style.setProperty(name, value);
   }
   root.dataset.theme = theme.name;

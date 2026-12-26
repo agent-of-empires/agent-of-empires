@@ -212,3 +212,36 @@ test.describe("a grey custom palette", () => {
     });
   });
 });
+
+// A grey projection cached by the previous release, without the count colours, while the theme request is held or fails.
+for (const [when, answer] of [
+  ["held", () => new Promise<void>(() => {})],
+  ["failing", (route: import("@playwright/test").Route) => route.fulfill({ status: 503 })],
+] as const) {
+  test(`a previous-format cached grey palette, theme request ${when}: the counts read`, async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const cached = {
+      "--color-surface-900": "#7c7c7c",
+      "--color-status-unread": "#ffffff",
+      "--color-status-unread-text": "#ffffff",
+    };
+    const theme = {
+      name: "grey",
+      source: "custom",
+      appearance: "dark",
+      web: { cssVars: cached },
+      terminal: { cssVars: {} },
+    };
+    await page.addInitScript((t) => localStorage.setItem("aoe-resolved-theme", t), JSON.stringify(theme));
+    await serveTheme("grey", "dark", {})(page);
+    await page.unroute("**/api/theme/current");
+    await page.route("**/api/theme/current", answer);
+    await page.goto("/");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "grey");
+    const docs = page.getByTestId("sidebar-group-header").filter({ hasText: "docs" });
+    expect((await ink(docs.getByTestId("sidebar-group-needs-you-badge"))).contrast).toBeGreaterThanOrEqual(4.5);
+    await page.getByRole("button", { name: "Toggle sidebar" }).click();
+    const { color, contrast } = await ink(page.getByTestId("topbar-needs-you-badge"));
+    expect([color, contrast >= 4.5]).toEqual([rgb("#000000"), true]);
+  });
+}
