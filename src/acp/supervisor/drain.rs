@@ -646,7 +646,7 @@ impl<S: BroadcastSink> Drain<S> {
                         return Err(PublicationWait::Request {
                             context: Arc::clone(request),
                             id: self.session_id.clone(),
-                        })
+                        });
                     }
                     Err(_) => None,
                 },
@@ -656,7 +656,7 @@ impl<S: BroadcastSink> Drain<S> {
                         return Err(PublicationWait::Constructor {
                             context: Arc::clone(constructor),
                             id: self.session_id.clone(),
-                        })
+                        });
                     }
                     Err(_) => None,
                 },
@@ -1804,7 +1804,7 @@ impl<S: BroadcastSink> Drain<S> {
                         if identity.owns_record(&record)
                             && worker_registry::is_record_live(&record) =>
                     {
-                        break record
+                        break record;
                     }
                     Err(error) if error.is::<worker_registry::RegistryBusy>() => {
                         tokio::task::yield_now().await;
@@ -2019,7 +2019,8 @@ impl<S: BroadcastSink> Drain<S> {
                     title: "Automatic restart budget exhausted".into(),
                     description: Some(format!(
                         "The ACP connection ended more than {} times in {}s; automatic restart is paused.",
-                        MAX_RESPAWNS_IN_WINDOW, RESTART_WINDOW.as_secs(),
+                        MAX_RESPAWNS_IN_WINDOW,
+                        RESTART_WINDOW.as_secs(),
                     )),
                 });
                 let sink = Arc::clone(&self.sink);
@@ -5355,7 +5356,9 @@ exit 0
             .map(|(message, _)| message.as_str())
             .collect();
         let expected: &[&str] = if row.reports_container_missing {
-            &["This Session's sandbox container is gone. Recreate it or start a new Session and container."]
+            &[
+                "This Session's sandbox container is gone. Recreate it or start a new Session and container.",
+            ]
         } else {
             &[]
         };
@@ -5915,9 +5918,13 @@ exit 0
     #[tokio::test]
     #[serial_test::serial]
     async fn respawn_discovers_declared_codex_wrapper_store_on_host_only() {
+        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
+
         let (_home, _temp, account) = codex_wrapper_fixture();
-        // A sandbox applies no override, so it must not read the base store.
-        for (sandboxed, expected) in [(false, vec!["account"]), (true, vec![])] {
+        let rewriter = RecordingRewriter::returning(vec![]);
+        let _slot = SlotGuard::install(rewriter.clone());
+        // A sandbox must not discover the host store, even before native servers are filtered.
+        for (sandboxed, expected) in [(false, vec!["account".to_owned()]), (true, vec![])] {
             let mut config =
                 runner_config(worker_registry::socket_path_for("s-codex-wrapper").unwrap());
             config.agent_key = "work-codex".into();
@@ -5932,17 +5939,12 @@ exit 0
             )
             .await;
 
-            let names: Vec<_> = config
-                .mcp_servers
-                .iter()
-                .map(|server| match server {
-                    agent_client_protocol::v1::schema::McpServer::Stdio(server) => {
-                        server.name.as_str()
-                    }
-                    _ => "unknown",
-                })
-                .collect();
-            assert_eq!(names, expected, "sandboxed={sandboxed}");
+            assert_eq!(
+                rewriter.input_names().last(),
+                Some(&expected),
+                "sandboxed={sandboxed}"
+            );
+            assert!(config.mcp_servers.is_empty(), "Codex loads its own servers");
             assert_eq!(
                 config
                     .host_environment

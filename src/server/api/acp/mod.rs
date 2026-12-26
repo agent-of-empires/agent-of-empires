@@ -197,7 +197,7 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
         }
         // The worker is mid-restart (e.g. a force stop); the client re-queues.
         SupervisorError::Acp(AcpError::AgentExited | AcpError::NotRunning) => {
-            return worker_not_ready_response(format!("worker_not_ready: {context}: {err}"))
+            return worker_not_ready_response(format!("worker_not_ready: {context}: {err}"));
         }
         SupervisorError::Acp(AcpError::ConnectionUnavailable(unavailability)) => {
             return (
@@ -218,7 +218,7 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
             format!("spawn_cancelled: {context}: {err}"),
         ),
         SupervisorError::Blocked(blocked) => {
-            return crate::server::api::start_blocked_response(*blocked)
+            return crate::server::api::start_blocked_response(*blocked);
         }
         SupervisorError::SessionGone(_) => return session_not_found(),
         SupervisorError::Acp(_) | SupervisorError::InvalidAgentCommand(_) => (
@@ -1146,20 +1146,15 @@ mod tests {
                     assert_eq!(client.lease, worker, "{id}");
                     assert_eq!(native.requests(), ["initialize", "session/load"], "{id}");
 
-                    // Unlike upstream, Native admission refuses a live worker before preparing its sandbox.
+                    // A matching Spawn on the attested worker is a no-op, not another preparation.
                     let live = tokio::time::timeout(limit, launch(false)).await.unwrap();
                     let (status, body) = response_body(live).await;
+                    assert_eq!(status, StatusCode::OK, "{id}: {}", String::from_utf8_lossy(&body));
                     assert_eq!(
-                        status,
-                        StatusCode::CONFLICT,
-                        "{id}: {}",
-                        String::from_utf8_lossy(&body)
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                        serde_json::json!({"session_id": id, "agent": "codex", "status": "running"})
                     );
-                    assert_eq!(
-                        body.as_ref(),
-                        b"structured view worker already running for session",
-                        "{id}"
-                    );
+                    assert_eq!(native.requests(), ["initialize", "session/load"], "{id}");
                     assert_eq!(
                         state.acp_supervisor.current_lease(id).as_ref(),
                         Some(&worker),
