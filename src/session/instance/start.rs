@@ -1725,6 +1725,7 @@ mod tests {
         inst.unwritten_pin = Some(super::super::UnwrittenPin {
             session_id: "sid".into(),
             launch_id: "launch-1".into(),
+            stores: Vec::new(),
         });
         inst.minted_launch = Some(super::super::MintedLaunch {
             session_id: "sid".into(),
@@ -2092,6 +2093,7 @@ mod tests {
         reported.unwritten_pin = Some(crate::session::UnwrittenPin {
             session_id: sid.into(),
             launch_id,
+            stores: Vec::new(),
         });
         let prepared = reported
             .prepare_launch_command(reported.conversation_state())

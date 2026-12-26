@@ -426,6 +426,10 @@ pub struct ActiveExecution {
 pub struct UnwrittenPin {
     pub session_id: String,
     pub launch_id: String,
+    /// The reported launch's stores, moved off its binding so that a build which recorded none
+    /// for such a launch still accepts the report after a rollback.
+    #[serde(default)]
+    pub stores: Vec<std::path::PathBuf>,
 }
 
 /// The launch that minted an unconfirmed conversation id, and whether a plugin report has
@@ -4504,6 +4508,7 @@ preassign = true
             inst.unwritten_pin = pin.map(|(session_id, launch_id)| super::UnwrittenPin {
                 session_id: session_id.into(),
                 launch_id: launch_id.into(),
+                stores: Vec::new(),
             });
             assert_eq!(
                 inst.acquire_session_id_with(Some(&execution), &|_| None),
@@ -4512,6 +4517,22 @@ preassign = true
                 reported.filesystem
             );
         }
+        // A store list the report moved onto the pin still covers only that store.
+        inst.active_execution
+            .as_mut()
+            .unwrap()
+            .binding
+            .stores
+            .clear();
+        inst.unwritten_pin = Some(super::UnwrittenPin {
+            session_id: "stored-id".into(),
+            launch_id: "last".into(),
+            stores: moved.stores.clone(),
+        });
+        assert_eq!(
+            inst.acquire_session_id_with(Some(&execution), &|_| None),
+            (Some("stored-id".into()), true)
+        );
     }
 
     #[test]

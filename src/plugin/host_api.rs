@@ -836,7 +836,13 @@ fn session_capture_exists(
                 {
                     minted.confirmed = true;
                 }
-                row.unwritten_pin = None;
+                if let Some((pin, launched)) =
+                    row.unwritten_pin.take().zip(row.active_execution.as_mut())
+                {
+                    if pin.launch_id == launched.launch_id && !pin.stores.is_empty() {
+                        launched.binding.stores = pin.stores;
+                    }
+                }
                 if let Some(binding) = row.agent_session_binding.as_mut() {
                     if binding.provenance == ConversationProvenance::Preallocated {
                         binding.provenance = ConversationProvenance::Observed;
@@ -856,9 +862,24 @@ fn session_capture_exists(
             if !matches!(row.resume_intent, ResumeIntent::Default) {
                 return Ok(Some("pinned"));
             }
+            let mut stores = row
+                .active_execution
+                .as_mut()
+                .map(|launched| std::mem::take(&mut launched.binding.stores))
+                .unwrap_or_default();
+            // A repeated report finds them already on the pin.
+            if stores.is_empty() {
+                stores = row
+                    .unwritten_pin
+                    .take()
+                    .filter(|pin| pin.launch_id == launch_id)
+                    .map(|pin| pin.stores)
+                    .unwrap_or_default();
+            }
             row.unwritten_pin = Some(UnwrittenPin {
                 session_id: sid.clone(),
                 launch_id: launch_id.clone(),
+                stores,
             });
             Ok(None)
         })
@@ -3058,6 +3079,44 @@ method = "{tool}.session_id"
                 assert_eq!(answer, expected, "{launcher:?} {hooks} {store}");
             }
         }
+    }
+
+    /// An absence report moves the launch's stores onto the pin, keeps them when repeated, and
+    /// gives them back when the conversation turns out to exist.
+    #[test]
+    #[serial_test::serial]
+    fn an_absence_report_leaves_the_launch_storeless_until_withdrawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
+        let state = state(tmp.path());
+        let id = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        let stores = vec![std::path::PathBuf::from("/s")];
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|instances, _groups| {
+                instances[0]
+                    .active_execution
+                    .as_mut()
+                    .unwrap()
+                    .binding
+                    .stores = stores.clone();
+                Ok(())
+            })
+            .unwrap();
+        let launched = || row(&id).active_execution.unwrap().binding.stores;
+        for _ in 0..2 {
+            report(&state, &id, "launch-1", false).unwrap();
+            assert!(launched().is_empty());
+            assert_eq!(row(&id).unwritten_pin.unwrap().stores, stores);
+        }
+        report(&state, &id, "launch-1", true).unwrap();
+        assert_eq!(launched(), stores);
     }
 
     #[test]

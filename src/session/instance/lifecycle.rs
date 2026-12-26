@@ -990,6 +990,7 @@ mod tests {
         before.unwritten_pin = Some(UnwrittenPin {
             session_id: "sid".into(),
             launch_id: "launch-1".into(),
+            stores: Vec::new(),
         });
         before.launch_declaration = Some(LaunchDeclaration {
             plugin: "aoe.capture".into(),

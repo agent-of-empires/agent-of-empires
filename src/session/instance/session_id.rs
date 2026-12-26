@@ -247,12 +247,13 @@ impl Instance {
                 && self.unwritten_pin.as_ref().is_some_and(|pin| {
                     pin.session_id == stored
                         && self.active_execution.as_ref().is_some_and(|reported| {
+                            let mut launched = reported.binding.clone();
+                            if !pin.stores.is_empty() {
+                                launched.stores.clone_from(&pin.stores);
+                            }
                             reported.launch_id == pin.launch_id
                                 && execution.is_some_and(|execution| {
-                                    Self::execution_identity_matches(
-                                        &reported.binding,
-                                        &execution.binding,
-                                    )
+                                    Self::execution_identity_matches(&launched, &execution.binding)
                                 })
                         })
                 });
