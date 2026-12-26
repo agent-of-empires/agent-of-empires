@@ -424,11 +424,20 @@ fn pinned_version(
     }
 }
 
-/// Whether a session gets variables from `config` that the version probe doesn't.
-fn config_adds_env(config: &crate::session::Config) -> bool {
-    config.session.inherit_host_environment
+/// Whether `config` gives a session of `tool` a command or variables the version probe
+/// doesn't use, so the session may run another copy.
+fn config_may_change_copy(config: &crate::session::Config, tool: Option<&str>) -> bool {
+    let session = &config.session;
+    session.inherit_host_environment
         || !config.host_hooks.before_session.is_empty()
         || !config.environment.is_empty()
+        || tool.is_some_and(|tool| {
+            session.agent_config_dir.contains_key(tool)
+                || session
+                    .agent_command_override
+                    .get(tool)
+                    .is_some_and(|command| !command.trim().is_empty())
+        })
 }
 
 /// Whether the plugin that declares `spec` gives its command variables aoe's own agent for
@@ -445,12 +454,13 @@ fn plugin_adds_env(spec: &crate::acp::agent_registry::AgentSpec) -> bool {
 }
 
 /// The version issue and handshake-only notes for `row`. `probe` is for a tool the user
-/// installs; a pinned copy is judged by its pin. `configured_env` is [`config_adds_env`].
+/// installs; a pinned copy is judged by its pin. `configured` is
+/// [`config_may_change_copy`].
 fn version_verdict(
     row: &ResolvedAcpAgent,
     command_present: bool,
     prebuilt: bool,
-    configured_env: bool,
+    configured: bool,
     probe: Option<&crate::acp::version_probe::ProbeStatus>,
 ) -> (Option<AgentVersionIssue>, Vec<String>) {
     use crate::acp::acp_client::ProxyFailurePolicy;
@@ -513,10 +523,10 @@ fn version_verdict(
         return (None, notes);
     }
 
-    let adds_env = configured_env || plugin_adds_env(&row.spec);
+    let provisional = configured || plugin_adds_env(&row.spec);
     let reason = match probe {
         None | Some(ProbeStatus::Missing) => None,
-        Some(ProbeStatus::Version { parsed }) if !adds_env => {
+        Some(ProbeStatus::Version { parsed }) if !provisional => {
             too_old(parsed).then(|| format!("installed {parsed}; {requires}"))
         }
         Some(inconclusive) => {
@@ -528,9 +538,9 @@ fn version_verdict(
                 ProbeStatus::Failed { message } => format!("version probe failed: {message}"),
                 _ => "version probe timed out".to_string(),
             };
-            if adds_env {
+            if provisional {
                 notes.push(format!(
-                    "{why}, without the variables your config or the plugin adds; only a session's handshake checks >={min}"
+                    "{why}, but your config or the plugin may make a session run another copy; only its handshake checks >={min}"
                 ));
                 None
             } else if plugin.is_some() {
@@ -736,7 +746,6 @@ async fn doctor(
     let config = crate::session::config::profile_config::resolve_config_or_warn(
         &crate::session::config::effective_profile(profile),
     );
-    let configured_env = config_adds_env(&config);
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
@@ -754,7 +763,7 @@ async fn doctor(
             row,
             command_present,
             prebuilt,
-            configured_env,
+            config_may_change_copy(&config, row.paired_tool.as_deref()),
             probe.as_ref(),
         );
         agent_entries.push(AgentDoctorEntry {
@@ -1693,23 +1702,31 @@ mod tests {
     }
 
     #[test]
-    fn config_adds_env_covers_every_source_a_session_reads() {
+    fn config_may_change_copy_covers_every_source_a_session_reads() {
         let adds = |edit: fn(&mut crate::session::Config)| {
             let mut config = crate::session::Config::default();
             edit(&mut config);
-            config_adds_env(&config)
+            config_may_change_copy(&config, Some("opencode"))
         };
         assert!(!adds(|_| ()));
         assert!(adds(|c| c.environment = vec!["ACME_OPENCODE=1".into()]));
         assert!(adds(|c| c.session.inherit_host_environment = true));
         assert!(adds(|c| c.host_hooks.before_session = vec!["mint".into()]));
+        let named = |tool: &str| [(tool.to_string(), "/opt/oc".to_string())].into();
+        for (tool, changes) in [("opencode", true), ("claude", false)] {
+            let mut config = crate::session::Config::default();
+            config.session.agent_command_override = named(tool);
+            assert_eq!(config_may_change_copy(&config, Some("opencode")), changes);
+            config.session.agent_command_override.clear();
+            config.session.agent_config_dir = named(tool);
+            assert_eq!(config_may_change_copy(&config, Some("opencode")), changes);
+        }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn doctor_defers_the_version_when_a_wrapper_may_pick_another_copy() {
         use std::os::unix::fs::PermissionsExt;
-        let _env = crate::session::test_support::EnvGuard::set(&[("ACME_OPENCODE", "9.9.9")]);
         let reg =
             AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
         let opencode = reg.resolved("opencode").unwrap();
@@ -1726,20 +1743,20 @@ mod tests {
             row
         };
         let forwards = declaring(&["ACME_OPENCODE".into()], &[]);
-        let sets = declaring(&[], &[("ACME_OPENCODE", "9.9.9")]);
         let builtin_keys = declaring(opencode.spec.env_allowlist.as_deref().unwrap(), &[]);
 
         let dir = tempfile::tempdir().unwrap();
-        for (host, too_old) in [("1.15.0", true), ("1.16.0", false)] {
+        for (host, session, too_old) in [("1.15.0", "1.16.0", true), ("1.16.0", "1.15.0", false)] {
+            let _env = crate::session::test_support::EnvGuard::set(&[("ACME_OPENCODE", session)]);
+            let sets = declaring(&[], &[("ACME_OPENCODE", session)]);
             let wrapper = dir.path().join(format!("opencode-{host}"));
             let script = format!("#!/bin/sh\necho \"${{ACME_OPENCODE:-{host}}}\"\n");
             std::fs::write(&wrapper, script).unwrap();
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
             let probe =
                 crate::acp::version_probe::probe_binary_version(wrapper.to_str().unwrap()).await;
-            for (row, configured_env) in [(opencode, true), (&forwards, false), (&sets, false)] {
-                let (issue, notes) =
-                    version_verdict(row, true, false, configured_env, Some(&probe));
+            for (row, configured) in [(opencode, true), (&forwards, false), (&sets, false)] {
+                let (issue, notes) = version_verdict(row, true, false, configured, Some(&probe));
                 assert!(issue.is_none(), "{issue:?}");
                 assert!(notes[0].contains(host), "{notes:?}");
             }
