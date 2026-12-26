@@ -783,8 +783,8 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let (_logs, logged) = crate::server::test_helpers::capture_logs();
         let dash = Dashboard::new(Some("example passphrase"), ORIGIN, false);
-        let (desktop, binding) = dash.signed_in().await;
-        let desktop = Some((desktop.as_str(), &binding));
+        let (maker, binding) = dash.signed_in().await;
+        let desktop = Some((maker.as_str(), &binding));
         let none = serde_json::json!({});
 
         let (status, _, made) = dash
@@ -834,7 +834,7 @@ mod tests {
         assert!(!manager.is_elevated(session).await);
         assert!(manager.revoke_session(session).await);
         assert!(!manager.session_live(session).await);
-        assert!(manager.session_live(desktop.unwrap().0).await);
+        assert!(manager.session_live(&maker).await);
         let (status, ..) = dash.send("POST", COLLECT, ORIGIN, None, phone).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "revoked, so not again");
 
