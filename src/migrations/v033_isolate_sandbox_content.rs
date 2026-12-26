@@ -2715,7 +2715,9 @@ fn reconcile_in_with(
                         &layout::profile_for_registry(app, &path),
                     )?;
                     let roots = row_roots(row, &tool, home, &config)?;
-                    first.extend(journals_over(app, id, &tool, &roots)?);
+                    if !roots_ready(app, id, &tool, &roots)? {
+                        first.extend(journals_over(app, id, &tool, &roots)?);
+                    }
                 }
                 targets.insert((path.clone(), id.to_owned(), tool), ());
             }
@@ -5485,8 +5487,18 @@ mod tests {
             Some(&planned),
         )
         .unwrap();
-        let root = &instance_roots(&instance).unwrap()[0].path;
+        let mut roots = instance_roots(&instance).unwrap();
+        let root = &roots[0].path;
         assert!(root.join("settings.json").exists() && !root.join("CLAUDE.md").exists());
+
+        // A journal of the prior tool that cannot finish holds no ready root.
+        assert!(roots_ready(&app, &instance.id, "claude", &roots).unwrap());
+        roots[0].roles = vec!["changed".into()];
+        let row = serde_json::json!({"id": instance.id, "tool": "aaa"});
+        checked_receipt(&app, &row, "aaa", &roots).unwrap();
+        let only = Some(instance.id.as_str());
+        reconcile_in_with(&app, &home, only, true, probes, Some(&planned)).unwrap();
+        assert!(pending_receipt(&app, &instance.id, "aaa").unwrap());
     }
 
     #[test]
