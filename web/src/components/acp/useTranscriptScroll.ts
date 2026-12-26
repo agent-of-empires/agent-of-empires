@@ -269,7 +269,7 @@ export function useTranscriptScroll({
     }
 
     const saveScroll = () => {
-      saveScrollState(sessionId, { stuck: wasAtBottomRef.current, top: vp.scrollTop });
+      saveScrollState(sessionId, { stuck: wasAtBottomRef.current, top: lastScrollTopRef.current });
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") saveScroll();
@@ -288,6 +288,8 @@ export function useTranscriptScroll({
     // Growth with a pending anchor came from older rows at the top: keep the
     // read position. Otherwise it grew at the bottom: follow if pinned.
     const contentRo = new ResizeObserver(() => {
+      // Hidden under an open file or a maximized dock, the viewport measures 0 and would read as pinned.
+      if (vp.clientHeight === 0) return;
       // Keep pre-fold anchors across a clamp; streamed content may provide the missing scroll range later.
       const resample = () => {
         toolAnchorsRef.current = sampleToolAnchors(vp);
@@ -391,7 +393,7 @@ export function useTranscriptScroll({
   // A fold can clamp and regrow before its scroll event or resize observer runs.
   useLayoutEffect(() => {
     const vp = viewportRef.current;
-    if (!vp) return;
+    if (!vp || vp.clientHeight === 0) return;
     const maxScrollTop = vp.scrollHeight - vp.clientHeight;
     if (lastScrollTopRef.current > maxScrollTop && vp.scrollTop === maxScrollTop) {
       lastScrollTopRef.current = maxScrollTop;
