@@ -4,6 +4,7 @@ import { Check, ChevronRight } from "lucide-react";
 
 import {
   connectSpeech,
+  explainSpeech,
   fetchSpeech,
   fetchSpeechModels,
   forgetSpeech,
@@ -26,6 +27,7 @@ import {
   INPUT,
   SECTION_HEADING,
 } from "../lib/surfaces";
+import { MyWords } from "./MyWords";
 
 const GUIDES = {
   mac: {
@@ -174,7 +176,7 @@ function Working({
     const result = await connectSpeech({ provider: connection.provider, address: connection.address, model });
     setBusy(false);
     if (result.ok) onSaved(result.connection, result.seconds);
-    else setError(explain(result.code, result.message));
+    else setError(explainSpeech(result));
   };
   const forget = async () => {
     setError(null);
@@ -182,7 +184,7 @@ function Working({
     const result = await forgetSpeech();
     setBusy(false);
     if (result.ok) onForgotten();
-    else setError(explain(result.code, result.message));
+    else setError(explainSpeech(result));
   };
   return (
     <fieldset disabled={busy} className="min-w-0 space-y-2">
@@ -240,13 +242,6 @@ function Problem({ text }: { text: string | null }) {
       {text}
     </p>
   ) : null;
-}
-
-/** The Daemon words what went wrong with the Speech server, the same for every Client. */
-function explain(code: string | null, message: string | null): string {
-  if (code === "elevation_required") return "Confirm your passphrase, then try again.";
-  if (code === null) return "Could not reach the Daemon.";
-  return message ?? "That did not work.";
 }
 
 /** Connects aoe to a Speech server: own or cloud, then one field. The Daemon finds out the rest. */
@@ -307,9 +302,9 @@ export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: bool
     if (result.ok) return saved(result.connection, result.seconds);
     if (result.code === "speech_sign_in_refused") {
       setNeedsSignIn(true);
-      setError(request.sign_in ? explain(result.code, result.message) : null);
+      setError(request.sign_in ? explainSpeech(result) : null);
     } else {
-      setError(explain(result.code, result.message));
+      setError(explainSpeech(result));
     }
   };
 
@@ -355,6 +350,7 @@ export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: bool
             setAddress("");
           }}
         />
+        {status.connection.provider === "own" && !readOnly && <MyWords />}
       </div>
     );
   }

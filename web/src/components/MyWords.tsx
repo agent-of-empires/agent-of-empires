@@ -1,0 +1,327 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { Plus, Search } from "lucide-react";
+
+import {
+  deleteSpeechWord,
+  explainSpeech,
+  fetchSpeechWords,
+  saveSpeechWord,
+  type SpeechWord,
+  type SpeechWords,
+} from "../lib/api";
+import {
+  BUTTON_DANGER_GHOST_SM,
+  BUTTON_GHOST_SM,
+  BUTTON_PRIMARY_SM,
+  CARD,
+  FIELD_HINT,
+  FIELD_LABEL,
+  INPUT,
+  SECTION_DESCRIPTION,
+  SECTION_HEADING,
+} from "../lib/surfaces";
+import { reportError, toastBus } from "../lib/toastBus";
+
+const FIRST = 12;
+const ROW =
+  "grid w-full grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-center gap-3 px-4 text-left min-h-8 max-md:min-h-11 text-[15px] md:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500";
+const FILTER =
+  "h-8 max-md:h-11 rounded-md px-2.5 text-[13px] md:text-meta text-text-secondary cursor-pointer aria-pressed:bg-surface-700 aria-pressed:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500";
+
+const contains = (text: string, part: string) => text.toLowerCase().includes(part.toLowerCase());
+
+function Edit({
+  entry,
+  isNew,
+  onSaved,
+  onCancel,
+}: {
+  entry: SpeechWord;
+  isNew: boolean;
+  onSaved: (list: SpeechWords, word: string | null) => void;
+  onCancel: () => void;
+}) {
+  const [word, setWord] = useState(entry.word);
+  const [heard, setHeard] = useState(entry.heard.join(", "));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    const texts = heard.split(",").filter((text) => text.trim());
+    const result = await saveSpeechWord({ word, heard: texts }, isNew ? undefined : entry.word);
+    setBusy(false);
+    if (result.ok) onSaved(result, word.trim());
+    else setError(explainSpeech(result));
+  };
+  const remove = async () => {
+    setBusy(true);
+    const result = await deleteSpeechWord(entry.word);
+    setBusy(false);
+    if (!result.ok) return setError(explainSpeech(result));
+    onSaved(result, null);
+    toastBus.handler?.infoAction(`Deleted ${entry.word}`, "Undo", () => {
+      void saveSpeechWord(entry).then((back) => {
+        if (back.ok) onSaved(back, null);
+        else reportError(explainSpeech(back));
+      });
+    });
+  };
+
+  return (
+    <form
+      onSubmit={(e) => void submit(e)}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") onCancel();
+      }}
+      data-owns-escape="open"
+      className="bg-surface-900/60 px-4 py-3"
+    >
+      <fieldset disabled={busy} className="min-w-0 space-y-3">
+        <div className="grid gap-3 md:grid-cols-[2fr_3fr]">
+          <label>
+            <span className={FIELD_LABEL}>Word</span>
+            <input
+              className={INPUT}
+              value={word}
+              autoFocus
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              onChange={(e) => setWord(e.target.value)}
+            />
+          </label>
+          <label>
+            <span className={FIELD_LABEL}>Always write it for</span>
+            <input
+              className={INPUT}
+              value={heard}
+              placeholder="Optional, with commas between"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              onChange={(e) => setHeard(e.target.value)}
+            />
+          </label>
+        </div>
+        {error && (
+          <p role="alert" className="text-[13px] md:text-body text-status-error-text">
+            {error}
+          </p>
+        )}
+        <div className="flex items-center gap-2">
+          {!isNew && (
+            <button type="button" className={BUTTON_DANGER_GHOST_SM} onClick={() => void remove()}>
+              Delete
+            </button>
+          )}
+          <span className="flex-1" />
+          <button type="button" className={BUTTON_GHOST_SM} onClick={onCancel}>
+            Cancel
+          </button>
+          <button type="submit" disabled={!word.trim()} className={BUTTON_PRIMARY_SM}>
+            {isNew ? "Add" : "Save"}
+          </button>
+        </div>
+      </fieldset>
+    </form>
+  );
+}
+
+function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWords) => void }) {
+  const [query, setQuery] = useState("");
+  const [onlyReplacing, setOnlyReplacing] = useState(false);
+  const [byName, setByName] = useState(false);
+  const [all, setAll] = useState(false);
+  /** The word being edited, or `{ adding: true }` for the one typed in the search field. */
+  const [open, setOpen] = useState<{ word: string } | { adding: true } | null>(null);
+  /** The row that gets the keyboard focus back. */
+  const [closed, setClosed] = useState<string | null>(null);
+
+  const { words } = list;
+  const typed = query.trim();
+  const editing = open && "word" in open ? open.word : null;
+  const adding = !!open && "adding" in open;
+  const known = words.find((entry) => entry.word.toLowerCase() === typed.toLowerCase());
+  const replacing = words.filter((entry) => entry.heard.length > 0);
+  const found = (onlyReplacing ? replacing : words).filter((entry) =>
+    [entry.word, ...entry.heard].some((text) => contains(text, typed)),
+  );
+  const sorted = byName
+    ? found.toSorted((a, b) => a.word.localeCompare(b.word, undefined, { sensitivity: "base" }))
+    : found;
+  const shown = all || typed ? sorted : sorted.slice(0, FIRST);
+
+  const edit = (word: string) => {
+    setOpen({ word });
+    setClosed(null);
+  };
+  const saved = (next: SpeechWords, word: string | null) => {
+    onChange(next);
+    setOpen(null);
+    setClosed(word);
+    setQuery("");
+  };
+  const cancel = () => {
+    setOpen(null);
+    setClosed(editing);
+  };
+
+  return (
+    <>
+      <div className={`${CARD} overflow-hidden px-0!`}>
+        <div className="border-b border-surface-700/40 p-2">
+          <div className="relative">
+            <Search
+              size={15}
+              aria-hidden
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-text-dim"
+            />
+            <input
+              className={`${INPUT} pl-9!`}
+              aria-label="Search or add a word"
+              placeholder="Search or add a word"
+              value={query}
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setOpen(null);
+                setClosed(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" || e.nativeEvent.isComposing || !typed) return;
+                e.preventDefault();
+                if (known) edit(known.word);
+                else setOpen({ adding: true });
+              }}
+            />
+          </div>
+          {words.length > 0 && (
+            <div className="flex items-center gap-1 pt-2">
+              <button
+                type="button"
+                aria-pressed={!onlyReplacing}
+                className={FILTER}
+                onClick={() => setOnlyReplacing(false)}
+              >
+                All {words.length}
+              </button>
+              <button
+                type="button"
+                aria-pressed={onlyReplacing}
+                className={FILTER}
+                onClick={() => setOnlyReplacing(true)}
+              >
+                Replacing {replacing.length}
+              </button>
+              <span className="flex-1" />
+              <button type="button" className={FILTER} onClick={() => setByName(!byName)}>
+                <span className="sr-only">Order: </span>
+                {byName ? "A to Z" : "Newest first"}
+              </button>
+            </div>
+          )}
+        </div>
+        {typed && !known && !adding && (
+          <button
+            type="button"
+            className="flex min-h-9 w-full cursor-pointer items-center gap-2 border-b border-surface-700/40 px-4 text-left text-[15px] text-brand-500 max-md:min-h-11 md:text-sm"
+            onClick={() => setOpen({ adding: true })}
+          >
+            <Plus size={15} aria-hidden className="shrink-0" />
+            <span className="truncate">Add “{typed}”</span>
+          </button>
+        )}
+        {adding && <Edit entry={{ word: typed, heard: [] }} isNew onSaved={saved} onCancel={cancel} />}
+        {shown.some((entry) => entry.word !== editing) && (
+          <div className={`${ROW} min-h-7! max-md:min-h-8! text-[12px]! md:text-meta! text-text-secondary`} aria-hidden>
+            <span>Word</span>
+            <span>Always written for</span>
+          </div>
+        )}
+        <ul className="divide-y divide-surface-700/30">
+          {shown.map((entry) => (
+            <li key={entry.word}>
+              {editing === entry.word ? (
+                <Edit entry={entry} isNew={false} onSaved={saved} onCancel={cancel} />
+              ) : (
+                <button
+                  type="button"
+                  autoFocus={closed === entry.word}
+                  aria-label={
+                    entry.heard.length
+                      ? `Edit ${entry.word}, always written for ${entry.heard.join(", ")}`
+                      : `Edit ${entry.word}`
+                  }
+                  className={`${ROW} cursor-pointer hover:bg-surface-700/40`}
+                  onClick={() => edit(entry.word)}
+                >
+                  <span className="truncate text-text-primary">{entry.word}</span>
+                  <span className="truncate text-text-secondary">{entry.heard.join(", ")}</span>
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+        {!shown.length && !adding && (
+          <p className="px-4 py-3 text-[15px] text-text-secondary md:text-sm">
+            {typed ? "No word matches." : "No words yet."}
+          </p>
+        )}
+        {shown.length < sorted.length && (
+          <button
+            type="button"
+            className="min-h-10 w-full cursor-pointer border-t border-surface-700/40 text-[14px] text-text-secondary hover:text-text-primary max-md:min-h-11 md:text-body"
+            onClick={() => setAll(true)}
+          >
+            Show all {sorted.length}
+          </button>
+        )}
+      </div>
+      {list.hinted < words.length && (
+        <p className={`${FIELD_HINT} px-1 md:px-0`}>
+          The {list.hinted} words you used last are sent as hints. Replacements always work.
+        </p>
+      )}
+    </>
+  );
+}
+
+/** Words the user's own Speech server should know, and what to write instead of what it hears. */
+export function MyWords() {
+  const [list, setList] = useState<SpeechWords | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    void fetchSpeechWords().then((next) => {
+      if (!live) return;
+      setList(next);
+      setFailed(!next);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  return (
+    <section aria-label="My words" className="space-y-2.5 pt-6">
+      <h3 className={SECTION_HEADING}>My words</h3>
+      <p className={SECTION_DESCRIPTION}>
+        Helps your own Speech server spell your words. The list is kept on aoe&apos;s computer and goes only to that
+        server.
+      </p>
+      {list ? (
+        <List list={list} onChange={setList} />
+      ) : (
+        <p className="px-1 text-sm text-text-secondary md:px-0">
+          {failed ? "Could not load your words." : "Loading..."}
+        </p>
+      )}
+    </section>
+  );
+}
