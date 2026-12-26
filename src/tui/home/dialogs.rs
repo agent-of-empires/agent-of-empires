@@ -65,7 +65,7 @@ impl HomeView {
         ))
     }
 
-    /// Hidden while the Daemon would refuse to save the dismissal.
+    /// Hidden while the Daemon would refuse to save the dismissal, as the dashboard does.
     fn agent_plugin_offer(&self) -> Option<&crate::plugin::agent_integration::AgentPluginOffer> {
         self.agent_plugin_notices
             .first()
@@ -360,7 +360,7 @@ fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option
         descriptor, settings_page, tui_page_for_descriptor, WidgetKind,
     };
     if notice.key == crate::session::config::SettingNotice::SESSION_OPENING {
-        // Two rows of 80 columns is all a notice gets.
+        // Keep it to two rows of 80 columns.
         return Some(format!(
             "From {} Enter or a click opens live mode, Tab opens tmux, a click outside leaves. \
              Swap keys: activate, activate-alt in the global [keybinds].",

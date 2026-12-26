@@ -646,11 +646,12 @@ fn an_agent_plugin_notice_waits_behind_a_setting_notice_and_goes_when_dismissed(
         shown.contains("Zed Agent support is moving to a plugin. Install it with: aoe plugin install gh:acme/zz"),
         "{shown}"
     );
+    let narrow = render_home_to_string(&mut env.view, 45, 24);
+    assert!(narrow.contains("gh:acme/zz"), "{narrow}");
     env.view.handle_key(key(KeyCode::Char('.')), None);
     assert!(!render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"));
 }
 
-/// The second row is cut beside the dismiss control, so the page name must fit at 68 columns.
 #[test]
 #[serial]
 fn a_setting_notice_keeps_its_page_name_whole_at_68_columns() {

@@ -5559,14 +5559,25 @@ impl HomeView {
         }
         .len();
         let beside_dismiss = (width as usize).saturating_sub(dismiss_width + 3);
-        if beside_dismiss == 0 || rendered_width(text) <= beside_dismiss {
-            return vec![text.to_string()];
+        const MAX_ROWS: usize = 4;
+        let mut rows = Vec::new();
+        let mut rest = text;
+        while beside_dismiss > 0
+            && rows.len() + 1 < MAX_ROWS
+            && rendered_width(rest) > beside_dismiss
+        {
+            let head = prefix_within_width(rest, (width as usize).saturating_sub(2));
+            // A word that fits only without the dismiss control leaves it a row of its own.
+            let split = match head.rfind(' ') {
+                Some(split) => split,
+                None if head.len() == rest.len() => rest.len(),
+                None => break,
+            };
+            rows.push(rest[..split].to_string());
+            rest = rest[split..].trim_start();
         }
-        let head = prefix_within_width(text, (width as usize).saturating_sub(2));
-        match head.rfind(' ') {
-            Some(split) => vec![text[..split].to_string(), text[split + 1..].to_string()],
-            None => vec![text.to_string()],
-        }
+        rows.push(rest.to_string());
+        rows
     }
 
     fn render_setting_notice(
