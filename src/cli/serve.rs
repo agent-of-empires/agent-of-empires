@@ -993,15 +993,16 @@ fn browser_url(urls: &[ServeUrl], allow_plaintext_remote: bool) -> Option<String
     }
 }
 
-/// The port a running Daemon bound. Its launch record keeps the requested one, so `--port 0`
-/// is read back from `serve.url`.
-fn bound_port(requested: u16, urls: &[ServeUrl]) -> u16 {
-    if requested != 0 {
-        return requested;
-    }
-    loopback_url(urls)
-        .and_then(|url| reqwest::Url::parse(&url).ok()?.port())
-        .unwrap_or(0)
+/// The port and host of a running `--tailnet` Daemon's route, from `serve.url`: the launch
+/// record keeps a requested `--port 0`, and a node rename doesn't move the route.
+fn tailnet_route(requested: u16, urls: &[ServeUrl]) -> Option<(u16, String)> {
+    let public = reqwest::Url::parse(&urls.first()?.url).ok()?;
+    let host = public.host_str().filter(|_| public.scheme() == "https")?;
+    let port = match requested {
+        0 => reqwest::Url::parse(&loopback_url(urls)?).ok()?.port()?,
+        port => port,
+    };
+    Some((port, host.to_owned()))
 }
 
 /// The URL a browser on this machine can open: the "localhost" alternate, or a
@@ -2342,7 +2343,8 @@ async fn replay_managed_launch(
     if args.tailnet {
         let running = launch
             .tailnet
-            .then(|| bound_port(launch.port, &read_serve_urls()));
+            .then(|| tailnet_route(launch.port, &read_serve_urls()))
+            .flatten();
         crate::server::tunnel::preflight_tailnet_port(running).await?;
     }
     retain_rollback_launch(&transaction, &launch, predecessor_passphrase.as_deref())?;
@@ -3055,7 +3057,7 @@ mod tests {
     }
 
     #[test]
-    fn port_zero_is_read_back_from_the_loopback_url() {
+    fn the_running_tailnet_route_is_read_from_serve_url() {
         let urls = [
             super::ServeUrl {
                 label: None,
@@ -3066,9 +3068,11 @@ mod tests {
                 url: "http://127.0.0.1:54321/?token=t".into(),
             },
         ];
-        assert_eq!(super::bound_port(0, &urls), 54321);
-        assert_eq!(super::bound_port(8081, &urls), 8081);
-        assert_eq!(super::bound_port(0, &[]), 0);
+        let route = |port| Some((port, "node.ts.net".to_owned()));
+        assert_eq!(super::tailnet_route(0, &urls), route(54321));
+        assert_eq!(super::tailnet_route(8081, &urls), route(8081));
+        // A withdrawn URL leaves only loopback: no route to claim.
+        assert_eq!(super::tailnet_route(8081, &urls[1..]), None);
     }
 
     #[test]

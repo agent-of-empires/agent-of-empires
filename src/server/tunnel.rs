@@ -1155,15 +1155,15 @@ fn tailnet_port_refusal(status: Option<&std::process::Output>) -> Option<String>
 }
 
 /// Refuses a `--tailnet` restart whose successor could not take :443, while the running
-/// Daemon is still up. `running` is that Daemon's port when it serves the tailnet: it removes
-/// its own route as it stops.
-pub(crate) async fn preflight_tailnet_port(running: Option<u16>) -> anyhow::Result<()> {
+/// Daemon is still up. `running` is the port and host of that Daemon's tailnet route, which it
+/// removes as it stops.
+pub(crate) async fn preflight_tailnet_port(running: Option<(u16, String)>) -> anyhow::Result<()> {
     preflight_tailnet_port_with(std::ffi::OsStr::new("tailscale"), running).await
 }
 
 async fn preflight_tailnet_port_with(
     program: &std::ffi::OsStr,
-    running: Option<u16>,
+    running: Option<(u16, String)>,
 ) -> anyhow::Result<()> {
     let status = Command::new(program)
         .args(["serve", "status", "--json"])
@@ -1175,16 +1175,7 @@ async fn preflight_tailnet_port_with(
     let Some(why) = tailnet_port_refusal(status.as_ref()) else {
         return Ok(());
     };
-    if let Some(port) = running {
-        let host = tokio::time::timeout(PROBE_TIMEOUT, tailscale_funnel_host(program))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|host| host)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "couldn't read this node's tailnet name ({e}). The running daemon was left untouched."
-                )
-            })?;
+    if let Some((port, host)) = running {
         let vhost = format!("{host}:{TAILNET_HTTPS_PORT}");
         if tailnet_route_is_ours(status.as_ref(), port, &vhost) {
             return Ok(());
@@ -3413,17 +3404,20 @@ esac
     #[tokio::test]
     async fn a_tailnet_restart_is_refused_unless_port_443_will_be_free() {
         let foreign = TAILNET_ROUTE.replace("8081", "8080");
+        // The node's current name is `node.ts.net`; a route made before a rename keeps the old one.
+        let renamed = TAILNET_ROUTE.replace("node.ts.net", "old.ts.net");
+        let at = |host: &str| Some((8081, host.to_owned()));
         for (state, running, ok) in [
             (Some("{}"), None, true),
-            (Some(TAILNET_ROUTE), Some(8081), true),
+            (Some(TAILNET_ROUTE), at("node.ts.net"), true),
+            (Some(renamed.as_str()), at("old.ts.net"), true),
             (Some(TAILNET_ROUTE), None, false),
-            (Some(foreign.as_str()), Some(8081), false),
-            (Some(foreign.as_str()), Some(0), false),
-            (None, Some(8081), false),
+            (Some(foreign.as_str()), at("node.ts.net"), false),
+            (None, at("node.ts.net"), false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let fake = fake_tailnet(dir.path(), state, "");
-            let result = preflight_tailnet_port_with(fake.as_os_str(), running).await;
+            let result = preflight_tailnet_port_with(fake.as_os_str(), running.clone()).await;
             assert_eq!(result.is_ok(), ok, "{state:?} {running:?}");
         }
     }
