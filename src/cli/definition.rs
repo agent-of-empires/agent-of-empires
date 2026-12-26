@@ -228,7 +228,7 @@ pub enum Commands {
         command: SettingsCommands,
     },
 
-    /// Export and apply the CityHall config bundle (settings, projects, MCP servers)
+    /// Export and apply the CityHall config bundle (settings, projects, MCP servers, plugins)
     Cityhall {
         #[command(subcommand)]
         command: CityHallCommands,

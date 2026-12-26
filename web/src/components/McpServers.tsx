@@ -405,8 +405,9 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
       <div>
         {/* No heading: the page title already names it. */}
         <p className={`${SECTION_DESCRIPTION} mb-2.5`}>
-          Effective set forwarded to <span className="font-mono">{agent}</span>, with provenance. Values are redacted;
-          only env and header names are shown.
+          Servers AoE found for <span className="font-mono">{agent}</span>, with provenance. Codex loads its own servers
+          itself, so a listed one may be missing in a session that uses another config. Values are redacted; only env
+          and header names are shown.
         </p>
 
         {[notice, toggles.notice].map(
@@ -459,7 +460,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
 
         {data.effective.length === 0 && data.disabled.length === 0 ? (
           <div className={`${CARD} py-3`}>
-            <PanelMessage>No servers forwarded.</PanelMessage>
+            <PanelMessage>No servers found.</PanelMessage>
           </div>
         ) : (
           <div className={`${CARD} ${ROWS}`}>

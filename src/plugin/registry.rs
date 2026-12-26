@@ -453,6 +453,43 @@ impl PluginRegistry {
     }
 }
 
+/// Whether the loader loads the external plugin directory `dir` as `id`, and whether the
+/// configured grant covers its installed manifest.
+pub(crate) struct InstalledPluginState {
+    pub granted: bool,
+}
+
+pub(crate) fn installed_plugin_state(
+    config: &Config,
+    id: &str,
+    dir: &Path,
+) -> Option<InstalledPluginState> {
+    let entry = config.plugins.get(id)?;
+    let bytes = std::fs::read(dir.join("aoe-plugin.toml")).ok()?;
+    let manifest = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| PluginManifest::from_toml_str(text).ok())?;
+    if manifest.id.as_str() != id || is_builtin_id(id) {
+        return None;
+    }
+    if manifest.host_compat(env!("CARGO_PKG_VERSION")).is_err() {
+        return None;
+    }
+    let featured = FeaturedIndex::load().unwrap_or_default();
+    let validation = validation_for(&featured, id, dir, entry.source.as_deref(), entry.dev);
+    if manifest.id.is_reserved_namespace()
+        && !matches!(validation, ValidationState::Featured | ValidationState::Dev)
+    {
+        return None;
+    }
+    let manifest_hash = PluginManifest::hash_bytes(&bytes);
+    let granted = entry
+        .grant
+        .as_ref()
+        .is_some_and(|grant| grant_covers(grant, &manifest, &manifest_hash, dir));
+    Some(InstalledPluginState { granted })
+}
+
 /// `Featured` is re-derived from the embedded index and tree hash, never trusted from the
 /// user-writable lockfile, because it also lifts the reserved-namespace gate. `Dev` needs a
 /// local source and outranks `Featured`, so a dev install never reads as verified.
@@ -485,7 +522,7 @@ fn load_external(
     load_errors: &mut Vec<String>,
     paused_sandbox_rewrites: &mut Vec<(String, ValidationState)>,
 ) -> Vec<LoadedPlugin> {
-    let mut unpinned = Vec::new();
+    let unpinned = Vec::new();
     let root = match super::plugins_dir() {
         Ok(root) => root,
         Err(e) => {
@@ -502,6 +539,7 @@ fn load_external(
         }
     };
 
+    let mut dirs = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -516,6 +554,45 @@ fn load_external(
         if name.starts_with('.') || !dir.is_dir() {
             continue;
         }
+        dirs.push(dir);
+    }
+    load_external_dirs(
+        config,
+        featured,
+        plugins,
+        load_errors,
+        paused_sandbox_rewrites,
+        dirs,
+    )
+}
+
+/// Loads external plugins from `dirs`, parsing and validating every candidate first and then
+/// sorting by plugin id so registration order does not depend on filesystem iteration order.
+fn load_external_dirs(
+    config: &Config,
+    featured: &FeaturedIndex,
+    plugins: &mut Vec<LoadedPlugin>,
+    load_errors: &mut Vec<String>,
+    paused_sandbox_rewrites: &mut Vec<(String, ValidationState)>,
+    dirs: impl IntoIterator<Item = PathBuf>,
+) -> Vec<LoadedPlugin> {
+    let mut unpinned = Vec::new();
+
+    struct Pending {
+        id: String,
+        dir: PathBuf,
+        manifest: PluginManifest,
+        source: Option<String>,
+        validation: ValidationState,
+        skipped: bool,
+        manifest_hash: String,
+        enabled: bool,
+        prior_grant: Option<CapabilityGrant>,
+    }
+
+    let mut pending: Vec<Pending> = Vec::new();
+
+    for dir in dirs {
         let manifest_path = dir.join("aoe-plugin.toml");
         let bytes = match std::fs::read(&manifest_path) {
             Ok(bytes) => bytes,
@@ -555,45 +632,79 @@ fn load_external(
                 "plugin {id:?} at {} uses a reserved namespace and was skipped",
                 dir.display()
             ));
-        } else if is_builtin_id(&id) || plugins.iter().any(|p| p.id() == id) {
-            load_errors.push(format!(
-                "plugin {id:?} at {} collides with an existing plugin id and was skipped",
-                dir.display()
-            ));
-            continue;
         }
 
         let manifest_hash = PluginManifest::hash_bytes(&bytes);
         let enabled = plugin_config.map(|p| p.enabled).unwrap_or(true);
         let prior_grant = plugin_config
             .and_then(|p| p.grant.as_ref())
-            .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash));
-        let granted = prior_grant.is_some_and(|g| {
-            grant_covers_takeover(g, &manifest)
-                && grant_covers_files(g, &manifest, &dir)
-                && grant_covers_adapters(g, &manifest, &dir)
+            .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash))
+            .cloned();
+
+        pending.push(Pending {
+            id,
+            dir,
+            manifest,
+            source,
+            validation,
+            skipped,
+            manifest_hash,
+            enabled,
+            prior_grant,
         });
-        if enabled
-            && prior_grant.is_some()
-            && !granted
-            && super::mcp_rewrite::declares_rewrite(&manifest)
-        {
-            paused_sandbox_rewrites.push((id, validation));
+    }
+
+    // Deterministic order by plugin id, independent of filesystem order. Equal ids prefer the
+    // canonical install tree (plugins/<id>, whose leaf equals the plugin id), so a stale copy
+    // never outranks the copy the plugin manager updated in place.
+    pending.sort_by(|a, b| {
+        a.id.cmp(&b.id).then_with(|| {
+            let canonical =
+                |p: &Pending| p.dir.file_name().and_then(|n| n.to_str()) == Some(p.id.as_str());
+            // Canonical first; fall back to directory order.
+            canonical(b)
+                .cmp(&canonical(a))
+                .then_with(|| a.dir.cmp(&b.dir))
+        })
+    });
+
+    for candidate in pending {
+        let id = candidate.id.clone();
+        if !candidate.skipped && (is_builtin_id(&id) || plugins.iter().any(|p| p.id() == id)) {
+            load_errors.push(format!(
+                "plugin {id:?} at {} collides with an existing plugin id and was skipped",
+                candidate.dir.display()
+            ));
+            continue;
         }
 
-        let list = if skipped {
+        let prior_grant = candidate.prior_grant;
+        let granted = prior_grant.as_ref().is_some_and(|g| {
+            grant_covers_takeover(g, &candidate.manifest)
+                && grant_covers_files(g, &candidate.manifest, &candidate.dir)
+                && grant_covers_adapters(g, &candidate.manifest, &candidate.dir)
+        });
+        if candidate.enabled
+            && prior_grant.is_some()
+            && !granted
+            && super::mcp_rewrite::declares_rewrite(&candidate.manifest)
+        {
+            paused_sandbox_rewrites.push((id.clone(), candidate.validation));
+        }
+
+        let list = if candidate.skipped {
             &mut unpinned
         } else {
             &mut *plugins
         };
         list.push(LoadedPlugin {
-            manifest,
-            enabled,
+            manifest: candidate.manifest,
+            enabled: candidate.enabled,
             trust: TrustLevel::Community,
-            validation,
-            source,
-            dir: Some(dir),
-            manifest_hash,
+            validation: candidate.validation,
+            source: candidate.source,
+            dir: Some(candidate.dir),
+            manifest_hash: candidate.manifest_hash,
             granted,
         });
     }
@@ -803,5 +914,96 @@ package_dir = "adapter"
             "sha256:abc",
             dir.path()
         ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn external_plugins_load_in_id_order_regardless_of_dir_order() {
+        use crate::session::Config;
+
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+
+        let plugins = crate::plugin::plugins_dir().unwrap();
+        // Directory names sort opposite to the ids, and the test hands the directories in
+        // reverse id order, so only sorting by id passes.
+        for (dir_name, id) in [
+            ("aaa-zeta-dir", "zeta.plugin"),
+            ("zzz-alpha-dir", "alpha.plugin"),
+        ] {
+            let d = plugins.join(dir_name);
+            std::fs::create_dir_all(&d).unwrap();
+            let manifest_str = format!(
+                "id = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\napi_version = 64\n\
+                 [[ui]]\nslot = \"page\"\nid = \"page\"\ntitle = \"{id} page\"\nentry = \"index.html\"\n"
+            );
+            std::fs::write(d.join("aoe-plugin.toml"), &manifest_str).unwrap();
+        }
+
+        let config = Config::default();
+        let mut loaded = Vec::new();
+        let mut load_errors = Vec::new();
+        let mut paused = Vec::new();
+        let featured = FeaturedIndex::default();
+        load_external_dirs(
+            &config,
+            &featured,
+            &mut loaded,
+            &mut load_errors,
+            &mut paused,
+            [plugins.join("aaa-zeta-dir"), plugins.join("zzz-alpha-dir")],
+        );
+        assert!(load_errors.is_empty(), "{load_errors:?}");
+        let ids: Vec<&str> = loaded.iter().map(|p| p.id()).collect();
+        assert_eq!(ids, vec!["alpha.plugin", "zeta.plugin"]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn external_duplicate_ids_prefer_canonical_dir() {
+        use crate::session::Config;
+
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+
+        let plugins = crate::plugin::plugins_dir().unwrap();
+        let id = "dup.plugin";
+        // canonical leaf == id; stale leaf sorts before it lexicographically.
+        let canonical = plugins.join(id);
+        let stale = plugins.join("aaa-stale");
+        let manifest_str =
+            format!("id = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\napi_version = 64\n");
+        for d in [&canonical, &stale] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("aoe-plugin.toml"), &manifest_str).unwrap();
+        }
+
+        for dirs in [
+            [canonical.clone(), stale.clone()],
+            [stale.clone(), canonical.clone()],
+        ] {
+            let config = Config::default();
+            let mut loaded = Vec::new();
+            let mut load_errors = Vec::new();
+            let mut paused = Vec::new();
+            let featured = FeaturedIndex::default();
+            load_external_dirs(
+                &config,
+                &featured,
+                &mut loaded,
+                &mut load_errors,
+                &mut paused,
+                dirs,
+            );
+            assert_eq!(loaded.len(), 1, "{load_errors:?}");
+            assert_eq!(loaded[0].id(), id);
+            assert_eq!(loaded[0].dir.as_ref(), Some(&canonical));
+            assert!(
+                load_errors
+                    .iter()
+                    .any(|e| e.contains("aaa-stale") && e.contains("collides")),
+                "{load_errors:?}"
+            );
+        }
     }
 }

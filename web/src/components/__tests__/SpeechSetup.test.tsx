@@ -7,7 +7,7 @@ import { setupServer } from "msw/node";
 
 import { SpeechSetup } from "../SpeechSetup";
 
-const server = setupServer();
+const server = setupServer(http.get("*/api/speech/words", () => HttpResponse.json({ words: [], hinted: 0 })));
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterEach(() => {
   cleanup();
