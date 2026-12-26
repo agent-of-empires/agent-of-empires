@@ -118,12 +118,6 @@ fn detect_status_owned(profile: &str, content: &str, tool: &str, owner: Option<&
     }
     if let Some(plugin) = owner {
         if let Some(detection) = super::detect::declared_detection(tool, Some(plugin), &clean) {
-            if tool == "omp"
-                && detection.rule == Detection::idle_by_default().rule
-                && crate::plugin::agent_integration::omp_plugin_id_predates(plugin, "0.9.1")
-            {
-                return Status::Waiting;
-            }
             return detection.status.unwrap_or(Status::Idle);
         }
     }
@@ -214,8 +208,8 @@ impl<'a> DetectionPlan<'a> {
                 plan.detector = Some(declared);
                 plan.declared_fallback = false;
                 plan.owned = true;
-                plan.legacy_omp_undecided = agent == "omp"
-                    && crate::plugin::agent_integration::omp_plugin_predates(instance, "0.9.1");
+                plan.legacy_omp_undecided =
+                    crate::plugin::agent_integration::plugin_predates(instance, "0.9.1");
             }
         }
         Some(plan)
@@ -340,15 +334,7 @@ impl<'a> DetectionPlan<'a> {
                         diagnostic: None,
                         mode,
                     },
-                    None => {
-                        let mut detection = Detection { mode, ..detection };
-                        if self.legacy_omp_undecided
-                            && detection.rule == Detection::idle_by_default().rule
-                        {
-                            detection.status = Some(Status::Waiting);
-                        }
-                        detection
-                    }
+                    None => Detection { mode, ..detection },
                 }
             },
         )
