@@ -5559,7 +5559,7 @@ impl HomeView {
         }
         .len();
         let beside_dismiss = (width as usize).saturating_sub(dismiss_width + 3);
-        const MAX_ROWS: usize = 4;
+        const MAX_ROWS: usize = 5;
         let mut rows = Vec::new();
         let mut rest = text;
         while beside_dismiss > 0
