@@ -8013,7 +8013,12 @@ time.sleep(60)
         );
         let mut row =
             crate::session::Instance::new("setup-retry", project.path().to_str().unwrap());
+        row.id = "setup-retry".into();
+        row.source_profile = "default".into();
         row.view = crate::session::View::Structured;
+        row.tool = "zeta".into();
+        row.agent_name = Some("zeta".into());
+        row.acp_session_id = Some("retained-after-install".into());
         row.resume_intent = crate::session::ResumeIntent::Use("retained-after-install".into());
         let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
         storage
@@ -8050,14 +8055,21 @@ time.sleep(60)
             tool: "zeta".into(),
             cwd: project.path().to_path_buf(),
             config_path: project.path().to_path_buf(),
+            stored_acp_session_id: row.acp_session_id.clone(),
             ..spawn_request(&row.id)
         };
         let explicit = worker_registry::ResumeAuthority::Explicit;
-        assert!(matches!(supervisor.spawn(new_request(), explicit).await,
-                Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "fixture refused adapter setup"));
+        let first = supervisor.spawn(new_request(), explicit).await;
+        assert!(
+            matches!(&first, Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "fixture refused adapter setup"),
+            "{first:?}"
+        );
         assert!(launches.lock().unwrap().is_empty());
-        assert!(matches!(supervisor.spawn(new_request(), explicit).await,
-                Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "observed retry launch"));
+        let second = supervisor.spawn(new_request(), explicit).await;
+        assert!(
+            matches!(&second, Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "observed retry launch"),
+            "{second:?}"
+        );
         assert_eq!(
             launches.lock().unwrap().as_slice(),
             [Some("retained-after-install".to_string())],

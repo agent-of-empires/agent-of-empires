@@ -1922,6 +1922,14 @@ pub async fn switch_acp_agent(
         Ok(req) => req,
         Err(error) => return error.into_response(),
     };
+    Box::pin(switch_acp_agent_inner(state, id, req)).await
+}
+
+async fn switch_acp_agent_inner(
+    state: Arc<AppState>,
+    id: String,
+    req: SwitchAgentRequest,
+) -> Response {
     let target = req.target.trim().to_string();
     if target.is_empty() {
         return (StatusCode::BAD_REQUEST, "target is required").into_response();
