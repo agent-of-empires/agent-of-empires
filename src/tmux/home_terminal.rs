@@ -90,17 +90,23 @@ pub fn running() -> Result<Vec<u32>> {
     Ok(indices)
 }
 
+/// The tmux session of shell `index` while it is the one in `pane`, not a later one.
+pub fn find(index: u32, pane: &LegacyToolObservation) -> Result<Option<String>> {
+    let name = session_name(index)?;
+    let current = input_pane(&name);
+    anyhow::ensure!(
+        current.is_some() || pane_ended(&name),
+        "tmux did not answer"
+    );
+    Ok((current.as_ref() == Some(pane)).then_some(name))
+}
+
 /// Ends shell `index` if it still is the one in `pane`. A later shell with its number stays.
 pub fn close(index: u32, pane: &LegacyToolObservation) -> Result<()> {
     let _starts = lock();
-    let shell = PairedTerminal::home(session_name(index)?);
-    match input_pane(shell.name()) {
-        Some(current) if current == *pane => shell.kill(),
-        Some(_) => Ok(()),
-        None => {
-            anyhow::ensure!(pane_ended(shell.name()), "tmux did not answer");
-            Ok(())
-        }
+    match find(index, pane)? {
+        Some(name) => PairedTerminal::home(name).kill(),
+        None => Ok(()),
     }
 }
 
@@ -145,6 +151,8 @@ mod tests {
         close(1, &ended).unwrap();
         assert_eq!(running().unwrap(), [0]);
         let reused = open(1, None, false).unwrap().input_pane.unwrap();
+        assert_eq!(find(1, &ended).unwrap(), None);
+        assert_eq!(find(1, &reused).unwrap().as_deref(), Some(second.name()));
         close(1, &ended).unwrap();
         assert_eq!(running().unwrap(), [0, 1]);
         close(1, &reused).unwrap();

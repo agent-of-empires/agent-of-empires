@@ -11,6 +11,9 @@ async function boot(page: Page, path: string, running: number[] = []) {
   await mockTerminalApis(page);
   await mockSettingsApis(page);
   const calls: string[] = [];
+  // The panes the live sockets asked for, in order. A mocked pane is its index and how often that was started.
+  const shown: string[] = [];
+  const starts = new Map<string, number>();
   const sockets = new Map<string, WebSocketRoute>();
   const list = { fails: false };
   await page.route(/\/api\/home-terminal(\?.*)?$/, (r) => {
@@ -18,18 +21,23 @@ async function boot(page: Page, path: string, running: number[] = []) {
     const { search } = new URL(r.request().url());
     calls.push(method + search + (method === "DELETE" ? r.request().postData() : ""));
     if (method === "GET") return list.fails ? r.fulfill({ status: 500 }) : r.fulfill({ json: { running } });
-    return method === "POST" ? r.fulfill({ json: { input_pane: search } }) : r.fulfill({ status: 204, body: "" });
+    if (method === "DELETE") return r.fulfill({ status: 204, body: "" });
+    starts.set(search, (starts.get(search) ?? 0) + 1);
+    return r.fulfill({ json: { input_pane: `${search}#${starts.get(search)}` } });
   });
   const inputs: string[] = [];
   await page.routeWebSocket(/\/api\/home-terminal\/live-ws/, (ws) => {
-    sockets.set(new URL(ws.url()).search, ws);
+    const query = new URL(ws.url()).searchParams;
+    const search = `?index=${query.get("index")}`;
+    sockets.set(search, ws);
+    shown.push(query.get("pane")!);
     ws.onMessage((m) => {
-      if (Buffer.isBuffer(m)) inputs.push(new URL(ws.url()).search + m.toString());
+      if (Buffer.isBuffer(m)) inputs.push(search + m.toString());
       else ws.send(JSON.stringify({ type: "size_owner", is_owner: true }));
     });
   });
   await page.goto(path);
-  return { calls, inputs, sockets, list, running };
+  return { calls, inputs, sockets, shown, list, running };
 }
 
 test("Ctrl+` and the top bar open This computer on a page without a Session, and + starts a free shell", async ({
@@ -57,7 +65,7 @@ test("Ctrl+` and the top bar open This computer on a page without a Session, and
   await expect(page.getByTestId("pane-tab-terminal:home:2")).toHaveText("This computer · 3");
   await page.getByRole("button", { name: "Close this computer · 3" }).click();
   await expect(page.getByTestId("pane-tab-terminal:home:2")).toHaveCount(0);
-  expect(calls).toContain('DELETE?index=2{"input_pane":"?index=2"}');
+  expect(calls).toContain('DELETE?index=2{"input_pane":"?index=2#1"}');
 
   await toggle.click();
   await expect(first).toHaveCount(0);
@@ -69,22 +77,28 @@ test("Ctrl+` and the top bar open This computer on a page without a Session, and
   expect(calls.filter((c) => c.startsWith("DELETE?index=0"))).toEqual([]);
 });
 
-test("a tab whose shell ended closes alone, and the switcher asks which shells run", async ({ page }) => {
+test("a tab whose shell ended shows and ends no newer one, and the switcher asks which shells run", async ({
+  page,
+}) => {
   await page.setViewportSize({ width: 1280, height: 800 });
-  const { calls, sockets, running } = await boot(page, "/settings");
+  const { calls, sockets, shown, running } = await boot(page, "/settings");
   await page.getByTestId("pane-toggle-terminal").click();
   await page.getByRole("button", { name: "New terminal for This computer" }).click();
   await expect.poll(() => sockets.has("?index=1")).toBe(true);
   await sockets.get("?index=1")!.close({ code: 4001, reason: "pty_dead" });
   await expect(page.getByText("Shell ended")).toBeVisible();
 
-  // Another browser takes the free number meanwhile.
+  // Another browser takes the free number meanwhile. The redial asks for the shell this tab had.
   running.push(1, 4);
+  sockets.delete("?index=1");
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect.poll(() => sockets.has("?index=1")).toBe(true);
+  expect(shown.slice(-2)).toEqual(['"?index=1#1"', '"?index=1#1"']);
   await page.getByRole("button", { name: "Close this computer · 2" }).click();
   await expect(page.getByTestId("pane-tab-terminal:home:1")).toHaveCount(0);
   await page.getByTestId("terminal-switcher-toggle").click();
   await expect(page.getByTestId("terminal-switcher-item-home-4-host")).toBeVisible();
-  expect(calls.filter((c) => c.startsWith("DELETE"))).toEqual([]);
+  expect(calls.filter((c) => c.startsWith("DELETE"))).toEqual(['DELETE?index=1{"input_pane":"?index=1#1"}']);
 });
 
 test("two quick clicks on + start two shells, and none starts while the running ones are unknown", async ({ page }) => {

@@ -2,7 +2,6 @@
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "./api";
-import { homeShellEnded } from "./homeShells";
 import { reportError } from "./logger";
 import { onSettingsChanged } from "./settingsEvents";
 import { onTelemetryConsent } from "./telemetryConsentEvents";
@@ -2094,18 +2093,12 @@ describe("closing a home tab after another page started a newer shell with its n
     fetchSpy.mock.calls.filter(([, init]) => init?.method === "DELETE").map(([, init]) => bodyOf(init));
   const newer = () => localStorage.setItem("aoe-home-shell:4", '"newer"');
 
-  it("ends the pane this page showed, or none once that ended", async () => {
+  it("ends the pane this page showed", async () => {
     await start("own");
     newer();
     fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
     expect(await api.killTerminal("home", 4)).toBe(true);
     expect(deletes()).toEqual([{ input_pane: "own" }]);
-
-    await start("own");
-    homeShellEnded(4);
-    newer();
-    expect(await api.killTerminal("home", 4)).toBe(true);
-    expect(deletes()).toHaveLength(1);
   });
 
   it("leaves the newer shell's stored pane, so that its own tab still ends it", async () => {

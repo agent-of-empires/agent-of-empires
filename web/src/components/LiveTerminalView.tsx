@@ -40,7 +40,7 @@ import {
   pasteImage,
   PasteImageError,
 } from "../lib/api";
-import { homeShellEnded } from "../lib/homeShells";
+import { homeShellPane } from "../lib/homeShells";
 import { reportError } from "../lib/toastBus";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
@@ -103,7 +103,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const focusSession = session.id;
   // Paired terminals carry their instance index as a query param so the
   // server attaches the right tmux session; the agent surface ignores it.
-  const wsPath = surface === "agent" ? base.wsPath : `${base.wsPath}?index=${terminalIndex}`;
+  const pane = surface === "home" ? `&pane=${encodeURIComponent(homeShellPane(terminalIndex) ?? "null")}` : "";
+  const wsPath = surface === "agent" ? base.wsPath : `${base.wsPath}?index=${terminalIndex}${pane}`;
   // Touch-only chrome (the soft-keyboard toolbar and its toggle FAB) is pointless with a physical keyboard, so it
   // stays off fine-pointer devices now that this view also renders on desktop.
   const coarse = useIsCoarsePointer();
@@ -591,11 +592,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       void retryEnsure();
     }
   }, [session.id, session.status, sessionActive, paneDead, connected, surface, retryEnsure, readOnly]);
-
-  useEffect(() => {
-    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (surface === "home" && paneDead) homeShellEnded(terminalIndex);
-  }, [surface, paneDead, terminalIndex]);
 
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
   const openKeyboard = useCallback(() => {
