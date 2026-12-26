@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type FocusEvent } from "react";
+import { Component, createRef, type ReactNode } from "react";
 import { useLazyPane } from "../../hooks/useLazyPane";
 import type { PluginUiEntry } from "../../lib/api";
 import { usePluginUiRefreshing } from "../../lib/pluginUiContext";
@@ -14,57 +14,30 @@ function stubPresentation(payload: Obj): Obj {
   );
 }
 
-/** What the control is called and does, or null when another control in the pane is the same: a reload could swap the two. */
-function soleIdentity(body: Element, el: Element): string | null {
-  const identity = (control: Element) =>
-    JSON.stringify([
-      control.getAttribute("aria-label") ?? control.textContent,
-      control.getAttribute("data-pane-action") ?? control.getAttribute("href"),
-    ]);
-  const same = [...body.querySelectorAll(el.tagName)].filter((other) => identity(other) === identity(el));
-  return same.length === 1 ? identity(el) : null;
-}
+/** When an update removes the focused control, the scroller takes the focus in the same step: the keyboard keeps its
+ *  place, and no button gets the focus later, under a key meant for something else. */
+class PaneScroller extends Component<{ children: ReactNode }> {
+  private readonly scroller = createRef<HTMLDivElement>();
 
-/** A reload removes the focused control with the old content. The content it loads gives focus back to the same
- *  control, or nothing does: focus arriving later would put a button under keys meant for the page. */
-function useFocusAcrossReload(pane: string, loading: boolean) {
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const held = useRef<{ pane: string; el: Element; identity: string | null; reloading?: boolean } | null>(null);
-  useLayoutEffect(() => {
-    const was = held.current;
-    const body = bodyRef.current;
-    if (!was || !body) return;
-    if (was.pane === pane && was.el.isConnected) {
-      was.identity = soleIdentity(body, was.el);
-      return;
-    }
-    const waiting = was.pane === pane && was.identity !== null && document.activeElement === document.body;
-    if (waiting && loading) {
-      was.reloading = true;
-      return;
-    }
-    held.current = null;
-    if (!waiting || !was.reloading) return;
-    const controls = [...body.querySelectorAll<HTMLElement>(was.el.tagName)];
-    controls.find((el) => soleIdentity(body, el) === was.identity)?.focus();
-  });
-  // A click on text leaves focus on the page, so no focus event tells that the user moved on.
-  useEffect(() => {
-    const onPointerDown = () => {
-      if (held.current && !held.current.el.isConnected) held.current = null;
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    return () => document.removeEventListener("pointerdown", onPointerDown, true);
-  }, []);
-  const onFocus = (e: FocusEvent) => {
-    held.current = { pane, el: e.target, identity: soleIdentity(e.currentTarget, e.target) };
-  };
-  // Removal can blur too, and so can leaving the window, which keeps the active element.
-  const onBlur = ({ target }: FocusEvent) =>
-    queueMicrotask(() => {
-      if (target.isConnected && document.activeElement !== target && held.current?.el === target) held.current = null;
-    });
-  return { ref: bodyRef, onFocus, onBlur };
+  getSnapshotBeforeUpdate(): boolean {
+    return !!this.scroller.current?.contains(document.activeElement);
+  }
+
+  componentDidUpdate(_props: unknown, _state: unknown, hadFocus: boolean) {
+    if (hadFocus && document.activeElement === document.body) this.scroller.current?.focus({ preventScroll: true });
+  }
+
+  render() {
+    return (
+      <div
+        ref={this.scroller}
+        tabIndex={-1}
+        className="min-h-0 flex-1 overflow-auto p-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500"
+      >
+        {this.props.children}
+      </div>
+    );
+  }
 }
 
 /** The scrollable body of one plugin pane: a `blocks` list or the simple
@@ -85,7 +58,6 @@ export function PluginPaneBody({
   const body = payloadStr(entry, "body");
   const footer = isObject(entry.payload.footer) ? entry.payload.footer : undefined;
   const refreshing = usePluginUiRefreshing();
-  const focus = useFocusAcrossReload(`${stub.plugin_id}/${stub.id}/${stub.session_id}`, lazy?.status === "loading");
   return (
     <div
       className="relative flex flex-1 min-h-0 flex-col"
@@ -103,7 +75,7 @@ export function PluginPaneBody({
           <Spinner className="size-3" />
         </div>
       )}
-      <div className="min-h-0 flex-1 overflow-auto p-3" {...focus}>
+      <PaneScroller>
         {lazy?.status === "failed" ? (
           <div className="text-meta text-text-secondary" data-testid="plugin-pane-failed">
             Could not load this pane.
@@ -124,7 +96,7 @@ export function PluginPaneBody({
             )}
           </>
         )}
-      </div>
+      </PaneScroller>
       {footer && <PaneFooter footer={footer} />}
     </div>
   );
