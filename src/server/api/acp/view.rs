@@ -2490,7 +2490,7 @@ pub(crate) async fn publish_startup_error_with_cause_if_current(
 }
 
 /// The guards to publish a startup error under, while the row is still the one that launched.
-pub(super) async fn admit_startup_error<'a>(
+pub(crate) async fn admit_startup_error<'a>(
     state: &'a Arc<AppState>,
     session_id: &str,
     profile: &str,

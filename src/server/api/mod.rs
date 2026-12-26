@@ -44,8 +44,9 @@ pub use acp::{
     shutdown_acp, spawn_acp, stop_acp_worker, switch_acp_agent, switch_acp_provider,
 };
 pub(crate) use acp::{
-    publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
-    recover_pending_terminal_handoffs, HandoffRecovery,
+    admit_startup_error, publish_startup_error_if_current,
+    publish_startup_error_with_cause_if_current, recover_pending_terminal_handoffs,
+    HandoffRecovery,
 };
 pub(crate) use acp::{structured_spawn_error_message, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES};
 

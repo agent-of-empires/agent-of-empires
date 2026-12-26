@@ -39,6 +39,7 @@ use resume::{resume_one, ResumeTarget};
 /// Crash-loop budget (#1945): temporary admission and capacity refusals refund their entry.
 /// Exhaustion parks a session until explicit retry.
 const RECONCILER_MAX_RESPAWNS_IN_WINDOW: usize = 5;
+const PARK_NOTICE_ATTEMPTS: usize = 5;
 const RECONCILER_RESPAWN_WINDOW: Duration = Duration::from_secs(60);
 
 /// Parallel resume cap; each claude-agent-acp boot is memory-heavy (#1088).
@@ -101,6 +102,43 @@ fn park_message(project_path: &str) -> String {
     } else {
         format!("{base} Retry from the dashboard once the underlying issue is fixed.")
     }
+}
+
+/// Publishes the park notice, unless the newest startup error names a folder to fix: the notice
+/// would replace the only banner that says how. The seq check covers a Retry from a Stopped row,
+/// whose error is published without the instance lock.
+async fn publish_park_notice(state: &Arc<AppState>, id: &str, message: String) {
+    let supervisor = &state.acp_supervisor;
+    let notice = crate::acp::Event::AgentStartupError {
+        message,
+        cause: None,
+        scheduled_wake: false,
+    };
+    for _ in 0..PARK_NOTICE_ATTEMPTS {
+        let Some(seq) = supervisor.settled_seq(id) else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        };
+        let newest = query_flushed(
+            supervisor,
+            &state.acp_event_store,
+            id,
+            "startup error",
+            EventStore::unassigned_startup_error,
+        )
+        .await
+        .flatten();
+        #[cfg(test)]
+        crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#park")).await;
+        if matches!(
+            newest,
+            Some((_, _, Some(StartupCause::SandboxConfigUnreadable { .. })))
+        ) || supervisor.publish_if_seq(id, &notice, seq)
+        {
+            return;
+        }
+    }
+    tracing::warn!(target: "acp.supervisor", session = %id, "park notice not published");
 }
 
 /// Banner for a session whose queued prompts wait behind a durable stop.
@@ -546,28 +584,15 @@ pub async fn reconcile_acp_workers(
                 "structured-view worker respawn budget exhausted; parking session"
             );
             if parked.insert(id.clone()) {
-                let newest = query_flushed(
-                    &state.acp_supervisor,
-                    &state.acp_event_store,
+                let admission = crate::server::api::admit_startup_error(
+                    state,
                     &id,
-                    "startup error",
-                    EventStore::unassigned_startup_error,
+                    &target.source_profile,
+                    target.lifecycle_generation,
                 )
-                .await
-                .flatten();
-                // The park notice would replace the only banner that says how to fix this.
-                if !matches!(
-                    newest,
-                    Some((_, _, Some(StartupCause::SandboxConfigUnreadable { .. })))
-                ) {
-                    crate::server::api::publish_startup_error_if_current(
-                        state,
-                        &id,
-                        &target.source_profile,
-                        target.lifecycle_generation,
-                        park_message(&target.project_path),
-                    )
-                    .await;
+                .await;
+                if admission.is_some() {
+                    publish_park_notice(state, &id, park_message(&target.project_path)).await;
                 }
             }
             attempted.insert(id);
@@ -1877,6 +1902,40 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_park_keeps_the_folder_error_of_a_retry_that_fails_meanwhile() {
+        use crate::server::acp_events::retry_test_gate::RevertGate;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "s-park-race";
+        let project = tempfile::TempDir::new().unwrap();
+        let inst = test_fixtures::structured_instance(id, &project.path().to_string_lossy());
+        let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+        let cause = StartupCause::SandboxConfigUnreadable {
+            path: "/blocked".into(),
+            repair: None,
+        };
+        let mut tick = Tick::default();
+        let spent = vec![Instant::now(); RECONCILER_MAX_RESPAWNS_IN_WINDOW];
+        tick.respawn_history.insert(id.into(), spent);
+
+        let (gate, read) = RevertGate::arm(&format!("{id}#park"));
+        tokio::join!(tick.run(&state), async {
+            read.await.unwrap();
+            (state.acp_supervisor).publish_launch_error(
+                id,
+                "blocked".into(),
+                Some(cause.clone()),
+                false,
+            );
+            gate.release();
+        });
+
+        assert!(tick.parked.contains(id));
+        let newest = state.acp_event_store.unassigned_startup_error(id).unwrap();
+        assert_eq!((newest.0.as_str(), newest.2), ("blocked", Some(cause)));
     }
 
     /// A sandboxed row in `separate_login` mode with a `{}` shared credential,
