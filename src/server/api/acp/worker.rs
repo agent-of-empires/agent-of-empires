@@ -1377,7 +1377,7 @@ async fn restore_previous_agent(
     target: &str,
     launch_epoch: u64,
     previous: PreviousAgent,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     use crate::session::SessionStore;
     let id = launched.id.clone();
     let target = target.to_owned();
@@ -1389,7 +1389,7 @@ async fn restore_previous_agent(
         .current_lease(&id)
         .is_some_and(|lease| lease.epoch() != launch_epoch)
     {
-        return Ok(());
+        return Ok(false);
     }
     let profile = launched.source_profile.clone();
     let state = state.clone();
@@ -1401,6 +1401,7 @@ async fn restore_previous_agent(
             &profile,
             Some(id.clone()),
         )?;
+        let mut restored = false;
         store.commit(&mut |rows, _| {
             if let Some(row) = rows.iter_mut().find(|row| {
                 row.id == id
@@ -1416,9 +1417,11 @@ async fn restore_previous_agent(
                 row.acp_model_config = previous.acp_model_config.clone();
                 row.agent_model = previous.agent_model.clone();
                 row.terminal_rebind_pending = previous.terminal_rebind_pending;
+                restored = true;
             }
             Ok(())
-        })
+        })?;
+        Ok(restored)
     })
     .await?
 }
@@ -1620,12 +1623,13 @@ async fn switch_acp_agent_inner(
     drop(exclusion);
     let launch_epoch = reservation.lease().epoch();
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        let restored =
-            restore_previous_agent(&state, &instance, &target, launch_epoch, previous).await;
-        if let Err(error) = restored {
-            tracing::error!(target: "http.api.acp", session = %id,
-                "failed to restore the previous agent: {error:#}");
-            if is_store_write_failure(&error) {
+        match restore_previous_agent(&state, &instance, &target, launch_epoch, previous).await {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(target: "acp.switch", session = %id,
+                "previous agent not restored: the session changed during the launch"),
+            Err(error) => {
+                tracing::error!(target: "acp.switch", session = %id,
+                    "failed to restore the previous agent: {error:#}");
                 return super::super::api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "persist_failed",
@@ -3844,6 +3848,28 @@ mod tests {
 
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_restore_refused_by_the_store_says_the_session_stays_on_the_target() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id));
+        within("target launch starts", entered.notified()).await;
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+            code: crate::daemon::ReloadFailureCode::ProfileData,
+            profiles: Vec::new(),
+        };
+        release.notify_one();
+        let resp = within("switch returns", switch).await.unwrap();
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("previous agent was not restored"), "{body}");
     }
 
     /// The stored write fails on a valid row: the caller gets the 500, no target
