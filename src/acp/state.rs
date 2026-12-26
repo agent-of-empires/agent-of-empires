@@ -56,7 +56,7 @@ pub struct ToolCall {
     /// ACP `ToolKind`, lowercased.
     #[serde(default)]
     pub kind: String,
-    /// Capped at 16 KB at ingest, control chars stripped.
+    /// Capped at 16 KB at ingest; removed control characters mark it truncated.
     pub args_preview: String,
     /// The `prompt` argument in full, set only when `args_preview` was cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]

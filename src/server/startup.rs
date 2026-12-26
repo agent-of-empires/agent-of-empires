@@ -1265,6 +1265,7 @@ pub(crate) async fn start_server(
         ),
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: push_state,
+        push_login_gate: tokio::sync::Mutex::new(()),
         push_enabled,
         web_config: config.web.clone(),
         mcp_config: config.mcp.clone(),
@@ -2779,6 +2780,8 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
+                login_session: None,
+                registration: String::new(),
                 client: None,
             })
             .await

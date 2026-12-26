@@ -143,6 +143,8 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
 function HealthRow({ health }: { health: PushHealth }) {
   const message = {
     revoked: "Notifications stopped: this device dropped its subscription. Enable notifications again.",
+    "server-forgot":
+      "Notifications stopped: this device is not registered with the server. Enable notifications again.",
     "key-mismatch":
       "Notifications stopped: this device is registered with an old server key. Enable notifications again.",
     "delivery-failed": "The push service refused the last notification for this device. Enable notifications again.",
