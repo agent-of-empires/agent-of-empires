@@ -32,11 +32,18 @@ import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
 import { BUTTON_INLINE } from "../lib/surfaces";
-import { ensureSession, ensureTerminal, isStartRefusal, pasteImage, PasteImageError } from "../lib/api";
+import {
+  ensureHomeTerminal,
+  ensureSession,
+  ensureTerminal,
+  isStartRefusal,
+  pasteImage,
+  PasteImageError,
+} from "../lib/api";
 import { reportError } from "../lib/toastBus";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
-import type { SessionResponse } from "../lib/types";
+import type { ShellOwner } from "../lib/pairedShells";
 import {
   FOCUS_TERMINAL_EVENT,
   consumePendingTerminalFocus,
@@ -53,7 +60,7 @@ import { PromptBlockedNote } from "./PromptBlockedNote";
 
 interface Props {
   readOnly: boolean;
-  session: SessionResponse;
+  session: ShellOwner;
   active?: boolean;
   /** Which tmux surface this view renders. */
   surface?: LivePaneControl["surface"];
@@ -83,6 +90,7 @@ const SURFACES = {
     focusTarget: "paired" as const,
     dataTerm: "paired",
   },
+  home: { wsPath: "/api/home-terminal/live-ws", focusTarget: "paired" as const, dataTerm: "paired" },
 };
 
 /** Touch-device agent terminal: chrome around the capture-snapshot live pane (MobileLiveTerminal). */
@@ -448,6 +456,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const uploadPastedImage = useCallback(
     async (file: File, canWrite: () => boolean) => {
       if (!canWrite()) return null;
+      if (surface === "home") {
+        reportError(`${file.name || "Image"} not attached: this terminal takes no images.`);
+        return null;
+      }
       try {
         return await pasteImage(session.id, file, surface, canWrite);
       } catch (e) {
@@ -500,7 +512,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     const ensure =
       surface === "agent"
         ? ensureSession(session.id, controller.signal)
-        : ensureTerminal(session.id, terminalIndex, surface === "paired-container", controller.signal);
+        : surface === "home"
+          ? ensureHomeTerminal(terminalIndex, controller.signal)
+          : ensureTerminal(session.id, terminalIndex, surface === "paired-container", controller.signal);
     return ensure
       .then((res) => {
         if (controller.signal.aborted) return;
@@ -512,7 +526,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           setEnsureAfterStart(true);
         } else {
           setEnsureState("error");
-          setEnsureError(res.message ?? "Could not start session.");
+          setEnsureError(
+            res.message ?? (surface === "home" ? "Could not start the terminal." : "Could not start session."),
+          );
           setEnsureRetryable(!isStartRefusal(res.error));
         }
       })
@@ -595,7 +611,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     return (
       <div className="flex-1 flex items-center justify-center gap-2 bg-surface-950 text-text-dim">
         <Spinner />
-        <span className="text-meta text-text-secondary">Starting session...</span>
+        <span className="text-meta text-text-secondary">
+          {surface === "home" ? "Starting terminal..." : "Starting session..."}
+        </span>
       </div>
     );
   }

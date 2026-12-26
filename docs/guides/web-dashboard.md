@@ -248,7 +248,7 @@ Control a manager-owned daemon with `systemctl --user` or `launchctl`, not `aoe 
 
 ## Security
 
-**The dashboard exposes terminal access.** Anyone who authenticates can send keystrokes to your agent sessions, which run as your user.
+**The dashboard exposes terminal access.** Anyone who authenticates can send keystrokes to your agent sessions, which run as your user, and open a [shell on the host](web/terminal.md#home-terminal) outside any sandbox.
 
 ### Authentication
 

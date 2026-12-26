@@ -11,6 +11,7 @@ import {
   placeTab,
   sweepOrphanPaneLayouts,
   terminalPlacements,
+  usePagePanel,
   usePaneLayout,
   type AutoPane,
   type DockLayout,
@@ -179,6 +180,34 @@ describe("terminal tabs across Sessions", () => {
     act(() => sweepOrphanPaneLayouts(new Set(["s1"])));
     expect(dockTabs(s1.current.layout, "right")).toEqual(["terminal:s1:0"]);
     expect(saved().terminals).toEqual([{ id: "terminal:s1:0", dock: "right" }]);
+  });
+});
+
+describe("page terminal panel", () => {
+  it("keeps the home terminal out of the Sessions' docks and shares the Sessions' tabs both ways", () => {
+    const session = renderHook(() => usePaneLayout("s1", false, CLOSED, NO_PLUGINS)).result;
+    const page = renderHook(() => usePagePanel()).result;
+    const inSession = () => dockTabs(session.current.layout, "right");
+    act(() => session.current.openTab("terminal:s1:0", "right"));
+    act(() => page.current.show("terminal:home:0"));
+    expect(page.current.panel).toEqual({
+      open: true,
+      tabs: ["terminal:s1:0", "terminal:home:0"],
+      active: "terminal:home:0",
+    });
+    expect(inSession()).toEqual(["terminal:s1:0"]);
+
+    act(() => page.current.show("terminal:s2:0"));
+    expect(inSession()).toEqual(["terminal:s1:0", "terminal:s2:0"]);
+    act(() => page.current.closeTab("terminal:s1:0"));
+    act(() => session.current.closeTab("terminal:s2:0"));
+    expect(inSession()).toEqual([]);
+
+    // A swept store keeps the home tab, whose owner is no Session.
+    act(() => sweepOrphanPaneLayouts(new Set(["home"])));
+    expect(page.current.panel).toEqual({ open: true, tabs: ["terminal:home:0"], active: "terminal:home:0" });
+    act(() => page.current.closeTab("terminal:home:0"));
+    expect(page.current.panel).toEqual({ open: false, tabs: [], active: null });
   });
 });
 

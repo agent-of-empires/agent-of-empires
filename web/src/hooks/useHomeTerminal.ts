@@ -1,0 +1,93 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { fetchHomeTerminals, killTerminal } from "../lib/api";
+import { reportError } from "../lib/logger";
+import { freeHomeIndex } from "../lib/pairedShells";
+import { usePagePanel } from "../lib/paneLayout";
+import { HOME_OWNER, homeTabId, parseTerminalTabId } from "../lib/panes";
+import { dispatchFocusTerminal, setPendingTerminalFocus } from "../lib/terminalFocus";
+
+/** Marks the panel's box, so its shortcut can tell whether focus is inside. */
+export const PAGE_PANEL_ATTR = "data-page-terminal-panel";
+
+interface Args {
+  /** The Daemon offers the home terminal: it is writable and not in CityHall mode. */
+  enabled: boolean;
+  /** The current page has room for the panel and no Session docks of its own. */
+  onPage: boolean;
+  tabAvailable: (id: string) => boolean;
+}
+
+/** The home terminal and the panel that shows it on every page without a Session. */
+export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
+  const { panel, show, hide, closeTab } = usePagePanel();
+  const [running, setRunning] = useState<number[]>([]);
+  const mounted = useRef(true);
+  const refresh = useCallback(async () => {
+    const shells = await fetchHomeTerminals();
+    if (shells && mounted.current) setRunning(shells);
+    return shells;
+  }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  // Another browser may have left shells running.
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (enabled) void refresh();
+  }, [enabled, refresh]);
+
+  const tabs = panel.tabs.filter(tabAvailable);
+  const active = panel.active && tabs.includes(panel.active) ? panel.active : (tabs[0] ?? null);
+  const shown = enabled && onPage && panel.open && tabs.length > 0;
+
+  /** Shows and focuses `tabId`; without one, the tab shown last, once "This computer" is among them. */
+  const open = (tabId?: string) => {
+    const hasHome = tabs.some((id) => parseTerminalTabId(id)?.sessionId === HOME_OWNER);
+    const target = tabId ?? (hasHome && active ? active : homeTabId());
+    const { sessionId, index } = parseTerminalTabId(target)!;
+    if (shown && active === target) {
+      dispatchFocusTerminal("paired", index, sessionId);
+      return;
+    }
+    setPendingTerminalFocus("paired", index, sessionId);
+    show(target);
+  };
+
+  return {
+    running,
+    refresh,
+    tabs,
+    active,
+    shown,
+    open,
+    toggle: () => (shown ? hide() : open()),
+    /** The terminal shortcut: opens the panel and focuses it, or hides it when focus is already inside. */
+    toggleFocus: () => {
+      if (shown && document.activeElement?.closest(`[${PAGE_PANEL_ATTR}]`)) hide();
+      else open();
+    },
+    /** Starts another shell. Asks the Daemon first, since another browser may have one this one never saw. */
+    openNew: async () => {
+      const shells = (await refresh()) ?? running;
+      const inTabs = panel.tabs.flatMap((id) => {
+        const ref = parseTerminalTabId(id);
+        return ref?.sessionId === HOME_OWNER ? [ref.index] : [];
+      });
+      const index = freeHomeIndex([...shells, ...inTabs]);
+      if (index === null) reportError("No more terminals can be opened. Close one first.");
+      else open(homeTabId(index));
+    },
+    /** Shell 0 of any owner only hides; the others end with their tab, which stays if the Daemon refuses. */
+    close: async (tabId: string) => {
+      const { sessionId, index } = parseTerminalTabId(tabId)!;
+      if (index >= 1 && !(await killTerminal(sessionId, index))) return;
+      closeTab(tabId);
+      if (sessionId === HOME_OWNER) void refresh();
+    },
+    activate: show,
+  };
+}

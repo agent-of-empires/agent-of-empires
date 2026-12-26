@@ -1,6 +1,6 @@
 # Terminal View
 
-For tmux-backed sessions the dashboard renders the agent's pane as a live terminal in the page, plus an optional paired shell, unless this browser is set to read that Session as cards on the plugin-fed [structured surface](../../structured-view/interface.md#tui-versus-web-dashboard). This page covers both terminals, how they are streamed, reconnect behavior, and the close codes you may see when a connection fails. For the structured-view rendering used by ACP sessions, see the [Structured view overview](../../structured-view.md).
+For tmux-backed sessions the dashboard renders the agent's pane as a live terminal in the page, plus an optional paired shell, unless this browser is set to read that Session as cards on the plugin-fed [structured surface](../../structured-view/interface.md#tui-versus-web-dashboard). This page covers both terminals, the [home terminal](#home-terminal) that needs no session, how they are streamed, reconnect behavior, and the close codes you may see when a connection fails. For the structured-view rendering used by ACP sessions, see the [Structured view overview](../../structured-view.md).
 
 ![The agent terminal rendered in the browser](../../assets/web/terminal.png)
 
@@ -48,6 +48,16 @@ The **⌄** beside it, or `` Cmd+Shift+` `` / `` Ctrl+Shift+` ``, lists every li
 On a writable server, opening or reconnecting either paired shell is refused while the session is held by a lifecycle operation such as purge. A live shell is preserved. Host recovery uses the current project directory; container recovery keeps its pinned working directory and reuses minted values while the container remains running.
 
 For a sandboxed session, a **Host** / **Container** control on the dock's tab strip (or the bar above the shell on a phone) switches the shown tab between the two shells, and the tab is marked `host` or `ctr`. **Container** launches the container user's preferred shell, resolved inside the container (passwd entry, then `$SHELL`, then bash, sh). Candidates must be regular executable files and either have a recognized shell name or be listed exactly in `/etc/shells`. Known-compatible shells run in login mode; other authorized shells run plain. Minimal images without `getent` read `/etc/passwd` directly.
+
+## Home terminal
+
+**This computer** is a shell that belongs to no session. It runs on the machine the Daemon runs on, as your user, starts in your home folder and is never sandboxed. It keeps running when you close the tab, the page or the browser, until you type `exit`.
+
+On desktop the terminal button in the top bar and `` Cmd+` `` / `` Ctrl+` `` open it in a panel at the bottom of every page without a session: the landing page, a plugin's page, Settings. The panel also has the terminal tabs you opened in sessions. The **+** starts another shell on this computer, and closing one of those ends it; closing the first only hides it. In a session, pick **This computer** from the **⌄** on the terminal's tab strip to open it beside the session's own terminals. The panel stays open or closed as you left it, in that browser.
+
+On a phone, **⋯ › Terminal** opens it full screen, and in a session **⋯ › This computer** does. Phones show only the first shell, and Settings and full-width plugin pages have no **⋯** there.
+
+Images can't be pasted into it. A read-only server and CityHall mode don't offer it.
 
 ## Reconnect
 
