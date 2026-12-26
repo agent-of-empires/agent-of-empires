@@ -1369,8 +1369,8 @@ async fn persist_agent_switch(
     .await?
 }
 
-/// Undo the switch commit after a failed launch, unless another launch or
-/// lifecycle change has taken the session since.
+/// Undo the switch commit after a failed launch, while the row is still as the
+/// commit left it and no other launch has taken the session.
 async fn restore_previous_agent(
     state: &Arc<AppState>,
     launched: &crate::session::Instance,
@@ -1379,7 +1379,6 @@ async fn restore_previous_agent(
 ) -> anyhow::Result<()> {
     use crate::session::SessionStore;
     let id = launched.id.clone();
-    let generation = launched.lifecycle_generation;
     let target = target.to_owned();
     let exclusion =
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await?;
@@ -1399,8 +1398,9 @@ async fn restore_previous_agent(
         store.commit(&mut |rows, _| {
             if let Some(row) = rows.iter_mut().find(|row| {
                 row.id == id
-                    && row.lifecycle_generation == generation
                     && row.agent_name.as_deref() == Some(target.as_str())
+                    && row.acp_session_id.is_none()
+                    && row.is_structured()
             }) {
                 row.agent_name = previous.agent_name.clone();
                 row.acp_session_id = previous.acp_session_id.clone();
@@ -3712,10 +3712,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_cancelled_agent_switch_request_still_restores_after_a_failed_launch() {
-        let _tmp = crate::session::test_support::isolate_app_dir();
+    /// A launcher that signals `entered`, then fails once `release` is notified.
+    fn held_launcher() -> (
+        crate::acp::supervisor::Launcher,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let (launching, held) = (entered.clone(), release.clone());
@@ -3727,18 +3729,66 @@ mod tests {
                 Err(crate::acp::acp_client::AcpError::Spawn("no".into()))
             })
         });
-        let (_project, state, id) = switch_fixture(launcher).await;
-        let deadline = std::time::Duration::from_secs(10);
-        let request = tokio::spawn(switch_to_codex(state.clone(), id));
-        tokio::time::timeout(deadline, entered.notified())
+        (launcher, entered, release)
+    }
+
+    async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), future)
             .await
-            .expect("target launch starts");
+            .expect(what)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_cancelled_agent_switch_request_still_restores_after_a_failed_launch() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let request = tokio::spawn(switch_to_codex(state.clone(), id));
+        within("target launch starts", entered.notified()).await;
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
         release.notify_one();
-        tokio::time::timeout(deadline, state.runtime.work.drain())
-            .await
-            .expect("switch work finishes");
+        within("switch work finishes", state.runtime.work.drain()).await;
+
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+    }
+
+    /// A stop advances the lifecycle generation, which must not block the restore.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stop_during_the_target_launch_still_restores_after_it_fails() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let generation = || {
+            crate::server::test_support::load_instances_from_disk_for_test("default")[0]
+                .lifecycle_generation
+        };
+        let before = generation();
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+        within("target launch starts", entered.notified()).await;
+        let stop = tokio::spawn({
+            let state = state.clone();
+            async move {
+                shutdown_acp(
+                    State(state),
+                    Path(id),
+                    axum::extract::Query(Default::default()),
+                )
+                .await
+                .into_response()
+            }
+        });
+        within("stop commits", async {
+            while generation() == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        release.notify_one();
+        within("stop returns", stop).await.unwrap();
+        within("switch returns", switch).await.unwrap();
 
         assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
     }
