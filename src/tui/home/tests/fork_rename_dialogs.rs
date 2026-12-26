@@ -155,6 +155,32 @@ fn fork_from_selection_keeps_a_custom_structured_parent_structured_under_a_termi
     );
 }
 
+#[test]
+#[serial]
+fn fork_is_not_offered_for_a_sandboxed_structured_session() {
+    let mut env = create_test_env_empty();
+    let [host, boxed] = [false, true].map(|sandboxed| {
+        let mut inst = Instance::new("parent", "/tmp/repo");
+        inst.source_profile = "test".into();
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Structured;
+        inst.acp_session_id = Some("acp-parent".into());
+        inst.sandbox_info = sandboxed.then(crate::session::test_support::sandbox_fixture);
+        let id = inst.id.clone();
+        env.view.add_instance(inst);
+        id
+    });
+    assert!(env.view.session_can_fork(&host));
+    assert!(!env.view.session_can_fork(&boxed));
+
+    env.view.selected_session = Some(boxed);
+    env.view.open_fork_from_selection();
+
+    assert!(env.view.new_dialog.is_none());
+    let dialog = env.view.info_dialog.as_ref().expect("info dialog");
+    assert_eq!(dialog.title(), "Fork not supported");
+}
+
 /// Renaming a group to its own path is a no-op, renaming onto an existing group fails, and a
 /// real rename re-sorts the list.
 #[tokio::test]

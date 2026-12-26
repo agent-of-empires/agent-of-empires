@@ -2494,8 +2494,8 @@ pub struct SessionResponse {
     /// as reported by the Daemon. Resume-only ACP
     /// agents (e.g. `aoe-agent`) are ACP-capable yet not forkable, so the web
     /// gates "Fork" on this AND `acp_session_id` rather than on a captured id
-    /// alone. Omitted (read as not-forkable) for terminal sessions and
-    /// non-forkable agents.
+    /// alone. Omitted (read as not-forkable) for terminal sessions, sandboxed
+    /// sessions and non-forkable agents.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acp_can_fork: bool,
     /// `acp.structured_view = off` for this session's profile and project: a

@@ -2,7 +2,7 @@ use super::*;
 use crate::session::test_support::declare_profile_agents;
 use crate::session::{Config, Instance, SandboxInfo};
 use crate::tui::dialogs::test_keys::{alt_key, ctrl_key, key};
-use crate::tui::dialogs::test_render::find;
+use crate::tui::dialogs::test_render::{self, find};
 use std::fs;
 
 const TEST_PATH: &str = ".";
@@ -55,7 +55,7 @@ fn screen_of(dialog: &mut NewSessionDialog, width: u16, height: u16) -> String {
 }
 
 fn draw(dialog: &mut NewSessionDialog) -> ratatui::buffer::Buffer {
-    crate::tui::dialogs::test_render::draw(100, 40, |f, theme| dialog.render(f, f.area(), theme))
+    test_render::draw(100, 40, |f, theme| dialog.render(f, f.area(), theme))
 }
 
 /// A suggestion with an empty prompt and no source text: just the Prompt row.
@@ -186,6 +186,49 @@ fn a_pasted_prompt_keeps_its_newlines_but_other_fields_stay_single_line() {
     focus(&mut dialog, |f| f.title);
     dialog.handle_paste("one\ntwo");
     assert_eq!(dialog.title.value(), "onetwo");
+}
+
+#[test]
+fn an_open_confirm_ignores_a_paste_into_the_path_it_asks_about() {
+    for (create_dir, host_fork) in [(Some(false), None), (None, Some(false))] {
+        let mut dialog = single_tool_dialog();
+        focus(&mut dialog, |f| f.path);
+        let asked_about = dialog.path.value().to_string();
+        dialog.confirm_create_dir = create_dir;
+        dialog.confirm_host_fork = host_fork;
+        dialog.handle_paste("/other");
+        assert_eq!(dialog.path.value(), asked_about);
+    }
+}
+
+#[test]
+fn a_narrow_terminal_shows_the_whole_question_and_answers_where_they_are_clicked() {
+    for (create_dir, host_fork, question_end) in
+        [(Some(false), None, "Create?"), (None, Some(false), "host?")]
+    {
+        for (width, label, submits) in [
+            (48, "[N]o", false),
+            (48, "[y]es", true),
+            (44, "[N]o", false),
+            (40, "[N]o", false),
+            (40, "[y]es", true),
+            (30, "[N]o", false),
+            (30, "[y]es", true),
+        ] {
+            let mut dialog = single_tool_dialog();
+            dialog.confirm_create_dir = create_dir;
+            dialog.confirm_host_fork = host_fork;
+            let buf = test_render::draw(width, 40, |f, theme| dialog.render(f, f.area(), theme));
+            find(&buf, question_end);
+            let (col, row) = find(&buf, label);
+            let result = dialog.handle_click(col, row);
+            assert_eq!(matches!(result, Some(DialogResult::Submit(_))), submits);
+            assert_eq!(
+                (dialog.confirm_create_dir, dialog.confirm_host_fork),
+                (None, None)
+            );
+        }
+    }
 }
 
 #[test]
@@ -1204,6 +1247,62 @@ fn structured_fork_stays_structured_despite_terminal_default() {
         data.fork_seed,
         Some(crate::session::ForkSeed::Structured { .. })
     ));
+}
+
+#[test]
+#[serial_test::serial]
+fn structured_fork_asks_before_it_leaves_a_default_sandbox() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    config_with_sandbox_env(None);
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let repo = tempfile::tempdir().expect("repo dir");
+    let mut dialog = single_tool_dialog();
+    for opened_on_host_only_agent in [true, false] {
+        dialog = single_tool_dialog();
+        dialog.docker_available = true;
+        dialog.reload_config_defaults();
+        assert!(dialog.sandbox_enabled, "the config turns the sandbox on");
+        if opened_on_host_only_agent {
+            dialog.sandbox_enabled = false;
+        }
+
+        dialog.set_fork_from(crate::session::ForkSeed::Structured {
+            parent_acp_session_id: "acp-parent".into(),
+        });
+        dialog.focus_title();
+        assert!(!dialog.sandbox_enabled, "after the seed");
+        dialog.handle_key(key(KeyCode::Enter));
+        assert_eq!(dialog.confirm_host_fork, Some(false), "as opened");
+        dialog.handle_key(key(KeyCode::Esc));
+    }
+
+    focus(&mut dialog, |f| f.path);
+    dialog.path = Input::new(repo.path().to_string_lossy().to_string());
+    dialog.handle_key(key(KeyCode::Tab));
+    assert!(!dialog.sandbox_enabled, "after a path edit");
+    dialog.more_options = true;
+    assert_eq!(dialog.field_indices().sandbox, FieldIndices::ABSENT);
+
+    dialog.set_structured_capable(true);
+    for answer in [KeyCode::Esc, KeyCode::Char('n'), KeyCode::Enter] {
+        dialog.handle_key(key(KeyCode::Enter));
+        assert_eq!(dialog.confirm_host_fork, Some(false), "{answer:?}");
+        assert!(matches!(
+            dialog.handle_key(key(answer)),
+            DialogResult::Continue
+        ));
+        assert_eq!(dialog.confirm_host_fork, None, "{answer:?}");
+    }
+    dialog.handle_key(key(KeyCode::Enter));
+    let data = submitted(dialog.handle_key(key(KeyCode::Char('y'))));
+    assert!(!data.sandbox);
+
+    crate::session::config::update_config(|config| config.sandbox.enabled_by_default = false)
+        .expect("host default");
+    focus(&mut dialog, |f| f.path);
+    dialog.handle_key(key(KeyCode::Tab));
+    submitted(dialog.handle_key(key(KeyCode::Enter)));
 }
 
 /// A structured fork whose agent cannot run structured here is refused, not sent

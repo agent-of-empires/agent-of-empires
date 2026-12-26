@@ -290,6 +290,64 @@ describe("useSessions polling", () => {
     expect(fetchSessions).toHaveBeenCalledTimes(1);
   });
 
+  it("a resume when the Daemon is down redials and a successful probe clears the down state", async () => {
+    // Establish serverDown = true: initial reads must both fail.
+    // Use a promise resolver so the resume redial can succeed on cue.
+    const probe = Promise.withResolvers<SessionsEnvelope | null>();
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(null) // initial read attempt 1
+      .mockResolvedValueOnce(null) // initial read attempt 2 (immediate repeat)
+      .mockImplementationOnce(() => probe.promise) // resume redial probe
+      .mockResolvedValue(null); // subsequent polls
+    const { result } = renderHook(() => useSessions());
+    await settle(); // the initial read fails twice → serverDown = true
+    expect(isServerDown()).toBe(true);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    // Dispatch pageshow while visible and within grace window of last read start.
+    // With the fix (isServerDown() true), the resume is NOT deduped → redial starts.
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    // The redial probe has started (fetch call #3); it hangs until resolve().
+    expect(fetchSessions).toHaveBeenCalledTimes(3); // 2 initial fails + 1 redial
+
+    // The redial probe now resolves successfully, clearing the stale down state.
+    await act(async () => probe.resolve(envelope(["fresh"], 2n)));
+    await settle();
+
+    expect(isServerDown()).toBe(false);
+    expect(result.current.error).toBe(false);
+    expect(ids(result)).toEqual(["fresh"]);
+  });
+
+  it("keeps the first down-state recovery probe when a resume burst follows (visibilitychange then pageshow)", async () => {
+    const probe = Promise.withResolvers<SessionsEnvelope | null>();
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockImplementationOnce(() => probe.promise)
+      .mockResolvedValue(null);
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    expect(isServerDown()).toBe(true);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+
+    // The following pageshow must not abort the probe that is still pending.
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[2]![0]!.aborted).toBe(false);
+
+    await act(async () => probe.resolve(envelope(["fresh"], 2n)));
+    await settle();
+    expect(isServerDown()).toBe(false);
+    expect(result.current.error).toBe(false);
+    expect(ids(result)).toEqual(["fresh"]);
+  });
+
   it("an online event within RESUME_DIAL_GRACE_MS of a read starting drops it and reads now", async () => {
     vi.mocked(fetchSessions)
       .mockResolvedValueOnce(envelope(["initial"], 1n))
