@@ -134,6 +134,10 @@ async fn policy_promotion_retires_runtime_socket_and_reports_ready_with_new_poli
                     Error::ConnectionClosed
                     | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
                 )) => break,
+                // A buffered Ping can trigger an automatic Pong after the peer has closed.
+                Some(Err(Error::Io(error))) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                    break;
+                }
                 Some(Ok(_)) => {}
                 Some(Err(error)) => panic!("unexpected predecessor WebSocket error: {error}"),
             }
