@@ -2064,6 +2064,14 @@ pub(super) struct SuggestionsFeed {
 }
 
 impl SuggestionsFeed {
+    pub(super) fn has_pending(&self) -> bool {
+        self.busy
+            || self.in_flight_user
+            || self.home_in_flight.is_some()
+            || self.in_flight_dismiss.is_some()
+            || !self.queued.is_empty()
+    }
+
     pub(super) fn new() -> Self {
         // Tests must not reach a developer's real daemon.
         #[cfg(test)]
@@ -2847,6 +2855,8 @@ impl SuggestionsFeed {
                 self.queued.clear();
                 self.batch = None;
                 self.home_in_flight = None;
+                self.in_flight_user = false;
+                self.in_flight_dismiss = None;
                 out.error = Some("The suggestions worker stopped".into());
                 return out;
             }
