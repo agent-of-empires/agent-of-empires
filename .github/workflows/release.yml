@@ -192,6 +192,8 @@ jobs:
   promote:
     name: Publish Release
     needs: release
+    # Dispatch skips deny-advisories, and success() is false when any ancestor was skipped.
+    if: ${{ success() || (github.event_name == 'workflow_dispatch' && !cancelled() && needs.release.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -257,6 +259,8 @@ jobs:
   publish-clawhub:
     name: Publish to ClawHub
     needs: [release, promote]
+    # Same skipped ancestor as promote.
+    if: ${{ success() || (github.event_name == 'workflow_dispatch' && !cancelled() && needs.promote.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
