@@ -137,10 +137,7 @@ async function main() {
         errors.push(`coverage-matrix.json: surface '${tag}' (${surface.kind}) has no specs`);
       } else {
         for (const spec of surface.specs) {
-          const specPath = resolve(webDir, spec);
-          if (!(await pathExists(specPath))) {
-            errors.push(`coverage-matrix.json: surface '${tag}' references missing spec '${spec}'`);
-          }
+          listed.push([`coverage-matrix.json: surface '${tag}'`, `web/${spec}`]);
         }
       }
     } else {

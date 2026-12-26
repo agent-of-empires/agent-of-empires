@@ -6505,7 +6505,7 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/queue.spec.ts"],
-      "components": ["src/server/api/queue.rs", "web/src/App.tsx"]
+      "components": ["src/server/acp_reconciler/mod.rs", "src/server/session_service.rs", "web/src/App.tsx"]
     },
     {
       "id": "acp.story.queue-edit-message",

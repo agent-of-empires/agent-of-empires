@@ -24,7 +24,7 @@ Report when a new feature has no test of its main path, or a new dashboard featu
 
 Do not report:
 - Fixed sleeps in tests; the `no-fixed-sleeps-in-tests` verifier owns them.
-- What `validate-coverage-matrix.mjs` fails on: a malformed `web/tests/coverage-matrix.json` entry, a spec path that does not exist, or a component file no entry lists. It cannot see a new feature without an entry, or an entry or note that claims coverage its named test does not assert; both are in scope here.
+- What `validate-coverage-matrix.mjs` fails on: a malformed `web/tests/coverage-matrix.json` entry, a listed spec, component, exempt or `codecov.yml` path that does not exist, or a component file no entry lists. It cannot see a new feature without an entry, or an entry or note that claims coverage its named test does not assert; both are in scope here.
 - Rust test code that starts git, tmux or an aoe child, or reads an environment variable, without the isolation the `tests-isolated-from-host-state` verifier requires; report isolation here only when that verifier's rule does not cover it.
 - Races in production code; `aoe-runtime-lifecycle` owns them. Report here only the test that fails to pin one.
 - A request for a test that "When a test is worth having" does not call for, or tests for code the change does not alter.
