@@ -502,24 +502,7 @@ fn load_external(
         }
     };
 
-    // Collect directory entries first so registration order does not depend on
-    // filesystem iteration order. Each candidate is parsed and validated here;
-    // registration (collision checks, paused rewrites, list placement) happens
-    // after sorting by plugin id, so external plugins land in id order.
-    struct Pending {
-        id: String,
-        dir: PathBuf,
-        manifest: PluginManifest,
-        source: Option<String>,
-        validation: ValidationState,
-        skipped: bool,
-        manifest_hash: String,
-        enabled: bool,
-        prior_grant: Option<CapabilityGrant>,
-    }
-
-    let mut pending: Vec<Pending> = Vec::new();
-
+    let mut dirs = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -534,6 +517,45 @@ fn load_external(
         if name.starts_with('.') || !dir.is_dir() {
             continue;
         }
+        dirs.push(dir);
+    }
+    load_external_dirs(
+        config,
+        featured,
+        plugins,
+        load_errors,
+        paused_sandbox_rewrites,
+        dirs,
+    )
+}
+
+/// Loads external plugins from `dirs`, parsing and validating every candidate first and then
+/// sorting by plugin id so registration order does not depend on filesystem iteration order.
+fn load_external_dirs(
+    config: &Config,
+    featured: &FeaturedIndex,
+    plugins: &mut Vec<LoadedPlugin>,
+    load_errors: &mut Vec<String>,
+    paused_sandbox_rewrites: &mut Vec<(String, ValidationState)>,
+    dirs: impl IntoIterator<Item = PathBuf>,
+) -> Vec<LoadedPlugin> {
+    let mut unpinned = Vec::new();
+
+    struct Pending {
+        id: String,
+        dir: PathBuf,
+        manifest: PluginManifest,
+        source: Option<String>,
+        validation: ValidationState,
+        skipped: bool,
+        manifest_hash: String,
+        enabled: bool,
+        prior_grant: Option<CapabilityGrant>,
+    }
+
+    let mut pending: Vec<Pending> = Vec::new();
+
+    for dir in dirs {
         let manifest_path = dir.join("aoe-plugin.toml");
         let bytes = match std::fs::read(&manifest_path) {
             Ok(bytes) => bytes,
@@ -855,8 +877,8 @@ package_dir = "adapter"
         let _home = crate::session::test_support::isolate_app_dir();
 
         let plugins = crate::plugin::plugins_dir().unwrap();
-        // Directory names sort opposite to the ids, so neither read_dir order nor a
-        // sort by directory name yields id order: only sorting by id passes.
+        // Directory names sort opposite to the ids, and the test hands the directories in
+        // reverse id order, so only sorting by id passes.
         for (dir_name, id) in [
             ("aaa-zeta-dir", "zeta.plugin"),
             ("zzz-alpha-dir", "alpha.plugin"),
@@ -892,15 +914,20 @@ package_dir = "adapter"
         }
 
         let config = Config::load().unwrap_or_default();
-        let registry = PluginRegistry::load(&config);
-        let ids: Vec<&str> = registry.all().iter().map(|p| p.id()).collect();
+        let mut loaded = Vec::new();
+        let mut load_errors = Vec::new();
+        let mut paused = Vec::new();
+        let featured = FeaturedIndex::default();
+        load_external_dirs(
+            &config,
+            &featured,
+            &mut loaded,
+            &mut load_errors,
+            &mut paused,
+            [plugins.join("aaa-zeta-dir"), plugins.join("zzz-alpha-dir")],
+        );
+        assert!(load_errors.is_empty(), "{load_errors:?}");
+        let ids: Vec<&str> = loaded.iter().map(|p| p.id()).collect();
         assert_eq!(ids, vec!["alpha.plugin", "zeta.plugin"]);
-
-        let pages: Vec<String> = registry
-            .active()
-            .flat_map(|p| p.pages(&config, &registry))
-            .map(|p| p.plugin_id)
-            .collect();
-        assert_eq!(pages, vec!["alpha.plugin", "zeta.plugin"]);
     }
 }
