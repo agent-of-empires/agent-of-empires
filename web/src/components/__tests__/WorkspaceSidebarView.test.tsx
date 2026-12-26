@@ -16,16 +16,20 @@ const ws = (id: string, over: Partial<SessionResponse> = {}): Workspace =>
     projectPath: "/repo-a",
   });
 
-const sidebar = (workspaces: Workspace[], props: Props) => (
-  <SessionActionProvider
-    sessions={workspaces.flatMap((w) => w.sessions)}
-    runtimeEpoch="boot"
-    observedById={{}}
-    onSessionMutation={() => {}}
-  >
-    <WorkspaceSidebar {...props} />
-  </SessionActionProvider>
-);
+// What the Daemon lists in every state, read at the start of a rename: by default the Sessions last rendered.
+let listed: SessionResponse[] = [];
+const LISTED = { "aoe-runtime-epoch": "boot", "aoe-runtime-revision": "2" };
+const listing = (sessions: SessionResponse[]) =>
+  Response.json({ sessions, workspace_ordering: [] }, { headers: LISTED });
+
+function sidebar(workspaces: Workspace[], props: Props) {
+  listed = workspaces.flatMap((w) => w.sessions);
+  return (
+    <SessionActionProvider sessions={listed} runtimeEpoch="boot" observedById={{}} onSessionMutation={() => {}}>
+      <WorkspaceSidebar {...props} />
+    </SessionActionProvider>
+  );
+}
 
 function renderSidebar(workspaces: Workspace[], over: Partial<Props> = {}) {
   const props = sidebarProps(workspaces, over);
@@ -49,6 +53,10 @@ let fetchSpy: ReturnType<typeof stubFetch>;
 beforeEach(() => {
   window.localStorage.clear();
   fetchSpy = stubFetch();
+  const answer = fetchSpy.getMockImplementation()!;
+  fetchSpy.mockImplementation(async (url, init) =>
+    String(url) === "/api/sessions?state=all" ? listing(listed) : answer(url, init),
+  );
 });
 afterEach(() => {
   cleanup();
@@ -363,5 +371,415 @@ describe("the Hidden section", () => {
     );
     setGroupHidden(screen.getAllByTestId("sidebar-group-header")[0]!);
     expect(hideRequests()).toEqual([{ group: { profile: "one", path: "a/b" }, hidden: true }]);
+  });
+});
+
+describe("Rename group", () => {
+  const header = (name: string) =>
+    screen.getAllByTestId("sidebar-group-header").find((h) => h.textContent?.includes(name))!;
+  const openRename = (name: string) => {
+    fireEvent.contextMenu(header(name));
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-rename"));
+    return screen.getByRole("textbox", { name: "Group name" }) as HTMLInputElement;
+  };
+  const renames = () =>
+    fetchSpy.mock.calls
+      .filter(([, init]) => init?.method === "PATCH")
+      .map(([, init]) => JSON.parse(init!.body as string));
+  const repo = { id: "/repo-a", repoPath: "/repo-a", displayName: "repo-a", remoteOwner: null, remoteOwnerKey: null };
+  const byRepos = (lists: Workspace[][]) => ({
+    groupBy: "project" as const,
+    nestedGroups: buildNestedSidebarGroups(
+      lists.map((workspaces, i) => {
+        const id = `/repo-${"ab"[i]}`;
+        const shown = { status: "idle" as const, collapsed: false, registeredProjects: [] };
+        return { ...repo, ...shown, id, repoPath: id, displayName: id.slice(1), workspaces };
+      }),
+      { idleDecayWindowMs: 60_000, compareWorkspace: () => 0, isSubgroupCollapsed: () => false },
+    ),
+  });
+  const byRepo = (workspaces: Workspace[]) => byRepos([workspaces]);
+  const TWO = [ws("a", { group_path: "team" }), ws("b")];
+
+  it.each<[string, Partial<Props>, string, boolean]>([
+    ["a stored Group", {}, "team", true],
+    ["Ungrouped", {}, "Ungrouped", false],
+    ["a read-only Daemon", { readOnly: true }, "team", false],
+    ["a Repository header", byRepo(TWO), "repo-a", false],
+    ["a Group under a Repository", byRepo(TWO), "team", true],
+  ])("offers Rename on %s", (_n, over, name, offered) => {
+    renderSidebar(TWO, over);
+    fireEvent.contextMenu(header(name));
+    expect(!!screen.queryByTestId("sidebar-group-context-menu-rename")).toBe(offered);
+  });
+
+  it("renames a nested Group in each profile, keeping its parent; Escape sends nothing and refocuses", async () => {
+    const onGroupRenamed = vi.fn();
+    const workspaces = [ws("a", { group_path: "team/web", profile: "work" }), ws("b", { group_path: "team/web" })];
+    renderSidebar(workspaces, { onGroupRenamed });
+    let field = openRename("web");
+    expect([field.value, field.selectionStart, field.selectionEnd]).toEqual(["web", 0, 3]);
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull();
+    expect(document.activeElement).toBe(within(header("web")).getByRole("button", { expanded: true }));
+    field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
+    expect(renames()).toEqual(
+      ["default", "work"].map((profile) => ({
+        source: { profile, path: "team/web" },
+        target: { profile, path: "team/app" },
+      })),
+    );
+    expect(onGroupRenamed).toHaveBeenCalledWith("team/web", "team/app", { keepOld: false, clearNew: true });
+  });
+
+  it.each([
+    ["Groups", {}],
+    ["Repositories", byRepo([ws("a", { group_path: "team" }), ws("b", { group_path: "team/child", profile: "work" })])],
+  ])("renames a Group in every profile with a Session under it, in %s", async (_n, over) => {
+    // Only work has team/child, and the team header shows default's Session alone.
+    renderSidebar([ws("a", { group_path: "team" }), ws("b", { group_path: "team/child", profile: "work" })], over);
+    const field = openRename("team");
+    fireEvent.change(field, { target: { value: "crew" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(renames().map((r) => r.source.profile)).toEqual(["default", "work"]));
+  });
+
+  it("leaves Enter and Escape to an input method while it composes", () => {
+    renderSidebar([ws("a", { group_path: "web" })]);
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    for (const key of ["Enter", "Escape"]) fireEvent.keyDown(field, { key, isComposing: true });
+    expect(screen.getByRole("textbox", { name: "Group name" })).toBe(field);
+    expect(renames()).toEqual([]);
+  });
+
+  it("keeps the field open on Escape while the first profile's rename is being written", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    let finish = (_: Response) => {};
+    fetchSpy.mockImplementation(async (url, init) =>
+      init?.method === "PATCH" ? new Promise<Response>((done) => (finish = done)) : answer(url, init),
+    );
+    renderSidebar(["default", "work"].map((profile) => ws(profile, { group_path: "web", profile })));
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(renames()).toHaveLength(1));
+    expect(field.dataset.ownsEscape).toBe("open");
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.getByRole("textbox", { name: "Group name" })).toBe(field);
+    finish(new Response(null, { status: 409 }));
+    expect((await screen.findByRole("alert")).textContent).toBe("The Daemon refused the rename without saying why.");
+  });
+
+  it("gives the header back when Rename is taken away mid-edit", () => {
+    const workspaces = [ws("a", { group_path: "web" })];
+    const { rerender } = render(sidebar(workspaces, sidebarProps(workspaces)));
+    openRename("web");
+    rerender(sidebar(workspaces, sidebarProps(workspaces, { readOnly: true })));
+    expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull();
+    expect(within(header("web")).getByRole("button", { expanded: true }).hidden).toBe(false);
+  });
+
+  const TAKEN = "Another group already has that name.";
+  const PART = "Renamed web to app in the default profile.";
+  const UNSURE = "Couldn't confirm it in the mid profile";
+  const LEFT = ", so the zed profile wasn't tried.";
+  it.each<[string, number[], string | null, string | null, boolean?]>([
+    ["a later profile refusing", [204, 409], "web", `${PART} The mid profile refused it${LEFT}`],
+    ["a 500 after the move", [204, 500, 204], "app", null],
+    // Trash loaded: only a read of every state lists it.
+    ["a 500 after the move of a trashed Session", [204, 500, 204], "app", null, true],
+    // The list may have been published before the write committed.
+    ["a 500 with the old paths still listed", [204, 500], "web", `${PART} ${UNSURE}${LEFT}`],
+    ["a 500 with the Sessions elsewhere", [204, 500], "other", `${PART} ${UNSURE}${LEFT}`],
+    ["a 500 and no list in time", [204, 500], null, `${PART} ${UNSURE}${LEFT}`],
+  ])("reports %s in the sidebar, by the Sessions' paths", async (_n, statuses, midNow, said, trashed) => {
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    onTestFinished(() => timeout.mockRestore());
+    const answer = fetchSpy.getMockImplementation()!;
+    const reads = () => fetchSpy.mock.calls.filter(([url]) => String(url).startsWith("/api/sessions?")).length;
+    const stall = (signal?: AbortSignal | null) =>
+      new Promise<Response>((_, reject) => signal?.addEventListener("abort", () => reject(new Error())));
+    let n = 0;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method === "PATCH") return new Response(null, { status: statuses[n++] });
+      // The first read is the rename's inventory; the later ones read a lost write back.
+      if (!String(url).startsWith("/api/sessions?") || reads() === 1) return answer(url, init);
+      if (midNow === null) return stall(init?.signal);
+      const paths: Record<string, string> = { default: "app", mid: midNow, zed: "web" };
+      const gone = trashed ? { trashed_at: "2026-01-01T00:00:00Z" } : {};
+      const now = Object.entries(paths).map(([p, g]) => ws(p, { group_path: g, profile: p, ...(p === "mid" && gone) }));
+      const shown = (x: { trashed_at?: string | null }) => !x.trashed_at || String(url).includes("state=all");
+      return listing(now.flatMap((w) => w.sessions).filter(shown));
+    });
+    renderSidebar(["default", "mid", "zed"].map((profile) => ws(profile, { group_path: "web", profile })));
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    if (midNow === null) {
+      await waitFor(() => expect(reads()).toBe(2));
+      deadline.abort();
+    }
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
+    expect(screen.queryByTestId("sidebar-rename-notice")?.querySelector("p")?.textContent ?? null).toBe(said);
+    expect(renames()).toHaveLength(statuses.length);
+  });
+
+  // Each profile's first write lands and its second is refused, so every rename here stops part-way.
+  const partial = () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    let patches = 0;
+    fetchSpy.mockImplementation(async (url, init) =>
+      init?.method === "PATCH" ? new Response(null, { status: patches++ % 2 ? 409 : 204 }) : answer(url, init),
+    );
+  };
+  const rename = async (name: string, to: string) => {
+    const field = openRename(name);
+    fireEvent.change(field, { target: { value: to } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
+  };
+  const notices = () => screen.queryAllByTestId("sidebar-rename-notice").map((n) => n.querySelector("p")!.textContent);
+
+  it("keeps each partial rename's notice until that rename finishes or it is dismissed", async () => {
+    partial();
+    const at = (team: string, web: string) => [
+      ws("a", { group_path: team }),
+      ws("b", { group_path: "team", profile: "work" }),
+      ws("c", { group_path: web }),
+      ws("d", { group_path: "web", profile: "work" }),
+    ];
+    const { rerender } = render(sidebar(at("team", "web"), sidebarProps(at("team", "web"))));
+    await rename("team", "crew");
+    rerender(sidebar(at("crew", "web"), sidebarProps(at("crew", "web"))));
+    await rename("web", "app");
+    rerender(sidebar(at("crew", "app"), sidebarProps(at("crew", "app"))));
+    expect(notices()).toEqual([expect.stringMatching(/^Renamed web/), expect.stringMatching(/^Renamed team/)]);
+    // Renaming what is left of team to another name is another rename: both results stay.
+    await rename("team", "squad");
+    expect(notices()).toHaveLength(2);
+    fireEvent.click(within(screen.getAllByTestId("sidebar-rename-notice")[0]).getByRole("button", { name: "Dismiss" }));
+    expect(notices()).toEqual([expect.stringMatching(/^Renamed team/)]);
+  });
+
+  it("retries a partial rename from its notice when no header for the old Group is left", async () => {
+    partial();
+    const before = [ws("a", { group_path: "team" }), ws("b", { group_path: "team/child", profile: "work" })];
+    const { rerender } = render(sidebar(before, sidebarProps(before)));
+    await rename("team", "crew");
+    const after = [ws("a", { group_path: "crew" }), ws("b", { group_path: "team/child", profile: "work" })];
+    rerender(sidebar(after, sidebarProps(after)));
+    const names = screen.getAllByTestId("sidebar-group-header").map((h) => h.textContent ?? "");
+    expect(names.filter((t) => t.startsWith("team") && !t.includes("/"))).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Retry in the work profile" }));
+    await waitFor(() => expect(notices()).toEqual([]));
+    // The third write, the first of this run, lands: only the work profile is tried again.
+    expect(renames().at(-1)).toEqual({
+      source: { profile: "work", path: "team" },
+      target: { profile: "work", path: "crew" },
+    });
+    expect(renames()).toHaveLength(3);
+  });
+
+  it.each([
+    ["never loaded", false],
+    ["loaded", true],
+  ])("renames a profile whose only Session in the Group is trashed, with the trash %s", async (_n, loaded) => {
+    const trashed = ws("t", { group_path: "web", profile: "work", trashed_at: "2026-01-01T00:00:00Z" });
+    const shown = [ws("a", { group_path: "web" }), ...(loaded ? [trashed] : [])];
+    renderSidebar(shown);
+    listed = [shown[0], trashed].flatMap((w) => w.sessions);
+    await rename("web", "app");
+    expect(renames().map((r) => r.source.profile)).toEqual(["default", "work"]);
+  });
+
+  it.each([
+    ["sends the stored path when the Group is stored with a leading slash", ["/web"], "/web", null],
+    ["refuses a Group stored under two spellings in one profile", ["web", "/web"], null, "stored as both web and /web"],
+  ])("%s", async (_n, paths, sent, refused) => {
+    renderSidebar(paths.map((group_path, i) => ws(`w${i}`, { group_path })));
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    if (refused) expect((await screen.findByRole("alert")).textContent).toContain(refused);
+    else await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
+    expect(renames().map((r) => r.source.path)).toEqual(sent ? [sent] : []);
+  });
+
+  it("moves the folds, keeping the old ones, when the first write can't be confirmed", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    const before = ["default", "work"].map((profile) => ws(profile, { group_path: "web", profile }));
+    // The list still shows the old paths, as one published before the write committed would.
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method === "PATCH") return new Response(null, { status: 500 });
+      if (!String(url).startsWith("/api/sessions?")) return answer(url, init);
+      const headers = { "aoe-runtime-epoch": "boot", "aoe-runtime-revision": "2" };
+      return Response.json({ sessions: before.flatMap((w) => w.sessions), workspace_ordering: [] }, { headers });
+    });
+    const onGroupRenamed = vi.fn();
+    renderSidebar(before, { onGroupRenamed });
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect((await screen.findByTestId("sidebar-rename-notice")).textContent).toContain("Couldn't confirm");
+    expect(onGroupRenamed).toHaveBeenCalledWith("web", "app", { keepOld: true, clearNew: true });
+    expect(renames()).toHaveLength(1);
+  });
+
+  it("focuses the renamed header when a refresh removes the old one before the last write", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    let finish = (_: Response) => {};
+    let patches = 0;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method !== "PATCH") return answer(url, init);
+      return patches++ === 0 ? new Response(null, { status: 204 }) : new Promise<Response>((done) => (finish = done));
+    });
+    const before = [ws("a", { group_path: "team" }), ws("b", { group_path: "team/child", profile: "work" })];
+    const { rerender } = render(sidebar(before, sidebarProps(before)));
+    const field = openRename("team");
+    fireEvent.change(field, { target: { value: "crew" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(renames()).toHaveLength(2));
+    // The first profile's move is published while the second is still being written.
+    const mid = [ws("a", { group_path: "crew" }), ws("b", { group_path: "team/child", profile: "work" })];
+    rerender(sidebar(mid, sidebarProps(mid)));
+    const renamed = within(header("crew")).getByRole("button", { expanded: true });
+    await waitFor(() => expect(document.activeElement).toBe(renamed));
+    await act(async () => finish(new Response(null, { status: 204 })));
+  });
+
+  it("hands focus to the second of two pending renames when the first finishes while its field has focus", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    const writes: ((r: Response) => void)[] = [];
+    fetchSpy.mockImplementation(async (url, init) =>
+      init?.method === "PATCH" ? new Promise<Response>((done) => writes.push(done)) : answer(url, init),
+    );
+    const before = [ws("a", { group_path: "alpha" }), ws("b", { group_path: "beta" })];
+    const { rerender } = render(sidebar(before, sidebarProps(before)));
+    const first = openRename("alpha");
+    fireEvent.change(first, { target: { value: "one" } });
+    fireEvent.keyDown(first, { key: "Enter" });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    fireEvent.contextMenu(header("beta"));
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-rename"));
+    const second = within(header("beta")).getByRole("textbox", { name: "Group name" });
+    fireEvent.change(second, { target: { value: "two" } });
+    fireEvent.keyDown(second, { key: "Enter" });
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(document.activeElement).toBe(second);
+    await act(async () => writes[0](new Response(null, { status: 204 })));
+    await act(async () => writes[1](new Response(null, { status: 204 })));
+    const after = [ws("a", { group_path: "one" }), ws("b", { group_path: "two" })];
+    rerender(sidebar(after, sidebarProps(after)));
+    const renamed = within(header("two")).getByRole("button", { expanded: true });
+    await waitFor(() => expect(document.activeElement).toBe(renamed));
+  });
+
+  it("gives focus to the filter menu when the renamed Group's header is filtered out", async () => {
+    const before = [ws("a", { group_path: "web" })];
+    const { rerender } = render(sidebar(before, sidebarProps(before)));
+    toggleFilter();
+    const filter = screen.getByTestId("sidebar-filter-input");
+    // The bar focuses its field a frame after opening; the rename starts from there.
+    await waitFor(() => expect(document.activeElement).toBe(filter));
+    fireEvent.change(filter, { target: { value: "web" } });
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
+    const after = [ws("a", { group_path: "app" })];
+    rerender(sidebar(after, sidebarProps(after)));
+    expect(screen.queryAllByTestId("sidebar-group-header")).toHaveLength(0);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-filter-menu")));
+  });
+
+  it("refuses a name an empty stored Group has in a later profile, before sending anything", async () => {
+    const workspaces = [ws("a", { group_path: "web" }), ws("b", { group_path: "web", profile: "work" })];
+    // Not hidden, and with no Sessions: only the Daemon's stored Groups know it.
+    renderSidebar(workspaces, { storedGroups: { default: ["web"], work: ["web", "app"] } });
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect((await screen.findByRole("alert")).textContent).toBe(TAKEN);
+    expect(renames()).toEqual([]);
+  });
+
+  it("offers no Rename in the compact rail", () => {
+    localStorage.setItem("aoe-web-settings", JSON.stringify({ sidebarCompact: true }));
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(min-width: 768px)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    renderSidebar(TWO);
+    fireEvent.contextMenu(header("team"));
+    expect(screen.getByTestId("sidebar-group-context-menu-hide")).toBeTruthy();
+    expect(screen.queryByTestId("sidebar-group-context-menu-rename")).toBeNull();
+  });
+
+  it("focuses the renamed Group's header when another profile already had one", async () => {
+    const before = [ws("a", { group_path: "team/web" }), ws("b", { group_path: "team/app", profile: "work" })];
+    const { rerender } = render(sidebar(before, sidebarProps(before)));
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
+    // A render before the refresh, as a status update gives, leaves the handoff for the refresh.
+    rerender(sidebar(before, sidebarProps(before)));
+    const after = [ws("a", { group_path: "team/app" }), ws("b", { group_path: "team/app", profile: "work" })];
+    rerender(sidebar(after, sidebarProps(after)));
+    const renamed = within(header("app")).getByRole("button", { expanded: true });
+    await waitFor(() => expect(document.activeElement).toBe(renamed));
+  });
+
+  it("focuses the renamed header under the Repository the rename started from", async () => {
+    const view = (path: string) => {
+      const lists = [[ws("a", { group_path: path })], [ws("b", { group_path: path })]];
+      return [lists.flat(), byRepos(lists)] as const;
+    };
+    const second = (name: string) =>
+      screen.getAllByTestId("sidebar-group-header").filter((h) => h.textContent?.includes(name))[1]!;
+    const [before, repos] = view("web");
+    const { rerender } = render(sidebar(before, sidebarProps(before, repos)));
+    fireEvent.contextMenu(second("web"));
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-rename"));
+    const field = screen.getByRole("textbox", { name: "Group name" });
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
+    const [after, moved] = view("app");
+    rerender(sidebar(after, sidebarProps(after, moved)));
+    const renamed = within(second("app")).getByRole("button", { expanded: true });
+    await waitFor(() => expect(document.activeElement).toBe(renamed));
+  });
+
+  it.each<[string, Workspace[], string, number, string]>([
+    // The sidebar already shows the name in this profile, so nothing is sent.
+    ["a name in use", [ws("a", { group_path: "web" }), ws("b", { group_path: "app" })], "app", 0, TAKEN],
+    [
+      "a slash in the name",
+      [ws("a", { group_path: "web" })],
+      " app/mobile ",
+      0,
+      "A group name can't contain /. Its parent stays as it is.",
+    ],
+  ])("keeps the field open with the reason after %s", async (_n, workspaces, name, sent, reason) => {
+    const answer = fetchSpy.getMockImplementation()!;
+    let patches = 0;
+    fetchSpy.mockImplementation(async (url, init) =>
+      init?.method === "PATCH" ? new Response(null, { status: patches++ === 0 ? 204 : 409 }) : answer(url, init),
+    );
+    renderSidebar(workspaces);
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: name } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect((await screen.findByRole("alert")).textContent).toBe(reason);
+    expect(screen.getByRole("textbox", { name: "Group name" })).toBe(field);
+    expect(renames()).toHaveLength(sent);
   });
 });

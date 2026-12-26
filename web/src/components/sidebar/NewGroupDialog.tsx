@@ -1,12 +1,12 @@
 import { useMemo, useRef, useState } from "react";
-import { createGroup, type CreateGroupResult } from "../../lib/api";
+import { createGroup, type GroupWriteResult } from "../../lib/api";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { isImeComposing } from "../../lib/ime";
 import type { SessionResponse } from "../../lib/types";
 import { SidebarModal } from "./SidebarModal";
 import { BUTTON_GHOST, BUTTON_PRIMARY, INPUT } from "../../lib/surfaces";
 
-function refusal(result: Exclude<CreateGroupResult, { ok: true }>): string {
+function refusal(result: Exclude<GroupWriteResult, { ok: true }>): string {
   if (result.code === "group_sessions_required") return "Pick at least one session.";
   if (result.code === "read_only") return "This Daemon is read-only.";
   if (result.code === "session_trashed") return "A picked session is in the Trash. Pick again.";

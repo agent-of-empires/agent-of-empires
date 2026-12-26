@@ -3566,6 +3566,7 @@ function AppContent({
                     groups={sidebar.groups}
                     nestedGroups={sidebar.nestedGroups}
                     hiddenGroups={hiddenGroups}
+                    storedGroups={groupOrder}
                     trashedWorkspaces={trashedWorkspaces}
                     trashedCount={trashedCount}
                     trashLoaded={trashLoaded}
@@ -3588,6 +3589,7 @@ function AppContent({
                       setShowSessionWizard(true);
                     }}
                     onGroupCreated={refreshSessions}
+                    onGroupRenamed={sidebar.moveGroupCollapsed}
                     onCreateSession={handleCreateSession}
                     onOpenPalette={() => setShowPalette(true)}
                     onPinProject={projectsReady ? handlePinProject : undefined}
