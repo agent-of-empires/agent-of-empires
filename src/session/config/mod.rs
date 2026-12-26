@@ -3512,7 +3512,7 @@ pub struct SandboxConfig {
         web = "local_only:turning it off lets agents run on the host",
         repo = "deny",
         global_only,
-        summary = "Sessions only start in a sandbox. Without a Container runtime they don't start at all."
+        summary = "Sessions only start in a sandbox. Without a Container runtime they don't start at all. Turning this on ends nothing by itself, but a Session running on the host may end the next time it stops, for example when it's idle or restarts, and can't start again."
     )]
     pub required: bool,
 

@@ -679,6 +679,8 @@ pub(crate) enum SendTurnError {
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
     ResumeFailed(crate::acp::supervisor::SupervisorError),
+    /// Pre-publish: the resume's launch was refused after the prompt was admitted.
+    Sandbox(SandboxRefusal),
     /// Pre-publish: the worker did not become ready within
     /// `WORKER_READY_TIMEOUT` (slow sandbox / spawn). The worker is still
     /// coming; retryable, and nothing was published, so the transcript is
@@ -743,23 +745,50 @@ pub(crate) enum PromptTouch {
     /// any mutation. Checked under the per-session lock, so an ignore that
     /// committed after the caller's own read still wins.
     Ignored,
-    /// Waking the session would start a host worker that `sandbox.required` refuses; refused
-    /// before any mutation.
-    SandboxRequired,
-    /// As `SandboxRequired`, for a global config that cannot be read and so may hold the setting.
-    SandboxConfigUnreadable,
+    /// Waking the session would start a host worker; refused before any mutation.
+    Sandbox(SandboxRefusal),
     WorkerNotReady,
 }
 
-/// The refusal for a prompt that would start a worker for a row with this `sandboxed`, if
-/// `sandbox.required` or an unreadable global config refuses the launch.
-fn sandbox_prompt_refusal(sandboxed: bool) -> Option<PromptTouch> {
-    let error = crate::session::config::enforce_sandbox(sandboxed).err()?;
-    if error.is::<crate::session::config::SandboxRequired>() {
-        return Some(PromptTouch::SandboxRequired);
+/// Why a message that needs a new host worker is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SandboxRefusal {
+    /// `sandbox.required` is on.
+    Required,
+    /// The global config cannot be read, so it may hold the setting.
+    ConfigUnreadable,
+}
+
+impl SandboxRefusal {
+    /// The refusal to launch a worker for a row with this `sandboxed`, if any.
+    fn for_launch(sandboxed: bool) -> Option<Self> {
+        let error = crate::session::config::enforce_sandbox(sandboxed).err()?;
+        if error.is::<crate::session::config::SandboxRequired>() {
+            return Some(Self::Required);
+        }
+        tracing::warn!(target: "server.session_service", %error, "cannot read sandbox.required; refusing the prompt");
+        Some(Self::ConfigUnreadable)
     }
-    tracing::warn!(target: "server.session_service", %error, "cannot read sandbox.required; refusing the prompt");
-    Some(PromptTouch::SandboxConfigUnreadable)
+
+    pub(crate) fn code(self) -> crate::daemon::ApiErrorCode {
+        match self {
+            Self::Required => crate::daemon::ApiErrorCode::SandboxRequired,
+            Self::ConfigUnreadable => crate::daemon::ApiErrorCode::SandboxConfigUnreadable,
+        }
+    }
+
+    pub(crate) fn response(self) -> axum::response::Response {
+        super::api::api_error_with_code_header(self.code(), self.to_string())
+    }
+}
+
+impl std::fmt::Display for SandboxRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Required => crate::session::config::SandboxRequired.fmt(f),
+            Self::ConfigUnreadable => f.write_str(super::api::SANDBOX_CONFIG_UNREADABLE),
+        }
+    }
 }
 
 /// Everything [`SessionService::send_turn`] needs beyond the caller and
@@ -799,6 +828,7 @@ impl std::fmt::Display for SendTurnError {
             Self::NotOwner => write!(f, "session was not created by the calling plugin"),
             Self::ModeApplication(e) => write!(f, "mode application failed: {e}"),
             Self::ResumeFailed(e) => write!(f, "worker resume failed: {e}"),
+            Self::Sandbox(refused) => refused.fmt(f),
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
             Self::AgentChanged => write!(f, "the ready worker runs another agent"),
             Self::RevivalRefused => write!(f, "no_revive: reviving a stopped worker is required"),
@@ -1295,10 +1325,10 @@ impl SessionService {
         // An unreadable global config also fails the runtime reload, so the store below can't
         // open: refuse a prompt that would start a host worker before trying.
         if !sandboxed && (needs_resume || !state.acp_supervisor.has_reachable_worker(&worker_id)) {
-            if let Some(refused @ PromptTouch::SandboxConfigUnreadable) =
-                sandbox_prompt_refusal(false)
+            if let Some(refused @ SandboxRefusal::ConfigUnreadable) =
+                SandboxRefusal::for_launch(false)
             {
-                return refused;
+                return PromptTouch::Sandbox(refused);
             }
         }
         // Ordinary live prompts retain their single existing commit producer.
@@ -1336,8 +1366,8 @@ impl SessionService {
                     ) {
                         return Ok(Err(outcome));
                     }
-                    if let Some(refused) = sandbox_prompt_refusal(row.is_sandboxed()) {
-                        return Ok(Err(refused));
+                    if let Some(refused) = SandboxRefusal::for_launch(row.is_sandboxed()) {
+                        return Ok(Err(PromptTouch::Sandbox(refused)));
                     }
                     Ok(Ok((native, row, namespace, guard)))
                 })
@@ -1368,7 +1398,7 @@ impl SessionService {
                                 .get(crate::daemon::ERROR_CODE_HEADER)
                                 .is_some_and(|code| code == "sandbox_required") =>
                         {
-                            return PromptTouch::SandboxRequired
+                            return PromptTouch::Sandbox(SandboxRefusal::Required)
                         }
                         Err(_) => return PromptTouch::WorkerNotReady,
                     };
@@ -1435,7 +1465,8 @@ impl SessionService {
                     anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
                 }
                 if check_launch && !supervisor.has_reachable_worker(&row.id) {
-                    refused = sandbox_prompt_refusal(row.is_sandboxed());
+                    refused = SandboxRefusal::for_launch(row.is_sandboxed())
+                        .map(PromptTouch::Sandbox);
                     if refused.is_some() {
                         anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
                     }
@@ -1645,6 +1676,35 @@ impl SessionService {
         .await
     }
 
+    /// Why the session has no worker after a wait for one, if its launch is refused.
+    pub(crate) async fn refused_launch(&self, id: &str) -> Option<SandboxRefusal> {
+        if self.acp_supervisor.worker_state(id).await != crate::daemon::AcpWorkerState::Absent {
+            return None;
+        }
+        self.host_launch_refusal(id).await
+    }
+
+    /// The refusal for a message that would wait for a host worker nothing may start.
+    pub(crate) async fn undeliverable_message(&self, id: &str) -> Option<SandboxRefusal> {
+        let resumes = self.instances.read().await.iter().any(|row| {
+            row.id == id && (row.status == crate::session::Status::Stopped || row.is_idle_dormant())
+        });
+        if !resumes && self.acp_supervisor.has_reachable_worker(id) {
+            return None;
+        }
+        self.host_launch_refusal(id).await
+    }
+
+    async fn host_launch_refusal(&self, id: &str) -> Option<SandboxRefusal> {
+        let host = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|row| row.id == id && row.is_structured() && !row.is_sandboxed());
+        host.then(|| SandboxRefusal::for_launch(false)).flatten()
+    }
+
     async fn send_turn_inner(
         self: &Arc<Self>,
         caller: &SessionCaller,
@@ -1803,6 +1863,9 @@ impl SessionService {
         }
         // Gate the publish below on the worker actually being there.
         if let Err(e) = self.acp_supervisor.wait_until_ready(id).await {
+            if let Some(refused) = self.refused_launch(id).await {
+                return Err(SendTurnError::Sandbox(refused));
+            }
             return match e {
                 crate::acp::supervisor::SupervisorError::UnknownSession(_) => {
                     Err(SendTurnError::WorkerNotReady)
@@ -8758,11 +8821,17 @@ ready_markers = ["ask anything"]
                 "ignored" => assert!(matches!(outcome, PromptTouch::Ignored)),
                 "no_revive" => assert!(matches!(outcome, PromptTouch::RevivalRefused)),
                 r if r.starts_with("sandbox_required") => {
-                    assert!(matches!(outcome, PromptTouch::SandboxRequired), "{reason}")
+                    assert!(
+                        matches!(outcome, PromptTouch::Sandbox(SandboxRefusal::Required)),
+                        "{reason}"
+                    )
                 }
                 "sandbox_unreadable" | "sandbox_unreadable_idle" => {
                     assert!(
-                        matches!(outcome, PromptTouch::SandboxConfigUnreadable),
+                        matches!(
+                            outcome,
+                            PromptTouch::Sandbox(SandboxRefusal::ConfigUnreadable)
+                        ),
                         "{reason}"
                     )
                 }

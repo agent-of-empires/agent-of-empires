@@ -476,6 +476,98 @@ async fn failing_start_state(
     (state, launches)
 }
 
+/// The setting turned on after the prompt was admitted: the resume's own refusal is named.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_launch_refused_after_the_prompt_check_answers_sandbox_required() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-refused-launch";
+    let (state, launches) = failing_start_state(id, false).await;
+    for (config, refusal) in [
+        ("[sandbox]\nrequired = true\n", Some("sandbox_required")),
+        ("", None),
+    ] {
+        std::fs::write(crate::session::config::config_path().unwrap(), config).unwrap();
+        let sent = state
+            .session_service
+            .send_turn(
+                &SessionCaller::User,
+                id,
+                SendTurnRequest {
+                    resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
+                    text: "wake up",
+                    attachments: &[],
+                    woke_idle_dormant: false,
+                    prompt_ids: Vec::new(),
+                    synthesized: false,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                    origin_session: None,
+                    no_revive: false,
+                },
+            )
+            .await;
+        let code = match &sent {
+            Err(SendTurnError::Sandbox(refused)) => Some(refused.code().as_str()),
+            Err(SendTurnError::WorkerNotReady) => None,
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("sent without a worker"),
+        };
+        assert_eq!(code, refusal);
+        let expected = usize::from(refusal.is_none());
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), expected);
+    }
+}
+
+/// With `sandbox.required` on, a host session takes a queued or scheduled message only while
+/// a worker can deliver it.
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_required_refuses_messages_no_worker_can_deliver() {
+    use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
+    use crate::server::api::scheduled_prompts::scheduled_prompts_update;
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-undeliverable";
+    let state = structured_state(id, true).await;
+    let enqueue = |prompt: &str| {
+        let request = serde_json::from_value::<EnqueueRequest>(
+            serde_json::json!({ "id": prompt, "text": "later" }),
+        );
+        let (state, id) = (State(state.clone()), Path(id.to_string()));
+        async { queue_enqueue(state, id, dashboard_headers(), Ok(Json(request.unwrap()))).await }
+    };
+    let schedule = |action: &str, prompt: &str| {
+        let action = serde_json::json!({
+            "action": action, "id": prompt, "text": "later", "due_at": null,
+        });
+        let (state, id) = (State(state.clone()), Path(id.to_string()));
+        async {
+            scheduled_prompts_update(state, id, Json(serde_json::from_value(action).unwrap())).await
+        }
+    };
+    let ok = |response: Response| assert_eq!(response.status(), StatusCode::OK);
+    let refused = |response: Response| {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let code = &response.headers()[crate::daemon::ERROR_CODE_HEADER];
+        assert_eq!(code, "sandbox_required");
+    };
+
+    ok(schedule("create", "saved").await.into_response());
+    let config = crate::session::config::config_path().unwrap();
+    std::fs::write(config, "[sandbox]\nrequired = true\n").unwrap();
+    refused(enqueue("q1").await.into_response());
+    refused(schedule("create", "new").await.into_response());
+    // A retry of the save above, then its removal.
+    ok(schedule("create", "saved").await.into_response());
+    ok(schedule("cancel", "saved").await.into_response());
+    let service = &state.session_service;
+    assert!(service.queued_prompts_snapshot(id).await.is_empty());
+    assert!(service.scheduled_prompts(id).await.unwrap().is_empty());
+
+    state.acp_supervisor.test_insert_worker(id).await;
+    ok(enqueue("q1").await.into_response());
+    ok(schedule("create", "new").await.into_response());
+}
+
 /// #3172: an idle-dormant wake must release `instance_lock` before awaiting
 /// the worker (the spawn needs it), and must not publish a prompt no worker
 /// received. A held reservation stands in for a spawn in flight.

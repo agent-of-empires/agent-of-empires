@@ -1554,7 +1554,7 @@ If the session's `host_hooks.before_start` hook fails while that launch is admit
 
 `/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
 
-While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt to one whose agent isn't running or can't be reached, which is not queued. A `config.toml` that cannot be read refuses that prompt with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while a request is already stopping a worker. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`.
+While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`.
 
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
@@ -2032,6 +2032,8 @@ for immediate delivery, wait for an idle session and respect a durable Stop.
 `send_now` preserves the priority of an already-due prompt. A send or edit
 that conflicts with the current delivery state or attempt answers `409` with
 `aoe-error-code: stale_target`.
+While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, every
+action except `cancel` can answer `409` `sandbox_required`, as plain text.
 A due message can resume a session after a usage-limit reset even when
 automatic replay of interrupted turns is off. After five failed launches for a
 scheduled prompt during the same park, the API sets `automatic_wake_paused`

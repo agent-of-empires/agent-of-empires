@@ -871,17 +871,11 @@ async fn sessions_turn_send(
                     blocked.to_string(),
                 ));
             }
-            PromptTouch::SandboxRequired => {
+            PromptTouch::Sandbox(refused) => {
                 if marked_pending {
                     clear_revival_pending(&deps.session_service, &req.session_id).await;
                 }
-                return Err(sandbox_required_error(&crate::session::config::SandboxRequired));
-            }
-            PromptTouch::SandboxConfigUnreadable => {
-                if marked_pending {
-                    clear_revival_pending(&deps.session_service, &req.session_id).await;
-                }
-                return Err(sandbox_config_unreadable_error());
+                return Err(sandbox_refusal_error(refused));
             }
             PromptTouch::Ignored => {
                 if marked_pending {
@@ -1552,12 +1546,7 @@ async fn deliver_structured(
         PromptTouch::RevivalRefused => return Err(map_send_error(SendTurnError::RevivalRefused)),
         PromptTouch::WorkerNotReady => return Err(map_send_error(SendTurnError::WorkerNotReady)),
         PromptTouch::Blocked(blocked) => return Err(blocked_error(blocked)),
-        PromptTouch::SandboxRequired => {
-            return Err(sandbox_required_error(
-                &crate::session::config::SandboxRequired,
-            ))
-        }
-        PromptTouch::SandboxConfigUnreadable => return Err(sandbox_config_unreadable_error()),
+        PromptTouch::Sandbox(refused) => return Err(sandbox_refusal_error(refused)),
         PromptTouch::Ignored => {
             return Err(DispatchError::with_kind(
                 codes::FAILED_PRECONDITION,
@@ -1835,19 +1824,17 @@ fn sandbox_required_error(required: &crate::session::config::SandboxRequired) ->
     )
 }
 
-fn sandbox_config_unreadable_error() -> DispatchError {
+fn sandbox_refusal_error(refused: crate::server::session_service::SandboxRefusal) -> DispatchError {
     DispatchError::with_kind(
         codes::FAILED_PRECONDITION,
-        "sandbox_config_unreadable",
-        crate::server::api::SANDBOX_CONFIG_UNREADABLE,
+        refused.code().as_str(),
+        refused.to_string(),
     )
 }
 
 fn map_send_error(e: SendTurnError) -> DispatchError {
     match e {
-        SendTurnError::ResumeFailed(crate::acp::supervisor::SupervisorError::SandboxRequired(
-            required,
-        )) => sandbox_required_error(&required),
+        SendTurnError::Sandbox(refused) => sandbox_refusal_error(refused),
         SendTurnError::SessionNotFound => DispatchError::with_kind(
             codes::INVALID_PARAMS,
             "session_not_found",

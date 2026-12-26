@@ -79,7 +79,17 @@ With `required` on in the global `config.toml`, the Daemon refuses to create or 
 
 Only `required` itself is read for this, so a mistake elsewhere in `config.toml` does not block host sessions. A `config.toml` that cannot be parsed, or a `required` that is not `true` or `false`, refuses them, since it may hold the requirement.
 
-An existing host session can still be read and deleted, but not started or restarted, and edits that restart it are refused: attaching a project that moves it, or a rename or profile move of one in Structured view. One that is already running keeps running until it stops, including across a Daemon restart, unless the Daemon can no longer reach its worker: its socket is gone, or an AoE update changed how they connect. CityHall mode only creates host sessions, so it cannot create any while `required` is on.
+An existing host session can still be read and deleted, but not started or restarted, and edits that restart it are refused: attaching a project that moves it, or a rename or profile move of one in Structured view. Turning `required` on ends nothing by itself, but a host session that is already running may end the next time something stops it, and can't start again. Besides stopping it yourself, that includes:
+
+- an idle timeout: `acp.auto_stop_idle_secs` in Structured view, an hour by default, or [`session.auto_stop_idle_secs`](configuration.md) in Terminal view, off by default
+- a Terminal view restart that was already under way when the setting turned on
+- a Daemon restart after which the Daemon can't reconnect to its Structured view worker, for example because an AoE update changed how they connect
+
+AoE checks the setting before most other stops it makes, but that is best effort. To keep a host session's work, finish it before you turn `required` on.
+
+A message for a host session in Structured view is accepted only while its worker is running or can be reconnected. Otherwise prompts, queued messages and scheduled messages are refused and not kept. Messages saved earlier stay saved, and scheduled ones can still be cancelled.
+
+CityHall mode only creates host sessions, so it cannot create any while `required` is on.
 
 This covers sessions started through AoE. It does not restrict someone who can edit the config or run an agent directly, and host hooks and host terminals still run on the host.
 
