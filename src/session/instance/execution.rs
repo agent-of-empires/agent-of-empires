@@ -406,7 +406,6 @@ pub struct ConversationKey<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(remote = "Self")]
 pub struct ActiveExecution {
     pub launch_id: String,
     pub binding: ExecutionBinding,
@@ -419,43 +418,6 @@ pub struct ActiveExecution {
     /// The plugin whose declared capture this launch ran under.
     #[serde(default)]
     pub capture_plugin: Option<String>,
-}
-
-/// The stored form. A plugin's hook capture keeps its store list in `routed_stores` and
-/// leaves `binding.stores` empty, as a build from before store routing wrote it, so such a
-/// build still accepts a report for the launch after a rollback.
-#[derive(Serialize, Deserialize)]
-struct StoredExecution {
-    #[serde(flatten, with = "ActiveExecution")]
-    launch: ActiveExecution,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    routed_stores: Vec<PathBuf>,
-}
-
-impl Serialize for ActiveExecution {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut stored = StoredExecution {
-            launch: self.clone(),
-            routed_stores: Vec::new(),
-        };
-        if self.capture_plugin.is_some() && matches!(self.capture, Some(CaptureContext::Hooks(_))) {
-            stored.routed_stores = std::mem::take(&mut stored.launch.binding.stores);
-        }
-        stored.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for ActiveExecution {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let StoredExecution {
-            mut launch,
-            routed_stores,
-        } = StoredExecution::deserialize(deserializer)?;
-        if !routed_stores.is_empty() {
-            launch.binding.stores = routed_stores;
-        }
-        Ok(launch)
-    }
 }
 
 /// A plugin's report that the conversation a launch minted was never written, so
@@ -4550,35 +4512,6 @@ preassign = true
                 reported.filesystem
             );
         }
-    }
-
-    /// A sidecar launch is stored the way a build from before store routing wrote it, so a
-    /// rollback keeps its reports; loading gives the list back to every reader.
-    #[test]
-    fn a_sidecar_launch_is_stored_without_its_routed_stores() {
-        let launch = ActiveExecution {
-            capture_plugin: Some("acme.capture".into()),
-            launch_id: "launch-1".into(),
-            binding: ExecutionBinding {
-                agent: "claude".into(),
-                stores: vec!["/s".into()],
-                configuration: Vec::new(),
-                cwd: "/tmp".into(),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-                exported_default_store: None,
-            },
-            capture: Some(CaptureContext::Hooks("/h".into())),
-            container: None,
-            container_cwd: None,
-        };
-        let stored = serde_json::to_value(&launch).unwrap();
-        assert_eq!(stored["binding"]["stores"], serde_json::json!([]));
-        assert_eq!(stored["routed_stores"], serde_json::json!(["/s"]));
-        assert_eq!(
-            serde_json::from_value::<ActiveExecution>(stored).unwrap(),
-            launch
-        );
     }
 
     #[test]
