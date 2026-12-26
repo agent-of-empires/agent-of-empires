@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aoe_plugin_api::agent_integration::TranscriptLayout;
 
-use crate::agents::{native_definition, AgentDef, SessionCaptureBackend, SessionSupport};
+use crate::agents::{native_definition, AgentDef, SessionSupport};
 use crate::session::capture::is_valid_session_id;
 use crate::session::capture::store::{host_store, transcript_layout, transcripts_by_id};
 use crate::session::config::container_config;
@@ -54,22 +54,10 @@ fn declaration_is(
         .unwrap_or(false)
 }
 
-/// A launch declared to capture through its extension records no store to carry from.
-fn declares_extension_sidecar(profile: &str, tool: &str) -> bool {
-    declaration_is(profile, tool, |support| {
-        support
-            .and_then(|support| support.capture)
-            .is_some_and(|capture| capture.backend == SessionCaptureBackend::ExtensionSidecar)
-    })
-}
-
 /// The agent whose conversation `tool` holds. A plugin takeover hides the built-in from
 /// listings, so fall back to its native identity.
 fn carry_agent(profile: &str, tool: &str, detect_as: &str) -> Option<&'static AgentDef<'static>> {
     crate::session::resolved_agent_for(profile, tool, detect_as).or_else(|| {
-        if declares_extension_sidecar(profile, tool) {
-            return None;
-        }
         native_definition(tool).or_else(|| {
             native_definition(&crate::tmux::status_rules::effective_detect_as(
                 profile, tool, detect_as,
@@ -161,6 +149,11 @@ pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolS
         )
     };
     let repair = launched.is_some() && new_tool == instance.tool && same_agent();
+    let known: Vec<_> = [&instance.agent_session_binding, &instance.resume_binding]
+        .into_iter()
+        .flatten()
+        .filter(|binding| binding.is_known())
+        .collect();
     if !(repair
         || is_account_swap(
             &instance.source_profile,
@@ -173,6 +166,11 @@ pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolS
         // Only ACP resumes under a launch that declares no `resume`.
         || (!instance.is_structured()
             && declaration_is(new_profile, new_tool, |support| support.is_none()))
+        // An earlier sidecar launch recorded no store: refuse before the pane is stopped.
+        || known.iter().any(|binding| {
+            let execution = binding.execution.as_ref();
+            execution.is_some_and(|execution| execution.stores.is_empty())
+        })
     {
         return ToolSwap::Park;
     }
@@ -201,15 +199,7 @@ pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolS
     ) else {
         return ToolSwap::Park;
     };
-    if source_root == target_root
-        && ![
-            instance.agent_session_binding.as_ref(),
-            instance.resume_binding.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|binding| binding.is_known())
-    {
+    if source_root == target_root && known.is_empty() {
         return ToolSwap::KeepConversation(None);
     }
     ToolSwap::KeepConversation(Some(ConversationCarry {
@@ -312,61 +302,101 @@ fn shared_account_roots_carry_the_selected_external_store() {
     );
 }
 
-/// An isolated app where a plugin holds `claude`, with account `b` beside it.
+/// An isolated app with `agent` on `~/source` and its alias `b` on `~/destination`.
 #[cfg(test)]
-fn takeover_accounts(launch: &str) -> (impl Sized, PathBuf, String) {
+fn two_accounts(agent: &str) -> (impl Sized, PathBuf, String) {
     let app_dir = crate::session::test_support::isolate_app_dir();
     let stub = tempfile::tempdir().unwrap();
-    let claude = crate::session::test_support::install_login_shell_path_command(
+    let binary = crate::session::test_support::install_login_shell_path_command(
         stub.path(),
-        "claude",
+        agent,
         "#!/bin/sh\nexit 1\n",
     );
-    let plugin = crate::plugin::agent_integration::tests::take_over_claude_with_its_store(launch);
     let home = dirs::home_dir().unwrap();
     let app = crate::session::get_app_dir().unwrap();
     std::fs::create_dir_all(&app).unwrap();
     std::fs::write(
         app.join("config.toml"),
-        "[session.agent_detect_as]\nb = \"claude\"\n\
-         [session.agent_config_dir]\nclaude = \"~/source\"\nb = \"~/destination\"\n",
+        format!(
+            "[session.agent_detect_as]\nb = \"{agent}\"\n\
+             [session.agent_config_dir]\n{agent} = \"~/source\"\nb = \"~/destination\"\n"
+        ),
     )
     .unwrap();
     let profile = crate::session::config::effective_profile("");
     let registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&profile);
     crate::session::config::profile_config::resolve_config_or_warn(&profile);
-    ((registry, plugin, claude, stub, app_dir), home, profile)
+    ((registry, binary, stub, app_dir), home, profile)
 }
 
-/// A takeover that captures through its extension records no store, so there is nothing to carry.
+/// [`two_accounts`] of `claude`, which a plugin holds.
+#[cfg(test)]
+fn takeover_accounts(launch: &str) -> (impl Sized, PathBuf, String) {
+    let (accounts, home, profile) = two_accounts("claude");
+    let plugin = crate::plugin::agent_integration::tests::take_over_claude_with_its_store(launch);
+    ((plugin, accounts), home, profile)
+}
+
+/// A takeover that captures through its extension records the declared store, so it carries.
 #[cfg(test)]
 #[test]
 #[serial_test::serial]
-fn a_sidecar_takeover_of_claude_parks_account_swaps() {
+fn a_sidecar_takeover_of_claude_carries_account_swaps() {
     let (_guards, home, profile) = takeover_accounts(
         "[agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--resume\"\n\
          [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
          host = \"pane_scoped\"\nsandbox = \"unsupported\"\n",
     );
-    let mut instance = Instance::new("sidecar", home.to_str().unwrap());
-    instance.source_profile = profile.clone();
-    instance.agent_session_id = Some("11111111-2222-3333-4444-555555555555".into());
-    instance.tool = "claude".into();
+    let project = home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let layout = transcript_layout("claude").unwrap();
+    let cwd = crate::session::capture::canonicalize_or_raw(&project);
     let agents = crate::acp::AgentRegistry::with_defaults();
-    assert!(instance.terminal_resumes_acp_transcript(&agents, "claude"));
-    for (tool, detect_as, new_tool) in [("claude", "", "b"), ("b", "claude", "claude")] {
+    let mut recorded = None;
+    for (tool, detect_as, new_tool, from, to, sid) in [
+        ("claude", "", "b", "source", "destination", "sid-a"),
+        ("b", "claude", "claude", "destination", "source", "sid-b"),
+    ] {
+        let at = |root: &str| {
+            let cwd = cwd.to_string_lossy();
+            crate::session::capture::store::transcript_path(layout, &home.join(root), &cwd, sid)
+        };
+        std::fs::create_dir_all(at(from).parent().unwrap()).unwrap();
+        std::fs::write(at(from), sid).unwrap();
+        let mut instance = Instance::new("sidecar", project.to_str().unwrap());
+        instance.source_profile = profile.clone();
         instance.tool = tool.into();
         instance.detect_as = detect_as.into();
-        assert_eq!(
-            classify(&instance, &profile, new_tool),
-            ToolSwap::Park,
-            "{tool} -> {new_tool}"
-        );
+        instance.command = "claude".into();
+        instance.agent_session_id = Some(sid.into());
+        assert!(instance.terminal_resumes_acp_transcript(&agents, "claude"));
+        assert!(instance
+            .asserted_resume_binding(sid, Some(&home.join(to)))
+            .is_err());
+        let binding = instance
+            .asserted_resume_binding(sid, Some(&home.join(from)))
+            .expect("--store binds under the takeover");
+        instance.agent_session_binding = Some(binding);
+        recorded.get_or_insert_with(|| instance.clone());
+
+        let swap = classify(&instance, &profile, new_tool);
+        let ToolSwap::KeepConversation(Some(carry)) = swap else {
+            panic!("{tool} must carry, got {swap:?}");
+        };
+        instance.swap_account(new_tool);
+        assert!(carry.run_for(&mut instance).unwrap());
+        assert_eq!(std::fs::read_to_string(at(to)).unwrap(), sid);
+        let execution = instance.agent_session_binding.unwrap().execution.unwrap();
+        assert_eq!(execution.stores, [home.join(to).canonicalize().unwrap()]);
     }
-    assert_eq!(host_account_root(&instance, &profile, "claude"), None);
+
+    // An earlier sidecar launch recorded no store, so there is nothing to relocate from.
+    let mut instance = recorded.unwrap();
+    let binding = instance.agent_session_binding.as_mut().unwrap();
+    binding.execution.as_mut().unwrap().stores.clear();
+    assert_eq!(classify(&instance, &profile, "b"), ToolSwap::Park);
 }
 
-/// A launch with no `resume` reopens nothing in a terminal; ACP still resumes a structured row.
 #[cfg(test)]
 #[test]
 #[serial_test::serial]
@@ -504,25 +534,7 @@ fn a_takeover_of_claude_keeps_store_routing_and_account_carry() {
 #[serial_test::serial]
 fn another_agent_with_a_declared_store_carries_its_conversation() {
     let _env = crate::session::test_support::EnvGuard::set(&[("AOE_E2E_FAKE_AGENT", "1")]);
-    let _app = crate::session::test_support::isolate_app_dir();
-    let stub = tempfile::tempdir().unwrap();
-    let _binary = crate::session::test_support::install_login_shell_path_command(
-        stub.path(),
-        "fake-agent",
-        "#!/bin/sh\nexit 1\n",
-    );
-    let home = dirs::home_dir().unwrap();
-    let app = crate::session::get_app_dir().unwrap();
-    std::fs::create_dir_all(&app).unwrap();
-    std::fs::write(
-        app.join("config.toml"),
-        "[session.agent_detect_as]\nb = \"fake-agent\"\n\
-         [session.agent_config_dir]\nfake-agent = \"~/source\"\nb = \"~/destination\"\n",
-    )
-    .unwrap();
-    let profile = crate::session::config::effective_profile("");
-    let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&profile);
-    crate::session::config::profile_config::resolve_config_or_warn(&profile);
+    let (_guards, home, profile) = two_accounts("fake-agent");
     let project = home.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let layout = transcript_layout("fake-agent").expect("a declared store");
