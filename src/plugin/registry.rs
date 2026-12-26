@@ -596,7 +596,7 @@ fn load_external(
     }
 
     // Deterministic order by plugin id, independent of filesystem order.
-    pending.sort_by(|a, b| a.id.cmp(&b.id));
+    pending.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.dir.cmp(&b.dir)));
 
     for candidate in pending {
         let id = candidate.id.clone();
@@ -855,8 +855,9 @@ package_dir = "adapter"
         let _home = crate::session::test_support::isolate_app_dir();
 
         let plugins = crate::plugin::plugins_dir().unwrap();
-        // Create the directories in reverse id order to mimic an unsorted read_dir.
-        for (dir_name, id) in [("zeta-dir", "zeta.plugin"), ("alpha-dir", "alpha.plugin")] {
+        // Directory names sort opposite to the ids, so neither read_dir order nor a
+        // sort by directory name yields id order: only sorting by id passes.
+        for (dir_name, id) in [("aaa-zeta-dir", "zeta.plugin"), ("zzz-alpha-dir", "alpha.plugin")] {
             let d = plugins.join(dir_name);
             std::fs::create_dir_all(&d).unwrap();
             let manifest_str = format!(
