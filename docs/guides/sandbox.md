@@ -212,6 +212,15 @@ Publication is certified only after that declared projection has been staged,
 synced and atomically installed. The resulting physical-root certificate binds
 the store to its instance; an unproven store is never treated as disposable.
 
+When `session.agent_config_dir` points several agents at one directory, they
+share each session's store, so they must seed it the same way. If two of them
+treat a path differently (for example Claude keeps the sandbox's
+`settings.json` while another agent refreshes it at every start), AoE refuses
+to start the session and names both agents, the directory and the path. Give
+one of them its own directory. A store that already exists is left as it is,
+and a stopped one is still carried forward, but it does not start until the
+directories are separated.
+
 A session keeps the store it was given for as long as AoE can still prove it
 wrote that store. When it cannot, each of its content roots is moved intact
 under `.aoe-sandbox-recovery/<transaction>/<index>/original` beside the agent's

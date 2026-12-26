@@ -22,6 +22,8 @@ use crate::session::instance::SandboxInfo;
 
 mod seed;
 use seed::{sync_agent_config, NativeStateBoundary};
+mod seed_rows;
+pub(crate) use seed_rows::{SeedConflict, SeedRows};
 /// Subdirectory name inside each agent's config dir for sandbox config.
 const SANDBOX_SUBDIR: &str = "sandbox";
 const SANDBOX_PRIVATE_SUBDIR: &str = "sandbox-v2";
@@ -1629,7 +1631,7 @@ enum ContentSeedMode {
 }
 
 pub(crate) fn seed_content_stage(
-    declarations: &[&LaunchDeclaration],
+    seeds: Option<&SeedRows>,
     input: &crate::migrations::v033_isolate_sandbox_content::ContentSeed<'_>,
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     destination: &Path,
@@ -1638,7 +1640,7 @@ pub(crate) fn seed_content_stage(
     workspace: &Path,
 ) -> Result<BTreeSet<String>> {
     seed_content_roles(
-        declarations,
+        seeds,
         input.path(),
         root,
         destination,
@@ -1652,21 +1654,14 @@ pub(crate) fn seed_content_stage(
 /// Add only absent configuration for newly required roles. This does not
 /// construct a fresh-stage capability or replace an owned native store.
 pub(crate) fn extend_owned_content(
-    declarations: &[&LaunchDeclaration],
+    seeds: Option<&SeedRows>,
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     home: &Path,
     session: &super::SessionConfig,
     workspace: &Path,
 ) -> Result<()> {
     seed_content_roles(
-        declarations,
-        &root.host,
-        root,
-        &root.path,
-        home,
-        session,
-        workspace,
-        None,
+        seeds, &root.host, root, &root.path, home, session, workspace, None,
     )
     .map(|_| ())
 }
@@ -1697,53 +1692,16 @@ fn merged_json_seed(
     ))?))
 }
 
-/// The rows a receipt seeds: the first declaration's, with each later one
-/// deciding its own tool's rows. A role then takes its own tool's declaration
-/// whichever tool's receipt seeds it, and roles of other tools keep their
-/// bundled rows.
-fn receipt_rows(
-    declarations: &[&LaunchDeclaration],
-) -> std::borrow::Cow<'static, [AgentConfigMount]> {
-    let Some((first, rest)) = declarations.split_first() else {
-        return agent_config_mounts().into();
-    };
-    let mut rows = first.rows();
-    for declaration in rest
-        .iter()
-        .filter(|declaration| declaration.tool != first.tool)
-    {
-        let tool = declaration.tool.as_str();
-        let mut own = Some(
-            declaration
-                .rows()
-                .iter()
-                .filter(|row| row.tool_name == tool)
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
-        let mut merged = Vec::with_capacity(rows.len());
-        for row in rows.iter() {
-            if row.tool_name != tool {
-                merged.push(row.clone());
-            } else if let Some(own) = own.take() {
-                merged.extend(own);
-            }
-        }
-        rows = merged.into();
-    }
-    rows
-}
-
-/// Seed `root`'s roles with the rows of [`receipt_rows`], so a takeover's
-/// lists and rewrite apply before that launch finds the store already seeded.
-/// A stopped original keeps the bundled carry rules: a takeover's narrower
-/// host lists must not drop content the store already holds.
+/// Seed `root`'s roles with `seeds`, so a takeover's lists and rewrite apply
+/// before that launch finds the store already seeded. A stopped original has
+/// none and keeps the bundled carry rules: a takeover's narrower host lists
+/// must not drop content the store already holds.
 #[expect(
     clippy::too_many_arguments,
-    reason = "seeding keeps the launch declaration with the store and session context"
+    reason = "seeding keeps the checked rows with the store and session context"
 )]
 fn seed_content_roles(
-    declarations: &[&LaunchDeclaration],
+    seeds: Option<&SeedRows>,
     source: &Path,
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     destination: &Path,
@@ -1758,11 +1716,8 @@ fn seed_content_roles(
         Some(_) => ContentSeedMode::Fresh,
         None => ContentSeedMode::OwnedExtension,
     };
-    let rows = match mode {
-        ContentSeedMode::StoppedOriginal => agent_config_mounts().into(),
-        _ => receipt_rows(declarations),
-    };
-    let mounts = rows
+    let mounts = seeds
+        .map_or(agent_config_mounts(), SeedRows::rows)
         .iter()
         .filter(|mount| root.roles.contains(&mount.container_suffix));
     let output = crate::session::anchored_fs::AnchoredDir::open(destination)?;
@@ -1809,6 +1764,7 @@ fn seed_content_roles(
                     home,
                     workspace,
                     &boundary,
+                    seeds,
                 )?;
                 if stopped {
                     seed::carry_sandbox_state(
@@ -1993,6 +1949,12 @@ fn seed_sandbox_dir_from(
     session_config: &super::SessionConfig,
     workspace: &Path,
 ) -> Result<PathBuf> {
+    let seeds = SeedRows::for_mount(mount, &host_dir, &sandbox_dir, home, session_config)?;
+    let mount = seeds
+        .rows()
+        .iter()
+        .find(|row| row.container_suffix == mount.container_suffix)
+        .context("the refreshed role is missing from its config root")?;
     std::fs::create_dir_all(&sandbox_dir)?;
 
     if host_dir.exists() {
@@ -2060,6 +2022,7 @@ fn seed_sandbox_dir_from(
                 home,
                 workspace,
                 &boundary,
+                Some(&seeds),
             )?;
             boundary.validate_source()?;
             Ok(())
@@ -4144,7 +4107,7 @@ pub(crate) fn build_container_config(
         }
         .map_err(|error| {
             // Its message is the recovery, so no context may hide it.
-            if error.is::<OversizedCredentialCopy>() {
+            if error.is::<OversizedCredentialCopy>() || error.is::<SeedConflict>() {
                 error
             } else {
                 error.context(format!(

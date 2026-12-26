@@ -15,8 +15,8 @@ use crate::session::capture;
 use crate::session::config::SessionConfig;
 
 use super::{
-    agent_config_mounts, rewrite_value_home_paths, AgentConfigMount, SANDBOX_PRIVATE_SUBDIR,
-    SANDBOX_SUBDIR, STORE_FILE_READ_MAX,
+    agent_config_mounts, rewrite_value_home_paths, AgentConfigMount, SeedRows,
+    SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR, STORE_FILE_READ_MAX,
 };
 
 mod guard;
@@ -1657,6 +1657,7 @@ pub(super) fn seed_configured_resources(
     home: &Path,
     workspace: &Path,
     boundary: &NativeStateBoundary,
+    seeds: Option<&SeedRows>,
 ) -> Result<()> {
     let discovery_links = boundary.stopped_original.is_none();
     let destination = AnchoredDir::open(destination)?;
@@ -1668,6 +1669,7 @@ pub(super) fn seed_configured_resources(
         home,
         boundary,
         rewrite: rewrite.as_ref(),
+        seeds,
     };
     match mount.tool_name {
         "pi" => {
@@ -1895,6 +1897,8 @@ struct ResourceSeed<'a> {
     home: &'a Path,
     boundary: &'a NativeStateBoundary,
     rewrite: Option<&'a HomeRewrite<'a>>,
+    /// The root's checked rows; `None` carries a stopped original.
+    seeds: Option<&'a SeedRows>,
 }
 
 impl ResourceSeed<'_> {
@@ -1931,6 +1935,10 @@ impl ResourceSeed<'_> {
     }
 
     fn seed(&self, relative: &Path, directory_allowed: bool) -> Result<()> {
+        let input = self.source.join(relative);
+        if let Some(seeds) = self.seeds {
+            seeds.admit_resource(self.mount, relative, &input)?;
+        }
         let parent = self
             .destination
             .create_child(relative.parent().unwrap_or(Path::new("")))?;
@@ -1942,7 +1950,6 @@ impl ResourceSeed<'_> {
         if parent.regular_lookup(leaf)?.is_some() {
             return Ok(());
         }
-        let input = self.source.join(relative);
         let rewrite = || self.rewrite.map(|home| Rewrite { home, relative });
         if !publish_source_file(
             &input,
@@ -2342,7 +2349,7 @@ mod tests {
             keys: vec!["installPath".into()],
         });
         let boundary = NativeStateBoundary::for_fixture(&source, &store, &mount).unwrap();
-        seed_configured_resources(&mount, &source, &store, home, home, &boundary).unwrap();
+        seed_configured_resources(&mount, &source, &store, home, home, &boundary, None).unwrap();
         let seeded: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(store.join("agent/ext.json")).unwrap())
                 .unwrap();

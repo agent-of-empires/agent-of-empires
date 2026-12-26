@@ -409,6 +409,7 @@ impl Instance {
                 if error.is::<crate::session::NativeStoreUnavailable>()
                     || error.is::<LifecycleReservationError>()
                     || error.is::<crate::migrations::SandboxMigrationError>()
+                    || error.is::<container_config::SeedConflict>()
                 {
                     error
                 } else {

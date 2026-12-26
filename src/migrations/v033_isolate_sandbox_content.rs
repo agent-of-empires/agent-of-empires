@@ -1543,6 +1543,25 @@ fn stage_receipt_with(
     if receipt.phase != Phase::Planned {
         return Ok(());
     }
+    let staged = stage_parts(app, receipt, home, config, workspace, pinned);
+    if let Err(error) = staged {
+        if error.is::<container_config::SeedConflict>() {
+            drop_planned_receipt(receipt, path)?;
+        }
+        return Err(error);
+    }
+    receipt.phase = Phase::Staged;
+    write_receipt(path, receipt)
+}
+
+fn stage_parts(
+    app: &Path,
+    receipt: &mut Receipt,
+    home: &Path,
+    config: &crate::session::Config,
+    workspace: &Path,
+    pinned: Option<&container_config::LaunchDeclaration>,
+) -> Result<()> {
     let workspace_info = receipt
         .retired_identity
         .get("workspace_info")
@@ -1559,20 +1578,23 @@ fn stage_receipt_with(
             .and_then(Value::as_str),
         workspace_info.as_ref(),
     );
-    let tool = receipt.tool.clone();
-    let row = &receipt.retired_identity;
-    let declaration = receipt_declaration(&tool, row, config, pinned);
-    // A shared root another tool's receipt seeds still gives the row's own
-    // tool's roles that tool's declaration.
-    let active = pinned
-        .map(container_config::LaunchDeclaration::tool)
-        .or_else(|| row.get("tool").and_then(Value::as_str))
-        .filter(|active| *active != tool)
-        .map(|active| receipt_declaration(active, row, config, pinned));
-    let declarations: Vec<&container_config::LaunchDeclaration> = std::iter::once(&*declaration)
-        .chain(active.as_deref())
-        .collect();
-    for part in &mut receipt.roots {
+    let declarations =
+        receipt_declarations(&receipt.tool, &receipt.retired_identity, config, pinned);
+    let declarations: Vec<_> = declarations.iter().map(|entry| &**entry).collect();
+    let mut seeds = Vec::with_capacity(receipt.roots.len());
+    for part in &receipt.roots {
+        // A stopped original is carried with the bundled rows, never refused.
+        seeds.push(match part.original {
+            Some(_) => None,
+            None => Some(container_config::SeedRows::resolve(
+                &part.root,
+                &declarations,
+                home,
+                &config.session,
+            )?),
+        });
+    }
+    for (part, seeds) in receipt.roots.iter_mut().zip(&seeds) {
         if let Some(published) = &part.published {
             let certificate = owned_root(app, &receipt.instance, &part.root.path)?.context(
                 "owned native content lost its physical certificate before role preparation",
@@ -1586,7 +1608,7 @@ fn stage_receipt_with(
                 .retain(|role| !certificate.root.roles.contains(role));
             if !missing.roles.is_empty() {
                 container_config::extend_owned_content(
-                    &declarations,
+                    seeds.as_ref(),
                     &missing,
                     home,
                     &config.session,
@@ -1625,7 +1647,7 @@ fn stage_receipt_with(
             anchor.remove_staged_dir(leaf)?;
             let stage = anchor.create_child(leaf)?;
             let carried = container_config::seed_content_stage(
-                &declarations,
+                seeds.as_ref(),
                 &capability,
                 &part.root,
                 stage.path(),
@@ -1639,8 +1661,7 @@ fn stage_receipt_with(
         part.staged = staged;
         part.carried_tools = carried_tools;
     }
-    receipt.phase = Phase::Staged;
-    write_receipt(path, receipt)
+    Ok(())
 }
 
 /// The declaration `tool`'s rows seed with: the launch's `pinned` one when it
@@ -1658,6 +1679,38 @@ fn receipt_declaration<'a>(
                 .declaration(&config.session)
         }
     }
+}
+
+/// The declarations seeding a receipt of `tool`, the launch's first: a shared
+/// root another tool's receipt seeds still takes the launch's rows.
+fn receipt_declarations<'a>(
+    tool: &'a str,
+    row: &'a Value,
+    config: &'a crate::session::Config,
+    pinned: Option<&'a container_config::LaunchDeclaration>,
+) -> Vec<std::borrow::Cow<'a, container_config::LaunchDeclaration>> {
+    let active = pinned
+        .map(container_config::LaunchDeclaration::tool)
+        .or_else(|| row.get("tool").and_then(Value::as_str))
+        .filter(|active| *active != tool);
+    active
+        .into_iter()
+        .chain([tool])
+        .map(|tool| receipt_declaration(tool, row, config, pinned))
+        .collect()
+}
+
+/// Forget a receipt still `Planned`: every root still holds what it was
+/// planned from, and kept, the journal would refuse the changed configuration.
+fn drop_planned_receipt(receipt: &Receipt, path: &Path) -> Result<()> {
+    for part in receipt.roots.iter().filter(|part| part.published.is_none()) {
+        let parent = part.stage.parent().context("stage has no parent")?;
+        if parent.exists() {
+            let leaf = Path::new(part.stage.file_name().context("stage has no leaf")?);
+            AnchoredDir::open(parent)?.remove_staged_dir(leaf)?;
+        }
+    }
+    fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
 }
 
 /// Drop a stage that was built while a writer could still appear and return the
@@ -2498,6 +2551,14 @@ fn reconcile_in_with(
                 (running, reap, exposure),
                 planned,
             ) {
+                // Only a launch of the refused tool fails; a sweep, or a launch
+                // of another tool, leaves this store pending.
+                if error.is::<container_config::SeedConflict>()
+                    && planned.is_none_or(|planned| planned.tool() != tool)
+                {
+                    progress::sandbox_deferred(&id, format_args!("{error}"));
+                    continue;
+                }
                 if !container_config::source_changed(&error) {
                     return Err(error);
                 }
@@ -2805,7 +2866,9 @@ pub(crate) fn admit_fresh_instance_with(
         Path::new(&instance.container_workdir()),
     )
     .map_err(|error| {
-        if error.is::<super::SandboxMigrationError>() {
+        if error.is::<super::SandboxMigrationError>()
+            || error.is::<container_config::SeedConflict>()
+        {
             error
         } else {
             error.context(super::SandboxMigrationError::Failed)
@@ -5235,6 +5298,70 @@ mod tests {
         .unwrap();
         let root = &instance_roots(&instance).unwrap()[0].path;
         assert!(root.join("settings.json").exists() && !root.join("CLAUDE.md").exists());
+    }
+
+    /// Bundled Claude and Antigravity seed `settings.json` and `plugins`
+    /// differently, which refuses a fresh store but never a stopped one.
+    #[test]
+    #[serial_test::serial]
+    fn a_stopped_store_two_disagreeing_roles_share_is_carried() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let host = home.join("shared");
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("settings.json"), "host").unwrap();
+        crate::session::config::update_config(|config| {
+            for tool in ["antigravity", "claude"] {
+                let dir = host.to_str().unwrap().to_owned();
+                config.session.agent_config_dir.insert(tool.into(), dir);
+            }
+        })
+        .unwrap();
+        let project = home.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let rows = ["stopped", "fresh"].map(|title| {
+            let mut instance = crate::session::Instance::new(title, project.to_str().unwrap());
+            instance.tool = "antigravity".into();
+            let mut row = serde_json::to_value(&instance).unwrap();
+            row["sandbox_info"] =
+                serde_json::json!({"enabled": true, "image": "img", "container_name": title});
+            (instance, row)
+        });
+        let [stopped, fresh] = rows.each_ref().map(|(instance, _)| {
+            let roots = instance_roots(instance).unwrap();
+            roots[0].path.clone()
+        });
+        fs::create_dir_all(stopped.join("plugins")).unwrap();
+        fs::write(stopped.join("settings.json"), "store").unwrap();
+        fs::write(stopped.join("plugins/x"), "X").unwrap();
+        let registry: Vec<_> = rows.iter().map(|(_, row)| row).collect();
+        fs::write(
+            app.join("sessions.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        // The sweep leaves the refused store pending and still moves the other.
+        let (running, reap) = (|_: &str| Ok(false), |_: &str| Ok(true));
+        reconcile_in(
+            &app,
+            &home,
+            None,
+            true,
+            &running,
+            &reap,
+            &|_| Ok(Vec::new()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(stopped.join("settings.json")).unwrap(), b"store");
+        assert_eq!(fs::read(stopped.join("plugins/x")).unwrap(), b"X");
+        let ready = rows.each_ref().map(|(row, _)| {
+            let roots = instance_roots(row).unwrap();
+            roots_ready(&app, &row.id, "antigravity", &roots).unwrap()
+        });
+        assert_eq!(ready, [true, false]);
+        assert!(!fresh.exists());
     }
 
     #[test]
