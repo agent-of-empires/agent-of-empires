@@ -407,6 +407,12 @@ pub struct RetirementTarget {
 }
 
 impl RetirementTarget {
+    fn track_exact_settlement(&self) {
+        if let (Some(lease), Some(proof)) = (&self.lease, &self.exact_settlement) {
+            lease.retirement().observe_settlement(proof);
+        }
+    }
+
     /// Observe the exact retirement without starting another teardown.
     pub async fn wait_for_exact_settlement(&self) {
         self.exact_settlement
@@ -691,23 +697,22 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
         initiator: Option<String>,
     ) -> Result<(), SupervisorError> {
-        if let (Some(lease), Some(proof)) = (&target.lease, &target.exact_settlement) {
-            lease.retirement().observe_settlement(proof);
-        }
+        target.track_exact_settlement();
         self.cancel_restart_request(session_id).await;
         self.shutdown_and_wait_with_policy(session_id, deadline, false, Some(target), initiator)
             .await
     }
 
-    /// Settle the old runner as part of an explicit resume. The caller owns
-    /// launch exclusion; this cleanup must preserve its pending spawn and
-    /// restart claim while still fencing admission during retirement.
-    pub async fn retire_captured_for_resume_and_wait(
+    /// Fence admission during retirement without cancelling pending Session requests.
+    /// `keeps_carried` protects a Restart carrier not yet installed on a replacement lease.
+    pub async fn retire_captured_and_wait(
         &self,
         session_id: &str,
         target: &RetirementTarget,
         deadline: Duration,
+        keeps_carried: bool,
     ) -> Result<(), SupervisorError> {
+        target.track_exact_settlement();
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
             "user_stopped",
@@ -717,7 +722,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             StopPolicy {
                 cancel_pending: false,
                 terminal: StopTerminal::Publish,
-                keeps_carried: false,
+                keeps_carried,
                 initiator: None,
             },
         )

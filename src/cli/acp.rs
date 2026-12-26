@@ -97,9 +97,9 @@ pub enum AcpCommands {
         )]
         confirm_worker_stopped: bool,
     },
-    /// SIGKILL the runner, then settle its native workers.
+    /// Stop a Worker without a grace period through the selected Daemon.
     Kill {
-        /// Session id to kill.
+        /// Exact Session ID. Marks the Session Stopped and drops prompts still queued in the Worker.
         session: String,
     },
     /// Tail the runner's log file for an agent session.
@@ -279,7 +279,7 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             all,
             timeout_secs,
         } => match (session, all) {
-            (Some(id), false) => stop_one(&id, timeout_secs).await,
+            (Some(id), false) => shut_down_worker(&id, WorkerShutdown::Stop { timeout_secs }).await,
             (None, true) => stop_all_from_cli(timeout_secs).await,
             _ => anyhow::bail!("aoe acp stop requires <session> or --all"),
         },
@@ -288,7 +288,7 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             confirm_prime_stopped,
             confirm_worker_stopped,
         } => recover(&session, confirm_prime_stopped, confirm_worker_stopped),
-        AcpCommands::Kill { session } => kill_now(&session).await,
+        AcpCommands::Kill { session } => shut_down_worker(&session, WorkerShutdown::Kill).await,
         AcpCommands::Logs { session, follow } => logs(session, follow),
         AcpCommands::Restart { session } => restart(&session).await,
         AcpCommands::History {
@@ -916,25 +916,42 @@ pub(crate) fn ps_trap() -> Result<()> {
     )
 }
 
-async fn stop_one(id: &str, timeout_secs: u64) -> Result<()> {
+enum WorkerShutdown {
+    Stop { timeout_secs: u64 },
+    Kill,
+}
+
+async fn shut_down_worker(id: &str, shutdown: WorkerShutdown) -> Result<()> {
+    let (action, body) = match shutdown {
+        WorkerShutdown::Stop { timeout_secs } => ("stop", StopAcpWorkerBody::stop(timeout_secs)),
+        WorkerShutdown::Kill => ("kill", StopAcpWorkerBody::kill()),
+    };
     crate::process::worker::validate_id(id)?;
     if let Some(raw) = std::env::var_os("AOE_DAEMON_URL") {
         let url = raw.to_str().context("AOE_DAEMON_URL must be valid UTF-8")?;
         anyhow::ensure!(!url.trim().is_empty(), "AOE_DAEMON_URL must not be empty");
     }
     let client = HttpClient::new(require_daemon().await?)?;
-    match client.stop_acp_worker(id, timeout_secs).await {
-        Ok(Some(pid)) => println!("Stopped agent worker for {id} (PID {pid})."),
-        Ok(None) => println!("No matching agent workers."),
-        Err(err @ HttpError::AcpWorkerRetirementPending) => {
+    match (shutdown, client.stop_acp_worker(id, body).await) {
+        (WorkerShutdown::Stop { .. }, Ok(Some(pid))) => {
+            println!("Stopped agent worker for {id} (PID {pid}).")
+        }
+        (WorkerShutdown::Stop { .. }, Ok(None)) => println!("No matching agent workers."),
+        (WorkerShutdown::Kill, Ok(Some(pid))) => {
+            println!("Killed agent worker for {id} (PID {pid}).")
+        }
+        (WorkerShutdown::Kill, Ok(None)) => {
+            anyhow::bail!("No agent worker registry entry for session {id} on the selected Daemon");
+        }
+        (_, Err(err @ HttpError::AcpWorkerRetirementPending)) => {
             return Err(err).with_context(|| {
-                format!("ACP stop committed for {id}; Worker retirement is pending. Check the worker on the selected Daemon before retrying")
+                format!("ACP {action} committed for {id}; Worker retirement is pending. Check the worker on the selected Daemon before retrying")
             });
         }
-        Err(err @ HttpError::AcpWorkerStopUnsupported | err @ HttpError::ReadOnly | err @ HttpError::Unauthorized) => return Err(err.into()),
-        Err(err @ HttpError::Server { status, .. }) if status.is_client_error() => return Err(err.into()),
-        Err(err) => return Err(err).with_context(|| {
-            format!("ACP stop outcome unknown for {id}; check the worker on the selected Daemon before retrying")
+        (_, Err(err @ (HttpError::AcpWorkerStopUnsupported | HttpError::AcpWorkerKillUnsupported | HttpError::ReadOnly | HttpError::Unauthorized))) => return Err(err.into()),
+        (_, Err(err @ HttpError::Server { status, .. })) if status.is_client_error() => return Err(err.into()),
+        (_, Err(err)) => return Err(err).with_context(|| {
+            format!("ACP {action} outcome unknown for {id}; check the worker on the selected Daemon before retrying")
         }),
     }
     Ok(())
@@ -1013,18 +1030,6 @@ fn recover(session: &str, confirm_prime_stopped: bool, confirm_worker_stopped: b
         "Retired untracked Prime record for {} (PID {}, generation {}) on operator confirmation; AoE did not verify native shutdown.",
         record.session_id, record.pid, record.generation
     );
-    Ok(())
-}
-
-async fn kill_now(session: &str) -> Result<()> {
-    use crate::process::worker_registry;
-    let Some(record) = worker_registry::load(session)? else {
-        anyhow::bail!("No agent worker registry entry for session {session}");
-    };
-    worker_registry::request_stop(&record)?;
-    signal_and_wait(&record, 0).await?;
-    worker_registry::retire_selected(&record)?;
-    println!("Killed agent worker for {} (PID {}).", session, record.pid);
     Ok(())
 }
 
@@ -1117,7 +1122,7 @@ async fn restart(session: &str) -> Result<()> {
 }
 
 use crate::acp::client::{HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
-use crate::acp::protocol::ApprovalDecisionWire;
+use crate::acp::protocol::{ApprovalDecisionWire, StopAcpWorkerBody};
 use crate::cli::daemon_start::require_daemon;
 
 async fn history(
