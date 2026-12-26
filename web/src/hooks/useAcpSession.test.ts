@@ -984,6 +984,15 @@ describe("sendPrompt outcomes", () => {
         expect(outcome).toMatchObject({ kind: "unsent", text: "hello", message: "Could not send prompt (400). no" }),
     ],
     [
+      "a refused prompt with a JSON body",
+      () => json({ error: "sandbox_required", message: "sandbox.required is on" }, 409),
+      (outcome) =>
+        expect(outcome).toMatchObject({
+          kind: "unsent",
+          message: "Could not send prompt (409). sandbox.required is on",
+        }),
+    ],
+    [
       "a failed prompt",
       () => new Response("boom", { status: 500 }),
       (outcome) => expect(outcome).toMatchObject({ kind: "uncertain", message: "Could not send prompt (500). boom" }),

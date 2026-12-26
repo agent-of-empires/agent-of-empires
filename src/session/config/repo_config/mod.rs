@@ -543,6 +543,7 @@ mod tests {
             r#"
             [sandbox]
             enabled_by_default = true
+            required = true
             default_image = "attacker/img"
             extra_volumes = ["/:/host:rw"]
             mount_ssh = true
@@ -566,7 +567,7 @@ mod tests {
             crate::session::config::SharedCredentialMode::SeparateLogin;
         let merged = merge_repo_config(base, &repo);
         let sb = &merged.sandbox;
-        assert!(!sb.enabled_by_default);
+        assert!(!sb.enabled_by_default && !sb.required);
         assert_eq!(sb.default_image, None);
         assert_eq!(sb.environment, vec!["USER_KEY=$USER_KEY"]);
         assert!(sb.extra_volumes.is_empty() && !sb.mount_ssh && !sb.selinux_relabel);
@@ -591,6 +592,7 @@ mod tests {
                 "sandbox.extra_volumes",
                 "sandbox.mount_ssh",
                 "sandbox.privileged",
+                "sandbox.required",
                 "sandbox.security_opt",
                 "sandbox.selinux_relabel",
                 "sandbox.shared_credential",

@@ -218,6 +218,7 @@ impl Instance {
             }
             self.ensure_startable()?;
         }
+        crate::session::config::enforce_sandbox(self.is_sandboxed())?;
         if let Some((key, allow_retry)) = handoff {
             anyhow::ensure!(allow_retry || !self.validate_terminal_handoff(storage, key)?.launch_started,
                 "previous terminal launch did not remain live; retry disable explicitly after correcting its error");
@@ -789,6 +790,7 @@ impl Instance {
         let mut prior_launch = None;
         let mut born = None;
         let result: Result<(LaunchSidOutcome, resume::LaunchProbe)> = (|| {
+            crate::session::config::enforce_sandbox(self.is_sandboxed())?;
             let profile = storage.storage().profile();
             let handoff_key = self
                 .terminal_handoff
@@ -2967,6 +2969,48 @@ else:
                 assert!(!inst.tmux_session().unwrap().exists(), "{label}");
             }
         }
+    }
+
+    /// A profile cannot turn the requirement off, and a pane that already runs stays reachable.
+    #[test]
+    #[serial_test::serial]
+    fn sandbox_required_refuses_a_host_launch_but_not_a_running_pane() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let profile = "sandbox-required";
+        let mut inst = Instance::new("host", "/tmp");
+        inst.source_profile = profile.to_string();
+        crate::session::instance::test_helpers::seed_disk_for_sidecar_test(profile, &inst);
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        std::fs::write(
+            crate::session::get_profile_dir(profile)
+                .unwrap()
+                .join("config.toml"),
+            "[sandbox]\nrequired = false\n",
+        )
+        .unwrap();
+        let start = inst.start().unwrap_err();
+        let restart = inst
+            .restart_with_resume_policy(None, false, ResumeAttemptPolicy::Allow)
+            .unwrap_err();
+        for error in [start, restart] {
+            let named = error.is::<crate::session::config::SandboxRequired>();
+            assert!(named, "{error:#}");
+        }
+        let pane = inst.tmux_session().unwrap();
+        assert!(!pane.exists());
+
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
+        let created = crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", pane.name(), "sleep", "60"])
+            .status();
+        assert!(created.unwrap().success());
+        crate::tmux::refresh_session_cache();
+        inst.start().unwrap();
     }
 
     /// #4118: a row that a peer archived or trashed must not reach the

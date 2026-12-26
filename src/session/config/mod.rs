@@ -3518,6 +3518,19 @@ pub struct SandboxConfig {
     )]
     pub enabled_by_default: bool,
 
+    /// Refuse to create or start a session outside a sandbox. Read from the global config only
+    /// (see [`enforce_sandbox`]), so no profile, project or repository can turn it off.
+    #[serde(default)]
+    #[setting(
+        label = "Require a sandbox",
+        widget = "toggle",
+        web = "local_only:turning it off lets agents run on the host",
+        repo = "deny",
+        global_only,
+        summary = "Sessions only start in a sandbox. Without a Container runtime they don't start at all."
+    )]
+    pub required: bool,
+
     /// Container runtime for sandboxing.
     #[serde(default)]
     #[setting(
@@ -3880,6 +3893,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             enabled_by_default: false,
+            required: false,
             default_image: None,
             extra_volumes: Vec::new(),
             environment: default_sandbox_environment(),
@@ -3906,7 +3920,32 @@ impl Default for SandboxConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("sandbox.required is on in the global config, so a session cannot run outside a sandbox")]
+pub struct SandboxRequired;
+
+/// Refuse a launch that `sandbox.required` prohibits. Only that key is read, so a mistake
+/// elsewhere in the global config does not refuse host launches; a `config.toml` that does not
+/// parse, or whose `required` is not a boolean, does, since it may hold the requirement.
+pub fn enforce_sandbox(sandboxed: bool) -> Result<()> {
+    anyhow::ensure!(
+        sandboxed || !Config::load_sandbox_required()?,
+        SandboxRequired
+    );
+    Ok(())
+}
+
+/// Whether `sandbox.required` is on. A config [`enforce_sandbox`] cannot read counts as on.
+pub fn sandbox_required() -> bool {
+    enforce_sandbox(false).is_err()
+}
+
 impl SandboxConfig {
+    /// Whether a new session that names no choice is sandboxed.
+    pub fn on_by_default(&self) -> bool {
+        self.required || self.enabled_by_default
+    }
+
     /// The image new sandboxes use when nothing more specific is requested.
     pub fn effective_image(&self) -> String {
         self.resolve_image(None)
@@ -4620,6 +4659,22 @@ impl Config {
         let config =
             MEMO.get_or_load(path.clone(), [&path, &state], || Self::load_via(&read_file))?;
         Ok(Config::clone(&config))
+    }
+
+    fn load_sandbox_required() -> Result<bool> {
+        let table = Self::load_raw_table()?;
+        let Some(sandbox) = table.get("sandbox") else {
+            return Ok(false);
+        };
+        let Some(sandbox) = sandbox.as_table() else {
+            anyhow::bail!("[sandbox] in config.toml is not a table");
+        };
+        match sandbox.get("required") {
+            None => Ok(false),
+            Some(required) => required.as_bool().ok_or_else(|| {
+                anyhow::anyhow!("[sandbox] required in config.toml is not true or false")
+            }),
+        }
     }
 
     /// The `[mcp.toggles]` table alone, so an unrelated broken table or `state.toml` does not hide it.
@@ -6443,6 +6498,29 @@ mod tests {
         assert_eq!(saved_image().as_deref(), Some("my/img:1"));
         update_config(|config| config.sandbox.default_image = None).unwrap();
         assert_eq!(saved_image(), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn enforce_sandbox_reads_only_sandbox_required() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        fs::create_dir_all(get_app_dir().unwrap()).unwrap();
+        fs::write(state_path().unwrap(), "not toml").unwrap();
+        let broken_port = "[serve]\nport = \"x\"\n";
+        for (config, expected) in [
+            (broken_port.to_string(), Ok(())),
+            (
+                format!("{broken_port}[sandbox]\nrequired = true\n"),
+                Err(true),
+            ),
+            ("[sandbox]\nrequired = \"yes\"\n".to_string(), Err(false)),
+            ("not toml".to_string(), Err(false)),
+        ] {
+            fs::write(config_path().unwrap(), &config).unwrap();
+            let refused = enforce_sandbox(false).map_err(|e| e.is::<SandboxRequired>());
+            assert_eq!(refused, expected, "{config}");
+            assert!(enforce_sandbox(true).is_ok(), "{config}");
+        }
     }
 
     #[test]

@@ -1301,8 +1301,8 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
             }))
         }
         Some(
-            code @ ("parent_not_found" | "parent_sandboxed" | "read_only" | "elevation_required"
-            | "out_of_scope"),
+            code @ ("parent_not_found" | "parent_sandboxed" | "sandbox_required" | "read_only"
+            | "elevation_required" | "out_of_scope"),
         ) => tool_error(code, message),
         _ => {
             let code = match status {
@@ -1368,6 +1368,9 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
             "send_failed",
             "The agent stopped after the prompt was recorded; read_output before resending it",
         ),
+        PromptSubmitError::Turn(SendTurnError::ResumeFailed(
+            crate::acp::supervisor::SupervisorError::SandboxRequired(required),
+        )) => tool_error("sandbox_required", required.to_string()),
         PromptSubmitError::Turn(SendTurnError::ResumeFailed(e)) => tool_error(
             "busy",
             format!("The session's agent could not be resumed: {e}"),
@@ -1377,6 +1380,14 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
             tool_error("busy", message)
         }
         PromptSubmitError::Blocked(blocked) => tool_error("invalid_request", blocked.to_string()),
+        PromptSubmitError::SandboxRequired => tool_error(
+            "sandbox_required",
+            crate::session::config::SandboxRequired.to_string(),
+        ),
+        PromptSubmitError::SandboxConfigUnreadable => tool_error(
+            "sandbox_config_unreadable",
+            crate::server::api::SANDBOX_CONFIG_UNREADABLE,
+        ),
         PromptSubmitError::Ignored => tool_error(
             "ignored",
             "The session is ignored because another session manages it. A person must \

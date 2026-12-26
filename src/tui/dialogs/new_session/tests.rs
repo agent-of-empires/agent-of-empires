@@ -990,6 +990,26 @@ fn test_project_sandbox_override_seeds_and_keeps_direct_toggle() {
 
 #[test]
 #[serial_test::serial]
+fn a_required_sandbox_stays_on_and_says_why() {
+    let temp_home = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+    // No container runtime: the row still shows, since the session cannot run without one.
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = false;
+    dialog.reload_config_defaults();
+    focus(&mut dialog, |f| f.sandbox);
+    assert_eq!(dialog.error_message, None);
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert!(dialog.sandbox_enabled);
+    assert!(dialog
+        .error_message
+        .as_deref()
+        .is_some_and(|message| message.contains("sandbox.required")));
+}
+
+#[test]
+#[serial_test::serial]
 fn test_scratch_ignores_the_retained_projects_sandbox_override() {
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());

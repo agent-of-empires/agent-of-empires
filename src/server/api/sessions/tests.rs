@@ -5757,6 +5757,47 @@ fn create_body_from_json(value: serde_json::Value) -> CreateSessionBody {
     serde_json::from_value(value).expect("valid CreateSessionBody")
 }
 
+/// Every host request is refused by name. A create that names no choice is sandboxed, and
+/// fails without a runtime instead of falling back to the host.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_required_refuses_host_creation_and_never_falls_back() {
+    let home = tempfile::tempdir().unwrap();
+    let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+    let _runtime = crate::session::test_support::failing_container_runtime(home.path());
+    let agents = crate::tmux::AgentAvailabilityGuard::capture();
+    agents.seed("claude", true);
+    crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+    crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = crate::server::test_support::build_test_app_state(Vec::new());
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    for (case, extra, want) in [
+        ("REST", serde_json::json!({}), "sandbox_required"),
+        (
+            "--no-sandbox",
+            serde_json::json!({ "cli": { "no_sandbox": true } }),
+            "sandbox_required",
+        ),
+        (
+            "CLI without a flag",
+            serde_json::json!({ "cli": {} }),
+            "sandbox_unavailable",
+        ),
+    ] {
+        let mut body = serde_json::json!({
+            "path": "", "scratch": true, "tool": "claude", "profile": "test", "view": "terminal",
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (_, bytes) = post_create_bytes(&state, body).await;
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer["error"], want, "{case}: {answer}");
+        assert!(state.instances.read().await.is_empty(), "{case}");
+    }
+}
+
 /// A defaulted view is a preference, not a request: an Agent whose adapter is not installed
 /// still creates a terminal Session, while an explicit Structured choice is refused.
 #[tokio::test]
@@ -8396,47 +8437,55 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
     Ok(())
 }
 
-/// #4919: a worker whose retirement is not proven blocks the profile move.
+/// #4919: a worker whose retirement is not proven blocks the profile move, and so does
+/// `sandbox.required`, which would refuse a host worker's restart.
 #[tokio::test]
 #[serial_test::serial]
-async fn rename_session_refuses_profile_move_while_worker_retirement_is_unproven(
-) -> anyhow::Result<()> {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let mut inst = Instance::new("Before", "/tmp/stopping");
-    inst.id = "stopping".into();
-    inst.source_profile = "rename-source".into();
-    inst.status = Status::Idle;
-    inst.view = crate::session::View::Structured;
-    let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
-    let source = Storage::new("rename-source", state.file_watch.clone())?;
-    source.update(|rows, _| {
-        *rows = vec![inst];
-        Ok(())
-    })?;
-    let target = Storage::new("rename-target", state.file_watch.clone())?;
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    state.acp_supervisor.test_hold_stopping("stopping");
+async fn rename_session_refuses_profile_move_that_cannot_restart_the_worker() -> anyhow::Result<()>
+{
+    for (required, error) in [
+        (false, "worker_shutdown_failed"),
+        (true, "sandbox_required"),
+    ] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("Before", "/tmp/stopping");
+        inst.id = "stopping".into();
+        inst.source_profile = "rename-source".into();
+        inst.status = Status::Idle;
+        inst.view = crate::session::View::Structured;
+        let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+        let source = Storage::new("rename-source", state.file_watch.clone())?;
+        source.update(|rows, _| {
+            *rows = vec![inst];
+            Ok(())
+        })?;
+        let target = Storage::new("rename-target", state.file_watch.clone())?;
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        if required {
+            state.acp_supervisor.test_insert_worker("stopping").await;
+            crate::session::update_config(|c| c.sandbox.required = true)?;
+        } else {
+            state.acp_supervisor.test_hold_stopping("stopping");
+        }
 
-    let response = rename_session(
-        State(state.clone()),
-        Path("stopping".to_string()),
-        Default::default(),
-        Ok(Json(RenameSessionBody {
+        let body = RenameSessionBody {
             title: None,
             group: None,
             profile: Some("rename-target".into()),
             rename_branch: false,
             cli: None,
-        })),
-    )
-    .await
-    .into_response();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body: serde_json::Value =
-        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await?)?;
-    assert_eq!(body["error"], "worker_shutdown_failed");
-    assert!(source.load()?.iter().any(|row| row.id == "stopping"));
-    assert!(target.load()?.is_empty());
+        };
+        let id = Path("stopping".to_string());
+        let response = rename_session(State(state.clone()), id, Default::default(), Ok(Json(body)));
+        let response = response.await.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(body["error"], error);
+        assert!(source.load()?.iter().any(|row| row.id == "stopping"));
+        assert!(target.load()?.is_empty());
+        assert_eq!(state.acp_supervisor.is_running("stopping").await, required);
+    }
     Ok(())
 }
 

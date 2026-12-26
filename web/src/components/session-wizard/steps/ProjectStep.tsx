@@ -188,7 +188,11 @@ export function ProjectStep({
       {!loading &&
         activeTab === "import" &&
         importAgents.length > 0 &&
-        (profile ? (
+        (data.sandboxRequired ? (
+          <p className="text-[15px] md:text-sm text-text-muted">
+            Imported sessions run on the host, and <code>sandbox.required</code> is on in the global config.
+          </p>
+        ) : profile ? (
           <ImportSessionPicker
             agents={importAgents}
             profile={profile}

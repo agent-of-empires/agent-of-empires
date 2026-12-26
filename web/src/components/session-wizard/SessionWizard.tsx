@@ -72,6 +72,7 @@ import { ProjectStep } from "./steps/ProjectStep";
 import { ExtraReposPicker } from "./steps/ExtraReposPicker";
 import { AgentPanel } from "./steps/AgentPanel";
 import { WorktreePanel } from "./steps/WorktreePanel";
+import { InfoPopover } from "./InfoPopover";
 import { WorktreeInfo } from "./WorktreeInfo";
 import { SandboxPanel } from "./steps/SandboxPanel";
 import { ProfilePresetPicker } from "./steps/ProfilePresetPicker";
@@ -827,6 +828,7 @@ export function SessionWizard({
         if (generation !== generations.current || !settings) return;
         loaded = true;
         setCommandMaps(commandMapsFromSettings(settings));
+        dispatch({ type: "SET_SANDBOX_REQUIRED", required: settings.sandbox?.required === true });
         // A restored form already holds what was sent.
         if (restore) return;
         // A chosen image, typed or from the draft, outranks the profile's.
@@ -1040,6 +1042,7 @@ export function SessionWizard({
         seedOverrides(effectiveProfile, overridesForPath(projects, latest.path), latest.path);
       setRegistryUnresolved(false);
       if (settings) {
+        dispatch({ type: "SET_SANDBOX_REQUIRED", required: settings.sandbox?.required === true });
         seedImage(settings.sandbox?.default_image, true);
         handleApplyProfileDefaults({
           ...profileDefaults(settings, "", latest.baseTool || latest.tool),
@@ -1338,7 +1341,7 @@ export function SessionWizard({
       setMoreOpen(true);
       dispatch({
         type: "SUBMIT_ERROR",
-        error: `Sandbox unavailable: ${blocked}. Turn it off to launch.`,
+        error: `Sandbox unavailable: ${blocked}.${d.sandboxRequired ? " sandbox.required is on." : " Turn it off to launch."}`,
       });
       return;
     }
@@ -1644,6 +1647,7 @@ export function SessionWizard({
     state.failure &&
     failureView(state.failure, {
       sandboxEnabled: d.sandboxEnabled,
+      sandboxRequired: d.sandboxRequired,
       runtimeDown,
       canSkipSetup: !nameOnly,
     });
@@ -2045,7 +2049,7 @@ export function SessionWizard({
             testId="wizard-sandbox-row"
             checked={d.sandboxEnabled}
             onChange={(v) => handleChange("sandboxEnabled", v)}
-            disabled={!!sandboxBlocked && !d.sandboxEnabled}
+            disabled={d.sandboxRequired || (!!sandboxBlocked && !d.sandboxEnabled)}
             highlight={failed?.row === "sandbox" ? "error" : undefined}
             summary={
               sandboxBlocked == null && d.sandboxEnabled ? (
@@ -2058,6 +2062,16 @@ export function SessionWizard({
               )
             }
             onConfigure={!sandboxBlocked && d.sandboxEnabled ? openPanel("sandbox") : undefined}
+            info={
+              d.sandboxRequired && (
+                <InfoPopover title="Why is the Sandbox required?">
+                  <p className="mt-1 text-text-secondary">
+                    <code>sandbox.required</code> is on in the global config on the computer running AoE, so every
+                    Session runs in a Sandbox. It can&apos;t be changed from the dashboard.
+                  </p>
+                </InfoPopover>
+              )
+            }
           />
           <FieldRow label="Group" htmlFor="wizard-group">
             <GroupCombobox

@@ -20,6 +20,20 @@ function mount(failure: CreateFailure) {
   return { onAction, box: screen.getByRole("alert") };
 }
 
+it("does not offer a host fallback when sandboxing is required", () => {
+  const view = failureView(
+    { code: "sandbox_unavailable", message: "Runtime unavailable", reference: REF },
+    { sandboxEnabled: true, sandboxRequired: true, runtimeDown: true },
+  );
+  expect(view.primary).toBe("retry_runtime");
+  expect(view.secondary).toBeNull();
+  const starting = failureView(
+    { code: "create_failed", stage: "starting_container", message: "exit 125", reference: REF },
+    { sandboxEnabled: true, sandboxRequired: true, runtimeDown: false },
+  );
+  expect(starting).toMatchObject({ row: "sandbox", cue: "couldn't start", secondary: null });
+});
+
 it("names the step, offers its actions and copies the full reference", async () => {
   const { onAction, box } = mount({
     code: "sandbox_unavailable",

@@ -295,6 +295,22 @@ describe("SessionWizard last-project memory", () => {
     });
   });
 
+  it("locks the sandbox on when the global config requires it, and says why", async () => {
+    localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
+    fetchSettings.mockResolvedValue({ sandbox: { required: true, enabled_by_default: false } });
+    const { getByText, getByRole } = renderWizard();
+
+    fireEvent.click(getByText("More options"));
+    const why = await waitFor(() => getByRole("button", { name: "Why is the Sandbox required?" }));
+    expect(getByRole("switch", { name: "Run in a safe container" })).toHaveProperty("disabled", true);
+    fireEvent.click(why);
+    expect(getByText("sandbox.required")).toBeTruthy();
+
+    await clickLaunch(getByText);
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(createSession.mock.calls[0][0]).toMatchObject({ sandbox: true });
+  });
+
   it("still fetches and applies settings when the profiles fetch fails", async () => {
     localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
     fetchProfiles.mockRejectedValue(new Error("profiles down"));

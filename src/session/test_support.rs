@@ -241,6 +241,12 @@ pub fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     )
 }
 
+/// A container runtime that fails every call, `--version` included, as an uninstalled one does.
+#[cfg(unix)]
+pub fn unavailable_container_runtime(root: &Path) -> EnvGuard {
+    fake_container_runtime(root, "").0
+}
+
 /// As [`probing_container_runtime`], except inspecting a container or reading its logs is
 /// logged and answered as no such container; any other call is logged and fails.
 #[cfg(unix)]

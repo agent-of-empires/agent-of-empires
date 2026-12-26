@@ -226,6 +226,7 @@ pub fn attach_presets(
         }
     }
     let mut by_project: HashMap<String, Preset> = HashMap::new();
+    let required = crate::session::config::sandbox_required();
     for item in snapshot["items"].as_array_mut().into_iter().flatten() {
         let project = item["resolved_project"].clone();
         let own = stored_for(
@@ -247,7 +248,7 @@ pub fn attach_presets(
             "agent": effective.agent,
             "view": effective.view,
             "worktree": effective.worktree,
-            "sandbox": effective.sandbox,
+            "sandbox": effective.sandbox || required,
             "yolo": effective.yolo,
         });
         if !project.is_null() {
@@ -339,9 +340,11 @@ pub fn prepare(
         .map_err(|error| PrepareRefusal::Registry(error.to_string()))?;
     let (project, extras) =
         resolve_projects(&Resolver::new(&registered), item.project.as_deref(), mapped);
-    let effective = preset
+    let mut effective = preset
         .cloned()
         .unwrap_or_else(|| default_preset(&project_config(profile, project.as_ref())));
+    // A preset saved before `sandbox.required` was turned on.
+    effective.sandbox |= crate::session::config::sandbox_required();
     let describe = |p: &Project| json!({ "name": p.name, "path": p.path });
     Ok(json!({
         "title": item.draft.title,
@@ -407,6 +410,23 @@ fn project_config(profile: &str, project: Option<&Project>) -> crate::session::c
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn sandbox_required_sandboxes_a_saved_preset() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        let saved = Preset {
+            agent: "codex".into(),
+            view: PresetView::Terminal,
+            worktree: false,
+            sandbox: false,
+            yolo: false,
+            prompt: None,
+        };
+        let out = prepare("default", &item("a", "assigned"), Some(&saved), None).unwrap();
+        assert_eq!(out["sandbox"], true);
+    }
 
     /// A repo cannot choose the agent: `session.default_tool` is repo-denied, so
     /// only the user's own project registry reaches this cascade.

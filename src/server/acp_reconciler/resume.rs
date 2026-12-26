@@ -184,10 +184,18 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         tracing::warn!(target: "acp.supervisor", session = %id, %error, "resume: worker record unreadable, treating as absent");
         None
     });
+    let sandboxed = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|i| i.id == id && i.is_sandboxed());
     let decision = record.as_ref().map_or(AdoptDecision::FreshSpawn, |r| {
         adopt_decision(
             worker_registry::is_record_live(r),
-            worker_registry::is_build_current(r),
+            // A worker whose replacement `sandbox.required` would refuse stays on its old build.
+            worker_registry::is_build_current(r)
+                || crate::session::config::enforce_sandbox(sandboxed).is_err(),
             worker_registry::is_runner_current(r),
             target.holds_live_work,
         )
@@ -252,7 +260,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 match timeout(Duration::from_secs(3), attach).await {
                     Ok(Ok(())) => {
                         // Flagged only once attached: a failed attach respawns on the current binary.
-                        if decision == AdoptDecision::AdoptStaleForDrain {
+                        // An old build kept for `sandbox.required` is flagged too, to be replaced
+                        // once the setting allows it.
+                        if !worker_registry::is_build_current(&record) {
                             state.acp_supervisor.mark_build_respawn_pending(&id);
                         }
                         tracing::info!(
@@ -730,13 +740,14 @@ pub(crate) async fn trigger_resume_observing(
 /// Mark adopted, build-stale workers for respawn before retiring them once their turn drains.
 pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
     for id in state.acp_supervisor.respawn_pending_ids() {
-        if state
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|row| row.id == id && row.terminal_handoff.is_some())
-        {
+        let row = {
+            let instances = state.instances.read().await;
+            instances
+                .iter()
+                .find(|row| row.id == id)
+                .map(|row| (row.terminal_handoff.is_some(), row.is_sandboxed()))
+        };
+        if row.is_some_and(|(handing_off, _)| handing_off) {
             continue;
         }
         // A failed probe counts as busy so a live turn is never killed.
@@ -750,7 +761,20 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         .await
         .flatten()
         .unwrap_or(true);
-        if busy {
+        // Checked after the probe's wait: `sandbox.required` would refuse the replacement.
+        let refused = row.is_some_and(|(_, sandboxed)| {
+            crate::session::config::enforce_sandbox(sandboxed).is_err()
+        });
+        if busy || refused {
+            continue;
+        }
+        // A worker started since the mark already runs this build.
+        if worker_registry::load(&id)
+            .ok()
+            .flatten()
+            .is_some_and(|record| worker_registry::is_build_current(&record))
+        {
+            state.acp_supervisor.clear_respawn_pending(&id);
             continue;
         }
         tracing::info!(target: "acp.supervisor", session = %id, reason = "build_stale", "stale structured view worker drained; respawning");
@@ -1068,6 +1092,24 @@ mod tests {
             crate::daemon::AcpWorkerState::Absent
         );
         assert!(state.acp_event_store.replay_from(id, 0).is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_drained_stale_host_worker_stays_when_a_sandbox_is_required() {
+        let id = "sess-stale-required";
+        let (_home, state, _project) = test_state(id);
+        state.acp_supervisor.mark_build_respawn_pending(id);
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        respawn_drained_stale_workers(&state).await;
+        assert_eq!(state.acp_supervisor.respawn_pending_ids(), [id]);
+
+        // Turned off after a current worker replaced the stale one: the mark goes, the worker stays.
+        let mut worker = crate::acp::supervisor::test_support::save_child_record(id);
+        crate::session::update_config(|config| config.sandbox.required = false).unwrap();
+        respawn_drained_stale_workers(&state).await;
+        assert!(state.acp_supervisor.respawn_pending_ids().is_empty());
+        assert!(worker.0.try_wait().unwrap().is_none());
     }
 
     #[tokio::test]

@@ -631,6 +631,8 @@ impl Instance {
                 Some(PaneProbe::Missing) | None => {}
             }
         }
+        // A pane that is still running was returned above; only a launch is refused.
+        crate::session::config::enforce_sandbox(self.is_sandboxed())?;
         if self.status == Status::Error {
             self.status = Status::Idle;
             self.last_error.clear();
