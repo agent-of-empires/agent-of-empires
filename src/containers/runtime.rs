@@ -868,9 +868,8 @@ impl ContainerRuntime {
     }
 
     /// `ContainerConfig::provider_inputs_match` for the container `name`, whose replacement
-    /// would be created from `image`. A container without the label predates it, and what it
-    /// was created for with it: it is compared on the bundled agents' names, the only ones
-    /// AoE delivered then.
+    /// would be created from `image`. A container without the label predates it: it is
+    /// compared on what the bundled agent it was created for declares, if anything.
     pub fn provider_inputs_match(
         &self,
         name: &str,
@@ -888,7 +887,16 @@ impl ContainerRuntime {
                      create a new one"
                 ))
             })?,
-            None => crate::session::config::container_config::bundled_provider_inputs(),
+            None => {
+                let tool = self.inspect_container_label(
+                    name,
+                    crate::containers::container_interface::AGENT_TOOL_LABEL,
+                )?;
+                // Older still without that label too, and then taken for the session's tool.
+                crate::session::config::container_config::bundled_provider_inputs(
+                    tool.as_deref().unwrap_or(&config.agent_tool),
+                )
+            }
         };
         config.provider_inputs_match(
             self.kind,
@@ -896,7 +904,33 @@ impl ContainerRuntime {
             || self.container_env(name),
             || self.fresh_image_env(name, image),
             |other| self.mounted(other.unwrap_or(name)),
+            |asked| self.podman_forwards_proxies(asked),
         )
+    }
+
+    /// Whether a Podman `run` copies the proxies of AoE's environment, by default unless
+    /// `asked`; `None` when a remote service would copy its own, or Podman does not say.
+    fn podman_forwards_proxies(&self, asked: bool) -> Option<bool> {
+        let read = |args: &[&str]| {
+            let output = self
+                .base
+                .probe_output(self.base.command().args(args))
+                .ok()?;
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            output.status.success().then_some(text)
+        };
+        let remote = read(&["info", "--format", "{{.Host.ServiceIsRemote}}"])?;
+        if remote.trim() != "false" {
+            return None;
+        }
+        if asked {
+            return Some(true);
+        }
+        // `containers.conf` can change the default, which the help prints when it is true.
+        let help = read(&["run", "--help"])?;
+        let mut flags = help.lines().map(str::trim);
+        let flag = flags.find(|line| line.starts_with("--http-proxy "))?;
+        Some(flag.ends_with("(default true)"))
     }
 
     /// What the container `name` has mounted, a `--tmpfs` included, which Docker and Podman
@@ -946,26 +980,12 @@ impl ContainerRuntime {
     }
 
     /// The environment of `image`, which a replacement of the container `name` would be
-    /// created from, or of the image `name` runs when `image` is not present: what a pull
-    /// would bring is unknown until it runs.
+    /// created from. Fails when it is not present: what a pull would bring is unknown.
     fn fresh_image_env(&self, name: &str, image: &str) -> Result<Vec<String>> {
-        let present = !image.is_empty() && self.image_exists_locally(image);
         match self.kind {
-            RuntimeKind::Docker | RuntimeKind::Podman if present => {
-                self.inspect_env("image", image)
-            }
-            RuntimeKind::Docker | RuntimeKind::Podman => {
-                let image = self.inspect_format("container", "{{.Image}}", name)?;
-                self.inspect_env("image", String::from_utf8_lossy(&image).trim())
-            }
+            RuntimeKind::Docker | RuntimeKind::Podman => self.inspect_env("image", image),
             RuntimeKind::AppleContainer => {
                 let container = self.inspect_json(&["inspect", name])?;
-                let own = container
-                    .pointer("/0/configuration/image/reference")
-                    .and_then(Value::as_str);
-                let image = present.then_some(image).or(own).ok_or_else(|| {
-                    DockerError::InspectFailed("Apple inspect returned no image".into())
-                })?;
                 let image = self.inspect_json(&["image", "inspect", image])?;
                 Self::apple_image_env(&container, &image)
             }

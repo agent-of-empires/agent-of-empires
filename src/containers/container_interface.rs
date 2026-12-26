@@ -248,8 +248,9 @@ impl ContainerConfig {
     /// mismatch no new container could be created to fix. Nothing is read without a name.
     ///
     /// `env` is the container's `KEY=value` list, `image_env` that of the image a new
-    /// container would use, and `mounts_of` reads the mounts of the container it names, or
-    /// of the existing one for `None`.
+    /// container would use, read only for a variable no other source sets. `mounts_of` reads
+    /// the mounts of the container it names, or of the existing one for `None`. For
+    /// `forwards_proxies` see [`FreshInputs::variable`].
     pub(super) fn provider_inputs_match(
         &self,
         kind: RuntimeKind,
@@ -257,6 +258,7 @@ impl ContainerConfig {
         env: impl FnOnce() -> Result<Vec<String>>,
         image_env: impl FnOnce() -> Result<Vec<String>>,
         mounts_of: impl Fn(Option<&str>) -> Result<Vec<Mounted>>,
+        forwards_proxies: impl Fn(bool) -> Option<bool>,
     ) -> Result<bool> {
         let names: BTreeSet<_> = self.provider_inputs.union(&created_for).collect();
         let (paths, keys): (Vec<&String>, Vec<_>) =
@@ -279,12 +281,19 @@ impl ContainerConfig {
         let mut differs = None;
         for key in keys {
             let held = value(&env, key);
-            let planned = fresh.variable(key, held.as_deref(), || {
+            let from_image = || {
                 if let Some(read) = image_env.take() {
-                    image = read()?;
+                    image = read().map_err(|error| {
+                        let reason = format!(
+                            "AoE cannot read the image a new container would use, which may set it \
+                             ({error}); pull the image, then retry"
+                        );
+                        unknown(key, reason)
+                    })?;
                 }
                 Ok(value(&image, key))
-            })?;
+            };
+            let planned = fresh.variable(key, from_image, &forwards_proxies)?;
             if planned != held {
                 differs = Some(key);
             }
@@ -325,6 +334,7 @@ impl ContainerConfig {
                 });
                 Ok(mounts.collect())
             },
+            |_| Some(false),
         );
         matched.unwrap()
     }
@@ -430,6 +440,9 @@ mod tests {
             (Docker, "", "KEY=1 OLD=x", "", bound, Some(false)),
             (Docker, "", "KEY=1 OLD=x", "OLD=x", bound, same),
             (Docker, "", "KEY=1", "OLD=x", bound, Some(false)),
+            // An image that is not there leaves only what no other source sets unknown.
+            (Docker, "", "KEY=1 OLD=x", "absent", bound, None),
+            (Docker, "-e OLD=x", "KEY=1 OLD=x", "absent", bound, same),
             (Docker, "", "KEY=1", "", "", Some(false)),
             (Docker, "", "KEY=1", "", "b:ro", Some(false)),
             (Docker, "", "KEY=1", "", "a", Some(false)),
@@ -489,7 +502,10 @@ mod tests {
                 kind,
                 ["OLD".to_string()].into(),
                 || list(env),
-                || list(image),
+                || match image {
+                    "absent" => Err(DockerError::InspectFailed(String::new())),
+                    image => list(image),
+                },
                 |_| {
                     let source = match mounted.trim_end_matches(":ro") {
                         "" => return Ok(Vec::new()),
@@ -499,6 +515,7 @@ mod tests {
                     let read_only = mounted.ends_with(":ro");
                     Ok(vec![Mounted::new("/root/key", source, read_only)])
                 },
+                |_| None,
             );
             if let Err(error) = &matched {
                 assert!(!error.to_string().contains("s3cret"), "{error}");
@@ -517,10 +534,15 @@ mod tests {
                 failed,
                 || Err(DockerError::InspectFailed(String::new())),
                 |_| Err(DockerError::InspectFailed(String::new())),
+                |_| None,
             );
             matched.ok()
         };
         assert_eq!((unread(&["OLD"]), unread(&[])), (None, Some(true)));
+        // A container without the label is compared on its own agent's names, if any.
+        let unlabelled = crate::session::config::container_config::bundled_provider_inputs;
+        assert!(unlabelled("codex").is_empty());
+        assert!(unlabelled("work-claude:claude").contains("CLAUDE_CODE_USE_VERTEX"));
     }
 
     #[test]

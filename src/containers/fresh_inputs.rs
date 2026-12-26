@@ -57,14 +57,23 @@ const READ_FLAGS: &[&str] = &[
     "--volume",
 ];
 
-/// The runtime sets these from its own proxy configuration, which AoE does not read.
-const PROXY_KEYS: &[&str] = &[
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "FTP_PROXY",
-    "NO_PROXY",
-    "ALL_PROXY",
+/// The variables Docker sets from its client configuration, in upper and lower case, with
+/// their fields there. Podman forwards the host's own, except the last.
+const PROXIES: &[(&str, &str)] = &[
+    ("HTTP_PROXY", "httpProxy"),
+    ("HTTPS_PROXY", "httpsProxy"),
+    ("FTP_PROXY", "ftpProxy"),
+    ("NO_PROXY", "noProxy"),
+    ("ALL_PROXY", "allProxy"),
 ];
+
+/// The field of [`PROXIES`] for `key`.
+fn proxy_field(key: &str) -> Option<&'static str> {
+    let named = PROXIES
+        .iter()
+        .find(|(name, _)| key == *name || key == name.to_ascii_lowercase());
+    named.map(|(_, field)| *field)
+}
 
 /// `bufio.Scanner`'s limit, past which Docker and Podman refuse an env file.
 const ENV_FILE_LINE_MAX: usize = 64 * 1024;
@@ -335,6 +344,8 @@ pub(super) struct FreshInputs<'a> {
     kind: RuntimeKind,
     flags: Vec<(&'a str, &'a str)>,
     planned: RuntimeEnvArgs,
+    /// Reads AoE's own environment.
+    host_env: fn(&str) -> Option<std::ffi::OsString>,
     /// `sandbox.extra_run_args`' env files, in order.
     files: std::result::Result<Vec<Vec<String>>, Unknown>,
 }
@@ -351,6 +362,7 @@ impl<'a> FreshInputs<'a> {
             kind,
             flags,
             planned: docker_env_args(&config.environment),
+            host_env: |key| std::env::var_os(key),
             files,
         })
     }
@@ -369,7 +381,7 @@ impl<'a> FreshInputs<'a> {
         let inherited = self.planned.inherit.iter().find(|(name, _)| name == key);
         inherited
             .map(|(_, value)| value.clone())
-            .or_else(|| std::env::var_os(key).map(|value| value.to_string_lossy().into_owned()))
+            .or_else(|| (self.host_env)(key).map(|value| value.to_string_lossy().into_owned()))
     }
 
     /// What an `-e` value or env-file entry says about `key`: nothing, or the value it
@@ -391,16 +403,62 @@ impl<'a> FreshInputs<'a> {
         }
     }
 
-    /// The value a new container would hold for `key`; `held` is the existing one's.
+    /// The proxy Docker's client configuration sets for `key`.
+    fn docker_proxy(&self, key: &str) -> std::result::Result<Option<String>, Unknown> {
+        let Some(field) = proxy_field(key).filter(|_| self.kind == RuntimeKind::Docker) else {
+            return Ok(None);
+        };
+        let set = |name| self.host(name).filter(|value| !value.is_empty());
+        let directory = set("DOCKER_CONFIG").map(PathBuf::from).or_else(|| {
+            let home = set("HOME").map(PathBuf::from).or_else(dirs::home_dir);
+            home.map(|home| home.join(".docker"))
+        });
+        let path = directory.unwrap_or_default().join("config.json");
+        let text = match std::fs::read(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            text => text.ok(),
+        };
+        let config = text.and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
+        let way_out = "set it with `-e` in sandbox.extra_run_args";
+        let Some(config) = config else {
+            return Err(format!(
+                "AoE cannot read Docker's {path:?}, whose proxies set it; {way_out}"
+            ));
+        };
+        let proxy = |entry: Option<&serde_json::Value>| {
+            let value = entry.and_then(|entry| entry.get(field)?.as_str());
+            value.unwrap_or_default().to_string()
+        };
+        let Some(proxies) = config
+            .get("proxies")
+            .and_then(|proxies| proxies.as_object())
+        else {
+            return Ok(None);
+        };
+        let default = proxy(proxies.get("default"));
+        // An entry for one daemon applies to it alone, and AoE does not know the address used.
+        if proxies.values().any(|entry| proxy(Some(entry)) != default) {
+            return Err(format!(
+                "the proxies in {path:?} set it for some daemons only; {way_out}"
+            ));
+        }
+        Ok(Some(default).filter(|value| !value.is_empty()))
+    }
+
+    /// The value a new container would hold for `key`.
     ///
     /// Highest first, wherever the arguments stand: a Podman secret; `-e`, AoE's before
-    /// the user's; env files, AoE's before the user's; Podman's `--unsetenv`,
-    /// `--env-merge` and `--env-host`; the image. Within a source the last entry wins.
+    /// the user's; Docker's configured proxies; env files, AoE's before the user's;
+    /// Podman's `--env-host` or forwarded proxies, `--unsetenv` and `--env-merge`; the
+    /// image. Within a source the last entry wins.
+    ///
+    /// `forwards_proxies` tells whether Podman copies the host's proxies, given whether
+    /// `--http-proxy` asks for it; `None` is unknown.
     pub(super) fn variable(
         &self,
         key: &str,
-        held: Option<&str>,
         image: impl FnOnce() -> Result<Option<String>>,
+        forwards_proxies: impl FnOnce(bool) -> Option<bool>,
     ) -> Result<Option<String>> {
         let secret = self.values("secret").any(|secret| {
             let name = secret.split(',').next().unwrap_or_default();
@@ -436,6 +494,14 @@ impl<'a> FreshInputs<'a> {
         if let Some(Some(value)) = argument {
             return Ok(Some(value));
         }
+        if argument.is_none() {
+            let proxy = self
+                .docker_proxy(key)
+                .map_err(|reason| unknown(key, &reason))?;
+            if proxy.is_some() {
+                return Ok(proxy);
+            }
+        }
         let files = self.files.as_ref().map_err(|reason| unknown(key, reason))?;
         let mut value = own(&self.planned.target_env);
         for entry in files.iter().flatten() {
@@ -443,46 +509,47 @@ impl<'a> FreshInputs<'a> {
                 value = Some(set);
             }
         }
-        if argument.is_some() {
+        if argument.is_some() || value.is_some() {
             return Ok(value);
         }
-        if value.is_none() {
-            value = self.default_variable(key, image)?;
+        if self.kind != RuntimeKind::Podman {
+            return image();
         }
-        let proxied = self.kind != RuntimeKind::AppleContainer
-            && PROXY_KEYS.contains(&key.to_ascii_uppercase().as_str());
-        if proxied && held.is_some() && held != value.as_deref() {
-            let reason =
-                "it may come from the runtime's own proxy configuration; set it with `-e` \
-                          in sandbox.extra_run_args, or remove the container";
-            return Err(unknown(key, reason));
-        }
-        Ok(value)
-    }
-
-    /// `key` when neither `-e` nor an env file sets it.
-    fn default_variable(
-        &self,
-        key: &str,
-        image: impl FnOnce() -> Result<Option<String>>,
-    ) -> Result<Option<String>> {
-        if self.kind == RuntimeKind::Podman {
-            if self.is_set("unsetenv-all") || self.values("unsetenv").any(|name| name == key) {
-                return Ok(None);
-            }
-            let merged = self.values("env-merge");
-            if merged
-                .filter_map(|entry| entry.split('=').next())
-                .any(|name| name == key)
-            {
-                let reason =
-                    "an `--env-merge` in sandbox.extra_run_args builds it from the image; \
-                              set it with `-e` instead";
-                return Err(unknown(key, reason));
-            }
-            if let Some(value) = self.host(key).filter(|_| self.is_set("env-host")) {
+        // These two outrank the flags below, which edit only what the image brings.
+        if self.is_set("env-host") {
+            if let Some(value) = self.host(key) {
                 return Ok(Some(value));
             }
+        } else if proxy_field(key).is_some_and(|field| field != "allProxy") {
+            let asked = self.values("http-proxy").next_back().map(is_on);
+            let forwarded = match asked {
+                Some(false) => Some(false),
+                _ => forwards_proxies(asked.is_some()),
+            };
+            match forwarded {
+                None => {
+                    let reason = "Podman may forward it from a host AoE cannot see; add \
+                                  `--http-proxy=false` to sandbox.extra_run_args, or set it there \
+                                  with `-e`";
+                    return Err(unknown(key, reason));
+                }
+                Some(true) => {
+                    if let Some(value) = self.host(key) {
+                        return Ok(Some(value));
+                    }
+                }
+                Some(false) => {}
+            }
+        }
+        if self.is_set("unsetenv-all") || self.values("unsetenv").any(|name| name == key) {
+            return Ok(None);
+        }
+        let mut merged = self.values("env-merge");
+        if merged.any(|entry| entry.split('=').next() == Some(key)) {
+            let reason =
+                "an `--env-merge` in sandbox.extra_run_args builds it from the image; set \
+                          it with `-e` instead";
+            return Err(unknown(key, reason));
         }
         image()
     }
@@ -569,5 +636,58 @@ impl<'a> FreshInputs<'a> {
             mounts.push(mount);
         }
         Ok(mounts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::containers::container_interface::EnvEntry;
+
+    /// A declared proxy no argument sets is what the runtime's own configuration adds.
+    #[test]
+    fn a_declared_proxy_counts_what_the_runtime_adds() {
+        use RuntimeKind::{Docker, Podman};
+        let dir = tempfile::tempdir().unwrap();
+        let default = r#"{"proxies":{"default":{"httpProxy":"d"}}}"#;
+        let per_host = r#"{"proxies":{"default":{"httpProxy":"d"},"tcp://x":{}}}"#;
+        let value = |value: &str| Ok(Some(value.to_string()));
+        // (runtime, Docker's config.json, extra_run_args, whether Podman forwards, the new
+        // value; the host has `h` and the image `i`)
+        let rows = [
+            (Docker, "", "", None, value("i")),
+            (Docker, "{}", "", None, value("i")),
+            (Docker, default, "", None, value("d")),
+            (Docker, default, "-e http_proxy=u", None, value("u")),
+            (Docker, per_host, "", None, Err(())),
+            (Docker, "{", "", None, Err(())),
+            (Podman, default, "", Some(true), value("h")),
+            (Podman, "", "--unsetenv http_proxy", Some(true), value("h")),
+            (Podman, "", "", Some(false), value("i")),
+            (Podman, "", "", None, Err(())),
+            (Podman, "", "--http-proxy=false", None, value("i")),
+        ];
+        for (kind, text, args, forwards, expected) in rows {
+            let path = dir.path().join("config.json");
+            let _ = std::fs::remove_file(&path);
+            if !text.is_empty() {
+                std::fs::write(&path, text).unwrap();
+            }
+            let mut config = ContainerConfig::default();
+            config.environment.push(EnvEntry::Inherit {
+                key: "DOCKER_CONFIG".into(),
+                value: dir.path().to_string_lossy().into_owned(),
+            });
+            config.run_policy.extra_run_args = args.split_whitespace().map(String::from).collect();
+            let mut fresh = FreshInputs::new(&config, kind).unwrap();
+            // As the process would hold it: AoE itself never passes a proxy with `-e`.
+            fresh.host_env = |key| (key == "http_proxy").then(|| "h".into());
+            let got = fresh.variable("http_proxy", || Ok(Some("i".into())), |_| forwards);
+            assert_eq!(
+                got.map_err(|_| ()),
+                expected,
+                "{kind:?} {text} {args} {forwards:?}"
+            );
+        }
     }
 }

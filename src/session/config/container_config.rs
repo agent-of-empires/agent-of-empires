@@ -2946,13 +2946,11 @@ fn provider_input_names(
     names
 }
 
-/// [`provider_input_names`] of every bundled agent.
-pub(crate) fn bundled_provider_inputs() -> BTreeSet<String> {
-    crate::plugin::bundled_agents::definitions()
-        .flat_map(|agent| {
-            provider_input_names(crate::plugin::bundled_agents::providers(agent.name))
-        })
-        .collect()
+/// [`provider_input_names`] of the bundled agent whose configuration a container of
+/// `identity` (see [`agent_identity`]) mounts; none for any other agent.
+pub(crate) fn bundled_provider_inputs(identity: &str) -> BTreeSet<String> {
+    let agent = identity.rsplit(':').next().unwrap_or(identity);
+    provider_input_names(crate::plugin::bundled_agents::providers(agent))
 }
 
 /// A `volume_ignores` entry containing glob metacharacters is expanded against the

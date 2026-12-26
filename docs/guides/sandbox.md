@@ -70,7 +70,8 @@ When the session's agent declares [model providers](../plugin-api.md#provider-ro
 - an `--env-file` that is missing, is not a regular file, or has a line the runtime refuses: fix the file or remove the argument;
 - a Podman `--secret` or `--env-merge` that sets a provider variable: pass that variable with `-e` or `environment` instead;
 - a mount of a provider's credential path that AoE also mounts, or one that is not a plain bind or volume: remove it;
-- a proxy variable a provider declares that may come from the runtime's own proxy configuration: set it with `-e`.
+- a provider variable nothing sets while the session's image is not present locally, so the image may set it: pull the image;
+- a proxy variable a provider declares that Docker's `config.json` sets for some daemons only, or that a remote Podman may forward: set it with `-e`.
 
 AoE creates containers with `--init`, so PID 1 is a small init that cleans up orphaned processes and passes on the stop signal. An image whose `ENTRYPOINT` must itself be PID 1, such as s6-overlay or systemd, needs `extra_run_args = ["--init=false"]`. AoE also leaves `--init` out when `extra_run_args` sets `--pid` or `--systemd`. Podman takes its init program from the host, usually the `catatonit` package. If Podman finds no init program or shares the PID namespace through `containers.conf` or a pod, or if Apple Container is older than 0.10.0, AoE logs a warning and creates the container without an init.
 
