@@ -875,6 +875,7 @@ impl Instance {
                 }
                 let ready = ready_image.take().map_or_else(ensure_image, Ok)?;
                 replacement = Some((ready, config));
+                admitted = true;
                 // Read again: the hook ran unlocked, and only a container of
                 // another tool may be running here.
                 let force = wrong_tool
@@ -911,6 +912,7 @@ impl Instance {
             }
         }
 
+        let recreate = replacement.is_some();
         let (replacement_image, validated) = replacement.unzip();
         let used_image = replacement_image
             .or(ready_image)
@@ -933,7 +935,7 @@ impl Instance {
         // Mint before building the container config so the docker-run env also
         // carries the values (leak-safe via the inherit path in run_create).
         // A container just removed was minted for above.
-        if validated.is_none() {
+        if !recreate {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
         // A `before_start` hook may have reloaded the row, which records the
@@ -941,7 +943,11 @@ impl Instance {
         if let Some(sandbox) = self.sandbox_info.as_mut() {
             sandbox.image = used_image;
         }
-        let mut config = if let Some(config) = validated {
+        // A declared trust file is staged afresh, so the earlier config cannot name it.
+        let stages_trust = declaration
+            .agent()
+            .is_some_and(|agent| agent.contribution().trust.is_some());
+        let mut config = if let Some(config) = validated.filter(|_| !stages_trust) {
             config
         } else {
             // No earlier container is left to mount a trust record this launch cannot clear.
@@ -3431,6 +3437,23 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    const TRUSTED_PLUGIN: &str = r#"
+id = "acme.trusted"
+name = "Trusted"
+version = "1.0.0"
+api_version = 28
+[[agent_integrations]]
+tool = "trusted"
+command = "trusted"
+[agent_integrations.trust]
+file = ".trusted.json"
+location = "config_dir_or_home"
+pointer = "/projects/{path}/trusted"
+value = true
+sandbox = "always"
+"#;
+
     /// A container due for replacement goes only once its replacement can be created.
     #[cfg(unix)]
     #[test]
@@ -3477,6 +3500,7 @@ mod tests {
             crate::migrations::current_schema_version().to_string(),
         )
         .unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
         let wrong_tool = ("codex", "2", "false");
         for (case, (tool, generation, running), removed) in [
             ("shared root", wrong_tool, false),
@@ -3527,6 +3551,8 @@ mod tests {
             ("image", wrong_tool, false),
             ("none", wrong_tool, true),
             ("none", ("codex", "2", "true"), true),
+            // A link where the trust file is staged never reaches the replacement.
+            ("ready trust", ("codex", "2", "false"), true),
         ] {
             for stale in ["calls", "removed", "no-image", "blanked"] {
                 let _ = std::fs::remove_file(path(stale));
@@ -3606,7 +3632,16 @@ mod tests {
                 std::fs::write(path("removed"), "").unwrap();
             }
             let ready = case.starts_with("ready");
-            if ready {
+            let staged = crate::hooks::declared_sandbox_dir(&instance.id)
+                .unwrap()
+                .join("home/.trusted.json");
+            if case.ends_with("trust") {
+                crate::session::test_support::install_agent_plugin("acme.trusted", TRUSTED_PLUGIN);
+                instance.tool = "trusted".into();
+                instance.command = "trusted".into();
+                std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(path("tool"), &staged).unwrap();
+            } else if ready {
                 super::test_helpers::admit_sandbox_fixture(&instance);
             }
             if ["credential", "api key", "blanked"]
@@ -3720,6 +3755,11 @@ mod tests {
                 let pending = crate::migrations::v033_isolate_sandbox_content::has_pending_content;
                 assert!(!pending(&app, &instance.id).unwrap(), "{case}");
                 assert!(!recovery.exists(), "{case}");
+            }
+            if case.contains(" trust ") {
+                let staged = std::fs::symlink_metadata(&staged).unwrap();
+                assert!(staged.is_file(), "{case}");
+                assert!(calls.contains(":/root/.trusted.json"), "{case}");
             }
             let conflict = case.contains("shared root ");
             assert_eq!(
