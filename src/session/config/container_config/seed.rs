@@ -1950,8 +1950,9 @@ struct ResourceSeed<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum ResourcePass<'a> {
     /// Refuse a conflict, writing nothing. Every document is read as the
-    /// launch's refresh would leave it.
-    Check(&'a SeedRows, &'a NamedResources),
+    /// launch's refresh would leave it, or with `true` as the store holds it,
+    /// naming only what the store holds too.
+    Check(&'a SeedRows, &'a NamedResources, bool),
     /// Seed them; `None` carries a stopped original.
     Write(Option<&'a SeedRows>),
 }
@@ -1961,12 +1962,9 @@ impl ResourceSeed<'_> {
     /// missing or too large to parse. `imported` says the walk itself seeds it.
     fn document(&self, relative: &Path, imported: bool) -> Result<Option<Vec<u8>>> {
         let existing = self.stored(relative)?;
-        if let ResourcePass::Check(seeds, _) = self.pass {
+        if let ResourcePass::Check(_, _, false) = self.pass {
             let named = |list: &[String]| list.iter().any(|name| Path::new(name) == relative);
-            // No launch refreshes the document of a role that left the root.
-            let copied = if seeds.left(self.mount) {
-                false
-            } else if named(&self.mount.copy_files) {
+            let copied = if named(&self.mount.copy_files) {
                 copy_over(existing.as_ref(), named(&self.mount.preserve_files)).is_some()
             } else {
                 imported && existing.is_none()
@@ -2117,10 +2115,9 @@ impl ResourceSeed<'_> {
         // settles the resource without it comes first.
         let stored = self.stored(relative)?.is_some();
         let settled = match self.pass {
-            // The row's own claim covers a path it lists, and a role that left the
-            // root writes nothing more.
-            ResourcePass::Check(seeds, _) => {
-                seeds.lists(self.mount, relative) || (seeds.left(self.mount) && !stored)
+            // The row's own claim covers a path it lists.
+            ResourcePass::Check(seeds, _, held) => {
+                seeds.lists(self.mount, relative) || (held && !stored)
             }
             ResourcePass::Write(_) => stored,
         };
@@ -2131,7 +2128,7 @@ impl ResourceSeed<'_> {
             return Ok(());
         };
         match self.pass {
-            ResourcePass::Check(seeds, named) => {
+            ResourcePass::Check(seeds, named, _) => {
                 seeds.admit_resource(self.mount, relative, kind)?;
                 named.admit(seeds, self.mount, relative, kind)?;
                 if file.is_none() && stored && seeds.added(self.mount) {

@@ -1990,8 +1990,13 @@ pub(crate) fn check_configured_resources(
             named.forget(mount);
             let boundary =
                 NativeStateBoundary::new(host, mount, home, session, &empty)?.for_store(store)?;
-            let pass = seed::ResourcePass::Check(seeds, &named);
-            seed::seed_configured_resources(mount, host, store, home, workspace, &boundary, pass)
+            for &held in seeds.document_reads(mount) {
+                let pass = seed::ResourcePass::Check(seeds, &named, held);
+                seed::seed_configured_resources(
+                    mount, host, store, home, workspace, &boundary, pass,
+                )?;
+            }
+            Ok(())
         })?;
     }
     named.check_held(seeds)

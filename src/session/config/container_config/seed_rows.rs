@@ -406,6 +406,20 @@ impl SeedRows {
         self.left.contains(&mount.container_suffix)
     }
 
+    /// Whether to read `mount`'s documents as the store holds them, for each read
+    /// a check makes. No launch refreshes those of a role that left. A role that
+    /// stays keeps its own while another joins, and the next launch may refresh
+    /// them.
+    pub(super) fn document_reads(&self, mount: &AgentConfigMount) -> &'static [bool] {
+        if self.left(mount) {
+            &[true]
+        } else if self.added.is_empty() || self.added(mount) {
+            &[false]
+        } else {
+            &[false, true]
+        }
+    }
+
     fn compared(&self, first: &AgentConfigMount, second: &AgentConfigMount) -> bool {
         match (self.left(first), self.left(second)) {
             (false, false) => first.container_suffix != second.container_suffix,
@@ -1146,13 +1160,52 @@ mod tests {
         ];
         let (host, mut config) = share(&home, "omp", &files);
         config.session.agent_config_dir.remove("claude");
-        launch(&home, "omp", &config).unwrap();
-        std::fs::write(host.join("agent/settings.json"), named("~/.pi/agent/ext")).unwrap();
+        let store = launch(&home, "omp", &config).unwrap();
+        // As the next omp launch leaves them.
+        for dir in [&host, &store] {
+            std::fs::write(dir.join("agent/settings.json"), named("~/.pi/agent/ext")).unwrap();
+        }
         let dir = host.to_str().unwrap().to_owned();
         config.session.agent_config_dir.insert("pi".into(), dir);
         let error = launch(&home, "pi", &config).unwrap_err();
         let found = error.downcast_ref::<SeedConflict>().unwrap();
         assert_eq!(found.path, "agent/ext", "{found}");
+    }
+
+    /// Both agents stay on the root, and only the store's document still names
+    /// the file that keeps the added one from copying its directory.
+    #[test]
+    #[serial_test::serial]
+    fn a_stored_document_the_host_replaced_still_claims_what_it_seeded() {
+        for (left_over, refused) in [("@npm/readme.md", true), ("@SYSTEM.md", false)] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let home = dirs::home_dir().unwrap();
+            let files = [
+                ("agent/AGENTS.md", left_over),
+                ("agent/SYSTEM.md", ""),
+                ("agent/npm/readme.md", ""),
+                ("agent/npm/package/index.js", ""),
+            ];
+            let (host, mut config) = share(&home, "omp", &files);
+            config.session.agent_config_dir.remove("claude");
+            let store = launch(&home, "omp", &config).unwrap();
+            assert_eq!(store.join("agent/npm/readme.md").exists(), refused);
+            std::fs::write(host.join("agent/AGENTS.md"), "clean").unwrap();
+            let dir = host.to_str().unwrap().to_owned();
+            config.session.agent_config_dir.insert("pi".into(), dir);
+            match launch(&home, "pi", &config) {
+                Ok(_) => {
+                    assert!(store.join("agent/npm/package").exists(), "{left_over}");
+                    assert!(!refused, "{left_over}");
+                }
+                Err(error) => {
+                    let found = error.downcast_ref::<SeedConflict>().unwrap();
+                    assert_eq!(found.path, "agent/npm/readme.md", "{found}");
+                    assert!(refused, "{found}");
+                }
+            }
+        }
     }
 
     /// The store keeps what an earlier role copied, though nothing configured
