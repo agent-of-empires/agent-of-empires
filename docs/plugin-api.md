@@ -995,7 +995,7 @@ A failed read of the event log is an internal error with no `data.kind`, not `no
 
 A pane session's agent writes to its terminal, so the Daemon sees no ACP events for it. `sessions.transcript.append` lets the plugin that observes that terminal record a finished turn in the Session's event log, which assigns `seq` in the same store and folds the same row projections a worker's turn does, so Clients that read cards need no pane-specific path. It needs `session.transcript.provide` (`api_version >= 47`).
 
-Only a **pane** session accepts an append. A worker's runtime records its own transcript from the agent's own events, and a call against one is refused with `worker_runtime` rather than mixed into that log.
+Only a **pane** session accepts an append. A worker's runtime records its own transcript from the agent's own events, and a call against one is refused with `worker_runtime` rather than mixed into that log. A worker-to-Terminal handoff still owes cleanup of its former structured topic until it settles. An append during that handoff is refused with `handoff_pending` and records nothing; retry the same `turn_id` after the handoff finishes.
 
 Only the plugin that provides the session's agent may append: the one whose `[[agent_integrations]]` entry supplies the row's tool. A `custom_agents` entry launches another program and owns nothing; an `agent_command_override` wraps the plugin's program and keeps ownership. Another holder of `session.transcript.provide` is refused with `plugin_not_declaring`, so no plugin can take the turn id the integrating plugin's own turn would use.
 
@@ -1028,6 +1028,7 @@ A turn is recorded whole or not at all: one call appends its entries and the tur
 |---|---|
 | `session_not_found` | No such session. |
 | `worker_runtime` | The session runs a worker, which records its own transcript. |
+| `handoff_pending` | The Terminal handoff is not settled; no turn was recorded. Retry after it finishes. |
 | `plugin_not_declaring` | This plugin does not provide the session's agent, so it may not record its transcript. |
 | `invalid_turn_id`, `invalid_entries`, `invalid_user_entry`, `invalid_text`, `invalid_tool`, `invalid_size` | A field is empty, too large or malformed, the entries hold more than 1 MiB together, or a user entry is not the first one; nothing was written. |
 | `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.provide`. |

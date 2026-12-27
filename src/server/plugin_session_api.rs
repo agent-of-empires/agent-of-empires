@@ -1146,7 +1146,7 @@ async fn append_transcript(
     let _fence = fence.lock().await;
     // The switch that retires a pane takes this same instance lock before it writes the new
     // runtime, so a row read under it is not changing runtime under this append.
-    let (pane, owner) = {
+    let (pane, owner, handoff_pending) = {
         let instances = deps.session_service.instances.read().await;
         let inst = instances
             .iter()
@@ -1156,6 +1156,7 @@ async fn append_transcript(
             !inst.is_structured(),
             crate::plugin::agent_integration::transcript_provider(inst)
                 .map(|agent| agent.plugin_id().to_string()),
+            inst.terminal_handoff.is_some(),
         )
     };
     if !pane {
@@ -1173,6 +1174,15 @@ async fn append_transcript(
             codes::FORBIDDEN,
             "plugin_not_declaring",
             "only the plugin whose agent integration provides this session's agent may record its transcript",
+        ));
+    }
+    // A worker-to-Terminal handoff still owes deletion of the old structured topic.
+    // Do not acknowledge a provider turn until that cleanup is settled.
+    if handoff_pending {
+        return Err(DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "handoff_pending",
+            "the terminal handoff is not settled; retry the same turn after it finishes",
         ));
     }
     let events = transcript_events(req);
