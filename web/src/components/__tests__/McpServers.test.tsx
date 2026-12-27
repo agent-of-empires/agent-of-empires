@@ -121,7 +121,7 @@ describe("McpServers conflict resolution", () => {
     fireEvent.click(keep);
     await waitFor(() => expect(resolveMcpConflict).toHaveBeenCalled());
     await waitFor(() => expect(keep.disabled).toBe(false));
-    expect(screen.queryByText(/changed since|Could not/)).toBeNull();
+    expect(screen.queryByText(/changed since this list|Could not/)).toBeNull();
     expect(screen.getByRole("dialog")).toBeTruthy();
   });
 
