@@ -116,12 +116,6 @@ function WaitForAllow({
     };
   }, [code]);
 
-  const back = (
-    <button type="button" onClick={onBack} className={`${BUTTON_SECONDARY} mt-6 w-full phone-landscape:mt-3`}>
-      Back
-    </button>
-  );
-
   return (
     <div className="h-(--app-height) flex items-center justify-center bg-surface-900 p-4 safe-area-inset">
       <div
@@ -143,12 +137,9 @@ function WaitForAllow({
             <Spinner /> Signing in…
           </p>
         ) : number === null ? (
-          <>
-            <p className="flex items-center justify-center gap-2">
-              <Spinner /> Checking the code…
-            </p>
-            {back}
-          </>
+          <p className="flex items-center justify-center gap-2">
+            <Spinner /> Checking the code…
+          </p>
         ) : (
           <>
             <h1 className="text-lg font-semibold">Almost there</h1>
@@ -161,8 +152,13 @@ function WaitForAllow({
             <p className="mt-6 flex items-center justify-center gap-2 text-text-secondary phone-landscape:mt-3">
               <Spinner /> Waiting for Allow…
             </p>
-            {back}
           </>
+        )}
+        {/* One button for both steps, so it keeps the focus when the number arrives. */}
+        {!error && !finishing && (
+          <button type="button" onClick={onBack} className={`${BUTTON_SECONDARY} mt-6 w-full phone-landscape:mt-3`}>
+            Back
+          </button>
         )}
       </div>
     </div>
