@@ -602,9 +602,19 @@ impl ConversationCarry {
     }
 
     pub fn run_for(&self, instance: &mut Instance) -> Result<bool> {
-        // With one shared root the destination only places a reserved id, so it is best effort.
+        // With one shared root the destination only places a reserved id, so it is best effort
+        // unless `required`.
         let destination = match instance.attested_carry_destination() {
+            Ok(destination) if !destination.stores.is_empty() => Some(destination),
             Err(error) if !self.reserved_only => return Err(error),
+            attested if self.required => {
+                let cause = attested.map_or_else(
+                    |error| format!("{error:#}"),
+                    |_| "the destination has no store".to_owned(),
+                );
+                tracing::warn!(target: "session.store", error = %cause, "account switch refused");
+                anyhow::bail!(NOT_SWITCHED);
+            }
             attested => attested.ok(),
         };
         let fork_parent = instance.unwritten_fork_parent(); // drops a spent parent
