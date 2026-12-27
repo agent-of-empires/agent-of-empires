@@ -549,16 +549,6 @@ pub async fn put_suggestion_auto_start(
     State(state): State<Arc<AppState>>,
     body: Result<Json<AutoStartBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
-    put_suggestion_auto_start_inner(state, body, None).await
-}
-
-/// Same as [`put_suggestion_auto_start`], but records `consumer` as the plugin
-/// that enabled the switch, when one did.
-pub(crate) async fn put_suggestion_auto_start_inner(
-    state: Arc<AppState>,
-    body: Result<Json<AutoStartBody>, axum::extract::rejection::JsonRejection>,
-    consumer: Option<String>,
-) -> impl IntoResponse {
     if state.read_only {
         return super::read_only_response();
     }
@@ -617,11 +607,8 @@ pub(crate) async fn put_suggestion_auto_start_inner(
                     profile,
                     &provider_id,
                     &criterion,
-                    body.enabled.then_some(suggestions::AutoStart {
-                        cap,
-                        in_flight,
-                        consumer: consumer.clone(),
-                    }),
+                    body.enabled
+                        .then_some(suggestions::AutoStart { cap, in_flight }),
                 )
             })
         })
@@ -2126,12 +2113,10 @@ pub(super) async fn dispatch_from_worker(
                     });
                 }
             }
-            let consumer = body.enabled.then_some(ctx.plugin_id.clone());
             response_value(
-                put_suggestion_auto_start_inner(
-                    state.clone(),
+                put_suggestion_auto_start(
+                    State(state.clone()),
                     Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
-                    consumer,
                 )
                 .await
                 .into_response(),

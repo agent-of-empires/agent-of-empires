@@ -100,7 +100,6 @@ mod v085_runtime_filter_core_target;
 mod v086_retire_bundled_acp_agent;
 mod v087_plugin_grant_run_files;
 mod v088_suggestion_link_displaced;
-mod v089_auto_start_consumer;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -135,7 +134,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 89;
+const CURRENT_VERSION: u32 = 88;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -418,7 +417,6 @@ const MIGRATIONS: &[Migration] = &[
         "suggestion_link_displaced",
         v088_suggestion_link_displaced::run,
     ),
-    (89, "auto_start_consumer", v089_auto_start_consumer::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install

@@ -1044,7 +1044,6 @@ async fn auto_start_is_refused_for_the_agent_provider() {
             Some(crate::plugin::suggestions::AutoStart {
                 cap: 3,
                 in_flight: 3,
-                consumer: None,
             }),
         )
         .unwrap();
@@ -1086,7 +1085,6 @@ async fn auto_start_waits_for_the_provider_switch_and_stays_out_of_cityhall() {
                 Some(crate::plugin::suggestions::AutoStart {
                     cap: 3,
                     in_flight: 3,
-                    consumer: None,
                 }),
             )
             .unwrap();
@@ -1352,7 +1350,6 @@ async fn auto_start_counts_the_session_it_starts_and_holds_the_next_candidate() 
             Some(store::AutoStart {
                 cap: 5,
                 in_flight: 1,
-                consumer: None,
             }),
         )
         .unwrap();
@@ -1498,7 +1495,6 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
             Some(store::AutoStart {
                 cap: 5,
                 in_flight: 1,
-                consumer: None,
             }),
         )
         .unwrap();
@@ -1687,7 +1683,6 @@ async fn auto_start_keeps_attribution_while_the_session_inventory_is_degraded() 
             Some(store::AutoStart {
                 cap: 5,
                 in_flight: 1,
-                consumer: None,
             }),
         )
         .unwrap();
