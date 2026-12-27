@@ -79,7 +79,8 @@ mod tests {
     #[test]
     fn moves_snapshots_to_the_home_stores_and_a_second_run_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let home = Path::new("/home/u");
+        // Must not exist: the store key resolves symlinks, and macOS links /home.
+        let home = Path::new("/aoe-v089-test/u");
         let path = dir.path().join("mcp_state.json");
         std::fs::write(
             &path,
@@ -95,8 +96,8 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&first).unwrap(),
             json!({"store_snapshots": {
-                "claude": {"/home/u/.claude.json": {"fs": {"command": "c"}}},
-                "codex": {"/home/u/.codex/config.toml": {"db": {"command": "d"}}},
+                "claude": {"/aoe-v089-test/u/.claude.json": {"fs": {"command": "c"}}},
+                "codex": {"/aoe-v089-test/u/.codex/config.toml": {"db": {"command": "d"}}},
             }})
         );
     }

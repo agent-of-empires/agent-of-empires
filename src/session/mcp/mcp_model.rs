@@ -666,14 +666,16 @@ pub(crate) fn native_config_path(
     home: &Path,
     config_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    Some(match native_config_for(agent_key)? {
+    let path = match native_config_for(agent_key)? {
         NativeMcpConfig::StandardJson(rel) => config_dir.unwrap_or(home).join(rel),
         NativeMcpConfig::GeminiJson(rel) => home.join(rel),
         NativeMcpConfig::CodexToml(rel) => match config_dir {
             Some(dir) => dir.join("config.toml"),
             None => home.join(rel),
         },
-    })
+    };
+    // One key per file: a symlinked config directory must not get a second snapshot.
+    Some(crate::session::capture::canonicalize_allowing_missing_leaf(&path).unwrap_or(path))
 }
 
 /// Enabled native servers under an injected `home`.
@@ -1209,6 +1211,17 @@ mod tests {
         forget_native("claude", &store_a, "fs").unwrap();
         assert!(reconcile(&a, "").0.removed.is_empty());
         assert_eq!(reconcile(&b, "").0.removed.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_dir_shares_its_store_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [real, link] = ["real", "link"].map(|dir| tmp.path().join(dir));
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let key = |dir: &Path| native_config_path("claude", tmp.path(), Some(dir)).unwrap();
+        assert_eq!(key(&link), key(&real));
     }
 
     #[test]
