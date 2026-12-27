@@ -5030,7 +5030,7 @@ fn a_structured_fork_runs_the_parents_agent() {
         ("unrecorded", "claude", Some("x"), ok(Some("x"))),
     ] {
         assert_eq!(
-            create::structured_fork_agent_name(&rows, parent, "work", tool, agent_name)
+            create::structured_fork_agent_name(&rows, parent, "work", tool, agent_name, false)
                 .map_err(|_| ()),
             want,
             "{parent} / {tool} / {agent_name:?}"
@@ -5039,14 +5039,14 @@ fn a_structured_fork_runs_the_parents_agent() {
     // Two profiles can share a custom alias with different commands and stores,
     // so only a built-in parent forks into another profile.
     for (parent, tool) in [("tool-only", "claude-acct"), ("named", "claude")] {
-        let refused = create::structured_fork_agent_name(&rows, parent, "home", tool, None);
+        let refused = create::structured_fork_agent_name(&rows, parent, "home", tool, None, false);
         assert!(
             refused.is_err_and(|message| message.contains("profile")),
             "{parent}"
         );
     }
     assert_eq!(
-        create::structured_fork_agent_name(&rows, "builtin", "home", "claude", None),
+        create::structured_fork_agent_name(&rows, "builtin", "home", "claude", None, false),
         Ok(None)
     );
     // The child's own tool can bring another Claude folder.
@@ -5058,10 +5058,12 @@ fn a_structured_fork_runs_the_parents_agent() {
     )
     .unwrap();
     let agent = Some("claude");
-    assert!(
-        create::structured_fork_agent_name(&rows, "builtin", "home", "claude-acct", agent)
-            .is_err_and(|message| message.contains("profile"))
-    );
+    let fork = |sandboxed| {
+        let (parent, tool) = ("builtin", "claude-acct");
+        create::structured_fork_agent_name(&rows, parent, "home", tool, agent, sandboxed)
+    };
+    assert!(fork(false).is_err_and(|message| message.contains("profile")));
+    assert!(fork(true).is_ok(), "the create refuses a sandboxed child");
 }
 
 /// Both fork routes hold a custom parent to its own agent and profile: two

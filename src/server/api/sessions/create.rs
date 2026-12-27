@@ -409,6 +409,7 @@ pub(super) fn structured_fork_agent_name(
     profile: &str,
     tool: &str,
     agent_name: Option<&str>,
+    sandboxed: bool,
 ) -> Result<Option<String>, &'static str> {
     let parents: Vec<_> = rows
         .iter()
@@ -437,7 +438,9 @@ pub(super) fn structured_fork_agent_name(
         return Err(FORK_AGENT_MISMATCH);
     }
     if !parents.iter().all(|row| {
-        row.is_sandboxed()
+        // The caller refuses these with the sandbox reason.
+        sandboxed
+            || row.is_sandboxed()
             || crate::session::fork::structured_fork_profile_compatible(
                 row,
                 crate::session::fork::ForkTarget {
@@ -2136,6 +2139,7 @@ pub(crate) async fn create_session_with(
             let parent_id = parent_id.to_string();
             let profile = validation_profile.to_string();
             let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
+            let sandboxed = body.sandbox;
             match tokio::task::spawn_blocking(move || {
                 structured_fork_agent_name(
                     &rows,
@@ -2143,6 +2147,7 @@ pub(crate) async fn create_session_with(
                     &profile,
                     &tool,
                     agent_name.as_deref(),
+                    sandboxed,
                 )
             })
             .await
