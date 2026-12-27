@@ -76,14 +76,15 @@ export function projectLabeller(paths: string[], projects: ProjectInfo[]) {
   };
 }
 
-/** The Filter menu's Status, Agent and Project picks, plus its sections and chips with the plugin facets. Counts are
- *  over the Sessions of the rows above the footer, as the result line counts, whatever else is on. */
+/** The Filter menu's Status, Agent and Project picks, `saved` at first, plus its sections and chips with the plugin
+ *  facets. Counts are over the Sessions of the rows above the footer, as the result line counts, whatever else is on. */
 export function useMenuFilters(
   groups: SidebarGroup[],
   projects: ProjectInfo[],
   facets: ReturnType<typeof useFacetFilter>,
+  saved: MenuSelection = EMPTY,
 ) {
-  const [selection, setSelection] = useState<MenuSelection>(EMPTY);
+  const [selection, setSelection] = useState(saved);
   const toggle = useCallback(
     (key: MenuKey, value: string) =>
       setSelection((prev) => {
@@ -176,5 +177,25 @@ export function useMenuFilters(
       })),
   );
 
-  return { sections, chips, sessionTest: tests.session, pathTest: tests.path, clear };
+  /** Drops the saved picks of what is gone: an Agent no Session has, a Project without Sessions that isn't registered,
+   *  and a value its plugin doesn't offer. The Trash, loaded only when it was opened, counts as gone. */
+  const dropGone = () => {
+    const rows = groups.flatMap((g) => g.workspaces.map((v) => v.workspace));
+    const live = rows.filter((w) => w.sessions.some((s) => s.trashed_at == null));
+    const agents = new Set(live.flatMap((w) => w.sessions.filter((s) => s.trashed_at == null).map((s) => s.tool)));
+    const paths = new Set(
+      [...live.map((w) => w.projectPath), ...projects.map((p) => p.path)].map(normalizeProjectPathKey),
+    );
+    const pickedNow = (key: MenuKey, value: string) => !saved[key].has(value);
+    setSelection({
+      ...selection,
+      agent: new Set([...selection.agent].filter((a) => agents.has(a) || pickedNow("agent", a))),
+      project: new Set(
+        [...selection.project].filter((p) => paths.has(normalizeProjectPathKey(p)) || pickedNow("project", p)),
+      ),
+    });
+    facets.dropGone();
+  };
+
+  return { selection, sections, chips, sessionTest: tests.session, pathTest: tests.path, clear, dropGone };
 }
