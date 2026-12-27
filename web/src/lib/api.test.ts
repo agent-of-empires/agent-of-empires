@@ -251,12 +251,12 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "codex", "opus-4.7"),
-    { body: { target: "codex", model: "opus-4.7" } },
+    { body: { target: "codex", model: "opus-4.7" }, respond: json(switched) },
   ],
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "claude", null, "manual"),
-    { body: { target: "claude", reason: "manual" } },
+    { body: { target: "claude", reason: "manual" }, respond: json(switched) },
   ],
   [
     "POST /api/sessions/s-1/acp/enable",
@@ -871,6 +871,17 @@ describe("request shapes", () => {
     if (body === undefined) expect(last.init?.body).toBeUndefined();
     else expect(bodyOf(last.init)).toEqual(body);
     if (result !== undefined) expect(out).toEqual(result);
+  });
+});
+
+describe("switchAcpAgent refusals", () => {
+  it.each([
+    ["a plain-text body", new Response("switch_in_progress: busy", { status: 409 }), "switch_in_progress: busy"],
+    ["a JSON message", json({ error: "persist_failed", message: "not restored" }, 500), "not restored"],
+    ["an empty body", empty(502), "request failed (502)"],
+  ])("throws the server's reason from %s", async (_shape, response, message) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    await expect(api.switchAcpAgent("s-1", "codex")).rejects.toThrow(message);
   });
 });
 

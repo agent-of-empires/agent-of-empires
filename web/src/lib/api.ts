@@ -2338,14 +2338,28 @@ export async function switchAcpAgent(
   target: string,
   model?: string | null,
   reason?: string | null,
-): Promise<SwitchAgentResponse | null> {
+): Promise<SwitchAgentResponse> {
   const body: { target: string; model?: string; reason?: string } = { target };
   if (model) body.model = model;
   if (reason) body.reason = reason;
-  return fetchJson<SwitchAgentResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`,
-    jsonInit("POST", body),
-  );
+  return postOrThrow<SwitchAgentResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`, body);
+}
+
+/** POST that throws with the server's reason instead of collapsing to null. */
+async function postOrThrow<T>(url: string, payload: unknown): Promise<T> {
+  const res = await fetch(url, jsonInit("POST", payload));
+  const body = await res.text();
+  if (!res.ok) {
+    // Structured refusals carry `message`; the launch failures are plain text.
+    let message: string | undefined;
+    try {
+      message = stringField(JSON.parse(body) as Payload, "message");
+    } catch {
+      message = undefined;
+    }
+    throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
+  }
+  return JSON.parse(body) as T;
 }
 
 export interface SwitchProviderResponse {
@@ -2363,22 +2377,9 @@ export interface SwitchProviderResponse {
  *  leaves the session changed, so the caller must not read a failure as a
  *  no-op. */
 export async function switchAcpProvider(sessionId: string, provider: string): Promise<SwitchProviderResponse> {
-  const res = await fetch(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-provider`,
-    jsonInit("POST", { provider }),
-  );
-  const body = await res.text();
-  if (!res.ok) {
-    // Structured refusals carry `message`; the respawn failures are plain text.
-    let message: string | undefined;
-    try {
-      message = stringField(JSON.parse(body) as Payload, "message");
-    } catch {
-      message = undefined;
-    }
-    throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
-  }
-  return JSON.parse(body) as SwitchProviderResponse;
+  return postOrThrow<SwitchProviderResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-provider`, {
+    provider,
+  });
 }
 
 /** Response from the view-switch endpoints. `view` is the session's view

@@ -104,10 +104,6 @@ export function SwitchAgentModal({
     setError(null);
     try {
       const result = await switchAcpAgent(sessionId, selected, null, rateLimited ? "rate_limited" : "manual");
-      if (!result) {
-        setError("Switch failed: server returned no response.");
-        return;
-      }
       const controller = new AbortController();
       abortRef.current = controller;
       const primer = await fetchContextPrimer(sessionId, result.before_seq, controller.signal);
@@ -124,7 +120,7 @@ export function SwitchAgentModal({
       onPrefill(prefill);
       onClose();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Switch failed.");
+      setError(e instanceof Error ? `Switch failed: ${e.message}` : "Switch failed.");
     } finally {
       setSubmitting(false);
     }
