@@ -273,16 +273,9 @@ pub(super) async fn daemon_startup_recovery_mark(
         });
     }
 
-    // A start that a signal ends must leave the candidates to the next Daemon.
-    if candidates.is_empty() || state.shutdown.is_cancelled() {
+    if candidates.is_empty() {
         return None;
     }
-
-    // Record the attempt *before* any worker runs `tmux new-session`, so a
-    // mid-pass crash fails toward "already attempted" for the next pass.
-    crate::session::recovery::mark_recovery_attempted(
-        &candidates.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
-    );
 
     for inst in &candidates {
         crate::session::recovery::mark_recently_restarted(&state.recently_restarted, &inst.id);
@@ -315,6 +308,9 @@ pub(super) async fn daemon_startup_recovery_cascade(
     // Captured up front for the completion sweep below; the worker loop
     // consumes `candidates`.
     let all_ids: Vec<String> = candidates.iter().map(|i| i.id.clone()).collect();
+    // Before any worker runs `tmux new-session`, so a mid-pass crash fails toward "already
+    // attempted". Not earlier, or a start that a signal ends would use up the attempt.
+    crate::session::recovery::mark_recovery_attempted(&all_ids);
     let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
     for inst in candidates {
@@ -848,7 +844,7 @@ mod tests {
             "precondition: the fixture must be a recovery candidate",
         );
 
-        // Pass 1: no orphan, id_a unattempted -> included (and now marked).
+        // Pass 1: no orphan, id_a unattempted -> included, and still unattempted until it launches.
         {
             let state = test_support::build_test_app_state(vec![inst_a.clone()]);
             let picked =
@@ -860,7 +856,10 @@ mod tests {
             );
         }
 
+        assert!(!crate::session::recovery::recovery_attempted_this_boot().contains(&id_a));
+
         // Ledger case.
+        crate::session::recovery::mark_recovery_attempted(std::slice::from_ref(&id_a));
         let ledger_active =
             crate::session::recovery::recovery_attempted_this_boot().contains(&id_a);
         if ledger_active {
