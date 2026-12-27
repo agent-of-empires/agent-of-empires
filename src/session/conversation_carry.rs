@@ -33,6 +33,10 @@ const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// an account has ever run the agent in.
 const PROJECT_DIR_SCAN_MAX: usize = 4096;
 
+const NOT_SWITCHED: &str = "Could not copy your conversation to the new account, so the account \
+     was not switched. Your conversation is saved on the current account. Check the log for the \
+     reason, then switch again.";
+
 /// A planned copy of one session's transcript from the outgoing account's
 /// agent config root into the incoming account's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +46,8 @@ pub struct ConversationCarry {
     session_ids: Vec<String>,
     /// A failed copy refuses the launch instead of starting a fresh conversation.
     required: bool,
-    /// Planned with one shared root and no known binding: at most a reserved id to move, so it
-    /// never refuses, even once the outgoing pane's report makes it known.
+    /// Planned with one shared root and no known binding: at most a reserved id to move, so
+    /// unless `required` it never refuses, even once the outgoing pane's report makes it known.
     reserved_only: bool,
 }
 
@@ -598,7 +602,7 @@ impl ConversationCarry {
     }
 
     pub fn run_for(&self, instance: &mut Instance) -> Result<bool> {
-        // With one shared root the destination only places a reserved id, so never refuses.
+        // With one shared root the destination only places a reserved id, so it is best effort.
         let destination = match instance.attested_carry_destination() {
             Err(error) if !self.reserved_only => return Err(error),
             attested => attested.ok(),
@@ -606,7 +610,7 @@ impl ConversationCarry {
         let fork_parent = instance.unwritten_fork_parent(); // drops a spent parent
         let unwritten_fork = fork_parent.is_some();
         let incoming = destination.as_ref().and_then(|d| d.stores.first());
-        let (owned, moved) = self.move_reserved(instance, incoming.unwrap_or(&self.target_root));
+        let (owned, moved) = self.move_reserved(instance, incoming.unwrap_or(&self.target_root))?;
         let Some(destination) = destination.filter(|_| !self.reserved_only) else {
             return Ok(moved);
         };
@@ -660,10 +664,14 @@ impl ConversationCarry {
     }
 
     /// Points a reserved id that its recorded store would keep at the incoming account's, after
-    /// a best-effort copy from there. A pending fork's child stays, so its launch still checks
-    /// that store. Returns the id if a store other than the configured source owns it, and
-    /// whether it moved.
-    fn move_reserved(&self, instance: &mut Instance, target: &Path) -> (Option<String>, bool) {
+    /// a copy from there; a `required` carry refuses a failed one and moves nothing. A pending
+    /// fork's child stays, so its launch still checks that store. Returns the id if a store
+    /// other than the configured source owns it, and whether it moved.
+    fn move_reserved(
+        &self,
+        instance: &mut Instance,
+        target: &Path,
+    ) -> Result<(Option<String>, bool)> {
         let decides = instance
             .agent_session_binding
             .as_ref()
@@ -680,19 +688,25 @@ impl ConversationCarry {
                 let owned =
                     (real(&execution.stores[0]) != real(&self.source_root)).then(|| sid.clone());
                 if real(&execution.stores[0]) == real(target) {
-                    return (owned, false);
+                    return Ok((owned, false));
                 }
                 let mut recorded = self.clone();
                 recorded.target_root = target.to_path_buf();
                 recorded.source_root.clone_from(&execution.stores[0]);
                 recorded.session_ids = vec![sid.clone()];
-                recorded.required = false;
-                recorded.run();
+                if self.required {
+                    anyhow::ensure!(
+                        recorded.execute().context(NOT_SWITCHED)?.contains(sid),
+                        NOT_SWITCHED
+                    );
+                } else {
+                    recorded.run();
+                }
                 execution.stores = vec![target.to_path_buf()];
                 execution.exported_default_store = None;
-                (owned, true)
+                Ok((owned, true))
             }
-            _ => (None, false),
+            _ => Ok((None, false)),
         }
     }
 
