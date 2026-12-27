@@ -486,7 +486,8 @@ sandbox and outlive the Daemon. `index` is 0 to 31, 0 by default; shell 0 is the
   400. If that shell already ended it answers 204 and leaves a newer shell N alone.
 - `GET /api/home-terminal/live-ws?index=N&pane=…` streams that shell and takes its input, as a paired terminal's
   socket does. `pane` is the URL-encoded JSON of `input_pane`. It starts none and shows no newer shell N: once
-  that shell ended it closes with 4001.
+  that shell ended it closes with 4001. It refuses the upgrade with 503 if tmux does not answer, and closes with
+  1013 `tmux_not_ready` if tmux is not ready after it. Both may be tried again, 4001 not.
 
 Any signed-in caller may use them, without re-entering the passphrase, as with paired terminals. Plugin and
 session credentials can't. A read-only server answers 403 `read_only` and CityHall mode 403 `cityhall_mode`, an
