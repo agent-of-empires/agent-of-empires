@@ -293,6 +293,8 @@ pub struct McpSurfaceView {
     pub kept_on_removal: Vec<ResolvedMcpServer>,
     pub disabled: Vec<ResolvedMcpServer>,
     pub conflicts: Vec<super::mcp_state::McpConflict>,
+    /// The native config file the drift below is about.
+    pub native_store: String,
     /// Drift detection paused on a malformed native entry; `kept_on_removal` and `conflicts` are empty.
     pub drift_paused: bool,
 }
@@ -319,13 +321,9 @@ pub fn resolve_surface_with(
     let session_env = session_env_for_discovery(profile);
     let effective = resolve_effective(agent, profile, cwd, cwd, &session_env, None, toggles);
     let disabled = resolve_disabled(profile, toggles);
-    let reconcile = load_native_mcp_servers_checked_from_home(
-        agent,
-        profile,
-        &session_env,
-        None,
-        None,
-    )
+    let read = load_native_mcp_servers_checked_from_home(agent, profile, &session_env, None, None);
+    let native_store = read.as_ref().map(|r| r.store.clone()).unwrap_or_default();
+    let reconcile = read
     .and_then(|read| super::mcp_state::reconcile_agent(agent, &read))
     .unwrap_or_else(|e| {
         warn!(target: "acp.mcp", agent = %agent, error = %e, "failed to reconcile MCP drift store");
@@ -347,6 +345,7 @@ pub fn resolve_surface_with(
         kept_on_removal,
         disabled,
         conflicts: reconcile.conflicts,
+        native_store,
         drift_paused: reconcile.paused,
     }
 }
@@ -606,6 +605,8 @@ pub struct NativeRead {
     pub servers: Vec<ProjectMcpServer>,
     pub disabled_names: BTreeSet<String>,
     pub skipped: Vec<String>,
+    /// The config file read, which keys drift state. Empty for an unknown agent.
+    pub store: String,
 }
 
 impl NativeRead {
@@ -628,10 +629,15 @@ fn read_native(
     config_dir: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<NativeRead> {
-    match native_config_for(agent_key) {
-        None => Ok(NativeRead::default()),
-        Some(NativeMcpConfig::StandardJson(rel)) => read_json::<ClaudeConfigFile, _>(
-            &config_dir.unwrap_or(home).join(rel),
+    let (Some(config), Some(path)) = (
+        native_config_for(agent_key),
+        native_config_path(agent_key, home, config_dir),
+    ) else {
+        return Ok(NativeRead::default());
+    };
+    let mut read = match config {
+        NativeMcpConfig::StandardJson(_) => read_json::<ClaudeConfigFile, _>(
+            &path,
             |f| {
                 let disabled = cwd
                     .and_then(Path::to_str)
@@ -643,16 +649,31 @@ fn read_native(
             },
             convert_standard,
         ),
-        Some(NativeMcpConfig::GeminiJson(rel)) => read_json::<GeminiConfigFile, _>(
-            &home.join(rel),
+        NativeMcpConfig::GeminiJson(_) => read_json::<GeminiConfigFile, _>(
+            &path,
             |f| (f.mcp_servers, BTreeSet::new()),
             convert_gemini,
         ),
-        Some(NativeMcpConfig::CodexToml(rel)) => read_codex_toml(&match config_dir {
+        NativeMcpConfig::CodexToml(_) => read_codex_toml(&path),
+    }?;
+    read.store = path.to_string_lossy().into_owned();
+    Ok(read)
+}
+
+/// The native config file an agent reads, if AoE knows one.
+pub(crate) fn native_config_path(
+    agent_key: &str,
+    home: &Path,
+    config_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    Some(match native_config_for(agent_key)? {
+        NativeMcpConfig::StandardJson(rel) => config_dir.unwrap_or(home).join(rel),
+        NativeMcpConfig::GeminiJson(rel) => home.join(rel),
+        NativeMcpConfig::CodexToml(rel) => match config_dir {
             Some(dir) => dir.join("config.toml"),
             None => home.join(rel),
-        }),
-    }
+        },
+    })
 }
 
 /// Enabled native servers under an injected `home`.
@@ -1124,8 +1145,9 @@ mod tests {
             "kept-on-removal:claude"
         );
 
-        assert!(super::super::mcp_state::keep_removed("claude", "kept").unwrap());
-        super::super::mcp_state::forget_native("claude", "dropped").unwrap();
+        let store = &view.native_store;
+        assert!(super::super::mcp_state::keep_removed("claude", store, "kept").unwrap());
+        super::super::mcp_state::forget_native("claude", store, "dropped").unwrap();
         let view = resolve_surface("claude", None, &cwd, None);
         assert!(view.kept_on_removal.is_empty());
         assert_eq!(resolved_names(&view.effective), vec!["fs", "kept"]);
@@ -1160,6 +1182,33 @@ mod tests {
             names(&load_native_mcp_servers("claude", home.path()).unwrap()),
             vec!["from-home"]
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn drift_is_kept_per_native_store() {
+        use super::super::mcp_state::{forget_native, reconcile_agent};
+        let (home, _env) = set_tmp_home();
+        let [a, b] = ["a", "b"].map(|dir| home.path().join(dir));
+        let reconcile = |dir: &Path, servers: &str| {
+            write(
+                dir,
+                ".claude.json",
+                &format!(r#"{{"mcpServers":{{{servers}}}}}"#),
+            );
+            let read = read_native("claude", home.path(), Some(dir), None).unwrap();
+            (reconcile_agent("claude", &read).unwrap(), read.store)
+        };
+        reconcile(&a, r#""fs":{"command":"a"}"#);
+        let (other, _) = reconcile(&b, r#""fs":{"command":"b"}"#);
+        assert!(other.conflicts.is_empty() && other.removed.is_empty());
+
+        let (gone_a, store_a) = reconcile(&a, "");
+        reconcile(&b, "");
+        assert_eq!(gone_a.removed.len(), 1);
+        forget_native("claude", &store_a, "fs").unwrap();
+        assert!(reconcile(&a, "").0.removed.is_empty());
+        assert_eq!(reconcile(&b, "").0.removed.len(), 1);
     }
 
     #[test]

@@ -109,7 +109,7 @@ Resolve conflicts and kept servers in the dashboard's **MCP servers** settings t
 - **Kept after removal.** A server that disappears from a native config is kept in view with a warning, so you can **keep** it (promoting it into the global `mcp.json`) or **drop** it.
 - **Bundle-provided.** A [CityHall config bundle](web-dashboard.md#the-cityhall-config-bundle) can add global HTTP servers; entries it owns are marked in `mcp.json` and replaced or removed on each apply, and cannot be edited, deleted, or overwritten by keeping or resolving a same-named server, through the API, CLI or dashboard.
 
-That last-seen state lives in an owner-only `mcp_state.json` in the app directory. It stores secret values so a kept server still works, and redacts them everywhere they are displayed, so treat it as carefully as `mcp.json` itself: both can launch processes on your behalf.
+That last-seen state lives in an owner-only `mcp_state.json` in the app directory, kept per native config file, so profiles that use different files do not report each other's servers. It stores secret values so a kept server still works, and redacts them everywhere they are displayed, so treat it as carefully as `mcp.json` itself: both can launch processes on your behalf.
 
 Live connection status is not part of this surface. Logins are: see [Logging in to servers](#logging-in-to-servers).
 

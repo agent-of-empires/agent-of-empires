@@ -106,6 +106,7 @@ pub async fn get_mcp_servers(
                 }))
                 .collect::<Vec<_>>(),
             "driftPaused": view.drift_paused,
+            "nativeStore": view.native_store,
         })))
     })
     .await;
@@ -134,6 +135,8 @@ pub async fn get_mcp_servers(
 #[derive(Debug, Deserialize)]
 pub struct ResolveConflictBody {
     agent: String,
+    /// The `nativeStore` the surface showed.
+    store: String,
     /// "aoe" keeps AoE's last-seen definition (promoted to global mcp.json);
     /// "native" accepts the native config's current definition.
     winner: String,
@@ -188,6 +191,9 @@ pub async fn resolve_mcp_conflict(
                 None,
                 None,
             )?;
+            if read.store != body.store {
+                return Ok(mcp_state::ResolveStatus::Stale);
+            }
             let reconcile = mcp_state::reconcile_agent(&body.agent, &read)?;
             let Some(conflict) = reconcile
                 .conflicts
@@ -216,8 +222,10 @@ pub async fn resolve_mcp_conflict(
 }
 
 #[derive(Debug, Deserialize)]
-pub struct AgentBody {
+pub struct KeptServerBody {
     agent: String,
+    /// The `nativeStore` the surface showed. Only a lookup key, never opened.
+    store: String,
 }
 
 /// `POST /api/mcp/servers/{name}/keep`: keep a removed server, promoting it
@@ -225,7 +233,7 @@ pub struct AgentBody {
 pub async fn keep_mcp_server(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-    body: Result<Json<AgentBody>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<KeptServerBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
         return super::read_only_response();
@@ -238,8 +246,10 @@ pub async fn keep_mcp_server(
         return bad_body();
     };
     let (agent, server) = (body.agent.clone(), name.clone());
-    let result =
-        tokio::task::spawn_blocking(move || mcp_state::keep_removed(&body.agent, &name)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        mcp_state::keep_removed(&body.agent, &body.store, &name)
+    })
+    .await;
     match result {
         Ok(Ok(true)) => {
             tracing::info!(target: "http.api", name = %server, %agent, "mcp server kept");
@@ -260,7 +270,7 @@ pub async fn keep_mcp_server(
 pub async fn drop_mcp_server(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-    body: Result<Json<AgentBody>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<KeptServerBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
         return super::read_only_response();
@@ -273,8 +283,10 @@ pub async fn drop_mcp_server(
         return bad_body();
     };
     let (agent, server) = (body.agent.clone(), name.clone());
-    let result =
-        tokio::task::spawn_blocking(move || mcp_state::forget_native(&body.agent, &name)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        mcp_state::forget_native(&body.agent, &body.store, &name)
+    })
+    .await;
     match result {
         Ok(Ok(())) => {
             tracing::info!(target: "http.api", name = %server, %agent, "mcp server dropped");

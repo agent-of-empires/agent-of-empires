@@ -1,9 +1,9 @@
 //! Drift store for the unified MCP surface (#1996).
 //!
 //! AoE keeps no live daemon state for MCP servers, so "what AoE last knew about
-//! a server" must be persisted. `<app_dir>/mcp_state.json` records, per agent,
-//! the last-seen definition of every server read from that agent's native
-//! config. On each surface open, the current native config is reconciled against
+//! a server" must be persisted. `<app_dir>/mcp_state.json` records, per agent
+//! and native config file, the last-seen definition of every server read from
+//! it. On each surface open, the current native config is reconciled against
 //! this snapshot to detect drift:
 //!
 //! - a server whose definition CHANGED since the snapshot is a conflict the user
@@ -34,14 +34,20 @@ use serde::{Deserialize, Serialize};
 use super::mcp_model::NativeRead;
 use super::project_mcp::ProjectMcpServer;
 
-/// On-disk shape of `<app_dir>/mcp_state.json`. A missing file is an empty
-/// state. New optional file (no existing data shape changes), so no migration:
-/// absence is the default and older binaries simply never read it.
+type Snapshot = BTreeMap<String, ProjectMcpServer>;
+
+/// On-disk shape of `<app_dir>/mcp_state.json`. A missing file is an empty state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct McpState {
-    /// Per-agent last-seen native snapshot: agent key -> (server name -> def).
+    /// Last-seen native snapshot: agent key -> native config file -> server name.
     #[serde(default)]
-    native_snapshots: BTreeMap<String, BTreeMap<String, ProjectMcpServer>>,
+    store_snapshots: BTreeMap<String, BTreeMap<String, Snapshot>>,
+}
+
+impl McpState {
+    fn snapshot_mut(&mut self, agent: &str, store: &str) -> Option<&mut Snapshot> {
+        self.store_snapshots.get_mut(agent)?.get_mut(store)
+    }
 }
 
 /// A server whose agent-native definition diverged from AoE's last-seen
@@ -51,6 +57,8 @@ struct McpState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpConflict {
     pub agent: String,
+    /// The native config file both sides belong to.
+    pub store: String,
     /// AoE's last-seen definition (the snapshot side).
     pub previous: ProjectMcpServer,
     /// What the native config holds right now (the native side).
@@ -109,13 +117,13 @@ pub struct McpReconcile {
     pub paused: bool,
 }
 
-/// Path to the drift store, shared across all profiles (a server's drift is a
-/// property of the host config, not of a session profile).
+/// Path to the drift store. Profiles that read the same native file share its
+/// snapshot.
 fn mcp_state_path() -> Result<PathBuf> {
     Ok(crate::session::get_app_dir()?.join("mcp_state.json"))
 }
 
-/// Reconcile one agent's CURRENT native read against the stored snapshot,
+/// Reconcile one agent's CURRENT native read against that file's snapshot,
 /// updating the snapshot and returning the drift the surface must show.
 ///
 /// Write policy: NEW servers are adopted into the snapshot immediately (so the
@@ -150,7 +158,12 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
         .collect();
 
     with_locked_state(|state| {
-        let snapshot = state.native_snapshots.entry(agent.to_string()).or_default();
+        let snapshot = state
+            .store_snapshots
+            .entry(agent.to_string())
+            .or_default()
+            .entry(read.store.clone())
+            .or_default();
 
         let mut conflicts = Vec::new();
         for (name, cur) in &current {
@@ -158,6 +171,7 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
                 if prev != cur {
                     conflicts.push(McpConflict {
                         agent: agent.to_string(),
+                        store: read.store.clone(),
                         previous: prev.clone(),
                         current: cur.clone(),
                     });
@@ -194,11 +208,10 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
 /// no such kept entry exists (already kept or dropped by another surface).
 /// Reads the definition, promotes, then forgets, so a failed global write
 /// leaves the entry intact and still keepable.
-pub fn keep_removed(agent: &str, name: &str) -> Result<bool> {
+pub fn keep_removed(agent: &str, store: &str, name: &str) -> Result<bool> {
     let def = with_locked_state(|state| {
         state
-            .native_snapshots
-            .get(agent)
+            .snapshot_mut(agent, store)
             .and_then(|m| m.get(name))
             .cloned()
     })?;
@@ -206,19 +219,24 @@ pub fn keep_removed(agent: &str, name: &str) -> Result<bool> {
         return Ok(false);
     };
     super::mcp_overrides::upsert_global_server(&def)?;
-    forget_native(agent, name)?;
+    forget_native(agent, store, name)?;
     Ok(true)
 }
 
-/// Drop a server from an agent's snapshot. Finalizes a keep-on-removal "drop"
+/// Drop a server from a store's snapshot. Finalizes a keep-on-removal "drop"
 /// decision (or the second half of [`keep_removed`]). The server stops being
 /// reported as kept-on-removal on the next open. A no-op if already gone.
-pub fn forget_native(agent: &str, name: &str) -> Result<()> {
+pub fn forget_native(agent: &str, store: &str, name: &str) -> Result<()> {
     with_locked_state(|state| {
-        if let Some(snapshot) = state.native_snapshots.get_mut(agent) {
-            snapshot.remove(name);
-            if snapshot.is_empty() {
-                state.native_snapshots.remove(agent);
+        if let Some(stores) = state.store_snapshots.get_mut(agent) {
+            if let Some(snapshot) = stores.get_mut(store) {
+                snapshot.remove(name);
+                if snapshot.is_empty() {
+                    stores.remove(store);
+                }
+            }
+            if stores.is_empty() {
+                state.store_snapshots.remove(agent);
             }
         }
     })
@@ -257,7 +275,7 @@ pub fn resolve_conflict(
     // Recheck and rebaseline under the sidecar lock. None is stale; Some(None)
     // means a native win, while Some(Some(def)) promotes the previous AoE value.
     let decision = with_locked_state(|state| {
-        let snapshot = state.native_snapshots.get_mut(&conflict.agent)?;
+        let snapshot = state.snapshot_mut(&conflict.agent, &conflict.store)?;
         let previous = snapshot
             .get(&name)
             .filter(|previous| *previous == &conflict.previous)?;
@@ -273,12 +291,7 @@ pub fn resolve_conflict(
             if let Some(def) = promote {
                 if let Err(e) = super::mcp_overrides::upsert_global_server(&def) {
                     // Keep the conflict open when the global write is refused.
-                    rollback_provisional(
-                        &conflict.agent,
-                        &name,
-                        &conflict.current,
-                        &conflict.previous,
-                    )?;
+                    rollback_provisional(conflict)?;
                     return Err(e.into());
                 }
             }
@@ -289,20 +302,14 @@ pub fn resolve_conflict(
 
 /// Restore `previous` only while this attempt's `current` still owns the entry;
 /// a newer baseline from a competing resolver is left alone.
-fn rollback_provisional(
-    agent: &str,
-    name: &str,
-    current: &ProjectMcpServer,
-    previous: &ProjectMcpServer,
-) -> Result<()> {
+fn rollback_provisional(conflict: &McpConflict) -> Result<()> {
     with_locked_state(|state| {
         if let Some(entry) = state
-            .native_snapshots
-            .get_mut(agent)
-            .and_then(|snapshot| snapshot.get_mut(name))
-            .filter(|entry| *entry == current)
+            .snapshot_mut(&conflict.agent, &conflict.store)
+            .and_then(|snapshot| snapshot.get_mut(&conflict.current.name))
+            .filter(|entry| **entry == conflict.current)
         {
-            *entry = previous.clone();
+            *entry = conflict.previous.clone();
         }
     })
 }
@@ -334,6 +341,7 @@ mod tests {
             servers: parse_standard_mcp_servers(json).unwrap(),
             disabled_names: Default::default(),
             skipped: Vec::new(),
+            store: "store".to_string(),
         }
     }
 
@@ -414,7 +422,7 @@ mod tests {
         assert_eq!(r.conflicts[0].fingerprint(), fp);
 
         reconcile_agent("claude", &read(r#"{ "mcpServers": {} }"#)).unwrap();
-        let err = keep_removed("claude", "fs").unwrap_err();
+        let err = keep_removed("claude", "store", "fs").unwrap_err();
         assert!(matches!(
             err.downcast_ref::<crate::session::mcp::mcp_overrides::McpWriteError>(),
             Some(crate::session::mcp::mcp_overrides::McpWriteError::ReadOnly(
