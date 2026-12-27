@@ -865,6 +865,7 @@ function AppContent({
   // which this browser then keeps; dock sizes are per browser (Dock/BottomDock).
   // Null until the active Session's row loads, so Diff is never seeded from a guess.
   const activeRow = sessions.find((s) => s.id === activeSessionId);
+  const missingCreating = !activeRow && !!activeSessionId && !!activeCreating;
   const activeOutsideRepository = activeRow ? Boolean(activeRow.outside_repository) : null;
   const pluginPanes = usePluginPanes(activeSessionId);
   const pluginPaneById = useMemo(() => {
@@ -964,9 +965,11 @@ function AppContent({
     [pluginPaneById, pluginIdentityById, sessionById, shellModeFor],
   );
 
+  // An unlisted create owns the main pane until its row arrives. Do not mount
+  // a saved or auto-opened dock over it, and do not change the stored layout.
   const renderGroups = useCallback(
-    (dock: DockLocation): DockGroupView[] => renderedGroups(paneLayout, dock, tabAvailable),
-    [paneLayout, tabAvailable],
+    (dock: DockLocation): DockGroupView[] => (missingCreating ? [] : renderedGroups(paneLayout, dock, tabAvailable)),
+    [missingCreating, paneLayout, tabAvailable],
   );
 
   const availableRightGroups = useMemo(() => renderGroups("right"), [renderGroups]);
@@ -1115,7 +1118,6 @@ function AppContent({
     return workspaces.find((w) => w.sessions.some((s) => s.id === activeSessionId));
   }, [workspaces, activeSessionId]);
   const activeSession = activeWorkspace?.sessions.find((s) => s.id === activeSessionId);
-  const missingCreating = !activeSession && !!activeSessionId && !!activeCreating;
   // Read when a create that outlived the wizard finishes.
   const activeSessionIdRef = useLatestRef(activeSessionId);
   const readSessions = useLatestReader(sessions);
@@ -1173,15 +1175,18 @@ function AppContent({
   // The panes beside the agent: the right dock's review panes in its tab order, then plugin panes. The mobile
   // picker lists the same ones, so its views can't drift from desktop's capability and session gating.
   const dockPaneIds = useMemo(
-    () => [
-      // CityHall client mode hides the code-inspection panes (diff, files), the terminal and plugin panes, so
-      // only the composer and structured view remain. See #7.
-      ...(caps.canUseDiff ? ["diff", "files"] : []),
-      // Only structured-view (ACP) sessions launch sub-agents.
-      ...(view === "structured" ? ["agents"] : []),
-      ...(caps.cityhall ? [] : pluginPanes.map((p) => p.id)),
-    ],
-    [caps.canUseDiff, caps.cityhall, view, pluginPanes],
+    () =>
+      missingCreating
+        ? []
+        : [
+            // CityHall client mode hides the code-inspection panes (diff, files), the terminal and plugin panes, so
+            // only the composer and structured view remain. See #7.
+            ...(caps.canUseDiff ? ["diff", "files"] : []),
+            // Only structured-view (ACP) sessions launch sub-agents.
+            ...(view === "structured" ? ["agents"] : []),
+            ...(caps.cityhall ? [] : pluginPanes.map((p) => p.id)),
+          ],
+    [missingCreating, caps.canUseDiff, caps.cityhall, view, pluginPanes],
   );
   // On desktop the header toggles the terminal and the review panel; the panel's menu opens each of its panes,
   // so plugin panes add a menu entry rather than header width.
@@ -1200,7 +1205,8 @@ function AppContent({
 
   // Fetch the diff when the panel is actually showing: on desktop when the
   // split is expanded, on mobile when the diff view is the active pane.
-  const diffPanelActive = isMdUp ? dockOf(paneLayout, "diff") !== null : rightPanelView === "diff";
+  const diffPanelActive =
+    !missingCreating && (isMdUp ? dockOf(paneLayout, "diff") !== null : rightPanelView === "diff");
   // The comparison picked for each Session in this browser.
   const [pickedDiffScopes, setPickedDiffScopes] = useState<Record<string, DiffScope>>({});
   const requestedDiffScope: DiffScope = activeSessionId
@@ -1222,7 +1228,7 @@ function AppContent({
     revision,
     refresh: refreshDiffFiles,
     scope: diffScope,
-  } = useDiffFiles(activeSessionId, diffPanelActive, requestedDiffScope);
+  } = useDiffFiles(missingCreating ? null : activeSessionId, diffPanelActive, requestedDiffScope);
   const openFileRevision = useMemo(
     () => selectedFileRevision(revision, selectedFile, diffFiles, perRepoBases[0]?.repo_name),
     [revision, selectedFile, diffFiles, perRepoBases],
@@ -2128,6 +2134,7 @@ function AppContent({
   // shortcut). Collapse hides the dock without removing its tabs so expanding
   // restores the active session's previous pane set.
   const toggleRightDock = useCallback(() => {
+    if (missingCreating) return;
     if (!isMdUp) {
       setPickerOpen((o) => !o);
       return;
@@ -2139,7 +2146,15 @@ function AppContent({
     } else {
       setDockCollapsed("right", true);
     }
-  }, [isMdUp, rightDockCollapsed, setDockCollapsed, availableRightGroups.length, openTab, dockPaneIds]);
+  }, [
+    missingCreating,
+    isMdUp,
+    rightDockCollapsed,
+    setDockCollapsed,
+    availableRightGroups.length,
+    openTab,
+    dockPaneIds,
+  ]);
 
   const handlePickView = useCallback(
     (view: RightPanelView) => {
