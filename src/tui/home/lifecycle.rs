@@ -48,7 +48,7 @@ impl HomeView {
             DefaultTerminalMode::Container => TerminalMode::Container,
         };
         let strict_hotkeys = resolved.session.strict_hotkeys;
-        let sandbox_by_default = resolved.sandbox.enabled_by_default;
+        let sandbox_by_default = resolved.sandbox.on_by_default();
         let confirm_before_quit = resolved.session.confirm_before_quit;
         let host_tab_title = resolved.session.host_tab_title;
         let idle_decay_window =
@@ -278,6 +278,7 @@ impl HomeView {
             search_match_index: 0,
             available_tools,
             plugin_ui: crate::tui::plugin_ui_poller::PluginUiState::default(),
+            command_palette_target_session: None,
             suggestion_provider_names: HashMap::new(),
             show_diagnostics: resolved.session.show_diagnostics_pane,
             show_shortcut_bar: resolved.session.show_shortcut_bar,

@@ -701,6 +701,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           transport={live.state.transport}
           armAgentClipboard={armAgentClipboard}
           connected={live.state.connected}
+          isOwner={live.state.isOwner}
           active={active}
           reading={live.state.reading}
           sendResize={live.sendResize}

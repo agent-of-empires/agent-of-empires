@@ -286,8 +286,11 @@ node "$STEWARD/queue-follow-up.cjs" previous-digest.md --notify "$MAINTAINER_IDS
 
 Handoff notifications stay pinned to the configured issue, regardless of report
 destination. A closed handoff issue disables notifications, not the report.
-If snapshot or receipt collection fails, stop and leave the existing report
-unchanged. The helper posts any handoff batch directly after revalidation.
+If snapshot or receipt collection fails, the helper marks the section as
+unavailable, keeps its last rows with their date and sends no handoff; publish
+the report as usual. The date comes from the report heading, so keep its form.
+The helper posts any handoff batch directly after revalidation; if that fails,
+the section says so above the current rows.
 Do not post, edit or repeat a handoff comment by hand. Assemble the report with
 `cat digest-header.md queue-follow-up.md digest-rest.md > digest.md`. Edit the
 existing report in place, or post it once when `COMMENT_ID` is empty.

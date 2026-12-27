@@ -13,7 +13,7 @@ import { OPEN_HEADER_MENU_EVENT, OverflowMenu, type OverflowItem } from "./Overf
 import { PluginHeaderStartSegments } from "./plugin/PluginSlots";
 import { SandboxPullChip } from "./SandboxPullChip";
 import { TopBarPluginStrip } from "./plugin/TopBarPluginStrip";
-import { PanelControl, TerminalToggle, type PanelControlProps } from "./PanelControl";
+import { PanelControl, TerminalToggle, type PanelControlProps, type TerminalToggleProps } from "./PanelControl";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useSidebarCountsShown } from "../lib/sidebarCounts";
 import { StrokeIcon } from "./icons";
@@ -34,7 +34,7 @@ interface Props {
   onToggleSidebar: () => void;
   onOpenPalette: () => void;
   /** The terminal toggle: the open Session's, or the page panel's. Omitted where none can open. */
-  terminal?: { open: boolean; onToggle: () => void };
+  terminal?: TerminalToggleProps;
   /** The open Session's actions for the overflow menu (a phone's only way to them); omitted on desktop. */
   sessionItems?: OverflowItem[];
   /** Opens the Session's actions, as a long press on its row does; a phone's title calls it when tapped. */
@@ -383,6 +383,7 @@ export function TopBar({
       {/* Right zone: widens to the right-panel column when it's visible, so its controls sit over the panel. Like
          the left zone it gives up that width, never its controls, when a wide panel leaves the center short. */}
       <div
+        data-topbar-controls=""
         className={`flex items-center justify-end gap-1.5 px-3 ${
           rightColumnVisible ? "md:w-[var(--aoe-right-panel-width)]" : ""
         }`}

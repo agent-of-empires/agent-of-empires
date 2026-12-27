@@ -274,9 +274,12 @@ function readRepository(response) {
   return response.data.repository;
 }
 
+function previousSection(body) {
+  return body.split(/^### /m).find(s => /^(Queue follow-up|Ready to merge)\n/.test(s)) ?? '';
+}
+
 function previousRows(body) {
-  const section = body.split(/^### /m).find(s => /^(Queue follow-up|Ready to merge)\n/.test(s));
-  return new Map(Array.from((section ?? '').matchAll(/^\| #(\d+) \|(.+)$/gm),
+  return new Map(Array.from(previousSection(body).matchAll(/^\| #(\d+) \|(.+)$/gm),
     ([, n, row]) => [Number(n), /<!-- queue-history -->|last exit:|In queue \(|Queue entry not confirmed/.test(row)]));
 }
 
@@ -406,8 +409,20 @@ function buildReport({ base, pulls, tracked }, result) {
   const table = rows.length
     ? ['| PR | Current head | Assignees | Accepted handoff | Status and next action |', '| --- | --- | --- | --- | --- |', ...rows].join('\n')
     : 'None.';
-  const note = result?.denied ? 'Handoff write denied. Unsent requests remain pending.\n\n' : '';
+  const note = result?.denied ? 'Handoff write denied. Unsent requests remain pending.\n\n'
+    : result?.unconfirmed ? 'Handoff not confirmed. The next sweep checks if it was sent.\n\n' : '';
   return `${heading}\n\n${note}${table}\n\n`;
+}
+
+/** The next sweep reads its tracked rows from the report, so an unavailable queue keeps the last ones. */
+function unavailable(previous) {
+  const section = previousSection(previous);
+  const rows = section.match(/^\|.*$/gm);
+  // While reads keep failing, the report's own date is not the one of its rows.
+  const [, date = 'an unknown date'] = (/^Unavailable/m.test(section) ? section : previous)
+    .match(/(?:^## PR steward report, |, read on )(\d{4}-\d\d-\d\d)/m) ?? [];
+  const saved = rows ? ` Last known state, read on ${date}:\n\n${rows.join('\n')}` : '';
+  return `${heading}\n\nUnavailable in this sweep: the queue data could not be read in full.${saved}\n\n`;
 }
 
 function followUp(previous, read = graph, readRules = branchRules) {
@@ -415,12 +430,13 @@ function followUp(previous, read = graph, readRules = branchRules) {
 }
 
 if (require.main === module) {
+  const [file, flag, ids, ...extra] = process.argv.slice(2);
+  if (flag !== undefined && (flag !== '--notify' || !/^\d+( \d+)*$/.test(ids ?? '') || extra.length)) {
+    throw new Error('expected --notify followed by the steward maintainer IDs');
+  }
+  const previous = readFileSync(file, 'utf8');
   try {
-    const [previous, flag, ids, ...extra] = process.argv.slice(2);
-    if (flag !== undefined && (flag !== '--notify' || !/^\d+( \d+)*$/.test(ids ?? '') || extra.length)) {
-      throw new Error('expected --notify followed by the steward maintainer IDs');
-    }
-    const snapshot = readSnapshot(readFileSync(previous, 'utf8'), graph, branchRules);
+    const snapshot = readSnapshot(previous, graph, branchRules);
     let result;
     if (flag) {
       const refresh = (numbers, base) => {
@@ -439,8 +455,8 @@ if (require.main === module) {
     }
     process.stdout.write(buildReport(snapshot, result));
   } catch (error) {
-    console.error(`Queue follow-up not published: ${error.message}`);
-    process.exitCode = 1;
+    console.error(`Queue follow-up unavailable: ${error.message}`);
+    process.stdout.write(unavailable(previous));
   }
 }
 

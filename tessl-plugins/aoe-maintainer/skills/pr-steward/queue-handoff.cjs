@@ -245,8 +245,8 @@ function handoff({ base, pulls }, refresh, maintainers, api = rest, now = () => 
       api(commentsRoute, '--method', 'POST', '-f', `body=${body}`);
       result.sent = sent;
     } catch (error) {
-      if (httpStatus(error) !== '403') throw error;
-      result.denied = true;
+      // Any other failure, such as a timeout, can come after GitHub took the comment.
+      result[httpStatus(error) === '403' ? 'denied' : 'unconfirmed'] = true;
     }
   }
   return result;
