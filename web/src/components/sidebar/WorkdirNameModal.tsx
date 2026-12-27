@@ -47,6 +47,7 @@ export function WorkdirNameModal({
           </div>
         )
       }
+      locked={busy}
       onCancel={onCancel}
     >
       <div className="px-4 py-3 flex flex-col gap-3">

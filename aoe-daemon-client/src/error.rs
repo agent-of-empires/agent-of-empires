@@ -115,6 +115,9 @@ pub enum ApiErrorCode {
     WorktreeNotManaged,
     WorktreeNameUnchanged,
     WorktreeEditConflict,
+    /// The session's folder moves only once its sandbox container is removed. A request that
+    /// sets `remove_container` does so.
+    ContainerRemovalRequired,
     RenameBranchExists,
     RenameBranchShared,
     RenameBranchInvalid,
@@ -282,6 +285,7 @@ impl ApiErrorCode {
             Self::WorktreeNotManaged => "worktree_not_managed",
             Self::WorktreeNameUnchanged => "worktree_name_unchanged",
             Self::WorktreeEditConflict => "worktree_edit_failed",
+            Self::ContainerRemovalRequired => "container_removal_required",
             Self::RenameBranchExists => "rename_branch_exists",
             Self::RenameBranchShared => "rename_branch_shared",
             Self::RenameBranchInvalid => "rename_branch_invalid",
@@ -390,6 +394,7 @@ impl ApiErrorCode {
             | Self::DuplicateSession
             | Self::WorktreeTied
             | Self::WorktreeEditConflict
+            | Self::ContainerRemovalRequired
             | Self::RenameBranchExists
             | Self::RenameBranchShared
             | Self::RenameBranchProtected
@@ -605,6 +610,7 @@ impl ApiErrorCode {
             b"worktree_not_managed" => Self::WorktreeNotManaged,
             b"worktree_name_unchanged" => Self::WorktreeNameUnchanged,
             b"worktree_edit_failed" => Self::WorktreeEditConflict,
+            b"container_removal_required" => Self::ContainerRemovalRequired,
             b"rename_branch_exists" => Self::RenameBranchExists,
             b"rename_branch_shared" => Self::RenameBranchShared,
             b"rename_branch_invalid" => Self::RenameBranchInvalid,
@@ -1181,6 +1187,7 @@ mod tests {
             WorktreeNotManaged,
             WorktreeNameUnchanged,
             WorktreeEditConflict,
+            ContainerRemovalRequired,
             RenameBranchExists,
             RenameBranchShared,
             RenameBranchInvalid,

@@ -1905,9 +1905,16 @@ Move a session to Trash. Optional JSON fields:
 | `kill_pane` | `true` | Stop the session's terminal panes during the transition. |
 | `expected_generation` | omitted | Require the selected session's `lifecycle_generation`; a mismatch returns `409 lifecycle_superseded` without mutation. |
 | `expected_profile` | omitted | Require the selected profile as well as the generation; a mismatch returns `409 lifecycle_superseded` without mutation. |
+| `remove_container` | `false` | Remove the session's stopped sandbox container when it keeps the worktree from moving. What it holds outside its mounts is lost. |
 
-Repeating a completed request for an already-trashed session succeeds without
-repeating teardown or relocation. A fresh lifecycle reservation returns
+When the container keeps the worktree in place, the session is still trashed and
+the `failed` relocation outcome carries `container_removal_required: true`. Repeat
+the request with `remove_container: true` to move the worktree. The rename,
+worktree name and attach requests take the same field; there the refusal is
+`409 container_removal_required` and the folder has not moved.
+
+Repeating any other completed request for an already-trashed session succeeds
+without repeating teardown or relocation. A fresh lifecycle reservation returns
 `409 lifecycle_locked` rather than acknowledging an unfinished transition.
 Generation preconditions are checked before the already-trashed state.
 Restore and Purge return `409 trash_incomplete` while a Trash outcome remains

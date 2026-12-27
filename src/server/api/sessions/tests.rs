@@ -1009,6 +1009,7 @@ async fn trash_preserves_idempotency_and_rejects_stale_generations_or_profiles(
                 kill_pane: true,
                 expected_generation: precondition.then_some(expected_generation),
                 expected_profile: wrong_profile.then(|| "different-profile".into()),
+                remove_container: false,
             })),
         )
         .await
@@ -1476,6 +1477,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
                 kill_pane: true,
                 expected_generation: Some(generation),
                 expected_profile: None,
+                remove_container: false,
             })),
         )
         .await
@@ -4589,6 +4591,7 @@ async fn rename_waits_for_a_brief_submission_without_holding_the_namespace() -> 
             profile: None,
             rename_branch: false,
             cli: None,
+            remove_container: false,
         })),
     );
     tokio::pin!(rename);
@@ -4634,6 +4637,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
                 profile: None,
                 rename_branch: false,
                 cli: None,
+                remove_container: false,
             })),
         )
         .await
@@ -4694,6 +4698,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
                 profile: None,
                 rename_branch: false,
                 cli: None,
+                remove_container: false,
             })),
         )
         .await
@@ -4738,6 +4743,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
                 profile: None,
                 rename_branch: false,
                 cli: None,
+                remove_container: false,
             })),
         )
         .await
@@ -6397,6 +6403,7 @@ async fn set_worktree_name_refuses_busy_pane_despite_idle_cache() -> anyhow::Res
                 name: "new-leaf".into(),
                 rename_branch: false,
                 expected_profile: Some(expected_profile.into()),
+                remove_container: false,
             })),
         )
     };
@@ -6531,6 +6538,7 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
                     profile: None,
                     rename_branch: false,
                     cli: None,
+                    remove_container: false,
                 })),
             )
             .await
@@ -6636,6 +6644,7 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
                     name: case.new_name.to_string(),
                     rename_branch: false,
                     expected_profile: None,
+                    remove_container: false,
                 })),
             )
             .await
@@ -8459,6 +8468,7 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
                 profile: profile.map(str::to_string),
                 rename_branch: false,
                 cli: None,
+                remove_container: false,
             })),
         )
         .await
@@ -8544,6 +8554,7 @@ async fn rename_session_refuses_profile_move_that_cannot_restart_the_worker() ->
             profile: Some("rename-target".into()),
             rename_branch: false,
             cli: None,
+            remove_container: false,
         };
         let id = Path("stopping".to_string());
         let response = rename_session(State(state.clone()), id, Default::default(), Ok(Json(body)));
@@ -8648,6 +8659,7 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
                 name: "moved".into(),
                 rename_branch,
                 expected_profile: Some("default".into()),
+                remove_container: false,
             })),
         )
     };
@@ -8824,6 +8836,7 @@ async fn set_worktree_name_refuses_recovered_checkout_claimed_in_another_profile
             name: "new-name".into(),
             rename_branch: true,
             expected_profile: Some("default".into()),
+            remove_container: false,
         })),
     )
     .await
@@ -8910,6 +8923,7 @@ async fn set_worktree_name_revalidates_claims_observed_without_global_exclusion(
                 name: "new-name".into(),
                 rename_branch: true,
                 expected_profile: Some("default".into()),
+                remove_container: false,
             })),
         )
         .await
@@ -9036,6 +9050,7 @@ async fn explicit_branch_edit(
                 expected_profile: profile.into(),
                 branch: Some(branch.into()),
             }),
+            remove_container: false,
         })),
     )
     .await
@@ -9262,6 +9277,7 @@ async fn cli_tied_rename_refuses_occupied_path_without_retiring_the_worker() -> 
                 expected_profile: "default".into(),
                 branch: None,
             }),
+            remove_container: false,
         })),
     )
     .await
@@ -9315,6 +9331,132 @@ async fn explicit_rename_releases_stale_sandbox_before_adopting_checkout() -> an
         .any(|line| line.starts_with("rename ") && line.contains(" moved-")));
     assert_eq!(storage.load()?[0].project_path, moved.to_str().unwrap());
     assert_eq!(checkout.head()?.shorthand()?, "new");
+    Ok(())
+}
+
+/// Apple Container cannot keep a container while its session's folder moves, and a folder that
+/// does not move may be held by one. Every such change keeps both and says so with one code,
+/// and goes on once the request agrees to remove the container.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Result<()> {
+    use crate::session::test_support::{container_file_names, container_files_runtime};
+    use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+    use std::os::unix::fs::PermissionsExt;
+    for (runtime, change) in [
+        (AppleContainer, "rename"),
+        (AppleContainer, "worktree"),
+        (AppleContainer, "attach"),
+        (AppleContainer, "trash"),
+        (Docker, "worktree"),
+        (Docker, "trash"),
+    ] {
+        let case = format!("{runtime:?} {change}");
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(change == "rename");
+        crate::session::config::update_config(|c| c.sandbox.container_runtime = runtime)?;
+        let root = tempfile::tempdir()?;
+        let (_path, containers) = container_files_runtime(root.path(), ":");
+        let (_checkout, mut row) = explicit_branch_fixture(root.path())?;
+        let old = root.path().join("fixed");
+        let added = root.path().join("added");
+        let repo = git2::Repository::init(&added)?;
+        let signature = git2::Signature::now("Test", "test@example.com")?;
+        let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+        repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        std::fs::write(containers.join(&name), "false")?;
+        row.status = Status::Stopped;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+        }))?);
+        let id = row.id.clone();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        // On Docker the move itself fails, as when the engine still shares the folder.
+        let writable =
+            |mode| std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(mode));
+        if runtime == Docker {
+            std::fs::create_dir_all(root.path().join(".aoe-trash"))?;
+            writable(0o555)?;
+            if std::fs::write(root.path().join("probe"), "").is_ok() {
+                writable(0o755)?;
+                continue; // Root ignores the mode.
+            }
+        }
+        for remove_container in [false, true] {
+            let (state, id) = (State(state.clone()), Path(id.clone()));
+            let response = match change {
+                "rename" => {
+                    let body = RenameSessionBody {
+                        title: Some("Next".into()),
+                        group: None,
+                        profile: None,
+                        rename_branch: false,
+                        cli: None,
+                        remove_container,
+                    };
+                    let response = rename_session(state, id, Default::default(), Ok(Json(body)));
+                    response.await.into_response()
+                }
+                "worktree" => {
+                    let body = SetWorktreeNameBody {
+                        name: "next".into(),
+                        rename_branch: false,
+                        expected_profile: None,
+                        remove_container,
+                    };
+                    let response = set_worktree_name(state, id, Ok(Json(body)));
+                    response.await.into_response()
+                }
+                "attach" => {
+                    let body = AttachProjectBody {
+                        project: added.to_string_lossy().into_owned(),
+                        attach_existing_branch: false,
+                        expected_profile: Some("default".into()),
+                        remove_container,
+                    };
+                    let response = attach_session_project(state, id, None, Ok(Json(body)));
+                    response.await.into_response()
+                }
+                _ => {
+                    let body = TrashSessionBody {
+                        kill_pane: false,
+                        remove_container,
+                        ..Default::default()
+                    };
+                    let response = trash_session(state, id, Some(Json(body)));
+                    response.await.into_response()
+                }
+            };
+            let status = response.status();
+            let code = response
+                .headers()
+                .get(crate::daemon::ERROR_CODE_HEADER)
+                .cloned();
+            let body = start_response_json(response).await;
+            let case = format!("{case} {remove_container}: {status} {body}");
+            if remove_container {
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert!(!old.exists(), "{case}");
+                assert!(container_file_names(&containers).is_empty(), "{case}");
+                continue;
+            }
+            if change == "trash" {
+                let relocation = &body["outcome"]["relocation"];
+                assert_eq!(relocation["container_removal_required"], true, "{case}");
+                assert!(storage.load()?[0].is_trashed(), "{case}");
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT, "{case}");
+                assert_eq!(code.unwrap(), "container_removal_required", "{case}");
+            }
+            assert!(old.exists(), "{case}");
+            let kept = container_file_names(&containers);
+            assert_eq!(kept, std::slice::from_ref(&name), "{case}");
+            writable(0o755)?;
+        }
+    }
     Ok(())
 }
 
@@ -9377,6 +9519,7 @@ async fn tied_rename_persist_failure_reports_actual_git_effects_without_rollback
             profile: None,
             rename_branch: true,
             cli: None,
+            remove_container: false,
         })),
     )
     .await
@@ -9447,6 +9590,7 @@ async fn composed_tied_rename_validates_target_before_git_and_publishes_actual_p
         profile: Some("rename-target".into()),
         rename_branch: true,
         cli: None,
+        remove_container: false,
     };
     let rejected = rename_session(
         State(state.clone()),
@@ -9570,6 +9714,7 @@ async fn attach_receipt_preserves_added_repo_metadata_and_complete_peer_publicat
         project: "frontend-alias ".into(),
         attach_existing_branch: false,
         expected_profile: Some(profile.into()),
+        remove_container: false,
     };
     for (profile, status, code) in [
         (
@@ -9715,6 +9860,7 @@ async fn rename_rejects_missing_authoritative_row_without_synthesizing_it() {
             profile: None,
             rename_branch: false,
             cli: None,
+            remove_container: false,
         })),
     )
     .await

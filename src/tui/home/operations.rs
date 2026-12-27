@@ -556,6 +556,7 @@ impl HomeView {
                     name: new_name.to_owned(),
                     rename_branch,
                     expected_profile: None,
+                    remove_container: false,
                 },
             ),
         )
@@ -591,6 +592,7 @@ impl HomeView {
                     project,
                     attach_existing_branch: false,
                     expected_profile: None,
+                    remove_container: false,
                 },
             ),
         )
@@ -615,6 +617,7 @@ impl HomeView {
                 profile: new_profile.map(str::to_owned),
                 rename_branch,
                 cli: None,
+                remove_container: false,
             }),
         )
     }
@@ -885,6 +888,7 @@ impl HomeView {
                     kill_pane: true,
                     expected_generation: Some(generation),
                     expected_profile: Some(profile),
+                    remove_container: false,
                 },
                 expected_epoch,
             },
@@ -916,6 +920,7 @@ impl HomeView {
             kill_pane: true,
             expected_generation: Some(instance.lifecycle_generation),
             expected_profile: Some(instance.source_profile.clone()),
+            remove_container: false,
         };
         if let Err(error) = self.session_feed.submit_request(
             id,

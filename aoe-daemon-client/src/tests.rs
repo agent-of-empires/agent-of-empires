@@ -509,6 +509,7 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
                                 project: "frontend".into(),
                                 attach_existing_branch: false,
                                 expected_profile: Some("work".into()),
+                                remove_container: false,
                             },
                             "epoch-1",
                         )

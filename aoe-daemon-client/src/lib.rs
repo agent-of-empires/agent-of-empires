@@ -247,6 +247,9 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::PluginInactive) => "The plugin is off or needs approval".into(),
         Some(ApiErrorCode::SessionNotRunning) => rejection_message(body)
             .unwrap_or_else(|| "The program in this pane is not running".into()),
+        Some(ApiErrorCode::ContainerRemovalRequired) => rejection_message(body).unwrap_or_else(|| {
+            "The session's folder can only move once its sandbox container is removed".into()
+        }),
         Some(ApiErrorCode::AttachProjectRefused) => rejection_message(body)
             .unwrap_or_else(|| "Project attachment refused; inspect the Daemon log".into()),
         Some(ApiErrorCode::AttachBranchExists) => rejection_message(body)

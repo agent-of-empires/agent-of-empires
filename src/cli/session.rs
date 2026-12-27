@@ -270,6 +270,11 @@ pub struct RenameArgs {
     /// Rename the Git branch without moving the worktree directory
     #[arg(long, conflicts_with = "rename_branch")]
     branch: Option<String>,
+
+    /// Remove the session's stopped sandbox container when it keeps the worktree
+    /// from moving. The files the session wrote outside its mounted folders are lost.
+    #[arg(long)]
+    remove_container: bool,
 }
 
 #[derive(Args)]
@@ -284,6 +289,11 @@ pub struct SetWorktreeNameArgs {
     /// Also rename the underlying git branch to match the new name
     #[arg(long)]
     rename_branch: bool,
+
+    /// Remove the session's stopped sandbox container when it keeps the worktree
+    /// from moving. The files the session wrote outside its mounted folders are lost.
+    #[arg(long)]
+    remove_container: bool,
 }
 
 #[derive(Args)]
@@ -370,6 +380,10 @@ pub struct AddProjectArgs {
     /// deleted.
     #[arg(long)]
     pub attach_existing_branch: bool,
+    /// Remove the session's stopped sandbox container when it keeps the session's folder
+    /// from moving. The files the session wrote outside its mounted folders are lost.
+    #[arg(long)]
+    pub remove_container: bool,
 }
 
 #[derive(Args)]
@@ -1877,6 +1891,7 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
                     expected_profile: row.profile,
                     branch: args.branch,
                 }),
+                remove_container: args.remove_container,
             },
             &info.epoch,
         )
@@ -1914,10 +1929,22 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
 const RENAME_UNCONFIRMED: &str =
     "Rename outcome unconfirmed; check the session and worktree before retrying";
 
+/// The Daemon's refusal says what the removal loses.
+fn container_removal_required(error: &DaemonClientError) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} If you agree, run the command again with --remove-container.",
+        super::terminal_text(&error.to_string())
+    )
+}
+
 fn rename_mutation_error(error: DaemonClientError) -> anyhow::Error {
     use reqwest::StatusCode;
 
     match &error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ContainerRemovalRequired),
+            ..
+        } => container_removal_required(&error),
         DaemonClientError::Status {
             code: Some(ApiErrorCode::ProfileMismatch),
             ..
@@ -2035,6 +2062,7 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
                 name: args.name,
                 rename_branch: args.rename_branch,
                 expected_profile: Some(row.profile),
+                remove_container: args.remove_container,
             },
             &info.epoch,
         )
@@ -2063,6 +2091,10 @@ fn worktree_name_mutation_error(error: DaemonClientError) -> anyhow::Error {
     use reqwest::StatusCode;
 
     match &error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ContainerRemovalRequired),
+            ..
+        } => container_removal_required(&error),
         DaemonClientError::Status {
             code: Some(ApiErrorCode::ProfileMismatch),
             ..
@@ -2367,6 +2399,7 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
         project,
         attach_existing_branch: args.attach_existing_branch,
         expected_profile: Some(row.profile),
+        remove_container: args.remove_container,
     };
     let outcome = daemon
         .attach_session_project(&row.id, &body, &info.epoch)
@@ -2414,6 +2447,7 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
 fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
     let message = match error {
         DaemonClientError::Status { code: Some(code), .. } => match code {
+            ApiErrorCode::ContainerRemovalRequired => return container_removal_required(&error),
             ApiErrorCode::ProfileMismatch => "Session changed profiles; no project was attached",
             ApiErrorCode::SessionRunning => "The session is active; wait for its turn to finish or stop the session first",
             ApiErrorCode::SessionArchived => "Unarchive the session before attaching a project",

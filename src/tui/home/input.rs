@@ -1618,6 +1618,10 @@ impl HomeView {
                 }
                 None
             }
+            "remove_container" => {
+                self.confirm_container_removal();
+                None
+            }
             "trash_session" => {
                 self.reconcile_trash_confirmation();
                 if let Some(target) = self.pending_trash_session.take() {
@@ -1959,6 +1963,7 @@ impl HomeView {
                         self.pending_stop_auxiliary = None;
                         self.pending_legacy_tool_preparation = None;
                         self.pending_force_remove_session = None;
+                        self.pending_container_removal = None;
                         self.pending_trash_session = None;
                         self.pending_image_pull = None;
                         self.pending_archive_group_ids = None;
@@ -2972,6 +2977,7 @@ impl HomeView {
                     self.pending_stop_auxiliary = None;
                     self.pending_legacy_tool_preparation = None;
                     self.pending_force_remove_session = None;
+                    self.pending_container_removal = None;
                     self.pending_trash_session = None;
                     self.pending_image_pull = None;
                     self.pending_archive_group_ids = None;

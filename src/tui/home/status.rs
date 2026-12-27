@@ -411,6 +411,21 @@ impl HomeView {
         if errors.is_empty() {
             return false;
         }
+        let (removals, errors): (Vec<_>, Vec<_>) = errors
+            .into_iter()
+            .partition(|error| error.removing_container.is_some());
+        for error in removals {
+            self.close_attaching_dialog();
+            self.container_removal_queue
+                .extend(error.removing_container.map(|request| ContainerRemoval {
+                    id: error.id,
+                    message: error.message,
+                    request,
+                }));
+        }
+        if errors.is_empty() {
+            return true;
+        }
         for error in &errors {
             if self
                 .start_after_trash
@@ -475,6 +490,77 @@ impl HomeView {
             ));
         }
         true
+    }
+
+    fn close_attaching_dialog(&mut self) {
+        if self
+            .info_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.title() == "Attaching Project")
+        {
+            self.info_dialog = None;
+        }
+    }
+
+    /// Asks about the oldest change that needs its session's container removed, when no other
+    /// dialog is open and no key is on its way to a pane. True when one opened.
+    pub(super) fn promote_container_removal(&mut self) -> bool {
+        if self.container_removal_queue.is_empty()
+            || self.live_send.is_some()
+            || self.info_dialog.is_some()
+            || self.confirm_dialog.is_some()
+            || self.has_non_live_send_overlay()
+        {
+            return false;
+        }
+        let removal = self.container_removal_queue.remove(0);
+        let title = self
+            .get_instance(&removal.id)
+            .map_or(removal.id.as_str(), |row| row.title.as_str());
+        self.confirm_dialog = Some(
+            ConfirmDialog::new(
+                "Remove Sandbox Container",
+                &format!("{title}: {}", removal.message),
+                "remove_container",
+            )
+            .buttons("Remove", "Keep"),
+        );
+        self.pending_container_removal = Some(removal);
+        true
+    }
+
+    pub(super) fn confirm_container_removal(&mut self) {
+        let Some(mut removal) = self.pending_container_removal.take() else {
+            return;
+        };
+        if let crate::tui::session_feed::SessionRequest::Trash {
+            body,
+            expected_epoch,
+        } = &mut removal.request
+        {
+            // The user agreed for a session in the trash, not for one restored since.
+            let current = self
+                .get_instance(&removal.id)
+                .filter(|row| row.is_trashed())
+                .map(|row| (row.lifecycle_generation, row.source_profile.clone()));
+            let epoch = self.session_feed.applied_epoch();
+            let (Some((generation, profile)), Some(epoch)) = (current, epoch) else {
+                self.flash_status("The session changed meanwhile, so AoE kept its container");
+                return;
+            };
+            body.expected_generation = Some(generation);
+            body.expected_profile = Some(profile);
+            *expected_epoch = epoch.to_owned();
+        }
+        if let Err(error) = self
+            .session_feed
+            .submit_request(removal.id, removal.request)
+        {
+            self.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
+                "Container Kept",
+                &error.to_string(),
+            ));
+        }
     }
 
     fn open_indeterminate_dialog(&mut self, id: &str, message: &str) {
@@ -1028,7 +1114,8 @@ impl HomeView {
             }
         }
         let outcomes_changed = self.apply_runtime_outcomes(promote_dialogs)
-            | (promote_dialogs && self.promote_prompt_failure());
+            | (promote_dialogs
+                && (self.promote_prompt_failure() || self.promote_container_removal()));
         let pending_after =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         updated
@@ -1287,7 +1374,7 @@ impl HomeView {
 
     fn apply_runtime_outcomes(&mut self, promote_dialogs: bool) -> bool {
         use crate::daemon::{NamespaceOutcome, ReorderOutcome};
-        use crate::tui::session_feed::{CommandFailure, SessionCommandOutcome};
+        use crate::tui::session_feed::{CommandFailure, SessionCommandOutcome, SessionRequest};
         let row_outcomes = self.session_feed.drain_session_outcomes();
         let namespace = self.session_feed.drain_namespace_result();
         let mut changed = !row_outcomes.is_empty() || namespace.is_some();
@@ -1341,7 +1428,26 @@ impl HomeView {
                         }
                     }
                     match receipt.outcome.relocation {
-                        crate::daemon::TrashRelocationOutcome::Failed { reason } => {
+                        crate::daemon::TrashRelocationOutcome::Failed {
+                            reason,
+                            container_removal_required: true,
+                        } => {
+                            let body = crate::daemon::TrashSessionBody {
+                                remove_container: true,
+                                ..Default::default()
+                            };
+                            self.container_removal_queue.push(ContainerRemoval {
+                                id,
+                                message: format!(
+                                    "The session is in the trash, but its worktree is still where it was. {reason}"
+                                ),
+                                request: SessionRequest::Trash {
+                                    body,
+                                    expected_epoch: receipt.cursor.epoch,
+                                },
+                            });
+                        }
+                        crate::daemon::TrashRelocationOutcome::Failed { reason, .. } => {
                             self.record_runtime_message(format!("{id}: Session is in Trash, but its worktree relocation is incomplete: {reason}"));
                         }
                         crate::daemon::TrashRelocationOutcome::TeardownFailed { reason } => {
@@ -1368,13 +1474,7 @@ impl HomeView {
                     }
                 }
                 SessionCommandOutcome::ProjectAttached(receipt) => {
-                    if self
-                        .info_dialog
-                        .as_ref()
-                        .is_some_and(|dialog| dialog.title() == "Attaching Project")
-                    {
-                        self.info_dialog = None;
-                    }
+                    self.close_attaching_dialog();
                     let attached = receipt.outcome.attached;
                     self.record_runtime_message(format!(
                         "{id}: Attached '{}' at '{}' on branch '{}'{}{}.",
@@ -1419,7 +1519,9 @@ impl HomeView {
             let intent = self.pending_namespace_intent.take();
             match result {
                 Err(
-                    CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
+                    CommandFailure::Rejected(message)
+                    | CommandFailure::CreateHookFailed(message)
+                    | CommandFailure::ContainerRemovalRequired(message),
                 ) => {
                     if matches!(&intent, Some(NamespaceIntent::Reveal { .. })) {
                         self.retained_reveal = intent;

@@ -48,6 +48,7 @@ vi.mock("../../lib/api", () => ({
   fetchSuggestionProjects: fetchProjects,
   fetchSuggestionPresets: fetchPresets,
   trashSession,
+  worktreeLeftInPlace: () => null,
   updateSettings,
   updateSuggestionPrefs,
 }));

@@ -64,6 +64,8 @@ pub enum RelocateOutcome {
     /// dir, locked, cross-device, git error). `project_path` is untouched;
     /// the caller trashes in place and surfaces `reason`. Never blocks trash.
     Failed { reason: String },
+    /// [`Self::Failed`] because the move needs the sandbox container removed.
+    ContainerRemovalRequired { reason: String },
 }
 
 /// Result of attempting to move a worktree back out of the holding area.
@@ -172,12 +174,20 @@ fn is_sandboxed(inst: &Instance) -> bool {
     inst.sandbox_info.as_ref().is_some_and(|s| s.enabled)
 }
 
-fn release_container(inst: &Instance, worktree: &Path) -> Result<ReleasedContainer, String> {
+/// An error says why, and whether removing the container would settle it.
+fn release_container(
+    inst: &Instance,
+    worktree: &Path,
+    remove: bool,
+) -> Result<ReleasedContainer, (String, bool)> {
     use super::rename_transaction::RenameRefusal;
-    release_sandbox_container(&inst.id, is_sandboxed(inst), worktree).map_err(|refusal| {
+    release_sandbox_container(&inst.id, is_sandboxed(inst), worktree, remove).map_err(|refusal| {
         match refusal {
-            RenameRefusal::ContainerKept(reason) => reason,
-            _ => "sandbox container still holds the worktree; stop the session first".into(),
+            RenameRefusal::ContainerRemovalRequired(reason) => (reason, true),
+            _ => (
+                "sandbox container still holds the worktree; stop the session first".into(),
+                false,
+            ),
         }
     })
 }
@@ -190,6 +200,10 @@ fn release_container(inst: &Instance, worktree: &Path) -> Result<ReleasedContain
 /// blocking. Idempotent: a session that already carries
 /// `pre_trash_project_path` is [`RelocateOutcome::Skipped`].
 pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
+    relocate_to_trash(inst, false)
+}
+
+fn relocate_to_trash(inst: &mut Instance, remove_container: bool) -> RelocateOutcome {
     if !inst.is_trashed() || !is_managed_single_worktree(inst) {
         return RelocateOutcome::Skipped;
     }
@@ -230,9 +244,10 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
             reason: format!("trash holding path {} already exists", target.display()),
         };
     }
-    let released = match release_container(inst, &current) {
+    let released = match release_container(inst, &current, remove_container) {
         Ok(released) => released,
-        Err(reason) => return RelocateOutcome::Failed { reason },
+        Err((reason, true)) => return RelocateOutcome::ContainerRemovalRequired { reason },
+        Err((reason, false)) => return RelocateOutcome::Failed { reason },
     };
 
     let main_repo = inst
@@ -259,8 +274,9 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
         Ok(moved) => moved.into_warning(),
         Err(e) => {
             let reason = format!("git worktree move: {e}");
-            return RelocateOutcome::Failed {
-                reason: released.still_holds(&reason).unwrap_or(reason),
+            return match released.still_holds(&reason) {
+                Some(reason) => RelocateOutcome::ContainerRemovalRequired { reason },
+                None => RelocateOutcome::Failed { reason },
             };
         }
     };
@@ -388,7 +404,8 @@ pub fn recover_trashed_worktree_move(inst: &mut Instance) -> Option<RelocateOutc
 /// Caller holds identity then lifecycle, owns the durable Trash reservation,
 /// and supplies the source profile. Ownership is rechecked after container stop.
 /// Blocking: container stop and git movement must run off the UI/async thread.
-pub fn prepare_trashed_worktree(inst: &mut Instance) -> RelocateOutcome {
+/// `remove_container` deletes the stopped container instead of keeping it.
+pub fn prepare_trashed_worktree(inst: &mut Instance, remove_container: bool) -> RelocateOutcome {
     if let Err(error) =
         crate::session::worktree_edit::stop_sandbox_container(&inst.id, is_sandboxed(inst))
     {
@@ -398,7 +415,7 @@ pub fn prepare_trashed_worktree(inst: &mut Instance) -> RelocateOutcome {
             "stopping sandbox container before trash relocation failed: {error}"
         );
     }
-    relocate_worktree_to_trash(inst)
+    relocate_to_trash(inst, remove_container)
 }
 
 #[cfg(test)]
@@ -451,9 +468,9 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         inst.pre_trash_project_path = None;
         return RestoreOutcome::NoChange;
     }
-    let released = match release_container(inst, &current) {
+    let released = match release_container(inst, &current, false) {
         Ok(released) => released,
-        Err(reason) => return RestoreOutcome::Failed { reason },
+        Err((reason, _)) => return RestoreOutcome::Failed { reason },
     };
     if original.exists() {
         return RestoreOutcome::Failed {
@@ -668,7 +685,8 @@ pub fn reconcile_trashed_location(inst: &mut Instance) -> bool {
         },
         ReconcilePlan::Relocate => match relocate_worktree_to_trash(inst) {
             RelocateOutcome::Relocated { .. } => true,
-            RelocateOutcome::Failed { reason } => {
+            RelocateOutcome::Failed { reason }
+            | RelocateOutcome::ContainerRemovalRequired { reason } => {
                 tracing::warn!(
                     target: "session.trash",
                     session = %inst.id,
