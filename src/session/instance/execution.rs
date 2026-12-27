@@ -2100,6 +2100,31 @@ impl Instance {
                 .is_some_and(|execution| !execution.stores.is_empty())
     }
 
+    /// Whether `binding`'s recorded store, not the configured one, holds the conversation. A
+    /// reserved Claude id counts unless a plugin captured it or it is certainly unwritten.
+    pub(crate) fn recorded_store_decides(&self, binding: &ConversationBinding) -> bool {
+        if binding.is_known() {
+            return true;
+        }
+        let plugin_captured = self
+            .active_execution
+            .as_ref()
+            .is_some_and(|active| active.capture_plugin.is_some());
+        !plugin_captured
+            && binding.provenance == ConversationProvenance::Preallocated
+            && binding.execution.as_ref().is_some_and(|execution| {
+                execution.agent == "claude"
+                    && execution.filesystem == "host"
+                    && single_store(&execution.stores).is_some_and(|store| {
+                        crate::session::capture::claude_transcript_lookup_in_store(
+                            store,
+                            &execution.cwd.to_string_lossy(),
+                            &binding.session_id,
+                        ) != Some(false)
+                    })
+            })
+    }
+
     pub(super) fn managed_user_argv(&self, agent: &AgentDef<'_>) -> Result<Option<String>> {
         self.managed_user_argv_from(agent, None)
     }
@@ -2355,15 +2380,7 @@ impl Instance {
                 .then(|| {
                     target
                         .and_then(|(_, binding, _)| binding)
-                        // A written reserved id stays in its store. Core does not read a
-                        // transcript for a plugin's capture.
-                        .filter(|binding| {
-                            binding.is_known()
-                                || (!sidecar_backend
-                                    && transcript_confirms_reserved_claude_conversation(
-                                        binding, None,
-                                    ))
-                        })
+                        .filter(|binding| self.recorded_store_decides(binding))
                         .and_then(|binding| binding.execution.as_ref())
                         .filter(|execution| !execution.stores.is_empty())
                 })

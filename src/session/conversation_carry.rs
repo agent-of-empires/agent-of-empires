@@ -21,9 +21,7 @@ use crate::agents::{AgentDef, SessionCaptureBackend};
 use crate::session::capture::is_valid_session_id;
 use crate::session::config::container_config;
 use crate::session::config::profile_config::resolve_config_or_warn;
-use crate::session::{
-    AnchoredDir, ConversationBinding, ConversationProvenance, ExecutionBinding, Instance,
-};
+use crate::session::{AnchoredDir, ConversationBinding, ExecutionBinding, Instance};
 
 /// Claude refuses to open a transcript it cannot fit in memory long before
 /// this, so the cap only exists to keep [`AnchoredDir::open_regular`] bounded.
@@ -168,7 +166,7 @@ pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolS
         ]
         .into_iter()
         .flatten()
-        .any(|binding| binding.is_known())
+        .any(|binding| instance.recorded_store_decides(binding))
     {
         return ToolSwap::KeepConversation(None);
     }
@@ -601,14 +599,18 @@ impl ConversationCarry {
                 .filter(|_| !unwritten_fork),
             instance.resume_binding.clone(),
         ];
-        let relocated = relocate_known_bindings(&destination, &mut bindings)?;
+        let relocated = relocate_known_bindings(instance, &destination, &mut bindings)?;
         if relocated {
             let [agent, resume] = bindings;
             if !unwritten_fork {
                 instance.agent_session_binding = agent;
             }
             instance.resume_binding = resume;
-        } else if !bindings.iter().flatten().any(|binding| binding.is_known()) {
+        } else if !bindings
+            .iter()
+            .flatten()
+            .any(|binding| instance.recorded_store_decides(binding))
+        {
             if let Some(parent) = fork_parent {
                 let mut carry = self.clone();
                 carry.retarget(vec![parent.session_id.clone()]);
@@ -633,19 +635,6 @@ impl ConversationCarry {
             } else {
                 self.run();
             }
-            // A written reserved id launches on its recorded store, so it moves with the account.
-            let reserved = instance
-                .agent_session_binding
-                .as_mut()
-                .filter(|binding| {
-                    !unwritten_fork && binding.provenance == ConversationProvenance::Preallocated
-                })
-                .and_then(|binding| binding.execution.as_mut())
-                .filter(|execution| execution.agent == "claude" && execution.filesystem == "host");
-            if let (Some(execution), Some(store)) = (reserved, destination.stores.first()) {
-                execution.stores = vec![store.clone()];
-                execution.exported_default_store = None;
-            }
         }
         Ok(relocated)
     }
@@ -666,17 +655,18 @@ impl ConversationCarry {
     }
 }
 
-/// Copy each known binding's transcript into `destination`'s store and repoint
-/// the binding at it. The caller attests `destination` first, so a Claude-labeled
-/// alias resolving to a codex or opaque wrapper never receives a Claude
-/// transcript. Resolving it without the source binding keeps the recorded store
+/// For each binding whose recorded store decides, copy its transcript into
+/// `destination`'s store and repoint it there. The caller attests `destination`
+/// first, so a Claude-labeled alias resolving to a codex or opaque wrapper never
+/// receives a Claude transcript. Resolving it without the source binding keeps the recorded store
 /// from masking the configured destination.
 fn relocate_known_bindings(
+    instance: &Instance,
     destination: &ExecutionBinding,
     bindings: &mut [Option<ConversationBinding>],
 ) -> Result<bool> {
     for binding in bindings.iter().flatten() {
-        if !binding.is_known() {
+        if !instance.recorded_store_decides(binding) {
             continue;
         }
         let execution = binding.execution.as_ref().expect("known execution");
@@ -693,7 +683,7 @@ fn relocate_known_bindings(
     }
     let mut relocated = false;
     for binding in bindings.iter_mut().flatten() {
-        if !binding.is_known() {
+        if !instance.recorded_store_decides(binding) {
             continue;
         }
         let execution = binding.execution.as_mut().expect("known execution");
@@ -762,7 +752,7 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
             return Ok(());
         }
     };
-    if relocate_known_bindings(&destination, &mut binding)? {
+    if relocate_known_bindings(instance, &destination, &mut binding)? {
         let [mut resume] = binding;
         if let Some(execution) = resume
             .as_mut()

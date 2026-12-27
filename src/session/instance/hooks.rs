@@ -737,7 +737,7 @@ impl Instance {
         agent: &crate::agents::AgentDef,
     ) -> Option<std::path::PathBuf> {
         let (_, binding, _) = self.conversation_target()?;
-        let binding = binding.filter(|binding| binding.is_known())?;
+        let binding = binding.filter(|binding| self.recorded_store_decides(binding))?;
         let execution = binding.execution.as_ref()?;
         (agent.name == "claude" && execution.agent == agent.name && execution.filesystem == "host")
             .then(|| execution.stores.first().cloned())
