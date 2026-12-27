@@ -6125,6 +6125,48 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn discovery_completion_warns_for_the_current_profile() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        for profile in ["old", "current"] {
+            std::fs::write(
+                crate::session::get_profile_dir(profile).unwrap().join("config.toml"),
+                format!(
+                    "[session]\ncustom_agents = {{ {profile} = \"wrapper\" }}\nagent_acp_cmd = {{ {profile} = \"wrapper\" }}\nagent_execution_as = {{ {profile} = \"claude\" }}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let mut app = App::new(
+            "old",
+            AvailableTools::with_tools(&["claude"]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.available_tools_rx = Some(rx);
+        assert!(!app.poll_tool_detection());
+        app.home.switch_profile(Some("current".into())).unwrap();
+        let logs = crate::session::test_support::LogCapture::start();
+        tx.send(DetectedTools {
+            tools: AvailableTools::with_tools(&["claude"]),
+        })
+        .unwrap();
+        assert!(app.poll_tool_detection());
+        let captured = logs.contents();
+        assert!(
+            captured.contains("agent_clear_alias: 'current' runs Claude Code"),
+            "{captured}"
+        );
+        assert!(
+            !captured.contains("agent_clear_alias: 'old' runs Claude Code"),
+            "{captured}"
+        );
+    }
+
+    #[tokio::test]
     #[cfg(unix)]
     #[serial_test::serial]
     async fn startup_detection_shutdown_reaps_an_in_flight_probe() {

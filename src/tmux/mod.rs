@@ -4736,7 +4736,14 @@ global-wrap = "/clear"
         )
         .unwrap();
         crate::session::get_profile_dir("other").unwrap();
+        let _registry = super::status_rules::ProfileRegistryGuard::take("work");
+        let mut installed = crate::session::Config::default();
+        installed
+            .session
+            .agent_detect_as
+            .insert("profile-wrap".into(), "claude".into());
         for startup in [true, false] {
+            super::status_rules::install_from_config("work", &installed);
             let logs = crate::session::test_support::LogCapture::start();
             let tools = if startup {
                 AvailableTools::detect_on_path("work")
@@ -4747,9 +4754,14 @@ global-wrap = "/clear"
                     "work",
                 )
             };
+            assert_eq!(
+                super::status_rules::effective_detect_as("work", "profile-wrap", ""),
+                "claude",
+                "read-only discovery must not replace the installed status rules"
+            );
+            let captured = logs.contents();
             let work = tools.for_profile("work");
             let other = tools.for_profile("other");
-            let captured = logs.contents();
             drop(logs);
             let contains = |tools: &AvailableTools, name: &str| {
                 tools.available_list().iter().any(|tool| tool == name)
@@ -4760,15 +4772,34 @@ global-wrap = "/clear"
             assert!(contains(&work, "profile-wrap"));
             assert!(contains(&other, "global-wrap"));
             assert!(!contains(&other, "profile-wrap"));
-            assert!(
+            assert_eq!(
                 captured.contains("agent_clear_alias: 'profile-wrap' runs Claude Code"),
-                "the active profile's unconfigured wrapper must warn: {captured}"
+                startup,
+                "startup warns, but the background probe waits for the UI to consume its result: {captured}"
             );
             assert!(
                 !captured.contains("agent_clear_alias: 'global-wrap' runs Claude Code"),
                 "the profile supplies the global wrapper's alias: {captured}"
             );
         }
+        // A malformed profile can occur while it is being edited: an unknown alias is not missing.
+        super::status_rules::install_from_config("work", &installed);
+        std::fs::write(
+            crate::session::get_profile_dir("work")
+                .unwrap()
+                .join("config.toml"),
+            "[session\n",
+        )
+        .unwrap();
+        let logs = crate::session::test_support::LogCapture::start();
+        let _ = AvailableTools::detect_on_path("work");
+        assert!(!logs
+            .contents()
+            .contains("runs Claude Code with its own ACP command"));
+        assert_eq!(
+            super::status_rules::effective_detect_as("work", "profile-wrap", ""),
+            "claude"
+        );
     }
 
     #[test]
