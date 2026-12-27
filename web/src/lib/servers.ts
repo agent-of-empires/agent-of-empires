@@ -35,6 +35,18 @@ export const parseServers = (settings: SettingsResponse | null | undefined): Ser
 /** True once saved, the reason when the list refuses the change or the save can't be confirmed, false when it failed. */
 export type ServerSave = true | false | string;
 
+const SERVERS_SAVED_EVENT = "aoe:servers-saved";
+
+/** Hands `listener` the other servers as each confirmed edit leaves them, so it needs no read that could fail. */
+export function onServersSaved(listener: (others: SavedServer[]) => void): () => void {
+  const handle = (e: Event) => listener((e as CustomEvent<SavedServer[]>).detail);
+  window.addEventListener(SERVERS_SAVED_EVENT, handle);
+  return () => window.removeEventListener(SERVERS_SAVED_EVENT, handle);
+}
+
+const announceSaved = (others: SavedServer[]) =>
+  window.dispatchEvent(new CustomEvent(SERVERS_SAVED_EVENT, { detail: others }));
+
 const MAX_SENDS = 2;
 
 /** Applies `edit` to the list as the Daemon has it now, which another window may have changed. After an unconfirmed
@@ -49,11 +61,13 @@ async function saveEdit(edit: (now: SavedServer[]) => SavedServer[] | string): P
     if (typeof next === "string") return next;
     if (next.length === now.length) {
       notifySettingsChanged();
+      announceSaved(now);
       return true;
     }
     if (sends === MAX_SENDS) return UNCERTAIN_ERROR;
     const servers = next.map((s) => `${s.name}=${s.address}`);
     const outcome = await updateSettings({ web: { servers } }, undefined, signal);
+    if (outcome === "committed") announceSaved(next);
     if (outcome !== "uncertain") return outcome === "committed";
   }
 }

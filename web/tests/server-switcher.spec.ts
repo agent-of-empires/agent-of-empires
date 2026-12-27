@@ -53,3 +53,43 @@ test("the switcher adds a server by keyboard, gives the focus back, and opens th
   await page.goBack();
   await expect(switcher).toBeVisible();
 });
+
+test("the switcher drops a server removed in Settings when the settings can't be read again", async ({ page }) => {
+  let saved = false;
+  await mockStaticApis(page);
+  await mockSettingsApis(page, {
+    schema: [
+      {
+        section: "web",
+        field: "servers",
+        label: "Other servers",
+        category: "Web",
+        description: "",
+        advanced: false,
+        profile_overridable: false,
+        web_tab: "security",
+        widget: { kind: "custom", id: "servers" },
+        validation: { rule: "none" },
+        web_write: { policy: "allow" },
+      },
+    ],
+  });
+  await page.route(
+    (url) => url.pathname === "/api/settings",
+    async (r) => {
+      if (r.request().method() === "PATCH") saved = true;
+      else if (saved) return r.fulfill({ status: 503, json: {} });
+      await r.fulfill({ json: { web: { servers: ["Work=https://work.example.com", "Lab=https://lab.example.com"] } } });
+    },
+  );
+  await page.goto("/");
+  const switcher = page.getByRole("button", { name: "switch server" });
+  await switcher.click();
+  await page.getByRole("menuitem", { name: "Manage servers" }).click();
+  await page.getByRole("button", { name: "Remove Work" }).click();
+  await expect.poll(() => saved).toBe(true);
+  await page.goBack();
+  await switcher.click();
+  await expect(page.getByRole("menuitemradio", { name: "Lab" })).toBeVisible();
+  await expect(page.getByRole("menuitemradio", { name: "Work" })).toHaveCount(0);
+});
