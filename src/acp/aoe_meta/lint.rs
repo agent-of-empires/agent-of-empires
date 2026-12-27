@@ -48,6 +48,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
     let mut leases: HashSet<String> = HashSet::new();
     // Open background tasks and workflow runs, by primitive and id.
     let mut runs: HashSet<(&'static str, String)> = HashSet::new();
+    let mut started: HashSet<String> = HashSet::new();
     let mut order: ArrivalOrder<Seen> = ArrivalOrder::default();
     let mut session: Option<String> = None;
     // Session carried by updates before the first result.
@@ -79,6 +80,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 keys.clear();
                 leases.clear();
                 runs.clear();
+                started.clear();
                 order.session_reset();
             }
             session = Some(id.to_string());
@@ -194,6 +196,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             tool_call_id: update
                 .get("toolCallId")
                 .and_then(|id| id.as_str())
+                .filter(|_| !foreign)
                 .map(str::to_string),
             envelope: envelope.clone(),
         };
@@ -205,6 +208,17 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             }
         };
         for seen in delivered {
+            // An ephemeral frame never reaches the reducer, so it starts nothing.
+            let ephemeral = seen.envelope.as_ref().and_then(|e| e.ephemeral) == Some(true);
+            if let Some(call) = &seen.tool_call_id {
+                if seen.update_kind == "tool_call" && !ephemeral && !started.insert(call.clone()) {
+                    add(
+                        seen.line,
+                        "tool_call_replayed",
+                        format!("tool_call {call:?} was already started"),
+                    );
+                }
+            }
             let Some(env) = seen.envelope else { continue };
             if seen.update_kind != "tool_call"
                 && (env.parent_tool_call.is_some()
@@ -360,6 +374,42 @@ mod tests {
             .map(|f| (f.line, f.code))
             .collect();
         assert_eq!(found, [(3, "lifecycle_unknown"), (5, "lifecycle_unknown")]);
+    }
+
+    #[test]
+    fn a_second_tool_call_for_a_started_id_is_a_replay() {
+        let update = |session: &str, id: &str, aoe: Option<serde_json::Value>| {
+            let mut frame = json!({"method": "session/update", "params": {"sessionId": session,
+                "update": {"sessionUpdate": "tool_call", "toolCallId": id, "title": "T"}}});
+            if let Some(aoe) = aoe {
+                frame["params"]["update"]["_meta"] = json!({"aoe": aoe});
+            }
+            frame.to_string()
+        };
+        let new_session = |id: &str| json!({"result": {"sessionId": id}}).to_string();
+        let keyed = Some(json!({"v": 4, "key": "k1"}));
+        let stream = [
+            new_session("s"),
+            update("s", "a", None),
+            // The annotated copy of a plain adapter frame.
+            update("s", "a", Some(json!({"v": 4, "key": "k0"}))),
+            update("s", "b", keyed.clone()),
+            update("s", "b", keyed),
+            update(
+                "s",
+                "b",
+                Some(json!({"v": 4, "key": "k2", "ephemeral": true})),
+            ),
+            update("other", "b", None),
+            new_session("t"),
+            update("t", "a", None),
+        ]
+        .join("\n");
+        let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| (f.line, f.code))
+            .collect();
+        assert_eq!(found, [(3, "tool_call_replayed")]);
     }
 
     #[test]
