@@ -230,6 +230,24 @@ impl DeviceCodes {
         self.live(Instant::now()).clear();
     }
 
+    /// Whether [`Self::collect`] would give the browser that claimed `code` with `binding` its login
+    /// now. `None` once the code has ended for it.
+    pub fn may_collect(&self, code: &str, binding: &[u8], now: Instant) -> Option<bool> {
+        let (code, binding) = (hash(normalize(code).as_bytes()), hash(binding));
+        let codes = self.live(now);
+        let live = codes.iter().find(|live| same(&live.code_hash, &code))?;
+        match &live.stage {
+            Stage::Claimed(claim) if same(&claim.binding_hash, &binding) => Some(false),
+            Stage::Allowed(claim) if same(&claim.binding_hash, &binding) => Some(true),
+            Stage::SignedIn {
+                binding_hash,
+                again_until,
+                ..
+            } if same(binding_hash, &binding) && now < *again_until => Some(true),
+            _ => None,
+        }
+    }
+
     /// The login of the browser that claimed `code` with `binding`, once it is allowed. The same
     /// browser may ask again for a while, as when the answer was lost or two tabs ask, and gets the
     /// same login.
@@ -491,10 +509,14 @@ pub async fn claim_handler(
 pub struct CollectRequest {
     code: String,
     device_binding_secret: String,
+    /// Sign in. Without it the answer only says whether the device may: the login cookie is for
+    /// every tab of the browser, so a tab that nobody waits in any more must not bring one.
+    #[serde(default)]
+    finish: bool,
 }
 
 /// POST /api/login/device/collect, without sign-in: the code and the binding secret that claimed it
-/// are the credential. Signs the device in once it is allowed.
+/// are the credential.
 pub async fn collect_handler(
     State(state): State<Arc<AppState>>,
     caller: Option<Extension<CredentialFreeCaller>>,
@@ -510,17 +532,25 @@ pub async fn collect_handler(
     let Some(binding) = decode_binding_secret(&request.device_binding_secret) else {
         return bad_request();
     };
+    let waiting = || {
+        let body = Json(serde_json::json!({ "ok": false }));
+        (StatusCode::ACCEPTED, body).into_response()
+    };
+    if !request.finish {
+        let codes = &state.login_manager.device_codes;
+        return match codes.may_collect(&request.code, &binding, Instant::now()) {
+            Some(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+            Some(false) => waiting(),
+            None => ended(),
+        };
+    }
     let device = user_agent(&headers);
     match state
         .login_manager
         .sign_in_device(&request.code, &binding, ip, device)
         .await
     {
-        Collect::Waiting => (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "ok": false })),
-        )
-            .into_response(),
+        Collect::Waiting => waiting(),
         Collect::SignedIn { login, first } => {
             if first {
                 tracing::info!(target: "auth.device_code", %ip, "new device signed in");
@@ -597,6 +627,7 @@ mod tests {
             .claim(&unseen.code, &PHONE, "phone", ip(), now)
             .unwrap();
 
+        assert_eq!(codes.may_collect(&typed, &PHONE, now), Some(false));
         assert_eq!(codes.collect(&typed, &PHONE, now), Collect::Waiting);
         assert!(!codes.allow(&new.id, Some("another session"), now));
         assert!(codes.allow(&new.id, OWNER, now));
@@ -605,6 +636,9 @@ mod tests {
         codes.start(OWNER, now);
         assert_eq!(codes.collect(&unseen.code, &PHONE, now), Collect::Waiting);
         assert_eq!(codes.collect(&new.code, &OTHER, now), Collect::Ended);
+        // Asking signs nobody in.
+        assert_eq!(codes.may_collect(&new.code, &OTHER, now), None);
+        assert_eq!(codes.may_collect(&typed, &PHONE, now), Some(true));
         assert_eq!(
             codes.status(&new.id, OWNER, now),
             Some(DeviceCodeStatus::Allowed)
@@ -633,13 +667,18 @@ mod tests {
 
         let late = now + COLLECT_GRACE - Duration::from_secs(1);
         assert_eq!(collect(&OTHER, late), Collect::Ended);
+        assert_eq!(codes.may_collect(&new.code, &OTHER, late), None);
+        // Another tab of that browser goes on to the same login.
+        assert_eq!(codes.may_collect(&new.code, &PHONE, late), Some(true));
         let again = Collect::SignedIn {
             login: login.clone(),
             first: false,
         };
         codes.close_for_session("owner");
         assert_eq!(collect(&PHONE, late), again, "whoever allowed it left");
-        assert_eq!(collect(&PHONE, now + COLLECT_GRACE), Collect::Ended);
+        let over = now + COLLECT_GRACE;
+        assert_eq!(collect(&PHONE, over), Collect::Ended);
+        assert_eq!(codes.may_collect(&new.code, &PHONE, over), None);
         codes.close_for_session(&login);
         assert_eq!(collect(&PHONE, late), Collect::Ended, "revoked");
     }
@@ -694,6 +733,14 @@ mod tests {
         codes.claim(&new.code, &PHONE, "", ip(), now).unwrap();
         let after = now + CODE_LIFETIME;
         assert!(!codes.allow(&new.id, OWNER, after));
+        assert_eq!(codes.collect(&new.code, &PHONE, after), Collect::Ended);
+
+        // So does an allowed one whose device only asked, because someone went back on it.
+        let (codes, new) = started(now);
+        codes.claim(&new.code, &PHONE, "", ip(), now).unwrap();
+        assert!(codes.allow(&new.id, OWNER, now));
+        assert_eq!(codes.may_collect(&new.code, &PHONE, now), Some(true));
+        assert_eq!(codes.status(&new.id, OWNER, after), None);
         assert_eq!(codes.collect(&new.code, &PHONE, after), Collect::Ended);
     }
 
@@ -821,21 +868,34 @@ mod tests {
         assert_eq!(seen["state"], "claimed");
         assert_eq!(seen["number"], claimed["number"]);
 
-        let (status, headers, _) = dash
-            .send("POST", COLLECT, ORIGIN, None, phone.clone())
-            .await;
-        assert_eq!(status, StatusCode::ACCEPTED);
-        assert!(headers.get("set-cookie").is_none(), "signed in too early");
+        let mut finish = phone.clone();
+        finish["finish"] = true.into();
+        for early in [&phone, &finish] {
+            let (status, headers, _) = dash
+                .send("POST", COLLECT, ORIGIN, None, early.clone())
+                .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert!(headers.get("set-cookie").is_none(), "signed in too early");
+        }
         let allow = format!("{one}/allow");
         let (status, ..) = dash
             .send("POST", &allow, ORIGIN, desktop, none.clone())
             .await;
         assert_eq!(status, StatusCode::OK);
+        let manager = &dash.state.login_manager;
+        let (status, headers, _) = dash.send("POST", COLLECT, ORIGIN, None, phone).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("set-cookie").is_none(), "only asked");
+        assert_eq!(manager.device_snapshot(None).await.len(), 1);
+        let mut stranger = finish.clone();
+        stranger["device_binding_secret"] = URL_SAFE_NO_PAD.encode(OTHER).into();
+        let (status, ..) = dash.send("POST", COLLECT, ORIGIN, None, stranger).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         // The first answer is lost, so the phone asks again. So is the first save.
         let mut logins = Vec::new();
         for _ in 0..2 {
             let (status, headers, _) = dash
-                .send("POST", COLLECT, ORIGIN, None, phone.clone())
+                .send("POST", COLLECT, ORIGIN, None, finish.clone())
                 .await;
             assert_eq!(status, StatusCode::OK);
             let cookie = headers["set-cookie"].to_str().unwrap();
@@ -849,8 +909,8 @@ mod tests {
         }
         let session = &logins[0];
         assert_eq!(session, &logins[1], "whichever answer comes last");
+        assert_eq!(manager.device_snapshot(None).await.len(), 2);
 
-        let manager = &dash.state.login_manager;
         assert!(manager.validate_session(session, &PHONE).await);
         assert!(!manager.is_elevated(session).await);
 
@@ -873,7 +933,7 @@ mod tests {
         assert!(!manager.session_live(session).await);
         assert!(!subscription_is_current(push, manager, &bound).await);
         assert!(manager.session_live(&maker).await);
-        let (status, ..) = dash.send("POST", COLLECT, ORIGIN, None, phone).await;
+        let (status, ..) = dash.send("POST", COLLECT, ORIGIN, None, finish).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "revoked, so not again");
 
         let logged = String::from_utf8(logged.lock().unwrap().clone()).unwrap();

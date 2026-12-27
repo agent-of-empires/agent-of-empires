@@ -71,7 +71,7 @@ test("a scanned code leaves the address bar and signs the phone in after Allow, 
   let hung = false;
   await page.route("**/api/login/device/collect", (r) => {
     if (!allowed) return r.fulfill({ status: 202, json: { ok: false } });
-    if (hung) return r.fulfill({ json: { ok: true } });
+    if (hung || !r.request().postDataJSON().finish) return r.fulfill({ json: { ok: true } });
     hung = true;
   });
   const claim = page.waitForRequest("**/api/login/device/claim");
@@ -81,6 +81,8 @@ test("a scanned code leaves the address bar and signs the phone in after Allow, 
   expect(new URL(page.url()).hash).toBe("");
 
   allowed = true;
+  await expect(page.getByText("Signing in…")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Back" })).toBeHidden();
   await expect(page.locator("header").first()).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId("device-number")).toBeHidden();
 });

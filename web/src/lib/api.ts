@@ -3477,13 +3477,17 @@ export function claimDeviceCode(code: string): Promise<{ ok: true; number: numbe
   });
 }
 
-/** Ask, on the new device, whether the code it used was allowed; the answer that says so signs it in. A failure to reach the Daemon,
- *  as when a phone sleeps, keeps it waiting: only the Daemon's own refusal ends the wait. */
-export function collectDeviceSignIn(code: string): Promise<{ ok: boolean; waiting?: boolean; error?: string }> {
+/** Ask, on the new device, whether the code it used was allowed. Only with `finish` does an ok answer sign in, and then
+ *  every tab of this browser. A failure to reach the Daemon, as when a phone sleeps, keeps it waiting: only the Daemon's
+ *  own refusal ends the wait. */
+export function collectDeviceSignIn(
+  code: string,
+  finish: boolean,
+): Promise<{ ok: boolean; waiting?: boolean; error?: string }> {
   return withBindingSecret("Could not access device binding for this browser", async (secret) => {
     const reply = await send(
       "/api/login/device/collect",
-      withDeadline(jsonInit("POST", { code, device_binding_secret: secret })),
+      withDeadline(jsonInit("POST", { code, device_binding_secret: secret, finish })),
     ).catch(() => null);
     if (!reply) return { ok: false, waiting: true };
     const { ok, status, payload } = reply;

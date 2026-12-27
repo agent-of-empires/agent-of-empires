@@ -3,12 +3,11 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DeviceSignIn } from "../DeviceSignIn";
-import { claimDeviceCode, collectDeviceSignIn, logout } from "../../lib/api";
+import { claimDeviceCode, collectDeviceSignIn } from "../../lib/api";
 
 vi.mock("../../lib/api", () => ({
   claimDeviceCode: vi.fn(),
   collectDeviceSignIn: vi.fn(),
-  logout: vi.fn(),
 }));
 
 const tick = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
@@ -41,9 +40,23 @@ it("shows the number for a typed code and signs in only after Allow", async () =
   await tick(3000);
   expect(onSuccess).not.toHaveBeenCalled();
 
-  vi.mocked(collectDeviceSignIn).mockResolvedValue({ ok: true });
+  expect(collectDeviceSignIn).not.toHaveBeenCalledWith("BCDFGHJK", true);
+
+  // The answer that signs in gets lost once.
+  let finished!: (value: { ok: boolean; waiting?: boolean }) => void;
+  vi.mocked(collectDeviceSignIn).mockImplementation((_code, finish) =>
+    finish ? new Promise((resolve) => (finished = resolve)) : Promise.resolve({ ok: true }),
+  );
   await tick(1500);
-  expect(collectDeviceSignIn).toHaveBeenLastCalledWith("BCDFGHJK");
+  screen.getByText(/Signing in/);
+  expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+  expect(document.activeElement).not.toBe(document.body);
+  finished({ ok: false, waiting: true });
+  await tick(1500);
+  expect(onSuccess).not.toHaveBeenCalled();
+  finished({ ok: true });
+  await tick();
+  expect(collectDeviceSignIn).toHaveBeenLastCalledWith("BCDFGHJK", true);
   expect(onSuccess).toHaveBeenCalledOnce();
 });
 
@@ -92,7 +105,6 @@ it("goes back to an empty code field while waiting, and a late Allow signs nobod
 
   answer({ ok: true });
   await tick(5000);
-  expect(logout).toHaveBeenCalledOnce();
   expect(onSuccess).not.toHaveBeenCalled();
-  expect(collectDeviceSignIn).toHaveBeenCalledOnce();
+  expect(collectDeviceSignIn).toHaveBeenCalledExactlyOnceWith("BCDFGHJK", false);
 });
