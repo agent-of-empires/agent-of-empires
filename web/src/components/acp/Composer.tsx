@@ -335,9 +335,7 @@ export function Composer(props: Props) {
   const retireDictation = useCallback(() => {
     const { text } = client.getState();
     if (!text.trim() && attachments.supported.length === 0) return;
-    const { promise, resolve } = Promise.withResolvers<boolean>();
-    settling.current.set(text.trim(), resolve);
-    dictation.sent(text, promise);
+    dictation.sent(text, new Promise((resolve) => settling.current.set(text.trim(), resolve)));
     dictated.current = false;
   }, [client, attachments.supported, dictation]);
   const submitComposer = useCallback(() => {
