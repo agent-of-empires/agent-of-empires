@@ -2578,9 +2578,15 @@ mod tests {
                             "agent": "claude", "store": "s", "winner": "aoe", "fingerprint": "f",
                         }))
                         .unwrap();
-                        mcp::resolve_mcp_conflict(State(state), Path("srv".into()), Ok(Json(body)))
-                            .await
-                            .into_response()
+                        mcp::resolve_mcp_conflict(
+                            State(state),
+                            Path("srv".into()),
+                            None,
+                            None,
+                            Ok(Json(body)),
+                        )
+                        .await
+                        .into_response()
                     }
                     .boxed()
                 },

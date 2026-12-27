@@ -12,17 +12,19 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    Json,
+    Extension, Json,
 };
 use serde::Deserialize;
 
-use super::mutation_guard::ElevatedMutationGuard;
+use super::mutation_guard::{mutation_gate, ElevatedMutationGuard};
 use super::{api_error, api_error_with_code_header, AppState};
 use crate::daemon::{
     ApiErrorCode, McpPluginListStatus, McpPluginListing, McpToggleInherited, McpToggleLayer,
     McpToggleList, McpToggleQuery, McpToggleRow, McpToggleTarget, McpToggleWrite,
 };
 use crate::plugin::mcp_serve::PluginListStatus;
+use crate::server::auth::AuthenticatedBrowserSession;
+use crate::server::principal::{authorize, Capability, Principal};
 use crate::session::config::profile_config;
 use crate::session::mcp::mcp_model::{
     self, McpProvenance, ResolvedMcpServer, ToggleRow, ToggleRowKind, ToggleScope,
@@ -156,6 +158,8 @@ pub struct ResolveConflictBody {
 pub async fn resolve_mcp_conflict(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    session: Option<Extension<AuthenticatedBrowserSession>>,
+    principal: Option<Extension<Principal>>,
     body: Result<Json<ResolveConflictBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
@@ -183,6 +187,14 @@ pub async fn resolve_mcp_conflict(
                 .into_response()
         }
     };
+
+    // Keeping AoE's version writes the global mcp.json, so it needs what creating a server does.
+    if winner == ConflictWinner::Aoe {
+        let local_owner = authorize(principal.as_deref(), Capability::SkipElevation);
+        if let Err(resp) = mutation_gate(&state, session.as_deref(), local_owner).await {
+            return resp;
+        }
+    }
 
     let (agent, winner_label, server) = (body.agent.clone(), body.winner.clone(), name.clone());
     let result = state
@@ -239,16 +251,10 @@ pub struct KeptServerBody {
 /// into the global `mcp.json`.
 pub async fn keep_mcp_server(
     State(state): State<Arc<AppState>>,
+    _guard: ElevatedMutationGuard,
     Path(name): Path<String>,
     body: Result<Json<KeptServerBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
-    if state.read_only {
-        return super::read_only_response();
-    }
-    // CityHall renders the MCP servers tab read-only (display only).
-    if let Some(resp) = super::cityhall_block(&state) {
-        return resp;
-    }
     let Ok(Json(body)) = body else {
         return bad_body();
     };
