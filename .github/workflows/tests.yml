@@ -554,6 +554,8 @@ jobs:
       # one per runner. It replaces kache, whose S3 role needs RunsOn.
       # The runner empties RUNNER_TEMP before and after each job, so what tests
       # leave in TMPDIR goes with it. Keep that path short: tests bind sockets there.
+      # The runner's folder above it holds a `.env`, and aoe refuses a managed
+      # Gemini session on the host below a folder with one.
       - name: Use persistent target dir and own temp dir
         if: runner.environment == 'self-hosted'
         run: |
@@ -625,9 +627,16 @@ jobs:
           # job, and some of the folders may be its own.
           if pgrep -x -u "$(id -u)" Runner.Worker; then : > "$left"; fi
           { echo "$RUNNER_TEMP/t"; cat "$left"; } | while read -r dir; do
-            mount | sed -n 's/^.* on \(.*\) (.*/\1/p' | { grep -F "$dir/" || true; } |
-              while read -r volume; do hdiutil detach -force "$volume" || true; done
-            rm -rf "$dir" || true
+            mount | sed -n 's/^.* on \(.*\) (.*/\1/p' | { grep -F "$dir/" || true; } | {
+              attached=
+              while read -r volume; do hdiutil detach -force "$volume" || attached=1; done
+              # The image file lies beside its mount point; keep it while attached.
+              if [ -n "$attached" ]; then
+                echo "Kept $dir: a disk image in it could not be detached."
+              else
+                rm -rf "$dir" || true
+              fi
+            }
           done
 
   vitest:
