@@ -249,6 +249,15 @@ fn relocate_to_trash(inst: &mut Instance, remove_container: bool) -> RelocateOut
         Err((reason, true)) => return RelocateOutcome::ContainerRemovalRequired { reason },
         Err((reason, false)) => return RelocateOutcome::Failed { reason },
     };
+    let failed = |mut reason: String| {
+        if remove_container && is_sandboxed(inst) {
+            reason.push_str(
+                ". The session's sandbox container had already been removed; the next start \
+                 creates a new one",
+            );
+        }
+        RelocateOutcome::Failed { reason }
+    };
 
     let main_repo = inst
         .worktree_info
@@ -257,17 +266,11 @@ fn relocate_to_trash(inst: &mut Instance, remove_container: bool) -> RelocateOut
         .unwrap_or_default();
     let git = match GitWorktree::new(PathBuf::from(&main_repo)) {
         Ok(g) => g,
-        Err(e) => {
-            return RelocateOutcome::Failed {
-                reason: format!("open main repo {main_repo}: {e}"),
-            }
-        }
+        Err(e) => return failed(format!("open main repo {main_repo}: {e}")),
     };
     if let Some(parent) = target.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
-            return RelocateOutcome::Failed {
-                reason: format!("create {}: {e}", parent.display()),
-            };
+            return failed(format!("create {}: {e}", parent.display()));
         }
     }
     let warning = match git.move_worktree(&current, &target) {
@@ -276,7 +279,7 @@ fn relocate_to_trash(inst: &mut Instance, remove_container: bool) -> RelocateOut
             let reason = format!("git worktree move: {e}");
             return match released.still_holds(&reason) {
                 Some(reason) => RelocateOutcome::ContainerRemovalRequired { reason },
-                None => RelocateOutcome::Failed { reason },
+                None => failed(reason),
             };
         }
     };
