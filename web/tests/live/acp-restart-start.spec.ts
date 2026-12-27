@@ -58,6 +58,15 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
       await check();
     }).toPass({ timeout: 15_000 });
   };
+  // Let list polling continue while one actual click waits for actionability.
+  const clickRestart = async () => {
+    await page.clock.resume();
+    try {
+      await restart.click();
+    } finally {
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+    }
+  };
   const waitForRestartOffer = async () => {
     await expect(async () => {
       const [list] = await Promise.all([
@@ -90,7 +99,7 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   // Freeze the page clock so the replacement's line cannot reach 30 s on its own before the checks below.
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   const restarted = page.waitForResponse((r) => r.url().endsWith("/acp/restart") && r.request().method() === "POST");
-  await whilePolling(() => restart.click({ timeout: 500 }));
+  await clickRestart();
   const res = await restarted;
   expect(res.request().postDataJSON()).toEqual({});
   expect(res.status(), await res.text()).toBe(200);
@@ -105,7 +114,7 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   await expect(line.getByTestId("startup-wait-elapsed")).toHaveText(/^0:[012]\d$/);
   await waitForRestartOffer();
   const again = page.waitForResponse((r) => r.url().endsWith("/acp/restart") && r.request().method() === "POST");
-  await whilePolling(() => restart.click({ timeout: 500 }));
+  await clickRestart();
   expect((await again).status()).toBe(200);
 
   await expect

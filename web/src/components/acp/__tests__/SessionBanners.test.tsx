@@ -340,7 +340,7 @@ describe("StartupWaitLine", () => {
   });
   /** What StructuredView gives SessionBanners and the Stopped card, with a sent prompt waiting on the start and the
    *  restart held. */
-  function renderOwner() {
+  function renderOwner(initiallyStopped = false) {
     vi.useFakeTimers();
     reducedMotion(true);
     let respond!: (res: unknown) => void;
@@ -355,7 +355,13 @@ describe("StartupWaitLine", () => {
       ),
     );
     let dispatch!: (action: Action) => void;
-    function Owner({ worker }: { worker: "absent" | "stopping" | "running" | "resuming" }) {
+    function Owner({
+      worker,
+      sessionStopped,
+    }: {
+      worker: "absent" | "stopping" | "running" | "resuming";
+      sessionStopped: boolean;
+    }) {
       const [state, send] = useReducer(reducer, reducer(emptyAcpState(), frame(1, { UserPromptSent: { text: "hi" } })));
       dispatch = send;
       const connection = {
@@ -394,6 +400,7 @@ describe("StartupWaitLine", () => {
             onRestarted={(epoch) => send({ kind: "restart_started", epoch })}
             onRestartFailed={(epoch, message) => send({ kind: "restart_failed", epoch, message })}
             acpWorkerState={worker}
+            sessionStopped={sessionStopped}
             trashedAt={null}
             archivedAt={null}
             snoozedUntil={null}
@@ -411,9 +418,10 @@ describe("StartupWaitLine", () => {
         </>
       );
     }
-    const { rerender } = render(<Owner worker="resuming" />);
+    const { rerender } = render(<Owner worker="resuming" sessionStopped={initiallyStopped} />);
     return {
-      poll: (worker: "absent" | "stopping" | "running" | "resuming") => rerender(<Owner worker={worker} />),
+      poll: (worker: "absent" | "stopping" | "running" | "resuming", sessionStopped = false) =>
+        rerender(<Owner worker={worker} sessionStopped={sessionStopped} />),
       dispatch: (action: Action) => act(() => dispatch(action)),
       respond: (status: number, body: string) =>
         act(async () =>
@@ -428,9 +436,9 @@ describe("StartupWaitLine", () => {
   const restartFailure = () => screen.queryByTestId("worker-stopped-restart-failure")?.textContent ?? null;
 
   it("keeps the restarted startup clock through stale stopping and absent list rows", async () => {
-    const owner = renderOwner();
+    const owner = renderOwner(true);
     act(() => vi.advanceTimersByTime(15_000));
-    owner.poll("absent");
+    owner.poll("absent", true);
     expect(screen.queryByTestId("startup-wait-line")).toBeNull();
     act(() => vi.advanceTimersByTime(15_000));
     owner.poll("running");
@@ -451,8 +459,11 @@ describe("StartupWaitLine", () => {
     expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
     expect(screen.getByRole("button", { name: "Restart Claude Code" })).not.toBeNull();
     owner.dispatch(frame(3, { Stopped: { reason: "user_stopped" } }));
-    owner.poll("absent");
+    owner.poll("absent", true);
     expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    act(() => vi.advanceTimersByTime(20_000));
+    owner.poll("resuming");
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
     owner.dispatch(frame(4, { AcpSessionAssigned: { acp_session_id: "acp-2" } }));
     owner.poll("running");
     expect(screen.queryByTestId("startup-wait-line")).toBeNull();

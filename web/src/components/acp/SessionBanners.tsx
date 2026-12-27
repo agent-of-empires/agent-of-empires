@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 
 import { useLatestRef } from "../../hooks/useLatestRef";
-import { useRespawnSession } from "../../hooks/useRespawnSession";
+import { useRespawnSession, type RespawnState } from "../../hooks/useRespawnSession";
 import type { AcpState } from "../../lib/acpTypes";
 import { RATTLES } from "../../lib/rattles";
 import { IntegrationLostBanner } from "./IntegrationLostBanner";
@@ -17,6 +17,7 @@ export function SessionBanners({
   tool,
   state,
   acpWorkerState,
+  sessionStopped = false,
   trashedAt,
   archivedAt,
   snoozedUntil,
@@ -39,6 +40,8 @@ export function SessionBanners({
   onRestarted?: (epoch: number, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string) => void;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
+  /** The row's durable Stop, rather than an old Worker's restart stop event. */
+  sessionStopped?: boolean;
   trashedAt: string | null;
   archivedAt: string | null;
   snoozedUntil: string | null;
@@ -59,13 +62,29 @@ export function SessionBanners({
   const errorMessage = state.interactionError?.message ?? state.lastError;
   // A list poll can temporarily hide the startup line without ending the start. Keep its
   // clock until an authoritative lifecycle event, but do not claim an absent Worker is starting.
-  const [episode, setEpisode] = useState<{ sessionId: string; epoch: number; agent: string } | null>(null);
-  const sameEpisode = episode?.sessionId === sessionId && episode.epoch === state.restartEpoch;
-  const previousAgent = sameEpisode ? episode.agent : null;
-  const ended = state.sessionAssigned || state.startupError || state.workerStopped || state.workerRestarting;
-  const clockAgent = startingAgent ?? (ended ? null : previousAgent);
-  if (clockAgent !== previousAgent || (episode && !sameEpisode)) {
-    setEpisode(clockAgent ? { sessionId, epoch: state.restartEpoch, agent: clockAgent } : null);
+  const [episode, setEpisode] = useState<{
+    sessionId: string;
+    epoch: number;
+    agent: string;
+    nonStoppedSeen: boolean;
+  } | null>(null);
+  const previous = episode?.sessionId === sessionId && episode.epoch === state.restartEpoch ? episode : null;
+  // A stale Stopped row from before a launch is not a new Stop. Once the list
+  // has shown a non-stopped row, a durable Stop ends this episode.
+  const nonStoppedSeen = !!previous?.nonStoppedSeen || !sessionStopped;
+  const ended =
+    state.sessionAssigned ||
+    state.startupError ||
+    state.workerStopped ||
+    state.workerRestarting ||
+    (sessionStopped && previous?.nonStoppedSeen);
+  const clockAgent = startingAgent ?? (ended ? null : (previous?.agent ?? null));
+  if (
+    clockAgent !== (previous?.agent ?? null) ||
+    (episode && !previous) ||
+    (clockAgent && nonStoppedSeen !== previous?.nonStoppedSeen)
+  ) {
+    setEpisode(clockAgent ? { sessionId, epoch: state.restartEpoch, agent: clockAgent, nonStoppedSeen } : null);
   }
   return (
     <>
@@ -163,9 +182,6 @@ export function StartupWaitLine({
   onRestartFailed?: (epoch: number, message: string) => void;
 }) {
   const [startedAt, setStartedAt] = useState(() => Date.now());
-  const [seconds, setSeconds] = useState(0);
-  const [frame, setFrame] = useState(0);
-  const [still] = useState(reducedMotion);
   const mounted = useRef(true);
   const visibleRef = useLatestRef(visible);
   useEffect(() => {
@@ -187,29 +203,63 @@ export function StartupWaitLine({
         onRestartFailed?.(restartEpoch, error);
     },
   });
-  useEffect(() => {
-    const tick = setInterval(() => setSeconds(Math.floor((Date.now() - startedAt) / 1000)), 1000);
-    return () => clearInterval(tick);
-  }, [startedAt]);
-  useEffect(() => {
-    if (still || !visible) return;
-    const spin = setInterval(() => setFrame((f) => (f + 1) % RATTLES.breathe.frames.length), RATTLES.breathe.interval);
-    return () => clearInterval(spin);
-  }, [still, visible]);
-  const glyph = still ? "⣿" : RATTLES.breathe.frames[frame];
-  const elapsed = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const restart = async () => {
     const epoch = restartEpoch;
     if (!(await respawn())) return;
     onRestarted?.(epoch);
     setStartedAt(Date.now());
-    setSeconds(0);
   };
+  return visible ? (
+    <StartupWaitDisplay
+      key={startedAt}
+      startedAt={startedAt}
+      agent={agent}
+      queuedPending={queuedPending}
+      canRestart={canRestart}
+      restartState={restartState}
+      restartError={restartError}
+      restart={restart}
+    />
+  ) : null;
+}
+
+/** Only a visible clock ticks; a reappearing line counts from the episode's original time. */
+function StartupWaitDisplay({
+  startedAt,
+  agent,
+  queuedPending,
+  canRestart,
+  restartState,
+  restartError,
+  restart,
+}: {
+  startedAt: number;
+  agent: string;
+  queuedPending: boolean;
+  canRestart: boolean;
+  restartState: RespawnState;
+  restartError: string | null;
+  restart: () => Promise<void>;
+}) {
+  const count = () => Math.floor((Date.now() - startedAt) / 1000);
+  const [seconds, setSeconds] = useState(count);
+  const [frame, setFrame] = useState(0);
+  const [still] = useState(reducedMotion);
+  useEffect(() => {
+    const tick = setInterval(() => setSeconds(Math.floor((Date.now() - startedAt) / 1000)), 1000);
+    return () => clearInterval(tick);
+  }, [startedAt]);
+  useEffect(() => {
+    if (still) return;
+    const spin = setInterval(() => setFrame((f) => (f + 1) % RATTLES.breathe.frames.length), RATTLES.breathe.interval);
+    return () => clearInterval(spin);
+  }, [still]);
+  const glyph = still ? "⣿" : RATTLES.breathe.frames[frame];
+  const elapsed = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const costId = useId();
   const cost = queuedPending ? `Queued messages are sent once ${agent} is ready.` : "";
   const offerRestart =
     canRestart && (seconds >= RESTART_OFFERED_AFTER_S || restartState === "retrying" || restartState === "failed");
-  if (!visible) return null;
   return (
     <div
       data-testid="startup-wait-line"
