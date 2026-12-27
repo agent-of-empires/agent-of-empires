@@ -103,7 +103,7 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
       if (index >= 1 && !(await killTerminal(sessionId, index))) return;
       const at = currentTabs().filter(tabAvailable).indexOf(tabId);
       const focused = document.activeElement;
-      flushSync(() => closeTab(tabId));
+      flushSync(() => closeTab(tabId, tabAvailable));
       if (focused?.isConnected) return;
       const left = [...document.querySelectorAll<HTMLElement>(`[${PAGE_PANEL_ATTR}] [role=tab]`)];
       (left.at(Math.min(at, left.length - 1)) ?? toggleRef.current)?.focus();

@@ -210,6 +210,14 @@ describe("page terminal panel", () => {
     expect(page.current.panel).toEqual({ open: false, tabs: [], active: null });
   });
 
+  it("shows the visible tab in the closed one's place, past a hidden Session's", () => {
+    const page = renderHook(() => usePagePanel()).result;
+    for (const id of ["home:0", "home:1", "trashed:0", "home:2"]) act(() => page.current.show(`terminal:${id}`));
+    act(() => page.current.show("terminal:home:1"));
+    act(() => page.current.closeTab("terminal:home:1", (id) => id !== "terminal:trashed:0"));
+    expect(page.current.panel.active).toBe("terminal:home:2");
+  });
+
   it("closes a Session's tab there too when the layouts were saved before tabs were shared", () => {
     const sessions = { s1: layout(["terminal:s1:0", "terminal:s1:1"]), s2: layout(["terminal:s2:0"]) };
     localStorage.setItem(V3_KEY, JSON.stringify({ version: 3, sessions }));
