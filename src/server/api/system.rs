@@ -809,6 +809,14 @@ fn apply_machine_patch(
         if patch.pointer("/serve/remote").is_some() {
             updated.serve.tunnel_opt_in = updated.serve.remote;
         }
+        if patch.pointer("/serve/enabled").is_some()
+            && !updated.serve.enabled
+            && updated.serve.bootstrap.take().is_some()
+            && patch.pointer("/serve/remote").is_none()
+        {
+            updated.serve.remote = false;
+            updated.serve.tunnel_opt_in = false;
+        }
         let logging_changed = config.logging.default_level != updated.logging.default_level
             || config.logging.targets != updated.logging.targets;
         *config = updated;
@@ -953,6 +961,7 @@ pub(crate) async fn update_serve_settings(
             super::api_error_with_code_header(ApiErrorCode::LifecycleLocked, error.to_string())
         }
         Ok(Err(error)) => {
+            tracing::warn!(target: "http.api.system", "Web serving settings handoff refused: {error:#}");
             super::api_error_with_code_header(ApiErrorCode::DaemonRestartFailed, error.to_string())
         }
         Err(error) => {

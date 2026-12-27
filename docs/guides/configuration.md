@@ -583,7 +583,7 @@ Checks hit GitHub at most once a day; the dashboard re-polls the cached status h
 
 ## Serve
 
-Background `aoe serve` with `--remote`, `--host`, `--port`, or `--auth` updates a running managed Daemon and saves its Web exposure for future CLI and TUI autostarts. Turn off **Web dashboard on autostart** in global Settings to remove that opt-in. The switch does not affect a running Daemon or disable MCP's separate TCP opt-in. See [Web dashboard recovery](web-dashboard.md#private-api-and-recovery) for failed replacements and credential requirements.
+Background `aoe serve` with `--remote`, `--host`, `--port`, or `--auth` updates a running managed Daemon and saves its Web exposure for future CLI and TUI autostarts. Turn off **Web dashboard on autostart** in global Settings to remove that opt-in. Turning the switch off clears the saved Web launch policy. It does not affect a running Daemon or disable MCP's separate TCP opt-in. See [Web dashboard recovery](web-dashboard.md#private-api-and-recovery) for failed replacements and credential requirements.
 
 ```toml
 [serve]

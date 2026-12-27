@@ -526,19 +526,21 @@ export function SettingsView({
       // The login row and the runtime badge re-read once the change is on the server: when the save commits, or when
       // a fetch confirms an uncertain one.
       const reread =
-        section !== "sandbox"
-          ? undefined
-          : field === "shared_credential"
-            ? () => setCredentialSaves((n) => n + 1)
-            : field === "container_runtime"
-              ? () => setRuntimeSaves((n) => n + 1)
-              : undefined;
+        section === "serve" && field === "enabled"
+          ? reloadSettings
+          : section !== "sandbox"
+            ? undefined
+            : field === "shared_credential"
+              ? () => setCredentialSaves((n) => n + 1)
+              : field === "container_runtime"
+                ? () => setRuntimeSaves((n) => n + 1)
+                : undefined;
       return saveField(selectedProfile, section, field, value, send, 0, reread).then((ok) => {
         if (ok) reread?.();
         return ok;
       });
     },
-    [selectedProfile, cityhall],
+    [selectedProfile, cityhall, reloadSettings],
   );
 
   const session = settings?.session ?? {};

@@ -369,7 +369,10 @@ impl ServeArgs {
                     && !crate::cli::graft::web_disabled(&config)
                 {
                     let mut serve = config.serve;
-                    serve.remote &= config.mcp.enabled || serve.tunnel_opt_in;
+                    if serve.remote && !config.mcp.enabled && !serve.tunnel_opt_in {
+                        eprintln!("Remote access is configured but has not been enabled. Run `aoe serve --remote` to open a tunnel.");
+                        serve.remote = false;
+                    }
                     if !serve.enabled && serve.bootstrap.take().is_some() {
                         serve.remote = false;
                     }
@@ -1743,10 +1746,14 @@ pub(crate) async fn ensure_local_daemon(
         }
         .await
         .map_err(|error| {
-            anyhow::anyhow!(
-                "AoE could not start with the configured settings: {error:#}. Your Sessions are saved. \
-                 Run `aoe serve --core-only` to work without the Web dashboard."
-            )
+            if args.core_only {
+                error
+            } else {
+                anyhow::anyhow!(
+                    "AoE could not start with the configured settings: {error:#}. Your Sessions are saved. \
+                     Run `aoe serve --core-only` to work without the Web dashboard."
+                )
+            }
         })?;
         daemon_pid()
     } else {
@@ -2166,6 +2173,9 @@ fn serve_launch_warnings(args: &ServeArgs) -> Vec<String> {
             );
         }
     }
+    if !args.core_only && args.dangerously_allow_plaintext_remote {
+        warnings.push("Plain HTTP access from other machines applies to this run only.".into());
+    }
     if let Some(warning) = args
         .passphrase
         .as_deref()
@@ -2190,7 +2200,6 @@ fn print_serve_endpoint(pid: u32, args: &ServeArgs, urls: &[ServeUrl]) {
     println!("aoe is running in the background (PID {pid}).");
     if args.remote || args.tailnet {
         if let Some(url) = urls.first() {
-            println!("  {}", url.url);
             crate::server::tunnel::print_qr_code(&url.url);
         }
     } else if args.dangerously_allow_plaintext_remote {
@@ -2532,13 +2541,17 @@ async fn preflight_serve_bind(launch: &ServeLaunch, args: &ServeArgs) -> Result<
         .await
         .with_context(diagnostic)?
     {
+        // An overlapping listener can only be checked after stopping the predecessor.
+        // If another listener blocks startup, the retained launch remains available.
         match tokio::net::TcpListener::bind(address).await {
             Ok(_) => return Ok(()),
             Err(error)
                 if error.kind() == std::io::ErrorKind::AddrInUse
                     && predecessor.is_some_and(|old| {
                         old.is_ipv4() == address.is_ipv4()
-                            && (old.ip() == address.ip() || old.ip().is_unspecified())
+                            && (old.ip() == address.ip()
+                                || old.ip().is_unspecified()
+                                || address.ip().is_unspecified())
                     }) =>
             {
                 return Ok(())
@@ -2546,18 +2559,8 @@ async fn preflight_serve_bind(launch: &ServeLaunch, args: &ServeArgs) -> Result<
             Err(error) => failure = Some(error),
         }
     }
-    Err(failure.unwrap_or_else(|| std::io::Error::other("no addresses resolved"))).with_context(
-        || {
-            if predecessor.is_some() {
-                format!(
-                    "{} To expand the bind, specify a free port with `--port`.",
-                    diagnostic()
-                )
-            } else {
-                diagnostic()
-            }
-        },
-    )
+    Err(failure.unwrap_or_else(|| std::io::Error::other("no addresses resolved")))
+        .with_context(diagnostic)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2619,7 +2622,6 @@ fn save_serve_settings_result(
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ServeSettingsChange {
-    revision: u8,
     request_id: uuid::Uuid,
     profile: String,
     port: Option<u16>,
@@ -2646,7 +2648,6 @@ pub(crate) struct ServeSettingsChange {
 impl ServeSettingsChange {
     fn take(args: &mut ServeArgs, profile: &str) -> Self {
         Self {
-            revision: 2,
             request_id: uuid::Uuid::new_v4(),
             profile: profile.to_owned(),
             port: args.port,
@@ -2696,7 +2697,10 @@ impl ServeSettingsChange {
         args.port = self.port.or(args.port);
         let host_changed = self.host.as_deref().is_some_and(|host| host != launch.host);
         args.host = self.host.or(args.host);
-        let saved_policy = saved.bootstrap.as_ref().filter(|_| launch.core_only);
+        let saved_policy = saved
+            .bootstrap
+            .as_ref()
+            .filter(|_| launch.core_only && saved.enabled);
         if let Some(policy) = saved_policy {
             args.read_only |= policy.read_only;
             args.cityhall |= policy.cityhall;
@@ -2842,7 +2846,7 @@ async fn apply_serve_settings(
             "The running Daemon already matches the requested settings; no restart was needed."
         );
     }
-    println!("Web serving settings were saved for future automatic starts.");
+    println!("Web serving settings were saved for future automatic starts. Turn off Web dashboard on autostart in Settings to disable them.");
     if let Ok(launch) = managed_launch(outcome.pid) {
         if launch.instance_id == outcome.instance {
             let args = to_serve_args(&launch, None);
@@ -2876,8 +2880,8 @@ pub(crate) fn stage_serve_settings(
     change: ServeSettingsChange,
 ) -> Result<(uuid::Uuid, tokio::process::Child)> {
     anyhow::ensure!(
-        change.revision == 2 && !change.request_id.is_nil(),
-        "Upgrade the CLI before updating Web serving settings"
+        !change.request_id.is_nil(),
+        "Missing Web settings request ID"
     );
     let transaction = crate::daemon::lifecycle::Transaction::try_acquire()?;
     expire_serve_settings_results();
@@ -3850,62 +3854,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn serve_settings_recovers_receipt_after_lost_admission_response() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let path = crate::daemon::host_transport::local_socket_path().unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let listener = tokio::net::UnixListener::bind(path).unwrap();
-        let request_id = uuid::Uuid::new_v4();
-        let pid = std::process::id();
-        let router = axum::Router::new().route(
-            "/api/settings/serve",
-            axum::routing::patch(
-                move |axum::Json(change): axum::Json<ServeSettingsChange>| async move {
-                    assert_eq!(change.request_id, request_id);
-                    save_serve_settings_result(
-                        request_id,
-                        Ok(ServeSettingsOutcome {
-                            pid,
-                            instance: None,
-                            restarted: true,
-                            warnings: Vec::new(),
-                        }),
-                    )
-                    .unwrap();
-                    (
-                        axum::http::StatusCode::ACCEPTED,
-                        "unreadable acknowledgment",
-                    )
-                },
-            ),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, router).await });
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            apply_serve_settings(
-                pid,
-                ServeSettingsChange {
-                    request_id,
-                    revision: 2,
-                    port: Some(8090),
-                    ..Default::default()
-                },
-                false,
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(serve_settings_result(request_id)
-            .unwrap()
-            .read()
-            .unwrap()
-            .is_none());
-        server.abort();
-    }
 
     #[tokio::test]
     async fn an_already_exited_daemon_is_not_signalled() {

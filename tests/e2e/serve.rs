@@ -70,21 +70,12 @@ fn serve_settings_survive_autostart() {
     assert!(output.status.success(), "{stderr}");
     let out = String::from_utf8_lossy(&output.stdout);
     assert!(out.contains("Waiting for the Daemon"), "{out}");
-    assert!(out.contains("https://fixture.trycloudflare.com"), "{out}");
-    for line in out.lines().filter(|line| {
-        line.contains("Waiting for the Daemon")
-            || line.contains("were saved")
-            || line.contains("running in the background")
-    }) {
-        println!("{line}");
-    }
-    println!("  https://fixture.trycloudflare.com (fixture URL; credentials omitted)");
+    assert_eq!(
+        stderr.matches("https://fixture.trycloudflare.com").count(),
+        1
+    );
     if cfg!(feature = "web") {
-        let qr_notice = stderr
-            .lines()
-            .find(|line| line.contains("Scan this QR code"))
-            .expect("a remote launch should print a QR code");
-        println!("{qr_notice}");
+        assert!(stderr.contains("Scan this QR code"), "{stderr}");
     }
     let pid = daemon_pid(&h).unwrap();
     assert_ne!(pid, core_pid);
@@ -200,12 +191,7 @@ fn serve_settings_resolve_auth_again_for_changed_host() {
         "passphrase",
         "--no-open",
     ]);
-    let pid = daemon_pid(&h);
-    let refused = h.run_cli_err(&["serve", "--host", "0.0.0.0", "--no-open"]);
-    assert!(refused.contains("specify a free port"), "{refused}");
-    assert_eq!(daemon_pid(&h), pid);
-    let port = pick_free_port().to_string();
-    let output = h.run_cli(&["serve", "--host", "0.0.0.0", "--port", &port, "--no-open"]);
+    let output = h.run_cli(&["serve", "--host", "0.0.0.0", "--no-open"]);
     assert!(
         output.status.success(),
         "{}",
@@ -341,6 +327,30 @@ fn serve_settings_preserve_saved_restrictions_on_private_promotion() {
     }
     assert_eq!(promoted["read_only"], true);
     assert_eq!(promoted["cityhall"], true);
+
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let socket = app_dir_in(h.home_path()).join("daemon/api.sock");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            agent_of_empires::daemon::local_unix_client(socket)
+                .unwrap()
+                .patch_settings(&serde_json::json!({"serve": {"enabled": false}}))
+                .await
+                .unwrap();
+        });
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    let promoted = read();
+    assert_eq!(promoted["read_only"], false);
+    assert_eq!(promoted["cityhall"], false);
 }
 
 #[cfg(unix)]

@@ -3003,7 +3003,7 @@ pub struct ServeConfig {
         widget = "toggle",
         global_only,
         web = "elevation:exposes the Daemon to the public internet",
-        summary = "Open a public tunnel the next time AoE autostarts the Daemon. Needs a Daemon passphrase."
+        summary = "Open a public tunnel on autostart. If configured directly in config.toml without MCP, run `aoe serve --remote` to enable it. Requires a Daemon passphrase."
     )]
     pub remote: bool,
 
