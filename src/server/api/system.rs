@@ -1862,6 +1862,10 @@ pub async fn get_agent_plugin_notices(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<crate::plugin::agent_integration::AgentPluginOffer>>, StatusCode> {
     use crate::plugin::agent_integration::{fallback_plugin_offers, profile_custom_agent_is};
+    // No notice shows in CityHall, and this read would reveal the hidden Terminal sessions.
+    if state.cityhall_mode {
+        return Ok(Json(Vec::new()));
+    }
     // The last field: the stored command that the launch runs, which may be an alias. A
     // structured `claude` session runs its adapter instead.
     let used: std::collections::BTreeSet<(String, String, Option<String>)> = state
@@ -4947,6 +4951,14 @@ mod tests {
             assert_eq!(response.status(), status, "{plugin_id}");
         }
         assert!(ids().await.is_empty(), "dismissed");
+
+        crate::session::update_app_state(|state| state.dismissed_agent_plugin_notices.clear())
+            .unwrap();
+        let mut session = crate::session::Instance::new("c", "/tmp/c");
+        session.tool = "claude".into();
+        let cityhall = crate::server::test_support::build_test_app_state_cityhall(vec![session]);
+        let Json(offers) = get_agent_plugin_notices(State(cityhall)).await.unwrap();
+        assert!(offers.is_empty(), "CityHall hides Terminal sessions");
     }
 
     #[tokio::test]
