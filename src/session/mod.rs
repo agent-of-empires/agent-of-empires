@@ -131,8 +131,8 @@ pub use instance::{
 pub use instance::{is_terminated, resolved_agent_for, UNBOUND_STORE_HINT};
 pub use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
-    PinnedLaunchExited, ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
-    RevivalStateChangedBeforeRemoval, TerminalContextResume,
+    OldContainer, PinnedLaunchExited, ResumeAttemptPolicy, ResumeLaunchOptions,
+    ResumeProfileConfig, RevivalStateChangedBeforeRemoval, TerminalContextResume,
 };
 pub use instance::{
     ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,

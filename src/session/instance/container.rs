@@ -38,6 +38,7 @@
 //! - Hook errors are [`BeforeStartHookError`]: fixed words, never the command or output.
 
 use super::*;
+use crate::containers::aside::Aside;
 use crate::session::sandbox_login::LaunchAuth;
 use crate::session::{SessionStore, Storage};
 
@@ -511,11 +512,25 @@ impl Instance {
     ) -> Result<(containers::DockerContainer, bool)> {
         // Any other caller (a paired shell, a create hook) may find the agent running in it.
         let agent_launch = launch_generation.is_some();
-        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, agent_launch)
+        // Read first: the launch may reload the row.
+        let structured = self.is_structured();
+        let (container, created) = self.ensure_container_guarded(
+            store,
+            cancel,
+            launch_generation,
+            run_hook,
+            agent_launch,
+        )?;
+        // A structured launch still has to record the container.
+        if !structured {
+            container.settle_aside();
+        }
+        Ok((container, created))
     }
 
     /// [`Self::ensure_container_with_hook_in`] for a structured agent's launch, which holds
-    /// its own guards and no launch generation.
+    /// its own guards and no launch generation. The caller settles a replaced container once
+    /// it recorded the new one.
     pub fn ensure_structured_agent_container_in(
         &mut self,
         store: &dyn SessionStore,
@@ -554,15 +569,19 @@ impl Instance {
             .ok_or_else(|| anyhow::anyhow!("Cannot ensure container for non-sandboxed session"))?
             .image
             .clone();
-        let container = DockerContainer::new(
+        let mut container = DockerContainer::new(
             &self.id,
             &image,
             global_config.sandbox.container_runtime.into(),
         );
+        let recorded = self
+            .sandbox_info
+            .as_ref()
+            .and_then(|sandbox| sandbox.container_id.clone());
+        container.recover_aside(recorded.as_deref())?;
         // The image a new container runs: the automatic one may fall back to its minor tag.
-        // Pulls only a missing one, aborting when the start is cancelled. Resolved before a
-        // container is removed, so a failed pull keeps it and its writable layer. A create that
-        // asks for the latest image force-pulls earlier, before its hooks.
+        // Pulls only a missing one, aborting when the start is cancelled. A create that asks for
+        // the latest image force-pulls earlier, before its hooks.
         let mut resolved_image: Option<String> = None;
         let mut replacement_image = || -> Result<String> {
             checkpoint()?;
@@ -579,11 +598,16 @@ impl Instance {
             checkpoint()?;
             Ok(resolved_image.insert(resolved).clone())
         };
+        // The move sets a stopped container aside, of the current store generation too.
+        if self.sandbox_store_move_pending() && container.exists()? && !container.is_running()? {
+            container.ensure_replaceable()?;
+        }
         // A come-up resolves its `before_start` environment, and gates on it again if it has
         // to mint, before any destructive step below (store move, container removal, image
         // pull): a refusal then leaves everything as it was. A running container comes up
         // nothing and leaves the session's resolution alone. A launch without an admission, such
-        // as a paired terminal's, resolves it here only if a store move may reap its container.
+        // as a paired terminal's, resolves it here only if a store move may set its container
+        // aside.
         self.before_start_minted_for_launch = false;
         let admitted = self.launch_admission.is_some();
         if !launch_config.profile.host_hooks.before_start.is_empty()
@@ -598,8 +622,7 @@ impl Instance {
         }
         // Migration takes the transition lock exclusively, before the shared guard below.
         if self.sandbox_store_move_pending() {
-            // The move reaps a stopped container, of the current store generation too, so
-            // refuse a conflicting mount and get the new image first.
+            // Refuse a conflicting mount and get the new image before the move.
             if container.exists()? && !container.is_running()? {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
@@ -607,6 +630,7 @@ impl Instance {
                 replacement_image()?;
             }
             if self.move_sandbox_store_in(store, &container)? {
+                container.recover_aside(None)?;
                 self.reconcile_from_store(store)?;
             }
         }
@@ -629,6 +653,7 @@ impl Instance {
                 if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
                 }
+                container.ensure_replaceable()?;
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
@@ -698,24 +723,23 @@ impl Instance {
             },
         );
 
-        let mut recreate = false;
+        // `Some` replaces the existing container, and holds whether it may be running.
+        let mut replace = None;
         if other_tool {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
             // Decided again: the hook gives the locks up and may reload the row.
             if container.exists()?
                 && container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false)
             {
-                replacement_image()?;
                 tracing::info!(
                     target: "containers.runtime",
                     session = %self.id,
-                    "removing sandbox container built for another tool; it will be recreated"
+                    "replacing sandbox container built for another tool"
                 );
-                container.remove(true)?;
-                recreate = true;
+                replace = Some(true);
             }
         }
-        if container.is_running()? {
+        if replace.is_none() && container.is_running()? {
             if acp_workspace_guard {
                 self.ensure_container_mounts_project(&container)?;
             }
@@ -779,12 +803,11 @@ impl Instance {
                 )?;
                 return Ok((container, false));
             }
+            container.ensure_replaceable()?;
             if acp_workspace_guard {
                 self.ensure_config_mounts_project(&config)?;
             }
-            replacement_image()?;
-            container.remove(true)?;
-            recreate = true;
+            replace = Some(true);
         }
 
         if self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION {
@@ -794,7 +817,10 @@ impl Instance {
             );
         }
 
-        if container.exists()? {
+        if replace.is_none() && container.exists()? {
+            if container.sandbox_store_generation_matches()? == Some(false) {
+                container.ensure_replaceable()?;
+            }
             // A stopped container is restarted or replaced, a come-up either way: refresh so a
             // short-lived token is re-minted, and a refusal keeps the container.
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
@@ -802,9 +828,7 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
-                replacement_image()?;
-                container.remove(false)?;
-                recreate = true;
+                replace = Some(false);
             } else {
                 container_config::refresh_agent_configs_for_instance(
                     profile_config,
@@ -823,14 +847,14 @@ impl Instance {
                 // refreshes; or holding other provider inputs.
                 // The provider inputs come first: an unknown one keeps the container whatever
                 // the rest says.
-                recreate = !container.provider_inputs_match(&config)?
-                    || container.shared_credential_mounts_match(&config)? == Some(false);
-                if recreate {
+                if !container.provider_inputs_match(&config)?
+                    || container.shared_credential_mounts_match(&config)? == Some(false)
+                {
+                    container.ensure_replaceable()?;
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
                     }
-                    replacement_image()?;
-                    container.remove(false)?;
+                    replace = Some(false);
                 } else {
                     if acp_workspace_guard {
                         self.ensure_container_mounts_project(&container)?;
@@ -863,24 +887,23 @@ impl Instance {
         }
 
         let used_image = replacement_image()?;
+        // Before the config below seeds credentials that the old container could still rotate,
+        // and because it holds the published ports.
+        if replace == Some(true) && container.is_running()? {
+            container.stop()?;
+        }
         // Record what the container actually runs.
-        let container = if used_image == image {
-            container
-        } else {
+        if used_image != image {
             if let Some(sandbox) = self.sandbox_info.as_mut() {
                 sandbox.image = used_image.clone();
             }
-            DockerContainer::new(
-                &self.id,
-                &used_image,
-                global_config.sandbox.container_runtime.into(),
-            )
-        };
+            container.image.clone_from(&used_image);
+        }
 
         // Mint before building the container config so the docker-run env also
         // carries the values (leak-safe via the inherit path in run_create).
-        // A container just removed was minted for above.
-        if !recreate {
+        // A container being replaced was minted for above.
+        if replace.is_none() {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
         // A `before_start` hook may have reloaded the row, which records the
@@ -888,7 +911,7 @@ impl Instance {
         if let Some(sandbox) = self.sandbox_info.as_mut() {
             sandbox.image = used_image;
         }
-        // No earlier container is left to mount a trust record this launch cannot clear.
+        // No earlier container runs with a trust record this launch cannot clear.
         container_config::discard_staged_declared_trust(
             &self.tool,
             Some(command.as_str()),
@@ -913,14 +936,22 @@ impl Instance {
                 .and_then(|sandbox| sandbox.container_workdir.as_deref()),
         );
         checkpoint()?;
-        container.remove_stranded_named_ignore_volumes(&self.id, &stranded);
+        // A replaced container holds them until it is gone.
+        container.stranded_volumes = Some((self.id.clone(), stranded));
+        if replace.is_none() {
+            container.reclaim_stranded_volumes();
+        }
         container_config::place_shadowed_credential_mountpoints(&config);
         checkpoint()?;
         // Held across create so the inode cannot be freed and reused meanwhile.
         let root_before = Self::open_workspace_root(&config);
         config.workspace_root_identity = root_before.as_ref().map(|(_, identity)| *identity);
         config.provider_sources = container.sources_at_create(&config);
-        let (container_id, created) = container.create(&config)?;
+        // Everything that can fail without touching the old container is above.
+        if replace.is_some() {
+            container.set_aside(Aside::Replaced)?;
+        }
+        let (container_id, created) = container.create_replacing(&config)?;
         // A timed-out create can return a container already there, built from
         // another config: its label, not this config's identity, describes it.
         if !created {
@@ -1018,7 +1049,7 @@ impl Instance {
         }
     }
 
-    fn container_agent_identity(&self) -> Result<String> {
+    pub(super) fn container_agent_identity(&self) -> Result<String> {
         container_config::container_agent_identity(
             &self.tool,
             Some(&self.get_tool_command()),
@@ -3348,7 +3379,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn container_built_for_another_tool_is_removed_before_reuse() {
+    fn container_built_for_another_tool_is_replaced_rather_than_reused() {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir().unwrap();
@@ -3359,16 +3390,17 @@ mod tests {
         std::fs::create_dir(&bin).unwrap();
         let calls_path = temp.path().join("runtime-calls");
         let label_path = temp.path().join("tool-label");
-        let removed_path = temp.path().join("removed");
+        let renamed_path = temp.path().join("renamed");
         // A stopped container carrying the tool label read from `label_path`.
-        // Removal makes it absent; every other call but the image lookup fails, so the
+        // A rename makes it absent; every other call but the image lookup fails, so the
         // launch stops before tmux.
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
              if [ \"$1\" = image ]; then exit 0; fi\n\
-             if [ \"$1\" = rm ]; then touch '{removed}'; exit 0; fi\n\
+             if [ \"$1\" = rename ]; then touch '{renamed}'; exit 0; fi\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then\n\
-             if [ -e '{removed}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
+             case \"$*\" in *old-aoe-*|*moved-aoe-*) aside=1;; *) aside=;; esac\n\
+             if [ -n \"$aside\" ] || [ -e '{renamed}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
              if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
              case \"$*\" in\n\
              *agent-tool*) cat '{label}' ;;\n\
@@ -3380,7 +3412,7 @@ mod tests {
              fi\n\
              echo 'permission denied' >&2\nexit 1\n",
             calls = calls_path.display(),
-            removed = removed_path.display(),
+            renamed = renamed_path.display(),
             label = label_path.display(),
         );
         for binary in ["docker", "podman", "container"] {
@@ -3458,9 +3490,9 @@ mod tests {
                 None,
             ),
         ];
-        for ((tool, detect_as), built_for, disk, expected_removals, expected_store) in cases {
+        for ((tool, detect_as), built_for, disk, expected_replacements, expected_store) in cases {
             let _ = std::fs::remove_file(&calls_path);
-            let _ = std::fs::remove_file(&removed_path);
+            let _ = std::fs::remove_file(&renamed_path);
             for root in [".claude", ".codex"] {
                 let _ = std::fs::remove_dir_all(temp.path().join(root).join("sandbox-v2"));
             }
@@ -3519,12 +3551,12 @@ mod tests {
                 .expect("the fake runtime fails every launch");
 
             let calls = std::fs::read_to_string(&calls_path).unwrap_or_default();
-            let removals = calls
+            let replacements = calls
                 .lines()
-                .filter(|line| line.starts_with("rm -f") && line.ends_with(&container))
+                .filter(|line| *line == format!("rename {container} old-{container}"))
                 .count();
             let case = format!("{tool}/{detect_as} built_for={built_for:?}: {error:#}\n{calls}");
-            assert_eq!(removals, expected_removals, "{case}");
+            assert_eq!(replacements, expected_replacements, "{case}");
             let stores: Vec<_> = [".claude", ".codex"]
                 .into_iter()
                 .filter(|root| {
@@ -3602,7 +3634,8 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
              case \"$1\" in start|run|create) echo 'permission denied' >&2; exit 1;; image) exit 0;; esac\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then\n\
-             if [ -e '{absent}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
+             case \"$*\" in *old-aoe-*|*moved-aoe-*) aside=1;; *) aside=;; esac\n\
+             if [ -n \"$aside\" ] || [ -e '{absent}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
              if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
              case \"$*\" in\n\
              *agent-tool*) ;;\n\

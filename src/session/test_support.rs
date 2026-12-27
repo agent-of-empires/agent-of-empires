@@ -262,8 +262,8 @@ pub fn missing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
 }
 
 /// As [`probing_container_runtime`], except every session container already exists, built for
-/// `agent_tool` and `running` or stopped, and the image is present; any other call is logged
-/// and fails.
+/// `agent_tool` and `running` or stopped, none was set aside, and the image is present; any
+/// other call is logged and fails.
 #[cfg(unix)]
 pub fn existing_container_runtime(
     root: &Path,
@@ -273,7 +273,7 @@ pub fn existing_container_runtime(
     fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; *provider-inputs*) echo '[]'; exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; 'image inspect '[!-]*) exit 0;; esac\n"
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*old-aoe-*|'container inspect '*moved-aoe-*) echo 'Error: No such container' >&2; exit 1;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; *provider-inputs*) echo '[]'; exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; 'image inspect '[!-]*) exit 0;; esac\n"
         ),
     )
 }

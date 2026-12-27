@@ -2214,7 +2214,7 @@ pub fn resume_after_conversion(
                         super::ResumeLaunchOptions {
                             resume_policy: super::ResumeAttemptPolicy::HonorAutoResumeSetting,
                             restart: true,
-                            discard_sandbox_container: false,
+                            old_container: crate::session::OldContainer::Keep,
                             conversation_carry: None,
                         },
                     )

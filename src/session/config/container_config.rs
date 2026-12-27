@@ -3494,7 +3494,7 @@ fn stage_declared_sandbox(
 /// Drops the staged declared trust files before a container is created, so one that
 /// [`blank_staged_file`] cannot clear, or one an earlier file name left where the new
 /// path needs a directory or a file, never blocks it. The caller guarantees no earlier
-/// container is left to mount them.
+/// container runs with them.
 pub(crate) fn discard_staged_declared_trust(
     tool: &str,
     command: Option<&str>,

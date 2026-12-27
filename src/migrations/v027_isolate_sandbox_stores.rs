@@ -70,9 +70,9 @@ impl CopyState {
 ///
 /// The snapshot is taken at the first probe and reused for the pass, so a
 /// container started mid-pass reads as stopped for later cohorts. That is
-/// contained: `reap_migrated_container` removes without force, so a container
-/// that came alive fails the removal and the transition, rather than losing
-/// its store underneath a running agent.
+/// contained: `reap_migrated_container` refuses a running container, so one
+/// that came alive stays pending, rather than losing its store underneath a
+/// running agent.
 ///
 /// `announce` lets the fallback probe say once, per pass, that the runtime
 /// could not be asked; the per-startup reconcile passes `false` so a machine
@@ -223,24 +223,24 @@ pub(crate) fn runtime_cannot_answer(error: &crate::containers::error::DockerErro
     )
 }
 
-/// Remove the stopped container of a row whose store has moved, so its next
-/// launch recreates it against the private layout.
+/// Set aside the stopped container of a row whose store has moved, so its next
+/// launch creates one against the private layout, and removes the old one only
+/// once that one is up.
 ///
-/// `Ok(false)` means the runtime could not answer, which leaves the row
-/// pending for a later pass. A `remove` that fails for any other reason still
-/// aborts: `force=false` is what makes a container that became live after the
-/// probe fail the transition rather than be stopped underneath its agent.
+/// `Ok(false)` leaves the row pending for a later pass: the runtime could not
+/// answer, the container became live after the probe, or the runtime cannot
+/// set one aside. Any other failure aborts.
 pub(super) fn reap_migrated_container(
     id: &str,
     runtime: &crate::containers::ContainerRuntime,
 ) -> Result<bool> {
-    let name = crate::containers::DockerContainer::generate_name(id);
-    match runtime.does_container_exist(&name) {
-        Ok(true) => {
-            runtime.remove(&name, false)?;
-            Ok(true)
+    use crate::containers::error::DockerError;
+    match crate::containers::DockerContainer::new(id, "", runtime.clone()).retire() {
+        Ok(()) => Ok(true),
+        Err(DockerError::ContainerKept(reason)) => {
+            progress::sandbox_deferred(id, reason);
+            Ok(false)
         }
-        Ok(false) => Ok(true),
         Err(error) if runtime_cannot_answer(&error) => {
             tracing::warn!("v027 deferring {id}: container runtime unavailable ({error})");
             Ok(false)
@@ -1349,8 +1349,8 @@ fn run_pass(
             scope.check_available()?;
             // Reaped before the move, not after: a rename leaves no source
             // behind for a container that came up since the probe, and
-            // nothing later can put one back. Removing without force fails on
-            // a live container, which is what stops the move.
+            // nothing later can put one back. A live container is refused,
+            // which is what stops the move.
             if !reap(&id)? {
                 blocked_roots.insert(root.clone());
                 orphan_blocked_roots.insert(root.clone());
@@ -1565,10 +1565,9 @@ fn run_pass(
         }
     }
 
-    // Only once every store for the row is durable. `force=false` makes a
-    // concurrent start fail the transition rather than stopping a container
-    // that came alive after the probe, and a runtime that cannot be asked
-    // defers the row. Keyed by id to reap once, but carrying every row naming
+    // Only once every store for the row is durable. A container that came
+    // alive after the probe, and a runtime that cannot be asked, defer the
+    // row. Keyed by id to reap once, but carrying every row naming
     // it, since two profiles can hold one instance.
     let mut ready_ids: BTreeMap<String, BTreeSet<(usize, usize)>> = BTreeMap::new();
     for &(registry, row) in &ready_rows {
@@ -1588,7 +1587,7 @@ fn run_pass(
     let mut deferred_rows = BTreeSet::new();
     if !ready_ids.is_empty() {
         progress::step(format!(
-            "removing {} stopped sandbox container(s) so they relaunch on the new store",
+            "setting {} sandbox container(s) aside so their sessions relaunch on the new store",
             ready_ids.len()
         ));
     }

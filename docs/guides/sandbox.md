@@ -66,7 +66,7 @@ environment = ["ANTHROPIC_API_KEY"]
 
 Docker and Podman honor every run-policy option. Apple Container honors `cap_add` / `cap_drop` and ignores `privileged` and `security_opt` with a warning; `extra_run_args` is passed through everywhere. Apple Container also ignores read-only mounts, including the `.git` overlays described in [Git config and hooks](#git-config-and-hooks), so an agent provider's credential files, such as the Vertex application default credentials, are mounted writable there.
 
-When the session's agent declares [model providers](../plugin-api.md#provider-routing-api-75), AoE compares the provider variables and files a container holds with what a new one would get, `extra_run_args` included, and replaces the container when they differ. The launch fails and the container stays when AoE cannot tell, and the error says what to change:
+When the session's agent declares [model providers](../plugin-api.md#provider-routing-api-75), AoE compares the provider variables and files a container holds with what a new one would get, `extra_run_args` included, and replaces the container when they differ (Apple Container: [refused](#when-aoe-replaces-a-container)). The launch fails and the container stays when AoE cannot tell, and the error says what to change:
 
 - an `--env-file` that is missing, is not a regular file, or has a line the runtime refuses: fix the file or remove the argument;
 - a Podman `--secret` or `--env-merge` that sets a provider variable: pass that variable with `-e` or `environment` instead;
@@ -80,11 +80,16 @@ When the session's agent declares [model providers](../plugin-api.md#provider-ro
 - on Podman, a volume the image declares over a provider's credential path inside another mount, because `image_volume_mode` in `containers.conf` decides whether a new container gets it: state the mode in `extra_run_args`: `--image-volume=ignore` leaves your mount visible, `--image-volume=bind` (or `anonymous`) puts an empty volume over it, and any other value is refused;
 - a provider variable or mount that the container's own image may have brought, when that image can no longer be read: recreate the container.
 
-AoE gets the new image and runs the `before_start` hooks before it removes the session's container, so when either fails the old container stays.
+### When AoE replaces a container
+
+A launch replaces the session's container when it was built for another agent, for other provider variables or files, or before a change to how AoE stores agent data. What the old container holds outside its mounts goes with it, so AoE removes it only once the new one runs:
+
+- **Docker and Podman:** AoE gets the new image, runs the `before_start` hooks, stops the old container and renames it to `old-<name>`, or `moved-<name>` when it must not run again. If the new container does not start, the launch fails and the old container is kept; the next start tries again. An `old-` or `moved-` container you see in between is removed by the next successful start, or with the session.
+- **Apple Container:** it cannot rename a container, so AoE keeps the old one and refuses the launch. Recreate the container to go on.
 
 To recreate a container, choose **More > Recreate container** in the session's context menu in the web dashboard. The TUI and the CLI have no such action: there, remove the container with the runtime's own command and start the session again. Either way, what was written outside its mounts is lost.
 
-A Podman container created before AoE recorded these sources is also kept when it holds a provider variable or mount that a new one would not get: recreate it once. On Docker and Apple Container AoE replaces it.
+A Podman container created before AoE recorded these sources is also kept when it holds a provider variable or mount that a new one would not get: recreate it once. On Docker AoE replaces it, and on Apple Container it refuses the launch.
 
 AoE recognizes an unchanged bind by digests of its source and of the file that source leads to, which it records at creation, because an engine can report another path than the one it was given, and a symbolic link can lead to another file since. Where AoE sees the files the runtime binds, a container whose bind went through such a link is replaced; when the link was bound over a parent of the credential path and no longer brings the file, the launch is refused. A container without that record keeps a bind when Docker Desktop or Rancher Desktop reports a path of its own making for it, as they do in a WSL distribution: recreate the container if you changed that source.
 
@@ -306,7 +311,7 @@ When the shared file holds no credential, the next start or refresh seeds it fro
 
 Claude Code empties both tokens after failed authentication, making the shared file eligible for seeding again (in `host_seed` mode). Simultaneous refreshes can still conflict: the losing container may empty the shared file and lose the winner's new token.
 
-To seed from a new host login, stop every Claude sandbox, delete only `sandbox-v2/.credentials.json`, and start one. Older containers are recreated when stopped; a running one must be stopped before relaunch. `/logout` in any sandbox revokes all sandboxes' tokens but cannot remove the mounted file; log in again to replace the revoked credential.
+To seed from a new host login, stop every Claude sandbox, delete only `sandbox-v2/.credentials.json`, and start one. Older containers are replaced when stopped (on Apple Container, recreate them); a running one must be stopped before relaunch. `/logout` in any sandbox revokes all sandboxes' tokens but cannot remove the mounted file; log in again to replace the revoked credential.
 
 
 #### Separate sandbox login

@@ -6,7 +6,7 @@
 //! for seconds. The daemon runs it off the caller's thread; the TUI submits
 //! it as a runtime mutation.
 
-use crate::session::{Instance, StartOutcome};
+use crate::session::{Instance, OldContainer, StartOutcome};
 
 pub struct RestartRequest {
     pub session_id: String,
@@ -20,10 +20,7 @@ pub struct RestartRequest {
     /// cannot wedge the worker. Unset for the launch behind Enter or a new
     /// session, whose hooks have always run unbounded.
     pub bound_hooks: bool,
-    /// Remove the sandbox container before relaunching, so the next start
-    /// creates a fresh one. Set on a tool swap: launch recreates a container
-    /// labelled for another tool, but not one created before that label (#3959).
-    pub discard_sandbox_container: bool,
+    pub old_container: OldContainer,
     /// Copy the conversation into the incoming account's agent config root.
     /// Set on a swap that changes only the account (#4030); planned against the
     /// pre-swap row and run inside the cascade, once the outgoing agent is dead
@@ -51,7 +48,7 @@ pub fn perform_restart(request: RestartRequest) -> RestartResult {
         size,
         skip_on_launch,
         bound_hooks,
-        discard_sandbox_container,
+        old_container,
         conversation_carry,
     } = request;
 
@@ -65,10 +62,10 @@ pub fn perform_restart(request: RestartRequest) -> RestartResult {
             )
         });
         instance
-            .restart_discarding_sandbox_container(
+            .restart_replacing_sandbox_container(
                 size,
                 skip_on_launch,
-                discard_sandbox_container,
+                old_container,
                 conversation_carry,
             )
             .map_err(|e| e.to_string())
@@ -164,7 +161,7 @@ mod tests {
                 size: None,
                 skip_on_launch: false,
                 bound_hooks: true,
-                discard_sandbox_container: true,
+                old_container: OldContainer::Discard,
                 conversation_carry: None,
             });
 
@@ -175,7 +172,7 @@ mod tests {
             let removals = std::fs::read_to_string(&calls)
                 .unwrap_or_default()
                 .lines()
-                .filter(|line| line.starts_with("rm ") && line.ends_with(&container))
+                .filter(|line| line.starts_with("rm ") && line.ends_with(&format!(" {container}")))
                 .count();
             assert_eq!(
                 removals, expected_removals,

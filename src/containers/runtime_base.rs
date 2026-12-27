@@ -156,6 +156,8 @@ pub(crate) struct RuntimeBase {
     /// its pulls show a spinner.
     pub pull_progress: Option<fn(&str) -> Option<LayerUpdate>>,
     pub remove_subcommand: &'static str,
+    /// `None` where a container's name can never change.
+    pub rename_subcommand: Option<&'static str>,
     pub supports_read_only_volumes: bool,
     pub supports_remove_volumes: bool,
     pub supports_named_volumes: bool,
@@ -194,6 +196,7 @@ impl RuntimeBase {
         pull_prefix: &["pull"],
         pull_progress: Some(super::pull_progress::docker_layer),
         remove_subcommand: "rm",
+        rename_subcommand: Some("rename"),
         supports_read_only_volumes: true,
         supports_remove_volumes: true,
         supports_named_volumes: true,
@@ -226,6 +229,7 @@ impl RuntimeBase {
         // `auto` already picks plain without a TTY; this keeps it from depending on that.
         pull_progress: None,
         remove_subcommand: "delete",
+        rename_subcommand: None,
         supports_read_only_volumes: false,
         supports_remove_volumes: false,
         supports_named_volumes: false,
@@ -250,6 +254,7 @@ impl RuntimeBase {
         pull_prefix: &["pull"],
         pull_progress: None,
         remove_subcommand: "rm",
+        rename_subcommand: Some("rename"),
         supports_read_only_volumes: true,
         supports_remove_volumes: true,
         supports_named_volumes: true,
@@ -978,6 +983,27 @@ impl RuntimeBase {
             return Err(DockerError::StopFailed(sanitize_stderr(&stderr)));
         }
 
+        Ok(())
+    }
+
+    pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let Some(subcommand) = self.rename_subcommand else {
+            return Err(DockerError::RenameFailed(format!(
+                "{} cannot rename a container",
+                self.name
+            )));
+        };
+        tracing::info!(target: "containers.runtime", runtime = %self.name, %from, %to, "renaming container");
+        let mut cmd = self.command();
+        cmd.args([subcommand, from, to]);
+        let output = self.probe_output(&mut cmd)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if self.is_not_found(&stderr) {
+                return Err(DockerError::ContainerNotFound(from.to_string()));
+            }
+            return Err(DockerError::RenameFailed(sanitize_stderr(&stderr)));
+        }
         Ok(())
     }
 

@@ -2314,7 +2314,7 @@ fn migrate_target(
     let liveness_blocker = if running(id)? || detached_writer_live(app, id)? {
         Some("stop its container and structured runner to isolate native history")
     } else if !reap(id)? {
-        Some("container runtime could not confirm whether its old container can be removed")
+        Some("its old container is still in place, or the container runtime did not answer")
     } else {
         None
     };

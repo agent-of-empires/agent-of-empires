@@ -1022,8 +1022,9 @@ mod tests {
         tick.attempted.insert(id.into());
         tick.run_with_rate_limit_pass_due(&state).await;
         let log = std::fs::read_to_string(calls).unwrap_or_default();
-        // This fixture's stopped container has a legacy store label. Its replacement fails at removal.
-        assert!(log.lines().any(|line| line.starts_with("rm -v ")), "{log}");
+        // This fixture's stopped container has a legacy store label. Its replacement fails at setting
+        // it aside.
+        assert!(log.lines().any(|line| line.starts_with("rename ")), "{log}");
         let park = state.acp_event_store.rate_limit_park(id).unwrap();
         assert_eq!(park.scheduled_wake_failures, 1, "{log}");
         assert!(park.last_scheduled_wake_failure_ms.is_some());
