@@ -20,6 +20,13 @@ fn cell_of(h: &TuiTestHarness, text: &str) -> (u16, u16) {
         .unwrap_or_else(|| panic!("no {text:?} in\n{screen}"))
 }
 
+/// The Terminal row comes from a poll of its own and moves the sessions down a row, so a
+/// position read before it points at another session.
+fn wait_for_settled_list(h: &TuiTestHarness) {
+    h.wait_for_runtime_ready();
+    h.wait_for("\u{276f} Terminal");
+}
+
 #[test]
 #[parallel]
 fn clicks_enter_move_keep_and_leave_live_mode() {
@@ -41,7 +48,7 @@ fn clicks_enter_move_keep_and_leave_live_mode() {
         h.add_session(&[project.to_str().unwrap(), "-t", title]);
     }
     h.spawn_tui();
-    h.wait_for_runtime_ready();
+    wait_for_settled_list(&h);
     h.wait_for_timeout("Beta", STARTUP);
 
     let (col, row) = cell_of(&h, "Alpha");
@@ -81,7 +88,7 @@ fn resting_on_a_row_previews_its_pane_until_a_key() {
         h.add_session(&[dir.to_str().unwrap(), "-t", title, "--launch"]);
     }
     h.spawn_tui();
-    h.wait_for_runtime_ready();
+    wait_for_settled_list(&h);
     h.wait_for_timeout("pane-of-", STARTUP);
     let other = if h.capture_screen().contains("pane-of-alpha") {
         "beta"
