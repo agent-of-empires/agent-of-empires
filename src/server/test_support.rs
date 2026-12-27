@@ -865,9 +865,11 @@ pub(crate) fn workspace_capturing_launcher() -> (
 pub(crate) fn unauthenticated_launcher() -> crate::acp::supervisor::Launcher {
     Arc::new(|_config, _id| {
         Box::pin(async {
-            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
-                "Agent connection failed: Authentication required".into(),
-            ))
+            Err::<crate::acp::acp_client::AcpClient, _>(
+                crate::acp::acp_client::AcpError::AuthRequired(
+                    "Agent connection failed: Authentication required".into(),
+                ),
+            )
         })
     })
 }

@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 
 use crate::acp::acp_client::FIVE_HOUR_WINDOW_SECS;
 use crate::acp::event_store::{AccountState, WindowLimit};
-use crate::acp::state::RateLimitInfo;
+use crate::acp::state::{RateLimitInfo, StartupCause};
 use crate::server::api::sessions::FailoverError;
 use crate::server::AppState;
 use crate::session::Instance;
@@ -569,16 +569,20 @@ fn record_auth_failure(
     id: &str,
     since_ms: i64,
 ) {
-    let Some((message, at_ms, _)) = store.unassigned_startup_error(id) else {
+    let Some((message, at_ms, cause)) = store.unassigned_startup_error(id) else {
         return;
     };
-    if at_ms >= since_ms && is_auth_failure(&message) {
+    if at_ms >= since_ms && is_auth_failure(&message, cause.as_ref()) {
         store.record_account_unusable(key, at_ms + AUTH_FAILED_RETRY_MS, at_ms);
     }
 }
 
-fn is_auth_failure(message: &str) -> bool {
-    crate::acp::acp_client::is_authentication_failure(message)
+/// The text decides only for an error stored or published without a cause.
+fn is_auth_failure(message: &str, cause: Option<&StartupCause>) -> bool {
+    match cause {
+        Some(cause) => *cause == StartupCause::AuthRequired,
+        None => crate::acp::acp_client::is_authentication_failure(message),
+    }
 }
 
 struct InFlight(String);
@@ -951,6 +955,15 @@ mod tests {
             tool: tool.into(),
             key: key.into(),
         }
+    }
+
+    #[test]
+    fn a_typed_cause_decides_a_failed_login() {
+        let auth = StartupCause::AuthRequired;
+        assert!(is_auth_failure("sign in first", Some(&auth)));
+        let other = StartupCause::ContainerMissing;
+        assert!(!is_auth_failure("authentication required", Some(&other)));
+        assert!(is_auth_failure("Authentication required", None));
     }
 
     fn state(limited_until_ms: i64, unusable_until_ms: i64) -> AccountState {

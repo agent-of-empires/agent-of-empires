@@ -713,7 +713,8 @@ export type StartupCause =
   | { kind: "sandbox_config_unreadable"; path: string; repair?: string }
   | { kind: "adapter_setup_failed"; adapter: string; repair?: string }
   | { kind: "agent_cli_missing"; agent: string }
-  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string };
+  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string }
+  | { kind: "auth_required" };
 
 /** Mirrors `AdapterUnavailable`; a newer Daemon's reason arrives as `unknown`. */
 export type AdapterUnavailableReason =
@@ -731,6 +732,7 @@ const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "adapter_setup_failed",
   "agent_cli_missing",
   "adapter_unavailable",
+  "auth_required",
 ];
 
 /** `error` of the 409 a launch held until the sandbox login exists answers with. */
@@ -1727,10 +1729,12 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     const cause = event.AgentStartupError.cause;
     // A kind from a newer Daemon reads as none, as an old client would see it.
     next.startupCause = cause && STARTUP_CAUSE_KINDS.includes(cause.kind) ? cause : null;
-    // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error. An unreadable
-    // config is also published before the Retry's 500, which must still find the error it retried.
+    // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error; a missing
+    // sign-in does compare. An unreadable config is also published before the Retry's 500, which must
+    // still find the error it retried.
+    const comparable = !next.startupCause || next.startupCause.kind === "auth_required";
     const retried =
-      next.startupCause?.kind === "sandbox_config_unreadable" || (state.restartInFlight && !next.startupCause)
+      next.startupCause?.kind === "sandbox_config_unreadable" || (state.restartInFlight && comparable)
         ? state.retriedError
         : null;
     endRestart(next);
