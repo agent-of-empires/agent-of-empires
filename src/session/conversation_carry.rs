@@ -104,7 +104,7 @@ pub enum ToolSwap {
     Park,
     /// Keep the conversation: only the account changed. Carries the copy that
     /// puts the transcript where the incoming account looks for it, unless
-    /// both accounts already share one config root.
+    /// both accounts share one config root and no id is only reserved.
     KeepConversation(Option<ConversationCarry>),
 }
 
