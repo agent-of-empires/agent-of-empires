@@ -5083,15 +5083,22 @@ export const sameText = (a: string, b: string) => lower(a) === lower(b);
 export const cleanSpeechWord = (text: string) => text.replace(/\p{White_Space}+/gu, " ").replace(/^ | $/g, "");
 
 /** `replaces` is the word as it was before an edit, and `was` its texts: the Daemon keeps what others changed since. */
-export const saveSpeechWord = (entry: SpeechWord, replaces?: string, was?: string[]) =>
-  changeWords(jsonInit("PUT", { ...entry, replaces, was }), (words) => {
+export const saveSpeechWord = (entry: SpeechWord, replaces?: string, was: string[] = []) =>
+  changeWords(jsonInit("PUT", { ...entry, replaces, ...(replaces && { was }) }), (words) => {
     // The Daemon drops extra spaces, repeats and the word itself.
     const word = cleanSpeechWord(entry.word);
     const heard = entry.heard.map(cleanSpeechWord).filter((text) => text !== word);
     const kept = heard.filter((text, index) => heard.findIndex((other) => sameText(other, text)) === index);
     // The new name can also be another word of the list, and then the rename was not saved.
     if (replaces && !sameText(replaces, word) && words.some((known) => sameText(known.word, replaces))) return false;
-    return words.some((known) => known.word === word && known.heard.join("\n") === kept.join("\n"));
+    // After an edit, the texts another Client added stay beside these.
+    return words.some(
+      (known) =>
+        known.word === word &&
+        (replaces !== undefined || known.heard.length === kept.length) &&
+        kept.every((text) => known.heard.includes(text) || was.includes(text)) &&
+        !was.some((text) => !has(kept, text) && has(known.heard, text)),
+    );
   });
 
 export const deleteSpeechWord = (word: string) =>
@@ -5125,14 +5132,17 @@ export async function addSpeechFix({ heard, wanted }: SpeechFix) {
 export const undoSpeechWord = (sent: SpeechWord, before: SpeechWord | undefined) =>
   changeWords(
     (words) => {
-      if (!words.some((known) => known.word === sent.word)) return null;
+      const now = words.find((known) => sameText(known.word, sent.word))?.word;
+      if (!now) return null;
       if (!before) return jsonInit("DELETE", sent);
-      return jsonInit("PUT", { ...before, replaces: sent.word, was: sent.heard });
+      // Its capitals too, unless they changed since.
+      const word = now === sent.word ? before.word : now;
+      return jsonInit("PUT", { word, heard: before.heard, replaces: now, was: sent.heard });
     },
     (words) =>
       !words.some(
         (known) =>
-          known.word === sent.word &&
+          sameText(known.word, sent.word) &&
           sent.heard.some((text) => !has(before?.heard ?? [], text) && has(known.heard, text)),
       ),
   );

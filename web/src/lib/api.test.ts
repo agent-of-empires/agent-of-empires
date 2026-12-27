@@ -2214,6 +2214,27 @@ it.each([
   expect((await api.saveSpeechWord(speechWord(word, ...heard), replaces)).ok).toBe(ok);
 });
 
+it.each([
+  ["beside one added elsewhere", ["old", "new", "theirs"], true],
+  ["without one taken out elsewhere", ["new"], true],
+  ["not saved", ["old", "gone"], false],
+  ["with the text it took out", ["old", "gone", "new"], false],
+])("judges an edit of My words without an answer by its own changes: %s", async (_, heard, ok) => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("alpha", ...heard)], hinted: 1 }));
+  expect((await api.saveSpeechWord(speechWord("alpha", "old", "new"), "alpha", ["old", "gone"])).ok).toBe(ok);
+});
+
+it.each([
+  ["with its capitals", speechWord("GitHub", "github"), speechWord("github")],
+  ["and keeps capitals changed since", speechWord("GITHUB", "github"), speechWord("GITHUB")],
+])("undoes a fix of capitals %s", async (_, now, back) => {
+  fetchSpy.mockImplementation(async () => json({ words: [now], hinted: 1 }));
+  await api.undoSpeechWord(speechWord("GitHub", "github"), speechWord("github"));
+  const put = fetchSpy.mock.calls.find(([, init]) => init?.method === "PUT");
+  expect(JSON.parse(String(put?.[1]?.body))).toEqual({ ...back, replaces: now.word, was: ["github"] });
+});
+
 it("counts a delete without an answer as done while a word the Daemon keeps apart is left", async () => {
   fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
   fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("ΟΔΟΣ")], hinted: 1 }));

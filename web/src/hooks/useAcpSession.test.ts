@@ -2249,19 +2249,21 @@ describe("server queue", () => {
         expect(await acp.editQueuedPrompt(rowId, "second edited")).toBe(true),
       shown: ["second edited"],
       posted: ["first", "second edited", "third"],
+      outcome: { kind: "accepted", edited: "second edited" },
     },
     {
       change: "removes",
       run: (acp: ReturnType<typeof useAcpSession>, rowId: string) => acp.removeQueuedPrompt(rowId),
       shown: [],
       posted: ["first", "third"],
+      outcome: { kind: "refused" },
     },
   ])(
     "$change a waiting prompt without asking the Daemon, and a third prompt still waits",
-    async ({ change, run, shown, posted }) => {
+    async ({ change, run, shown, posted, outcome }) => {
       serverBusy = true;
       const hook = await openSession(`sess-waiting-${change}`);
-      const { send, answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+      const { send, answerFirst, finish, settled } = await holdFirstWhileSecondWaits(hook);
       try {
         const rowId = hook.result.current.state.queuedPrompts[0]!.id;
         await act(async () => void (await run(hook.result.current, rowId)));
@@ -2280,6 +2282,7 @@ describe("server queue", () => {
       } finally {
         await finish();
       }
+      expect((await settled())[1]).toMatchObject({ value: outcome });
       expect(textsOnServer()).toEqual(posted);
     },
   );

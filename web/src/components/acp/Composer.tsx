@@ -329,8 +329,8 @@ export function Composer(props: Props) {
       includeProvider: !!provider.set,
     }).length > 0;
 
-  /** Messages without an outcome yet, by their text. */
-  const settling = useRef(new Map<string, (accepted: boolean) => void>());
+  /** Messages that are not on their way yet, by their text. */
+  const settling = useRef(new Map<string, (accepted: string | null) => void>());
   /** Try again goes with the text it belongs to; an empty box sends nothing, and leaving a queued message drops it. */
   const retireDictation = useCallback(() => {
     const { text } = client.getState();
@@ -429,9 +429,10 @@ export function Composer(props: Props) {
     const field = {
       occupied: () => client.getState().text.trim() !== "" || recallRef.current !== null,
       load: (text: string) => loadEdit(text, false),
-      settled: (text: string, accepted: boolean) => {
-        settling.current.get(text)?.(accepted);
+      sending: (text: string) => {
+        const settle = settling.current.get(text);
         settling.current.delete(text);
+        return settle;
       },
     };
     composerFieldRef.current = field;

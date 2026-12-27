@@ -371,6 +371,33 @@ it("says what each edit of a word began with, so that the Daemon keeps the texts
   ]);
 });
 
+it("undoes a changed suggestion to what its edit began with, not to a text taken out meanwhile", async () => {
+  const fixes = ["oh dos", "o dose"].map((heard) => ({ heard, wanted: "odos", times: 2 }));
+  const sent: { heard: string[] }[] = [];
+  let words = [{ word: "odos", heard: ["odd os"] }];
+  server.use(
+    http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: 1 })),
+    http.put("*/api/speech/words", async ({ request }) => {
+      const change = (await request.json()) as (typeof words)[number];
+      sent.push(change);
+      // Another browser added "their text" before the first save.
+      words = [{ word: change.word, heard: [...change.heard, "their text"] }];
+      return HttpResponse.json({ words, hinted: 1 });
+    }),
+    http.get("*/api/speech/suggestions", () => HttpResponse.json({ on: true, waiting: fixes, dismissed: [] })),
+  );
+  render(<MyWords showSuggested={{}} />);
+  fireEvent.click(await screen.findByRole("button", { name: /^Change odos for oh dos/ }));
+  fireEvent.change(screen.getByLabelText("Always write it for"), { target: { value: "odd os, oh dos, o dos" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add odos" }));
+  await screen.findByRole("button", { name: "Undo odos" });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await screen.findByRole("button", { name: "Suggested 0" });
+  fireEvent.click(screen.getByRole("button", { name: "Undo odos" }));
+  await waitFor(() => expect(sent).toHaveLength(3));
+  expect(sent[2]!.heard).toEqual(["odd os"]);
+});
+
 it.each(["Add GitHub", "Change GitHub"])("%s gives a word in the list the capitals the user wrote", async (first) => {
   const sent: unknown[] = [];
   let words = [{ word: "github", heard: [] as string[] }];

@@ -145,7 +145,11 @@ function Row({
         was={before?.heard ?? []}
         draft={draft}
         onType={setDraft}
-        onSaved={(list, left, sent) => added(list, sent, other ? undefined : known, left)}
+        onSaved={(list, left, sent, began) => {
+          // Undo goes back to what the edit began with, not to texts others added since.
+          const back = done ? done.before : before && { word: before.word, heard: began };
+          added(list, sent, other ? undefined : back, left);
+        }}
         onCancel={() => {
           setPressed("change");
           setDraft(undefined);

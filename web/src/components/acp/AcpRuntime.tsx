@@ -261,10 +261,10 @@ export function AcpRuntime({
   );
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]) => {
-      const from = composerFieldRef.current;
+      const settle = composerFieldRef.current?.sending?.(text);
       const outcome = await send(text, attachments);
       // Not before the text is back in the field.
-      queueMicrotask(() => from?.settled?.(text, outcome.kind === "accepted"));
+      queueMicrotask(() => settle?.(outcome.kind === "accepted" ? (outcome.edited ?? text) : null));
       if (outcome.kind !== "unsent") return outcome;
       const owner = composerAcceptingRestore(sessionId, outcome.text);
       if (owner) {
