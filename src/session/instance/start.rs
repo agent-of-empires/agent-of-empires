@@ -2760,6 +2760,7 @@ mod tests {
             let _ = std::fs::remove_file(store.join("settings.json"));
         }
         let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        row.reconcile_from_store(&storage).unwrap();
         let generation = row
             .acquire_lifecycle_reservation(
                 &storage,

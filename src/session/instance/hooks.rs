@@ -668,9 +668,10 @@ impl Instance {
     }
 
     fn ensure_disclosed_host_hook_path(
-        &self,
+        &mut self,
         agent: Option<&crate::agents::AgentDef<'_>>,
     ) -> Result<()> {
+        self.checked_hook_root = None;
         let Some(agent) = agent else {
             return Ok(());
         };
@@ -718,6 +719,7 @@ impl Instance {
                 );
             }
         }
+        self.checked_hook_root = routed_root;
         Ok(())
     }
 
@@ -821,7 +823,8 @@ impl Instance {
             return false;
         };
         // An empty event set installs nothing, so it keeps the profile's own
-        // target; a real install follows the store the prepared launch opens, decided once.
+        // target; a real install follows the store the prepared launch opens, if the approval
+        // check compared it.
         let routed_root = launch
             .filter(|launch| {
                 !events.is_empty()
@@ -829,7 +832,11 @@ impl Instance {
                     && launch.agent == agent.name
                     && launch.filesystem == "host"
             })
-            .and_then(|launch| launch.stores.first());
+            .and_then(|launch| launch.stores.first())
+            .filter(|store| {
+                let checked = self.checked_hook_root.as_deref();
+                checked.is_some_and(|checked| same_hook_target(checked, store))
+            });
         let Some(path) = host_hook_config_path(
             &self.tool,
             agent,
@@ -840,6 +847,18 @@ impl Instance {
         ) else {
             return false;
         };
+        // A check that compared a routed store never saw the environment's file.
+        if routed_root.is_none() && self.checked_hook_root.is_some() {
+            let environment = self.profile_host_environment();
+            let disclosed = host_home(&environment).and_then(|home| {
+                host_hook_config_path(&self.tool, agent, &home, session_cfg, &environment, None)
+            });
+            if !disclosed.is_some_and(|disclosed| same_hook_target(&disclosed, &path)) {
+                tracing::warn!(target: "hooks.install", instance = %self.id,
+                    path = %path.display(), "skipping hooks: this path was not approved");
+                return false;
+            }
+        }
         match hook_cfg.format {
             crate::agents::HookFormat::CodexJson => {
                 match crate::hooks::install_codex_json_hooks(
