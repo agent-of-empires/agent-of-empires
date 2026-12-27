@@ -950,43 +950,21 @@ done
         )
         .unwrap();
         let used = home.join("used");
-        let other = home.join("other");
-        let parent = |adapter: Option<&str>, store: Option<&std::path::PathBuf>| {
-            Some(crate::session::AcpOrigin {
-                session_id: "parent".into(),
-                adapter: adapter.map(Into::into),
-                store: store.cloned(),
-            })
-        };
-        // (case, the parent's record, the agent whose store the launch uses, refusal)
-        for (case, origin, store_agent, refusal) in [
-            ("no record", None, "claude", None),
-            ("same", parent(Some("adapter"), Some(&used)), "claude", None),
-            (
-                "adapter",
-                parent(Some("omp"), Some(&used)),
-                "claude",
-                Some("different agent"),
-            ),
-            (
-                "store",
-                parent(Some("adapter"), Some(&other)),
-                "claude",
-                Some("/other"),
-            ),
-            (
-                "unknown store",
-                parent(None, Some(&used)),
-                "custom",
-                Some("folder is unknown"),
-            ),
+        for (case, store, refused) in [
+            ("same", used.clone(), false),
+            ("other", home.join("other"), true),
         ] {
+            let origin = crate::session::AcpOrigin {
+                session_id: "parent".into(),
+                adapter: Some("adapter".into()),
+                store: Some(store),
+            };
             let mut config = reset_fake_spawn_config(&script, &home);
             config.host_environment =
                 vec![("CLAUDE_CONFIG_DIR".into(), used.display().to_string())];
-            config.store_agent = store_agent.into();
+            config.store_agent = "claude".into();
             config.fork_from = Some("parent".into());
-            config.fork_origin = origin;
+            config.fork_origin = Some(origin.clone());
             let mut client = AcpClient::spawn(config, AcpSessionId(case.into()))
                 .await
                 .unwrap();
@@ -1001,16 +979,12 @@ done
             })
             .await
             .expect(case);
-            match refusal {
-                None => {
-                    assert_eq!(outcome.as_deref(), Ok("forked"), "{case}");
-                    let made = client.origin_of("parent");
-                    assert_eq!(Some(made), parent(Some("adapter"), Some(&used)), "{case}");
-                }
-                Some(text) => {
-                    let message = outcome.expect_err(case);
-                    assert!(message.contains(text), "{case}: {message}");
-                }
+            if refused {
+                let message = outcome.expect_err(case);
+                assert!(message.contains("/other"), "{message}");
+            } else {
+                assert_eq!(outcome.as_deref(), Ok("forked"));
+                assert_eq!(client.origin_of("parent"), origin);
             }
             client.shutdown().await.unwrap();
         }

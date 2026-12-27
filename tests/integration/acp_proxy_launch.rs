@@ -59,6 +59,7 @@ fn proxy_receives_argv_and_owner_only_launch_config_removed_at_session_end() {
         .args(["--proxy", PROXY_SPEC_JSON, "--degraded", "Fake"])
         .arg("--proxy-launch-config")
         .arg(&launch_config)
+        .args(["--conversation-store", "/store"])
         .args(["--", node.to_str().unwrap(), proxy.to_str().unwrap()])
         .args(["--flag", "a b", "it's \"quoted\"", "--"])
         .args([node.to_str().unwrap(), shim_path().to_str().unwrap()])
@@ -96,6 +97,10 @@ fn proxy_receives_argv_and_owner_only_launch_config_removed_at_session_end() {
         "fake-proxy"
     );
     assert_eq!(record.degraded.as_deref(), Some("Fake"));
+    assert_eq!(
+        record.conversation_store.as_deref(),
+        Some(Path::new("/store"))
+    );
     assert_eq!(
         std::fs::metadata(&launch_config)
             .unwrap()

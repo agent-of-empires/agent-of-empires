@@ -1210,8 +1210,8 @@ async fn persist_assigned_observation(
                     if let AcpSessionChange::Assigned(assigned) = &change {
                         row.record_observed_acp_store(assigned, observed.as_ref());
                     }
-                    if let Some(origin) = &origin {
-                        row.record_acp_origin(origin.clone());
+                    if origin.is_some() {
+                        row.acp_origin.clone_from(&origin);
                     }
                 }
                 Ok(())

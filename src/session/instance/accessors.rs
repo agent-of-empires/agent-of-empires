@@ -1392,19 +1392,6 @@ impl Instance {
             .filter(|origin| origin.session_id == sid)
     }
 
-    /// Record what the worker that was just assigned a conversation runs. A worker attached
-    /// after a Daemon restart cannot tell its store, so the one recorded at its launch stays.
-    pub fn record_acp_origin(&mut self, mut observed: crate::session::AcpOrigin) {
-        if observed.adapter.is_none() && observed.store.is_none() {
-            return;
-        }
-        if let Some(known) = self.acp_origin_of(&observed.session_id) {
-            observed.adapter = observed.adapter.or_else(|| known.adapter.clone());
-            observed.store = observed.store.or_else(|| known.store.clone());
-        }
-        self.acp_origin = Some(observed);
-    }
-
     /// The persisted observed store for `sid`, only while its transcript still exists.
     fn persisted_observed_store(&self, sid: &str) -> Option<&ExecutionBinding> {
         let execution = self

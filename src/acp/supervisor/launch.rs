@@ -1306,6 +1306,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
             Err(()) => return Err(self.cancelled_spawn(reservation.lease()).await),
         };
+        client
+            .conversation_store
+            .clone_from(&record.conversation_store);
 
         let inbound = client
             .take_inbound()
@@ -5853,6 +5856,7 @@ time.sleep(60)
         if open_task.is_some() {
             record.source_profile = Some("default".into());
         }
+        record.conversation_store = Some("/store".into());
         worker_registry::save(&record).unwrap();
 
         if let Some((info, _)) = sandbox.as_ref().filter(|(info, _)| info.enabled) {
@@ -5946,6 +5950,14 @@ time.sleep(60)
             None,
         )
         .await;
+        assert_eq!(
+            fixture.supervisor.workers.lock().await["s-attach-survivor"]
+                .client
+                .origin_of("reset")
+                .store,
+            Some("/store".into()),
+            "a conversation started after the restart still records where the runner stores it"
+        );
         let state = await_background_agent_resolved(
             &mut fixture,
             "s-attach-survivor",

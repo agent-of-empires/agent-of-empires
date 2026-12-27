@@ -1897,6 +1897,7 @@
       "agent_key": "string",
       "agent_name": "string",
       "build_version": "string",
+      "conversation_store": "string",
       "cwd": "string",
       "degraded": "string",
       "detached_at": "number",

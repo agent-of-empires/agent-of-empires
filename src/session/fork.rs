@@ -504,6 +504,34 @@ mod tests {
     use super::*;
     use crate::session::{ConversationBinding, ExecutionBinding};
 
+    #[test]
+    fn a_fork_compares_only_what_its_parent_recorded() {
+        let used = (Some("adapter"), Some(Path::new("/store")));
+        for (adapter, store, worker, refusal) in [
+            (None, None, used, None),
+            (Some("adapter"), Some("/store"), used, None),
+            (Some("omp"), Some("/store"), used, Some("different agent")),
+            (None, Some("/other"), used, Some("it uses /store")),
+            (
+                None,
+                Some("/store"),
+                (None, None),
+                Some("folder is unknown"),
+            ),
+        ] {
+            let origin = AcpOrigin {
+                session_id: "parent".into(),
+                adapter: adapter.map(Into::into),
+                store: store.map(Into::into),
+            };
+            let message = origin.refusal(worker.0, worker.1);
+            assert_eq!(message.is_some(), refusal.is_some(), "{message:?}");
+            assert!(message
+                .unwrap_or_default()
+                .contains(refusal.unwrap_or_default()));
+        }
+    }
+
     fn bound(provenance: ConversationProvenance) -> ConversationBinding {
         ConversationBinding {
             session_id: "parent-uuid".into(),

@@ -142,7 +142,6 @@ pub struct AcpClient {
     /// The detached runner this client launched, which its lease owns.
     runner_pid: Option<u32>,
     pub native_store: Option<crate::session::ExecutionBinding>,
-    /// Unknown on a client that attached to a runner another Daemon launched.
     pub(crate) conversation_store: Option<PathBuf>,
     adapter_name: Arc<std::sync::OnceLock<String>>,
     connection_shutdown: tokio_util::sync::CancellationToken,

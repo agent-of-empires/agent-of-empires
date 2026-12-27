@@ -462,6 +462,15 @@ pub(super) async fn spawn_runner_detached(
     if let Some(path) = &launch_config {
         cmd.arg("--proxy-launch-config").arg(path);
     }
+    // The runner inherits this env when it spawns the agent, so one filter
+    // pass covers both. AOE_TOKEN is stripped here and reaches neither.
+    cmd.env_clear();
+    apply_env_filter(cmd.as_std_mut(), config, &[]);
+    apply_claude_store_route(cmd.as_std_mut(), config);
+    let launched_store = LaunchedStore::of(config, cmd.as_std(), &host_environment);
+    if let Some(store) = &launched_store.conversation {
+        cmd.arg("--conversation-store").arg(store);
+    }
     let explicit_version_dir = || {
         if sandbox_argv.is_some() {
             return None;
@@ -488,11 +497,6 @@ pub(super) async fn spawn_runner_detached(
     };
     cmd.args(agent_argv(config.proxy.as_ref(), command, args));
 
-    // The runner inherits this env when it spawns the agent, so one filter
-    // pass covers both. AOE_TOKEN is stripped here and reaches neither.
-    cmd.env_clear();
-    apply_env_filter(cmd.as_std_mut(), config, &[]);
-    apply_claude_store_route(cmd.as_std_mut(), config);
     #[cfg(debug_assertions)]
     if let Ok(interval) = std::env::var("AOE_ACP_WATCHDOG_POLL_MS") {
         cmd.env("AOE_ACP_WATCHDOG_POLL_MS", interval);
@@ -577,8 +581,6 @@ pub(super) async fn spawn_runner_detached(
         cmd.env("PATH", prepend_path_dirs(&current, &extra_path_dirs));
     }
 
-    // Reads the runner env, so it runs before the scope wrapper adds its own.
-    let launched_store = LaunchedStore::of(config, cmd.as_std(), &host_environment);
     let mut cmd = match &prefix {
         Some(prefix) => wrap_in_scope(cmd, prefix),
         None => cmd,
