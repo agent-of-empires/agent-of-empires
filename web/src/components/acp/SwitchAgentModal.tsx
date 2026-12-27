@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { fetchAcpAgents, fetchContextPrimer, switchAcpAgent, type AcpAgentInfo } from "../../lib/api";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { reportError } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
 import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
 
@@ -8,6 +9,7 @@ import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
  *  message with a recap from before the switch and any prompt the old agent never
  *  processed. The rate-limit trigger frames the recap as a handoff. */
 type SwitchTrigger = "rate_limit" | "manual";
+const PRIMER_REQUEST_TIMEOUT_MS = 15_000;
 
 // The successful switch can remount its own dialog before the recap arrives.
 // Keep its POST and primer one exclusive operation per Session across that remount.
@@ -55,7 +57,6 @@ export function SwitchAgentModal({
     () => false,
   );
   const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
@@ -90,7 +91,7 @@ export function SwitchAgentModal({
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
-    // abortRef belongs to the handoff's primer fetch, so it must not be aborted here.
+    // The handoff owns its primer fetch across remounts, independent of this list request.
     return () => {
       cancelled = true;
     };
@@ -129,10 +130,17 @@ export function SwitchAgentModal({
         setError("Switch failed: server returned no response.");
         return;
       }
+      // The switch has succeeded. Bound only the recap GET, not the mutating POST.
       const controller = new AbortController();
-      abortRef.current = controller;
-      const primer = await fetchContextPrimer(sessionId, result.before_seq, controller.signal);
-      if (controller.signal.aborted) return;
+      const timer = setTimeout(() => controller.abort(), PRIMER_REQUEST_TIMEOUT_MS);
+      const response = await fetchContextPrimer(sessionId, result.before_seq, controller.signal).finally(() =>
+        clearTimeout(timer),
+      );
+      const primer = controller.signal.aborted ? null : response;
+      if (controller.signal.aborted) {
+        // The global fetch wrapper suppresses abort errors; the switch itself still succeeded.
+        reportError("Agent switched, but loading the recap timed out. Review the transcript before sending.");
+      }
       const recap = primer?.primer?.trim() ?? "";
       const unprocessed = primer?.unprocessed_prompt?.trim() ?? "";
       const prefill = buildHandoffPrefill({
