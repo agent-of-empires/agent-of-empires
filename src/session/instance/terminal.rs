@@ -442,6 +442,17 @@ impl Instance {
             return Ok((session, false));
         }
         anyhow::ensure!(!only_if_running, refuse_start(session.name()));
+        // Refuse before the reservation, which ends the launch of a starting worker.
+        if self.keep_container {
+            let container = containers::DockerContainer::from_session_id(&self.id);
+            anyhow::ensure!(
+                !container.exists()?
+                    || container.is_running()?
+                        && container.agent_tool_matches(&self.container_agent_identity()?)?
+                            != Some(false),
+                crate::session::ContainerHeldByWorker
+            );
+        }
         let generation =
             self.acquire_lifecycle_reservation(store, LifecycleOperation::Launch, None)?;
         let result = (|| {

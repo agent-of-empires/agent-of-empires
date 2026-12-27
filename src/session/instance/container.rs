@@ -170,7 +170,7 @@ pub struct DestinationContainerDeferred;
 /// A come-up would remove the container another worker is using.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "Opening this terminal would replace the sandbox container the agent is using. Stop the Session, then open the terminal again."
+    "Opening this terminal would restart or replace the sandbox container the agent is using. Stop the Session, then open the terminal again."
 )]
 pub struct ContainerHeldByWorker;
 

@@ -2017,8 +2017,18 @@ mod tests {
         let old = runtime.path().join("resources/old");
         std::fs::write(old.join("agent"), "another-tool").unwrap();
         std::fs::write(old.join("layer"), "").unwrap();
-        let (state, _store) = native(&instance).await;
-        state.acp_supervisor.test_insert_worker(&instance.id).await;
+        let (state, store) = native(&instance).await;
+        let _starting = state
+            .acp_supervisor
+            .reserve_spawn(
+                &instance.id,
+                crate::acp::supervisor::ResumeKind::SpawnFirst,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap();
+        let generation = || store.storage().load().unwrap()[0].lifecycle_generation;
+        let admitted = generation();
 
         let error = crate::server::pane::ensure_native_container_terminal(
             &state,
@@ -2035,6 +2045,7 @@ mod tests {
             "{error:#}"
         );
         assert!(old.join("layer").exists());
+        assert_eq!(generation(), admitted, "the starting launch stays valid");
     }
 
     #[cfg(unix)]
