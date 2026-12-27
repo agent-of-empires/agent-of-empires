@@ -4219,6 +4219,10 @@ mod tests {
     #[serial_test::serial]
     async fn fork_failure_origin_requires_the_correlated_native_response() {
         use super::super::test_support::OwnedNativeFixture;
+        let read_sessions_json = |fixture: &OwnedNativeFixture| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(fixture.storage.sessions_path()).unwrap())
+                .unwrap()
+        };
         for (code, expected_origin, expected_reason) in [
             (
                 serde_json::json!(-32603),
@@ -4237,7 +4241,10 @@ mod tests {
             ),
         ] {
             let mut fixture = OwnedNativeFixture::fork("original-parent");
-            let original_bytes = std::fs::read(fixture.storage.sessions_path()).unwrap();
+            let mut expected = read_sessions_json(&fixture);
+            let dispatch = &mut expected[0]["acp_establishment"]["dispatch"];
+            assert_eq!(*dispatch, serde_json::json!("unissued"));
+            *dispatch = serde_json::json!("may_have_issued");
             fixture.begin().await;
             let sent = fixture.read_request().await;
             assert_eq!(sent["method"], "session/fork");
@@ -4331,10 +4338,7 @@ mod tests {
                 .calls
                 .is_empty());
             assert!(fixture.shared.acp_session_id().await.is_none());
-            assert_eq!(
-                std::fs::read(fixture.storage.sessions_path()).unwrap(),
-                original_bytes
-            );
+            assert_eq!(read_sessions_json(&fixture), expected);
             fixture.replay_same_request().await;
             fixture.assert_no_requests_before_fence().await;
             assert!(fixture
@@ -4354,7 +4358,8 @@ mod tests {
         }
 
         let mut fixture = OwnedNativeFixture::fork("original-parent");
-        let original_bytes = std::fs::read(fixture.storage.sessions_path()).unwrap();
+        let mut expected = read_sessions_json(&fixture);
+        expected[0]["acp_establishment"]["dispatch"] = serde_json::json!("may_have_issued");
         fixture.kill_native();
         fixture.begin().await;
         let ControlBody::EstablishmentFailed {
@@ -4404,10 +4409,7 @@ mod tests {
         let before = failures(fixture.frames().await);
         fixture.replay_same_request().await;
         assert_eq!(failures(fixture.frames().await), before + 1);
-        assert_eq!(
-            std::fs::read(fixture.storage.sessions_path()).unwrap(),
-            original_bytes
-        );
+        assert_eq!(read_sessions_json(&fixture), expected);
     }
 
     #[test]

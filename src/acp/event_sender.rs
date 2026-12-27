@@ -1557,6 +1557,13 @@ impl ProjectionState {
                 }
                 EstablishmentResolution::Blocked
             };
+            if retiring
+                && definitely_failed
+                && blocked_reason == EstablishmentBlockReason::NotIssued
+                && delivery.attempt.can_retry_unissued()
+            {
+                row.release_unissued_acp_selection(store.storage(), &delivery.attempt)?;
+            }
             let scope = crate::acp::state::NativeObservationScope::capture(row, store.storage())?;
             resolved = Some((resolution, scope, row.lifecycle_generation));
             Ok(())

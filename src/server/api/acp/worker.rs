@@ -198,6 +198,13 @@ async fn spawn_acp_inner(
     if let Some(response) = refuse_if_stored_row_shelved(&state, &instance).await {
         return response;
     }
+    if matches!(
+        instance.acp_establishment,
+        Some(crate::acp::establishment::AcpEstablishment::Pending { .. })
+    ) && state.acp_supervisor.worker_state(&id).await == crate::daemon::AcpWorkerState::Resuming
+    {
+        return supervisor_error_response("spawn refused", &SupervisorError::AlreadyRunning(id));
+    }
     let retry = instance.prepared_acp_retry().cloned().map(Arc::new);
     if retry.is_none() {
         if let Err(refusal) = instance.require_resolved_acp_selection() {
@@ -6575,7 +6582,7 @@ mod tests {
         let id = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
 
-        let _held = state
+        let held = state
             .session_service
             .prompt_submission_for_session(&id)
             .await
@@ -6601,17 +6608,22 @@ mod tests {
             }
         };
         tokio::pin!(spawn);
-        assert!(futures_util::poll!(&mut spawn).is_pending());
-        assert_eq!(
-            claims
-                .try_recv()
-                .expect("spawn reaches its submission claim"),
-            id
-        );
+        let claim = tokio::select! {
+            response = &mut spawn => panic!("spawn ended before its claim: {}", response.status()),
+            claim = tokio::time::timeout(std::time::Duration::from_secs(5), claims.recv()) => {
+                claim.expect("spawn reaches its submission claim").unwrap()
+            }
+        };
+        assert_eq!(claim, id);
         let instance_lock = state.instance_lock(&id).await;
-        let _instance_lock = instance_lock
+        let instance_lock = instance_lock
             .try_lock()
             .expect("submission must precede the instance lock");
+        drop(instance_lock);
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), spawn)
+            .await
+            .expect("spawn settles after releasing the submission");
     }
 
     #[tokio::test]

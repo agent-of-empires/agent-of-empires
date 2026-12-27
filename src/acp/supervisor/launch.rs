@@ -1087,6 +1087,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let unissued = !constructing
                     || (lease.original_constructor_completed()
                         && !lease.retirement().has_deferred()
+                        && !lock_recover(&self.lifecycle).retirement_ack_required(&lease)
                         && !matches!(
                             error,
                             SupervisorError::RegistryBusy
