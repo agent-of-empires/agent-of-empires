@@ -551,29 +551,6 @@ pub fn plan(
     })
 }
 
-/// Refuses to move a worktree away from another Session that works in it.
-pub fn ensure_worktree_unshared(
-    storage: &Storage,
-    instance: &super::Instance,
-    plan: &AttachPlan,
-) -> Result<()> {
-    let Conversion::MoveIn { from, .. } = &plan.conversion else {
-        return Ok(());
-    };
-    let registry = storage.sessions_path();
-    let worktree = from.canonicalize()?;
-    if let Some(other) =
-        Storage::checkout_claimed_elsewhere(registry, &instance.id, &worktree, true)?
-    {
-        bail!(
-            "'{other}' works in the same worktree, and adding a project would move it away from \
-             there. Nothing was changed. Delete '{other}' first, or create a new session with \
-             both projects."
-        );
-    }
-    Ok(())
-}
-
 /// A validated attach, with nothing written yet.
 ///
 /// Kept separate from filesystem execution so a caller can find out that an attach will be
@@ -603,6 +580,14 @@ impl AttachPlan {
     /// The directory the session ends up working in.
     pub fn workspace_dir(&self) -> &Path {
         &self.workspace_dir
+    }
+
+    /// The session's own worktree, when attaching moves it.
+    pub fn moved_worktree(&self) -> Option<&Path> {
+        match &self.conversion {
+            Conversion::MoveIn { from, .. } => Some(from),
+            _ => None,
+        }
     }
 
     pub fn check_placement_filesystems(&self) -> Result<()> {
@@ -1959,7 +1944,6 @@ pub fn attach_planned(
         plan.on_existing,
     )
     .context(AttachReplanRefused)?;
-    ensure_worktree_unshared(storage.storage(), &fresh, &refreshed).context(AttachReplanRefused)?;
     anyhow::ensure!(
         refreshed.moves_session == plan.moves_session
             && refreshed.added_worktree == plan.added_worktree

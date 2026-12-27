@@ -114,11 +114,9 @@ pub(crate) async fn attach_project(
                 &repo,
                 on_existing,
             )?;
-            crate::session::attach_project::ensure_worktree_unshared(
-                storage.storage(),
-                &instance,
-                &plan,
-            )?;
+            if let Some(worktree) = plan.moved_worktree() {
+                ensure_worktree_unshared(storage.storage(), &instance.id, worktree)?;
+            }
             plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
@@ -323,6 +321,36 @@ async fn turn_in_flight(state: &Arc<AppState>, id: &str) -> Result<bool, AttachE
     tokio::task::spawn_blocking(move || supervisor.has_in_flight_turn(&id))
         .await
         .map_err(|error| AttachError::Rejected(error.into()))
+}
+
+/// Refuses to move a worktree away from another Session that works in it.
+fn ensure_worktree_unshared(
+    storage: &crate::session::Storage,
+    id: &str,
+    worktree: &Path,
+) -> anyhow::Result<()> {
+    let registry = storage.sessions_path().to_path_buf();
+    let (id, worktree) = (id.to_owned(), worktree.to_path_buf());
+    // Another Session's path may be on a stalled mount.
+    let sample = super::alias_io::sample(storage.profile(), "attach-worktree-claims", move || {
+        let worktree = worktree.canonicalize()?;
+        crate::session::Storage::checkout_claimed_elsewhere(&registry, &id, &worktree, true)
+    });
+    match (sample.fresh, sample.value.as_deref()) {
+        (true, Some(Ok(None))) => Ok(()),
+        (true, Some(Ok(Some(other)))) => anyhow::bail!(
+            "'{other}' works in the same worktree, and adding a project would move it away from \
+             there. Nothing was changed. Create a new session with both projects instead."
+        ),
+        (_, value) => {
+            let error = value.and_then(|value| value.as_ref().err());
+            tracing::warn!(target: "session.attach", ?error, "could not check which sessions use the worktree");
+            anyhow::bail!(
+                "AoE could not check whether another session uses this worktree. Nothing was \
+                 changed. Try again."
+            )
+        }
+    }
 }
 
 async fn run_blocking<T, F>(
@@ -563,7 +591,7 @@ mod tests {
         support::seed_instances_on_disk_for_test("default", rows.clone());
         let state = support::build_test_app_state(rows);
         support::refresh_canonical_metadata_for_test(&state).await;
-        state.acp_supervisor.test_insert_worker(&row.id).await;
+        let worker = state.acp_supervisor.test_insert_worker(&row.id).await;
 
         let result =
             attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
@@ -571,7 +599,12 @@ mod tests {
             panic!("attachment was not refused");
         };
         assert!(error.to_string().contains("'Second'"), "{error:#}");
-        assert!(state.acp_supervisor.is_running(&row.id).await);
+        assert!(
+            state
+                .acp_supervisor
+                .is_current_worker_generation(&row.id, worker)
+                .await
+        );
         assert!(shared.join(".git").exists());
         let stored = Storage::open_unwatched("default").unwrap().load().unwrap();
         assert!(stored.iter().all(|row| row.workspace_info.is_none()));

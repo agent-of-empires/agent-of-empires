@@ -1593,7 +1593,7 @@ pub async fn attach_session_project(
                 {
                     StatusCode::SERVICE_UNAVAILABLE.into_response()
                 }
-                AttachError::Rejected(cause) if strict => {
+                AttachError::Rejected(cause) if strict || local => {
                     use crate::session::attach_project::{AttachBranchExists, AttachResumeBound};
                     let code = if cause.is::<AttachBranchExists>() {
                         ApiErrorCode::AttachBranchExists
