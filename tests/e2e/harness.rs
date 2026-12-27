@@ -667,16 +667,10 @@ last_seen_version = "{}"
         self.extra_path_dirs.push(dir.to_path_buf());
     }
 
-    /// Install the shared Node fake-ACP agent as the `fake-agent` and
-    /// `claude-agent-acp` commands on PATH, and as the prebuilt adapters. The structured view
-    /// supervisor resolves a tool key to its ACP command via `AgentRegistry`
-    /// (`fake-agent` falls back to `claude-agent-acp`), so both names must
-    /// point at the fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
-    /// shim (the daemon -> runner -> node spawn chain does not reliably
-    /// propagate process env). Also sets the runner-socket timeout high
-    /// so a contended CI box doesn't trip the spawn deadline.
-    /// The generated shim embeds Node's real executable because the isolated
-    /// home cannot initialize user-scoped version-manager shims.
+    /// Install the fake ACP agent as the `fake-agent` tool and its `fake-agent-acp`
+    /// adapter on PATH. The shim bakes in the `FAKE_ACP_*` vars (the daemon to runner
+    /// chain may drop env) and Node's real path (the isolated HOME cannot run
+    /// version-manager shims). Also raises the runner-socket timeout for contended CI.
     pub fn install_acp_shim(&mut self, fake_acp_script: &Path) {
         self.install_acp_shim_inner(fake_acp_script, None);
     }
@@ -718,7 +712,7 @@ last_seen_version = "{}"
             node.display(),
             fake_agent.display(),
         );
-        for name in ["fake-agent", "claude-agent-acp"] {
+        for name in ["fake-agent", "fake-agent-acp"] {
             let path = bin.join(name);
             std::fs::write(&path, &script).expect("write acp shim");
             #[cfg(unix)]
@@ -728,7 +722,7 @@ last_seen_version = "{}"
                     .expect("chmod acp shim");
             }
         }
-        // aoe runs pinned adapters only from its own install or a prebuilt dir.
+        // A prebuilt adapters dir keeps aoe from installing its pinned ones.
         self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
         self.extra_path_dirs.push(bin);
         self.set_env("FAKE_ACP_DEBUG_LOG", debug_log.as_os_str());
@@ -749,9 +743,6 @@ last_seen_version = "{}"
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod path command");
-        }
-        if agent_of_empires::acp::adapters::is_bundled(name) {
-            self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
         }
         self.extra_path_dirs.push(bin.clone());
         bin

@@ -111,16 +111,6 @@ pub fn claude_host_transcript_lookup(
     claude_transcript_lookup_in(&claude_home, &canonical.to_string_lossy(), session_id)
 }
 
-/// [`claude_host_transcript_confirmed_absent`] for a known store and the cwd as the agent sees it,
-/// which for a container is not a host path and so is not canonicalized here.
-pub fn claude_transcript_confirmed_absent_in(
-    store: &Path,
-    agent_cwd: &str,
-    session_id: &str,
-) -> bool {
-    claude_transcript_lookup_in(store, agent_cwd, session_id) == Some(false)
-}
-
 /// Whether `<store>/projects/<cwd>/<id>.jsonl` is a file. Only a lookup that reports it missing
 /// is `Some(false)`; one that can't tell (permissions, I/O, a link loop) is `None`, so neither a
 /// fresh launch nor a confirmation rests on it.
@@ -138,6 +128,47 @@ pub fn claude_transcript_lookup_in(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     }
+}
+
+/// [`claude_transcript_lookup_in`] over every project directory: `/cd` moves a transcript to another
+/// one, and `--resume` still finds it there. A directory that denies access counts as missing unless
+/// it is the launch one, or one folder left by `sudo` would fail every session never prompted.
+pub fn claude_transcript_lookup_in_store(
+    store: &Path,
+    agent_cwd: &str,
+    session_id: &str,
+) -> Option<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    if claude_transcript_lookup_in(store, agent_cwd, session_id) == Some(true) {
+        return Some(true);
+    }
+    let projects = match std::fs::read_dir(store.join("projects")) {
+        Ok(projects) => projects,
+        Err(error) => return (error.kind() == NotFound).then_some(false),
+    };
+    let launch_folder = store
+        .join("projects")
+        .join(encode_claude_project_path(agent_cwd));
+    let leaf = format!("{session_id}.jsonl");
+    let mut unreadable = false;
+    for project in projects {
+        let Ok(project) = project else {
+            unreadable = true;
+            continue;
+        };
+        match std::fs::metadata(project.path().join(&leaf)) {
+            Ok(metadata) if metadata.is_file() => return Some(true),
+            Ok(_) => {}
+            Err(error) => {
+                unreadable |= match error.kind() {
+                    NotFound | NotADirectory => false,
+                    PermissionDenied => project.path() == launch_folder,
+                    _ => true,
+                }
+            }
+        }
+    }
+    (!unreadable).then_some(false)
 }
 
 #[cfg(test)]
@@ -185,12 +216,31 @@ mod tests {
                 want,
                 "{case}"
             );
-            assert_eq!(
-                claude_transcript_confirmed_absent_in(store.path(), cwd, sid),
-                want == Some(false),
-                "{case}"
-            );
         }
+
+        let missing = "99999999-2222-4333-8444-555555555555";
+        let in_store = |cwd, sid| claude_transcript_lookup_in_store(store.path(), cwd, sid);
+        assert_eq!(in_store("/moved-from", sid), Some(true));
+        let too_long_for_a_folder = format!("/{}", "long".repeat(80));
+        assert_eq!(in_store(&too_long_for_a_folder, sid), Some(true));
+        assert_eq!(
+            in_store("/missing", missing),
+            None,
+            "the loop could hold it"
+        );
+        std::fs::remove_file(dir("/loop")).unwrap();
+        std::fs::create_dir(dir("/denied")).unwrap();
+        let mode = |mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(dir("/denied"), mode).unwrap();
+        };
+        mode(0o000);
+        let elsewhere = in_store("/missing", missing);
+        let launched_there = in_store("/denied", missing);
+        let denies = std::fs::read_dir(dir("/denied")).is_err();
+        mode(0o700);
+        assert_eq!(elsewhere, Some(false));
+        assert_eq!(launched_there, if denies { None } else { Some(false) });
     }
 
     /// Absence is existence-only (an hour-old transcript still counts), and a declared

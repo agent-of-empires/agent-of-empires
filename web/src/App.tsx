@@ -2397,16 +2397,13 @@ function AppContent({
     homeTerminal.running,
   );
   const pickShell = (shell: PairedShell) => {
-    if (!activeSessionId) {
-      setShellMode(shell.sessionId, shell.index, shell.mode);
-      homeTerminal.open(terminalTabId(shell.sessionId, shell.index));
-      return;
-    }
-    revealShell(shell, () => {
+    const setMode = () => {
       const remounts = shownShellMode(shell.sessionId, shell.index) !== shell.mode;
       setShellMode(shell.sessionId, shell.index, shell.mode);
       return remounts;
-    });
+    };
+    if (activeSessionId) revealShell(shell, setMode);
+    else homeTerminal.open(terminalTabId(shell.sessionId, shell.index), setMode());
   };
   // A new shell skips the indices the Daemon sees alive, which another browser may have opened.
   const newTerminal = useCallback(
@@ -2928,6 +2925,7 @@ function AppContent({
                           active={active}
                           selected={selected}
                           feedOnly={session.view !== "structured"}
+                          paneApprovals={session.pending_approvals}
                           sessionId={session.id}
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}
@@ -3517,7 +3515,7 @@ function AppContent({
       onOpenPalette={() => setShowPalette(true)}
       terminal={
         pageTerminals
-          ? { open: homeTerminal.shown, onToggle: () => homeTerminal.toggle() }
+          ? { open: homeTerminal.shown, onToggle: () => homeTerminal.toggle(), buttonRef: homeTerminal.toggleRef }
           : caps.canUseTerminal && activeWorkspace && activeSession
             ? { open: terminalOpen, onToggle: () => togglePaneAny("terminal") }
             : undefined
