@@ -644,8 +644,8 @@ fn session_meta_set(
 /// Adopt a session id the declaring plugin captured for one of its rows.
 ///
 /// The write takes the pollers' capture path: peer ownership, excludes and the
-/// pin hold. A `launch_id` must name the current launch, and a pending plugin
-/// fork requires one. See `docs/plugin-api.md`.
+/// pin hold. A `launch_id` must name the current launch, and a plugin fork
+/// requires one while pending or once a launch recorded one. See `docs/plugin-api.md`.
 fn session_capture_set(
     state: &HostApiState,
     ctx: &PluginRpcContext,
@@ -678,13 +678,15 @@ fn session_capture_set(
             "this plugin does not own session-id capture for the session's tool",
         ));
     }
-    let pending_fork = matches!(
-        instance.resume_intent,
-        crate::session::ResumeIntent::Fork { .. }
-    ) && instance
+    let declares_fork = instance
         .declared_agent()
         .and_then(|agent| agent.with_definition(|def| def.fork_host_only))
         .unwrap_or(false);
+    let pending_fork = declares_fork
+        && matches!(
+            instance.resume_intent,
+            crate::session::ResumeIntent::Fork { .. }
+        );
     // A retry keeps the old launch id recorded until it publishes its own.
     let _lifecycle_lock = if pending_fork {
         let lock = storage
@@ -701,10 +703,11 @@ fn session_capture_set(
     } else {
         None
     };
+    let active = super::agent_integration::active_launch(&instance);
     let stale = match launch_id {
-        Some(id) => super::agent_integration::active_launch(&instance) != Some(id),
-        // An unnamed report could be from an earlier attempt at the fork.
-        None => pending_fork,
+        Some(id) => active != Some(id),
+        // An unnamed report could be from an earlier attempt, also after the child is adopted.
+        None => pending_fork || (declares_fork && active.is_some()),
     };
     if stale {
         return Ok(json!({ "applied": false, "reason": "stale" }));
@@ -2838,6 +2841,14 @@ method = "{tool}.session_id"
             assert_eq!(row(&id).resume_intent, pending);
         }
         assert_eq!(set(Some("launch-2")), json!({ "applied": true }));
+        assert_eq!(row(&id).agent_session_id.as_deref(), Some("child"));
+        // A delayed unnamed report cannot replace the adopted child.
+        let late = json!({ "session_id": id, "agent_session_id": "other-child" });
+        let ctx = ctx_for("acme.capture", &[CAP_SESSION_WRITE]);
+        assert_eq!(
+            dispatch(&state, &ctx, "session.capture.set", &late).unwrap(),
+            json!({ "applied": false, "reason": "stale" })
+        );
         assert_eq!(row(&id).agent_session_id.as_deref(), Some("child"));
     }
 
