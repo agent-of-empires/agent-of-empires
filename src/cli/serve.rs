@@ -676,6 +676,7 @@ pub async fn lock_for_startup(
                 return Err(daemon_running_error(pid));
             }
             validate_launch_args(profile, args).await?;
+            preflight_tailnet_replacement(args, &launch).await?;
             let (launch, passphrase) = tokio::task::spawn_blocking(move || {
                 let passphrase = recall_serve_passphrase(&launch)?;
                 Ok::<_, anyhow::Error>((launch, passphrase))
@@ -913,8 +914,9 @@ async fn rollback_daemon() -> Result<()> {
     validate_launch_args(&launch.profile, &args).await?;
     match daemon_status() {
         DaemonStatus::Verified(pid) => {
-            managed_launch(pid)?;
+            let running = managed_launch(pid)?;
             check_serve_lock(pid)?;
+            preflight_tailnet_replacement(&args, &running).await?;
             stop_daemon_locked(&transaction, AfterStop::Replacement, true).await?;
         }
         DaemonStatus::Unverified => bail!("Cannot verify the existing daemon; refusing rollback"),
@@ -1003,6 +1005,17 @@ fn tailnet_route(requested: u16, urls: &[ServeUrl]) -> Option<(u16, String)> {
         port => port,
     };
     Some((port, host.to_owned()))
+}
+
+async fn preflight_tailnet_replacement(args: &ServeArgs, running: &ServeLaunch) -> Result<()> {
+    if args.tailnet {
+        let route = running
+            .tailnet
+            .then(|| tailnet_route(running.port, &read_serve_urls()))
+            .flatten();
+        crate::server::tunnel::preflight_tailnet_port(route).await?;
+    }
+    Ok(())
 }
 
 /// The URL a browser on this machine can open: the "localhost" alternate, or a
