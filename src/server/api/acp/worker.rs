@@ -1372,8 +1372,9 @@ async fn persist_agent_switch(
                 if !instance.yolo_mode {
                     instance.acp_mode_id = None;
                 }
+                // A resumed link keeps its own value: its conversation can go to Terminal.
+                instance.terminal_rebind_pending = true;
             }
-            instance.terminal_rebind_pending = true;
             // A blank row has nothing to resume, so it must not replace a saved link.
             instance.agent_switch_undo = if previous.acp_session_id.is_some() {
                 Some(previous.clone())
@@ -3884,6 +3885,7 @@ mod tests {
             vec![Some("acp-old".to_string()); 2]
         );
         let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+        assert!(!rows[0].terminal_rebind_pending);
         assert!(serde_json::to_value(&rows[0]).unwrap()["agent_switch_undo"].is_null());
     }
 
@@ -3892,12 +3894,14 @@ mod tests {
     #[serial_test::serial]
     async fn a_stopped_session_stays_stopped_while_an_agent_switch_refuses_launches() {
         use crate::session::Status;
-        for target_running in [false, true] {
+        // With the target's lease held the row is not Stopped, and the refusal must still
+        // name the switch rather than the running worker.
+        for (status, target_running) in [(Status::Stopped, false), (Status::Idle, true)] {
             let _tmp = crate::session::test_support::isolate_app_dir();
             let launcher = crate::server::test_support::succeeding_launcher();
             let (_project, state, id) = switch_fixture(launcher).await;
             for row in state.instances.write().await.iter_mut() {
-                row.status = Status::Stopped;
+                row.status = status;
             }
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
@@ -3919,12 +3923,16 @@ mod tests {
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let expected = crate::daemon::SWITCH_IN_PROGRESS_MESSAGE;
             assert_eq!(message_of(response).await, expected);
-            state
-                .session_service
-                .touch_and_wake_on_prompt(&id, false)
-                .await;
+            if status == Status::Stopped {
+                use crate::server::session_service::PromptTouch;
+                let woke = state
+                    .session_service
+                    .touch_and_wake_on_prompt(&id, false)
+                    .await;
+                assert!(matches!(woke, PromptTouch::WorkerNotReady));
+            }
             let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
-            assert_eq!(rows[0].status, Status::Stopped);
+            assert_eq!(rows[0].status, status);
         }
     }
 

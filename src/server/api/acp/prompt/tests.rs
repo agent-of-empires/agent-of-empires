@@ -3297,7 +3297,10 @@ async fn a_send_runs_no_hook_while_an_agent_switch_refuses_launches() {
         prompt_req("hello"),
     );
     // The send keeps waiting for the switch's target.
-    let _waiting = tokio::time::timeout(std::time::Duration::from_secs(2), send).await;
+    if let Ok(response) = tokio::time::timeout(std::time::Duration::from_secs(2), send).await {
+        let status = response.into_response().status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
     assert!(!marker.exists(), "the hook ran under the switch fence");
 }
 
