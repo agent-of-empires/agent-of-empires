@@ -441,6 +441,17 @@ pub fn persist_session_with_storage(
     observation: &crate::session::poller::SessionIdObservation,
     expected: &ConversationState,
 ) -> CaptureCommit {
+    persist_session_guarded(storage, instance_id, observation, expected, &|_| true)
+}
+
+/// [`persist_session_with_storage`], skipped unless `guard` accepts the live row.
+pub fn persist_session_guarded(
+    storage: &dyn crate::session::SessionStore,
+    instance_id: &str,
+    observation: &crate::session::poller::SessionIdObservation,
+    expected: &ConversationState,
+    guard: &dyn Fn(&Instance) -> bool,
+) -> CaptureCommit {
     let session_id = observation.sid.as_str();
     if !is_valid_session_id(session_id) {
         return CaptureCommit::unapplied(SidWrite::Failed);
@@ -457,7 +468,7 @@ pub fn persist_session_with_storage(
             return Ok(CaptureCommit::unapplied(SidWrite::Failed));
         };
         let instance = &instances[index];
-        if !expected.matches(instance) {
+        if !expected.matches(instance) || !guard(instance) {
             return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
         }
         let Some(completes_fork) = fork_capture_gate(&instance.resume_intent, expected, session_id)

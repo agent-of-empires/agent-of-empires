@@ -678,16 +678,32 @@ fn session_capture_set(
     let storage = state
         .storage()
         .map_err(|error| DispatchError::internal(error.to_string()))?;
-    let load = || {
-        storage
-            .load()
-            .map_err(|error| DispatchError::internal(error.to_string()))?
-            .into_iter()
-            .find(|instance| instance.id == session_id)
-            .ok_or_else(|| DispatchError::invalid_params(format!("unknown session {session_id:?}")))
-    };
-    let mut instance = load()?;
-    if !super::agent_integration::owns_capture(&instance, &ctx.plugin_id) {
+    let instance = load_row(&storage, &session_id)?;
+    capture_set_from(&storage, &ctx.plugin_id, instance, captured, launch_id)
+}
+
+fn load_row(
+    storage: &crate::session::Storage,
+    session_id: &str,
+) -> Result<crate::session::Instance, DispatchError> {
+    storage
+        .load()
+        .map_err(|error| DispatchError::internal(error.to_string()))?
+        .into_iter()
+        .find(|instance| instance.id == session_id)
+        .ok_or_else(|| DispatchError::invalid_params(format!("unknown session {session_id:?}")))
+}
+
+/// The rest of `session.capture.set`, from the row snapshot it read.
+fn capture_set_from(
+    storage: &crate::session::Storage,
+    plugin_id: &str,
+    mut instance: crate::session::Instance,
+    captured: &str,
+    launch_id: Option<&str>,
+) -> Result<Value, DispatchError> {
+    let session_id = instance.id.clone();
+    if !super::agent_integration::owns_capture(&instance, plugin_id) {
         return Err(DispatchError::with_kind(
             codes::FORBIDDEN,
             "not_capture_owner",
@@ -715,7 +731,7 @@ fn session_capture_set(
             .try_acquire_instance_lifecycle_lock(&session_id)
             .map_err(|error| DispatchError::internal(error.to_string()))?;
         if lock.is_some() {
-            instance = load()?;
+            instance = load_row(storage, &session_id)?;
         }
         if lock.is_none() || instance.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
         {
@@ -725,13 +741,16 @@ fn session_capture_set(
     } else {
         None
     };
-    let active = super::agent_integration::active_launch(&instance);
-    let stale = match launch_id {
-        Some(id) => active != Some(id),
-        // An unnamed report could be from an earlier attempt, also after the child is adopted.
-        None => pending_fork || (declares_fork && active.is_some()),
+    // Judged again on the live row: `expected` does not cover the fallback sandbox launch id.
+    let launch_current = |row: &crate::session::Instance| {
+        let active = super::agent_integration::active_launch(row);
+        match launch_id {
+            Some(id) => active == Some(id),
+            // An unnamed report could be from an earlier attempt, also after the child is adopted.
+            None => !(pending_fork || (declares_fork && active.is_some())),
+        }
     };
-    if stale {
+    if !launch_current(&instance) {
         return Ok(json!({ "applied": false, "reason": "stale" }));
     }
     let expected = instance.conversation_state();
@@ -742,11 +761,12 @@ fn session_capture_set(
     // has an active execution. The transaction CAS against `expected` still
     // covers a relaunch that lands between this read and the write.
     observation.execution = expected.active.clone();
-    let commit = crate::session::persist_session_with_storage(
-        &storage,
+    let commit = crate::session::persist_session_guarded(
+        storage,
         &session_id,
         &observation,
         &expected,
+        &launch_current,
     );
     match commit.outcome {
         crate::session::SidWrite::Applied => Ok(json!({ "applied": true })),
@@ -2919,6 +2939,52 @@ sandbox = "pane_scoped"
             json!({ "applied": true })
         );
         assert_eq!(row(&id).agent_session_id.as_deref(), Some("next"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_fallback_launch_replaced_after_the_read_refuses_the_old_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin("acme.capture", "capture-helper");
+        let id = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Running,
+        );
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let relaunch = |launch: &str| {
+            let record = crate::session::test_support::sandbox_launch_record(tmp.path(), launch);
+            storage
+                .update(|instances, _groups| {
+                    instances[0].active_execution = None;
+                    instances[0].sandbox_launch = Some(record.clone());
+                    Ok(())
+                })
+                .unwrap();
+        };
+        relaunch("fallback-a");
+        let snapshot = row(&id);
+        relaunch("fallback-b");
+        assert!(snapshot.conversation_state().matches(&row(&id)));
+        assert_eq!(
+            crate::plugin::agent_integration::active_launch(&snapshot),
+            Some("fallback-a")
+        );
+
+        let set = |launch| {
+            let snapshot = snapshot.clone();
+            capture_set_from(&storage, "acme.capture", snapshot, "next", Some(launch)).unwrap()
+        };
+        assert_eq!(
+            set("fallback-a"),
+            json!({ "applied": false, "reason": "stale" })
+        );
+        assert_eq!(row(&id).agent_session_id.as_deref(), Some("minted"));
+        // Positive control: no other gate refuses this write.
+        relaunch("fallback-a");
+        assert_eq!(set("fallback-a"), json!({ "applied": true }));
     }
 
     /// A stopped row whose launch `launch-1` minted `minted` and left it reserved.
