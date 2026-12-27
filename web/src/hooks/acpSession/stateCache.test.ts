@@ -12,12 +12,12 @@ import {
   type BackgroundAgent,
 } from "../../lib/acpTypes";
 import {
-  KEPT_STATE_KEY_PREFIX,
   PENDING_DONE_KEY_PREFIX,
   PENDING_KEY_PREFIX,
   QUEUE_CLEAR_PAUSE_KEY_PREFIX,
   STORAGE_KEY_PREFIX,
 } from "../../lib/acpStateStorage";
+import { safeSetItem } from "../../lib/safeStorage";
 import {
   cacheGet,
   cacheSet,
@@ -424,108 +424,83 @@ describe("pending queued rows", () => {
     spy.mockRestore();
   });
 
-  it("never evicts a transcript with the only copy of a pending row, a dismissed label or a rejected prompt", () => {
-    const state = { ...withRows(row("a"), row("b")), dismissedLabels: ["d"] };
-    // Leaves "a" and "d" an entry of their own, and "b" a terminal mark.
-    for (const id of ["pr-copies", "pr-outlives"]) {
-      cacheSet(id, state);
-      cacheSet(id, { ...state, queuedPrompts: [row("a")] });
-    }
-    writeEntry("pr-copies", state);
-    // Saved after the marker of its dismissal, so it lasts longer.
-    writeEntry("pr-outlives", state, T + 1);
+  const rejection = { id: "rejected-7", text: "again", reason: "", rejectedAt: "" };
+  const rejected = { ...withRows(), rejectedPrompts: [rejection] };
+  // A transcript that a replay can bring back, with room to spare for a row.
+  const plain = { ...withRows(), activity: [{ id: "u", kind: "user_prompt", text: "x".repeat(900) }] } as AcpState;
+  const unique = { ...plain, queuedPrompts: [row("a")] };
+  // For the row in the transcript, but for no entry of its own.
+  const ROW_ROOM = JSON.stringify(row("a")).length + 5;
+
+  it("evicts a transcript only when a replay or the kept copies can bring everything back", () => {
     writeEntry("pr-row", { ...withRows(row("a")) });
     writeEntry("pr-label", { ...withRows(), dismissedLabels: ["d"] });
-    const rejected = { ...withRows(), rejectedPrompts: [{ id: "r", text: "again" }] };
-    writeEntry("pr-rejected", rejected);
     // Too old to load again, so it holds nothing.
     writeEntry("pr-expired", rejected, Date.now() - 8 * DAY_MS);
     writeEntry("pr-malformed", { queuedPrompts: [null] });
-    // Another tab may be saving an only copy there right now.
-    const kept = KEPT_STATE_KEY_PREFIX + "pr-kept";
-    localStorage.setItem(kept, localStorage.getItem(key("pr-malformed"))!);
+    persistState("pr-kept", { ...rejected, queuedPrompts: [row("b")], dismissedLabels: ["d"] });
+    // An older dashboard saved a newer prompt after the kept one.
+    persistState("pr-newer", rejected);
+    writeEntry("pr-newer", { ...rejected, rejectedPrompts: [{ ...rejection, id: "rejected-9" }] }, Date.now() + 1);
     while (evictOldestPersistedAcpState(""));
-    const left = Object.keys(localStorage).filter((k) => /^aoe:acp-(state|kept)/.test(k));
-    expect(left.sort()).toEqual([kept, ...["pr-label", "pr-outlives", "pr-rejected", "pr-row"].map(key)]);
-    // Nor is one lost by a save that storage has no room for.
-    persistState("pr-rejected", rejected as AcpState);
-    leaveRoom(10);
-    persistState("pr-rejected", withRows(row("b", { pending: false, text: "x".repeat(9999) })));
-    expect(loadPersistedState("pr-rejected")?.rejectedPrompts).toHaveLength(1);
+    const left = Object.keys(localStorage).filter((k) => k.startsWith(STORAGE_KEY_PREFIX));
+    expect(left.sort()).toEqual(["pr-label", "pr-newer", "pr-row"].map(key));
+    expect(loadPersistedState("pr-newer")?.rejectedPrompts.map((r) => r.id)).toEqual(["rejected-9"]);
+
+    const loaded = loadPersistedState("pr-kept")!;
+    expect(loaded).toMatchObject({ lastSeq: 0, queuedPrompts: [{ id: "b" }], dismissedLabels: ["d"] });
+    const event: AcpEvent = { PromptRejected: { text: "again", reason: "" } };
+    expect(applyEvent(loaded, { session_id: "pr-kept", seq: 7, event }).rejectedPrompts).toHaveLength(1);
   });
 
   it("keeps the only copy that another tab saves while its transcript is evicted", async () => {
     vi.resetModules();
     const otherTab = await import("./stateCache");
-    const save = (state: AcpState) => {
-      otherTab.cacheSet("pr-race", state);
-      otherTab.flushPersist();
-    };
-    save(withRows());
+    persistState("pr-race", plain);
     const { removeItem } = Storage.prototype;
-    // For the row in the transcript, but neither for the row alone nor for a second transcript.
-    leaveRoom(JSON.stringify(row("a")).length + 5);
+    leaveRoom(ROW_ROOM);
     // The transcript is read for the last time, and not yet removed.
     vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(function (this: Storage, k) {
-      save(withRows(row("a")));
+      otherTab.persistState("pr-race", unique);
       removeItem.call(this, k);
     });
     expect(evictOldestPersistedAcpState("")).toBe(true);
     expect(loadedIds("pr-race")).toEqual(["a"]);
   });
 
-  it("keeps the only copy when another tab saves the same Session in the middle of a save", async () => {
+  type Tab = { persistState: typeof persistState };
+  it.each<[string, AcpState, (tab: Tab) => unknown]>([
+    ["another tab saves the Session without it", unique, (tab) => tab.persistState("pr-both", plain)],
+    ["another tab saves it while this one saves without it", plain, (tab) => tab.persistState("pr-both", unique)],
+    ["a draft takes the room", unique, () => [900, 600, 300, 100].find((n) => safeSetItem("draft", "x".repeat(n)))],
+  ])("keeps the only copy when %s, after any write", async (_name, mine, interrupt) => {
     vi.resetModules();
     const otherTab = await import("./stateCache");
-    const [plain, unique] = [withRows(), withRows(row("a"))];
-    for (const [mine, theirs, before] of [
-      [plain, unique, plain],
-      [unique, plain, plain],
-      // The Session had another only copy before.
-      [plain, unique, withRows(row("b"))],
-    ] as const) {
+    for (const at of [1, 2, 3]) {
       localStorage.clear();
-      persistState("pr-both", before);
       persistState("pr-both", plain);
-      // Not for a second transcript.
-      leaveRoom(JSON.stringify(row("a")).length + 5);
+      leaveRoom(ROW_ROOM);
       const limited = vi.mocked(Storage.prototype.setItem);
       const write = limited.getMockImplementation()!;
-      limited.mockImplementationOnce(function (this: Storage, k, value) {
+      let done = 0;
+      limited.mockImplementation(function (this: Storage, k, value) {
         write.call(this, k, value);
-        otherTab.persistState("pr-both", theirs);
+        if (++done === at) interrupt(otherTab);
       });
       persistState("pr-both", mine);
-      expect(loadedIds("pr-both")).toEqual(["a"]);
+      if (at === 1) expect(done).toBeGreaterThan(1);
+      if (done >= at) expect(loadedIds("pr-both"), `write ${at}`).toEqual(["a"]);
       vi.restoreAllMocks();
     }
-
-    // Another tab takes the room that the old state leaves.
-    localStorage.clear();
-    persistState("pr-full", plain);
-    leaveRoom(JSON.stringify(row("a")).length + 5);
-    const { removeItem } = Storage.prototype;
-    vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(function (this: Storage, k) {
-      removeItem.call(this, k);
-      otherTab.persistState("pr-other", plain);
-    });
-    persistState("pr-full", unique);
-    expect(loadedIds("pr-full")).toEqual(["a"]);
   });
 
-  it("frees the room of what an older dashboard saved, once it is saved again", () => {
-    const rejected = { ...withRows(), rejectedPrompts: [{ id: "r", text: "again", reason: "", rejectedAt: "" }] };
-    writeEntry("pr-old", rejected);
-    expect(evictOldestPersistedAcpState("")).toBe(false);
-    persistState("pr-old", rejected);
-    expect(evictOldestPersistedAcpState("")).toBe(true);
-    expect(loadPersistedState("pr-old")?.rejectedPrompts).toHaveLength(1);
-  });
-
-  it("removes a transcript that is never evicted with its Session, and once it expired", async () => {
-    const rejected = { ...withRows(), rejectedPrompts: [{ id: "r", text: "again", reason: "", rejectedAt: "" }] };
+  it("overrides the kept copies with a newer transcript, and removes them with their Session or once expired", async () => {
     persistState("pr-kept", rejected);
-    expect(evictOldestPersistedAcpState("")).toBe(false);
+    persistState("pr-kept", plain, Date.now() + 1);
+    expect(loadPersistedState("pr-kept")?.rejectedPrompts).toEqual([]);
+
+    persistState("pr-kept", rejected);
+    localStorage.removeItem(key("pr-kept"));
     expect(storedAcpSessionIds()).toEqual(["pr-kept"]);
     clearAcpCache("pr-kept");
     expect(localStorage).toHaveLength(0);
@@ -570,15 +545,6 @@ describe("eviction on quota (#1345)", () => {
     expect(localStorage.getItem("acp:draft:sess-old")).toBe("draft body");
     expect(localStorage.getItem("aoe-resolved-theme")).toBe("themedata");
     expect(localStorage.getItem(CURRENT)).not.toBeNull();
-
-    // Its only copy goes under another key, which makes the same Session's old state no victim either.
-    writeEntry("sess-old", undefined, Date.now() - DAY_MS);
-    vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
-      throw quotaError();
-    });
-    const rejected = [{ id: "r", text: "again", reason: "", rejectedAt: "" }];
-    persistState("sess-current", { ...emptyAcpState(), rejectedPrompts: rejected });
-    expect(localStorage.getItem(key("sess-old"))).toBeNull();
   });
 });
 

@@ -1905,7 +1905,9 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
       ...(attachments?.length ? { attachments } : {}),
     };
     const REJECTED_PROMPTS_CAP = 5;
-    next.rejectedPrompts = [...next.rejectedPrompts, entry].slice(-REJECTED_PROMPTS_CAP);
+    // A replay can repeat one that the browser kept.
+    const others = next.rejectedPrompts.filter((r) => r.id !== entry.id);
+    next.rejectedPrompts = [...others, entry].slice(-REJECTED_PROMPTS_CAP);
     closeTurn(next);
     return next;
   }

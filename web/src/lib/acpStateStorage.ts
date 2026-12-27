@@ -4,8 +4,8 @@
 import type { AcpState } from "./acpTypes";
 
 export const STORAGE_KEY_PREFIX = "aoe:acp-state:v1:";
-// For a state with the only copy of something. Eviction never looks here, so it can't remove one that another tab
-// saves meanwhile. Not longer than the usual prefix, so that a state which fits there fits here.
+// A second copy of what a replay can't bring back. Eviction never looks here, so it can't remove one that another tab
+// saves meanwhile.
 export const KEPT_STATE_KEY_PREFIX = "aoe:acp-kept:v1:";
 export const PENDING_KEY_PREFIX = "aoe:acp-pending:v1:";
 export const PENDING_DONE_KEY_PREFIX = "aoe:acp-pending-done:v1:";
