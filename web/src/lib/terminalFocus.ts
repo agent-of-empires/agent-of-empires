@@ -48,6 +48,12 @@ export function setPendingTerminalFocus(target: TerminalFocusTarget, terminalInd
   if (target !== "composer") document.addEventListener("focusin", clearPendingTerminalFocus, true);
 }
 
+/** A selected Session's terminal has yet to take focus. Named requests survive a route transition;
+ * another control taking focus cancels them. */
+export function hasPendingSessionInputFocus(): boolean {
+  return pendingFocus?.target === "agent" && pendingFocus.sessionId !== undefined;
+}
+
 export function consumePendingTerminalFocus(
   target: TerminalFocusTarget,
   terminalIndex?: number,

@@ -1,10 +1,10 @@
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { openReviewPane } from "./helpers/panes";
-import { clickSidebarSession } from "./helpers/sidebar";
+import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
 
-async function openSessionWhileStarting(page: Page) {
+async function openSessionWhileStarting(page: Page, narrow = false) {
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   await page.route("**/api/sessions/pinch-test/ensure", async (route) => {
@@ -14,6 +14,7 @@ async function openSessionWhileStarting(page: Page) {
     await route.fulfill({ json: { ok: true } });
   });
   await page.goto("/");
+  if (narrow) await openMobileSidebar(page);
   await clickSidebarSession(page, "pinch-test");
   await started.promise;
   await expect(page.getByText("Starting session...")).toBeVisible();
@@ -220,3 +221,26 @@ test.describe("Desktop live terminal input", () => {
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("copied through live-ws");
   });
 });
+
+for (const moveFocus of [false, true]) {
+  test(`closing the narrow sidebar on selection ${moveFocus ? "keeps new focus if the user moves it" : "leaves pending focus for the unopened terminal"}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => matchMedia("(pointer: fine)").matches)).toBe(true);
+    const handle = await mockTerminalApis(page);
+    const release = await openSessionWhileStarting(page, true);
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeHidden();
+    const toggle = page.getByRole("button", { name: "Show sessions" });
+    if (moveFocus) await toggle.focus();
+    release();
+    await handle.waitForLiveReady();
+    if (moveFocus) {
+      await expect(toggle).toBeFocused();
+    } else {
+      await expect(page.getByRole("textbox", { name: "Live terminal input" })).toBeFocused();
+      await page.keyboard.type("ready");
+      await expect.poll(() => Buffer.concat(handle.liveInput).toString()).toBe("ready");
+    }
+  });
+}
