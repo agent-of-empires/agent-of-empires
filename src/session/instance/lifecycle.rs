@@ -405,6 +405,7 @@ impl Instance {
             import_pending,
             fork_pending,
             agent_name,
+            agent_switch_undo,
         );
         restore_group!(command);
         restore_group!(extra_args);
@@ -995,11 +996,13 @@ mod tests {
             plugin: "aoe.capture".into(),
             command: "claude".into(),
         });
+        before.agent_switch_undo = Some(Default::default());
         let admitted = Instance::new("pinned", "/tmp");
         let mut row = admitted.clone();
         assert!(row.restore_refused_restart_fields(&before, &admitted, Status::Starting));
         assert_eq!(row.unwritten_pin, before.unwritten_pin);
         assert_eq!(row.launch_declaration, before.launch_declaration);
+        assert_eq!(row.agent_switch_undo, before.agent_switch_undo);
     }
 
     #[test]
