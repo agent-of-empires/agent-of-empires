@@ -610,11 +610,15 @@ impl ConversationCarry {
         let fork_parent = instance.unwritten_fork_parent(); // drops a spent parent
         let unwritten_fork = fork_parent.is_some();
         let incoming = destination.as_ref().and_then(|d| d.stores.first());
-        let (owned, moved) = self.move_reserved(instance, incoming.unwrap_or(&self.target_root))?;
+        // Nothing moves toward a destination that was not attested.
+        let (owned, moved) = match incoming {
+            Some(target) => self.move_reserved(instance, target)?,
+            None => (None, false),
+        };
         let Some(destination) = destination.filter(|_| !self.reserved_only) else {
             return Ok(moved);
         };
-        // An id recorded outside the configured source never takes that store's copy.
+        // `move_reserved` alone copies the id its recorded store owns.
         let mut planned = self.clone();
         planned
             .session_ids
@@ -665,8 +669,8 @@ impl ConversationCarry {
 
     /// Points a reserved id that its recorded store would keep at the incoming account's, after
     /// a copy from there; a `required` carry refuses a failed one and moves nothing. A pending
-    /// fork's child stays, so its launch still checks that store. Returns the id if a store
-    /// other than the configured source owns it, and whether it moved.
+    /// fork's child stays, so its launch still checks that store. Returns the id its recorded
+    /// store owns, and whether it moved.
     fn move_reserved(
         &self,
         instance: &mut Instance,
@@ -684,11 +688,9 @@ impl ConversationCarry {
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let binding = instance.agent_session_binding.as_mut();
         match binding.and_then(|b| Some((&b.session_id, b.execution.as_mut()?))) {
-            Some((sid, execution)) if decides => {
-                let owned =
-                    (real(&execution.stores[0]) != real(&self.source_root)).then(|| sid.clone());
+            Some((sid, execution)) if decides && execution.stores.len() == 1 => {
                 if real(&execution.stores[0]) == real(target) {
-                    return Ok((owned, false));
+                    return Ok((Some(sid.clone()), false));
                 }
                 let mut recorded = self.clone();
                 recorded.target_root = target.to_path_buf();
@@ -714,7 +716,7 @@ impl ConversationCarry {
                 }
                 execution.stores = vec![target.to_path_buf()];
                 execution.exported_default_store = None;
-                Ok((owned, true))
+                Ok((Some(sid.clone()), true))
             }
             _ => Ok((None, false)),
         }
