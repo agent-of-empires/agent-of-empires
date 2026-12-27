@@ -597,17 +597,24 @@ export function sweepOrphanPaneLayouts(live: ReadonlySet<string>): void {
   if (safeGetItem(LAYOUT_KEY) !== null) for (const key of REPLACED_KEYS) safeRemoveItem(key);
 }
 
-function withoutPageTab(page: PagePanel, id: TabId): PagePanel {
-  const at = page.tabs.indexOf(id);
-  if (at < 0) return page;
+/** The active tab gives way to the one in its place among those `available` shows. */
+function withoutPageTab(page: PagePanel, id: TabId, available: (id: TabId) => boolean): PagePanel {
+  if (!page.tabs.includes(id)) return page;
+  const at = page.tabs.filter(available).indexOf(id);
   const tabs = page.tabs.filter((t) => t !== id);
-  return { ...page, tabs, active: page.active === id ? (tabs[at] ?? tabs[tabs.length - 1] ?? null) : page.active };
+  const left = tabs.filter(available);
+  return { ...page, tabs, active: page.active === id ? (left[at] ?? left[left.length - 1] ?? null) : page.active };
 }
 
 /** `page` without the terminal tabs a Session closed, whose shells may have ended with them. */
-function withoutClosed(page: PagePanel, before: DockLayout, after: DockLayout): PagePanel {
+function withoutClosed(
+  page: PagePanel,
+  before: DockLayout,
+  after: DockLayout,
+  available: (id: TabId) => boolean,
+): PagePanel {
   const closed = terminalPlacements(before).filter((t) => !dockOf(after, t.id));
-  return closed.reduce((p, t) => withoutPageTab(p, t.id), page);
+  return closed.reduce((p, t) => withoutPageTab(p, t.id, available), page);
 }
 
 /** The page panel with the shared terminal tabs as they are now. */
@@ -626,8 +633,9 @@ export interface PagePanelApi {
   /** Shows the panel on `tabId`, adding the tab if it is new. A Session's tab opens in the Sessions' docks too. */
   show: (tabId: TabId) => void;
   hide: () => void;
-  /** Closes a tab here and in the Sessions' docks. */
-  closeTab: (tabId: TabId) => void;
+  /** Closes a tab here and in the Sessions' docks. The next active one is among those `available` shows, and without
+   *  any the panel closes. */
+  closeTab: (tabId: TabId, available: (id: TabId) => boolean) => void;
 }
 
 const currentTabs = () => shownPage(readStore()).tabs;
@@ -652,13 +660,13 @@ export function usePagePanel(): PagePanelApi {
     });
   }, []);
   const hide = useCallback(() => updateStore((s) => ({ ...s, page: { ...shownPage(s), open: false } })), []);
-  const closeTab = useCallback((tabId: TabId) => {
+  const closeTab = useCallback((tabId: TabId, available: (id: TabId) => boolean) => {
     updateStore((s) => {
-      const page = withoutPageTab(shownPage(s), tabId);
+      const page = withoutPageTab(shownPage(s), tabId, available);
       return {
         ...s,
         terminals: (isHomeTab(tabId) ? s.terminals : sharedTerminals(s))?.filter((t) => t.id !== tabId) ?? null,
-        page: { ...page, open: page.open && page.tabs.length > 0 },
+        page: { ...page, open: page.open && page.tabs.some(available) },
       };
     });
   }, []);
@@ -739,11 +747,11 @@ export function usePaneLayout(
           terminals: s.terminals
             ? terminalPlacements(updated)
             : firstSharedTerminals(s.sessions, sessionId, current, updated),
-          page: s.page && withoutClosed(s.page, current, updated),
+          page: s.page && withoutClosed(s.page, current, updated, shownRef.current.tabAvailable),
         };
       });
     },
-    [sessionId, deriveRef],
+    [sessionId, deriveRef, shownRef],
   );
 
   const confirmLeaving = useCallback(
