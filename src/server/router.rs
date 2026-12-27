@@ -136,6 +136,27 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/orphan-cleanup/plan",
             post(super::orphan_session_cleanup::plan_orphan_sessions),
         )
+        .route("/api/sessions/import/plan", post(api::plan_session_import))
+        .route(
+            "/api/sessions/import/apply",
+            post(api::apply_session_import).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/import/launch",
+            post(api::launch_session_import).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/worktree-cleanup/plan",
+            post(api::plan_worktree_cleanup),
+        )
+        .route(
+            "/api/sessions/worktree-cleanup/apply",
+            post(api::apply_worktree_cleanup).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/resume-target",
+            patch(api::set_resume_target).layer(read_only.clone()),
+        )
         .route(
             "/api/sessions/orphan-cleanup/apply",
             post(super::orphan_session_cleanup::apply_orphan_session_plan).layer(read_only.clone()),
