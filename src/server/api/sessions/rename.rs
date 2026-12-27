@@ -1068,10 +1068,13 @@ async fn edit_session(
                 }
                 worktree_edit::edit_worktree_workdir_in(request, Some(&found.git)).map_err(
                     |error| match error {
-                        WorktreeEditError::Git(error) if before.is_sandboxed() => {
+                        WorktreeEditError::Move(error) if before.is_sandboxed() => {
                             crate::containers::DockerContainer::from_session_id(&before.id)
                                 .still_holds_folder(&error.to_string())
-                                .map_or(error.into(), WorktreeEditError::ContainerHolds)
+                                .map_or(
+                                    WorktreeEditError::Move(error),
+                                    WorktreeEditError::ContainerHolds,
+                                )
                         }
                         error => error,
                     },
@@ -1464,7 +1467,7 @@ fn worktree_edit_error_response(
             "Failed to move the worktree, and rolling back the branch rename also failed; the repository may be left on the new branch".to_string(),
         ),
         E::ContainerHolds(message) => (StatusCode::CONFLICT, message.clone()),
-        E::Git(_) => (
+        E::Git(_) | E::Move(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to move the worktree".to_string(),
         ),

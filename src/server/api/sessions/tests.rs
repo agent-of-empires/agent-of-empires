@@ -9343,16 +9343,21 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
     use crate::session::test_support::{container_file_names, container_files_runtime};
     use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
     use std::os::unix::fs::PermissionsExt;
-    for (runtime, change) in [
-        (AppleContainer, "rename"),
-        (AppleContainer, "worktree"),
-        (AppleContainer, "attach"),
-        (AppleContainer, "trash"),
-        (Docker, "worktree"),
-        (Docker, "trash"),
+    // (runtime, change, whether the container is what keeps the folder from moving).
+    for (runtime, change, offers) in [
+        (AppleContainer, "rename", true),
+        (AppleContainer, "worktree", true),
+        (AppleContainer, "attach", true),
+        (AppleContainer, "trash", true),
+        (Docker, "worktree", true),
+        (Docker, "trash", true),
+        // These fail before the move: at the branch, and at the holding folder.
+        (Docker, "branch", false),
+        (Docker, "trash", false),
     ] {
-        let case = format!("{runtime:?} {change}");
+        let case = format!("{runtime:?} {change} {offers}");
         let _home = crate::session::test_support::isolate_app_dir();
+        let _engine = crate::session::test_support::docker_engine(true);
         let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(change == "rename");
         crate::session::config::update_config(|c| c.sandbox.container_runtime = runtime)?;
         let root = tempfile::tempdir()?;
@@ -9375,12 +9380,19 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
         // On Docker the move itself fails, as when the engine still shares the folder.
+        let locked = if change == "branch" {
+            root.path().join("repo/.git/refs/heads")
+        } else {
+            root.path().to_path_buf()
+        };
         let writable =
-            |mode| std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(mode));
+            |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
         if runtime == Docker {
-            std::fs::create_dir_all(root.path().join(".aoe-trash"))?;
+            if offers {
+                std::fs::create_dir_all(root.path().join(".aoe-trash"))?;
+            }
             writable(0o555)?;
-            if std::fs::write(root.path().join("probe"), "").is_ok() {
+            if std::fs::write(locked.join("probe"), "").is_ok() {
                 writable(0o755)?;
                 continue; // Root ignores the mode.
             }
@@ -9400,10 +9412,10 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
                     let response = rename_session(state, id, Default::default(), Ok(Json(body)));
                     response.await.into_response()
                 }
-                "worktree" => {
+                "worktree" | "branch" => {
                     let body = SetWorktreeNameBody {
                         name: "next".into(),
-                        rename_branch: false,
+                        rename_branch: change == "branch",
                         expected_profile: None,
                         remove_container,
                     };
@@ -9437,6 +9449,19 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
                 .cloned();
             let body = start_response_json(response).await;
             let case = format!("{case} {remove_container}: {status} {body}");
+            if !offers {
+                assert!(!body.to_string().contains("container_removal"), "{case}");
+                let failed = status == StatusCode::INTERNAL_SERVER_ERROR
+                    || body.to_string().contains("ermission denied");
+                assert!(failed, "{case}");
+                assert!(old.exists(), "{case}");
+                let kept = container_file_names(&containers);
+                assert_eq!(kept, std::slice::from_ref(&name), "{case}");
+                if change == "branch" {
+                    break;
+                }
+                continue;
+            }
             if remove_container {
                 assert_eq!(status, StatusCode::OK, "{case}");
                 assert!(!old.exists(), "{case}");
@@ -9456,6 +9481,7 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
             assert_eq!(kept, std::slice::from_ref(&name), "{case}");
             writable(0o755)?;
         }
+        writable(0o755)?;
     }
     Ok(())
 }

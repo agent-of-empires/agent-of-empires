@@ -55,7 +55,7 @@ pub struct RemoveArgs {
     #[arg(long)]
     purge: bool,
 
-    /// Remove the session's stopped sandbox container when it keeps the worktree from moving to
+    /// Stop and remove the session's sandbox container when it keeps the worktree from moving to
     /// the trash folder. The files the session wrote outside its mounted folders are lost, also
     /// if you restore the session. Works on a session that is already in the trash.
     #[arg(long, conflicts_with = "purge")]

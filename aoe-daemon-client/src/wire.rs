@@ -1449,7 +1449,7 @@ pub struct TrashSessionBody {
     pub expected_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_profile: Option<String>,
-    /// Delete the session's stopped sandbox container when it is in the way of moving the
+    /// Stop and delete the session's sandbox container when it is in the way of moving the
     /// worktree out. On a session already in the trash, this moves the worktree that an earlier
     /// call left in place.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

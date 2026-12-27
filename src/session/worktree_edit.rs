@@ -303,6 +303,9 @@ pub enum WorktreeEditError {
     ContainerHolds(String),
     #[error(transparent)]
     Git(#[from] GitError),
+    /// The directory move itself failed, not a step before it.
+    #[error(transparent)]
+    Move(GitError),
 }
 
 /// Validate and apply an in-place worktree workdir edit.
@@ -394,7 +397,7 @@ pub fn edit_worktree_workdir_in(
                         });
                     }
                 }
-                return Err(e.into());
+                return Err(WorktreeEditError::Move(e));
             }
         }
     }
@@ -583,9 +586,12 @@ mod tests {
             (Docker, "", true, false, false, None),
             (AppleContainer, "", false, false, false, None),
         ];
-        for (row, remove) in rows.into_iter().flat_map(|row| [(row, false), (row, true)]) {
+        // On an engine in a VM, which can still hold the folder, and on one that cannot.
+        let engines = |row| [(row, false, false), (row, true, false), (row, false, true)];
+        for (row, remove, vm) in rows.into_iter().flat_map(engines) {
             let (kind, prefix, running, moves, succeeds, after) = row;
             let _app = crate::session::test_support::isolate_app_dir();
+            let _engine = crate::session::test_support::docker_engine(vm);
             crate::session::config::update_config(|c| c.sandbox.container_runtime = kind).unwrap();
             let root = tempfile::tempdir().unwrap();
             let (_path, containers) = container_files_runtime(root.path(), ":");
@@ -599,7 +605,7 @@ mod tests {
                 Ok(released) => {
                     assert!(after.is_some() || remove, "{row:?}");
                     let denied = released.still_holds("failed to move: Permission denied");
-                    assert_eq!(denied.is_some(), !remove, "{row:?}");
+                    assert_eq!(denied.is_some(), vm, "{row:?}");
                     if moves {
                         std::fs::rename(&worktree, root.path().join("moved")).unwrap();
                     }
@@ -622,7 +628,7 @@ mod tests {
             assert_eq!(
                 container_file_names(&containers),
                 expected,
-                "{row:?} {remove}"
+                "{row:?} {remove} {vm}"
             );
         }
     }
