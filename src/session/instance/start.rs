@@ -246,8 +246,9 @@ impl Instance {
         // Hooks may invoke aoe; retain the token, not the flocks, across them.
         drop(lifecycle_lock);
         drop(title_lock);
-        let hook_result =
-            self.run_agent_launch_hooks(skip_on_launch, storage, None, Some(generation));
+        let hook_result = self.ensure_launch_resolves(storage, false).and_then(|()| {
+            self.run_agent_launch_hooks(skip_on_launch, storage, None, Some(generation))
+        });
         let (_title_lock, _lifecycle_lock) =
             self.reacquire_launch_locks_after_hooks(storage, generation, hook_result)?;
         let current = crate::tmux::unique_agent_session_presence(&self.id).and_then(|presence| {

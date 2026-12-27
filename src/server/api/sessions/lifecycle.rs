@@ -3472,6 +3472,17 @@ fn restore_undelivered_arguments(
     }
 }
 
+fn restart_replaces_container(
+    body: &crate::daemon::RestartSessionBody,
+    instance: &Instance,
+) -> bool {
+    body.discard_sandbox_container
+        || body
+            .tool
+            .as_ref()
+            .is_some_and(|tool| *tool != instance.tool)
+}
+
 fn admit_restart(
     row: &mut Instance,
     body: &crate::daemon::RestartSessionBody,
@@ -3791,11 +3802,11 @@ fn reserve_structured_restart(
         if let Some(target) = &target_native {
             gated.source_profile = target.storage().profile().to_owned();
         }
-        gated.ensure_sandbox_launchable_strict(
-            target_native
-                .as_ref()
-                .map_or(&native as &dyn SessionStore, |target| target),
-        )?;
+        let store = target_native
+            .as_ref()
+            .map_or(&native as &dyn SessionStore, |target| target);
+        gated.ensure_sandbox_launchable_strict(store)?;
+        gated.ensure_launch_resolves(store, restart_replaces_container(body, instance))?;
     }
     if let Some(target) = body
         .profile
@@ -5008,17 +5019,19 @@ async fn prepare_agent_session_inner(
                     }
                 }
             }
-            if probe.is_sandboxed() && !instance.is_structured() {
+            if !instance.is_structured() {
                 // Strictly, on what the session holds under these locks (the hook was resolved
                 // before them), and before anything below stops the agent or discards its
                 // container. A structured session was checked before its worker was stopped.
-                probe.ensure_sandbox_launchable_strict(
-                    target_native
-                        .as_ref()
-                        .map_or(&native as &dyn crate::session::SessionStore, |target| {
-                            target
-                        }),
-                )?;
+                let store = target_native
+                    .as_ref()
+                    .map_or(&native as &dyn crate::session::SessionStore, |target| {
+                        target
+                    });
+                if probe.is_sandboxed() {
+                    probe.ensure_sandbox_launchable_strict(store)?;
+                }
+                probe.ensure_launch_resolves(store, restart_replaces_container(body, &instance))?;
             }
             if let Some(target_native) = &target_native {
                 let rows = target_native.storage().load()?;
@@ -5286,13 +5299,9 @@ async fn prepare_agent_session_inner(
         // Everything from here to the pane runs after the row recorded the replaced arguments,
         // so a failure must put them back: nothing delivered that prompt and a retry of the
         // same restart still owes it.
-        let discard_sandbox_container = worker_restart.as_ref().is_some_and(|body| {
-            body.discard_sandbox_container
-                || body
-                    .tool
-                    .as_ref()
-                    .is_some_and(|tool| *tool != instance.tool)
-        });
+        let discard_sandbox_container = worker_restart
+            .as_ref()
+            .is_some_and(|body| restart_replaces_container(body, &instance));
         if discard_sandbox_container && started.is_structured() {
             if let Err(error) =
                 started.discard_reserved_restart_container(store, reservation_generation)

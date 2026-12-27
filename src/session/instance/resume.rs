@@ -885,6 +885,10 @@ impl Instance {
             title_lock,
             lifecycle_lock,
         } = reservation;
+        if let Err(error) = self.ensure_launch_resolves(storage, discard_sandbox_container) {
+            self.fail_reserved_launch(storage, generation, &error, None, None);
+            return Err(error);
+        }
         if restart {
             if let Err(error) = self.capture_before_restart_in(storage) {
                 self.fail_reserved_launch(storage, generation, &error, None, None);
@@ -2037,6 +2041,129 @@ command = "prime-agent"
             assert_eq!(only_pane_id(&name), pane);
             assert_eq!(pane_field(&pane, "#{pane_pid}"), pid);
             assert_eq!(pane_field(&pane, "#{pane_dead}"), "0");
+        }
+    }
+
+    /// What a launch's settings refuse, they refuse while the running agent and its
+    /// container are still there.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_launch_its_settings_refuse_stops_nothing() {
+        use crate::tmux::test_helpers::{only_pane_id, pane_field, TmuxTestSession};
+        crate::tmux::test_helpers::require_tmux!();
+        // (case, tool, command, sandboxed, what refuses)
+        for (case, tool, command, sandboxed, refusal) in [
+            ("restart", "my-agent", "sleep 60", false, "Failed to parse"),
+            (
+                "workspace",
+                "my-agent",
+                "sleep 60",
+                false,
+                "Failed to parse",
+            ),
+            ("start", "my-agent", "sleep 60", true, "Failed to parse"),
+            ("discard", "my-agent", "sleep 60", true, "Failed to parse"),
+            ("discard root", "claude", "", true, "antigravity"),
+            ("discard login", "claude", "", true, "byte cap"),
+        ] {
+            let root = tempdir().unwrap();
+            let path = |name: &str| root.path().join(name);
+            let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+            let _env = isolate_resume_environment(root.path());
+            // Built for another tool, so a launch replaces it.
+            let (_runtime, calls) = crate::session::test_support::existing_container_runtime(
+                root.path(),
+                "codex",
+                false,
+            );
+            // No test reads the Keychain.
+            std::fs::copy(path("runtime-bin/docker"), path("runtime-bin/security")).unwrap();
+            std::fs::create_dir_all(path("project/.agent-of-empires")).unwrap();
+            let project = path("project").to_str().unwrap().to_owned();
+            let mut inst = Instance::new("refused", &project);
+            inst.tool = tool.into();
+            inst.command = command.into();
+            inst.sandbox_store_generation =
+                crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+            inst.sandbox_info = sandboxed
+                .then(|| crate::session::instance::test_helpers::test_sandbox("refused", None));
+            if case == "workspace" {
+                std::fs::create_dir(path("workspace")).unwrap();
+                inst.project_path = path("workspace").to_str().unwrap().into();
+                inst.workspace_info = Some(crate::session::WorkspaceInfo {
+                    branch: "main".into(),
+                    workspace_dir: inst.project_path.clone(),
+                    repos: vec![crate::session::WorkspaceRepo {
+                        name: "project".into(),
+                        source_path: project.clone(),
+                        branch: "main".into(),
+                        worktree_path: project.clone(),
+                        main_repo_path: project.clone(),
+                        managed_by_aoe: false,
+                        branch_preexisting: false,
+                        base_branch: None,
+                        base_branch_override: None,
+                        diff_base_generation: 0,
+                    }],
+                    created_at: crate::time::Timestamp::now(),
+                    cleanup_on_delete: false,
+                });
+            }
+            crate::session::instance::test_helpers::seed_disk_for_sidecar_test(
+                &inst.effective_profile(),
+                &inst,
+            );
+            let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = TmuxTestSession::from_name(&name);
+            let running = (case != "start").then(|| {
+                let started = crate::tmux::tmux_command()
+                    .args(["new-session", "-d", "-s", &name, "exec sleep 60"])
+                    .output()
+                    .unwrap();
+                assert!(started.status.success(), "{case}");
+                let pane = only_pane_id(&name);
+                let pid = pane_field(&pane, "#{pane_pid}");
+                (pane, pid)
+            });
+            match case {
+                "discard root" => crate::session::config::update_config(|config| {
+                    // Bundled Claude and Antigravity seed one root differently.
+                    for tool in ["claude", "antigravity"] {
+                        let shared = path("shared").to_str().unwrap().to_owned();
+                        config.session.agent_config_dir.insert(tool.into(), shared);
+                    }
+                })
+                .unwrap(),
+                "discard login" => {
+                    let store = path(".claude/sandbox-v2").join(&inst.id);
+                    std::fs::create_dir_all(&store).unwrap();
+                    let login = "x".repeat((1 << 20) + 1);
+                    std::fs::write(store.join(".credentials.json"), login).unwrap();
+                }
+                _ => std::fs::write(path("project/.agent-of-empires/config.toml"), "[session")
+                    .unwrap(),
+            }
+
+            let launched = if running.is_some() {
+                let discard = case.starts_with("discard");
+                inst.restart_discarding_sandbox_container(None, true, discard, None)
+                    .map(|_| ())
+            } else {
+                inst.start_with_size_opts(None, true).map(|_| ())
+            };
+
+            let error = format!("{:#}", launched.unwrap_err());
+            assert!(error.contains(refusal), "{case}: {error}");
+            if let Some((pane, pid)) = running {
+                assert_eq!(pane_field(&pane, "#{pane_pid}"), pid, "{case}: {error}");
+                assert_eq!(pane_field(&pane, "#{pane_dead}"), "0", "{case}");
+            }
+            let calls = std::fs::read_to_string(calls).unwrap_or_default();
+            assert!(
+                !calls.lines().any(|call| call.starts_with("rm ")),
+                "{case}: {calls}"
+            );
         }
     }
 

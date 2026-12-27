@@ -629,16 +629,7 @@ impl Instance {
                 self.before_start_minted_for_launch =
                     !profile_config.host_hooks.before_start.is_empty();
                 self.ensure_planned_agent(&plan)?;
-                self.container_config_pass(
-                    &launch_config,
-                    container_config::CredentialFold::Freshest,
-                    Some(&plan.declaration),
-                    container_config::ConfigPass::Check {
-                        legacy_store: (self.sandbox_store_generation
-                            < container_config::CURRENT_SANDBOX_STORE_GENERATION)
-                            .then_some(self.sandbox_store_transition_paths.as_slice()),
-                    },
-                )?;
+                self.check_container_config(&launch_config, &plan.declaration)?;
                 admitted = true;
                 ready_image = Some(ensure_image()?);
                 crate::migrations::ensure_sandbox_store_can_move(
@@ -1982,6 +1973,50 @@ impl Instance {
                     .iter()
                     .any(|root| root.path.exists()),
         )
+    }
+
+    /// Refuse what this launch's settings would refuse later, while the agent it
+    /// stops still runs. `replaces` says its container goes too.
+    pub fn ensure_launch_resolves(&self, store: &dyn SessionStore, replaces: bool) -> Result<()> {
+        let (sandboxed, structured) = (self.is_sandboxed(), self.is_structured());
+        if structured && !sandboxed {
+            return Ok(());
+        }
+        let plan = super::LaunchPlan::for_instance(self)?;
+        // A Terminal launch reads the project config for these again.
+        if !structured && (sandboxed || crate::agents::get_agent(&self.tool).is_none()) {
+            crate::session::config::repo_config::resolve_config_with_repo(
+                &self.effective_profile(),
+                self.repo_config_path(),
+            )?;
+        }
+        if !sandboxed {
+            return Ok(());
+        }
+        let config = store.launch_configuration(self.repo_config_path())?;
+        // A `before_start` hook may still supply another login route.
+        if !replaces || !config.profile.host_hooks.before_start.is_empty() {
+            return self.check_planned_seeds(&plan.declaration, &config.profile.session);
+        }
+        self.check_container_config(&config, &plan.declaration)
+    }
+
+    /// Refuse what building the container's config would.
+    fn check_container_config(
+        &self,
+        config: &crate::session::LaunchConfig,
+        declaration: &container_config::LaunchDeclaration,
+    ) -> Result<()> {
+        let legacy_store = (self.sandbox_store_generation
+            < container_config::CURRENT_SANDBOX_STORE_GENERATION)
+            .then_some(self.sandbox_store_transition_paths.as_slice());
+        self.container_config_pass(
+            config,
+            container_config::CredentialFold::Freshest,
+            Some(declaration),
+            container_config::ConfigPass::Check { legacy_store },
+        )
+        .map(|_| ())
     }
 
     fn check_planned_seeds(

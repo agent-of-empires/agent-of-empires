@@ -1588,15 +1588,9 @@ impl Instance {
         {
             return self.build_declared_launch_in(declared, stores, execution, unpinned, expected);
         }
-        if execution.is_none() && crate::agents::get_agent(&self.tool).is_none() {
-            let config = crate::session::config::repo_config::resolve_config_with_repo(
-                &self.effective_profile(),
-                std::path::Path::new(&self.project_path),
-            )?;
-            if let Some(declared) = self.declared_agent_in(&config.session) {
-                return self
-                    .build_declared_launch_in(&declared, stores, execution, unpinned, expected);
-            }
+        // A config that hides the declaration was refused by `ensure_launch_resolves`.
+        if let Some(declared) = execution.is_none().then(|| self.declared_agent()).flatten() {
+            return self.build_declared_launch_in(&declared, stores, execution, unpinned, expected);
         }
         let agent = execution
             .and_then(|execution| execution.agent.builtin())
