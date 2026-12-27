@@ -1410,17 +1410,28 @@ describe("sendPrompt outcomes", () => {
       return undefined;
     });
     const { result } = await openSession("s-1");
-    await act(() => result.current.sendPrompt("same content"));
+    const sent = await act(() => result.current.sendPrompt("same content", [SHOT]));
     await flushAsync();
     const [first, retry] = posts("/acp/prompt");
     const id = JSON.parse(first!.body!).prompt_id;
     expect(id).toBeTruthy();
     expect(retry?.body).toEqual(first!.body);
-    expect(posts("/queue").map((call) => JSON.parse(call.body!))).toMatchObject([{ id, text: "same content" }]);
+    expect(posts("/queue").map((call) => JSON.parse(call.body!))).toMatchObject([
+      { id, text: "same content", attachments: [{ name: SHOT.name, data: SHOT.dataB64 }] },
+    ]);
     expect(result.current.state.queuedPrompts).toEqual([]);
     if (outcome === "delivery_unknown") {
-      expect(result.current.state.interactionError?.message).toMatch(/could not confirm delivery/i);
+      expect(sent).toMatchObject({
+        kind: "uncertain",
+        rowId: id,
+        message: expect.stringMatching(/could not confirm delivery/i),
+      });
+      expect(result.current.state.optimisticRows).toMatchObject([
+        { id, text: "same content", unconfirmed: true, attachments: [{ name: SHOT.name, size: 3 }] },
+      ]);
     } else {
+      expect(sent).toMatchObject({ kind: "refused" });
+      expect(result.current.state.optimisticRows).toEqual([]);
       expect(result.current.state.interactionError).toBeNull();
     }
 
