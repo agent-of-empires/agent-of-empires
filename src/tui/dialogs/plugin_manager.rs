@@ -753,6 +753,7 @@ impl PluginManagerDialog {
                                 let notice = crate::plugin::update_check::PendingUpdate {
                                     id: review.id.clone(),
                                     version: consent.notice_version.clone(),
+                                    source: consent.notice_source.clone(),
                                 };
                                 tokio::spawn(async move {
                                     if client.dismiss_plugin_updates(&[notice]).await.is_err() {
@@ -2480,6 +2481,7 @@ mod mouse_tests {
                         from_version: "1.0.0".into(),
                         to_version: "2.0.0".into(),
                         notice_version: "2.0.0".into(),
+                        notice_source: String::new(),
                         prior_capabilities: vec![],
                         new_capabilities: vec![],
                         added_capabilities: vec![],

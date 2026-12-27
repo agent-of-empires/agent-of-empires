@@ -139,8 +139,12 @@ export function usePluginUpdates(
     try {
       const res = await fetchPluginUpdates();
       if (res.kind === "ok") {
+        // Another tab's later check may already be in the shared cache.
+        const shared = res.saved ? await fetchCachedPluginUpdates() : null;
+        const byId = new Map(shared?.updates.map((u) => [u.id, u]));
+        const merged = res.updates.map((u) => (u.error ? u : (byId.get(u.id) ?? u)));
         checkedHere.current = installedKeyOf(plugins);
-        setLastCheck({ at: Date.now(), updates: checkedAgainst(res.updates, plugins) });
+        setLastCheck({ at: Date.now(), updates: checkedAgainst(merged, plugins) });
         announceChange();
       } else {
         // The last check that worked still stands.
@@ -217,6 +221,7 @@ export function usePluginUpdates(
         review.plugin.id,
         review.consent!.fingerprint,
         review.consent!.notice_version,
+        review.consent!.notice_source,
       );
       if (res.kind !== "ok") return setReviewError(res.message);
       clearBadge(review.plugin.id);

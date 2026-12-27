@@ -1970,7 +1970,7 @@ mod tests {
         ("POST", "/api/plugins/{id}/settings/options/resolve", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/uninstall", Elevation::Elevated, "{}"),
         ("POST", "/api/plugins/{id}/update/apply", Elevation::Elevated, "{}"),
-        ("POST", "/api/plugins/{id}/update/dismiss", Elevation::Elevated, "{\"fingerprint\":\"f\",\"version\":\"1\"}"),
+        ("POST", "/api/plugins/{id}/update/dismiss", Elevation::Elevated, "{\"fingerprint\":\"f\",\"version\":\"1\",\"source\":\"gh:a/b\"}"),
         ("POST", "/api/plugins/{id}/worker/restart", Elevation::Elevated, "{}"),
         ("POST", "/api/presence", Elevation::NotElevated, "{}"),
         ("POST", "/api/profiles", Elevation::Elevated, "{}"),

@@ -973,7 +973,9 @@ export interface PluginUpdateStatus {
   error: string | null;
 }
 
-export type PluginUpdatesResult = { kind: "ok"; updates: PluginUpdateStatus[] } | { kind: "error"; message: string };
+export type PluginUpdatesResult =
+  | { kind: "ok"; updates: PluginUpdateStatus[]; saved: boolean }
+  | { kind: "error"; message: string };
 
 /** Check installed plugins for updates. Returns a discriminated result (like
  *  discoverPlugins) so this explicit action can report why it failed instead of
@@ -983,7 +985,10 @@ export async function fetchPluginUpdates(): Promise<PluginUpdatesResult> {
     return await kindRequest(
       "/api/plugins/updates",
       { headers: ACCEPT_JSON },
-      (p) => (Array.isArray(p.updates) ? { kind: "ok" as const, updates: p.updates as PluginUpdateStatus[] } : null),
+      (p) =>
+        Array.isArray(p.updates)
+          ? { kind: "ok" as const, updates: p.updates as PluginUpdateStatus[], saved: p.saved === true }
+          : null,
       "Update check failed",
     );
   } catch {
@@ -994,6 +999,7 @@ export async function fetchPluginUpdates(): Promise<PluginUpdatesResult> {
 /** An update the Daemon's last check says to announce. */
 export interface PluginUpdateNotice {
   id: string;
+  source: string;
   version: string;
 }
 
@@ -1247,6 +1253,7 @@ export interface PluginUpdateConsent {
   from_version: string;
   to_version: string;
   notice_version: string;
+  notice_source: string;
   prior_capabilities: string[];
   new_capabilities: string[];
   added_capabilities: string[];
@@ -1443,11 +1450,12 @@ export async function dismissPluginUpdate(
   id: string,
   fingerprint: string,
   version: string,
+  source: string,
 ): Promise<PluginDismissResult> {
   try {
     const res = await fetch(
       `/api/plugins/${encodeURIComponent(id)}/update/dismiss`,
-      jsonInit("POST", { fingerprint, version }),
+      jsonInit("POST", { fingerprint, version, source }),
     );
     if (res.ok) return { kind: "ok" };
     const payload = (await res.json().catch(() => null)) as Payload | null;

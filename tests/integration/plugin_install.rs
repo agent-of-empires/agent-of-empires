@@ -1057,7 +1057,7 @@ async fn auto_update_applies_clean_github_update() {
     assert!(s.needs_update, "new commit detected: {s:?}");
     let rec = std::sync::Arc::new(RecordingNotifier::default());
     let notifier: std::sync::Arc<dyn auto_update::UpdateNotifier> = rec.clone();
-    let summary = auto_update::sweep(Some(&notifier)).await;
+    let summary = auto_update::sweep(Some(&notifier), false).await;
     assert_eq!(summary.applied, vec!["acme.upd".to_string()], "{summary:?}");
     assert_eq!(
         rec.applied.lock().unwrap().as_slice(),
@@ -1197,7 +1197,7 @@ async fn sweep_notifies_then_respects_a_dismissal() {
     // First sweep: not dismissed, so the consent-needed skip notifies.
     let rec = std::sync::Arc::new(RecordingNotifier::default());
     let notifier: std::sync::Arc<dyn auto_update::UpdateNotifier> = rec.clone();
-    auto_update::sweep(Some(&notifier)).await;
+    auto_update::sweep(Some(&notifier), false).await;
     assert_eq!(
         rec.needs_approval.lock().unwrap().as_slice(),
         ["acme.upd".to_string()],
@@ -1217,7 +1217,7 @@ async fn sweep_notifies_then_respects_a_dismissal() {
     install::dismiss_update("acme.upd", &fingerprint).unwrap();
     let rec2 = std::sync::Arc::new(RecordingNotifier::default());
     let notifier2: std::sync::Arc<dyn auto_update::UpdateNotifier> = rec2.clone();
-    auto_update::sweep(Some(&notifier2)).await;
+    auto_update::sweep(Some(&notifier2), false).await;
     assert!(
         rec2.needs_approval.lock().unwrap().is_empty(),
         "a dismissed version does not re-notify",

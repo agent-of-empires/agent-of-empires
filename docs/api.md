@@ -518,6 +518,25 @@ Update previews include a source `notice` and a fingerprint, including
 files; other consumers can keep treating `no_update` as no available version.
 The CLI and both TUI review branches show the notice before applying.
 Uninstall uses `POST /api/plugins/{id}/uninstall`.
+
+## Plugin update checks
+
+None of these install anything. All four return 403 in `cityhall_mode`.
+
+- `GET /api/plugins/updates` checks now and returns `{"updates": [status],
+  "saved": bool}`. A status is `{"id", "source", "current", "available",
+  "needs_update", "error"}`. `saved` is `false` on a read-only Daemon, which
+  keeps its cache unchanged.
+- `GET /api/plugins/updates/cached` reads the last check with no network:
+  `{"updates": [status], "pending": [{"id", "source", "version"}],
+  "checked_at": timestamp | null}`. `pending` lists the updates to announce and
+  is empty when update checks are off.
+- `POST /api/plugins/updates/dismiss` takes `{"updates": [{"id", "source",
+  "version"}]}` from `pending`. An entry whose `source` is no longer the
+  installed one is ignored. Refused on a read-only Daemon.
+- `POST /api/plugins/{id}/update/dismiss` declines a previewed update with
+  `{"fingerprint", "version", "source"}`, the last two from the consent's
+  `notice_version` and `notice_source`. It needs the same access as apply.
 Apply returns `202` with `job_id`; observe it through
 `GET /api/plugins/jobs/{job_id}`. A second active lifecycle job returns `409`.
 The response's existing `log` object contains `path` (the actual Daemon-host

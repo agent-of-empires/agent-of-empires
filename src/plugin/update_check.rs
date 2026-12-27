@@ -24,6 +24,9 @@ pub struct UpdateStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingUpdate {
     pub id: String,
+    /// The install source the version came from. Another source under the same
+    /// id is not dismissed by it.
+    pub source: String,
     pub version: String,
 }
 
@@ -103,9 +106,11 @@ async fn check_all(force: bool, save: bool) -> Vec<UpdateStatus> {
             }
             previous => {
                 // A forced or failed check judges the candidate again.
-                let known = previous
-                    .as_ref()
-                    .filter(|e| !force && e.status.error.is_none());
+                let known = previous.as_ref().filter(|e| {
+                    // An offered update is judged again: its release can change
+                    // under the same tag.
+                    !force && e.status.error.is_none() && e.status.available.is_none()
+                });
                 let (status, remote) = check_one(&target, lock.as_ref(), known, force).await;
                 if let Some(entry) = settle(previous, &status, remote, installed, now) {
                     entries.insert(target.id, entry);
@@ -226,7 +231,11 @@ fn announce(
         .filter(|s| !matches!(PluginSource::parse(&s.source), Ok(PluginSource::Local(_))))
         .filter_map(|s| {
             let version = s.available?;
-            (dismissed.get(&s.id) != Some(&version)).then_some(PendingUpdate { id: s.id, version })
+            (dismissed.get(&s.id) != Some(&version)).then_some(PendingUpdate {
+                id: s.id,
+                source: s.source,
+                version,
+            })
         })
         .collect()
 }
@@ -247,8 +256,14 @@ pub(super) fn notice_version(source: &str, version: &str, commit: Option<&str>) 
 
 /// Stops announcing these versions; a newer one is announced again.
 pub fn dismiss(updates: &[PendingUpdate]) -> anyhow::Result<()> {
+    let installed = targets();
     crate::session::update_app_state(|state| {
-        for update in updates {
+        let current = updates.iter().filter(|u| {
+            installed
+                .iter()
+                .any(|t| t.id == u.id && t.source == u.source)
+        });
+        for update in current {
             state
                 .dismissed_plugin_updates
                 .insert(update.id.clone(), update.version.clone());
@@ -709,6 +724,9 @@ mod tests {
         dismiss(&pending()).unwrap();
         assert!(pending().is_empty());
         save("1.2.0");
+        let mut stale = pending();
+        stale[0].source = "gh:other/kit".into();
+        dismiss(&stale).unwrap();
         assert_eq!(pending()[0].version, "1.2.0");
     }
 }

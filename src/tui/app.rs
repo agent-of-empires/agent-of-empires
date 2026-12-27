@@ -5531,6 +5531,7 @@ mod tests {
         let (mut app, mut terminal) = key_app();
         let update = PendingUpdate {
             id: "acme.demo".into(),
+            source: "gh:acme/demo".into(),
             version: "1.1.0".into(),
         };
         app.plugin_updates = vec![update.clone()];

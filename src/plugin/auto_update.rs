@@ -67,9 +67,14 @@ pub struct SweepSummary {
 /// instead of only logging a CLI instruction, unless the user already dismissed
 /// that exact version. Without one, a running daemon is asked to reload each
 /// applied update.
-pub async fn sweep(notifier: Option<&Arc<dyn UpdateNotifier>>) -> SweepSummary {
+pub async fn sweep(notifier: Option<&Arc<dyn UpdateNotifier>>, read_only: bool) -> SweepSummary {
     let mut summary = SweepSummary::default();
-    for status in update_check::outdated().await {
+    let statuses = if read_only {
+        update_check::outdated_unsaved().await
+    } else {
+        update_check::outdated().await
+    };
+    for status in statuses {
         if let Some(error) = &status.error {
             tracing::warn!(
                 target: "plugin.auto_update",
@@ -152,11 +157,15 @@ fn already_dismissed(id: &str, fingerprint: &str) -> bool {
 }
 
 /// Run a consent-preserving sweep when enabled. The caller owns its lifetime.
-pub async fn run_if_enabled(config: &Config, notifier: Option<Arc<dyn UpdateNotifier>>) {
+pub async fn run_if_enabled(
+    config: &Config,
+    notifier: Option<Arc<dyn UpdateNotifier>>,
+    read_only: bool,
+) {
     if !config.updates.auto_update_plugins {
         return;
     }
-    let summary = sweep(notifier.as_ref()).await;
+    let summary = sweep(notifier.as_ref(), read_only).await;
     tracing::info!(
         target: "plugin.auto_update",
         applied = summary.applied.len(),

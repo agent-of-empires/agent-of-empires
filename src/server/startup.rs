@@ -1573,6 +1573,7 @@ pub(crate) async fn start_server(
     let update_check_shutdown = state.shutdown.clone();
     // CityHall manages plugins itself and serves no plugin update routes.
     // A read-only Daemon saves nothing, so it has no check to keep.
+    let read_only = state.read_only;
     let announce_plugin_updates = !state.read_only && (!state.cityhall_mode);
     let update_notifier = state
         .plugin_host
@@ -1585,6 +1586,7 @@ pub(crate) async fn start_server(
             let _ = crate::plugin::auto_update::run_if_enabled(
                 &crate::session::Config::load_or_warn(),
                 update_notifier,
+                read_only,
             )
             .await;
             let _ = auto_update_complete_tx.send(());

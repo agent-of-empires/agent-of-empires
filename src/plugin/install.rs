@@ -899,6 +899,9 @@ pub struct UpdateConsent {
     /// Absent from a Daemon older than this field.
     #[serde(default)]
     pub notice_version: String,
+    /// The source a decline's notice dismissal is bound to.
+    #[serde(default)]
+    pub notice_source: String,
     pub prior_capabilities: Vec<String>,
     pub new_capabilities: Vec<String>,
     pub added_capabilities: Vec<String>,
@@ -2075,6 +2078,7 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
             &p.fetched.manifest.version,
             p.fetched.resolved_commit.as_deref(),
         ),
+        notice_source: p.source_str.clone(),
         prior_capabilities: p
             .prior_grant
             .as_ref()

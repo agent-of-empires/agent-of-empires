@@ -317,6 +317,7 @@ describe("updates", () => {
           from_version: "0.1.0",
           to_version: "0.2.0",
           notice_version: "0.2.0",
+          notice_source: "gh:example/plugin",
           prior_capabilities: ["net"],
           new_capabilities: ["net", "fs.read"],
           added_capabilities: ["fs.read"],
@@ -407,7 +408,12 @@ describe("updates", () => {
     await openReview(consentPreview());
     await click("plugin-update-decline");
     await waitFor(() =>
-      expect(api.dismissPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community", "0.2.0"),
+      expect(api.dismissPluginUpdate).toHaveBeenCalledWith(
+        "example.plugin",
+        "treeB||community",
+        "0.2.0",
+        "gh:example/plugin",
+      ),
     );
     expect(api.applyPluginUpdate).not.toHaveBeenCalled();
     if (failed) {

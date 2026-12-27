@@ -819,8 +819,8 @@ const requestCases: RequestCase[] = [
   ],
   [
     "POST /api/plugins/p/update/dismiss",
-    () => api.dismissPluginUpdate("p", "fp", "2"),
-    { body: { fingerprint: "fp", version: "2" }, result: { kind: "ok" } },
+    () => api.dismissPluginUpdate("p", "fp", "2", "gh:a/b"),
+    { body: { fingerprint: "fp", version: "2", source: "gh:a/b" }, result: { kind: "ok" } },
   ],
   ["POST /api/sandbox/image-pull", () => api.pullSandboxImage(), { result: { ok: true } }],
   // The accepted reply names the image the Daemon pulled, which may be a default changed since the click.
@@ -1869,7 +1869,12 @@ describe("plugin results", () => {
     ["previewPluginInstall", () => api.previewPluginInstall("s"), "Install preview failed (HTTP 500).", {}],
     ["applyPluginUpdate", () => api.applyPluginUpdate("p", null), "Request failed (HTTP 500).", { nope: true }],
     ["setPluginEnabled", () => api.setPluginEnabled("p", true), "Failed to enable plugin (500).", { nope: true }],
-    ["dismissPluginUpdate", () => api.dismissPluginUpdate("p", "f", "2"), "Dismiss failed (HTTP 500).", undefined],
+    [
+      "dismissPluginUpdate",
+      () => api.dismissPluginUpdate("p", "f", "2", "gh:a/b"),
+      "Dismiss failed (HTTP 500).",
+      undefined,
+    ],
   ];
 
   it.each(cases)("%s maps failures to an error message", async (_name, call, statusMessage, malformed) => {

@@ -826,7 +826,8 @@ pub async fn plugin_updates(State(state): State<std::sync::Arc<AppState>>) -> Re
     } else {
         plugin::update_check::outdated().await
     };
-    Json(json!({ "updates": updates })).into_response()
+    // `saved`: the cache now holds this check, or a newer one.
+    Json(json!({ "updates": updates, "saved": !state.read_only })).into_response()
 }
 
 /// `GET /api/plugins/updates/cached`: the Daemon's last check, with no network,
@@ -1389,6 +1390,8 @@ pub struct DismissUpdateBody {
     pub fingerprint: String,
     /// The consent's `notice_version`, so its notice is dismissed too.
     pub version: String,
+    /// The consent's `notice_source`.
+    pub source: String,
 }
 
 /// `POST /api/plugins/{id}/update/dismiss`: record that the user declined an
@@ -1416,6 +1419,7 @@ pub async fn dismiss_plugin_update(
             let notice = plugin::update_check::PendingUpdate {
                 id: plugin.clone(),
                 version: body.version,
+                source: body.source,
             };
             if let Err(e) = plugin::update_check::dismiss(&[notice]) {
                 tracing::warn!(target: "plugin.host", %plugin, "its update notice stays: {e:#}");
