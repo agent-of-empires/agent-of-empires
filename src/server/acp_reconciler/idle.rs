@@ -949,7 +949,6 @@ mod tests {
 
         with_managed(|scope| {
             Box::pin(async move {
-                use crate::acp::event_sender::LegacyIdleQuota;
                 use std::collections::HashSet;
 
                 const LIMIT: &str = "You've hit your 5-hour limit · resets 10pm (America/New_York) · out of usage credits";
@@ -1079,7 +1078,7 @@ mod tests {
                     if autonomous {
                         continue;
                     }
-                    assert_eq!(tail[quota].metadata.legacy_idle_quota, Some(LegacyIdleQuota::HostPark));
+                    assert!(tail[quota].metadata.host_action);
                     assert!(tail[quota].metadata.native_origin.is_none());
                     assert!(tail.iter().all(|row| row.metadata.native_autonomous.is_none()));
                     let parked_control = state.session_service.fold_control_state(&id).await.unwrap();
