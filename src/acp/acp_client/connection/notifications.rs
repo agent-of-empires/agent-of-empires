@@ -42,7 +42,7 @@ use crate::acp::acp_client::update_events::{
 };
 use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
 use crate::acp::acp_client::SessionState;
-use crate::acp::aoe_meta::{Primitive, TurnError, TurnErrorKind};
+use crate::acp::aoe_meta::{OverageStatus, Primitive, RateLimitStatus, TurnError, TurnErrorKind};
 use crate::acp::control_protocol::PromptOutcome;
 
 /// Keyed, so repeated refusals replace the same notice.
@@ -109,6 +109,8 @@ pub(super) struct Shared {
     /// Rejected quota windows, each with its reset when one was reported (#3028, #3152).
     pub(super) rate_limit_rejections: Arc<CapturedWindows>,
     unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    /// Epoch-ms the latest turn opened; an adopted turn's real start is unknown.
+    turn_started_ms: AtomicI64,
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     /// The `_meta.aoe.turn_error` sent for the current prompt; cleared at each prompt.
     pub(super) turn_error: std::sync::Mutex<Option<TurnError>>,
@@ -197,6 +199,7 @@ impl Shared {
             turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             unowned_windows: state.unowned_windows.clone(),
+            turn_started_ms: AtomicI64::new(0),
             cancel_deadline: state.cancel_deadline.clone(),
             turn_error: Default::default(),
             #[cfg(test)]
@@ -278,7 +281,12 @@ impl Shared {
     /// Records a new turn and publishes its start, so it precedes the turn's
     /// first event.
     pub(super) async fn start_turn(&self) -> TurnIdentity {
-        self.claim_unowned_windows(now_ms());
+        let now = now_ms();
+        self.claim_unowned_windows(now);
+        // Kept frames of an adopted turn are older than its attach.
+        if !self.adopted_turn_active.load(Ordering::Relaxed) {
+            self.turn_started_ms.store(now, Ordering::Relaxed);
+        }
         let identity = self.turns.begin();
         // An adopted turn inherits the cancel grace its predecessor armed.
         if self.cancel_deadline.lock().unwrap().is_some() {
@@ -909,6 +917,15 @@ impl Shared {
     ) -> bool {
         // Clamped: with no runner to overwrite it, the stamp is the agent's text.
         let received_ms = received_at.map_or(now_ms, |at| at.saturating_mul(1000).min(now_ms));
+        // The ordering gate can hold a report until a turn it was too old for has opened.
+        if report.status == RateLimitStatus::Rejected
+            && report.overage != Some(OverageStatus::Allowed)
+            && report.resets_at.is_none()
+            && received_ms.saturating_add(UNOWNED_WINDOW_MS)
+                < self.turn_started_ms.load(Ordering::Relaxed)
+        {
+            return false;
+        }
         let window = report.window.clone().unwrap_or_default();
         let mut unowned = self
             .unowned_windows
@@ -1297,13 +1314,16 @@ mod tests {
     async fn an_undated_window_waits_only_briefly_for_a_turn() {
         let report: crate::acp::aoe_meta::RateLimit =
             serde_json::from_value(serde_json::json!({"status": "rejected"})).unwrap();
-        for (open, stamp, seen_at, turn_at, parks) in [
-            (false, None, 0, UNOWNED_WINDOW_MS, true),
-            (false, None, 0, UNOWNED_WINDOW_MS + 1, false),
-            (false, Some(0), 120_000, 130_000, false),
-            (true, None, 0, 86_400_000, true),
+        for (open, started, stamp, seen_at, turn_at, parks) in [
+            (false, 0, None, 0, UNOWNED_WINDOW_MS, true),
+            (false, 0, None, 0, UNOWNED_WINDOW_MS + 1, false),
+            (false, 0, Some(0), 120_000, 130_000, false),
+            (true, 0, None, 0, 86_400_000, true),
+            // Held until a later turn had opened.
+            (true, 120_000, Some(0), 121_000, 121_000, false),
         ] {
             let (shared, _event_rx) = echo_shared(open);
+            shared.turn_started_ms.store(started, Ordering::Relaxed);
             shared.record_window(&report, stamp, seen_at);
             shared.claim_unowned_windows(turn_at);
             let ok = Ok(PromptResponse::new(StopReason::EndTurn));
