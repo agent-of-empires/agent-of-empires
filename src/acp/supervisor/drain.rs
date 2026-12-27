@@ -673,8 +673,11 @@ impl<S: BroadcastSink> Drain<S> {
             Err(_) => true,
         };
         let mut guard = self.workers.lock().await;
-        let requires_settlement = unproven_record || stopped_reason.is_some() || worker_registry::stop_requested(&self.session_id)
-                || guard.get(&self.session_id).is_some_and(|handle| matches!(&handle.kind, WorkerKind::Runner { spawn_config } if spawn_config.uses_native_prime()));
+        let requires_settlement = unproven_record
+            || startup_error.is_some()
+            || stopped_reason.is_some()
+            || worker_registry::stop_requested(&self.session_id)
+            || guard.get(&self.session_id).is_some_and(|handle| matches!(&handle.kind, WorkerKind::Runner { spawn_config } if spawn_config.uses_native_prime()));
         let dropped = if requires_settlement {
             let decision = {
                 let mut lifecycle = lock_recover(&self.lifecycle);
@@ -1044,7 +1047,7 @@ impl<S: BroadcastSink> Drain<S> {
                     window_secs = RESTART_WINDOW.as_secs(),
                     "restart budget burned; parking session"
                 );
-                let mut error = Event::AgentStartupError {
+                let error = Event::AgentStartupError {
                     message: format!(
                         "ACP agent crashed more than {} times in {}s; \
                          not respawning. Use the web dashboard to retry.",
@@ -1054,9 +1057,9 @@ impl<S: BroadcastSink> Drain<S> {
                     cause,
                     scheduled_wake: false,
                 };
-                if self.publish_owned(lease, &mut error).await.is_err() {
-                    return None;
-                }
+                // Leaving a live registry route would let the reconciler immediately readopt it.
+                self.drop_handle(lease, None, Some(error)).await;
+                return None;
             }
             RestartDecision::LeaveToReconciler => {
                 info!(
@@ -2434,7 +2437,11 @@ mod tests {
         .unwrap();
         assert!(worker_registry::is_record_live(&record));
         let control = Arc::new(FakeProcessControl::default());
-        control.alive(pid);
+        if attested {
+            control.immortal(pid);
+        } else {
+            control.alive(pid);
+        }
         let sink = VecSink::new();
         let sup = Supervisor::new(sink.clone())
             .with_process_control(control.clone())
@@ -2457,7 +2464,7 @@ mod tests {
         }
 
         let (tx, rx) = mpsc::channel(4);
-        let drain = sup.start_drain_task(id.into(), lease, rx, None);
+        let mut drain = sup.start_drain_task(id.into(), lease, rx, None);
         tx.send(Event::AcpSessionAssigned {
             acp_session_id: "native-context".into(),
         })
@@ -2471,6 +2478,30 @@ mod tests {
         .await
         .unwrap();
         drop(tx);
+        if attested {
+            // TERM begins retirement but the fixture's runner cannot exit until we release it.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    _ = control.terminated() => {}
+                    result = &mut drain => panic!("drain ended before runner retirement: {result:?}"),
+                }
+            })
+            .await
+            .expect("drain begins attested retirement");
+            assert!(sup.is_owned(id).await);
+            assert_eq!(sup.worker_state(id).await, AcpWorkerState::Stopping);
+            assert!(worker_registry::load(id).unwrap().is_some());
+            assert!(matches!(
+                sup.reserve_spawn(
+                    id,
+                    super::super::ResumeKind::Spawn,
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await,
+                Err(SupervisorError::TeardownPending(_))
+            ));
+            control.exit(pid);
+        }
         tokio::time::timeout(Duration::from_secs(10), drain)
             .await
             .expect("drain finishes its budget decision")
@@ -2524,14 +2555,14 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     #[serial_test::serial]
     async fn burned_restart_budget_retires_the_live_runner_before_releasing_custody() {
         assert_budget_burned_runner_park(true).await;
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     #[serial_test::serial]
     async fn burned_restart_budget_retains_custody_when_runner_birth_is_unproven() {
         assert_budget_burned_runner_park(false).await;
