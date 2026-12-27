@@ -3143,7 +3143,12 @@ mod tests {
             .upsert(subscription("https://p/a", Some("login")))
             .await
             .unwrap();
-        std::fs::write(dir.path().join("login_sessions.toml"), "not a store").unwrap();
+        // Private, or the store refuses the file before it reads it, and never replaces it.
+        crate::util::secure_store::write_private(
+            &dir.path().join("login_sessions.toml"),
+            b"not a store",
+        )
+        .unwrap();
         for _start in 0..2 {
             let login =
                 crate::server::login::LoginManager::with_persistence(Some("example"), dir.path());
