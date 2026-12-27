@@ -527,11 +527,6 @@ impl RunnerShared {
         if !self.prompt_requests.lock().await.is_empty() {
             if let Some((id, outcome)) = parse_response(line) {
                 if self.prompt_requests.lock().await.remove(&id) {
-                    // A cancelled turn never parks, so no later daemon may get its signals.
-                    if matches!(&outcome, control_protocol::PromptOutcome::Completed { stop_reason: Some(r) } if r == "cancelled")
-                    {
-                        self.control.lock().await.kept_turn = None;
-                    }
                     self.enqueue(
                         DeliveryScope::Persistent,
                         QueuedKind::PromptCompleted,
@@ -1769,33 +1764,6 @@ mod tests {
             );
             assert_eq!(shared.control.lock().await.unreplayed_adapter_frames(), 0);
         }
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_prompt_keeps_no_turn_signal() {
-        let (shared, stdin, _child) = shared_with_stdin().await;
-        let first = shared.begin_attachment().await;
-        shared.control.lock().await.session_announced = true;
-        let id = shared
-            .agent_prompt(&stdin, first, serde_json::json!({"sessionId": "s"}))
-            .await
-            .expect("prompt written");
-        let line = serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
-            "params": {"sessionId": "s", "update": {"sessionUpdate": "usage_update",
-            "used": 1, "size": 2, "_meta": {"aoe": {"v": 4, "key": "k", "ephemeral": true,
-            "rate_limit": {"status": "rejected"}}}}}});
-        shared
-            .deliver_line(line.to_string().as_bytes(), &stdin)
-            .await;
-        let reply =
-            format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"cancelled"}}}}"#);
-        shared.deliver_line(reply.as_bytes(), &stdin).await;
-        while let Some((entry, _)) = shared.next_outbound(first).await {
-            shared.commit_outbound(first, entry).await;
-        }
-        shared.disconnect_control(first, &stdin, "s").await;
-        shared.begin_attachment().await;
-        assert_eq!(queued(&shared).await, vec![]);
     }
 
     /// Queue pressure sheds a plain update but not the turn's signal (#7750).
