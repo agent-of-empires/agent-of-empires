@@ -18,7 +18,7 @@ const STOP_SETTINGS_FORMAT: &str = "{{json .Config.Entrypoint}}|{{json .HostConf
 struct PullCauses {
     /// The end of what was read, so a message split between two reads is still found.
     window: Vec<u8>,
-    socket: Option<DockerError>,
+    socket: SocketMarkers,
     reason: PullFailureReason,
 }
 
@@ -26,7 +26,7 @@ impl Default for PullCauses {
     fn default() -> Self {
         Self {
             window: Vec::new(),
-            socket: None,
+            socket: SocketMarkers::default(),
             reason: PullFailureReason::Other,
         }
     }
@@ -40,11 +40,41 @@ impl PullCauses {
         self.window.extend_from_slice(bytes);
         let text = String::from_utf8_lossy(&self.window);
         self.reason = self.reason.min(PullFailureReason::classify(&text));
-        if self.socket.is_none() {
-            self.socket = runtime.pull_socket_error(&text);
-        }
+        self.socket.add(runtime.socket_markers(&text));
         let excess = self.window.len().saturating_sub(Self::OVERLAP);
         self.window.drain(..excess);
+    }
+}
+
+/// What a stderr says about the daemon socket. Kept apart, so a text read in pieces gets the same
+/// answer as the whole.
+#[derive(Default)]
+struct SocketMarkers {
+    daemon_down: bool,
+    denied: bool,
+    socket_named: bool,
+}
+
+impl SocketMarkers {
+    fn add(&mut self, other: Self) {
+        self.daemon_down |= other.daemon_down;
+        self.denied |= other.denied;
+        self.socket_named |= other.socket_named;
+    }
+
+    /// Only a daemon-down marker or a permission error that names the socket qualifies: the
+    /// broad permission markers alone could match a registry refusal, which must stay a failed
+    /// pull. Podman's socket-permission stderr also carries its daemon-down marker, so
+    /// permission wins there.
+    fn error(&self) -> Option<DockerError> {
+        if !self.daemon_down && !(self.denied && self.socket_named) {
+            return None;
+        }
+        Some(if self.denied {
+            DockerError::PermissionDenied
+        } else {
+            DockerError::DaemonNotRunning
+        })
     }
 }
 
@@ -325,24 +355,15 @@ impl RuntimeBase {
         self.init_refusal_markers.iter().any(|m| stderr.contains(m))
     }
 
-    /// A failed pull's socket problem. Only a daemon-down marker or a permission error that
-    /// names the socket qualifies: the broad permission markers alone could match a registry
-    /// refusal, which must stay a failed pull. Podman's socket-permission stderr also carries
-    /// its daemon-down marker, so permission wins there.
-    pub fn pull_socket_error(&self, stderr: &str) -> Option<DockerError> {
+    fn socket_markers(&self, stderr: &str) -> SocketMarkers {
         let lower = stderr.to_lowercase();
-        let names_socket = self.is_permission_denied(stderr)
-            && ["socket", ".sock", "connect to the docker api"]
+        SocketMarkers {
+            daemon_down: self.is_daemon_down(stderr),
+            denied: self.is_permission_denied(stderr),
+            socket_named: ["socket", ".sock", "connect to the docker api"]
                 .iter()
-                .any(|name| lower.contains(name));
-        if !self.is_daemon_down(stderr) && !names_socket {
-            return None;
+                .any(|name| lower.contains(name)),
         }
-        Some(if self.is_permission_denied(stderr) {
-            DockerError::PermissionDenied
-        } else {
-            DockerError::DaemonNotRunning
-        })
     }
 
     pub fn is_not_found(&self, stderr: &str) -> bool {
@@ -565,14 +586,14 @@ impl RuntimeBase {
                 stderr_summary = %stderr.trim().chars().take(200).collect::<String>(),
                 "image pull failed"
             );
-            if let Some(error) = self.pull_socket_error(&stderr).or(causes.socket) {
+            if let Some(error) = causes.socket.error() {
                 return Err(error);
             }
             return Err(DockerError::ImagePullFailed {
                 runtime: self.name,
                 image: image.to_string(),
                 detail: sanitize_stderr(&stderr),
-                reason: PullFailureReason::classify(&stderr).min(causes.reason),
+                reason: causes.reason,
             });
         }
 
@@ -1404,7 +1425,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                kind(base.pull_socket_error(stderr)),
+                kind(base.socket_markers(stderr).error()),
                 expected,
                 "{}: {stderr}",
                 base.name
@@ -1488,6 +1509,11 @@ mod tests {
             ..RuntimeBase::DOCKER
         };
         for (message, disk) in [
+            // Daemon-down first and a denial later: the denial still wins.
+            (
+                "Cannot connect to the Docker daemon'; head -c 16384 /dev/zero; echo 'permission denied",
+                false,
+            ),
             ("write /var/lib/docker/tmp: no space left on device", true),
             (
                 "permission denied while trying to connect to the docker API at unix:///d.sock",
