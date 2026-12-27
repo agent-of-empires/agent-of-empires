@@ -2375,10 +2375,19 @@ export async function switchAcpProvider(sessionId: string, provider: string): Pr
 /** Throws with the server's reason rather than collapsing to null: what became of the
  *  session and what to do next exist only in the body. */
 async function postSwitch<T>(sessionId: string, action: string, payload: unknown): Promise<T> {
-  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload));
-  const body = await res.text();
+  let res: Response;
+  let body: string;
+  try {
+    res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload));
+    body = await res.text();
+  } catch {
+    throw new Error(
+      "The connection to the Daemon was lost, so the switch may or may not have happened. " +
+        "Check the session before you switch again.",
+    );
+  }
   if (!res.ok) {
-    // Structured refusals carry `message`; the respawn failures are plain text.
+    // Only a refusal that changed nothing can be plain text.
     let message: string | undefined;
     try {
       message = stringField(JSON.parse(body) as Payload, "message");

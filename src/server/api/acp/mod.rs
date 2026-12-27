@@ -232,6 +232,20 @@ async fn persist_failure_response(
     what: &str,
     err: &anyhow::Error,
 ) -> Response {
+    let outcome = if stop_unsaved_worker(state, id, what, err).await {
+        "the worker was stopped and the stored value is unchanged; retry"
+    } else {
+        "the worker may still be running the unsaved change"
+    };
+    super::api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "persist_failed",
+        format!("failed to save the {what} ({err:#}); {outcome}"),
+    )
+}
+
+/// Whether the worker of [`persist_failure_response`] is stopped.
+async fn stop_unsaved_worker(state: &AppState, id: &str, what: &str, err: &anyhow::Error) -> bool {
     tracing::error!(
         target: "http.api.acp",
         session = %id,
@@ -255,16 +269,7 @@ async fn persist_failure_response(
     {
         state.acp_supervisor.request_respawn(id);
     }
-    let outcome = if stopped {
-        "the worker was stopped and the stored value is unchanged; retry"
-    } else {
-        "the worker may still be running the unsaved change"
-    };
-    super::api_error(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "persist_failed",
-        format!("failed to save the {what} ({err:#}); {outcome}"),
-    )
+    stopped
 }
 
 /// A spawn request carrying the instance's persisted worker settings.
@@ -379,9 +384,24 @@ fn typed_launch_error_response(context: &str, error: &anyhow::Error) -> Option<R
     None
 }
 
-/// The answer to a switch that failed at its sandbox container and was undone.
+/// The answer to a switch error that has one of its own.
+fn typed_switch_response(what: &str, error: &anyhow::Error) -> Option<Response> {
+    if error.is::<crate::session::LifecycleReservationError>() {
+        return Some(crate::server::api::api_error(
+            StatusCode::CONFLICT,
+            "switch_interrupted",
+            format!(
+                "Another change to the session interrupted the switch. Check which {what} the \
+                 session is on, then switch again if you still need to."
+            ),
+        ));
+    }
+    typed_launch_error_response("switch", error)
+}
+
+/// The answer to a switch that failed before the new agent or provider ran and was undone.
 fn switch_undone_response(id: &str, what: &str, error: &anyhow::Error) -> Response {
-    if let Some(response) = typed_launch_error_response("sandbox container ensure", error) {
+    if let Some(response) = typed_switch_response(what, error) {
         return response;
     }
     tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "the sandbox container stopped a switch");

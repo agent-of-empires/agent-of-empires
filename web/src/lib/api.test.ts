@@ -873,6 +873,9 @@ describe("request shapes", () => {
       vi.fn(async () => json({ error: "start_failed", message }, 500)),
     );
     await expect(call()).rejects.toThrow(message);
+    offline();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(call()).rejects.toThrow("may or may not have happened");
   });
 
   it.each(requestCases)("%s", async (route, call, { body, respond, result } = {}) => {

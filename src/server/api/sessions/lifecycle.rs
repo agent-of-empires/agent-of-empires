@@ -4382,7 +4382,7 @@ pub(super) async fn prepare_agent_session_for_send(
 const AGENT_AUTH_FAILED: &str = "agent_auth_failed";
 
 /// Error code of a restart whose agent refused to start on a rate limit.
-const AGENT_RATE_LIMITED: &str = "agent_rate_limited";
+pub(in crate::server::api) const AGENT_RATE_LIMITED: &str = "agent_rate_limited";
 
 fn rate_limit_of(body: &serde_json::Value) -> Option<crate::acp::state::RateLimitInfo> {
     Some(crate::acp::state::RateLimitInfo {
