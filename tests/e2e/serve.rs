@@ -2594,10 +2594,6 @@ esac
         let exited = daemon.try_wait().unwrap();
         exited.ok_or_else(|| "still starting".to_string())
     });
-    eprintln!(
-        "W35 {}",
-        std::fs::read_to_string(app.join("daemon.log")).unwrap()
-    );
     assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "{}");
 }
 
