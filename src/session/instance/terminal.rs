@@ -443,6 +443,7 @@ impl Instance {
         }
         anyhow::ensure!(!only_if_running, refuse_start(session.name()));
         // Refuse before the reservation, which ends the launch of a starting worker.
+        anyhow::ensure!(!self.agent_starting, crate::session::AgentStillStarting);
         if self.keep_container {
             let container = containers::DockerContainer::from_session_id(&self.id);
             anyhow::ensure!(

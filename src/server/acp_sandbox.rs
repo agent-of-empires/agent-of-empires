@@ -2003,49 +2003,64 @@ mod tests {
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn a_container_terminal_leaves_another_workers_container() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        crate::session::config::update_config(|c| {
-            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
-        })
-        .unwrap();
-        let (runtime, _path) = construction_runtime();
-        let project = runtime.path().join("project");
-        std::fs::create_dir(&project).unwrap();
-        let instance = construction_instance(&project);
-        let name = &instance.sandbox_info.as_ref().unwrap().container_name;
-        seed_running_resource(runtime.path(), "old", name);
-        let old = runtime.path().join("resources/old");
-        std::fs::write(old.join("agent"), "another-tool").unwrap();
-        std::fs::write(old.join("layer"), "").unwrap();
-        let (state, store) = native(&instance).await;
-        let _starting = state
-            .acp_supervisor
-            .reserve_spawn(
+        // (the worker is Running, else Starting; the container was built for another tool)
+        for (running, rebuild) in [(true, true), (false, true), (false, false)] {
+            let case = format!("running={running} rebuild={rebuild}");
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|c| {
+                c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let instance = construction_instance(&project);
+            let name = &instance.sandbox_info.as_ref().unwrap().container_name;
+            seed_running_resource(runtime.path(), "old", name);
+            let old = runtime.path().join("resources/old");
+            if rebuild {
+                std::fs::write(old.join("agent"), "another-tool").unwrap();
+            }
+            std::fs::write(old.join("layer"), "").unwrap();
+            let (state, store) = native(&instance).await;
+            let supervisor = &state.acp_supervisor;
+            let _starting = if running {
+                supervisor.test_insert_worker(&instance.id).await;
+                None
+            } else {
+                Some(
+                    supervisor
+                        .reserve_spawn(
+                            &instance.id,
+                            crate::acp::supervisor::ResumeKind::SpawnFirst,
+                            crate::process::worker_registry::ResumeAuthority::Explicit,
+                        )
+                        .await
+                        .unwrap(),
+                )
+            };
+            let generation = || store.storage().load().unwrap()[0].lifecycle_generation;
+            let admitted = generation();
+
+            let error = crate::server::pane::ensure_native_container_terminal(
+                &state,
                 &instance.id,
-                crate::acp::supervisor::ResumeKind::SpawnFirst,
-                crate::process::worker_registry::ResumeAuthority::Explicit,
+                0,
+                None,
+                false,
+                None,
             )
             .await
-            .unwrap();
-        let generation = || store.storage().load().unwrap()[0].lifecycle_generation;
-        let admitted = generation();
-
-        let error = crate::server::pane::ensure_native_container_terminal(
-            &state,
-            &instance.id,
-            0,
-            None,
-            false,
-            None,
-        )
-        .await
-        .expect_err("the replacement is refused");
-        assert!(
-            error.is::<crate::session::ContainerHeldByWorker>(),
-            "{error:#}"
-        );
-        assert!(old.join("layer").exists());
-        assert_eq!(generation(), admitted, "the starting launch stays valid");
+            .expect_err("the terminal is refused");
+            let refused = if running {
+                error.is::<crate::session::ContainerHeldByWorker>()
+            } else {
+                error.is::<crate::session::AgentStillStarting>()
+            };
+            assert!(refused, "{case}: {error:#}");
+            assert!(old.join("layer").exists(), "{case}");
+            assert_eq!(generation(), admitted, "{case}: the launch stays valid");
+        }
     }
 
     #[cfg(unix)]

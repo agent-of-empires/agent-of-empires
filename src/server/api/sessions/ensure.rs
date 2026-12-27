@@ -785,7 +785,9 @@ pub async fn ensure_container_terminal(
             if let Some(response) = lifecycle_rejection(&state, &error) {
                 return response;
             }
-            if error.is::<crate::session::ContainerHeldByWorker>() {
+            if error.is::<crate::session::ContainerHeldByWorker>()
+                || error.is::<crate::session::AgentStillStarting>()
+            {
                 return crate::server::api::api_error(
                     StatusCode::CONFLICT,
                     "sandbox_container_in_use",

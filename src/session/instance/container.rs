@@ -174,6 +174,11 @@ pub struct DestinationContainerDeferred;
 )]
 pub struct ContainerHeldByWorker;
 
+/// A container terminal opened while a worker is coming up: the open would end that launch.
+#[derive(Debug, thiserror::Error)]
+#[error("The agent is still starting in the sandbox container. Open the terminal again once it has started.")]
+pub struct AgentStillStarting;
+
 /// What the sandbox login admission of a launch ran with, kept on the row for the come-up
 /// of that launch. The request's environment may hold a key: it is never printed.
 #[derive(Clone)]
