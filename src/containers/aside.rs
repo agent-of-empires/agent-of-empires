@@ -80,7 +80,7 @@ const REMOVAL_LOSS: &str = "That deletes the files the session wrote outside its
 pub(super) fn cannot_keep(runtime: &ContainerRuntime) -> DockerError {
     DockerError::ContainerRemovalRequired(format!(
         "{} cannot keep this session's sandbox container while the session's folders change, so \
-         AoE left the folders as they are. To go on, AoE has to remove the container. \
+         AoE left the folders as they are. To go on, AoE has to stop and remove the container. \
          {REMOVAL_LOSS}",
         runtime.base.name,
     ))
@@ -90,8 +90,8 @@ pub(super) fn cannot_keep(runtime: &ContainerRuntime) -> DockerError {
 pub(super) fn cannot_keep_several() -> DockerError {
     DockerError::ContainerRemovalRequired(format!(
         "An earlier start left this session with more than one sandbox container, so AoE left \
-         the session's folders as they are. To go on, AoE has to remove these containers. \
-         {REMOVAL_LOSS}"
+         the session's folders as they are. To go on, AoE has to stop and remove these \
+         containers. {REMOVAL_LOSS}"
     ))
 }
 
@@ -101,7 +101,7 @@ impl DockerContainer {
     }
 
     /// Whether the session has a container under any of its names.
-    pub(crate) fn exists_under_any_name(&self) -> Result<bool> {
+    pub fn exists_under_any_name(&self) -> Result<bool> {
         Ok(self.exists()? || !self.asides()?.is_empty())
     }
 
@@ -164,17 +164,21 @@ impl DockerContainer {
         self.take_back(&Aside::Retired)
     }
 
-    /// What to do when moving a folder failed with `error` because the engine still shares it.
-    /// Docker Desktop does so for a stopped container, until the container is removed.
+    /// What to do when moving the session's folder itself failed with `error` because the engine
+    /// still shares it. Docker Desktop does so for a stopped container, until the container is
+    /// removed.
     pub fn still_holds_folder(&self, error: &str) -> Option<String> {
         let held = ["Permission denied", "resource busy"]
             .iter()
             .any(|cause| error.contains(cause));
-        (held && self.exists_under_any_name().unwrap_or(false)).then(|| {
+        (held
+            && self.runtime.shares_folders_with_a_vm()
+            && self.exists_under_any_name().unwrap_or(false))
+        .then(|| {
             format!(
                 "The session's folder could not be moved, probably because its stopped sandbox \
-                 container still holds it. AoE kept both. To go on, AoE has to remove the \
-                 container. {REMOVAL_LOSS}"
+                 container still holds it. AoE kept both. To go on, AoE has to stop and remove \
+                 the container. {REMOVAL_LOSS}"
             )
         })
     }

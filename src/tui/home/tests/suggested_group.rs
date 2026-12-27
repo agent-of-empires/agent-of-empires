@@ -1083,6 +1083,11 @@ fn a_change_blocked_by_the_container_is_sent_again_only_on_consent() {
         let text = render_home_to_string(&mut env.view, 120, 40);
         assert!(text.contains("the reason"), "{case}: {text}");
         assert!(requests().is_none(), "{case}: nothing is sent unasked");
+        if trash {
+            // Another Client changed the session while the question was open.
+            row.lifecycle_generation = 9;
+            publish(&mut env, &row, 7);
+        }
 
         env.view.handle_key(key(KeyCode::Char(key_pressed)), None);
         let sent = requests().map(|sent| sent.request);

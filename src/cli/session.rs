@@ -380,7 +380,7 @@ pub struct AddProjectArgs {
     /// deleted.
     #[arg(long)]
     pub attach_existing_branch: bool,
-    /// Remove the session's stopped sandbox container when it keeps the session's folder
+    /// Stop and remove the session's sandbox container when it keeps the session's folder
     /// from moving. The files the session wrote outside its mounted folders are lost.
     #[arg(long)]
     pub remove_container: bool,

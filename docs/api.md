@@ -1905,7 +1905,7 @@ Move a session to Trash. Optional JSON fields:
 | `kill_pane` | `true` | Stop the session's terminal panes during the transition. |
 | `expected_generation` | omitted | Require the selected session's `lifecycle_generation`; a mismatch returns `409 lifecycle_superseded` without mutation. |
 | `expected_profile` | omitted | Require the selected profile as well as the generation; a mismatch returns `409 lifecycle_superseded` without mutation. |
-| `remove_container` | `false` | Remove the session's stopped sandbox container when it keeps the worktree from moving. What it holds outside its mounts is lost. |
+| `remove_container` | `false` | Stop and remove the session's sandbox container when it keeps the worktree from moving. What it holds outside its mounts is lost. |
 
 When the container keeps the worktree in place, the session is still trashed and
 the `failed` relocation outcome carries `container_removal_required: true`. Repeat

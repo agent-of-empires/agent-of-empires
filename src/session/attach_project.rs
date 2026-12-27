@@ -1324,8 +1324,11 @@ fn move_owned_checkout(
     }
     let mut placement = None;
     let moved = git.relocate_attachment_checkout(from, to, || {
-        let held = HeldCheckout::take(from, original)?;
-        placement = Some(held.publish(&destination, original)?);
+        let held = HeldCheckout::take(from, original).context(AttachMoveFailed)?;
+        placement = Some(
+            held.publish(&destination, original)
+                .context(AttachMoveFailed)?,
+        );
         Ok(())
     })?;
     let placed = placement.expect("relocated checkout has a placement");
@@ -1357,7 +1360,8 @@ fn move_into_private_workspace(
     CheckoutSlot::new(workspace.path())?.parent.sync()?;
     source
         .parent
-        .rename_into_private_dir(&source.leaf, workspace, target.leaf.as_os_str())?;
+        .rename_into_private_dir(&source.leaf, workspace, target.leaf.as_os_str())
+        .context(AttachMoveFailed)?;
     let placed = intent.verify_moved_checkout()?;
     git.recover_attachment_repair(&intent.to, &placed, &intent.repair)
 }
@@ -1818,6 +1822,11 @@ pub struct AttachRefusedWithRetainedPaths;
 #[error("attachment refused during revalidation; no project was attached")]
 pub struct AttachReplanRefused;
 
+/// The move of the session's own worktree failed, not a step before or after it.
+#[derive(Debug, thiserror::Error)]
+#[error("the session's worktree could not be moved")]
+pub struct AttachMoveFailed;
+
 fn rollback_error(error: anyhow::Error, warnings: Vec<String>, confirm: bool) -> anyhow::Error {
     if !warnings.is_empty() {
         error.context(AttachRollbackIncomplete(warnings.join("; ")))
@@ -1870,7 +1879,7 @@ pub fn attach(
         .with_context(|| format!("session not found: {session_id}"))?;
 
     let plan = plan(instance, profile, repo_path, on_existing)?;
-    attach_planned(storage, session_id, instance, plan, None)
+    attach_planned(storage, session_id, instance, plan, None, false)
 }
 
 /// Revalidate and persist an attachment under identity then lifecycle exclusion.
@@ -1912,6 +1921,7 @@ pub fn attach_planned(
     instance: &super::Instance,
     plan: AttachPlan,
     owned_generation: Option<u64>,
+    remove_container: bool,
 ) -> Result<AttachOutcome> {
     let _identity = super::storage::acquire_session_identity_lock()?;
     let _lifecycle = storage
@@ -1967,6 +1977,11 @@ pub fn attach_planned(
                 fresh.title
             ),
         }
+    }
+    if remove_container {
+        // Only now: a refusal above keeps the container.
+        set_aside_sandbox_container(storage, session_id, fresh.is_sandboxed(), true)
+            .context(AttachReplanRefused)?;
     }
     let id = session_id;
     let mut pending = None;
@@ -2163,12 +2178,13 @@ pub fn quiesce_for_conversion(
         quiesced.pane_was_live = true;
     }
 
-    quiesced.container_aside = set_aside_sandbox_container(
-        storage,
-        &instance.id,
-        instance.is_sandboxed(),
-        remove_container,
-    )?;
+    if remove_container {
+        // `attach_planned` removes it, once it has checked the attach again.
+        super::worktree_edit::stop_sandbox_container(&instance.id, instance.is_sandboxed())?;
+    } else {
+        quiesced.container_aside =
+            set_aside_sandbox_container(storage, &instance.id, instance.is_sandboxed(), false)?;
+    }
     Ok(quiesced)
 }
 
@@ -2436,7 +2452,7 @@ pub mod test_support {
             .unwrap();
         let plan = plan(&row, profile, &incoming, ExistingBranch::Refuse).unwrap();
         FAIL_PORTABLE_ATTACHMENT_COMMIT.set(true);
-        assert!(attach_planned(&store, &row.id, &row, plan, None)
+        assert!(attach_planned(&store, &row.id, &row, plan, None, false)
             .unwrap_err()
             .is::<AttachPrimaryRecoveryRequired>());
         let mut saved = store.load().unwrap().remove(0);
@@ -2470,6 +2486,8 @@ mod tests {
             ("tool-0-", false, true, Some("moved-")),
             ("tool-0-", false, false, Some("tool-0-")),
             ("", true, true, None),
+            // Refused before the removal, so the container is still there.
+            ("", true, false, Some("")),
         ] {
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|config| {
@@ -2504,6 +2522,9 @@ mod tests {
             let quiesced =
                 quiesce_for_conversion(&storage, &instance, Some(identity), remove).unwrap();
             assert_eq!(quiesced.container_aside, before.is_empty() && !remove);
+            if remove && attached {
+                set_aside_sandbox_container(&storage, &instance.id, true, true).unwrap();
+            }
             let original = (!attached).then_some(project.as_path());
             let (warnings, failure) =
                 resume_after_conversion(&storage, &instance.id, quiesced, original);
@@ -2678,7 +2699,7 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             ready_tx.send(()).unwrap();
-            let outcome = attach_planned(&storage, &inst.id, &inst, plan, None);
+            let outcome = attach_planned(&storage, &inst.id, &inst, plan, None, false);
             done_tx.send(()).unwrap();
             outcome
         });
@@ -2723,7 +2744,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let rejected = attach_planned(&storage, &current.id, &current, pending, None);
+        let rejected = attach_planned(&storage, &current.id, &current, pending, None, false);
         assert!(
             rejected.is_err(),
             "a plan cannot attach after the durable row is trashed"
@@ -2786,11 +2807,12 @@ mod tests {
             &inst,
             foreign_plan,
             Some(generation - 1),
+            false,
         );
         assert!(rejected.is_err(), "a foreign generation must be refused");
         assert!(!plan.workspace_dir().exists());
 
-        let outcome = attach_planned(&storage, &inst.id, &inst, plan, Some(generation))
+        let outcome = attach_planned(&storage, &inst.id, &inst, plan, Some(generation), false)
             .expect("the conversion's own stop must not reject its attach");
         assert!(Path::new(&outcome.repo.worktree_path).exists());
     }
@@ -2989,7 +3011,8 @@ mod tests {
             })
             .unwrap();
         FAIL_PORTABLE_ATTACHMENT_COMMIT.set(true);
-        let refusal = attach_planned(&storage, &instance.id, &instance, planned, None).unwrap_err();
+        let refusal =
+            attach_planned(&storage, &instance.id, &instance, planned, None, false).unwrap_err();
         assert!(refusal.is::<AttachPrimaryRecoveryRequired>(), "{refusal:#}");
         let before = storage.load().unwrap().remove(0);
         let intent = before.pending_attach_move.as_deref().unwrap();

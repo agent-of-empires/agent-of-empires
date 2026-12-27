@@ -104,10 +104,12 @@ pub fn apply_worktree_edit(
             }
             Ok(outcome)
         }
-        Err(WorktreeEditError::Git(error)) => Err(released.still_holds(&error.to_string()).map_or(
-            WorktreeEditError::Git(error),
-            WorktreeEditError::ContainerHolds,
-        )),
+        Err(WorktreeEditError::Move(error)) => {
+            Err(released.still_holds(&error.to_string()).map_or(
+                WorktreeEditError::Move(error),
+                WorktreeEditError::ContainerHolds,
+            ))
+        }
         Err(error) => Err(error),
     }
 }
