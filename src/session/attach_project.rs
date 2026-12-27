@@ -2126,7 +2126,6 @@ pub fn quiesce_for_conversion(
     storage: &dyn super::SessionStore,
     instance: &super::Instance,
     original_identity: Option<super::DirectoryIdentity>,
-    remove_container: bool,
 ) -> Result<Quiesced> {
     let path = Path::new(&instance.project_path);
     verify_restore_target(path, path, original_identity)?;
@@ -2163,12 +2162,8 @@ pub fn quiesce_for_conversion(
         quiesced.pane_was_live = true;
     }
 
-    quiesced.container_aside = set_aside_sandbox_container(
-        storage,
-        &instance.id,
-        instance.is_sandboxed(),
-        remove_container,
-    )?;
+    quiesced.container_aside =
+        set_aside_sandbox_container(storage, &instance.id, instance.is_sandboxed())?;
     Ok(quiesced)
 }
 
@@ -2324,15 +2319,13 @@ pub fn verify_restore_target(
 /// Set a sandbox session's container aside so its next start creates one that mounts the new
 /// repo: mounts are fixed at creation. It stays until that one runs, and comes back when the
 /// attach fails ([`resume_after_conversion`]). Clearing the create-time pins lets the workdir
-/// and container id be re-derived. `true` when there was a container. With `remove`, it is
-/// deleted instead.
+/// and container id be re-derived. `true` when there was a container.
 ///
 /// The caller must have stopped any worker running inside the container first.
 fn set_aside_sandbox_container(
     storage: &dyn super::SessionStore,
     session_id: &str,
     is_sandboxed: bool,
-    remove: bool,
 ) -> Result<bool> {
     if !is_sandboxed {
         return Ok(false);
@@ -2341,7 +2334,7 @@ fn set_aside_sandbox_container(
     if container.is_running()? {
         container.stop()?;
     }
-    let set_aside = container.set_aside_for_new_mounts(remove)?;
+    let set_aside = container.set_aside_for_new_mounts()?;
 
     let id = session_id.to_string();
     let cleared = storage.update(|instances, _groups| {
@@ -2462,14 +2455,12 @@ mod tests {
     fn an_attach_keeps_the_container_until_a_new_one_runs() {
         use crate::containers::DockerContainer;
         use crate::session::test_support::{container_file_names, container_files_runtime};
-        // (the container before, whether the user agreed to remove it, whether the attach
-        // succeeds, the container after).
-        for (before, remove, attached, after) in [
-            ("", false, true, Some("moved-")),
-            ("", false, false, Some("")),
-            ("tool-0-", false, true, Some("moved-")),
-            ("tool-0-", false, false, Some("tool-0-")),
-            ("", true, true, None),
+        // (the container before, whether the attach succeeds, the container after).
+        for (before, attached, after) in [
+            ("", true, "moved-"),
+            ("", false, ""),
+            ("tool-0-", true, "moved-"),
+            ("tool-0-", false, "tool-0-"),
         ] {
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|config| {
@@ -2501,17 +2492,16 @@ mod tests {
                 .and_then(|directory| directory.directory_identity())
                 .unwrap();
 
-            let quiesced =
-                quiesce_for_conversion(&storage, &instance, Some(identity), remove).unwrap();
-            assert_eq!(quiesced.container_aside, before.is_empty() && !remove);
+            let quiesced = quiesce_for_conversion(&storage, &instance, Some(identity)).unwrap();
+            assert_eq!(quiesced.container_aside, before.is_empty());
             let original = (!attached).then_some(project.as_path());
             let (warnings, failure) =
                 resume_after_conversion(&storage, &instance.id, quiesced, original);
             assert_eq!((warnings, failure), (Vec::new(), None));
             assert_eq!(
                 container_file_names(&containers),
-                Vec::from_iter(after.map(|after| format!("{after}{name}"))),
-                "{before} remove={remove} attached={attached}"
+                [format!("{after}{name}")],
+                "{before} attached={attached}"
             );
         }
     }

@@ -61,11 +61,6 @@ pub enum DockerError {
     #[error("{0}")]
     ContainerKept(String),
 
-    /// The old container stays, and a change to the session's folders needs it removed. The text
-    /// says why and what the removal loses.
-    #[error("{0}")]
-    ContainerRemovalRequired(String),
-
     #[error("Cancelled: {0}")]
     Cancelled(String),
 

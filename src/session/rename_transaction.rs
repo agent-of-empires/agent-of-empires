@@ -18,9 +18,9 @@ pub enum RenameRefusal {
         "The sandbox container still holds the worktree; stop it before renaming its directory"
     )]
     ContainerHoldsWorktree,
-    /// The move needs the container removed, which it did not ask for.
+    /// The container cannot be kept through the move; says what the user can do.
     #[error("{0}")]
-    ContainerRemovalRequired(String),
+    ContainerKept(String),
     #[error("Renaming is unified while Tie Worktree Directory to Session Name is on; rename the session instead")]
     Tied,
 }
@@ -86,9 +86,8 @@ pub fn ensure_container_released(
     sandboxed: bool,
     change: WorktreeChange,
     worktree: &std::path::Path,
-    remove: bool,
 ) -> Result<ReleasedContainer, RenameRefusal> {
-    release_sandbox_container(session_id, sandboxed && change.moves_dir, worktree, remove)
+    release_sandbox_container(session_id, sandboxed && change.moves_dir, worktree)
 }
 
 /// Apply the git edit. The container released for it stays aside only if the directory moved.

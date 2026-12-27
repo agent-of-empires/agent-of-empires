@@ -60,7 +60,6 @@ pub async fn run(profile: &str, args: MoveArgs) -> Result<()> {
             profile: Some(target.to_string()),
             rename_branch: false,
             cli: None,
-            remove_container: false,
         };
         if let Err(error) = client.rename_session(&row.id, &body, &info.epoch).await {
             let error = anyhow::Error::from(error).context(format!("Failed to move {}", row.id));

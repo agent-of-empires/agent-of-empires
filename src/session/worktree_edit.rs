@@ -126,7 +126,8 @@ impl ReleasedContainer {
 
     /// See [`DockerContainer::still_holds_folder`].
     pub fn still_holds(&self, error: &str) -> Option<String> {
-        self.container.as_ref()?.still_holds_folder(error)
+        let container = self.container.as_ref().filter(|_| self.set_aside)?;
+        container.still_holds_folder(error)
     }
 }
 
@@ -151,8 +152,7 @@ impl Drop for ReleasedContainer {
 /// stopped one is set aside: it must not start again on the old path, and with it goes what it
 /// holds outside its mounts, so it is only removed once a new one runs. On Docker Desktop a
 /// stopped container may hold the folder too (#3171); the move then fails and the container
-/// comes back. With `remove`, which only the user's own consent sets, the stopped container is
-/// deleted before the move instead.
+/// comes back.
 ///
 /// Fails closed when the container's state cannot be read, and does not touch a container that
 /// came up meanwhile: the CLI, TUI and trash paths do not hold `instance_lock`.
@@ -160,7 +160,6 @@ pub fn release_sandbox_container(
     session_id: &str,
     is_sandboxed: bool,
     worktree: &Path,
-    remove: bool,
 ) -> Result<ReleasedContainer, RenameRefusal> {
     let mut released = ReleasedContainer {
         container: None,
@@ -173,13 +172,13 @@ pub fn release_sandbox_container(
     let mut container = DockerContainer::from_session_id(session_id);
     let set_aside = match container.probe_running() {
         Probe::Running => return Err(RenameRefusal::ContainerHoldsWorktree),
-        Probe::NotRunning => container.set_aside_for_new_mounts(remove),
+        Probe::NotRunning => container.set_aside_for_new_mounts(),
         Probe::Unknown(error) => Err(error),
     };
     match set_aside {
         Ok(set_aside) => released.set_aside = set_aside,
-        Err(DockerError::ContainerRemovalRequired(reason)) => {
-            return Err(RenameRefusal::ContainerRemovalRequired(reason))
+        Err(DockerError::ContainerKept(reason)) => {
+            return Err(RenameRefusal::ContainerKept(reason))
         }
         Err(error) => {
             tracing::warn!(target: "containers.runtime", session = %session_id, %error,
@@ -201,9 +200,7 @@ pub fn ensure_container_can_leave(
         return Ok(());
     }
     match DockerContainer::from_session_id(session_id).ensure_mounts_can_change() {
-        Err(DockerError::ContainerRemovalRequired(reason)) => {
-            Err(RenameRefusal::ContainerRemovalRequired(reason))
-        }
+        Err(DockerError::ContainerKept(reason)) => Err(RenameRefusal::ContainerKept(reason)),
         _ => Ok(()),
     }
 }
@@ -573,8 +570,7 @@ mod tests {
         use crate::session::test_support::{container_file_names, container_files_runtime};
         use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
         // (runtime, the container before, whether it runs, whether the folder moves, whether the
-        // edit then succeeds, the container after; `None`: refused). All without the user's
-        // consent to remove it, then with it.
+        // edit then succeeds, the container after; `None`: refused).
         let rows = [
             (Docker, "", false, true, true, Some("moved-")),
             (Docker, "", false, true, false, Some("moved-")),
@@ -583,7 +579,7 @@ mod tests {
             (Docker, "", true, false, false, None),
             (AppleContainer, "", false, false, false, None),
         ];
-        for (row, remove) in rows.into_iter().flat_map(|row| [(row, false), (row, true)]) {
+        for row in rows {
             let (kind, prefix, running, moves, succeeds, after) = row;
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|c| c.sandbox.container_runtime = kind).unwrap();
@@ -595,11 +591,11 @@ mod tests {
             let worktree = root.path().join("worktree");
             std::fs::create_dir(&worktree).unwrap();
 
-            match release_sandbox_container("0123456789abcdef", true, &worktree, remove) {
+            match release_sandbox_container("0123456789abcdef", true, &worktree) {
                 Ok(released) => {
-                    assert!(after.is_some() || remove, "{row:?}");
+                    assert!(after.is_some(), "{row:?}");
                     let denied = released.still_holds("failed to move: Permission denied");
-                    assert_eq!(denied.is_some(), !remove, "{row:?}");
+                    assert!(denied.is_some_and(|hint| hint.contains(&format!("docker rm {name}"))));
                     if moves {
                         std::fs::rename(&worktree, root.path().join("moved")).unwrap();
                     }
@@ -609,21 +605,14 @@ mod tests {
                 }
                 Err(refusal) => {
                     assert_eq!(after, None, "{row:?}: {refusal}");
-                    assert!(running || !remove, "{row:?}: {refusal}");
-                    let offers = matches!(refusal, RenameRefusal::ContainerRemovalRequired(_));
-                    assert_eq!(offers, kind == AppleContainer, "{row:?}: {refusal}");
+                    let by_hand = refusal
+                        .to_string()
+                        .contains(&format!("container delete {name}"));
+                    assert_eq!(by_hand, kind == AppleContainer, "{row:?}: {refusal}");
                 }
             }
-            let expected = if remove && !running {
-                Vec::new()
-            } else {
-                vec![after.map_or(before, |prefix| format!("{prefix}{name}"))]
-            };
-            assert_eq!(
-                container_file_names(&containers),
-                expected,
-                "{row:?} {remove}"
-            );
+            let expected = after.map_or(before, |prefix| format!("{prefix}{name}"));
+            assert_eq!(container_file_names(&containers), [expected], "{row:?}");
         }
     }
 

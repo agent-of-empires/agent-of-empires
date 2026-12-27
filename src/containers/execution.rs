@@ -116,15 +116,13 @@ impl RuntimeExecutionSnapshot {
         Ok(())
     }
 
-    /// Checks that the recorded container is stopped and can be set aside, and with `release`
-    /// does so: its folder has moved, so it must not run again. With `remove`, it is deleted
-    /// instead, which every runtime can do. `true` when there was one to release.
+    /// Checks that the recorded container is stopped and can be set aside, and with `set_aside`
+    /// does so: its folder has moved, so it must not run again. `true` when there was one.
     pub fn release_stopped_slot(
         &self,
         name: &str,
         id: &str,
-        release: bool,
-        remove: bool,
+        set_aside: bool,
     ) -> anyhow::Result<bool> {
         use super::error::DockerError;
         let runtime = self.runtime();
@@ -145,8 +143,8 @@ impl RuntimeExecutionSnapshot {
         }
         let running = || runtime.is_container_running_with_command(id, &mut self.command(&[]));
         anyhow::ensure!(!running()?, "sandbox container is running");
-        if !remove && !runtime.supports_rename() {
-            return Err(super::aside::cannot_keep(&runtime).into());
+        if !runtime.supports_rename() {
+            return Err(super::aside::cannot_keep(&runtime, name).into());
         }
         let retired = super::aside::Aside::Retired.name(name);
         let rename = |from: &str, to: &str| {
@@ -155,24 +153,11 @@ impl RuntimeExecutionSnapshot {
                 .rename_with_command(from, to, &mut self.command(&[]))
         };
         let asides = super::aside::list(&runtime, &mut self.command(&[]), name)?;
-        if !remove && present && !asides.is_empty() {
-            return Err(super::aside::cannot_keep_several().into());
+        if present && !asides.is_empty() {
+            return Err(super::aside::two_containers(name, &asides).into());
         }
-        if !release {
+        if !set_aside {
             return Ok(false);
-        }
-        if remove {
-            let current = present.then_some(name);
-            for name in current.into_iter().chain(asides.iter().map(String::as_str)) {
-                match runtime
-                    .base
-                    .remove_with_command(name, false, &mut self.command(&[]))
-                {
-                    Ok(()) | Err(DockerError::ContainerNotFound(_)) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            return Ok(present || !asides.is_empty());
         }
         for aside in asides.iter().filter(|aside| **aside != retired) {
             rename(aside, &retired)?;
@@ -733,7 +718,7 @@ mod tests {
         pin.runtime.kind = ContainerRuntimeName::AppleContainer;
         assert!(!pin
             .runtime
-            .release_stopped_slot("slot-name", "pinned-id", true, false)?);
+            .release_stopped_slot("slot-name", "pinned-id", true)?);
         assert_eq!(
             std::fs::read_to_string(calls)?,
             "logs slot-name\nlogs pinned-id\n"
@@ -743,20 +728,20 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_stopped_slot_is_removed_only_on_consent() {
+    fn a_stopped_slot_is_set_aside_or_refused_and_never_removed() {
         use crate::session::test_support::{container_file_names, container_files_runtime};
-        use ContainerRuntimeName::{AppleContainer, Docker};
-        // (runtime, the containers before, whether the user agreed, after; the same on a refusal).
-        let rows: [(_, &[&str], _, &[&str]); 7] = [
-            (Docker, &["slot"], false, &["moved-slot"]),
-            (Docker, &["old-slot"], false, &["moved-slot"]),
-            (Docker, &["old-slot", "slot"], false, &["old-slot", "slot"]),
-            (AppleContainer, &["slot"], false, &["slot"]),
-            (Docker, &["old-slot", "slot"], true, &[]),
-            (Docker, &["moved-slot"], true, &[]),
-            (AppleContainer, &["slot"], true, &[]),
+        // (runtime, the containers before, after; the same on a refusal).
+        let rows: [(_, &[&str], &[&str]); 4] = [
+            (ContainerRuntimeName::Docker, &["slot"], &["moved-slot"]),
+            (ContainerRuntimeName::Docker, &["old-slot"], &["moved-slot"]),
+            (
+                ContainerRuntimeName::Docker,
+                &["old-slot", "slot"],
+                &["old-slot", "slot"],
+            ),
+            (ContainerRuntimeName::AppleContainer, &["slot"], &["slot"]),
         ];
-        for (kind, before, remove, after) in rows {
+        for (kind, before, after) in rows {
             let root = tempfile::tempdir().unwrap();
             let (_path, containers) = container_files_runtime(root.path(), ":");
             for name in before {
@@ -766,9 +751,7 @@ mod tests {
                 crate::session::test_support::fake_sandbox_pin(root.path(), "slot", 0, "");
             pin.runtime.kind = kind;
             pin.runtime.program = root.path().join("runtime-bin/docker");
-            let released = pin
-                .runtime
-                .release_stopped_slot("slot", "slot", true, remove);
+            let released = pin.runtime.release_stopped_slot("slot", "slot", true);
             assert_eq!(
                 released.is_err(),
                 before == after,

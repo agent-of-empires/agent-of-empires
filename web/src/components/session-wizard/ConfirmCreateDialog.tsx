@@ -19,9 +19,6 @@ interface Props {
    * only the confirm button itself confirms, and answers right after opening are ignored.
    */
   deliberate?: boolean;
-  /** `danger` for a confirm that removes something. */
-  tone?: "brand" | "danger";
-  layer?: string;
   /** Returning false resets the confirm button while the dialog stays open. */
   onConfirm: () => Promise<boolean | void> | boolean | void;
   onCancel: () => void;
@@ -37,8 +34,6 @@ export function ConfirmCreateDialog({
   cancelLabel,
   cancelBusyLabel = cancelLabel,
   deliberate = false,
-  tone,
-  layer,
   onConfirm,
   onCancel,
   children,
@@ -107,7 +102,6 @@ export function ConfirmCreateDialog({
   return (
     <Dialog
       id={`${id}-dialog`}
-      layer={layer}
       title={title}
       titleClassName="text-status-warning"
       rootRef={dialogRef}
@@ -130,7 +124,6 @@ export function ConfirmCreateDialog({
             busy={confirming}
             disabled={cancelling}
             testId={`${id}-proceed`}
-            tone={tone}
           >
             {confirming ? busyLabel : confirmLabel}
           </ConfirmButton>

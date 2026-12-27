@@ -54,12 +54,6 @@ pub struct RemoveArgs {
     /// conversation history outside these stores is not removed.
     #[arg(long)]
     purge: bool,
-
-    /// Remove the session's stopped sandbox container when it keeps the worktree from moving to
-    /// the trash folder. The files the session wrote outside its mounted folders are lost, also
-    /// if you restore the session. Works on a session that is already in the trash.
-    #[arg(long, conflicts_with = "purge")]
-    remove_container: bool,
 }
 
 #[tracing::instrument(target = "cli.session", skip_all, fields(profile = %profile))]
@@ -87,22 +81,18 @@ pub async fn run(profile: &str, args: RemoveArgs) -> Result<()> {
                 reservation.op == crate::session::LifecycleOperation::Trash
                     && reservation.generation == session.lifecycle_generation
             });
-    let moving_trashed = args.remove_container && session.trashed_at.is_some();
-    if !args.purge && (session.cleanup_defaults.delete_to_trash || retrying_trash || moving_trashed)
-    {
+    if !args.purge && (session.cleanup_defaults.delete_to_trash || retrying_trash) {
         let receipt = daemon
             .trash_session(
                 id,
                 &TrashSessionBody {
-                    expected_generation: (retrying_trash || moving_trashed)
-                        .then_some(session.lifecycle_generation),
-                    remove_container: args.remove_container,
+                    expected_generation: retrying_trash.then_some(session.lifecycle_generation),
                     ..Default::default()
                 },
                 &info.epoch,
             )
             .await?;
-        trash_result(receipt.outcome.relocation, title, id)?;
+        trash_result(receipt.outcome.relocation, title)?;
         println!("  Moved session to trash: {title} (from profile '{profile}')");
         println!(
             "  Restore with `aoe session restore {id}`, or delete permanently with `aoe rm --purge {id}`."
@@ -148,7 +138,7 @@ pub async fn run(profile: &str, args: RemoveArgs) -> Result<()> {
 }
 
 /// Teardown failure is an error; worktree relocation problems only warn.
-fn trash_result(relocation: TrashRelocationOutcome, title: &str, id: &str) -> Result<()> {
+fn trash_result(relocation: TrashRelocationOutcome, title: &str) -> Result<()> {
     match relocation {
         TrashRelocationOutcome::TeardownFailed { reason } => anyhow::bail!(
             "Session {title} trashed, but resources retained because tmux teardown failed: {reason}"
@@ -156,13 +146,7 @@ fn trash_result(relocation: TrashRelocationOutcome, title: &str, id: &str) -> Re
         TrashRelocationOutcome::Relocated {
             warning: Some(warning),
         } => eprintln!("  Warning: {warning}"),
-        TrashRelocationOutcome::Failed {
-            reason,
-            container_removal_required: true,
-        } => eprintln!(
-            "  Note: left the worktree in place. {reason} If you agree, run `aoe rm --remove-container {id}`."
-        ),
-        TrashRelocationOutcome::Failed { reason, .. } => {
+        TrashRelocationOutcome::Failed { reason } => {
             eprintln!("  Note: left worktree in place ({reason}).")
         }
         TrashRelocationOutcome::Relocated { warning: None } | TrashRelocationOutcome::Skipped => {}
@@ -221,7 +205,6 @@ mod tests {
             keep_container: false,
             keep_scratch: false,
             purge: true,
-            remove_container: false,
         };
         f(&mut a);
         a
@@ -259,7 +242,6 @@ mod tests {
             (
                 TrashRelocationOutcome::Failed {
                     reason: "busy".into(),
-                    container_removal_required: false,
                 },
                 false,
             ),
@@ -271,7 +253,7 @@ mod tests {
             ),
         ];
         for (outcome, fails) in outcomes {
-            let result = trash_result(outcome, "t", "id");
+            let result = trash_result(outcome, "t");
             assert_eq!(result.is_err(), fails);
             if let Err(error) = result {
                 assert!(error.to_string().contains("tmux gone"));
