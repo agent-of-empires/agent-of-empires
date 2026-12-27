@@ -364,9 +364,11 @@ pub(super) fn record_rate_limit_report(
 }
 
 /// Records a `_meta.aoe.rate_limit` window with the rules of [`record_rate_limit_report`].
+/// `now` is when the report was received, in epoch seconds.
 pub(super) fn record_primitive_rate_limit(
     captures: &CapturedWindows,
     report: &crate::acp::aoe_meta::RateLimit,
+    now: i64,
 ) -> bool {
     use crate::acp::aoe_meta::{OverageStatus, RateLimitStatus};
     let window = report.window.clone().unwrap_or_default();
@@ -382,7 +384,6 @@ pub(super) fn record_primitive_rate_limit(
             return false;
         };
         let resets_at = resets_at.map(|at| at.as_unix_secs());
-        let now = crate::time::Timestamp::now().as_unix_secs();
         let kept = captures.entry(window).or_default();
         if resets_at.is_some() || kept.is_none_or(|secs| secs <= now) {
             *kept = resets_at;
@@ -940,7 +941,7 @@ mod tests {
         for (reports, want) in cases {
             let captures = CapturedWindows::default();
             for r in &reports {
-                record_primitive_rate_limit(&captures, r);
+                record_primitive_rate_limit(&captures, r, now().as_unix_secs());
             }
             let got = take_rate_limit_from_captured_rejection(&captures, now())
                 .map(|i| (i.kind, i.resets_at));

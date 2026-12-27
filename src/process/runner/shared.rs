@@ -101,17 +101,38 @@ const MAX_KEPT_TURN_SIGNALS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TurnSignal {
     TurnError,
-    RateLimit(String),
+    /// `rejection` is a rejected window's: whether it names a reset.
+    RateLimit {
+        window: String,
+        rejection: Option<bool>,
+    },
+}
+
+impl TurnSignal {
+    /// A report replaces the older ones of its window, but an undated rejection leaves
+    /// a dated one: the daemon chooses between them by when each was received.
+    fn supersedes(&self, older: &Self) -> bool {
+        match (self, older) {
+            (
+                Self::RateLimit { window, rejection },
+                Self::RateLimit {
+                    window: older_window,
+                    rejection: older_rejection,
+                },
+            ) => {
+                window == older_window
+                    && !(*rejection == Some(false) && *older_rejection == Some(true))
+            }
+            _ => self == older,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct TurnSignals {
     signals: Vec<TurnSignal>,
-    rate_limit: Option<serde_json::Value>,
     /// Replayed instead of the frame itself when its content already reached the transcript.
     replay: Option<Arc<[u8]>>,
-    /// Replayed instead when the report beside a `turn_error` is refused.
-    without_limit: Option<Arc<[u8]>>,
 }
 
 fn update_session(params: &serde_json::Value) -> Option<&str> {
@@ -121,9 +142,25 @@ fn update_session(params: &serde_json::Value) -> Option<&str> {
         .and_then(|id| id.as_str())
 }
 
-/// An absent `window` and `""` are one, as the daemon keys them.
-fn window_of(report: &serde_json::Value) -> String {
-    report["window"].as_str().unwrap_or_default().to_owned()
+/// Stamps a `rate_limit` report with its receipt time, over any the agent sent.
+fn stamp_rate_limit(params: &mut serde_json::Value) {
+    let reports = aoe_meta::session_update_of(params)
+        .and_then(|update| update.pointer("/_meta/aoe/rate_limit"))
+        .is_some_and(|report| !report.is_null());
+    if !reports {
+        return;
+    }
+    let meta = match params {
+        serde_json::Value::Array(fields) => {
+            fields.resize(3, serde_json::Value::Null);
+            &mut fields[2]
+        }
+        fields => &mut fields["_meta"],
+    };
+    if !meta.is_object() {
+        *meta = serde_json::json!({});
+    }
+    meta[aoe_meta::RECEIVED_AT_META] = crate::time::Timestamp::now().as_unix_secs().into();
 }
 
 fn turn_signals(update: &serde_json::Value) -> Vec<TurnSignal> {
@@ -134,15 +171,25 @@ fn turn_signals(update: &serde_json::Value) -> Vec<TurnSignal> {
     if !aoe["turn_error"].is_null() {
         signals.push(TurnSignal::TurnError);
     }
-    if !aoe["rate_limit"].is_null() {
-        signals.push(TurnSignal::RateLimit(window_of(&aoe["rate_limit"])));
+    let limit = &aoe["rate_limit"];
+    if !limit.is_null() {
+        let rejected = limit["status"] == "rejected" && limit["overage"] != "allowed";
+        signals.push(TurnSignal::RateLimit {
+            // An absent `window` and `""` are one, as the daemon keys them.
+            window: limit["window"].as_str().unwrap_or_default().to_owned(),
+            rejection: rejected.then(|| !limit["resets_at"].is_null()),
+        });
     }
     signals
 }
 
 /// An ephemeral copy carrying only the signals, with the key and anchor of the
 /// original so it takes the same adapter number.
-fn signal_only_frame(session: &str, update: &serde_json::Value) -> Option<Arc<[u8]>> {
+fn signal_only_frame(
+    session: &str,
+    received: &serde_json::Value,
+    update: &serde_json::Value,
+) -> Option<Arc<[u8]>> {
     let aoe = update.pointer("/_meta/aoe")?;
     let mut copy = serde_json::Map::new();
     for field in [
@@ -157,44 +204,21 @@ fn signal_only_frame(session: &str, update: &serde_json::Value) -> Option<Arc<[u
         }
     }
     copy.insert("ephemeral".into(), true.into());
-    let params = serde_json::json!({"sessionId": session, "update": {
+    let mut params = serde_json::json!({"sessionId": session, "update": {
         "sessionUpdate": "agent_message_chunk",
         "content": {"type": "text", "text": ""},
         "_meta": {"aoe": copy},
     }});
-    update_frame(params)
-}
-
-fn update_frame(params: serde_json::Value) -> Option<Arc<[u8]>> {
+    let meta = received.get("_meta").or_else(|| received.get(2));
+    if let Some(at) = meta.and_then(|meta| meta.get(aoe_meta::RECEIVED_AT_META)) {
+        params["_meta"] = serde_json::json!({ aoe_meta::RECEIVED_AT_META: at });
+    }
     control_protocol::encode_frame(&ControlBody::Notify {
         method: "session/update".into(),
         params,
     })
     .ok()
     .map(Into::into)
-}
-
-/// The replay of a frame whose report is refused; an ephemeral one keeps the rest of itself.
-fn without_rate_limit(
-    session: &str,
-    params: &serde_json::Value,
-    ephemeral: bool,
-) -> Option<Arc<[u8]>> {
-    let mut params = params.clone();
-    let update = if params.get("update").is_some() {
-        "/update"
-    } else {
-        "/1"
-    };
-    params
-        .pointer_mut(&format!("{update}/_meta/aoe"))?
-        .as_object_mut()?
-        .remove("rate_limit");
-    if ephemeral {
-        update_frame(params)
-    } else {
-        signal_only_frame(session, aoe_meta::session_update_of(&params)?)
-    }
 }
 
 pub(super) struct QueuedControl {
@@ -208,40 +232,11 @@ pub(super) struct QueuedControl {
     pub(super) turn_signals: Option<TurnSignals>,
 }
 
-/// The open prompt's delivered turn-signal frames, the latest per signal.
+/// The open prompt's delivered turn-signal frames that no newer one supersedes.
 pub(super) struct KeptTurn {
     /// The prompt's session: a subagent's frames are not kept.
     session: Option<String>,
     frames: Vec<QueuedControl>,
-    /// Each window's dated rejection, as last received, in epoch seconds.
-    resets: HashMap<String, i64>,
-}
-
-impl KeptTurn {
-    /// The daemon's rule, by this clock: a rejection with no reset does not
-    /// replace one still ahead.
-    fn admits(&mut self, report: &serde_json::Value) -> bool {
-        let window = window_of(report);
-        let rejected = report["status"] == "rejected" && report["overage"] != "allowed";
-        let now = crate::time::Timestamp::now().as_unix_secs();
-        if rejected
-            && report["resets_at"].is_null()
-            && self.resets.get(&window).is_some_and(|&at| at > now)
-        {
-            return false;
-        }
-        let reset = report["resets_at"]
-            .as_str()
-            .and_then(|at| crate::time::Timestamp::parse_rfc3339(at).ok())
-            .map(|at| at.as_unix_secs());
-        // A window past the frame cap is not indexed, so the daemon alone rules on it.
-        let room = self.resets.len() < MAX_KEPT_TURN_SIGNALS || self.resets.contains_key(&window);
-        match reset.filter(|_| rejected && room) {
-            Some(at) => self.resets.insert(window, at),
-            None => self.resets.remove(&window),
-        };
-        true
-    }
 }
 
 #[derive(Default)]
@@ -378,17 +373,17 @@ impl ControlChannel {
             .chain(completion.map(|wire| (QueuedKind::ReplayedCompletion, wire, 0)))
     }
 
-    /// A queued signal frame a newer one replaces may be shed again, so at most one
-    /// per signal is protected.
+    /// A queued signal frame a newer one supersedes may be shed again.
     fn unprotect_superseded(&mut self, latest: &[TurnSignal]) {
         let in_flight = self.in_flight;
         for frame in &mut self.queue {
             let superseded = frame.kind == QueuedKind::TurnSignal
                 && in_flight != Some(frame.id)
-                && frame
-                    .turn_signals
-                    .as_ref()
-                    .is_some_and(|t| t.signals.iter().all(|s| latest.contains(s)));
+                && frame.turn_signals.as_ref().is_some_and(|t| {
+                    t.signals
+                        .iter()
+                        .all(|old| latest.iter().any(|new| new.supersedes(old)))
+                });
             if superseded {
                 frame.kind = QueuedKind::Notify;
             }
@@ -438,7 +433,7 @@ impl ControlChannel {
             !k.turn_signals
                 .iter()
                 .flat_map(|t| &t.signals)
-                .all(|s| latest.contains(s))
+                .all(|old| latest.iter().any(|new| new.supersedes(old)))
         });
         kept.frames.push(frame);
         if kept.frames.len() > MAX_KEPT_TURN_SIGNALS {
@@ -647,11 +642,14 @@ impl RunnerShared {
             return;
         }
 
-        if let Some((method, params)) = parse_notification(line) {
+        if let Some((method, mut params)) = parse_notification(line) {
             if SessionReplayed::matches_method(&method)
                 || PromptCompletedMarker::matches_method(&method)
             {
                 return;
+            }
+            if method == "session/update" {
+                stamp_rate_limit(&mut params);
             }
             self.enqueue(
                 DeliveryScope::Persistent,
@@ -961,24 +959,16 @@ impl RunnerShared {
                 let replay = match ephemeral {
                     true => Some(None),
                     false if self.ephemeral_claimed().await => {
-                        signal_only_frame(session, update).map(Some)
+                        signal_only_frame(session, params, update).map(Some)
                     }
                     false => None,
                 };
-                let without_limit = (found.len() > 1)
-                    .then(|| without_rate_limit(session, params, ephemeral))
-                    .flatten();
                 signals = replay.map(|replay| {
                     (
                         session.to_owned(),
                         TurnSignals {
                             signals: found,
-                            rate_limit: update
-                                .pointer("/_meta/aoe/rate_limit")
-                                .filter(|report| !report.is_null())
-                                .cloned(),
                             replay,
-                            without_limit,
                         },
                     )
                 });
@@ -1021,16 +1011,7 @@ impl RunnerShared {
                                 .as_ref()
                                 .is_some_and(|kept| kept.session.as_deref() == Some(session))
                     })
-                    .map(|(_, signals)| signals.clone())
-                    .and_then(|mut turn| {
-                        let kept = channel.kept_turn.as_mut()?;
-                        if turn.rate_limit.as_ref().is_some_and(|r| !kept.admits(r)) {
-                            turn.signals
-                                .retain(|s| !matches!(s, TurnSignal::RateLimit(_)));
-                            turn.replay = turn.without_limit.take().or(turn.replay);
-                        }
-                        (!turn.signals.is_empty()).then_some(turn)
-                    });
+                    .map(|(_, signals)| signals.clone());
                 let kind = match &turn_signals {
                     Some(signals) => {
                         channel.unprotect_superseded(&signals.signals);
@@ -1155,7 +1136,6 @@ impl RunnerShared {
         channel.drop_replay_copies(true);
         channel.last_prompt_completion = None;
         channel.kept_turn = Some(KeptTurn {
-            resets: HashMap::new(),
             session,
             frames: Vec::new(),
         });
@@ -1847,68 +1827,31 @@ mod tests {
         }
     }
 
-    /// An undated rejection does not replace a reset of its window that is still ahead,
-    /// and a refused one is not replayed beside a `turn_error`.
+    /// Each window keeps its latest dated and latest undated rejection, any other
+    /// report replaces both, and a replayed report carries the runner's receipt time.
     #[tokio::test]
-    async fn kept_rate_limits_follow_the_daemons_reset_rule() {
+    async fn kept_rate_limits_keep_what_the_daemon_judges_by() {
         use serde_json::{json, Value};
-        let limit = |report: Value| json!({"rate_limit": report});
-        let failed = |report: Value| json!({"rate_limit": report, "turn_error": {"kind": "other"}});
-        let at = |reset: &str| json!({"status": "rejected", "resets_at": reset});
-        let dated = at("2100-01-01T00:00:00Z");
-        let named =
-            json!({"status": "rejected", "resets_at": "2100-01-01T00:00:00Z", "window": ""});
+        let limit = |report: &Value| json!({"rate_limit": report});
+        let dated = json!({"status": "rejected", "resets_at": "2100-01-01T00:00:00Z"});
+        let mut named = dated.clone();
+        named["window"] = "".into();
         let undated = json!({"status": "rejected"});
-        let past = at("2000-01-01T00:00:00Z");
         let allowed = json!({"status": "allowed"});
         let overage = json!({"status": "rejected", "overage": "allowed"});
-        // Later within this second, so not ahead in whole seconds.
-        let now = crate::time::Timestamp::now().as_unix_secs();
-        let this_second = crate::time::Timestamp::from_millis_saturating(now * 1000 + 999);
-        let soon = at(&this_second.expect("in range").to_rfc3339());
-        let kept = |report: &Value| (report.clone(), false);
-        let error = (Value::Null, true);
+        let failed = json!({"rate_limit": dated, "turn_error": {"kind": "other"}});
         for (sent, want) in [
             (
-                vec![
-                    limit(dated.clone()),
-                    limit(undated.clone()),
-                    limit(undated.clone()),
-                ],
-                vec![kept(&dated)],
+                vec![limit(&dated), limit(&undated), limit(&undated)],
+                vec![&dated, &undated],
             ),
+            (vec![limit(&undated), limit(&named)], vec![&named]),
             (
-                vec![limit(past), limit(undated.clone())],
-                vec![kept(&undated)],
+                vec![limit(&dated), limit(&undated), limit(&allowed)],
+                vec![&allowed],
             ),
-            (
-                vec![limit(undated.clone()), limit(named.clone())],
-                vec![kept(&named)],
-            ),
-            (
-                vec![limit(soon), limit(undated.clone())],
-                vec![kept(&undated)],
-            ),
-            (
-                vec![limit(dated.clone()), limit(allowed), limit(undated.clone())],
-                vec![kept(&undated)],
-            ),
-            (
-                vec![limit(dated.clone()), limit(overage.clone())],
-                vec![kept(&overage)],
-            ),
-            (
-                vec![
-                    limit(dated.clone()),
-                    failed(Value::Null),
-                    limit(undated.clone()),
-                ],
-                vec![kept(&dated), error.clone()],
-            ),
-            (
-                vec![limit(dated.clone()), failed(undated.clone())],
-                vec![kept(&dated), error.clone()],
-            ),
+            (vec![limit(&dated), limit(&overage)], vec![&overage]),
+            (vec![failed, limit(&undated)], vec![&dated, &undated]),
         ] {
             for ephemeral in [true, false] {
                 let (shared, stdin, _child) = shared_with_stdin().await;
@@ -1922,8 +1865,8 @@ mod tests {
                     aoe["v"] = 4.into();
                     aoe["ephemeral"] = ephemeral.into();
                     let line = json!({"jsonrpc": "2.0", "method": "session/update",
-                        "params": {"sessionId": "s", "update": {
-                        "sessionUpdate": "agent_message_chunk",
+                        "params": {"sessionId": "s", "_meta": {aoe_meta::RECEIVED_AT_META: 1},
+                        "update": {"sessionUpdate": "agent_message_chunk",
                         "content": {"type": "text", "text": ""}, "_meta": {"aoe": aoe}}}});
                     shared
                         .deliver_line(line.to_string().as_bytes(), &stdin)
@@ -1940,8 +1883,9 @@ mod tests {
                     .iter()
                     .filter_map(|frame| match frame {
                         ControlBody::Notify { params, .. } => {
-                            let aoe = &params["update"]["_meta"]["aoe"];
-                            Some((aoe["rate_limit"].clone(), aoe["turn_error"].is_object()))
+                            let at = params["_meta"][aoe_meta::RECEIVED_AT_META].as_i64();
+                            assert!(at > Some(1), "{params}");
+                            Some(&params["update"]["_meta"]["aoe"]["rate_limit"])
                         }
                         _ => None,
                     })

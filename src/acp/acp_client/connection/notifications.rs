@@ -450,15 +450,16 @@ impl Shared {
             }
         };
         for frame in frames {
+            let meta = &frame.admitted.notification.meta;
             if !frame.admitted.from_child
                 && frame.epoch == self.prompt_epoch.load(Ordering::Relaxed)
             {
                 if let Some(lifecycle) = &frame.lifecycle {
-                    self.capture_limits(&lifecycle.envelope);
+                    self.capture_limits(&lifecycle.envelope, meta);
                 } else if let Some(envelope) =
                     self.adopted_backlog_envelope(&frame.admitted, frame.local_prompt_signals)
                 {
-                    self.capture_limits(&envelope);
+                    self.capture_limits(&envelope, meta);
                 }
             }
             if frame.ephemeral {
@@ -876,9 +877,17 @@ impl Shared {
         crate::acp::aoe_meta::from_update_value(&update).ok()?
     }
 
-    fn capture_limits(&self, envelope: &crate::acp::aoe_meta::Envelope) {
+    fn capture_limits(
+        &self,
+        envelope: &crate::acp::aoe_meta::Envelope,
+        meta: &Option<agent_client_protocol::v1::schema::Meta>,
+    ) {
         if let Some(report) = &envelope.rate_limit {
-            let retained = self.record_window(report, now_ms());
+            let received_at = meta
+                .as_ref()
+                .and_then(|meta| meta.get(crate::acp::aoe_meta::RECEIVED_AT_META))
+                .and_then(serde_json::Value::as_i64);
+            let retained = self.record_window(report, received_at, now_ms());
             debug!(
                 target: "acp.protocol",
                 session = %self.session_label,
@@ -892,13 +901,22 @@ impl Shared {
         }
     }
 
-    fn record_window(&self, report: &crate::acp::aoe_meta::RateLimit, now_ms: i64) -> bool {
+    fn record_window(
+        &self,
+        report: &crate::acp::aoe_meta::RateLimit,
+        received_at: Option<i64>,
+        now_ms: i64,
+    ) -> bool {
+        // Clamped: with no runner to overwrite it, the stamp is the agent's text.
+        let now = now_ms / 1000;
+        let received_at = received_at.map_or(now, |at| at.min(now));
         let window = report.window.clone().unwrap_or_default();
         let mut unowned = self
             .unowned_windows
             .lock()
             .expect("unowned windows mutex poisoned");
-        let retained = record_primitive_rate_limit(&self.rate_limit_rejections, report);
+        let retained =
+            record_primitive_rate_limit(&self.rate_limit_rejections, report, received_at);
         let open = self.between_prompt.is_active()
             || (self.prompt_in_flight.load(Ordering::Acquire) && !self.terminal_claim.claimed());
         if retained && report.resets_at.is_none() && !open {
@@ -1238,6 +1256,43 @@ mod tests {
         }
     }
 
+    /// A replayed report is judged when the runner received it: an undated rejection
+    /// keeps a reset that was still ahead then.
+    #[tokio::test]
+    async fn a_received_stamp_is_the_time_an_undated_rejection_is_judged_at() {
+        use serde_json::json;
+        for (stamp, want) in [(Some(946_684_800_i64), Some(946_771_200)), (None, None)] {
+            let (shared, _event_rx) = echo_shared(true);
+            shared
+                .aoe
+                .begin_connection(true, Handled::from_iter([Primitive::RateLimit]));
+            for (key, resets_at) in [("a", Some("2000-01-02T00:00:00Z")), ("b", None)] {
+                let notification = serde_json::from_value(json!({
+                    "sessionId": "native",
+                    "_meta": {crate::acp::aoe_meta::RECEIVED_AT_META: stamp},
+                    "update": {"sessionUpdate": "usage_update", "used": 1, "size": 2,
+                        "_meta": {"aoe": {"v": 4, "key": key,
+                            "rate_limit": {"status": "rejected", "resets_at": resets_at}}}},
+                }))
+                .unwrap();
+                let admitted = Admitted {
+                    notification,
+                    from_child: false,
+                    announced: false,
+                    delegation: None,
+                };
+                shared.handle_notification(admitted, true).await;
+            }
+            let kept = shared
+                .rate_limit_rejections
+                .lock()
+                .unwrap()
+                .get("")
+                .copied();
+            assert_eq!(kept, Some(want), "{stamp:?}");
+        }
+    }
+
     /// A window with no reset reported between turns parks only a turn that opens soon.
     #[tokio::test]
     async fn an_undated_window_waits_only_briefly_for_a_turn() {
@@ -1249,7 +1304,7 @@ mod tests {
             (true, 86_400_000, true),
         ] {
             let (shared, _event_rx) = echo_shared(open);
-            shared.record_window(&report, 0);
+            shared.record_window(&report, None, 0);
             shared.claim_unowned_windows(turn_at);
             let ok = Ok(PromptResponse::new(StopReason::EndTurn));
             let got = shared.completion_rate_limit(&ok, false);
