@@ -75,8 +75,8 @@ fn targets() -> Vec<Target> {
         .collect()
 }
 
-/// `force` judges every plugin now, release assets included; `recheck` probes one
-/// whatever its age.
+/// `force` judges every plugin now, release assets included; `recheck` probes
+/// that plugin alone, whatever its age.
 async fn check_all(force: bool, recheck: Option<&str>) -> Vec<UpdateStatus> {
     let targets = targets();
     let lock = Lockfile::load();
@@ -91,6 +91,12 @@ async fn check_all(force: bool, recheck: Option<&str>) -> Vec<UpdateStatus> {
             .entries
             .remove(&target.id)
             .filter(|e| e.matches(&target.source, installed.as_deref()));
+        if recheck.is_some_and(|id| id != target.id) {
+            if let Some(entry) = previous {
+                entries.insert(target.id, entry);
+            }
+            continue;
+        }
         let status = match previous {
             Some(entry)
                 if !force
@@ -218,6 +224,12 @@ fn announce(
 /// Silences the notice for an update declined in the consent dialog. The dialog
 /// may have shown a newer candidate than the cache holds, so check it again.
 pub async fn dismiss_declined(id: &str) -> anyhow::Result<()> {
+    if !crate::session::get_update_settings()
+        .update_check_mode
+        .is_enabled()
+    {
+        return Ok(());
+    }
     check_all(false, Some(id)).await;
     let mut declined = announce(cached(), &BTreeMap::new());
     declined.retain(|update| update.id == id);

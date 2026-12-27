@@ -4405,6 +4405,14 @@
       "components": ["web/src/components/ConnectedDevices.tsx"]
     },
     {
+      "id": "app-shell.plugin-update-banner",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/__tests__/PluginUpdateBanner.test.tsx", "src/components/__tests__/BannerStack.test.tsx"],
+      "components": ["web/src/components/PluginUpdateBanner.tsx", "web/src/hooks/usePluginUpdateNotice.ts"],
+      "notes": "Names the plugins with a newer version and dismisses that version (#8057)."
+    },
+    {
       "id": "connectivity.update-banner-how-to-update",
       "kind": "mocked-playwright",
       "risk": "medium",

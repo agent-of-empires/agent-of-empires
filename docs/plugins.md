@@ -291,7 +291,7 @@ remains disabled and does not need repair.
 The Daemon checks installed plugins every 24 hours and announces new versions in
 the terminal app, the dashboard and after `aoe list` and `aoe status`, unless
 `updates.update_check_mode` is `off`. Dismissing hides a version; nothing installs.
-While a check fetches a new release, another plugin operation is refused with
+While a check is talking to GitHub, another plugin operation can be refused with
 "another plugin operation is running"; try again a moment later.
 
 `aoe plugin outdated` and the dashboard's update check only report a release this
