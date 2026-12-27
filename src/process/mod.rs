@@ -1290,7 +1290,7 @@ pub enum Retain {
     All(usize),
     /// The first this many bytes; the rest is read and dropped.
     Head(usize),
-    /// The last [`OUTPUT_TAIL`] bytes.
+    /// The last `OUTPUT_TAIL` bytes.
     Tail,
 }
 

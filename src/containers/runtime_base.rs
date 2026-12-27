@@ -1511,7 +1511,7 @@ mod tests {
         for (message, disk) in [
             // Daemon-down first and a denial later: the denial still wins.
             (
-                "Cannot connect to the Docker daemon'; head -c 16384 /dev/zero; echo 'permission denied",
+                "Cannot connect to the Docker daemon'; head -c 16384 /dev/zero; echo 'permission denied while trying to connect to the docker API",
                 false,
             ),
             ("write /var/lib/docker/tmp: no space left on device", true),
