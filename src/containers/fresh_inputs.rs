@@ -376,10 +376,14 @@ pub(super) enum HostFiles {
     Unseen,
 }
 
+/// The source of a bind that read a file AoE can no longer name. Never a file.
+pub(super) const UNKNOWN_SOURCE: &str = "/dev/null/unknown";
+
 impl HostFiles {
     /// Whether the bind source `root` names the same file for the runtime as here.
     pub(super) fn include(self, root: &str) -> bool {
         !is_staged(root)
+            && root != UNKNOWN_SOURCE
             && match self {
                 Self::Same => true,
                 Self::Shared => Path::new(root).exists(),
@@ -406,14 +410,23 @@ fn in_home(path: &str) -> bool {
     })
 }
 
-/// What a container's record keeps of the bind source AoE asked for: the path and the file it
-/// leads to here, so a link that leads elsewhere since is another source.
-pub(super) fn source_digest(source: &str) -> String {
+/// What a container's record keeps of the bind source AoE asked for: digests of the file it
+/// leads to here, so a link that leads elsewhere since is another source, and of the path.
+pub(super) fn source_digests(source: &str) -> [String; 2] {
     use sha2::{Digest, Sha256};
     let path = lexical_normalize(Path::new(source));
-    let asked = format!("{}\0{}", path.display(), canonical(&path));
-    let digest = Sha256::digest(asked.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    [leads_to(&path), path].map(|path| {
+        let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    })
+}
+
+/// `path` with links followed as far as it exists, so creating it later changes nothing.
+fn leads_to(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => leads_to(parent).join(name),
+        _ => path.to_path_buf(),
+    })
 }
 
 /// Whether the two hold the same file, one of them through a bind without the mounts below
