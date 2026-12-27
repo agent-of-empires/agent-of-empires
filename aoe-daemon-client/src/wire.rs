@@ -517,6 +517,8 @@ pub struct SessionImportOutcome<T = serde_json::Value> {
     pub created_ids: Vec<String>,
     pub skipped_paths: Vec<String>,
     pub launch_selection: Option<T>,
+    #[serde(default)]
+    pub reconciliation_required: bool,
 }
 
 #[derive(Serialize, Deserialize)]

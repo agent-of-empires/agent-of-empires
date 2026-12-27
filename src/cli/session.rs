@@ -995,6 +995,12 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
         );
     }
     println!("✓ Imported {} session(s).", outcome.created_ids.len());
+    if outcome.reconciliation_required {
+        use std::io::Write;
+        println!("Imported Session IDs: {}", outcome.created_ids.join(", "));
+        std::io::stdout().flush()?;
+        bail!("The Sessions were saved, but the Daemon could not adopt them. Restore Daemon health and inspect these IDs before retrying or starting them.");
+    }
     if args.structured {
         if args.launch {
             println!("Note: --launch is ignored for structured imports.");

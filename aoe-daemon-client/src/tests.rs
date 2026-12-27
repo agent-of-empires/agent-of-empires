@@ -191,6 +191,7 @@ fn maintenance_refusals_explain_the_operation_without_a_remote_body() {
     for (code, guidance) in [
         (ApiErrorCode::ResumeTargetRefused, "conversation ID"),
         (ApiErrorCode::ImportRefused, "import mode"),
+        (ApiErrorCode::StaleTarget, "fresh preview"),
     ] {
         let remote = daemon_status_message(code.status(), Some(code), "");
         assert!(remote.contains(guidance), "{remote}");

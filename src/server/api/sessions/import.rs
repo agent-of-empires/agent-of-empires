@@ -372,6 +372,7 @@ fn apply_import(
         created_ids: Vec::new(),
         skipped_paths: Vec::new(),
         launch_selection: None,
+        reconciliation_required: false,
     };
     let mut launch = Vec::new();
     let result = store.commit_metadata(&mut |rows, groups| {
@@ -405,11 +406,17 @@ fn apply_import(
         Ok(())
     });
     if let Err(error) = result {
-        if !error.is::<NoImports>() {
+        if error.is::<crate::session::SessionCommitApplied>() {
+            tracing::warn!(%error, "import committed but runtime adoption failed");
+            outcome.reconciliation_required = true;
+        } else if !error.is::<NoImports>() {
             return Err(error).context("could not commit import");
         }
     }
     crate::tips::record_session_creations(outcome.created_ids.len());
+    if outcome.reconciliation_required {
+        return Ok(outcome);
+    }
     outcome.launch_selection = (!launch.is_empty()).then_some(ImportLaunchSelection {
         epoch: String::new(),
         profile: plan.profile.name,
@@ -665,6 +672,46 @@ mod import_tests {
             Some(ApiErrorCode::StaleTarget.as_str())
         );
         assert_eq!(storage.load().unwrap()[0].lifecycle_generation, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn import_preserves_committed_ids_when_adoption_fails() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let claude_config_dir = home.path().join(".claude");
+        let project = claude_config_dir.join("projects/import-adoption");
+        std::fs::create_dir_all(&project).unwrap();
+        let row = serde_json::json!({"cwd": home.path(), "type": "user", "message": {"content": "import"}});
+        std::fs::write(project.join("import-adoption.jsonl"), row.to_string()).unwrap();
+        Storage::new_unwatched("default").unwrap();
+        let state = crate::server::test_support::build_native_test_app_state(vec![]).await;
+        tokio::task::spawn_blocking(move || {
+            let store = NativeSessionStore::open(state.clone(), "default", None).unwrap();
+            let (plan, _) = preview_import(
+                &store,
+                SessionImportPlanBody {
+                    profile: Some("default".into()),
+                    roots: None,
+                    claude_config_dir,
+                    structured: false,
+                    group: None,
+                    prepare_apply: true,
+                    launch: true,
+                    size: None,
+                },
+            )
+            .unwrap();
+            crate::server::session_store::before_next_adoption_for_test(move || {
+                state.canonical_metadata.blocking_write().profiles.clear();
+            });
+            let receipt = apply_import(&store, plan).unwrap();
+            let imported = store.storage().load().unwrap().pop().unwrap();
+            assert_eq!(receipt.created_ids, [imported.id]);
+            assert!(receipt.reconciliation_required);
+            assert!(receipt.launch_selection.is_none());
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

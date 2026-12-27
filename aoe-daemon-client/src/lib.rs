@@ -185,6 +185,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             .unwrap_or_else(|| "Resume target refused; check the conversation ID and native store.".into()),
         Some(ApiErrorCode::ImportRefused) => rejection_message(body)
             .unwrap_or_else(|| "Session import refused; check the paths and import mode on the Daemon host.".into()),
+        Some(ApiErrorCode::StaleTarget) => rejection_message(body)
+            .unwrap_or_else(|| "The selection is stale; run a fresh preview or reselect the Session.".into()),
         Some(ApiErrorCode::CleanupInventoryUnavailable) =>
             "The Daemon could not check the Session inventory; inspect Daemon health and try a fresh preview.".into(),
         Some(ApiErrorCode::CleanupPlanCapacity) =>
@@ -1526,6 +1528,7 @@ impl DaemonClient {
                             | ApiErrorCode::PluginTerminalFailed
                             | ApiErrorCode::ResumeTargetRefused
                             | ApiErrorCode::ImportRefused
+                            | ApiErrorCode::StaleTarget
                     )
                 ))
     }
