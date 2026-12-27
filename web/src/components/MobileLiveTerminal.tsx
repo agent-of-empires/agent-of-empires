@@ -186,8 +186,16 @@ export function MobileLiveTerminal({
 
   // The pane width last sent when each frame came: a resize shows only in a later frame.
   const [paneCols, setPaneCols] = useState(0);
-  const [frameCols] = useState(() => new WeakMap<LiveFrame, number>());
-  if (isOwner && streamFrame && paneCols > 0 && !frameCols.has(streamFrame)) frameCols.set(streamFrame, paneCols);
+  // Another view may have sized a frame that came before control changed hands, so its width is unknown from then on.
+  const [control, setControl] = useState({
+    isOwner,
+    frameBefore: null as LiveFrame | null,
+    frameCols: new WeakMap<LiveFrame, number>(),
+  });
+  if (control.isOwner !== isOwner) setControl({ isOwner, frameBefore: streamFrame, frameCols: new WeakMap() });
+  const { frameBefore, frameCols } = control;
+  if (isOwner && streamFrame && streamFrame !== frameBefore && paneCols > 0 && !frameCols.has(streamFrame))
+    frameCols.set(streamFrame, paneCols);
   // A selection holds the painted frame.
   const absorbExposedHistory = useCallback(
     (held: LiveFrame | null, next: LiveFrame | null) => {
@@ -260,7 +268,7 @@ export function MobileLiveTerminal({
     () => new WeakMap<AnsiSegment[], { cols: number; rows: AnsiSegment[][]; key: string }>(),
   );
   const [runCache] = useState((): WrappedRunCache => new WeakMap());
-  const rowCols = isOwner && frame ? frameCols.get(frame) : undefined;
+  const rowCols = frame ? frameCols.get(frame) : undefined;
   const visual = useMemo(() => {
     const cols = renderCols > 0 ? renderCols : Number.POSITIVE_INFINITY;
     const rows: AnsiSegment[][] = [];

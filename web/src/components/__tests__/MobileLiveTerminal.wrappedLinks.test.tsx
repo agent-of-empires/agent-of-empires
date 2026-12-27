@@ -69,7 +69,7 @@ it("joins a broken URL at the screen's width in a view that does not size the pa
   expect(anchors.map((a) => a.getAttribute("href"))).toEqual(Array(2).fill("https://example.com/abcdend"));
 });
 
-it("uses the screen's width once the view loses the pane's size, also for a frame it already had", () => {
+it("uses the screen's width for a frame from before the view lost the pane's size, also once it has it again", () => {
   width = 480;
   const view = renderLiveTerminal({ frame: linesFrame(["$ "], { rows: 3 }) });
   observers.settle();
@@ -79,8 +79,10 @@ it("uses the screen's width once the view loses the pane's size, also for a fram
   view.rerenderWith({ frame, isOwner: false });
   width = 240;
   observers.settle();
-  const anchors = [...view.container.querySelectorAll("a")];
-  expect(anchors.map((a) => a.getAttribute("href"))).toEqual(Array(2).fill("https://example.com/abcdend"));
+  const hrefs = () => [...view.container.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+  expect(hrefs()).toEqual(Array(2).fill("https://example.com/abcdend"));
+  view.rerenderWith({ frame, isOwner: true });
+  expect(hrefs()).toEqual(Array(2).fill("https://example.com/abcdend"));
 });
 
 it("keeps the target of a URL while a narrower screen still shows the wider frame's rows", () => {
