@@ -1002,6 +1002,23 @@
       "components": ["web/src/components/PasskeySettings.tsx"]
     },
     {
+      "id": "auth.device-code",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "description": "The … menu shows a one-time code, asks to compare a number and signs the new device in only after Allow; the scanned code leaves the address bar. The Daemon's rules are tested in src/server/device_code.rs.",
+      "specs": [
+        "tests/add-device.spec.ts",
+        "src/components/__tests__/AddDeviceDialog.test.tsx",
+        "src/components/__tests__/DeviceSignIn.test.tsx",
+        "src/lib/deviceCode.test.ts"
+      ],
+      "components": [
+        "web/src/components/AddDeviceDialog.tsx",
+        "web/src/components/DeviceSignIn.tsx",
+        "web/src/lib/deviceCode.ts"
+      ]
+    },
+    {
       "id": "auth.token-entry",
       "kind": "live-playwright",
       "risk": "medium",
