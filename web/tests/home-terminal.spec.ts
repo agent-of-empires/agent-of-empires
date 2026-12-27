@@ -123,6 +123,9 @@ test("two quick clicks on + start two shells, and none starts while the running 
   await page.getByTestId("pane-toggle-terminal").click();
   const tabs = page.locator('[data-testid^="pane-tab-terminal:home:"]');
   await expect(tabs).toHaveCount(1);
+  // The first shell's start asks for the list once more, which must not count as a click's.
+  const started = () => calls.indexOf("POST?index=0");
+  await expect.poll(() => started() >= 0 && calls.includes("GET", started())).toBe(true);
   const lists = () => calls.filter((c) => c === "GET").length;
   const before = lists();
   const answer = Promise.withResolvers<void>();

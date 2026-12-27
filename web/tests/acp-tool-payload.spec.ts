@@ -367,6 +367,12 @@ test("a link that comes into view inside a fold can be reached with Tab again", 
   const rows = Array.from({ length: 40 }, (_, i) => `| ${i === 20 ? link : i} |`).join("\n");
   mock.pushEvents([call(`| a |\n|---|\n${rows}`)]);
   await expect(moved).toHaveAttribute("tabindex", "-1");
-  await page.locator(".acp-table-wrap").evaluate((el) => el.scrollTo(0, 450));
+  const scrollTable = (y: number) => page.locator(".acp-table-wrap").evaluate((el, y) => el.scrollTo(0, y), y);
+  await scrollTable(450);
+  await expect(moved).not.toHaveAttribute("tabindex");
+  // Out above, then back.
+  await scrollTable(800);
+  await expect(moved).toHaveAttribute("tabindex", "-1");
+  await scrollTable(450);
   await expect(moved).not.toHaveAttribute("tabindex");
 });
