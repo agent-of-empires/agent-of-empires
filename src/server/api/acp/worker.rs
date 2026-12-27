@@ -4731,6 +4731,72 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_restart_refused_for_an_agent_switch_runs_no_before_start_hook() {
+        let app_dir = crate::session::test_support::isolate_app_dir();
+        let (_runtime, _calls) =
+            crate::session::test_support::failing_container_runtime(app_dir.path());
+        let _unset = crate::session::test_support::EnvGuard::unset(&[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+        ]);
+        let hook = app_dir.path().join("hook-ran");
+        crate::session::config::update_config(|c| {
+            c.sandbox.shared_credential =
+                crate::session::config::SharedCredentialMode::SeparateLogin;
+            c.host_hooks.before_start = vec![format!("touch '{}'", hook.display())];
+        })
+        .unwrap();
+        let root = app_dir.path().join(".claude").join("sandbox-v2");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".credentials.json"), "{}").unwrap();
+        let project = app_dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut inst = crate::session::Instance::new("hook switch", project.to_str().unwrap());
+        inst.tool = "claude".to_string();
+        inst.view = crate::session::View::Structured;
+        inst.agent_name = Some("claude".to_string());
+        inst.acp_load_session_capable = Some(true);
+        inst.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "aoe-hook-switch-fail".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        let id = inst.id.clone();
+        let state = seeded_state(inst).await;
+        let _switch = state
+            .acp_supervisor
+            .begin_agent_switch_request(&id)
+            .unwrap();
+        let response = crate::server::api::sessions::restart_session(
+            State(state),
+            Path(id),
+            Default::default(),
+            Ok(Some(Json(Default::default()))),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(
+            !hook.exists(),
+            "the before_start hook ran before the refusal"
+        );
+    }
+
     /// A `before_start` hook that fails while a switch's target launch is admitted answers
     /// 502 in fixed words, before the old worker is stopped; a switch queues nothing.
     #[cfg(unix)]

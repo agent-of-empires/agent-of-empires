@@ -4595,6 +4595,10 @@ async fn prepare_agent_session_inner(
                 format!("{message} Nothing changed."),
             );
         }
+        // Also checked under the locks; here so a refused restart runs no hook.
+        if state.acp_supervisor.agent_switch_in_progress(&id) {
+            return crate::server::api::switch_in_progress_response();
+        }
         if let Some(response) =
             admit_restart_sandbox_login(&state, &id, body, batch_generation).await
         {
