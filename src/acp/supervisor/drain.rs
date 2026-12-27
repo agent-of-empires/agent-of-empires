@@ -3004,10 +3004,21 @@ mod tests {
         let established = Event::AcpSessionAssigned {
             acp_session_id: "acp-1".into(),
         };
+        let signed_out = Event::AgentStartupError {
+            message: "request refused".into(),
+            cause: Some(StartupCause::AuthRequired),
+            scheduled_wake: false,
+        };
         let cases = [
             ("s-rl", rate_limited, false, false),
             ("s-startup", vec![startup_error.clone()], false, true),
-            ("s-crash", vec![established, startup_error], true, false),
+            (
+                "s-crash",
+                vec![established.clone(), startup_error],
+                true,
+                false,
+            ),
+            ("s-auth", vec![established, signed_out], true, false),
         ];
         for (id, events, expect_crash_message, startup_failure) in cases {
             let sink = VecSink::new();
@@ -3061,13 +3072,22 @@ mod tests {
                     "{id}: {event:?} must reach the sink"
                 );
             }
-            let crash_messages = published
+            let crash_causes: Vec<_> = published
                 .iter()
-                .filter(|ev| {
-                    matches!(ev, Event::AgentStartupError { message, .. } if message.contains("crashed more than"))
+                .filter_map(|ev| match ev {
+                    Event::AgentStartupError { message, cause, .. }
+                        if message.contains("crashed more than") =>
+                    {
+                        Some(cause.clone())
+                    }
+                    _ => None,
                 })
-                .count();
-            assert_eq!(crash_messages, usize::from(expect_crash_message), "{id}");
+                .collect();
+            let expected_causes: Vec<_> = expect_crash_message
+                .then(|| (id == "s-auth").then_some(StartupCause::AuthRequired))
+                .into_iter()
+                .collect();
+            assert_eq!(crash_causes, expected_causes, "{id}");
         }
     }
 

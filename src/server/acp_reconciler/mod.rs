@@ -105,8 +105,8 @@ fn park_message(project_path: &str) -> String {
 }
 
 /// Publishes the park notice, unless the newest startup error names a folder to fix or a missing
-/// sign-in: the notice would replace the only banner that says how. The seq check covers the auto-spawn after a create,
-/// whose error is published without the instance lock.
+/// sign-in: the notice would replace the only banner that says how. The seq check covers the
+/// auto-spawn after a create, whose error is published without the instance lock.
 async fn publish_park_notice(state: &Arc<AppState>, id: &str, message: String) {
     let supervisor = &state.acp_supervisor;
     let notice = crate::acp::Event::AgentStartupError {
