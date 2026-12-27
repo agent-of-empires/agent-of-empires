@@ -260,7 +260,7 @@ export function MobileLiveTerminal({
     () => new WeakMap<AnsiSegment[], { cols: number; rows: AnsiSegment[][]; key: string }>(),
   );
   const [runCache] = useState((): WrappedRunCache => new WeakMap());
-  const rowCols = frame ? frameCols.get(frame) : undefined;
+  const rowCols = isOwner && frame ? frameCols.get(frame) : undefined;
   const visual = useMemo(() => {
     const cols = renderCols > 0 ? renderCols : Number.POSITIVE_INFINITY;
     const rows: AnsiSegment[][] = [];
