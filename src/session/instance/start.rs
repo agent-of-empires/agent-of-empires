@@ -394,7 +394,10 @@ impl Instance {
 
     fn normalized_handoff_launch_state(&self, launch: &TerminalHandoffLaunch) -> ConversationState {
         let mut desired = launch.launched.clone();
-        desired.promote_on_launch(self.launch_has_session_publisher());
+        desired.promote_on_launch(
+            self.launch_has_session_publisher(),
+            self.plugin_captures(launch.launched.active.as_ref()),
+        );
         desired
     }
 
@@ -1217,7 +1220,10 @@ impl Instance {
 
     fn published_launch_conversation(&self) -> ConversationState {
         let mut desired = self.conversation_state();
-        desired.promote_on_launch(self.launch_has_session_publisher());
+        desired.promote_on_launch(
+            self.launch_has_session_publisher(),
+            self.plugin_captures_last_launch(),
+        );
         desired
     }
 
@@ -1837,7 +1843,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn a_plugin_only_agent_forks_with_its_declared_arguments() {
-        use crate::plugin::host_api::tests::{install_plugin_manifest, seed_reserved};
+        use crate::plugin::host_api::tests::{
+            install_plugin_manifest, report, seed_reserved, set_capture, state,
+        };
         use crate::session::fork::{apply_terminal_fork_seed, terminal_fork_seed, ForkSeed};
         let tmp = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
@@ -1848,36 +1856,49 @@ mod tests {
             "#!/bin/sh\nexit 1\n",
         );
         install_plugin_manifest(
-            "acme.fork",
-            r#"id = "acme.fork"
+            "acme.capture",
+            r#"id = "acme.capture"
 name = "Fork"
 version = "1.0.0"
 api_version = 75
+capabilities = ["runtime.worker"]
+[runtime]
+kind = "command"
+system = true
+command = ["node"]
 [[agent_integrations]]
 tool = "fork-helper"
 command = "fork-helper"
+[agent_integrations.session_id]
+method = "fork-helper.session_id"
 [agent_integrations.launch.fork]
 args = "--from {parent} --branch --as {child}"
 [agent_integrations.launch.resume]
-kind = "flag"
-flag = "--from"
+kind = "flag_pair"
+existing = "--from"
+new_session = "--as-new"
 [agent_integrations.launch.capture]
 backend = "extension_sidecar"
 host = "pane_scoped"
 sandbox = "unsupported"
+preassign = true
 "#,
         );
         seed_reserved(tmp.path(), "fork-helper", crate::session::Status::Stopped);
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
-        let mut parent = storage.load().unwrap().remove(0);
-        parent.agent_session_binding.as_mut().unwrap().provenance =
-            ConversationProvenance::Observed;
+        // The child takes `minted`, the id `report` and `set_capture` name.
+        storage
+            .update(|rows, _| {
+                rows[0].agent_session_id = Some("source".into());
+                let binding = rows[0].agent_session_binding.as_mut().unwrap();
+                binding.session_id = "source".into();
+                binding.provenance = ConversationProvenance::Observed;
+                Ok(())
+            })
+            .unwrap();
+        let parent = storage.load().unwrap().remove(0);
 
-        let seed = terminal_fork_seed(
-            parent.fork_parent_ref().unwrap(),
-            "branch-1".into(),
-            &parent,
-        );
+        let seed = terminal_fork_seed(parent.fork_parent_ref().unwrap(), "minted".into(), &parent);
         let Ok(ForkSeed::Terminal {
             parent: binding,
             child_session_id,
@@ -1888,6 +1909,7 @@ sandbox = "unsupported"
         };
         let mut child = Instance::new("child", &tmp.path().to_string_lossy());
         child.tool = "fork-helper".into();
+        child.status = crate::session::Status::Stopped;
         let config = crate::session::config::SessionConfig::default();
         apply_terminal_fork_seed(
             &mut child,
@@ -1898,15 +1920,57 @@ sandbox = "unsupported"
             None,
         )
         .unwrap();
-        let command = child
-            .prepare_launch_command(child.conversation_state())
-            .unwrap()
-            .command
+        let id = child.id.clone();
+        storage
+            .update(|rows, _| {
+                rows.push(child.clone());
+                Ok(())
+            })
             .unwrap();
+        let load = || {
+            let rows = storage.load().unwrap();
+            rows.into_iter().find(|row| row.id == id).unwrap()
+        };
+        let launch = || {
+            let mut row = load();
+            let mut prepared = row
+                .prepare_launch_command(row.conversation_state())
+                .unwrap();
+            row.apply_prepared_launch_state(&mut prepared, None);
+            row.record_abandoned_launch_conversation(&prepared);
+            assert_eq!(
+                row.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
+                SidPersistOutcome::Published
+            );
+            let launch_id = row.active_execution.unwrap().launch_id;
+            (prepared.command.unwrap(), launch_id)
+        };
+        let recorded_parent = || load().resume_binding.map(|parent| parent.session_id);
+        let state = state(tmp.path());
+        let applied = serde_json::json!({ "applied": true });
+        let fork = "--from source --branch --as minted";
+
+        let (command, first) = launch();
+        assert!(command.contains(fork), "{command}");
+        assert_eq!(recorded_parent().as_deref(), Some("source"));
+
+        assert_eq!(report(&state, &id, &first, false).unwrap(), applied);
+        let (command, second) = launch();
+        assert!(command.contains(fork), "{command}");
+
+        assert_eq!(set_capture(&state, &id, &second).unwrap(), applied);
+        assert!(load().agent_session_binding.unwrap().is_known());
+        assert_eq!(recorded_parent().as_deref(), Some("source"));
+
+        assert_eq!(report(&state, &id, &second, true).unwrap(), applied);
+        let (command, _) = launch();
         assert!(
-            command.contains("--from minted --branch --as branch-1"),
+            command.contains("--from minted") && !command.contains("--branch"),
             "{command}"
         );
+        assert_eq!(recorded_parent(), None);
+        let row = load();
+        terminal_fork_seed(row.fork_parent_ref().unwrap(), "next".into(), &row).unwrap();
     }
 
     /// A reported-absent observed id whose recorded cwd is a symlink to the launch's cwd is the
@@ -2534,7 +2598,11 @@ sandbox = "unsupported"
             ("rebound", rebound, false),
             ("pi", pi, false),
         ] {
-            assert_eq!(state.pending_fork_parent().is_some(), pending, "{case}");
+            assert_eq!(
+                state.pending_fork_parent(false).is_some(),
+                pending,
+                "{case}"
+            );
         }
 
         let (second, mut restarted) = launch_and_reload(&mut stopped);

@@ -3437,14 +3437,14 @@ impl ConversationState {
     }
 
     /// Falls back to `Default` if a launch spends this intent; returns whether it did.
-    pub(crate) fn promote_on_launch(&mut self, has_publisher: bool) -> bool {
+    pub(crate) fn promote_on_launch(&mut self, has_publisher: bool, plugin_captured: bool) -> bool {
         let is_fork = matches!(self.intent, ResumeIntent::Fork { .. });
         let promotes = matches!(self.intent, ResumeIntent::Cleared)
             || (is_fork && !self.awaits_fork_child())
             || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher);
         if promotes {
-            // Claude writes a fork's child only on its first prompt, so the parent outlives the launch.
-            if !is_fork || self.pending_fork_parent().is_none() {
+            // A fork's child may be unwritten after the launch, so the parent outlives it.
+            if !is_fork || self.pending_fork_parent(plugin_captured).is_none() {
                 self.resume_binding = None;
             }
             self.intent = ResumeIntent::Default;
@@ -3452,7 +3452,10 @@ impl ConversationState {
         promotes
     }
 
-    pub(crate) fn pending_fork_parent(&self) -> Option<&ConversationBinding> {
+    pub(crate) fn pending_fork_parent(
+        &self,
+        plugin_captured: bool,
+    ) -> Option<&ConversationBinding> {
         let child = self.session_id.as_deref()?;
         let binding = self.binding.as_ref()?;
         let execution = binding.execution.as_ref()?;
@@ -3461,12 +3464,13 @@ impl ConversationState {
                 .minted_launch
                 .as_ref()
                 .is_some_and(|minted| minted.session_id == child)
-            && crate::agents::native_definition(&execution.agent).is_some_and(|agent| {
-                agent.fork_strategy
-                    == crate::agents::ForkStrategy::Template(
-                        crate::plugin::bundled_agents::CLAUDE_FORK_ARGS,
-                    )
-            })
+            && (plugin_captured
+                || crate::agents::native_definition(&execution.agent).is_some_and(|agent| {
+                    agent.fork_strategy
+                        == crate::agents::ForkStrategy::Template(
+                            crate::plugin::bundled_agents::CLAUDE_FORK_ARGS,
+                        )
+                }))
             && execution.filesystem == "host"
             && execution.cwd_filesystem == "host";
         self.resume_binding

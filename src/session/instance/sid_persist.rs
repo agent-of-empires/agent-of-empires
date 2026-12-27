@@ -140,7 +140,10 @@ impl Instance {
         }
         // Use stays durable only when no pane-scoped capture backend can observe a later `/new`.
         let mut committed = self.conversation_state();
-        let promote_one_shot = committed.promote_on_launch(self.launch_has_session_publisher());
+        let promote_one_shot = committed.promote_on_launch(
+            self.launch_has_session_publisher(),
+            self.plugin_captures_last_launch(),
+        );
 
         let instance_id = self.id.clone();
         let new_sid_for_closure = new_sid.clone();

@@ -777,11 +777,11 @@ fn capture_set_from(
     // has an active execution. The transaction CAS against `expected` still
     // covers a relaunch that lands between this read and the write.
     observation.execution = expected.active.clone();
-    // Never upgrade a binding the row holds: only `session.capture.exists` promotes it.
+    // A known binding keeps its own scope; a reserved one is qualified by a verified report.
     let held = instance
         .agent_session_binding
         .as_ref()
-        .is_some_and(|binding| binding.session_id == captured);
+        .is_some_and(|binding| binding.session_id == captured && binding.is_known());
     if let Some(source) = reported_execution(&instance).filter(|_| !held) {
         observation.scope_to(source);
     }
@@ -3098,6 +3098,19 @@ sandbox = "pane_scoped"
                 "launch_id": launch,
                 "exists": exists,
             }),
+        )
+    }
+
+    pub(crate) fn set_capture(
+        state: &HostApiState,
+        id: &str,
+        launch: &str,
+    ) -> Result<Value, DispatchError> {
+        dispatch(
+            state,
+            &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
+            "session.capture.set",
+            &json!({ "session_id": id, "agent_session_id": "minted", "launch_id": launch }),
         )
     }
 
