@@ -421,7 +421,7 @@ impl Instance {
         self.with_hook_agent(|this, agent| {
             this.ensure_disclosed_host_hook_path(agent)?;
             if this.is_sandboxed() {
-                this.install_agent_hooks(agent);
+                this.install_agent_hooks(agent, None);
             }
             this.ensure_host_folder_trust(agent);
             Ok::<(), anyhow::Error>(())
@@ -745,7 +745,12 @@ impl Instance {
     }
 
     /// Install optional status-reporting agent hooks and mandatory authoritative identity hooks.
-    pub(super) fn install_agent_hooks(&mut self, agent: Option<&crate::agents::AgentDef<'_>>) {
+    /// `launch` is the prepared execution the command runs in, when there is one.
+    pub(super) fn install_agent_hooks(
+        &mut self,
+        agent: Option<&crate::agents::AgentDef<'_>>,
+        launch: Option<&crate::session::ExecutionBinding>,
+    ) {
         self.identity_publisher_launched = false;
         let config = crate::session::config::profile_config::resolve_config_or_warn(
             &self.effective_profile(),
@@ -782,7 +787,7 @@ impl Instance {
             return;
         };
         let installed =
-            self.install_host_hooks(agent, &home, &config.session, &environment, &events);
+            self.install_host_hooks(agent, &home, &config.session, &environment, &events, launch);
         self.identity_publisher_launched =
             events.iter().any(|event| event.identity_field.is_some())
                 && installed
@@ -801,6 +806,7 @@ impl Instance {
         session_cfg: &crate::session::config::SessionConfig,
         host_environment: &[String],
         events: &[crate::agents::ResolvedHookEvent],
+        launch: Option<&crate::session::ExecutionBinding>,
     ) -> bool {
         if let Some(sidecar) = agent.sidecar_hooks.as_ref() {
             return self.install_sidecar_host_hooks(
@@ -815,19 +821,22 @@ impl Instance {
             return false;
         };
         // An empty event set installs nothing, so it keeps the profile's own
-        // target; a real install follows the store the launch routes.
-        let routed_root = if events.is_empty() {
-            None
-        } else {
-            self.routed_hook_root(agent)
-        };
+        // target; a real install follows the store the prepared launch opens, decided once.
+        let routed_root = launch
+            .filter(|launch| {
+                !events.is_empty()
+                    && agent.name == "claude"
+                    && launch.agent == agent.name
+                    && launch.filesystem == "host"
+            })
+            .and_then(|launch| launch.stores.first());
         let Some(path) = host_hook_config_path(
             &self.tool,
             agent,
             home,
             session_cfg,
             host_environment,
-            routed_root.as_deref(),
+            routed_root.map(std::path::PathBuf::as_path),
         ) else {
             return false;
         };
@@ -1396,7 +1405,7 @@ mod tests {
             inst.with_hook_agent(|this, agent| {
                 assert_eq!(agent.map(|agent| agent.name), Some("example-helper"));
                 this.ensure_disclosed_host_hook_path(agent).unwrap();
-                this.install_agent_hooks(agent);
+                this.install_agent_hooks(agent, None);
                 this.ensure_host_folder_trust(agent);
             })
         };
@@ -1687,7 +1696,7 @@ mod tests {
             let agent = crate::agents::get_agent(tool);
 
             let gate = inst.ensure_disclosed_host_hook_path(agent);
-            inst.install_agent_hooks(agent);
+            inst.install_agent_hooks(agent, None);
 
             let gate_ok = match &gate {
                 Err(error) => refused && error.to_string().contains("have not been approved"),
@@ -1991,7 +2000,7 @@ mod tests {
 
             let agent = crate::agents::get_agent(tool);
             let mut inst = hook_inst(tool);
-            inst.install_agent_hooks(agent);
+            inst.install_agent_hooks(agent, None);
             let path = tmp.path().join(hooks_file);
             let mut settings: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -2006,7 +2015,7 @@ mod tests {
             write_profile("cleanup-disabled-hooks", "[session]\nagent_hooks = false\n");
             inst.source_profile = "cleanup-disabled-hooks".to_string();
             inst.ensure_disclosed_host_hook_path(agent).unwrap();
-            inst.install_agent_hooks(agent);
+            inst.install_agent_hooks(agent, None);
 
             let content = std::fs::read_to_string(path).unwrap();
             assert!(content.contains("printf foreign"), "{tool}");

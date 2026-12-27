@@ -807,7 +807,11 @@ impl Instance {
             // for either would then be watching the pane this launch is replacing.
             self.capture_poller.clear();
             if !self.is_sandboxed() {
-                self.with_hook_agent(|this, agent| this.install_agent_hooks(agent));
+                let launch = prepared
+                    .execution
+                    .as_ref()
+                    .map(|execution| &execution.binding);
+                self.with_hook_agent(|this, agent| this.install_agent_hooks(agent, launch));
                 // A plugin-declared tool's extension ships with the plugin, so core
                 // installs no hook file that would mark it launched.
                 if self.resolved_capture_backend()
