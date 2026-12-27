@@ -1793,7 +1793,8 @@
       "specs": [
         "src/components/__tests__/InstallBanner.test.tsx",
         "src/components/__tests__/BannerStack.test.tsx",
-        "src/components/__tests__/NotificationSettings.test.tsx"
+        "src/components/__tests__/NotificationSettings.test.tsx",
+        "src/components/__tests__/nativeAppNotifications.test.tsx"
       ],
       "components": [
         "web/src/components/InstallBanner.tsx",
