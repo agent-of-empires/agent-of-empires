@@ -2114,6 +2114,9 @@ mod tests {
 
         let prepared = tokio::time::timeout(Duration::from_secs(30), prepare_sessions(&state));
         assert!(prepared.await?.is_some());
+
+        state.shutdown.cancel();
+        assert!(prepare_sessions(&state).await.is_none());
         Ok(())
     }
 
