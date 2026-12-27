@@ -433,10 +433,17 @@ fn bad_body() -> axum::response::Response {
         .into_response()
 }
 
-/// A bundle-owned name is refused with 403; any other failure is an opaque 500.
+/// A bundle-owned name is refused with 403 and a taken global name with 409; any
+/// other failure is an opaque 500.
 fn refusal_or_internal(error: anyhow::Error) -> axum::response::Response {
     match error.downcast::<McpWriteError>() {
         Ok(refused @ McpWriteError::ReadOnly(_)) => write_error(refused),
+        Ok(McpWriteError::Exists(name)) => api_error_with_code_header(
+            ApiErrorCode::McpServerExists,
+            format!(
+                "A global server named \"{name}\" already exists with different settings. Nothing was changed. Edit or delete that server first, then try again."
+            ),
+        ),
         _ => internal_error(),
     }
 }

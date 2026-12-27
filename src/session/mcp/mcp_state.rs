@@ -218,7 +218,7 @@ pub fn keep_removed(agent: &str, store: &str, name: &str) -> Result<bool> {
     let Some(def) = def else {
         return Ok(false);
     };
-    super::mcp_overrides::upsert_global_server(&def)?;
+    super::mcp_overrides::promote_global_server(&def)?;
     forget_native(agent, store, name)?;
     Ok(true)
 }
@@ -289,7 +289,7 @@ pub fn resolve_conflict(
         Some(promote) => {
             // Publish globally only after the locked snapshot write commits.
             if let Some(def) = promote {
-                if let Err(e) = super::mcp_overrides::upsert_global_server(&def) {
+                if let Err(e) = super::mcp_overrides::promote_global_server(&def) {
                     // Keep the conflict open when the global write is refused.
                     rollback_provisional(conflict)?;
                     return Err(e.into());
@@ -393,6 +393,29 @@ mod tests {
             .to_string();
         std::fs::write(&path, &managed).unwrap();
         (path, managed)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn keep_refuses_to_replace_a_different_global_server() {
+        let _home = set_tmp_home();
+        reconcile_agent(
+            "claude",
+            &read(r#"{ "mcpServers": { "fs": { "command": "a" } } }"#),
+        )
+        .unwrap();
+        let path = crate::session::get_app_dir().unwrap().join("mcp.json");
+        let global = r#"{ "mcpServers": { "fs": { "command": "b" } } }"#;
+        std::fs::write(&path, global).unwrap();
+
+        let err = keep_removed("claude", "store", "fs").unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<crate::session::mcp::mcp_overrides::McpWriteError>(),
+            Some(crate::session::mcp::mcp_overrides::McpWriteError::Exists(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), global);
+        let r = reconcile_agent("claude", &read(r#"{ "mcpServers": {} }"#)).unwrap();
+        assert_eq!(r.removed.len(), 1);
     }
 
     #[test]

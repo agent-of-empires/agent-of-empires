@@ -88,14 +88,17 @@ fn read_root(content: &str) -> Result<Map<String, Value>> {
     }
 }
 
-/// Insert or replace a server in the global `mcp.json` by name. Used by both
-/// keep-on-removal ("keep") and conflict resolution ("AoE wins"): the promoted
-/// definition then resolves with provenance `global` and shadows any
-/// same-named agent-native server.
-pub fn upsert_global_server(server: &ProjectMcpServer) -> std::result::Result<(), McpWriteError> {
-    let entry = server_to_entry(server);
+/// Add a drift-state server to the global `mcp.json`, for keep-on-removal ("keep")
+/// and conflict resolution ("AoE wins"). It then shadows any same-named native
+/// server. A different global definition is never replaced: two stores can hold
+/// one name with different credentials.
+pub fn promote_global_server(server: &ProjectMcpServer) -> std::result::Result<(), McpWriteError> {
     with_user_server(&server.name, |servers| {
-        servers.insert(server.name.clone(), entry);
+        if !servers.contains_key(&server.name) {
+            servers.insert(server.name.clone(), server_to_entry(server));
+        } else if stored_server(servers, &server.name).as_ref() != Some(server) {
+            return Err(McpWriteError::Exists(server.name.clone()));
+        }
         Ok(())
     })
 }
@@ -593,7 +596,7 @@ mod tests {
             create_global_server("owned", &input).unwrap_err(),
             update_global_server("owned", &input).unwrap_err(),
             delete_global_server("owned").unwrap_err(),
-            upsert_global_server(&stdio("owned", "x")).unwrap_err(),
+            promote_global_server(&stdio("owned", "x")).unwrap_err(),
         ];
         for err in errors {
             let McpWriteError::ReadOnly(m) = err else {
@@ -603,7 +606,7 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
-        upsert_global_server(&stdio("mine", "m1")).unwrap();
+        promote_global_server(&stdio("mine", "m1")).unwrap();
         update_global_server("mine", &stdio_input("m2", vec![])).unwrap();
         delete_global_server("mine").unwrap();
         assert!(matches!(

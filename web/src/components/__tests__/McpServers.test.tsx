@@ -7,7 +7,7 @@ import type { McpMutationResult, McpServerInput, McpServersResponse, McpResolveR
 
 const fetchMcpServers = vi.fn<[string?], Promise<McpServersResponse | null>>();
 const resolveMcpConflict = vi.fn<[string, string, string, "aoe" | "native", string], Promise<McpResolveResult>>();
-const keepMcpServer = vi.fn<[string, string, string], Promise<boolean>>();
+const keepMcpServer = vi.fn<[string, string, string], Promise<boolean | { refused: string }>>();
 const dropMcpServer = vi.fn<[string, string, string], Promise<boolean>>();
 const createMcpServer = vi.fn<[string, McpServerInput], Promise<McpMutationResult>>();
 const updateMcpServer = vi.fn<[string, McpServerInput], Promise<McpMutationResult>>();
@@ -90,6 +90,7 @@ describe("McpServers conflict resolution", () => {
   it.each([
     ["stale", /already resolved by another surface/],
     ["error", /Could not resolve "fs"/],
+    [{ refused: "A global server named fs already exists." }, /already exists/],
   ] as [McpResolveResult, RegExp][])("a %s result shows its notice", async (result, notice) => {
     resolveMcpConflict.mockResolvedValue(result);
     const dialog = await openConflictModal();
@@ -127,7 +128,14 @@ describe("McpServers keep / drop", () => {
   });
 });
 
-describe("McpServers add / edit / delete", () => {
+  it("shows the Daemon's sentence when keep is refused", async () => {
+    fetchMcpServers.mockResolvedValue(keptResponse());
+    keepMcpServer.mockResolvedValue({ refused: "A global server named gone already exists." });
+    render(<McpServers />);
+    fireEvent.click(await screen.findByLabelText("keep gone"));
+    expect(await screen.findByText(/already exists/)).toBeTruthy();
+  });
+XX
   const OWNED = {
     name: "fs",
     transport: "stdio",

@@ -175,6 +175,7 @@ pub enum ApiErrorCode {
     ProfileNotFound,
     InvalidMcpToggleKey,
     McpServerNotFound,
+    McpServerExists,
     McpServerUnsupported,
     McpServerNotOwned,
     McpServerNoLoginNeeded,
@@ -326,6 +327,7 @@ impl ApiErrorCode {
             Self::ProfileNotFound => "profile_not_found",
             Self::InvalidMcpToggleKey => "invalid_mcp_toggle_key",
             Self::McpServerNotFound => "mcp_server_not_found",
+            Self::McpServerExists => "mcp_server_exists",
             Self::McpServerUnsupported => "mcp_server_unsupported",
             Self::McpServerNotOwned => "mcp_server_not_owned",
             Self::McpServerNoLoginNeeded => "mcp_server_no_login_needed",
@@ -468,7 +470,9 @@ impl ApiErrorCode {
             Self::McpLoginRateLimited | Self::SpeechBusy | Self::CleanupPlanCapacity => {
                 StatusCode::TOO_MANY_REQUESTS
             }
-            Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded => StatusCode::CONFLICT,
+            Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded | Self::McpServerExists => {
+                StatusCode::CONFLICT
+            }
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
             | Self::PluginReservedNamespace
@@ -649,6 +653,7 @@ impl ApiErrorCode {
             b"profile_not_found" => Self::ProfileNotFound,
             b"invalid_mcp_toggle_key" => Self::InvalidMcpToggleKey,
             b"mcp_server_not_found" => Self::McpServerNotFound,
+            b"mcp_server_exists" => Self::McpServerExists,
             b"mcp_server_unsupported" => Self::McpServerUnsupported,
             b"mcp_server_not_owned" => Self::McpServerNotOwned,
             b"mcp_server_no_login_needed" => Self::McpServerNoLoginNeeded,
@@ -1199,6 +1204,7 @@ mod tests {
             McpServerUnsupported,
             McpServerNotOwned,
             McpServerNotFound,
+            McpServerExists,
             McpProjectRequired,
             McpLoginInvalid,
             McpLoginNotFound,

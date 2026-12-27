@@ -312,6 +312,8 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
       setNotice(`"${active.name}" was already resolved by another surface; refreshed.`);
     } else if (result === "error") {
       setNotice(`Could not resolve "${active.name}".`);
+    } else if (typeof result === "object") {
+      setNotice(result.refused);
     } else {
       setNotice(null);
     }
@@ -320,10 +322,10 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
 
   const onKeep = async (name: string) => {
     setBusy(true);
-    const ok = await keepMcpServer(name, agent, nativeStore);
+    const kept = await keepMcpServer(name, agent, nativeStore);
     setBusy(false);
-    if (!ok) {
-      setNotice(`Could not keep "${name}".`);
+    if (kept !== true) {
+      setNotice(kept === false ? `Could not keep "${name}".` : kept.refused);
       return;
     }
     setNotice(null);

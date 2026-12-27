@@ -4179,7 +4179,18 @@ export function fetchMcpServers(agent?: string, refresh: boolean | string = fals
   return fetchJson<McpServersResponse>(`/api/mcp/servers${q}`);
 }
 
-export type McpResolveResult = "applied" | "stale" | "error";
+/** A refusal the Daemon explains in a sentence for the user. */
+export interface McpRefusal {
+  refused: string;
+}
+
+async function mcpRefusal(res: Response): Promise<McpRefusal | null> {
+  if (res.headers.get("AoE-Error-Code") !== "mcp_server_exists") return null;
+  const body = (await res.json()) as { message: string };
+  return { refused: body.message };
+}
+
+export type McpResolveResult = "applied" | "stale" | "error" | McpRefusal;
 
 export async function resolveMcpConflict(
   name: string,
@@ -4192,14 +4203,19 @@ export async function resolveMcpConflict(
   try {
     const res = await fetch(url, jsonInit("POST", { agent, store, winner, fingerprint }));
     if (res.ok) return "applied";
-    return res.status === 409 ? "stale" : "error";
+    return (await mcpRefusal(res)) ?? (res.status === 409 ? "stale" : "error");
   } catch {
     return "error";
   }
 }
 
-export async function keepMcpServer(name: string, agent: string, store: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "keep"), jsonInit("POST", { agent, store }));
+export async function keepMcpServer(name: string, agent: string, store: string): Promise<boolean | McpRefusal> {
+  try {
+    const res = await fetch(mcpPath(name, "keep"), jsonInit("POST", { agent, store }));
+    return res.ok || ((await mcpRefusal(res)) ?? false);
+  } catch {
+    return false;
+  }
 }
 
 export async function dropMcpServer(name: string, agent: string, store: string): Promise<boolean> {
