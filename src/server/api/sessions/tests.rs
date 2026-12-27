@@ -5761,16 +5761,19 @@ fn a_fork_takes_the_origin_that_duplicate_rows_agree_on() {
         });
         row
     };
-    for (rows, expected) in [
-        ([row("a", None), row("b", Some("/x"))], Some("/x")),
-        ([row("a", Some("/x")), row("b", Some("/y"))], None),
+    for (rows, disagree) in [
+        ([row("a", None), row("b", Some("/x"))], false),
+        ([row("a", Some("/x")), row("b", Some("/y"))], true),
     ] {
-        match resolve_create_fork_seed("parent-uuid", true, &rows).unwrap() {
-            crate::session::ForkSeed::Structured { origin, .. } => {
-                assert_eq!(origin.and_then(|o| o.store), expected.map(Into::into));
-            }
-            crate::session::ForkSeed::Terminal { .. } => panic!("expected Structured seed"),
+        assert_eq!(create::origins_disagree("parent-uuid", &rows), disagree);
+    }
+    match resolve_create_fork_seed("parent-uuid", true, &[row("a", None), row("b", Some("/x"))])
+        .unwrap()
+    {
+        crate::session::ForkSeed::Structured { origin, .. } => {
+            assert_eq!(origin.and_then(|o| o.store), Some("/x".into()));
         }
+        crate::session::ForkSeed::Terminal { .. } => panic!("expected Structured seed"),
     }
 }
 

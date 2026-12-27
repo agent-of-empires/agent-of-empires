@@ -1166,7 +1166,8 @@ that folder still exists; it stays pending, so starting it again after the setup
 forks the conversation. A source with no such record is not checked.
 `fork_source_id` names the session row picked for a Structured `fork_from`, which
 several rows can share: the fork takes that row's record. It returns
-`409 fork_source_unavailable` when that row no longer holds the conversation.
+`409 fork_source_unavailable` when that row no longer holds the conversation, or without
+`fork_source_id` when the rows holding it recorded different setups.
 Once forked, a session whose conversation cannot be loaded fails to start instead
 of starting an empty one.
 

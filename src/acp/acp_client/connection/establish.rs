@@ -747,7 +747,7 @@ impl Session {
                     self.shared.aoe.set_loading_history(false);
                     return Err(e);
                 }
-                Err(e) if keep => {
+                Err(mut e) if keep => {
                     warn!(
                         target: "acp.protocol",
                         session = %label,
@@ -756,7 +756,14 @@ impl Session {
                     );
                     self.shared.aoe.set_loading_history(false);
                     // Signing in or waiting recovers these; keep their own handling.
-                    if self.shared.prompt_needs_auth(&e)
+                    // A load is no prompt: the code counts even where an integration claims
+                    // turn errors.
+                    let sign_in = e.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED;
+                    if sign_in && !crate::acp::acp_client::is_authentication_failure(&e.message) {
+                        e.message = format!("Authentication required: {}", e.message);
+                    }
+                    if sign_in
+                        || self.shared.prompt_needs_auth(&e)
                         || classify_rate_limit_error(&e, None, crate::time::Timestamp::now())
                             .is_some()
                     {

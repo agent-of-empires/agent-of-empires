@@ -81,7 +81,10 @@ pub(super) fn resolve_create_fork_seed(
     if structured {
         return Ok(crate::session::ForkSeed::Structured {
             parent_acp_session_id: parent_id.to_string(),
-            origin: agreed_origin(parent_id, parents),
+            origin: parents
+                .iter()
+                .find_map(|row| row.acp_origin_of(parent_id))
+                .cloned(),
             source_id: None,
         });
     }
@@ -94,17 +97,14 @@ pub(super) fn resolve_create_fork_seed(
     .map_err(|denied| (denied, Some(index)))
 }
 
-/// The origin of `parent_id` that every row recording one agrees on. A row without a record says
-/// nothing; two that differ leave no way to tell which one the user forked.
-fn agreed_origin(
-    parent_id: &str,
-    parents: &[crate::session::Instance],
-) -> Option<crate::session::AcpOrigin> {
+/// Whether two rows recorded different origins for `parent_id`, which leaves no way to tell
+/// which one the user forked. A row without a record says nothing.
+pub(super) fn origins_disagree(parent_id: &str, parents: &[crate::session::Instance]) -> bool {
     let mut origins = parents
         .iter()
         .filter_map(|row| row.acp_origin_of(parent_id));
-    let first = origins.next()?;
-    origins.all(|other| other == first).then(|| first.clone())
+    let first = origins.next();
+    origins.any(|other| Some(other) != first)
 }
 
 pub(super) fn fork_parent<'a>(
@@ -2363,6 +2363,13 @@ pub(crate) async fn create_session_with(
                         "The session you forked no longer holds that conversation. Fork it again.",
                     );
                 }
+            }
+            if structured && origins_disagree(parent_id, &parents) {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "fork_source_unavailable",
+                    "Sessions with different setups hold that conversation. Send fork_source_id to choose the one to fork.",
+                );
             }
             match resolve_create_fork_seed(parent_id, structured, &parents) {
                 Ok(seed) => {

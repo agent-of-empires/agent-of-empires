@@ -940,6 +940,8 @@ while IFS= read -r line; do
   case $line in
     *'"method":"initialize"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"adapter","version":"2.0.0"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}\n' "$id" ;;
+    *'"method":"session/load"'*'"sessionId":"signin"'*|*'"sessionId":"signin"'*'"method":"session/load"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"token expired"}}\n' "$id" ;;
     *'"method":"session/load"'*)
       printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"gone"}}\n' "$id" ;;
     *'"method":"session/fork"'*)
@@ -997,12 +999,18 @@ done
         }
 
         // Once forked, a load that fails must not become a new session; other sessions still do.
-        for (case, fork_child, expected) in [
-            ("fork", Some("child"), None),
-            ("plain", None, Some("empty")),
+        for (case, stored, fork_child, expected) in [
+            ("fork", "child", Some("child"), Err("could not load")),
+            (
+                "signin",
+                "signin",
+                Some("signin"),
+                Err("Authentication required"),
+            ),
+            ("plain", "child", None, Ok("empty")),
         ] {
             let mut config = reset_fake_spawn_config(&script, &home);
-            config.stored_acp_session_id = Some("child".into());
+            config.stored_acp_session_id = Some(stored.into());
             config.fork_child = fork_child.map(Into::into);
             let mut client = AcpClient::spawn(config, AcpSessionId(case.into()))
                 .await
@@ -1010,17 +1018,18 @@ done
             let assigned = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     match client.next_event().await.expect(case) {
-                        Event::AcpSessionAssigned { acp_session_id } => {
-                            return Some(acp_session_id)
-                        }
-                        Event::AgentStartupError { .. } => return None,
+                        Event::AcpSessionAssigned { acp_session_id } => return Ok(acp_session_id),
+                        Event::AgentStartupError { message, .. } => return Err(message),
                         _ => {}
                     }
                 }
             })
             .await
             .expect(case);
-            assert_eq!(assigned.as_deref(), expected, "{case}");
+            match expected {
+                Ok(id) => assert_eq!(assigned.as_deref(), Ok(id), "{case}"),
+                Err(text) => assert!(assigned.unwrap_err().contains(text), "{case}"),
+            }
             client.shutdown().await.unwrap();
         }
     }
