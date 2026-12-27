@@ -565,7 +565,11 @@ test.describe("pull choice focus (#6112)", () => {
       // With focus elsewhere, neither swap moves it.
       const title = wizard(page).locator("#wizard-title");
       await title.focus();
+      await now("available", true);
+      await expect(choice(NOW)).toBeVisible();
       await now("available");
+      await expect(box).toBeVisible();
+      await expect(title).toBeFocused();
       await now("available", true);
       await expect(choice(NOW)).toBeVisible();
       await expect(title).toBeFocused();
