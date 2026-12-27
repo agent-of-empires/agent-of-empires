@@ -342,28 +342,25 @@ pub(super) async fn resolve_canonical_fork_seed(
         }
         let parent = source.clone();
         let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
+        // The caller refuses these with the sandbox reason.
+        let sandboxed = source.is_sandboxed() || body.sandbox;
         let compatible = tokio::task::spawn_blocking(move || {
-            crate::session::fork::structured_fork_profile_compatible(
-                crate::session::fork::ForkSide {
-                    profile: &parent.source_profile,
-                    tool: &parent.tool,
-                    agent_name: parent.agent_name.as_deref(),
-                },
-                crate::session::fork::ForkSide {
-                    profile: &profile,
-                    tool: &tool,
-                    agent_name: agent_name.as_deref(),
-                },
-            )
+            sandboxed
+                || crate::session::fork::structured_fork_profile_compatible(
+                    crate::session::fork::ForkSide {
+                        profile: &parent.source_profile,
+                        tool: &parent.tool,
+                        agent_name: parent.agent_name.as_deref(),
+                    },
+                    crate::session::fork::ForkSide {
+                        profile: &profile,
+                        tool: &tool,
+                        agent_name: agent_name.as_deref(),
+                    },
+                )
         })
         .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "The fork source could not be checked",
-            )
-        })?;
+        .map_err(|_| fork_check_failed())?;
         if !compatible {
             return Err(api_error(
                 StatusCode::CONFLICT,
@@ -444,26 +441,35 @@ pub(super) fn structured_fork_agent_name(
         return Err(FORK_AGENT_MISMATCH);
     }
     if !parents.iter().all(|row| {
-        crate::session::fork::structured_fork_profile_compatible(
-            crate::session::fork::ForkSide {
-                profile: &row.source_profile,
-                tool: &row.tool,
-                agent_name: row.agent_name.as_deref(),
-            },
-            crate::session::fork::ForkSide {
-                profile,
-                tool,
-                agent_name: agent_name.as_deref(),
-            },
-        )
+        row.is_sandboxed()
+            || crate::session::fork::structured_fork_profile_compatible(
+                crate::session::fork::ForkSide {
+                    profile: &row.source_profile,
+                    tool: &row.tool,
+                    agent_name: row.agent_name.as_deref(),
+                },
+                crate::session::fork::ForkSide {
+                    profile,
+                    tool,
+                    agent_name: agent_name.as_deref(),
+                },
+            )
     }) {
         return Err(FORK_PROFILE_MISMATCH);
     }
     Ok(agent_name)
 }
 
+fn fork_check_failed() -> axum::response::Response {
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+        "The two profiles could not be compared, so the fork was not created. Try again.",
+    )
+}
+
 const FORK_AGENT_MISMATCH: &str = "A structured fork must run the agent of the session it forks";
-const FORK_PROFILE_MISMATCH: &str = "A structured fork can move to another profile only when both profiles run the same agent and Claude folder. Create it in the profile of the session it forks.";
+const FORK_PROFILE_MISMATCH: &str = "A structured fork can move to another profile only when both profiles run the agent without a custom command and with the same Claude folder. Create it in the profile of the session it forks.";
 
 /// The view a create that names none opens in: the Agent's configured default view when
 /// that Agent can run Structured view at all, else terminal. Reads the config the Daemon
@@ -2153,13 +2159,7 @@ pub(crate) async fn create_session_with(
                 Ok(Err(message)) => {
                     return api_error(StatusCode::BAD_REQUEST, "fork_unsupported", message);
                 }
-                Err(_) => {
-                    return api_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal_error",
-                        "The fork source could not be checked",
-                    );
-                }
+                Err(_) => return fork_check_failed(),
             }
         }
     }

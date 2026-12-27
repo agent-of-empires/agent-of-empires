@@ -22,6 +22,7 @@ mod pi;
 mod prime;
 pub mod store;
 
+pub(crate) use claude::claude_home_under;
 pub use claude::encode_claude_project_path;
 pub use claude::{
     claude_home_for_host_environment, claude_host_transcript_confirmed_absent,

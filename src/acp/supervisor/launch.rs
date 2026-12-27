@@ -2216,48 +2216,31 @@ pub(super) fn apply_declared_config_dir(
     matches!(variable, "CLAUDE_CONFIG_DIR" | "CODEX_HOME").then_some(dir)
 }
 
+/// The Claude folder a host launch reads for an `agent` that a registry row serves.
 pub(crate) fn host_claude_config_dir(
     registry: &crate::acp::AgentRegistry,
     cfg: &crate::session::Config,
     tool: &str,
     agent: &str,
 ) -> Option<PathBuf> {
-    use crate::session::capture::store::{declared_store, resolve, StoreInputs};
     use crate::session::environment::{
         resolve_host_environment_pairs, resolve_host_environment_value,
     };
-    let substitution = wrapper_substitution_for(
-        registry,
-        tool,
-        agent,
-        registry.launched_row(agent, &cfg.session).is_some(),
-        &cfg.session.agent_detect_as,
-    );
+    let substitution =
+        wrapper_substitution_for(registry, tool, agent, true, &cfg.session.agent_detect_as);
     let (target, native) = launch_keys(agent, &substitution);
     let mut environment = resolve_host_environment_pairs(&cfg.environment);
     let declared = apply_declared_config_dir(&mut environment, cfg, tool, target, native);
-    let store = declared_store("claude")?;
-    let ambient =
-        crate::hooks::resolve_config_dir_override(&store.config_dir_env, &cfg.environment)
-            .map(PathBuf::from);
     let home = resolve_host_environment_value(&cfg.environment, "HOME")
         .map(PathBuf::from)
         .or_else(dirs::home_dir);
-    let inputs = StoreInputs {
-        recorded: None,
-        declared: declared.as_deref(),
-        ambient: ambient.as_deref(),
-        home: home.as_deref(),
-        container: false,
-    };
-    let canonical = |path: &std::path::Path| {
-        crate::session::capture::canonicalize_allowing_missing_leaf(path)
-            .filter(|_| path.is_absolute())
-            .ok_or_else(|| anyhow::anyhow!("unresolvable Claude folder"))
-    };
-    resolve(store, &inputs, canonical)
-        .ok()
-        .map(|route| route.dir)
+    let dir = crate::session::capture::claude_home_under(
+        home.as_deref(),
+        declared.as_deref(),
+        &cfg.environment,
+    )
+    .ok()?;
+    Some(crate::session::capture::canonicalize_allowing_missing_leaf(&dir).unwrap_or(dir))
 }
 
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the

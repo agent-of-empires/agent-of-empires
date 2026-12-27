@@ -5049,6 +5049,19 @@ fn a_structured_fork_runs_the_parents_agent() {
         create::structured_fork_agent_name(&rows, "builtin", "home", "claude", None),
         Ok(None)
     );
+    // The child's own tool can bring another Claude folder.
+    let wrapper = "session.agent_detect_as.claude-acct = \"claude\"\n\
+                   session.agent_config_dir.claude-acct = \"/acct\"";
+    crate::session::config::profile_config::save_profile_config(
+        "home",
+        &toml::from_str(wrapper).unwrap(),
+    )
+    .unwrap();
+    let agent = Some("claude");
+    assert!(
+        create::structured_fork_agent_name(&rows, "builtin", "home", "claude-acct", agent)
+            .is_err_and(|message| message.contains("profile"))
+    );
 }
 
 /// Both fork routes hold a custom parent to its own agent and profile: two
@@ -5140,13 +5153,19 @@ async fn create_refuses_a_structured_fork_across_a_sandbox() {
     crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     let (_runtime, _) = crate::session::test_support::failing_container_runtime(home.path());
+    crate::session::config::profile_config::save_profile_config(
+        "work",
+        &toml::from_str("session.agent_config_dir.claude = \"/work\"").unwrap(),
+    )
+    .unwrap();
     let project = tempfile::tempdir().unwrap();
     let [boxed, host, shared] =
         ["1", "2", "3"].map(|n| format!("{n}1111111-1111-4111-8111-111111111111"));
     let row = |id: &str, acp: &str, sandboxed: bool| {
         let mut inst = make_test_instance();
         inst.id = id.into();
-        inst.source_profile = "test".into();
+        // Another Claude folder: the sandbox reason still comes first.
+        inst.source_profile = if id == "boxed" { "work" } else { "test" }.into();
         inst.tool = "claude".into();
         inst.view = crate::session::View::Structured;
         inst.acp_session_id = Some(acp.into());

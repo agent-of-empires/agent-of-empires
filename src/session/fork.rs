@@ -712,63 +712,82 @@ mod tests {
         assert!(registry.resolved("claude").unwrap().proxy.is_some());
     }
 
+    type ForkCase<'a> = (&'a str, &'a str, &'a str, ForkSide<'a>, bool);
+
+    fn assert_forks_from_profile_a(cases: &[ForkCase<'_>]) {
+        for (case, a, b, child, allowed) in cases {
+            for (name, config) in [("a", a), ("b", b)] {
+                let config = toml::from_str(config).unwrap();
+                crate::session::config::profile_config::save_profile_config(name, &config).unwrap();
+            }
+            let parent = side("a", "claude", None);
+            let verdict = structured_fork_profile_compatible(parent, *child);
+            assert_eq!(verdict, *allowed, "{case}");
+        }
+    }
+
+    fn side<'a>(profile: &'a str, tool: &'a str, agent_name: Option<&'a str>) -> ForkSide<'a> {
+        ForkSide {
+            profile,
+            tool,
+            agent_name,
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn a_structured_fork_crosses_profiles_only_on_the_same_adapter_and_claude_folder() {
-        use crate::session::config::profile_config::save_profile_config;
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
+    fn a_structured_fork_crosses_profiles_only_on_the_same_claude_folder() {
         let home = crate::session::test_support::isolate_app_dir();
-        let dir = |dir: &str| format!("[session.agent_config_dir]\nclaude = \"{dir}\"");
-        let env = |dir: &str| format!("environment = [\"CLAUDE_CONFIG_DIR={dir}\"]");
-        let (no, x, y, tilde) = (String::new(), dir("/x"), dir("/y"), dir("~/.claude"));
-        let env_x = env("/x");
-        let env_home = env(&format!("{}/.claude", home.path().display()));
-        let acp = "[session.agent_acp_cmd]\nclaude = \"/x/acp.sh\"".to_string();
-        let wrap = "session.agent_detect_as.claude-acct = \"claude\"\n\
-                    session.agent_config_dir.claude-acct = \"/acct\""
-            .to_string();
-        let own = ("b", "claude", None);
-        let acct = ("b", "claude-acct", Some("claude"));
-        let same = ("a", "claude", None);
-        let cases = [
-            ("no config", &no, &no, own, "", true),
-            ("same folder", &x, &x, own, "", true),
-            ("other folder", &x, &y, own, "", false),
-            ("environment folder", &env_x, &no, own, "", false),
-            ("declared default", &tilde, &no, own, "", true),
-            ("daemon folder", &env_home, &no, own, "daemon", false),
-            ("wrapper folder", &no, &wrap, acct, "", false),
-            ("takeover", &no, &no, own, "takeover", true),
-            ("takeover acp cmd", &no, &acp, own, "takeover", false),
-            ("same profile", &acp, &no, same, "takeover", true),
-        ];
-        let mut failed = Vec::new();
-        for (case, a, b, (profile, tool, agent_name), setup, want) in cases {
-            let builtin = crate::acp::AgentRegistry::with_defaults();
-            if setup == "takeover" && builtin.builtin_row("claude").is_some() {
-                take_over_claude();
-            }
-            for (name, config) in [("a", a), ("b", b)] {
-                save_profile_config(name, &toml::from_str(config).unwrap()).unwrap();
-            }
-            let _daemon = (setup == "daemon").then(|| {
-                crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")])
-            });
-            let parent = ForkSide {
-                profile: "a",
-                tool: "claude",
-                agent_name: None,
-            };
-            let child = ForkSide {
-                profile,
-                tool,
-                agent_name,
-            };
-            if structured_fork_profile_compatible(parent, child) != want {
-                failed.push(case);
-            }
-        }
-        assert!(failed.is_empty(), "wrong verdict for: {failed:?}");
+        std::os::unix::fs::symlink(home.path(), home.path().join("link")).unwrap();
+        let home = home.path().display();
+        let dir = |dir: &str| format!("session.agent_config_dir.claude = \"{dir}\"");
+        let env = |entry: &str| format!("environment = [\"{entry}\"]");
+        let (x, y, tilde) = (dir("/x"), dir("/y"), dir("~/.claude"));
+        let linked = env(&format!("CLAUDE_CONFIG_DIR={home}/link/.claude"));
+        let wrapper = "session.agent_detect_as.claude-acct = \"claude\"\n\
+                       session.agent_config_dir.claude-acct = \"/acct\"";
+        let b = side("b", "claude", None);
+        let acct = side("b", "claude-acct", Some("claude"));
+        assert_forks_from_profile_a(&[
+            ("same folder", &x, &x, b, true),
+            ("other folder", &x, &y, b, false),
+            (
+                "environment folder",
+                &env("CLAUDE_CONFIG_DIR=/x"),
+                "",
+                b,
+                false,
+            ),
+            ("environment home", &env("HOME=/other"), "", b, false),
+            ("declared default", &tilde, "", b, true),
+            ("symlinked default", &linked, "", b, true),
+            ("wrapper folder", "", wrapper, acct, false),
+        ]);
+        let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);
+        let default = env(&format!("CLAUDE_CONFIG_DIR={home}/.claude"));
+        assert_forks_from_profile_a(&[
+            ("daemon folder", &default, "", b, false),
+            ("daemon folder declared", &x, "", b, true),
+        ]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_taken_over_claude_forks_across_profiles_only_on_the_same_adapter() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        take_over_claude();
+        let command = "session.agent_acp_cmd.claude = \"/x/acp.sh\"";
+        let codex = "session.agent_detect_as.claude = \"codex\"";
+        let b = side("b", "claude", None);
+        assert_forks_from_profile_a(&[
+            ("no override", "", "", b, true),
+            ("command in one", "", command, b, false),
+            ("command in both", command, command, b, false),
+            ("another adapter", "", codex, b, false),
+            ("same profile", command, "", side("a", "claude", None), true),
+        ]);
     }
 
     const CLAUDE_TAKEOVER: &str = r#"
