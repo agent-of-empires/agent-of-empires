@@ -139,13 +139,21 @@ impl LeaseTable {
         open
     }
 
-    /// Records that an explicit lease was first acquired for a wakeup. Past the
-    /// bound it counts as work.
+    /// Records that an explicit lease was first acquired for a wakeup. At the
+    /// bound, the mark of a lease no longer held makes room.
     pub fn mark_wakeup_only(&self, id: &str) {
+        let held = self.held.lock().expect("lease table mutex poisoned");
         let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
-        if wakeup_only.len() < MAX_LEASES {
-            wakeup_only.insert(id.to_string());
+        if wakeup_only.len() >= MAX_LEASES && !wakeup_only.contains(id) {
+            let stale = wakeup_only
+                .iter()
+                .find(|mark| !held.contains_key(&(LeaseNamespace::Explicit, (*mark).clone())))
+                .cloned();
+            if let Some(stale) = stale {
+                wakeup_only.remove(&stale);
+            }
         }
+        wakeup_only.insert(id.to_string());
     }
 
     fn live_besides_wakeups(&self, now_ms: i64, counts: impl Fn(LeaseKind) -> bool) -> bool {
@@ -283,6 +291,21 @@ mod tests {
             assert_eq!(t.working_besides_wakeups(at), holds, "{name}");
             assert!(t.working(at), "{name}: watchdogs stay held");
         }
+    }
+
+    #[test]
+    fn a_full_set_of_marks_makes_room_for_a_new_wakeup_lease() {
+        let t = LeaseTable::default();
+        let acquire = |id: &str, now| {
+            let lease = op(id, LeaseKind::Task, LeaseVerb::Acquire, Some(100));
+            apply(&t, &lease, now).unwrap();
+            t.mark_wakeup_only(id);
+        };
+        for n in 0..MAX_LEASES {
+            acquire(&n.to_string(), 0);
+        }
+        acquire("new", 200);
+        assert!(!t.holds_reset(200));
     }
 
     #[test]
