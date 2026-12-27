@@ -44,6 +44,31 @@ pub(super) fn inherit_file_at_fd(
     }
 }
 
+/// A pipe for a child's output. Only the read end is non-blocking: the child gets the other one.
+pub(super) fn output_pipe() -> std::io::Result<(std::io::PipeReader, std::io::PipeWriter)> {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    let (reader, writer) = std::io::pipe()?;
+    fcntl(&reader, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+    Ok((reader, writer))
+}
+
+/// Waits until one of `readers` has output, or for `timeout`.
+pub(super) fn wait_readable(readers: [&std::io::PipeReader; 2], timeout: std::time::Duration) {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use std::os::fd::AsFd as _;
+    let mut fds = readers.map(|reader| PollFd::new(reader.as_fd(), PollFlags::POLLIN));
+    // Rounded up, so a wait under a millisecond doesn't spin.
+    let millis = timeout.as_millis().saturating_add(1);
+    if poll(
+        &mut fds,
+        PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX),
+    )
+    .is_err()
+    {
+        std::thread::sleep(timeout);
+    }
+}
+
 pub(super) fn close_descriptors_on_exec(command: &mut Command) {
     use std::os::unix::process::CommandExt as _;
 

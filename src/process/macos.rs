@@ -5,27 +5,11 @@ use std::collections::HashMap;
 use std::process::Command;
 
 pub(super) use super::unix::{
-    close_frozen_payload, configure_process_group, exec_command, kill_process_group,
-    restore_environment_value, terminate_process_group, try_wait_status_hook,
+    close_frozen_payload, configure_process_group, exec_command, kill_process_group, output_pipe,
+    restore_environment_value, terminate_process_group, try_wait_status_hook, wait_readable,
 };
 
 use super::unix::mark_close_on_exec;
-
-/// Gives the disk blocks of `start..end` back; the range then reads as zeros.
-pub(super) fn free_range(file: &std::fs::File, start: u64, end: u64) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let hole = nix::libc::fpunchhole_t {
-        fp_flags: 0,
-        reserved: 0,
-        fp_offset: start as _,
-        fp_length: (end - start) as _,
-    };
-    // SAFETY: the descriptor is open and `hole` outlives the call.
-    if unsafe { nix::libc::fcntl(file.as_raw_fd(), nix::libc::F_PUNCHHOLE, &hole) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
 
 pub(super) fn supervisor_signals() -> super::SupervisorSignals {
     super::SupervisorSignals {
