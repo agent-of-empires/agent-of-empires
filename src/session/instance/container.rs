@@ -3590,6 +3590,8 @@ sandbox = "always"
             ("ready provider", ("claude", "2", "true"), true),
             // A link where the trust file is staged never reaches the replacement.
             ("ready trust", ("codex", "2", "false"), true),
+            // The broken project config hides which declaration the tool runs.
+            ("ready broken trust", ("codex", "2", "false"), false),
         ] {
             for stale in ["calls", "removed", "no-image", "during"] {
                 let _ = std::fs::remove_file(path(stale));
@@ -3606,8 +3608,6 @@ sandbox = "always"
                 _ => String::new(),
             };
             for (file, value) in [
-            // The broken project config hides which declaration the tool runs.
-            ("ready broken trust", ("codex", "2", "false"), false),
                 ("mounts", mounts.as_str()),
                 ("tool", tool),
                 ("generation", generation),
@@ -3698,6 +3698,12 @@ sandbox = "always"
             let staged = crate::hooks::declared_sandbox_dir(&instance.id)
                 .unwrap()
                 .join("home/.trusted.json");
+            let project_config = path("project/.agent-of-empires/config.toml");
+            let _ = std::fs::remove_file(&project_config);
+            if case.contains("broken") {
+                std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+                std::fs::write(&project_config, "[session").unwrap();
+            }
             if case.ends_with("trust") {
                 crate::session::test_support::install_agent_plugin("acme.trusted", TRUSTED_PLUGIN);
                 instance.tool = "trusted".into();
@@ -3716,15 +3722,15 @@ sandbox = "always"
                     std::os::unix::fs::symlink("login.json", &copy).unwrap();
                 }
                 std::fs::write(&copy, &login).unwrap();
+                if case.contains("migrate") {
+                    std::fs::write(copy.with_file_name("moved"), "").unwrap();
+                }
                 if case.ends_with("blanked") {
                     let shared = path(".claude/sandbox-v2/.credentials.json");
                     std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
                     std::fs::write(&shared, usable_credential()).unwrap();
                     let blank = format!("echo '{{}}' > '{}'", shared.display());
                     std::fs::write(path("during"), blank).unwrap();
-                if case.contains("migrate") {
-                    std::fs::write(copy.with_file_name("moved"), "").unwrap();
-                }
                 }
             } else if case.ends_with("exposed") {
                 std::fs::create_dir_all(&legacy).unwrap();
@@ -3735,12 +3741,6 @@ sandbox = "always"
             } else if case.ends_with("orphan") {
                 instance.tool = "codex".into();
                 let orphans = path(".codex/sandbox");
-            let project_config = path("project/.agent-of-empires/config.toml");
-            let _ = std::fs::remove_file(&project_config);
-            if case.contains("broken") {
-                std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
-                std::fs::write(&project_config, "[session").unwrap();
-            }
                 std::fs::create_dir_all(&orphans).unwrap();
                 let orphan = orphans.join("00000000000000aa");
                 std::os::unix::fs::symlink(path("project"), orphan).unwrap();
