@@ -1103,7 +1103,13 @@ function AppContent({
   // drives the shared SnoozeModal. Null when no snooze is in flight.
   const [snoozeTargetId, setSnoozeTargetId] = useState<string | null>(null);
   const [showAbout, setShowAbout] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768);
+  const [sidebarOpen, setSidebarOpen] = useState(isMdUp);
+  // Turned upright, a phone starts with its drawer closed; turned back, the sidebar is as it was left when wide.
+  const [sidebarLayout, setSidebarLayout] = useState<{ isMdUp: boolean; wideOpen?: boolean }>({ isMdUp });
+  if (sidebarLayout.isMdUp !== isMdUp) {
+    setSidebarLayout({ isMdUp, wideOpen: isMdUp ? sidebarLayout.wideOpen : sidebarOpen });
+    setSidebarOpen(isMdUp ? (sidebarLayout.wideOpen ?? sidebarOpen) : false);
+  }
   const keyboardProxyRef = useRef<HTMLTextAreaElement>(null);
   const [keyboardProxy, setKeyboardProxy] = useState<HTMLTextAreaElement | null>(null);
   const setKeyboardProxyRef = useCallback((element: HTMLTextAreaElement | null) => {
