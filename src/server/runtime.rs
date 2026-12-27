@@ -726,6 +726,16 @@ fn entity_tags(value: &str) -> impl Iterator<Item = &str> {
         .map(str::trim)
 }
 
+impl NativeRuntime {
+    pub(super) fn committed_outcome_response(&self, body: impl IntoResponse) -> Response {
+        (
+            [(crate::daemon::RUNTIME_EPOCH_HEADER, self.epoch.as_str())],
+            body,
+        )
+            .into_response()
+    }
+}
+
 pub(crate) fn mutation_response(cursor: &RuntimeCursor, body: impl IntoResponse) -> Response {
     let revision = cursor.revision.to_string();
     (

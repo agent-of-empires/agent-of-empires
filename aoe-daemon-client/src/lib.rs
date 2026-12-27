@@ -1361,10 +1361,10 @@ impl DaemonClient {
         &self,
         body: &ApplyMaintenancePlanBody,
         epoch: &str,
-    ) -> Result<MutationReceipt<SessionImportOutcome>, DaemonClientError> {
+    ) -> Result<SessionImportOutcome, DaemonClientError> {
         let url = format!("{}/import/apply", self.sessions_url);
         let request = self.http.post(url).json(body).timeout(EMPTY_TRASH_TIMEOUT);
-        self.request_mutation_with_outcome(request, epoch).await
+        self.request_committed_outcome(request, epoch).await
     }
 
     pub async fn launch_session_import(
@@ -1391,10 +1391,10 @@ impl DaemonClient {
         &self,
         body: &ApplyMaintenancePlanBody,
         epoch: &str,
-    ) -> Result<MutationReceipt<WorktreeCleanupOutcome>, DaemonClientError> {
+    ) -> Result<WorktreeCleanupOutcome, DaemonClientError> {
         let url = format!("{}/worktree-cleanup/apply", self.sessions_url);
         let request = self.http.post(url).json(body).timeout(EMPTY_TRASH_TIMEOUT);
-        self.request_mutation_with_outcome(request, epoch).await
+        self.request_committed_outcome(request, epoch).await
     }
 
     pub async fn plan_orphan_sessions(
@@ -1491,6 +1491,18 @@ impl DaemonClient {
         let cursor = mutation_cursor(response.headers(), epoch)?;
         discard_bounded_body(&mut response).await?;
         Ok(cursor)
+    }
+
+    async fn request_committed_outcome<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        epoch: &str,
+    ) -> Result<T, DaemonClientError> {
+        let response = self
+            .request_response(request.header(RUNTIME_EPOCH_HEADER, epoch))
+            .await?;
+        validate_receipt_epoch(response.headers(), epoch)?;
+        decode_json(response).await
     }
 
     async fn request_mutation_with_outcome<T: serde::de::DeserializeOwned>(
@@ -1793,13 +1805,21 @@ impl DaemonClient {
     }
 }
 
+fn validate_receipt_epoch(
+    headers: &reqwest::header::HeaderMap,
+    expected_epoch: &str,
+) -> Result<(), DaemonClientError> {
+    error::single_header(headers, RUNTIME_EPOCH_HEADER)
+        .filter(|value| !expected_epoch.is_empty() && value.as_bytes() == expected_epoch.as_bytes())
+        .map(|_| ())
+        .ok_or(DaemonClientError::InvalidMutationReceipt)
+}
+
 fn mutation_cursor(
     headers: &reqwest::header::HeaderMap,
     expected_epoch: &str,
 ) -> Result<RuntimeCursor, DaemonClientError> {
-    error::single_header(headers, RUNTIME_EPOCH_HEADER)
-        .filter(|value| !expected_epoch.is_empty() && value.as_bytes() == expected_epoch.as_bytes())
-        .ok_or(DaemonClientError::InvalidMutationReceipt)?;
+    validate_receipt_epoch(headers, expected_epoch)?;
     let revision = error::single_header(headers, RUNTIME_REVISION_HEADER)
         .and_then(|value| value.to_str().ok())
         .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))

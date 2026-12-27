@@ -195,7 +195,7 @@ pub async fn apply_worktree_cleanup(
     })
     .await;
     match result {
-        Ok(Ok(outcome)) => maintenance::receipt(&state, outcome).await,
+        Ok(Ok(outcome)) => maintenance::committed_receipt(&state, outcome, |_| {}).await,
         Ok(Err(error)) => maintenance::apply_failed(error),
         Err(error) => maintenance::apply_failed(error.into()),
     }

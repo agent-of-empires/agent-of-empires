@@ -205,6 +205,16 @@ fn maintenance_refusals_explain_the_operation_without_a_remote_body() {
 }
 
 #[test]
+fn committed_outcome_accepts_missing_revision_but_rejects_stale_epoch() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));
+    assert!(validate_receipt_epoch(&headers, "current").is_ok());
+    assert!(validate_receipt_epoch(&headers, "previous").is_err());
+    headers.append(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));
+    assert!(validate_receipt_epoch(&headers, "current").is_err());
+}
+
+#[test]
 fn mutation_receipt_requires_an_unambiguous_current_cursor() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));

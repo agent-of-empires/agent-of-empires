@@ -170,7 +170,11 @@ pub async fn apply_session_import(
     if let Some(selection) = &mut outcome.launch_selection {
         selection.epoch = selection_epoch(&headers).unwrap_or_default().into();
     }
-    maintenance::receipt(&state, outcome).await
+    maintenance::committed_receipt(&state, outcome, |outcome| {
+        outcome.reconciliation_required = true;
+        outcome.launch_selection = None;
+    })
+    .await
 }
 
 fn selection_epoch(headers: &HeaderMap) -> Option<&str> {

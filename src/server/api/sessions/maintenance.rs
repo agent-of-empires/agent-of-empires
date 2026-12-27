@@ -108,6 +108,23 @@ pub(super) async fn receipt(state: &Arc<AppState>, outcome: impl serde::Serializ
     }
 }
 
+pub(super) async fn committed_receipt<T: serde::Serialize>(
+    state: &Arc<AppState>,
+    mut outcome: T,
+    on_unpublished: impl FnOnce(&mut T),
+) -> Response {
+    match state.runtime.publish(state).await {
+        Ok(snapshot) => {
+            crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(outcome))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "committed maintenance outcome could not be published");
+            on_unpublished(&mut outcome);
+            state.runtime.committed_outcome_response(Json(outcome))
+        }
+    }
+}
+
 pub(super) fn apply_failed(error: anyhow::Error) -> Response {
     if error.is::<StalePlan>() {
         return stale_plan();

@@ -986,8 +986,7 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     let outcome = daemon
         .apply_session_import(&ApplyMaintenancePlanBody { plan_id }, &info.epoch)
         .await
-        .map_err(super::maintenance_apply_error)?
-        .outcome;
+        .map_err(super::maintenance_apply_error)?;
     for path in outcome.skipped_paths {
         eprintln!(
             "Skipping {}: its project path is missing or being purged",
@@ -999,7 +998,7 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
         use std::io::Write;
         println!("Imported Session IDs: {}", outcome.created_ids.join(", "));
         std::io::stdout().flush()?;
-        bail!("The Sessions were saved, but the Daemon could not adopt them. Restore Daemon health and inspect these IDs before retrying or starting them.");
+        bail!("The Sessions were saved, but the Daemon could not publish the updated state. Restore Daemon health and inspect these IDs before retrying or starting them.");
     }
     if args.structured {
         if args.launch {

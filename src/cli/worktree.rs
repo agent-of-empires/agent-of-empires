@@ -418,8 +418,8 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
     let outcome = daemon
         .apply_worktree_cleanup(&ApplyMaintenancePlanBody { plan_id }, &info.epoch)
         .await
-        .map_err(super::maintenance_apply_error)?
-        .outcome;
+        .map_err(super::maintenance_apply_error)
+        .context("If the outcome is unconfirmed, compare the preview's Session IDs and checkout paths with the same Daemon and its filesystem before confirming another cleanup")?;
     for id in outcome.busy_sessions {
         eprintln!("✗ Skipped session {}: it is busy", terminal_text(&id));
     }
