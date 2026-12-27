@@ -1410,8 +1410,8 @@ mod tests {
         .expect("adopted completion must settle under event backpressure");
     }
 
-    /// Only a daemon that attached with no turn in flight drops the windows captured
-    /// ahead of the completion. One whose adopted turn closed early keeps them.
+    /// Only a daemon that attached with no turn in flight drops, and only the windows
+    /// with no reset that no turn owns. One whose adopted turn closed early keeps all.
     #[tokio::test]
     async fn a_dropped_completion_drops_the_kept_windows() {
         for attached_in_flight in [false, true] {
@@ -1419,10 +1419,21 @@ mod tests {
             peer.in_flight.store(false, AtomicOrdering::Relaxed);
             peer.consumer().await;
             let captures = peer.state.rate_limit_rejections.clone();
-            captures.lock().unwrap().insert(String::new(), None);
+            captures.lock().unwrap().extend([
+                ("owned".to_string(), None),
+                ("dated".to_string(), Some(4_070_905_200)),
+                ("unowned".to_string(), None),
+            ]);
+            let unowned = peer.state.unowned_windows.clone();
+            unowned
+                .lock()
+                .unwrap()
+                .insert("unowned".into(), i64::MAX / 2);
             peer.completed(7, "end_turn").await;
             assert_eq!(peer.drain().await, usize::from(!attached_in_flight));
-            assert_eq!(captures.lock().unwrap().is_empty(), !attached_in_flight);
+            let kept = captures.lock().unwrap();
+            assert_eq!(kept.contains_key("unowned"), attached_in_flight);
+            assert!(kept.contains_key("owned") && kept.contains_key("dated"));
         }
     }
 

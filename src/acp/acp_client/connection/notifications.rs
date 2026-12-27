@@ -106,12 +106,9 @@ pub(super) struct Shared {
     lifecycle_tx: mpsc::Sender<LifecycleEnvelope>,
     pub(super) between_prompt: BetweenPromptTracker,
     pub(super) turns: Arc<TurnTracker>,
-    /// Reset epochs (unix seconds) per rejected quota window. Cleared at each
-    /// prompt and drained when a turn parks; a window that later reports a
-    /// non-rejected status is removed (#3028, #3152).
+    /// Rejected quota windows, each with its reset when one was reported (#3028, #3152).
     pub(super) rate_limit_rejections: Arc<CapturedWindows>,
-    /// Deadline per window that has no reset and no turn yet.
-    unowned_windows: std::sync::Mutex<HashMap<String, i64>>,
+    unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     /// The `_meta.aoe.turn_error` sent for the current prompt; cleared at each prompt.
     pub(super) turn_error: std::sync::Mutex<Option<TurnError>>,
@@ -199,7 +196,7 @@ impl Shared {
             between_prompt: BetweenPromptTracker::default(),
             turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
-            unowned_windows: Default::default(),
+            unowned_windows: state.unowned_windows.clone(),
             cancel_deadline: state.cancel_deadline.clone(),
             turn_error: Default::default(),
             #[cfg(test)]
@@ -1001,11 +998,12 @@ impl Shared {
         Some(info)
     }
 
-    /// The runner's kept frames belong to a turn that ended before this daemon
-    /// attached, so their windows must not park a later one.
+    /// A dropped completion's turn ended before this daemon attached, so a window
+    /// with no reset that no turn owns must not park a later one.
     pub(super) fn drop_kept_captures(&self) {
         if !self.prompt_in_flight.load(Ordering::Acquire) {
-            clear_captured_rejections(&self.rate_limit_rejections);
+            // Past every deadline.
+            self.claim_unowned_windows(i64::MAX);
         }
     }
 
