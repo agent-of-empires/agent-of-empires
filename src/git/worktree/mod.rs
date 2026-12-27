@@ -211,18 +211,28 @@ impl GitWorktree {
         Ok(pointer.and_then(|pointer| relocate::pointer_target(&pointer, workdir)))
     }
 
-    /// The canonical admin dir of a linked worktree, if they point at each other.
+    /// The canonical admin dir of a linked worktree, if they point at each other. Fails if one of
+    /// them can't be read.
     pub(crate) fn linked_admin(workdir: &Path) -> anyhow::Result<Option<PathBuf>> {
-        let admin = Self::admin_dir(workdir)?.and_then(|admin| admin.canonicalize().ok());
-        Ok(admin.filter(|admin| Self::admin_points_back_to(admin, workdir)))
+        let Some(admin) = Self::admin_dir(workdir)? else {
+            return Ok(None);
+        };
+        let Some(admin) = crate::session::AnchoredDir::find(&admin)? else {
+            return Ok(None);
+        };
+        Self::worktree_git_file(admin.path())?;
+        let linked = Self::admin_points_back_to(admin.path(), workdir);
+        Ok(linked.then(|| admin.path().to_path_buf()))
     }
 
     /// What a `.git` or `gitdir` file says, if there is one. Bounded and without waiting, because
     /// an agent can put anything there.
     fn read_pointer(dir: &Path, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let name = Path::new(name);
         match crate::session::AnchoredDir::find(dir)? {
-            Some(dir) => dir.read_regular(Path::new(name), 8192),
-            None => Ok(None),
+            // A repository's own `.git` folder is none, also when it can't be read.
+            Some(dir) if dir.regular_lookup(name)? == Some(true) => dir.read_regular(name, 8192),
+            _ => Ok(None),
         }
     }
 

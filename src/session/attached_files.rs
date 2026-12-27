@@ -77,10 +77,11 @@ impl AttachmentRoot {
         let folder = folder.canonicalize()?;
         each_file(&folder, session_id, |_, _| Ok(()))?;
         let linked = folder.ancestors().find_map(|dir| {
-            let admin = GitWorktree::linked_admin(dir).ok()??;
-            Some((dir, admin))
+            let admin = GitWorktree::linked_admin(dir).transpose()?;
+            let admin = admin.with_context(|| format!("reading Git's files of {}", dir.display()));
+            Some(admin.map(|admin| (dir, admin)))
         });
-        let (checkout, admin) = linked.unzip();
+        let (checkout, admin) = linked.transpose()?.unzip();
         let checkout = checkout.unwrap_or(&folder).to_path_buf();
         let path = folder.strip_prefix(&checkout)?.to_path_buf();
         Ok(Self {
@@ -105,26 +106,34 @@ impl AttachmentRoot {
     pub(crate) fn remove(&self, session_id: &str) -> Result<(), Failure> {
         let clean = |checkout: &Path| {
             let folder = checkout.join(&self.path);
-            each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
+            let removed = each_file(&folder, session_id, discard);
+            removed.map(drop).map_err(|error| (folder.join(DIR), error))
         };
-        if self.admin.is_none() {
+        let Some(admin) = &self.admin else {
             return clean(&self.checkout);
+        };
+        let recorded = marked_checkout(admin, session_id);
+        let named = match self.named_admin() {
+            Ok(Some(admin)) => marked_checkout(&admin, session_id),
+            none => none.map_err(|error| (self.checkout.clone(), error)),
+        };
+        let old_place = self.checkout.join(&self.path);
+        let files_there = || each_file(&old_place, session_id, |_, _| Ok(()));
+        match (recorded, named) {
+            (Ok(Some(checkout)), _) | (_, Ok(Some(checkout))) => clean(&checkout),
+            (Err(failure), _) => Err(failure),
+            // It can be somebody else's, so it counts only with a file of the Session there.
+            (_, Err(failure)) if matches!(files_there(), Ok(true)) => Err(failure),
+            // The worktree is gone. What is at its old place now can be a backup.
+            _ => Ok(()),
         }
-        let mut result = Ok(());
-        for admin in self.admins() {
-            match marked_checkout(&admin, session_id) {
-                Ok(Some(checkout)) => return clean(&checkout),
-                // The worktree is gone. What is at its old place now can be a backup.
-                Ok(None) => {}
-                Err(failure) => result = Err(failure),
-            }
-        }
-        result
     }
 
-    /// Takes the mark away, once every folder is clean: several can be in one worktree.
+    /// Takes the mark away, once nothing looks for the files any more: several folders can be in
+    /// one worktree.
     pub(crate) fn unmark(&self, session_id: &str) -> Result<(), Failure> {
-        for admin in self.admins() {
+        let named = self.named_admin().ok().flatten();
+        for admin in self.admin.iter().cloned().chain(named) {
             if let Ok(Some(dir)) = marked(&admin, session_id) {
                 let removed = dir.remove_file(&mark_name(session_id));
                 removed.map_err(|error| (admin, error))?;
@@ -133,15 +142,13 @@ impl AttachmentRoot {
         Ok(())
     }
 
-    /// The linked worktree's directory in the repository, as recorded and as the worktree names it
-    /// now. `git worktree repair` changes that after the repository was moved.
-    fn admins(&self) -> Vec<PathBuf> {
-        let Some(recorded) = self.admin.clone() else {
-            return Vec::new();
-        };
-        // What can't be read there can be somebody else's.
-        let named = GitWorktree::admin_dir(&self.checkout).ok().flatten();
-        std::iter::once(recorded).chain(named).collect()
+    /// The linked worktree's directory in the repository, as the worktree's old place names it now.
+    /// `git worktree repair` changes that after the repository was moved.
+    fn named_admin(&self) -> Result<Option<PathBuf>> {
+        match self.admin {
+            Some(_) => GitWorktree::admin_dir(&self.checkout),
+            None => Ok(None),
+        }
     }
 }
 
@@ -170,10 +177,11 @@ fn marked_checkout(admin: &Path, session_id: &str) -> Result<Option<PathBuf>, Fa
     let Some(checkout) = git_file.as_deref().and_then(Path::parent) else {
         return Ok(None);
     };
-    // Another repository's worktree can be there now.
-    let linked = GitWorktree::linked_admin(checkout);
-    let linked = linked.map_err(|error| (checkout.to_path_buf(), error))?;
-    Ok((linked.as_deref() == Some(dir.path())).then(|| checkout.to_path_buf()))
+    let named = GitWorktree::admin_dir(checkout);
+    let named = named.map_err(|error| (checkout.to_path_buf(), error))?;
+    // Another repository's worktree can be there now, also one that can't be read.
+    let named = named.and_then(|admin| admin.canonicalize().ok());
+    Ok((named.as_deref() == Some(dir.path())).then(|| checkout.to_path_buf()))
 }
 
 /// Saves each file in a numbered directory of its own: with an id in the path, Codex often opened
@@ -294,18 +302,19 @@ pub fn missing_note(files: &[AttachmentBlob]) -> String {
     )
 }
 
-/// Calls `each` with every file that the Session saved in `folder`.
+/// Calls `each` with every file that the Session saved in `folder`. Returns whether there is one.
 fn each_file(
     folder: &Path,
     session_id: &str,
     each: impl Fn(&AnchoredDir, &Path) -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut found = false;
     let Some(worktree) = AnchoredDir::find(folder)? else {
-        return Ok(());
+        return Ok(found);
     };
     let is_dir = |path: &Path| worktree.directory_modified(path).map(|time| time.is_some());
     if !is_dir(Path::new(DIR))? {
-        return Ok(());
+        return Ok(found);
     }
     for name in worktree.read_dir_complete(Path::new(DIR), usize::MAX)? {
         let dir = Path::new(DIR).join(name);
@@ -315,9 +324,10 @@ fn each_file(
         let marker = worktree.read_regular(&dir.join(MARKER), 1024)?;
         if let Some(name) = marker.and_then(|marker| marked_file(&marker, session_id)) {
             each(&worktree, &dir.join(name))?;
+            found = true;
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 /// Removes a saved file with its marker. The directories stay while anything else is in them.

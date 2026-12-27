@@ -1719,8 +1719,10 @@ fn perform_deletion_core(
 
     stage_cleanup_scratch(request, protection, &mut errors, &mut messages);
     // Late, because a refused purge can leave the Session in use.
-    if errors.is_empty() {
-        remove_attached_files(request, &mut errors);
+    for step in [AttachmentRoot::remove, AttachmentRoot::unmark] {
+        if errors.is_empty() {
+            each_attachment_root(request, step, &mut errors);
+        }
     }
     if container_gone && errors.is_empty() {
         stage_remove_agent_stores(request, config, &mut messages);
@@ -1739,26 +1741,26 @@ fn perform_deletion_core(
     }
 }
 
-/// The files sent with the Session's prompts, also in a checkout that stays, like the user's own.
-fn remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
-    for step in [AttachmentRoot::remove, AttachmentRoot::unmark] {
-        for root in &request.instance.attachment_roots {
-            let Err((path, error)) = step(root, &request.instance.id) else {
-                continue;
-            };
-            let path = path.display();
-            tracing::warn!(target: "session.delete",
-                session_id = %request.session_id,
-                %path,
-                "perform_deletion: attached files not deleted: {error:#}"
-            );
-            errors.push(format!(
-                "The attached files could not be deleted. Check the permissions of {path}."
-            ));
-        }
-        if !errors.is_empty() {
-            return;
-        }
+/// Runs `step` where files sent with the Session's prompts were saved, also in a checkout that
+/// stays, like the user's own.
+fn each_attachment_root(
+    request: &DeletionRequest,
+    step: fn(&AttachmentRoot, &str) -> Result<(), (PathBuf, anyhow::Error)>,
+    errors: &mut Vec<String>,
+) {
+    for root in &request.instance.attachment_roots {
+        let Err((path, error)) = step(root, &request.instance.id) else {
+            continue;
+        };
+        let path = path.display();
+        tracing::warn!(target: "session.delete",
+            session_id = %request.session_id,
+            %path,
+            "perform_deletion: attached files not deleted: {error:#}"
+        );
+        errors.push(format!(
+            "The attached files could not be deleted. Check the permissions of {path}."
+        ));
     }
 }
 
@@ -2393,7 +2395,7 @@ fn stage_remove_worktrees_and_branches(
                     ));
                 } else if ws_path.exists() {
                     if errors.is_empty() {
-                        remove_attached_files(request, errors);
+                        each_attachment_root(request, AttachmentRoot::remove, errors);
                     }
                     match std::fs::remove_dir(&ws_path) {
                         // Reached when files were attached here. prune_empty_parent_dirs, run after
@@ -4354,8 +4356,10 @@ mod tests {
             folders.each_ref().map(save)
         };
         let purge = |row: &Instance| {
-            let mut errors = Vec::new();
-            remove_attached_files(&test_request(row.clone()), &mut errors);
+            let (request, mut errors) = (test_request(row.clone()), Vec::new());
+            for step in [AttachmentRoot::remove, AttachmentRoot::unmark] {
+                each_attachment_root(&request, step, &mut errors);
+            }
             assert!(errors.is_empty(), "{errors:?}");
         };
         let files = attach(&mut owner);
