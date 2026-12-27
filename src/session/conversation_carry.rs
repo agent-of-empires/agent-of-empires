@@ -602,13 +602,17 @@ impl ConversationCarry {
         let bindings = [&instance.agent_session_binding, &instance.resume_binding];
         let known = bindings.into_iter().flatten().any(|b| b.is_known());
         // One shared root and only a reserved id: nothing to attest or copy, so nothing refuses.
-        if self.source_root == self.target_root && !known {
-            instance.unwritten_fork_parent(); // drops a spent parent
-            return Ok(self.move_reserved(instance));
-        }
-        let destination = instance.attested_carry_destination()?;
-        let fork_parent = instance.unwritten_fork_parent();
+        let shared_root = self.source_root == self.target_root && !known;
+        let destination = (!shared_root)
+            .then(|| instance.attested_carry_destination())
+            .transpose()?;
+        let fork_parent = instance.unwritten_fork_parent(); // drops a spent parent
         let unwritten_fork = fork_parent.is_some();
+        // Before the planned copy, which would leave a newer file in the recorded one's place.
+        let moved = self.move_reserved(instance);
+        let Some(destination) = destination else {
+            return Ok(moved);
+        };
         let mut bindings = [
             instance
                 .agent_session_binding
@@ -649,11 +653,12 @@ impl ConversationCarry {
                 self.run();
             }
         }
-        Ok(self.move_reserved(instance) || relocated)
+        Ok(moved || relocated)
     }
 
-    /// Points a reserved id that its recorded store would keep at the incoming account's. A
-    /// pending fork's child stays, so its launch still checks that store.
+    /// Points a reserved id that its recorded store would keep at the incoming account's, after
+    /// a best-effort copy from there. A pending fork's child stays, so its launch still checks
+    /// that store.
     fn move_reserved(&self, instance: &mut Instance) -> bool {
         let decides = instance
             .agent_session_binding
@@ -664,8 +669,13 @@ impl ConversationCarry {
                     && instance.recorded_store_decides(binding)
             });
         let binding = instance.agent_session_binding.as_mut();
-        match binding.and_then(|binding| binding.execution.as_mut()) {
-            Some(execution) if decides && execution.stores[0] != self.target_root => {
+        match binding.and_then(|b| Some((&b.session_id, b.execution.as_mut()?))) {
+            Some((sid, execution)) if decides && execution.stores[0] != self.target_root => {
+                let mut recorded = self.clone();
+                recorded.source_root.clone_from(&execution.stores[0]);
+                recorded.session_ids = vec![sid.clone()];
+                recorded.required = false;
+                recorded.run();
                 execution.stores = vec![self.target_root.clone()];
                 execution.exported_default_store = None;
                 true
