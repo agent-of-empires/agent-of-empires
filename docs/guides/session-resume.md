@@ -21,7 +21,8 @@ If more than one agent pane could belong to the session, AoE refuses to launch a
 | Hermes | Yes | Yes | `pre_llm_call` hook of the CLI or TUI foreground agent (host; subagents and background tasks are never adopted), isolated managed store (sandbox) |
 | Gemini CLI, Kimi CLI | No | Yes | Isolated managed store |
 | Prime Agent | No | Yes | Native daemon root observation and isolated managed store |
-| Vibe, Droid, Copilot CLI, Qwen Code, Kiro CLI, Antigravity | No | No | None verified |
+| Vibe | Yes | No | Pane-scoped `session_start` hook, which fires again after `/clear`, resume and fork |
+| Droid, Copilot CLI, Qwen Code, Kiro CLI, Antigravity | No | No | None verified |
 
 `Plugin` means the agent's own plugin supplies the identity: core captures nothing for OMP, so an absent, disabled, or unapproved integration leaves no automatic conversation id. `No` means automatic discovery is unsupported there, not that resume is: a user-provided exact id stays authoritative for any agent with a verified resume contract, and agents with no such contract reject automatic resume entirely. OpenCode host capture also needs `session.opencode_preassign_session_id = true`. AoE never scans a shared store or infers an identity from recency. [Importing](#importing-an-existing-conversation) is different: you pick the conversation, and its recency only drives a warning.
 
