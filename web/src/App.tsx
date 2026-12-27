@@ -2512,19 +2512,27 @@ function AppContent({
           }
           // The dialog takes Escape as its answer and still needs the wizard behind it.
           if (document.querySelector("[data-answers-escape]")) return;
-          // Only when the sheet is on top: Escape over Help, Settings or another dialog closes that first.
-          if (rightSheetOpen && !showHelp && !showSessionWizard && !showSettings && !showAbout) {
-            setDockCollapsed("right", true);
+          // Only the top dialog closes. The wizard has the highest layer; the others are drawn in the order rendered.
+          if (showSessionWizard) {
+            setShowSessionWizard(false);
             return;
           }
-          setShowSessionWizard(false);
+          if (showAbout) {
+            setShowAbout(false);
+            return;
+          }
+          // Tips closes itself.
+          if (tips.isOpen) return;
           if (showHelp) {
             setShowHelp(false);
             return;
           }
+          if (rightSheetOpen && !showSettings) {
+            setDockCollapsed("right", true);
+            return;
+          }
           // Settings dialogs handle Escape after this capture-phase shortcut.
           if (showSettings && shownModals().length === 0) handleCloseSettings();
-          setShowAbout(false);
           if (!isFileEditorOpen()) setSelectedFile(null);
         },
         onHelp: () => setShowHelp((h) => !h),
@@ -2546,6 +2554,7 @@ function AppContent({
         showHelp,
         showSessionWizard,
         showAbout,
+        tips.isOpen,
         setDockCollapsed,
         deletingSessions,
         stoppingSessionId,

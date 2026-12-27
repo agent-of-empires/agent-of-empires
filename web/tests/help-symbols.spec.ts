@@ -1,4 +1,4 @@
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, pressShortcut } from "./helpers/mockedTest";
 import {
   diffFileResponse,
   diffFilesResponse,
@@ -7,6 +7,7 @@ import {
   setupDiffSession,
 } from "./helpers/diffMocks";
 import { iPhone13 } from "./helpers/viewports";
+import { openWizard } from "./helpers/wizard";
 
 test("? opens Help with the symbols beside the keys, scrolls by keyboard and gives the focus back", async ({
   page,
@@ -57,6 +58,45 @@ test("Escape closes Help from ⋯ alone: the file behind it stays and ⋯ has th
   await expect(page.getByTestId("help-overlay")).toBeHidden();
   await expect(more).toBeFocused();
   await expect(code).toBeVisible();
+});
+
+test("Escape closes only the top dialog, whichever one Help is stacked with", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const fromPalette = async (name: string) => {
+    await pressShortcut(page, "ControlOrMeta+k");
+    await page.getByPlaceholder("Search actions, sessions, settings…").fill(name);
+    await page.getByRole("option", { name }).click();
+  };
+  const help = page.getByRole("dialog", { name: "Help" });
+  const about = page.getByRole("dialog", { name: "Agent of Empires" });
+  const tips = page.getByRole("dialog", { name: "Tip of the day" });
+  const wizard = page.getByTestId("session-wizard");
+  await page.goto("/");
+  await page.getByRole("button", { name: "More options" }).focus();
+  await page.keyboard.press("?");
+  await expect(help).toBeVisible();
+  await fromPalette("About");
+  await expect(about).toBeVisible();
+  await openWizard(page);
+
+  await page.keyboard.press("Escape");
+  await expect(wizard).toBeHidden();
+  await expect(about).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(about).toBeHidden();
+  await expect(help).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+
+  // Tips is drawn over a Help opened after it.
+  await page.getByRole("button", { name: "More options" }).click();
+  await page.getByRole("menuitem", { name: "Tips" }).click();
+  await expect(tips).toBeVisible();
+  await page.keyboard.press("?");
+  await expect(help).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(tips).toBeHidden();
+  await expect(help).toBeVisible();
 });
 
 test.describe("on a phone", () => {

@@ -3400,7 +3400,7 @@
         "web/src/lib/statusLegend.ts",
         "web/src/lib/sidebarMarks.ts"
       ],
-      "reason": "Help lists the sidebar's symbols beside the keys, first on a phone. It takes the focus, scrolls by keyboard and gives the focus back, to ⋯ when opened from there. Escape closes Help alone."
+      "reason": "Help lists the sidebar's symbols beside the keys, first on a phone. It takes the focus, scrolls by keyboard and gives the focus back, to ⋯ when opened from there. Escape closes only the top one of Help, About, Tips and the wizard."
     },
     {
       "id": "help.symbols-unit",
