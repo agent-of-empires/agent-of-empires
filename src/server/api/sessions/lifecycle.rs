@@ -4818,7 +4818,9 @@ async fn prepare_agent_session_inner(
         } else {
             state.acp_supervisor.shutdown_and_wait(&id, deadline).await
         };
+        let supervisor = state.acp_supervisor.clone();
         let released = tokio::task::spawn_blocking(move || {
+            supervisor.flush_events();
             (&native as &dyn crate::session::SessionStore).update(|rows, _| {
                 let row = rows
                     .iter_mut()
@@ -4847,6 +4849,10 @@ async fn prepare_agent_session_inner(
         if let Err(error) = stopped {
             tracing::warn!(target: "http.api.sessions", session = %id, %error, "structured restart did not prove teardown");
             return StatusCode::CONFLICT.into_response();
+        }
+        // What the worker logged until it stopped is its own tool's, so it lands before a swap.
+        if !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await {
+            return crate::server::api::acp::session_changes_unsaved_response();
         }
     }
     #[cfg(test)]

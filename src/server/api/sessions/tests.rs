@@ -15284,6 +15284,76 @@ async fn restart_with(
     (status, body)
 }
 
+/// A clear the outgoing tool logs while a restart onto another tool waits to stop its worker
+/// ends that tool's conversation, not the one the swap restores.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_clear_logged_before_a_tool_swap_never_ends_the_restored_conversation() {
+    use lifecycle::launch_hook_gate::{arm, Stage};
+    for target in [None, Some("target")] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = true)
+            .unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let mut row = Instance::new("swap back", project.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.tool = "codex".into();
+        row.acp_session_id = Some("restored".into());
+        row.swap_tool("claude");
+        row.acp_session_id = Some("cleared".into());
+        let id = row.id.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        crate::session::Storage::new_unwatched("target").unwrap();
+        let launcher = crate::server::test_support::succeeding_launcher();
+        let state =
+            crate::server::test_support::build_test_app_state_with_launcher(vec![row], launcher);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.test_insert_worker(&id).await;
+        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+
+        let (entered, release) = arm(&id, Stage::BeforeReservation);
+        let body = crate::daemon::RestartSessionBody {
+            tool: Some("codex".into()),
+            profile: target.map(Into::into),
+            ..Default::default()
+        };
+        let clear = async {
+            entered.await.unwrap();
+            let last = state.acp_supervisor.latest_seq(&id);
+            let cleared = crate::acp::Event::SessionCleared;
+            assert!(state.acp_supervisor.publish_if_seq(&id, &cleared, last));
+            release.send(()).unwrap();
+            state.acp_supervisor.latest_seq(&id)
+        };
+        let ((status, response), seq) = tokio::join!(restart_with(&state, &id, body), clear);
+        assert!(status.is_success(), "{target:?}: {status}: {response}");
+
+        let stored = || {
+            crate::server::test_support::load_instances_from_disk_for_test(
+                target.unwrap_or("default"),
+            )
+            .remove(0)
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while stored().acp_change_seq < Some(seq) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{target:?}: never recorded"
+            );
+            tokio::task::yield_now().await;
+        }
+        let row = stored();
+        assert_eq!(
+            row.acp_session_id.as_deref(),
+            Some("restored"),
+            "{target:?}"
+        );
+        assert!(!row.parks_acp_session("cleared"), "{target:?}");
+        listener.abort();
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn a_restart_moves_a_pooled_session_to_the_first_free_account_if_any() {
