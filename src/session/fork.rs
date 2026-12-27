@@ -245,7 +245,8 @@ pub struct ForkTarget<'a> {
 
 /// Whether a structured fork of `parent` may run as `child`: in the same profile, or where both
 /// launch the same adapter on the same Claude folder. The folder recorded with the parent's
-/// conversation outranks its profile's, which may have changed since.
+/// conversation outranks its profile's, which may have changed since. A child in the parent's
+/// workspace directory inherits the workspace, so it reads the same repository's config.
 pub fn structured_fork_profile_compatible(
     parent: &crate::session::Instance,
     child: ForkTarget<'_>,
@@ -282,13 +283,19 @@ pub fn structured_fork_profile_compatible(
         .recorded_acp_store()
         .map(crate::session::capture::store::identity)
         .or(parent_dir);
+    use crate::session::path_identity::canonicalize_or_raw;
+    let child_project = match &parent.workspace_info {
+        Some(workspace)
+            if canonicalize_or_raw(child.project_path)
+                == canonicalize_or_raw(&workspace.workspace_dir) =>
+        {
+            parent.repo_config_path()
+        }
+        _ => child.project_path,
+    };
     parent_dir.is_some()
-        && launch(
-            &child_profile,
-            child.project_path,
-            child.tool,
-            child.agent_name,
-        ) == Some((parent_row, parent_dir))
+        && launch(&child_profile, child_project, child.tool, child.agent_name)
+            == Some((parent_row, parent_dir))
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
@@ -835,6 +842,30 @@ mod tests {
             parent.project_path = project.into();
             let verdict = structured_fork_profile_compatible(&parent, side("b", "claude", None));
             assert_eq!(verdict, allowed, "parent in {project}");
+        }
+        parent.project_path = "/workspace".into();
+        let workspace = serde_json::json!({
+            "branch": "feature", "workspace_dir": "/workspace",
+            "created_at": crate::time::Timestamp::now(),
+            "repos": [{
+                "name": "repo", "branch": "feature", "source_path": repo.path(),
+                "worktree_path": repo.path(), "main_repo_path": repo.path(),
+                "managed_by_aoe": true,
+            }],
+        });
+        parent.workspace_info = serde_json::from_value(workspace).unwrap();
+        crate::session::config::profile_config::save_profile_config(
+            "b",
+            &toml::from_str(&acct("/x")).unwrap(),
+        )
+        .unwrap();
+        for (project, allowed) in [("/workspace", true), ("/project", false)] {
+            let child = ForkTarget {
+                project_path: std::path::Path::new(project),
+                ..side("b", "claude-acct", Some("claude"))
+            };
+            let verdict = structured_fork_profile_compatible(&parent, child);
+            assert_eq!(verdict, allowed, "child of a workspace in {project}");
         }
     }
 

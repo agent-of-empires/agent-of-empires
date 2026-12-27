@@ -5171,7 +5171,12 @@ async fn create_refuses_a_structured_fork_across_a_sandbox() {
         let mut inst = make_test_instance();
         inst.id = id.into();
         // Another Claude folder: the sandbox reason still comes first.
-        inst.source_profile = if id == "boxed" { "work" } else { "test" }.into();
+        inst.source_profile = if ["boxed", "host"].contains(&id) {
+            "work"
+        } else {
+            "test"
+        }
+        .into();
         inst.tool = "claude".into();
         inst.view = crate::session::View::Structured;
         inst.acp_session_id = Some(acp.into());
