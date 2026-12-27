@@ -874,7 +874,7 @@ pub(crate) async fn spawn_structured_session(
                 instance.prepare_reserved_launch_hooks(
                     store,
                     false,
-                    false,
+                    crate::session::OldContainer::Keep,
                     crate::session::LaunchReservation {
                         generation,
                         revival: None,
@@ -945,7 +945,7 @@ pub(crate) async fn spawn_structured_session(
                     crate::session::ResumeLaunchOptions {
                         resume_policy: crate::session::ResumeAttemptPolicy::HonorAutoResumeSetting,
                         restart: false,
-                        discard_sandbox_container: false,
+                        old_container: crate::session::OldContainer::Keep,
                         conversation_carry: None,
                     },
                     launch_reservation,
@@ -1559,7 +1559,7 @@ mod tests {
             let script = bin.join(binary);
             std::fs::write(
                 &script,
-                "#!/bin/sh\ncase \"$*\" in --version|info|'system status') exit 0;; \
+                "#!/bin/sh\ncase \"$*\" in --version|info|'system status'|ps\\ *) exit 0;; \
                  *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
                  exit 1\n",
             )

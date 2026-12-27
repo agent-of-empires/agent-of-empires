@@ -142,14 +142,21 @@ impl RuntimeExecutionSnapshot {
         if !discard {
             return Ok(false);
         }
-        match runtime
-            .base
-            .remove_with_command(id, false, &mut self.command(&[]))
-        {
+        let remove = |target: &str| match runtime.base.remove_with_command(
+            target,
+            false,
+            &mut self.command(&[]),
+        ) {
             Ok(()) => Ok(true),
             Err(DockerError::ContainerNotFound(_)) => Ok(false),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
+        };
+        let removed = remove(id)?;
+        // A replaced one still mounts the slot too.
+        for aside in super::aside::list(&runtime, &mut self.command(&[]), name)? {
+            remove(&aside)?;
         }
+        Ok(removed)
     }
 
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {

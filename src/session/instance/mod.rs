@@ -105,8 +105,8 @@ pub use last_error::TmuxAbsence;
 pub use polling::PollerStart;
 pub use ready::{EnsureReadyError, EnsureReadyOutcome, SessionGone};
 pub use resume::{
-    LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, PinnedLaunchExited,
-    ResumeAttemptPolicy, ResumeLaunchOptions,
+    LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, OldContainer,
+    PinnedLaunchExited, ResumeAttemptPolicy, ResumeLaunchOptions,
 };
 pub use resume::{LaunchIndeterminateCause, ManagedResumeCause};
 pub use sid_persist::{

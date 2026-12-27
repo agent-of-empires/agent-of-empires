@@ -1,3 +1,4 @@
+pub(crate) mod aside;
 pub mod container_interface;
 pub mod error;
 mod execution;
@@ -171,6 +172,10 @@ pub struct DockerContainer {
     pub name: String,
     pub image: String,
     runtime: ContainerRuntime,
+    /// Whether a replaced container is still kept, see [`aside`].
+    aside: bool,
+    /// The session id and the volumes to reclaim once no replaced container holds them.
+    pub(crate) stranded_volumes: Option<(String, Vec<String>)>,
 }
 
 impl DockerContainer {
@@ -179,6 +184,8 @@ impl DockerContainer {
             name: Self::generate_name(session_id),
             image: image.to_string(),
             runtime,
+            aside: false,
+            stranded_volumes: None,
         }
     }
 
@@ -391,7 +398,7 @@ impl DockerContainer {
     /// Already-absent containers permit reclamation; failed removals retain volumes.
     /// Call unconditionally: a failed presence probe must not skip teardown.
     pub fn teardown(&self, session_id: &str) -> Teardown {
-        let outcome = classify_removal(self.remove(true));
+        let outcome = self.remove_every_name(true);
         if !matches!(outcome, Teardown::Failed(_)) {
             self.remove_named_ignore_volumes(session_id);
         }
@@ -414,7 +421,7 @@ impl DockerContainer {
     /// be gated behind a separate existence probe, whose transient failure
     /// would skip removal and orphan a live container (#2596).
     pub fn discard(&self) -> Teardown {
-        classify_removal(self.remove(true))
+        self.remove_every_name(true)
     }
 
     /// Remove this container only if it is not running, preserving its named
@@ -433,7 +440,7 @@ impl DockerContainer {
     /// invoke-unconditionally invariant (#2596) still holds for every other
     /// removal path.
     pub fn discard_if_stopped(&self) -> Teardown {
-        classify_removal(self.remove(false))
+        self.remove_every_name(false)
     }
 
     /// Probe this container's running state, preserving the difference

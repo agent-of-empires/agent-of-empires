@@ -1579,6 +1579,16 @@ pub(crate) fn lifecycle_rejection(
     {
         return Some(crate::server::api::start_blocked_response(blocked));
     }
+    if let Some(required) = error.downcast_ref().or_else(|| {
+        match error.downcast_ref::<crate::acp::supervisor::SupervisorError>() {
+            Some(crate::acp::supervisor::SupervisorError::SandboxRequired(required)) => {
+                Some(required)
+            }
+            _ => None,
+        }
+    }) {
+        return Some(crate::server::api::sandbox_required_response(required));
+    }
     if let Some(login) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
         return Some(crate::server::api::sandbox_login_required_response(login));
     }
@@ -2109,6 +2119,7 @@ async fn begin_structured_resume(
             .find(|row| row.id == probe_id)
             .ok_or(crate::session::SessionGone)?;
         row.ensure_startable()?;
+        crate::session::config::enforce_sandbox(row.is_sandboxed())?;
         // Before the stop is consumed: the early check ran on an unlocked row.
         if let Some(body) = &probe_restart {
             resume_host_only_check(&row, body)?;
@@ -3477,6 +3488,7 @@ fn admit_restart(
     {
         return Err(LifecycleTargetError::Busy.into());
     }
+    crate::session::config::enforce_sandbox(row.is_sandboxed())?;
     row.try_acquire_lifecycle_reservation(
         LifecycleOperation::Launch,
         Instance::LIFECYCLE_RESERVATION_TTL,
@@ -5225,6 +5237,7 @@ async fn prepare_agent_session_inner(
                     }
                     revival = target;
                 }
+                crate::session::config::enforce_sandbox(row.is_sandboxed())?;
                 let generation = row.try_acquire_lifecycle_reservation(
                     LifecycleOperation::Launch,
                     Instance::LIFECYCLE_RESERVATION_TTL,
@@ -5273,23 +5286,34 @@ async fn prepare_agent_session_inner(
         // Everything from here to the pane runs after the row recorded the replaced arguments,
         // so a failure must put them back: nothing delivered that prompt and a retry of the
         // same restart still owes it.
-        let discard_sandbox_container = worker_restart.as_ref().is_some_and(|body| {
-            body.discard_sandbox_container
-                || body
+        use crate::session::OldContainer;
+        let old_container = match worker_restart.as_ref() {
+            Some(body) if body.discard_sandbox_container => OldContainer::Discard,
+            Some(body)
+                if body
                     .tool
                     .as_ref()
-                    .is_some_and(|tool| *tool != instance.tool)
-        });
-        if discard_sandbox_container && started.is_structured() {
-            if let Err(error) =
-                started.discard_reserved_restart_container(store, reservation_generation)
+                    .is_some_and(|tool| *tool != instance.tool) =>
             {
+                OldContainer::Replace {
+                    built_for: instance.container_agent_identity().ok(),
+                }
+            }
+            _ => OldContainer::Keep,
+        };
+        if old_container != OldContainer::Keep && started.is_structured() {
+            if let Err(error) = started.clear_reserved_restart_container(
+                store,
+                reservation_generation,
+                old_container.clone(),
+            ) {
                 restore_replaced_arguments(&mut started, reservation_generation, store);
                 return Err(error);
             }
         }
         #[cfg(test)]
-        if discard_sandbox_container && started.is_sandboxed() && !started.is_structured() {
+        if old_container != OldContainer::Keep && started.is_sandboxed() && !started.is_structured()
+        {
             tokio::runtime::Handle::current().block_on(launch_hook_gate::pause(
                 &started.id,
                 launch_hook_gate::Stage::BeforeSandboxRetirement,
@@ -5298,7 +5322,7 @@ async fn prepare_agent_session_inner(
         let reservation = match started.prepare_reserved_launch_hooks(
             store,
             worker_restart.is_none(),
-            discard_sandbox_container,
+            old_container.clone(),
             crate::session::LaunchReservation {
                 generation: reservation_generation,
                 revival,
@@ -5329,7 +5353,7 @@ async fn prepare_agent_session_inner(
             (
                 account_swap,
                 conversation_carry,
-                discard_sandbox_container,
+                old_container,
                 restart_admission,
             ),
         )))
@@ -5413,7 +5437,7 @@ async fn prepare_agent_session_inner(
                         ResumeAttemptPolicy::HonorAutoResumeSetting
                     },
                     restart: true,
-                    discard_sandbox_container: conversation_carry.2,
+                    old_container: conversation_carry.2,
                     conversation_carry: conversation_carry.1,
                 };
                 let mut prior_session_id = None;

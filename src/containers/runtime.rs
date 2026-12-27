@@ -21,6 +21,7 @@ pub enum RuntimeKind {
     Podman,
 }
 
+#[derive(Clone)]
 pub struct ContainerRuntime {
     pub(crate) base: RuntimeBase,
     pub kind: RuntimeKind,
@@ -1221,6 +1222,27 @@ impl ContainerRuntime {
             },
             result => result,
         }
+    }
+
+    pub(super) fn supports_rename(&self) -> bool {
+        self.base.rename_subcommand.is_some()
+    }
+
+    pub(super) fn rename(&self, from: &str, to: &str) -> Result<()> {
+        match self.base.rename(from, to) {
+            Err(error) if is_runtime_timeout(&error) => match self.does_container_exist(to) {
+                Ok(true) => Ok(()),
+                _ => Err(error),
+            },
+            result => result,
+        }
+    }
+
+    /// Whether the container was created but no process of it ever ran, as after a failed
+    /// start. Docker and Podman print Go's zero time for that.
+    pub(super) fn never_started(&self, name: &str) -> Result<bool> {
+        let started = self.inspect_format("container", "{{.State.StartedAt}}", name)?;
+        Ok(started.starts_with(b"0001-01-01"))
     }
 
     pub fn remove(&self, name: &str, force: bool) -> Result<()> {

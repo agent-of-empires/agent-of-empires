@@ -43,7 +43,8 @@ environment = ["ANTHROPIC_API_KEY"]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from`, which inherits the source session's sandbox, and the TUI's Structured view fork, which asks to run on the host instead). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning. |
+| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from`, which inherits the source session's sandbox, and the TUI's Structured view fork, which asks to run on the host instead). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning, unless `required` is on. |
+| `required` | `false` | Refuse to create or start a session outside a sandbox (see [Requiring a sandbox](#requiring-a-sandbox)). Global only, and the dashboard can't change it |
 | `default_image` | (unset) | Image to run. Unset runs the [`aoe-sandbox` image](#available-images) tagged with your AoE version |
 | `allow_image_pull` | `true` | Let the web dashboard and the TUI pull a newer sandbox image on the host through the Daemon, as the daemon user. Off, they show the pull command to run instead. Global only, and the dashboard can't turn it on; pulling is always blocked in read-only and CityHall mode |
 | `container_runtime` | `docker` | `docker`, `podman`, or `apple_container`. Global only; a profile or repo override is ignored |
@@ -65,7 +66,7 @@ environment = ["ANTHROPIC_API_KEY"]
 
 Docker and Podman honor every run-policy option. Apple Container honors `cap_add` / `cap_drop` and ignores `privileged` and `security_opt` with a warning; `extra_run_args` is passed through everywhere. Apple Container also ignores read-only mounts, including the `.git` overlays described in [Git config and hooks](#git-config-and-hooks), so an agent provider's credential files, such as the Vertex application default credentials, are mounted writable there.
 
-When the session's agent declares [model providers](../plugin-api.md#provider-routing-api-75), AoE compares the provider variables and files a container holds with what a new one would get, `extra_run_args` included, and replaces the container when they differ. The launch fails and the container stays when AoE cannot tell, and the error says what to change:
+When the session's agent declares [model providers](../plugin-api.md#provider-routing-api-75), AoE compares the provider variables and files a container holds with what a new one would get, `extra_run_args` included, and replaces the container when they differ (Apple Container: [refused](#when-aoe-replaces-a-container)). The launch fails and the container stays when AoE cannot tell, and the error says what to change:
 
 - an `--env-file` that is missing, is not a regular file, or has a line the runtime refuses: fix the file or remove the argument;
 - a Podman `--secret` or `--env-merge` that sets a provider variable: pass that variable with `-e` or `environment` instead;
@@ -79,17 +80,47 @@ When the session's agent declares [model providers](../plugin-api.md#provider-ro
 - on Podman, a volume the image declares over a provider's credential path inside another mount, because `image_volume_mode` in `containers.conf` decides whether a new container gets it: state the mode in `extra_run_args`: `--image-volume=ignore` leaves your mount visible, `--image-volume=bind` (or `anonymous`) puts an empty volume over it, and any other value is refused;
 - a provider variable or mount that the container's own image may have brought, when that image can no longer be read: recreate the container.
 
-AoE gets the new image and runs the `before_start` hooks before it removes the session's container, so when either fails the old container stays.
+### When AoE replaces a container
+
+A launch replaces the session's container when it was built for another agent, for other provider variables or files, or before a change to how AoE stores agent data. What the old container holds outside its mounts goes with it, so AoE removes it only once the new one runs:
+
+- **Docker and Podman:** AoE gets the new image, runs the `before_start` hooks, stops the old container and renames it, then creates the new one. The old one becomes `old-<name>`; `tool-<id>-<name>` after a tool switch when nothing on it says which tool it was built for, so only that tool gets it back; or `moved-<name>` when it must not run again. If the new container does not start, the launch fails and the old one is kept; the next start tries again. A renamed container you see in between is removed once a later start sees the new one running, or with the session. If the new one does not stay up, AoE keeps both and names them.
+- **Apple Container:** it cannot rename a container, so AoE keeps the old one and refuses the launch. Recreate the container to go on.
 
 To recreate a container, choose **More > Recreate container** in the session's context menu in the web dashboard. The TUI and the CLI have no such action: there, remove the container with the runtime's own command and start the session again. Either way, what was written outside its mounts is lost.
 
-A Podman container created before AoE recorded these sources is also kept when it holds a provider variable or mount that a new one would not get: recreate it once. On Docker and Apple Container AoE replaces it.
+A Podman container created before AoE recorded these sources is also kept when it holds a provider variable or mount that a new one would not get: recreate it once. On Docker AoE replaces it, and on Apple Container it refuses the launch.
 
 AoE recognizes an unchanged bind by digests of its source and of the file that source leads to, which it records at creation, because an engine can report another path than the one it was given, and a symbolic link can lead to another file since. Where AoE sees the files the runtime binds, a container whose bind went through such a link is replaced; when the link was bound over a parent of the credential path and no longer brings the file, the launch is refused. A container without that record keeps a bind when Docker Desktop or Rancher Desktop reports a path of its own making for it, as they do in a WSL distribution: recreate the container if you changed that source.
 
 If `containers.conf` also supplies a value or mount that you withdraw from AoE, or that an updated image drops, AoE replaces the container once and then refuses the next launch, because the new container holds it with no source AoE reads.
 
 AoE creates containers with `--init`, so PID 1 is a small init that cleans up orphaned processes and passes on the stop signal. An image whose `ENTRYPOINT` must itself be PID 1, such as s6-overlay or systemd, needs `extra_run_args = ["--init=false"]`. AoE also leaves `--init` out when `extra_run_args` sets `--pid` or `--systemd`. Podman takes its init program from the host, usually the `catatonit` package. If Podman finds no init program or shares the PID namespace through `containers.conf` or a pod, or if Apple Container is older than 0.10.0, AoE logs a warning and creates the container without an init.
+
+## Requiring a sandbox
+
+```toml
+[sandbox]
+required = true
+```
+
+With `required` on in the global `config.toml`, the Daemon refuses to create or start a session outside a sandbox, whether the request comes from the CLI, the TUI, the web dashboard, MCP or a plugin. No profile, project or repository can turn it off. A new session that names no choice is sandboxed, and without a working container runtime it fails instead of falling back to the host. Two requests still have to ask for one: `POST /api/sessions` needs `"sandbox": true`, and `aoe add --fork-from` follows its source session, so forking a host session is refused. The dashboard's Fork always asks for a host session, so it is refused. A plugin's `sessions.create` and a suggestion's Start are always sandboxed, including from a preset saved with the sandbox off.
+
+Only `required` itself is read for this, so a mistake elsewhere in `config.toml` does not block host sessions. A `config.toml` that cannot be parsed, or a `required` that is not `true` or `false`, refuses them, since it may hold the requirement.
+
+An existing host session can still be read and deleted, but not started or restarted, and edits that restart it are refused: attaching a project that moves it, or a rename or profile move of one in Structured view. Turning `required` on ends nothing by itself, but a host session that is already running may end the next time something stops it, and can't start again. Besides stopping it yourself, that includes:
+
+- an idle timeout: `acp.auto_stop_idle_secs` in Structured view, an hour by default, or [`session.auto_stop_idle_secs`](configuration.md) in Terminal view, off by default
+- a Terminal view restart that was already under way when the setting turned on
+- a Daemon restart after which the Daemon can't reconnect to its Structured view worker, for example because an AoE update changed how they connect
+
+AoE checks the setting before some stops, such as a Structured view restart you ask for, and refuses them instead, but that is best effort. To keep a host session's work, finish it before you turn `required` on.
+
+A message for a host session in Structured view is accepted only while its worker is running or can be reconnected. Otherwise prompts, queued messages and scheduled messages are refused and not kept. Messages saved earlier stay saved, and scheduled ones can still be cancelled.
+
+CityHall mode only creates host sessions, so it cannot create any while `required` is on.
+
+This covers sessions started through AoE. It does not restrict someone who can edit the config or run an agent directly, and host hooks and host terminals still run on the host.
 
 ## Volume mounts
 
@@ -280,7 +311,7 @@ When the shared file holds no credential, the next start or refresh seeds it fro
 
 Claude Code empties both tokens after failed authentication, making the shared file eligible for seeding again (in `host_seed` mode). Simultaneous refreshes can still conflict: the losing container may empty the shared file and lose the winner's new token.
 
-To seed from a new host login, stop every Claude sandbox, delete only `sandbox-v2/.credentials.json`, and start one. Older containers are recreated when stopped; a running one must be stopped before relaunch. `/logout` in any sandbox revokes all sandboxes' tokens but cannot remove the mounted file; log in again to replace the revoked credential.
+To seed from a new host login, stop every Claude sandbox, delete only `sandbox-v2/.credentials.json`, and start one. Older containers are replaced when stopped (on Apple Container, recreate them); a running one must be stopped before relaunch. `/logout` in any sandbox revokes all sandboxes' tokens but cannot remove the mounted file; log in again to replace the revoked credential.
 
 
 #### Separate sandbox login

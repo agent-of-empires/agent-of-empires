@@ -237,6 +237,12 @@ describe("Import session tab", () => {
     });
   });
 
+  it("explains instead of listing when a sandbox is required", async () => {
+    renderStep({ sandboxRequired: true }, { initialTab: "import", agents: [CLAUDE] });
+    expect(await screen.findByText(/Imported sessions run on the host/)).toBeTruthy();
+    expect(listImportableSessions).not.toHaveBeenCalled();
+  });
+
   it("lists from the selected profile and relists when it changes", async () => {
     const { rerender } = renderStep({ profile: "work" }, { initialTab: "import", agents: [CLAUDE] });
     await screen.findByText("Fix the spinner bug");

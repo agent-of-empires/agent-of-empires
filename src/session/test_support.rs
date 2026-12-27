@@ -241,6 +241,12 @@ pub fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     )
 }
 
+/// A container runtime that fails every call, `--version` included, as an uninstalled one does.
+#[cfg(unix)]
+pub fn unavailable_container_runtime(root: &Path) -> EnvGuard {
+    fake_container_runtime(root, "").0
+}
+
 /// As [`probing_container_runtime`], except inspecting a container or reading its logs is
 /// logged and answered as no such container; any other call is logged and fails.
 #[cfg(unix)]
@@ -256,8 +262,8 @@ pub fn missing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
 }
 
 /// As [`probing_container_runtime`], except every session container already exists, built for
-/// `agent_tool` and `running` or stopped, and the image is present; any other call is logged
-/// and fails.
+/// `agent_tool` and `running` or stopped, none was set aside, and the image is present; any
+/// other call is logged and fails.
 #[cfg(unix)]
 pub fn existing_container_runtime(
     root: &Path,
@@ -267,7 +273,7 @@ pub fn existing_container_runtime(
     fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; *provider-inputs*) echo '[]'; exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; 'image inspect '[!-]*) exit 0;; esac\n"
+            "case \"$*\" in --version|info|'system status') exit 0;; 'ps '*) exit 0;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; *provider-inputs*) echo '[]'; exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; 'image inspect '[!-]*) exit 0;; esac\n"
         ),
     )
 }

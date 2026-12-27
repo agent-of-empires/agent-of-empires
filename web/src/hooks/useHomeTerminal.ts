@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 import { fetchHomeTerminals, killTerminal } from "../lib/api";
 import { subscribeHomeShells } from "../lib/homeShells";
@@ -7,6 +8,7 @@ import { freeHomeIndex } from "../lib/pairedShells";
 import { usePagePanel } from "../lib/paneLayout";
 import { HOME_OWNER, homeTabId, parseTerminalTabId } from "../lib/panes";
 import { dispatchFocusTerminal, setPendingTerminalFocus } from "../lib/terminalFocus";
+import { useLatestReader } from "./useLatestRef";
 
 /** Marks the panel's box, so its shortcut can tell whether focus is inside. */
 export const PAGE_PANEL_ATTR = "data-page-terminal-panel";
@@ -23,7 +25,9 @@ interface Args {
 export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
   const { panel, currentTabs, show, hide, closeTab } = usePagePanel();
   const [running, setRunning] = useState<number[]>([]);
+  const latestAvailable = useLatestReader(tabAvailable);
   const mounted = useRef(true);
+  const toggleRef = useRef<HTMLButtonElement>(null);
   const refresh = useCallback(async () => {
     const shells = await fetchHomeTerminals();
     if (shells && mounted.current) setRunning(shells);
@@ -46,12 +50,13 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
   const active = panel.active && tabs.includes(panel.active) ? panel.active : (tabs[0] ?? null);
   const shown = enabled && onPage && panel.open && tabs.length > 0;
 
-  /** Shows and focuses `tabId`; without one, the tab shown last, once "This computer" is among them. */
-  const open = (tabId?: string) => {
+  /** Shows and focuses `tabId`; without one, the tab shown last, once "This computer" is among them. A shell that
+   *  `remounts` takes focus once it is back. */
+  const open = (tabId?: string, remounts = false) => {
     const hasHome = tabs.some((id) => parseTerminalTabId(id)?.sessionId === HOME_OWNER);
     const target = tabId ?? (hasHome && active ? active : homeTabId());
     const { sessionId, index } = parseTerminalTabId(target)!;
-    if (shown && active === target) {
+    if (shown && active === target && !remounts) {
       dispatchFocusTerminal("paired", index, sessionId);
       return;
     }
@@ -67,10 +72,15 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
     shown,
     open,
     toggle: () => (shown ? hide() : open()),
-    /** The terminal shortcut: opens the panel and focuses it, or hides it when focus is already inside. */
+    /** The top bar's button for `toggle`. */
+    toggleRef,
+    /** The terminal shortcut: opens the panel and focuses it, or hides it when focus is already inside, which then
+     *  goes to the top bar's button. */
     toggleFocus: () => {
-      if (shown && document.activeElement?.closest(`[${PAGE_PANEL_ATTR}]`)) hide();
-      else open();
+      if (shown && document.activeElement?.closest(`[${PAGE_PANEL_ATTR}]`)) {
+        toggleRef.current?.focus();
+        hide();
+      } else open();
     },
     /** Starts another shell. Asks the Daemon first, since another browser may have one this one never saw. */
     openNew: async () => {
@@ -88,11 +98,19 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
       if (index === null) reportError("No more terminals can be opened. Close one first.");
       else open(homeTabId(index));
     },
-    /** Shell 0 of any owner only hides; the others end with their tab, which stays if the Daemon refuses. */
+    /** Shell 0 of any owner only hides; the others end with their tab, which stays if the Daemon refuses. Focus that
+     *  goes with the tab moves to the one in its place, or to the top bar's button after the last. */
     close: async (tabId: string) => {
       const { sessionId, index } = parseTerminalTabId(tabId)!;
       if (index >= 1 && !(await killTerminal(sessionId, index))) return;
-      closeTab(tabId);
+      // Read after the answer: a Session may have been trashed or restored meanwhile.
+      const available = latestAvailable();
+      const at = currentTabs().filter(available).indexOf(tabId);
+      const focused = document.activeElement;
+      flushSync(() => closeTab(tabId, available));
+      if (focused?.isConnected) return;
+      const left = [...document.querySelectorAll<HTMLElement>(`[${PAGE_PANEL_ATTR}] [role=tab]`)];
+      (left.at(Math.min(at, left.length - 1)) ?? toggleRef.current)?.focus();
     },
     activate: show,
   };
