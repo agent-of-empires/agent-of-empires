@@ -152,28 +152,30 @@ for (const then of ["coming back", "a turn"])
     await expect.poll(async () => Math.abs((await shareAbove()) - share)).toBeLessThan(0.01);
   });
 
-test("scrolling up right after opening is not undone", async ({ page }) => {
-  await openConversation(page);
-  await readAt(page, "Paragraph 60.");
-  await page.getByRole("button", { name: "Jump to latest" }).tap();
-  await expect(page.getByText(`Paragraph ${LAST}.`)).toBeInViewport();
-  // The first moment the reopened conversation is at its end.
-  await page.addInitScript(() => {
-    const timer = setInterval(() => {
-      const view = document.querySelector("[data-testid=acp-viewport]");
-      if (!view || view.scrollTop < 1500) return;
-      clearInterval(timer);
-      view.dispatchEvent(new WheelEvent("wheel"));
-      view.scrollTop -= 1500;
-      // Past the last pass that puts a reopened conversation at its end.
-      setTimeout(() => document.documentElement.setAttribute("data-settled", ""), 400);
-    }, 1);
+for (const left of ["the end", "the middle"])
+  test(`scrolling up right after opening is not undone in a conversation left at ${left}`, async ({ page }) => {
+    await openConversation(page);
+    const reading = left === "the end" ? `Paragraph ${LAST}.` : "Paragraph 29.";
+    await readAt(page, "Paragraph 29.");
+    if (left === "the end") await page.getByRole("button", { name: "Jump to latest" }).tap();
+    await expect(page.getByText(reading)).toBeInViewport();
+    await page.addInitScript(() => {
+      // The first scroll event is that of the position being put back, ahead of the passes that repeat it.
+      const onScroll = ({ target: view }: Event) => {
+        if (!(view instanceof HTMLElement) || view.scrollTop < 1500) return;
+        document.removeEventListener("scroll", onScroll, true);
+        view.dispatchEvent(new WheelEvent("wheel"));
+        view.scrollTop -= 1500;
+        // Past the last of those passes.
+        setTimeout(() => document.documentElement.setAttribute("data-settled", ""), 400);
+      };
+      document.addEventListener("scroll", onScroll, true);
+    });
+    await page.reload();
+    await page.locator("html[data-settled]").waitFor();
+    await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+    await expect(page.getByText(reading)).not.toBeInViewport();
   });
-  await page.reload();
-  await page.locator("html[data-settled]").waitFor();
-  await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
-  await expect(page.getByText(`Paragraph ${LAST}.`)).not.toBeInViewport();
-});
 
 test("a turn keeps the list item being read, and goes to a summary that is folded again", async ({ page }) => {
   // Long items wrap less at the new width and short ones do not, so a share of the whole list is another item.

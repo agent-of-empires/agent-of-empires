@@ -288,11 +288,11 @@ export function useTranscriptScroll({
       anchorIntentRef.current = stick;
       if (stick) lastAtBottomAtRef.current = performance.now();
       setAtBottom(stick);
-      // Later passes catch content that lays out after paint; each rechecks the
-      // current stick intent so an intervening user scroll wins.
+      // Later passes catch content that lays out after paint. A reader who scrolls meanwhile wins.
       const savedPlace = stick ? null : saved.place;
       placeRef.current = savedPlace ?? null;
       const applyStart = () => {
+        if (gestureActive) return;
         if (toPlace(savedPlace)) return;
         const top = restoredScrollTop(saved, wasAtBottomRef.current, vp.scrollHeight, vp.clientHeight);
         if (top != null) {

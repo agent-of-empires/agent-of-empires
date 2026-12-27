@@ -101,7 +101,7 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
   openMessageGroup.id = null;
   if (ev.ConversationCompactionSummary) {
     return {
-      id: `compaction-summary-${seq}`,
+      id: `compaction-summary-${String(ev.ConversationCompactionSummary.compaction_id)}`,
       group_id: nextGroup(),
       kind: "compaction_summary",
       at: now,
