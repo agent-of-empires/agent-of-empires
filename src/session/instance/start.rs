@@ -2758,7 +2758,18 @@ mod tests {
         if state != "unwritten" && state != "unreadable" {
             super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
         }
+        // The recorded store's project folder, to seed and read the same file elsewhere.
+        let leaf = format!("{sid}.jsonl");
+        let folder = crate::session::capture::encode_claude_project_path(&row.project_path);
+        let transcript = std::path::Path::new("projects").join(folder).join(leaf);
         match state {
+            // A required carry opens the configured source, as it always has.
+            "required" => std::fs::create_dir_all(directory.path().join(".claude")).unwrap(),
+            "stale source" => {
+                let stale = directory.path().join(".claude").join(&transcript);
+                std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+                std::fs::write(stale, "stale").unwrap();
+            }
             "unreadable" => {
                 std::fs::write(recorded.unwrap().join("projects"), "").unwrap();
             }
@@ -2774,11 +2785,20 @@ mod tests {
             panic!("{state}: the swap parks");
         };
         row.swap_account_from("other", false);
-        let moved = carry.map(|carry| carry.run_for(&mut row).unwrap());
+        let moved = carry.map(|mut carry| {
+            if state == "required" {
+                carry.require();
+            }
+            carry.run_for(&mut row).unwrap()
+        });
         let launch = row
             .prepare_launch_command(row.conversation_state())
             .unwrap();
         let store = launch.execution.unwrap().binding.stores.remove(0);
+        if state == "stale source" {
+            let resumed = std::fs::read_to_string(store.join(&transcript)).unwrap();
+            assert_eq!(resumed, "{}\n", "the recorded store's copy wins");
+        }
         let store = store.file_name().unwrap().to_str().unwrap().to_owned();
         (moved, launch.is_existing, store)
     }
@@ -2866,8 +2886,9 @@ mod tests {
         let cases = [
             // recorded store, account dir, row state => moved, resumes, store
             (None, other, "written", Some(true), true, "other-account"),
-            (away, other, "written", Some(true), false, "other-account"),
-            (away, None, "written", Some(true), false, ".claude"),
+            (away, other, "stale source", Some(true), true, "other-account"),
+            (away, other, "required", Some(true), true, "other-account"),
+            (away, None, "written", Some(true), true, ".claude"),
             (None, None, "written", None, true, ".claude"),
             (None, other, "renamed", Some(true), true, "other-account"),
             (away, other, "unwritten", Some(false), false, "other-account"),
