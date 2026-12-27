@@ -354,7 +354,8 @@ async fn purge_session_artifacts_inner(
 }
 
 /// Put a trashed row's checkout where the row says, as the background repair would: that repair may
-/// not have reached the row, and cannot once the row is gone. Returns whether `instance` changed.
+/// not have reached the row, and cannot once the row is gone. Returns whether the row took a new
+/// generation, which a failed repair does too.
 /// A repair that fails does not stop the purge, which then reports the checkout it keeps.
 async fn repair_before_purge(state: &Arc<AppState>, instance: &mut Instance) -> bool {
     // A repair would clear the failed purge that a forced retry is based on.
@@ -372,8 +373,8 @@ async fn repair_before_purge(state: &Arc<AppState>, instance: &mut Instance) -> 
             &row.source_profile,
             Some(row.id.clone()),
         )?;
-        let changed = crate::session::trash::reconcile_trashed_transition(&store, &mut row)?;
-        Ok(changed.then_some(row))
+        crate::session::trash::reconcile_trashed_transition(&store, &mut row)?;
+        Ok(Some(row))
     })
     .await;
     match repaired {
