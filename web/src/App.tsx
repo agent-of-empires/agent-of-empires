@@ -214,7 +214,6 @@ import { DeleteSessionDialog } from "./components/DeleteSessionDialog";
 import { StopSessionDialog } from "./components/StopSessionDialog";
 import { SwitchViewDialog } from "./components/SwitchViewDialog";
 import { AppShellSkeleton, MainPaneSkeleton } from "./components/AppShellSkeleton";
-import { CreatingSessionView } from "./components/CreatingSessionView";
 import { openOnceListed, useCreatingSession } from "./lib/creatingSessions";
 import { TrashReadFailed } from "./components/TrashReadFailed";
 import { ContentSplit } from "./components/ContentSplit";
@@ -1116,6 +1115,7 @@ function AppContent({
     return workspaces.find((w) => w.sessions.some((s) => s.id === activeSessionId));
   }, [workspaces, activeSessionId]);
   const activeSession = activeWorkspace?.sessions.find((s) => s.id === activeSessionId);
+  const missingCreating = !activeSession && !!activeSessionId && !!activeCreating;
   // Read when a create that outlived the wizard finishes.
   const activeSessionIdRef = useLatestRef(activeSessionId);
   const readSessions = useLatestReader(sessions);
@@ -1125,7 +1125,10 @@ function AppContent({
   // terminal and, where its plugin feeds one, a structured surface.
   const deviceSurface = useDeviceSurface(activeSession ?? null);
   const setSurfacePreference = deviceSurface.setPreference;
-  const surface = deviceSurface.surface;
+  // Until a create has a list row, keep the surface the device is already drawing.
+  const [lastSurface, setLastSurface] = useState<Surface>(deviceSurface.surface);
+  if (!missingCreating && lastSurface !== deviceSurface.surface) setLastSurface(deviceSurface.surface);
+  const surface = missingCreating ? lastSurface : deviceSurface.surface;
   const { canChoose: canChooseSurface, choose: chooseSurface } = deviceSurface;
   const { begin: beginSwitchView, supersede: supersedeSwitchView, isCurrent: isCurrentSwitchView } = useSwitchViewSeq();
   // The views the panel keeps mounted: every worker's, plus the pane Sessions this device has
@@ -2921,6 +2924,7 @@ function AppContent({
                       onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
                       active={!fileShown && conversationShown}
                       activeSessionId={activeSessionId!}
+                      missingCreating={missingCreating}
                       sessions={structuredSessions}
                       persistent={webSettings.persistentStructuredViews}
                       maxPersistentViews={webSettings.maxPersistentStructuredViews}
@@ -2984,6 +2988,7 @@ function AppContent({
                       readOnly={caps.readOnly}
                       onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
                       activeSessionId={activeSessionId!}
+                      missingCreating={missingCreating}
                       sessions={sessions.filter((session) => session.view !== "structured")}
                       persistent={webSettings.persistentTerminals}
                       maxPersistentTerminals={webSettings.maxPersistentTerminals}
@@ -3216,18 +3221,16 @@ function AppContent({
       );
     }
 
-    // A create this tab just opened, before the session list has its row.
-    if (!activeSession && activeSessionId && activeCreating) return <CreatingSessionView sessionId={activeSessionId} />;
     // Refresh on `/session/<id>` paints once with `sessions === []` before
     // the first poll resolves. Without this guard the lookup misses, the
     // dashboard fallback renders, and the acp/terminal view only
     // reappears once the fetch lands. Hold the minimal pre-auth shell
     // until the first fetch settles, then let the real fallback decide.
     // See #1351.
-    if (activeSessionId && openedSessionUnread) {
+    if (activeSessionId && !missingCreating && openedSessionUnread) {
       return <TrashReadFailed onRetry={loadTrash} />;
     }
-    if (activeSessionId && !openedSessionSettled) {
+    if (activeSessionId && !missingCreating && !openedSessionSettled) {
       // The shell (TopBar + sidebar) already renders around this; fill the main
       // pane with a skeleton rather than blanking it until the first fetch lands.
       return <MainPaneSkeleton />;
@@ -3244,7 +3247,7 @@ function AppContent({
       );
     }
 
-    if (!activeWorkspace || !activeSession) {
+    if (!missingCreating && (!activeWorkspace || !activeSession)) {
       return (
         <Dashboard
           sessions={sessions}
@@ -3314,6 +3317,7 @@ function AppContent({
           cardSessions={deviceSurface.cardSessions}
           activeSession={activeSession ?? null}
           activeSessionId={activeSessionId}
+          missingCreating={missingCreating}
           sessions={sessions}
           webSettings={webSettings}
           selectedFilePath={selectedFilePath}
@@ -3492,7 +3496,7 @@ function AppContent({
   // A phone shows one page at a time, the landing page or a Session, with the session list in a drawer that pushes
   // the page aside as a card, as Muse and Claude's app do.
   const phoneDrawer = singlePane && !fullPageView && !focusMode;
-  const phoneHome = phoneDrawer && !activeSession;
+  const phoneHome = phoneDrawer && !activeSession && !missingCreating;
   const drawerPushed = phoneDrawer && sidebarOpen;
   const phonePagesHostBanners = phoneDrawer || (singlePane && (showSettings || pluginPageMatch !== null));
 
