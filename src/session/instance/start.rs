@@ -2724,18 +2724,40 @@ mod tests {
             row.apply_prepared_launch_state(&mut prepared, None);
         }
         let _store = configure(&new);
-        for (written, store) in [(false, &new), (true, &old)] {
-            if written {
-                write_reserved_claude_transcript(&row, row.agent_session_id.as_deref().unwrap());
+        let projects = old.join("projects");
+        let claude = crate::agents::get_agent("claude").unwrap();
+        let (mut seen, mut expected) = (Vec::new(), Vec::new());
+        for case in ["unwritten", "written", "after /cd", "unreadable"] {
+            match case {
+                "written" => {
+                    write_reserved_claude_transcript(&row, row.agent_session_id.as_deref().unwrap())
+                }
+                "after /cd" => {
+                    let launched = std::fs::read_dir(&projects).unwrap().next().unwrap();
+                    std::fs::rename(launched.unwrap().path(), projects.join("moved")).unwrap();
+                }
+                "unreadable" => {
+                    std::fs::remove_dir_all(&projects).unwrap();
+                    std::fs::write(&projects, "").unwrap();
+                }
+                _ => {}
             }
             let prepared = row
                 .clone()
                 .prepare_launch_command(row.conversation_state())
                 .unwrap();
-            assert_eq!(prepared.is_existing, written, "written: {written}");
-            let stores = prepared.execution.unwrap().binding.stores;
-            assert_eq!(stores, std::slice::from_ref(store), "written: {written}");
+            let store = prepared.execution.unwrap().binding.stores.remove(0);
+            seen.push((
+                case,
+                prepared.is_existing,
+                store,
+                row.routed_hook_root(claude),
+            ));
+            let kept = case != "unwritten";
+            let store = if kept { &old } else { &new };
+            expected.push((case, kept, store.clone(), kept.then(|| old.clone())));
         }
+        assert_eq!(seen, expected);
     }
 
     #[test]
@@ -2743,35 +2765,61 @@ mod tests {
     fn a_swapped_reserved_conversation_launches_on_the_new_account() {
         use crate::session::conversation_carry::{classify, ToolSwap};
         use crate::session::instance::test_helpers::write_reserved_claude_transcript;
-        let directory = tempfile::tempdir().unwrap();
-        let (mut row, _env) = claude_row_in(directory.path());
-        std::fs::write(
-            crate::session::get_app_dir().unwrap().join("config.toml"),
-            "[session.agent_detect_as]\nother = \"claude\"\n\
-             [session.agent_config_dir]\nother = \"~/other-account\"\n",
-        )
-        .unwrap();
-        row.command = "claude".into();
-        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&row.source_profile);
-        crate::session::config::profile_config::resolve_config_or_warn(&row.source_profile);
-        let mut prepared = row
-            .prepare_launch_command(row.conversation_state())
+        let cases = [
+            ("configured store", None, Some("other-account")),
+            (
+                "recorded elsewhere",
+                Some("elsewhere"),
+                Some("other-account"),
+            ),
+            ("same configured roots", Some("elsewhere"), None),
+        ];
+        let seen = cases.map(|(case, recorded, account)| {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut row, _env) = claude_row_in(directory.path());
+            let mut config = "[session.agent_detect_as]\nother = \"claude\"\n".to_owned();
+            if let Some(account) = account {
+                config += &format!("[session.agent_config_dir]\nother = \"~/{account}\"\n");
+            }
+            std::fs::write(
+                crate::session::get_app_dir().unwrap().join("config.toml"),
+                config,
+            )
             .unwrap();
-        row.apply_prepared_launch_state(&mut prepared, None);
-        write_reserved_claude_transcript(&row, row.agent_session_id.as_deref().unwrap());
+            row.command = "claude".into();
+            let _registry =
+                crate::tmux::status_rules::ProfileRegistryGuard::take(&row.source_profile);
+            crate::session::config::profile_config::resolve_config_or_warn(&row.source_profile);
+            {
+                let _store = recorded.map(|name| {
+                    let store = directory.path().join(name);
+                    std::fs::create_dir(&store).unwrap();
+                    crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", store)])
+                });
+                let mut prepared = row
+                    .prepare_launch_command(row.conversation_state())
+                    .unwrap();
+                row.apply_prepared_launch_state(&mut prepared, None);
+            }
+            write_reserved_claude_transcript(&row, row.agent_session_id.as_deref().unwrap());
 
-        let ToolSwap::KeepConversation(Some(carry)) = classify(&row, &row.source_profile, "other")
-        else {
-            panic!("the other account has its own store");
-        };
-        row.swap_account_from("other", false);
-        carry.run_for(&mut row).unwrap();
-        let launch = row
-            .prepare_launch_command(row.conversation_state())
-            .unwrap();
-        assert!(launch.is_existing);
-        let stores = launch.execution.unwrap().binding.stores;
-        assert!(stores[0].ends_with("other-account"), "{stores:?}");
+            if let ToolSwap::KeepConversation(carry) = classify(&row, &row.source_profile, "other")
+            {
+                row.swap_account_from("other", false);
+                if let Some(carry) = carry {
+                    carry.run_for(&mut row).unwrap();
+                }
+            }
+            let launch = row
+                .prepare_launch_command(row.conversation_state())
+                .unwrap();
+            let store = launch.execution.unwrap().binding.stores.remove(0);
+            let store = store.file_name().unwrap().to_str().unwrap().to_owned();
+            (case, launch.is_existing, store)
+        });
+        let expected =
+            cases.map(|(case, _, account)| (case, true, account.unwrap_or(".claude").to_owned()));
+        assert_eq!(seen, expected);
     }
 
     /// Legacy OpenCode's `--fork` mints a child no capture path records, so the
