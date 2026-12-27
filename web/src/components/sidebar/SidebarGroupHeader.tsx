@@ -120,7 +120,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               }
             : undefined
         }
-        className={`group flex items-center gap-2 ${compact ? "px-2" : "px-2.5"} py-1.5 mt-1 rounded-md transition-colors duration-75 text-text-secondary ${rowClass}`}
+        className={`group flex items-center ${compact ? "gap-1 px-1" : "gap-2 px-2.5"} py-1.5 mt-1 rounded-md transition-colors duration-75 text-text-secondary ${rowClass}`}
         // The whole row activates the drag; `attributes` would add a role and a second tab stop.
         ref={(el) => {
           rowRef.current = el;
@@ -128,7 +128,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
         }}
         {...dragHandle?.listeners}
       >
-        {dot}
+        {!compact && dot}
         <button
           ref={buttonRef}
           onClick={() => !longPress.fired.current && onClick()}
@@ -158,8 +158,9 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           aria-describedby={dotTip ? dotTipId : undefined}
           onFocus={(e) => e.currentTarget.matches(":focus-visible") && setDotTip("focus")}
           onBlur={() => setDotTip(null)}
-          className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer rounded select-none [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500"
+          className={`flex items-center ${compact ? "flex-wrap gap-x-1 gap-y-0.5" : "gap-2"} flex-1 min-w-0 text-left cursor-pointer rounded select-none [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500`}
         >
+          {compact && dot}
           <span className="relative h-4 w-4 shrink-0">
             <span
               data-testid="sidebar-group-icon"
@@ -212,7 +213,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           >
             {group.displayName}
           </span>
-          {/* The compact rail fits one badge's width, so there both stack and the amber one drops its dot. */}
+          {/* On the rail the badges stack and can wrap below the icon and marker as text grows. */}
           {/* A hidden Group needs you only through its rows' own markers. */}
           {countsShown && !props.hidden && (otherAttention > 0 || waitingCount > 0) && (
             <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>

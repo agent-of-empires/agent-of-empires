@@ -4,6 +4,7 @@
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
 import { sessionResponse } from "./helpers/sessions";
+import { installSidebarMocks } from "./helpers/sidebarMocks";
 
 const SESSIONS = [
   sessionResponse({ id: "plan", title: "Plan", project_path: "/repo/shop", status: "Waiting" }),
@@ -86,4 +87,52 @@ test("Settings turns the counts off at once, leaving a folded group's plain coun
   await expect(page.getByTestId("sidebar-session-row").filter({ hasText: "Plan" })).toHaveAccessibleName(
     /waiting for you/,
   );
+});
+
+test("the compact rail keeps both pills inside marked and nested headers at larger text sizes", async ({ page }) => {
+  await installSidebarMocks(page, {
+    sessions: ["Waiting", "Error"].map((status) => ({
+      id: status,
+      title: status,
+      project_path: "/repo/shop",
+      branch: null,
+      group: "nested",
+      fields: { status },
+    })),
+  });
+  await page.route("**/api/projects*", (route) =>
+    route.fulfill({ json: [{ name: "shop", path: "/repo/shop", scope: "global", pinned: true }] }),
+  );
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto("/");
+  const rail = page.getByRole("navigation", { name: "Sessions sidebar" });
+  const marked = rail
+    .getByTestId("sidebar-group-header")
+    .filter({ has: page.getByTestId("sidebar-group-pinned-marker") });
+  const nested = rail.getByTestId("sidebar-nested-subgroup").getByTestId("sidebar-group-header");
+  await expect(marked).toBeVisible();
+  await expect(nested).toBeVisible();
+  await page.getByRole("separator", { name: "Resize sidebar" }).focus();
+  await page.keyboard.press("Home");
+  await expect(rail).toHaveAttribute("data-compact", "true");
+  for (const fontSize of ["150%", "200%"]) {
+    await page.locator("html").evaluate((el, size) => (el.style.fontSize = size), fontSize);
+    for (const header of [marked, nested]) {
+      const attention = header.getByTestId("sidebar-group-attention-badge");
+      const waiting = header.getByTestId("sidebar-group-waiting-badge");
+      await expect(attention).toBeVisible();
+      await expect(waiting).toBeVisible();
+      await expect(attention).toHaveAttribute("aria-label", "1 needing attention");
+      await expect(waiting).toContainText("1 waiting for you");
+      await expect(header.locator("button[aria-expanded]")).toHaveAccessibleName(
+        /1 needing attention.*1 waiting for you/,
+      );
+      const railBox = (await rail.boundingBox())!;
+      for (const pill of [attention, waiting]) {
+        const box = (await pill.boundingBox())!;
+        expect(box.x).toBeGreaterThanOrEqual(railBox.x);
+        expect(box.x + box.width).toBeLessThanOrEqual(railBox.x + railBox.width);
+      }
+    }
+  }
 });
