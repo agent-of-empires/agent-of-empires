@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { ChevronsUpDown, Plus, Settings2 } from "lucide-react";
 
 import { useMediaQuery } from "../hooks/useMediaQuery";
@@ -34,9 +34,12 @@ export function ServerSwitcher({
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>();
   const [adding, setAdding] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const here = window.location.origin;
+  const reasonId = useId();
+  const { origin: here, hostname } = window.location;
   const own = { name: servers.ownName || hostOf(here), address: here };
   const shown = [own, ...servers.others.filter((s) => s.address !== here)];
+  // Add server refuses another port of the page's host name, but the page can have been at another name then.
+  const sharesSignIn = (address: string) => address !== here && new URL(address).hostname === hostname;
   // Nothing to switch to, and nothing to add.
   if (shown.length === 1 && !onManage) return null;
 
@@ -50,6 +53,7 @@ export function ServerSwitcher({
           icon={<Initial name={s.name} className="!size-7 text-[13px]" />}
           detail={s === own && !servers.ownName ? "This server" : addressLabel(s.address)}
           href={s === own ? undefined : s.address}
+          disabledBy={sharesSignIn(s.address) ? reasonId : undefined}
           onClick={() => {
             closeMenu();
             // A link opened in another tab leaves this page here.
@@ -59,6 +63,12 @@ export function ServerSwitcher({
           {s.name}
         </MenuItem>
       ))}
+      {shown.some((s) => sharesSignIn(s.address)) && (
+        <div id={reasonId} className="px-3 pt-1 pb-1.5 text-[12px] md:text-meta text-text-muted">
+          Other servers at {hostname} can't open from here: signing in there can sign you out of this one. Open this
+          dashboard at another of its addresses first.
+        </div>
+      )}
       {onManage && (
         <>
           <MenuSeparator />
