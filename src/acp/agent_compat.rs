@@ -699,12 +699,6 @@ mod tests {
             (ClaudeAgentAcp, Some((CLAUDE, "999.0.0")), None),
             (ClaudeAgentAcp, Some((CLAUDE, "0.103.0+build")), None),
             (ClaudeAgentAcp, Some((CLAUDE, "v0.103.0")), None),
-            (ClaudeAgentAcp, None, Some("missing_agent_info")),
-            (
-                ClaudeAgentAcp,
-                Some((CLAUDE, "")),
-                Some("missing_agent_info"),
-            ),
             (
                 ClaudeAgentAcp,
                 Some((CLAUDE, "not-semver")),
@@ -724,7 +718,6 @@ mod tests {
             ),
             (OpenCode, Some(("OpenCode", OPENCODE_MIN_VERSION)), None),
             (OpenCode, Some(("OpenCode", "1.17.9")), None),
-            (OpenCode, None, Some("missing_agent_info")),
             (
                 OpenCode,
                 Some(("opencode", OPENCODE_MIN_VERSION)),
@@ -823,6 +816,28 @@ mod tests {
                     err.kind(),
                     "unsupported_protocol_version",
                     "{agent:?} {protocol:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_agent_info_reports_the_launched_adapters_minimum() {
+        for (agent, package, minimum) in [
+            (
+                ExpectedAgent::ClaudeAgentAcp,
+                CLAUDE,
+                CLAUDE_AGENT_ACP_MIN_VERSION,
+            ),
+            (ExpectedAgent::OpenCode, "OpenCode", OPENCODE_MIN_VERSION),
+        ] {
+            for info in [None, Some((package, "  "))] {
+                let err = validate(agent, &init(info)).unwrap_err();
+                assert_eq!(err.kind(), "missing_agent_info");
+                assert!(
+                    err.user_message()
+                        .contains(&format!("{package} >={minimum}")),
+                    "{agent:?}: {err:?}"
                 );
             }
         }
