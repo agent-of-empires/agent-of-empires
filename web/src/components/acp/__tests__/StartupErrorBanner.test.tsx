@@ -372,6 +372,18 @@ describe("StartupErrorBanner auth remediation", () => {
     expect(banner.textContent).not.toContain("links AoE to");
     for (const text of absent) expect(banner.textContent).not.toContain(text);
   });
+
+  it('calls an unnamed Agent "the Agent" mid-sentence and "The Agent" at the start', async () => {
+    stubApi({ info: json("not found", 404) });
+    const { findByTestId } = renderBanner({
+      message: "agent spawn failed: authentication required",
+      profile: makeAgentProfile({ key: "opencode" }),
+    });
+    const banner = await findByTestId("startup-error-banner");
+    expect(banner.textContent).toContain("The Agent couldn't start in Structured view");
+    expect(banner.textContent).toContain("but the Agent isn't signed in. Sign in to the Agent,");
+    expect(banner.textContent).not.toContain("the agent");
+  });
 });
 
 describe("StartupErrorBanner Retry", () => {
