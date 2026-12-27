@@ -2483,12 +2483,9 @@ fn cli_serve_restart_replays_the_recorded_passphrase_gate() {
     assert_original_passphrase_login(&h, "e2e-cli-restart-gate");
 }
 
-/// #7909: a foreign route on :443 refuses the restart while the predecessor keeps running.
-#[test]
-#[parallel]
-fn cli_tailnet_restart_with_a_foreign_route_keeps_the_daemon_running() {
-    let mut h = TuiTestHarness::new("serve_tailnet_restart_refused");
-    h.stop_daemon_on_drop();
+/// A `tailscale` whose Serve config is the returned file. With `AOE_TEST_SERVE_GO` set, adding a
+/// route returns once that file exists.
+fn fake_tailnet(h: &mut TuiTestHarness) -> std::path::PathBuf {
     let bin = h.home_path().join("fake-bin");
     std::fs::create_dir_all(&bin).unwrap();
     crate::harness::write_executable(
@@ -2498,7 +2495,9 @@ route() { printf '{"TCP":{"443":{"HTTPS":true}},"Web":{"fixture.tailnet.ts.net:4
 case "$*" in
   "status --json") echo '{"Self":{"DNSName":"fixture.tailnet.ts.net."}}' ;;
   "serve status --json") cat "$AOE_TEST_SERVE_STATE" 2>/dev/null || echo '{}' ;;
-  "serve --bg "*) route "$4" > "$AOE_TEST_SERVE_STATE" ;;
+  "serve --bg "*)
+    route "$4" > "$AOE_TEST_SERVE_STATE"
+    until test -z "$AOE_TEST_SERVE_GO" || test -f "$AOE_TEST_SERVE_GO"; do sleep 0.05; done ;;
   "serve --https=443 off") echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
 esac
 "#,
@@ -2506,6 +2505,16 @@ esac
     h.add_path_dir(&bin);
     let state = h.home_path().join("serve.json");
     h.set_env("AOE_TEST_SERVE_STATE", &state);
+    state
+}
+
+/// #7909: a foreign route on :443 refuses the restart while the predecessor keeps running.
+#[test]
+#[parallel]
+fn cli_tailnet_restart_with_a_foreign_route_keeps_the_daemon_running() {
+    let mut h = TuiTestHarness::new("serve_tailnet_restart_refused");
+    h.stop_daemon_on_drop();
+    let state = fake_tailnet(&mut h);
     let port = pick_free_port();
     h.run_cli_ok(&["serve", "--tailnet", "--port", &port.to_string()]);
     let before = daemon_pid(&h).expect("serve.pid missing");
@@ -2529,25 +2538,9 @@ esac
 fn a_signal_during_a_blocked_start_removes_the_tailnet_route() {
     use agent_of_empires::session::{Instance, WorktreeInfo};
     let mut h = TuiTestHarness::new_in_tmp("serve_tailnet_blocked_start");
-    let bin = h.home_path().join("fake-bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    crate::harness::write_executable(
-        &bin.join("tailscale"),
-        r#"#!/bin/sh
-route() { printf '{"TCP":{"443":{"HTTPS":true}},"Web":{"fixture.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"%s"}}}}}' "$1"; }
-case "$*" in
-  "status --json") echo '{"Self":{"DNSName":"fixture.tailnet.ts.net."}}' ;;
-  "serve status --json") cat "$AOE_TEST_SERVE_STATE" 2>/dev/null || echo '{}' ;;
-  "serve --bg "*)
-    route "$4" > "$AOE_TEST_SERVE_STATE"
-    while ! test -f "$AOE_TEST_SERVE_STATE.go"; do sleep 0.05; done ;;
-  "serve --https=443 off") echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
-esac
-"#,
-    );
-    h.add_path_dir(&bin);
-    let state = h.home_path().join("serve.json");
-    h.set_env("AOE_TEST_SERVE_STATE", &state);
+    let state = fake_tailnet(&mut h);
+    let go = h.home_path().join("serve.go");
+    h.set_env("AOE_TEST_SERVE_GO", &go);
     let app = app_dir_in(h.home_path());
     // The startup repair takes the identity lock for a session whose checkout is gone.
     let mut row = Instance::new("gone", "/nonexistent/checkout");
@@ -2575,7 +2568,7 @@ esac
     wait_for_file(&state, "Proxy");
     let identity = std::fs::File::create(app.join(".title-mutation.lock")).unwrap();
     fs2::FileExt::lock_exclusive(&identity).unwrap();
-    std::fs::write(h.home_path().join("serve.json.go"), "").unwrap();
+    std::fs::write(&go, "").unwrap();
     wait_for_file(&app.join("serve.mode"), "tailnet");
     // Reports stop once the start blocks on the lock. A signal before that must remove the
     // route too, so a slow machine cannot fail this test.

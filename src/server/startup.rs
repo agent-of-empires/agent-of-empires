@@ -279,19 +279,19 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const STARTUP_STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// Ends a start that a signal cannot reach, because one of its steps blocks. A step that owns
-/// the tunnel holds `tunnel`, so its own cleanup finishes first.
+/// the tunnel holds `tunnel`, so its own cleanup finishes first. `tunnel` is weak because a
+/// start that fails removes its route by dropping the handle.
 async fn force_startup_exit(
     terminated: CancellationToken,
-    tunnel: Arc<tokio::sync::Mutex<Option<tunnel::TunnelHandle>>>,
+    tunnel: std::sync::Weak<tokio::sync::Mutex<Option<tunnel::TunnelHandle>>>,
 ) {
     terminated.cancelled().await;
     tokio::time::sleep(STARTUP_STOP_GRACE).await;
     tracing::warn!(target: "serve.shutdown", "startup did not stop within the grace window, forcing exit");
-    if let Ok(mut tunnel) =
-        tokio::time::timeout(2 * tunnel::FUNNEL_OFF_TIMEOUT, tunnel.lock()).await
-    {
+    if let Some(tunnel) = tunnel.upgrade() {
+        let tunnel = tokio::time::timeout(2 * tunnel::FUNNEL_OFF_TIMEOUT, tunnel.lock()).await;
         // Its route outlives this process, and the next start refuses a port that has one.
-        if let Some(handle) = tunnel.take() {
+        if let Some(handle) = tunnel.ok().and_then(|mut tunnel| tunnel.take()) {
             handle.shutdown().await;
         }
     }
@@ -658,7 +658,7 @@ pub(crate) async fn start_server(
     let tunnel_handle = Arc::new(tokio::sync::Mutex::new(None));
     let forced_exit = tokio::spawn(force_startup_exit(
         terminated.clone(),
-        Arc::clone(&tunnel_handle),
+        Arc::downgrade(&tunnel_handle),
     ));
     progress.step();
     let tunnel_deadline = tokio::time::Instant::now() + TUNNEL_STARTUP_DEADLINE;
@@ -1209,6 +1209,11 @@ pub(crate) async fn start_server(
     let tunnel_host: Option<String> = started_tunnel
         .as_ref()
         .and_then(|h| authority_from_url(&h.url));
+    let trust_cf_header = started_tunnel
+        .as_ref()
+        .is_some_and(tunnel::TunnelHandle::sets_cf_connecting_ip);
+    let tunnel_url = started_tunnel.as_ref().map(|handle| handle.url.clone());
+    drop(started_tunnel);
     let (allowed_hosts, allowed_origins) = resolve_access_policy(
         host,
         local_port,
@@ -1306,9 +1311,7 @@ pub(crate) async fn start_server(
         passkey_manager,
         rate_limiter: Arc::clone(&rate_limiter),
         behind_tunnel: remote || tailnet || behind_proxy,
-        trust_cf_header: started_tunnel
-            .as_ref()
-            .is_some_and(tunnel::TunnelHandle::sets_cf_connecting_ip),
+        trust_cf_header,
         allow_plaintext_remote,
         auth_mode,
         serve_mode,
@@ -1360,7 +1363,7 @@ pub(crate) async fn start_server(
         plugin_host: plugin_host.clone(),
         mcp_auth,
         mcp_callback_base: mcp_callback_base(
-            started_tunnel.as_ref().map(|handle| handle.url.as_str()),
+            tunnel_url.as_deref(),
             &extra_allowed_origins,
             &extra_allowed_hosts,
             host,
@@ -1396,7 +1399,6 @@ pub(crate) async fn start_server(
 
     // Maintenance starts persisted ACP workers, including later CLI additions.
 
-    drop(started_tunnel);
     let Some((pending_tool_retirements, recovery_inputs)) =
         progress.rows(prepare_sessions(&state)).await
     else {
