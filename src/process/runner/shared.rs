@@ -157,7 +157,7 @@ fn stamp_received_at(params: &mut serde_json::Value) {
     if !meta.is_object() {
         *meta = serde_json::json!({});
     }
-    meta[aoe_meta::RECEIVED_AT_META] = crate::time::Timestamp::now().as_unix_secs().into();
+    meta[aoe_meta::RECEIVED_AT_META] = crate::time::Timestamp::now().as_millis().into();
 }
 
 fn turn_signals(update: &serde_json::Value) -> Vec<TurnSignal> {
@@ -1742,7 +1742,7 @@ mod tests {
             panic!("{frames:?}");
         };
         let stamp = params.as_object_mut().unwrap().remove("_meta").unwrap();
-        assert!(stamp[aoe_meta::RECEIVED_AT_META].as_i64() > Some(0));
+        assert!(stamp[aoe_meta::RECEIVED_AT_META].as_i64() > Some(1_000_000_000_000));
         let usage = ControlBody::Notify {
             method: "session/update".into(),
             params: usage_update,
@@ -1947,7 +1947,7 @@ mod tests {
                     .filter_map(|frame| match frame {
                         ControlBody::Notify { params, .. } => {
                             let at = params["_meta"][aoe_meta::RECEIVED_AT_META].as_i64();
-                            assert!(at > Some(1), "{params}");
+                            assert!(at > Some(1_000_000_000_000), "{params}");
                             Some(&params["update"]["_meta"]["aoe"]["rate_limit"])
                         }
                         _ => None,

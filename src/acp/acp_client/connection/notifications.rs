@@ -62,17 +62,17 @@ pub(super) fn now_ms() -> i64 {
     crate::time::Timestamp::now().as_millis()
 }
 
-/// The runner's receipt stamp on a frame, in epoch seconds.
+/// The runner's receipt stamp on a frame, in epoch ms.
 fn received_at(meta: &Option<agent_client_protocol::v1::schema::Meta>) -> Option<i64> {
     meta.as_ref()?
         .get(crate::acp::aoe_meta::RECEIVED_AT_META)?
         .as_i64()
 }
 
-/// A stamp in epoch ms, or `now_ms` when there is none. Capped: with no runner to
-/// overwrite it, the stamp is the agent's text.
+/// The stamp, or `now_ms` when there is none. Capped: with no runner to overwrite
+/// it, the stamp is the agent's text.
 fn received_ms(received_at: Option<i64>, now_ms: i64) -> i64 {
-    received_at.map_or(now_ms, |at| at.saturating_mul(1000).min(now_ms))
+    received_at.map_or(now_ms, |at| at.min(now_ms))
 }
 
 /// How long a rejected window with no reset, reported between turns, waits for one.
@@ -993,8 +993,8 @@ impl Shared {
             .expect("unowned windows mutex poisoned");
         let retained =
             record_primitive_rate_limit(&self.rate_limit_rejections, report, received_ms / 1000);
-        // An undated rejection that leaves a kept reset in place sets nothing.
-        if !rejected || (retained && (report.resets_at.is_some() || kept() == Some(None))) {
+        // Also an undated rejection that leaves a kept reset: an older report must not clear it.
+        if !rejected || retained {
             let at = set_at.entry(window.clone()).or_insert(received_ms);
             *at = received_ms.max(*at);
             if set_at.len() > MAX_WINDOW_TIMES {
@@ -1360,7 +1360,7 @@ mod tests {
     #[tokio::test]
     async fn a_received_stamp_is_the_time_an_undated_rejection_is_judged_at() {
         use serde_json::json;
-        for (stamp, want) in [(Some(946_684_800_i64), Some(946_771_200)), (None, None)] {
+        for (stamp, want) in [(Some(946_684_800_000_i64), Some(946_771_200)), (None, None)] {
             let (shared, _event_rx) = echo_shared(true);
             shared
                 .aoe
@@ -1435,10 +1435,10 @@ mod tests {
         let report: crate::acp::aoe_meta::RateLimit =
             serde_json::from_value(json!({"status": "rejected"})).unwrap();
         let (shared, _event_rx) = echo_shared(false);
-        shared.record_window(&report, Some(1_000), now_ms(), None);
+        shared.record_window(&report, Some(1_000_000), now_ms(), None);
         let notification = serde_json::from_value(json!({
             "sessionId": "native",
-            "_meta": {crate::acp::aoe_meta::RECEIVED_AT_META: 1_010},
+            "_meta": {crate::acp::aoe_meta::RECEIVED_AT_META: 1_010_000},
             "update": {"sessionUpdate": "tool_call", "toolCallId": "t", "title": "T"},
         }))
         .unwrap();
@@ -1467,15 +1467,21 @@ mod tests {
         let past = json!({"status": "rejected", "resets_at": "1970-01-01T00:02:30Z"});
         let undated = json!({"status": "rejected"});
         let allowed = json!({"status": "allowed"});
-        // The first is received at 200 s, the second at 100 s.
-        for (newer, older, want) in [
-            (&dated, &allowed, far),
-            (&allowed, &dated, None),
-            (&undated, &dated, far),
-            (&undated, &past, Some(None)),
+        // In the order applied, each with its receipt time.
+        for (applied, want) in [
+            (vec![(&dated, 200_000), (&allowed, 100_000)], far),
+            (vec![(&allowed, 200_000), (&dated, 100_000)], None),
+            (vec![(&undated, 200_000), (&dated, 100_000)], far),
+            (vec![(&undated, 200_000), (&past, 100_000)], Some(None)),
+            (
+                vec![(&dated, 100_000), (&undated, 200_000), (&allowed, 150_000)],
+                far,
+            ),
+            // Within one second.
+            (vec![(&dated, 100_900), (&allowed, 100_100)], far),
         ] {
             let (shared, _event_rx) = echo_shared(true);
-            for (report, stamp) in [(newer, 200), (older, 100)] {
+            for &(report, stamp) in &applied {
                 let report = serde_json::from_value(report.clone()).unwrap();
                 shared.record_window(&report, Some(stamp), now_ms(), None);
             }
@@ -1485,7 +1491,7 @@ mod tests {
                 .unwrap()
                 .get("")
                 .copied();
-            assert_eq!(got, want, "{newer} then {older}");
+            assert_eq!(got, want, "{applied:?}");
         }
     }
 

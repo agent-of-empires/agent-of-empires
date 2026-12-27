@@ -728,7 +728,7 @@ pub fn is_anchored(update: &serde_json::Value) -> bool {
 }
 
 /// `session/update` params `_meta` key: when the runner received the update, in
-/// epoch seconds.
+/// epoch milliseconds.
 pub const RECEIVED_AT_META: &str = "_aoe/received_at";
 
 /// The update of `session/update` params, which the daemon decodes from
