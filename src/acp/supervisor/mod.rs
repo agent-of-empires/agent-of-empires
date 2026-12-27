@@ -225,6 +225,8 @@ pub enum SupervisorError {
     Superseded(String),
     #[error(transparent)]
     Blocked(crate::session::StartBlocked),
+    #[error(transparent)]
+    SandboxRequired(crate::session::config::SandboxRequired),
     /// A newer stop fence refused an explicit resume.
     #[error("session {0:?} was stopped again; resume refused")]
     StopSuperseded(String),
@@ -1026,6 +1028,61 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     pub async fn worker_state(&self, session_id: &str) -> AcpWorkerState {
         lock_recover(&self.lifecycle).phase(session_id).into()
+    }
+
+    /// Whether the session has an existing or admitted worker whose retirement has not begun.
+    /// A constructor counts before birth, as does a retained runner after losing its socket.
+    pub fn has_unstopped_worker(&self, session_id: &str) -> bool {
+        self.worker_not_stopping(
+            session_id,
+            true,
+            crate::process::worker_registry::is_record_executing,
+        )
+    }
+
+    /// Whether a prompt reaches the session's worker without launching another: one this
+    /// daemon runs, or a runner it can attach to, which needs its socket and current protocol.
+    pub fn has_reachable_worker(&self, session_id: &str) -> bool {
+        use crate::process::worker_registry;
+        self.worker_not_stopping(session_id, false, |record| {
+            worker_registry::is_record_live(record) && worker_registry::is_runner_current(record)
+        })
+    }
+
+    fn worker_not_stopping(
+        &self,
+        session_id: &str,
+        include_pre_birth: bool,
+        recorded: impl FnOnce(&crate::process::worker_registry::WorkerRecord) -> bool,
+    ) -> bool {
+        use crate::process::worker_registry;
+        if self.stop_in_flight(session_id) || worker_registry::stop_requested(session_id) {
+            return false;
+        }
+        {
+            let lifecycle = lock_recover(&self.lifecycle);
+            match lifecycle.phase(session_id) {
+                WorkerPhase::Stopping => return false,
+                WorkerPhase::Running => return true,
+                WorkerPhase::Resuming => {
+                    // A cancelled constructor remains Resuming until the stop claims its debt.
+                    if lifecycle
+                        .current_lease(session_id)
+                        .is_some_and(|lease| lease.cancellation().is_cancelled())
+                    {
+                        return false;
+                    }
+                    if include_pre_birth {
+                        return true;
+                    }
+                }
+                WorkerPhase::Absent => {}
+            }
+        }
+        worker_registry::load(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(recorded)
     }
 
     /// Erase the retired session's journal before releasing its publication sequence.
@@ -1847,6 +1904,34 @@ mod tests {
             .begin_spawn_request("s-fence-cancel")
             .expect("cancelled stop must not strand admission");
         drop(fresh);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pre_birth_worker_counts_until_retirement_begins() {
+        let _home = isolate_home();
+        let sup = Supervisor::new(VecSink::new());
+        let id = "s-pre-birth-retirement";
+        let lease = sup.test_hold_starting(id);
+        assert!(sup.has_unstopped_worker(id));
+        assert!(!sup.has_reachable_worker(id));
+        let admission_fence = sup.fence_spawn_admission(id);
+        assert!(
+            sup.has_unstopped_worker(id),
+            "an admission fence is not a stop"
+        );
+        drop(admission_fence);
+
+        let stop = sup
+            .begin_stop_request(id, "user_stopped", None, false)
+            .await;
+        assert!(lease.cancellation().is_cancelled());
+        assert!(!sup.has_unstopped_worker(id));
+        drop(stop);
+        assert!(
+            !sup.has_unstopped_worker(id),
+            "cancelled construction still owes retirement"
+        );
     }
 
     #[tokio::test]

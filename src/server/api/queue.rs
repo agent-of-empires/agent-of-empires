@@ -131,6 +131,9 @@ pub async fn queue_enqueue(
     ) {
         return (status, msg).into_response();
     }
+    if let Some(refused) = state.session_service.undeliverable_message(&id).await {
+        return refused.response();
+    }
 
     // Decode, validate and capability-gate the attachments exactly as the live
     // prompt path does.

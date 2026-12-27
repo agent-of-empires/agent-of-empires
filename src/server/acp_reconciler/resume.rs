@@ -364,7 +364,6 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
         return ResumeOutcome::Retry;
     }
 
-    // Take the lease before any preparation so a stop landing from here on is honored.
     let probe_id = id.clone();
     let mut legacy = None;
     let record = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -414,10 +413,18 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
             return ResumeOutcome::Retry;
         }
     };
+    let sandboxed = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|i| i.id == id && i.is_sandboxed());
     let mut decision = record.as_ref().map_or(AdoptDecision::FreshSpawn, |r| {
         adopt_decision(
             worker_registry::is_record_live(r),
-            worker_registry::is_build_current(r),
+            // A worker whose replacement `sandbox.required` would refuse stays on its old build.
+            worker_registry::is_build_current(r)
+                || crate::session::config::enforce_sandbox(sandboxed).is_err(),
             worker_registry::is_runner_current(r),
             target.holds_live_work,
         )
@@ -449,6 +456,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
             )
         })
         .map(crate::acp::runner_lifecycle::RunnerIdentity::from_record);
+    // Take the lease before launch preparation so a stop landing from here on is honored.
     let mut reservation = match admit(
         &state,
         &id,
@@ -506,7 +514,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                 match timeout_at(attach_deadline, attach).await {
                     Ok(Ok(())) => {
                         // Flagged only once attached: a failed attach respawns on the current binary.
-                        if decision == AdoptDecision::AdoptStaleForDrain {
+                        // An old build kept for `sandbox.required` is flagged too, to be replaced
+                        // once the setting allows it.
+                        if !worker_registry::is_build_current(&record) {
                             state.acp_supervisor.mark_build_respawn_pending(&id);
                         }
                         tracing::info!(
@@ -620,6 +630,10 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                 }
             }
             AdoptDecision::RespawnStaleIdle => {
+                // A policy change during admission must not retire an attachable host runner.
+                if crate::session::config::enforce_sandbox(sandboxed).is_err() {
+                    return ResumeOutcome::Retry;
+                }
                 tracing::info!(
                     target: "acp.supervisor",
                     session = %id,
@@ -1227,16 +1241,7 @@ pub(crate) async fn trigger_resume_observing(
 /// Mark adopted, build-stale workers for respawn before retiring them once their turn drains.
 pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
     for id in state.acp_supervisor.respawn_pending_ids() {
-        if state
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|row| row.id == id && row.terminal_handoff.is_some())
-        {
-            continue;
-        }
-        // A failed probe counts as busy so a live turn is never killed.
+        // A failed or indeterminate probe cannot authorize retirement.
         let busy = query_flushed(
             &state.acp_supervisor,
             &state.acp_event_store,
@@ -1245,23 +1250,60 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
             |s, id| s.holds_live_work(id),
         )
         .await;
-        if !matches!(
-            busy,
-            Some(Ok(crate::acp::event_store::ControlKnowledge::Known(false)))
-        ) {
+        if !matches!(busy, Some(Ok(Known(false)))) {
             continue;
         }
+        // Re-read after the probe: neither a handoff, an unresolved choice, nor a
+        // host with sandbox.required can start the replacement.
+        let row = {
+            let instances = state.instances.read().await;
+            instances.iter().find(|row| row.id == id).map(|row| {
+                (
+                    row.terminal_handoff.is_some() || row.require_resolved_acp_selection().is_err(),
+                    row.is_sandboxed(),
+                )
+            })
+        };
+        if row.is_some_and(|(held, sandboxed)| {
+            held || crate::session::config::enforce_sandbox(sandboxed).is_err()
+        }) {
+            continue;
+        }
+        let record = match worker_registry::try_registry_lock(&id) {
+            Ok(Some(registry)) => match registry.record() {
+                Ok(record) => record,
+                Err(error) => {
+                    tracing::warn!(target: "acp.supervisor", session = %id, %error,
+                        "stale worker owner unreadable; retaining the restart mark");
+                    continue;
+                }
+            },
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(target: "acp.supervisor", session = %id, %error,
+                    "stale worker registry unavailable; retaining the restart mark");
+                continue;
+            }
+        };
+        // A worker started since the mark already runs this build.
+        if record
+            .as_ref()
+            .is_some_and(worker_registry::is_build_current)
+        {
+            state.acp_supervisor.clear_respawn_pending(&id);
+            continue;
+        }
+        let running = state.acp_supervisor.running_identity(&id);
+        if let (Some(running), Some(record)) = (running, record.as_ref()) {
+            if !running.owns_record(record) {
+                continue;
+            }
+        }
         tracing::info!(target: "acp.supervisor", session = %id, reason = "build_stale", "stale structured view worker drained; respawning");
-        let generation = state
-            .acp_supervisor
-            .running_identity(&id)
-            .map(|identity| identity.generation)
-            .or_else(|| {
-                worker_registry::load(&id)
-                    .ok()
-                    .flatten()
-                    .map(|r| r.generation)
-            });
+        let generation = record
+            .as_ref()
+            .map(|record| record.generation)
+            .or_else(|| running.map(|identity| identity.generation));
         // With nothing naming the runner, a marker written by the stop that removed the record stands.
         if let Some(generation) = generation {
             if let Err(error) = worker_registry::mark_restart_pending(&id, generation) {
@@ -1270,9 +1312,11 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
                 continue;
             }
         }
-        if let Err(error) = worker_registry::terminate_and_wait(&id).await {
-            tracing::warn!(target: "acp.supervisor", session = %id, %error, "runtime termination unproven; retaining restart marker");
-            continue;
+        if let Some(record) = record {
+            if let Err(error) = worker_registry::terminate_record_and_wait(record, ()).await {
+                tracing::warn!(target: "acp.supervisor", session = %id, %error, "runtime termination unproven; retaining restart marker");
+                continue;
+            }
         }
         state.acp_supervisor.clear_respawn_pending(&id);
     }
@@ -1971,6 +2015,32 @@ while True:
             .replay_from(id, 0)
             .expect("read retained events")
             .is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_drained_stale_host_worker_stays_when_a_sandbox_is_required() {
+        let id = "sess-stale-required";
+        let (_home, state, _project) = test_state(id);
+        let mut worker = crate::acp::supervisor::test_support::save_child_record(id);
+        let current = worker_registry::load(id).unwrap().unwrap();
+        let mut stale = current.clone();
+        stale.build_version = format!("{}-stale", current.build_version);
+        worker_registry::save(&stale).unwrap();
+        state.acp_supervisor.mark_build_respawn_pending(id);
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+
+        respawn_drained_stale_workers(&state).await;
+        assert_eq!(state.acp_supervisor.respawn_pending_ids(), [id]);
+        assert_eq!(worker_registry::peek_restart_marker(id), None);
+        assert!(worker.0.try_wait().unwrap().is_none());
+
+        // A current worker installed before policy allows host launches must not be retired.
+        worker_registry::save(&current).unwrap();
+        crate::session::update_config(|config| config.sandbox.required = false).unwrap();
+        respawn_drained_stale_workers(&state).await;
+        assert!(state.acp_supervisor.respawn_pending_ids().is_empty());
+        assert!(worker.0.try_wait().unwrap().is_none());
     }
 
     #[tokio::test]

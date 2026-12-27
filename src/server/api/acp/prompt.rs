@@ -45,6 +45,7 @@ fn resume_failed_response(err: &SupervisorError) -> Response {
         err,
         SupervisorError::Acp(AcpError::ConnectionUnavailable(_) | AcpError::Establishment(_))
             | SupervisorError::Establishment(_)
+            | SupervisorError::SandboxRequired(_)
     ) {
         return supervisor_error_response("worker unavailable", err);
     }
@@ -223,6 +224,7 @@ pub async fn acp_prompt(
             crate::server::api::start_blocked_response(blocked)
         }
         Err(PromptSubmitError::Ignored) => ignored_refused(),
+        Err(PromptSubmitError::Sandbox(refused)) => refused.response(),
         Err(PromptSubmitError::InvalidPromptId(message)) => {
             (StatusCode::BAD_REQUEST, message).into_response()
         }
@@ -249,6 +251,7 @@ pub async fn acp_prompt(
             }
             SendTurnError::SessionNotFound => session_not_found(),
             SendTurnError::ResumeFailed(e) => resume_failed_response(&e),
+            SendTurnError::Sandbox(refused) => refused.response(),
             SendTurnError::WorkerNotReady
             | SendTurnError::AgentChanged
             | SendTurnError::ContainerMissing
@@ -315,6 +318,7 @@ pub(crate) enum PromptSubmitError {
     AdmissionRefused(Response),
     Blocked(crate::session::StartBlocked),
     Ignored,
+    Sandbox(crate::server::session_service::SandboxRefusal),
     Attachments(StatusCode, String),
     InvalidPromptId(String),
     QueuedPromptGone,
@@ -464,6 +468,7 @@ async fn submit_prompt_locked(
         PromptTouch::WorkerNotReady => return Err(PromptSubmitError::WorkerNotReady),
         PromptTouch::Blocked(blocked) => return Err(PromptSubmitError::Blocked(blocked)),
         PromptTouch::Ignored => return Err(PromptSubmitError::Ignored),
+        PromptTouch::Sandbox(refused) => return Err(PromptSubmitError::Sandbox(refused)),
     };
     // Decided under the guard so the decision and its dispatch are atomic
     // (#3621). The wake already cleared the dormant marker, hence the flag.
@@ -526,6 +531,9 @@ async fn submit_prompt_locked(
         return Err(PromptSubmitError::RevivalRefused);
     }
     if let PromptDispatch::Queued { reason } = dispatch {
+        if let Some(refused) = state.session_service.undeliverable_message(id).await {
+            return Err(PromptSubmitError::Sandbox(refused));
+        }
         // A fresh request supersedes pending intent only after queue admission.
         // The named row is already the parked copy; queueing again would duplicate it.
         let queued_id = if let Some(row) = &queued_row {
@@ -908,6 +916,7 @@ pub async fn acp_prompt_diff_comments(
             return crate::server::api::start_blocked_response(blocked)
         }
         PromptTouch::Ignored => return ignored_refused(),
+        PromptTouch::Sandbox(refused) => return refused.response(),
     };
     let dispatch = state
         .session_service
@@ -945,11 +954,21 @@ pub async fn acp_prompt_diff_comments(
         {
             Ok(ResumeTrigger::NotFound) => return session_not_found(),
             Ok(_) => {}
-            Err(e) => return resume_failed_response(&e),
+            Err(e) => {
+                if !matches!(e, SupervisorError::StopSuperseded(_)) {
+                    if let Some(refused) = state.session_service.undeliverable_message(&id).await {
+                        return refused.response();
+                    }
+                }
+                return resume_failed_response(&e);
+            }
         }
     }
     // Publish only once a worker exists, or the card strands on "running" (#3172).
     if let Err(e) = state.acp_supervisor.wait_until_ready(&id).await {
+        if let Some(refused) = state.session_service.refused_launch(&id).await {
+            return refused.response();
+        }
         return resume_failed_response(&e);
     }
     let journaled = state

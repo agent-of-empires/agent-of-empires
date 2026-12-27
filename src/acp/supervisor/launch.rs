@@ -1573,6 +1573,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         ),
         SupervisorError,
     > {
+        let sandboxed = req.sandbox_info.as_ref().is_some_and(|info| info.enabled);
+        tokio::task::spawn_blocking(move || crate::session::config::enforce_sandbox(sandboxed))
+            .await
+            .map_err(|e| {
+                SupervisorError::InvalidAgentCommand(format!("sandbox check task failed: {e}"))
+            })?
+            .map_err(|error| admission_error(error, &req.session_id))?;
         let (
             resolved_cfg,
             LaunchDefinition {
@@ -2423,7 +2430,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             true,
         )
         .await?;
-        admit_durable_launch(admission.as_ref(), &session_id).await?;
+        admit_durable_attach(admission.as_ref(), &session_id).await?;
         reservation.lease().set_admission(admission.clone());
         let identity = RunnerIdentity::from_record(&record);
         let native_store = capture_attach_store(
@@ -2603,7 +2610,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             .lease()
             .retirement()
             .record_client(&client, false);
-        if let Err(refused) = admit_durable_launch(admission.as_ref(), &session_id).await {
+        if let Err(refused) = admit_durable_attach(admission.as_ref(), &session_id).await {
             let lease = reservation.lease().clone();
             super::teardown::retire_client(&self.lifecycle, &lease, &client, Some(identity)).await;
             drop(client);
@@ -3338,6 +3345,8 @@ fn stop_refusal(
 fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         SupervisorError::Blocked(*blocked)
+    } else if let Some(required) = error.downcast_ref() {
+        SupervisorError::SandboxRequired(*required)
     } else if error.is::<crate::session::SessionGone>() {
         SupervisorError::SessionGone(session_id.to_owned())
     } else if error.is::<crate::session::LifecycleReservationError>() {
@@ -3535,7 +3544,7 @@ async fn capture_attach_store(
     let journal = journal.ok_or(EstablishmentRefusal::Unconfirmed)?;
     let captured = admission.clone();
     let id = session_id.to_owned();
-    with_durable_launch(Some(admission), session_id.to_owned(), move || {
+    with_durable_row(Some(admission), session_id.to_owned(), false, move || {
         let validate = || -> anyhow::Result<Option<crate::session::ExecutionBinding>> {
             let row = captured
                 .store
@@ -3575,10 +3584,28 @@ async fn admit_durable_launch(
     with_durable_launch(admission.cloned(), session_id.to_owned(), || Ok(())).await
 }
 
+/// Recheck durable authority when attaching. `sandbox.required` governs new processes,
+/// not an existing runner.
+async fn admit_durable_attach(
+    admission: Option<&super::LaunchAdmission>,
+    session_id: &str,
+) -> Result<(), SupervisorError> {
+    with_durable_row(admission.cloned(), session_id.to_owned(), false, || Ok(())).await
+}
+
 /// The blocking producer owns the native birth check, child spawn and publication.
 pub async fn with_durable_launch<T: Send + 'static>(
     admission: Option<super::LaunchAdmission>,
     session_id: String,
+    operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
+) -> Result<T, SupervisorError> {
+    with_durable_row(admission, session_id, true, operation).await
+}
+
+async fn with_durable_row<T: Send + 'static>(
+    admission: Option<super::LaunchAdmission>,
+    session_id: String,
+    starts_process: bool,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
     let Some(mut admission) = admission else {
@@ -3633,6 +3660,10 @@ pub async fn with_durable_launch<T: Send + 'static>(
                     {
                         return Err(SupervisorError::spawn_cancelled(session_id));
                     }
+                }
+                if starts_process {
+                    crate::session::config::enforce_sandbox(row.is_sandboxed())
+                        .map_err(|error| admission_error(error, &session_id))?;
                 }
                 if row.lifecycle_generation != admission.generation
                     || row.status == crate::session::Status::Stopped
@@ -5250,6 +5281,26 @@ time.sleep(60)
             route(&custom, Some(false), "/other"),
             (Some(custom.clone()), Some(custom.clone()))
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_required_refuses_a_host_worker() {
+        let _home = isolate_home();
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        let (launcher, launches) = counting_failing_launcher();
+        let sup = Supervisor::new(VecSink::new()).with_launcher(launcher);
+        let refused = sup
+            .spawn(
+                spawn_request("required-host"),
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(SupervisorError::SandboxRequired(_))),
+            "{refused:?}"
+        );
+        assert_eq!(launches.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     /// #4116: the handshake holds no lifecycle lock, so an archive (which a TUI takes on its

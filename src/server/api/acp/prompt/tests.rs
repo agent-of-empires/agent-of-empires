@@ -478,6 +478,118 @@ async fn failing_start_state(
     (state, launches)
 }
 
+/// The setting turned on after the prompt was admitted: the resume's own refusal is named.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_launch_refused_after_the_prompt_check_answers_sandbox_required() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-refused-launch";
+    let (state, launches) = failing_start_state(id, false).await;
+    assert!(matches!(
+        state
+            .session_service
+            .touch_and_wake_on_prompt(id, false)
+            .await,
+        PromptTouch::Touched { .. }
+    ));
+    for (config, refusal) in [
+        ("[sandbox]\nrequired = true\n", Some("sandbox_required")),
+        ("not toml", Some("sandbox_config_unreadable")),
+        ("", None),
+    ] {
+        std::fs::write(crate::session::config::config_path().unwrap(), config).unwrap();
+        let sent = state
+            .session_service
+            .send_turn(
+                &SessionCaller::User,
+                id,
+                SendTurnRequest {
+                    resume_reservation: None,
+                    resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
+                    text: "wake up",
+                    attachments: &[],
+                    woke_idle_dormant: false,
+                    prompt_ids: Vec::new(),
+                    synthesized: false,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                    origin_session: None,
+                    no_revive: false,
+                },
+            )
+            .await;
+        let code = match &sent {
+            Err(SendTurnError::Sandbox(refused)) => Some(refused.code().as_str()),
+            Err(SendTurnError::WorkerNotReady) => None,
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("sent without a worker"),
+        };
+        assert_eq!(code, refusal);
+        let expected = usize::from(refusal.is_none());
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), expected);
+    }
+}
+
+/// With `sandbox.required` on, a host session takes a queued or scheduled message only while
+/// a worker can deliver it.
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_required_refuses_messages_no_worker_can_deliver() {
+    use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
+    use crate::server::api::scheduled_prompts::scheduled_prompts_update;
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-undeliverable";
+    let state = structured_state(id, true).await;
+    let enqueue = |prompt: &str| {
+        let request = serde_json::from_value::<EnqueueRequest>(
+            serde_json::json!({ "id": prompt, "text": "later" }),
+        );
+        let (state, id) = (State(state.clone()), Path(id.to_string()));
+        async { queue_enqueue(state, id, dashboard_headers(), Ok(Json(request.unwrap()))).await }
+    };
+    let schedule = |action: &str, prompt: &str| {
+        let action = serde_json::json!({
+            "action": action, "id": prompt, "text": "later", "due_at": null,
+        });
+        let (state, id) = (State(state.clone()), Path(id.to_string()));
+        async {
+            scheduled_prompts_update(state, id, Json(serde_json::from_value(action).unwrap())).await
+        }
+    };
+    let ok = |response: Response| assert_eq!(response.status(), StatusCode::OK);
+    let refused = |response: Response, expected: &str| {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            expected
+        );
+    };
+
+    ok(schedule("create", "saved").await.into_response());
+    let config = crate::session::config::config_path().unwrap();
+    for (contents, code) in [
+        ("[sandbox]\nrequired = true\n", "sandbox_required"),
+        ("not toml", "sandbox_config_unreadable"),
+    ] {
+        std::fs::write(&config, contents).unwrap();
+        refused(enqueue("q1").await.into_response(), code);
+        refused(schedule("create", "new").await.into_response(), code);
+        // A retry of the save made before either refusal.
+        ok(schedule("create", "saved").await.into_response());
+    }
+    ok(schedule("cancel", "saved").await.into_response());
+    state.acp_supervisor.test_insert_worker(id).await;
+    // A Running slot without exact Native custody does not lift the policy.
+    std::fs::write(&config, "[sandbox]\nrequired = true\n").unwrap();
+    refused(enqueue("q1").await.into_response(), "sandbox_required");
+    refused(
+        schedule("create", "new").await.into_response(),
+        "sandbox_required",
+    );
+    let service = &state.session_service;
+    assert!(service.queued_prompts_snapshot(id).await.is_empty());
+    assert!(service.scheduled_prompts(id).await.unwrap().is_empty());
+}
+
 /// #3172: an idle-dormant wake must release `instance_lock` before awaiting
 /// the worker (the spawn needs it), and must not publish a prompt no worker
 /// received. A held reservation stands in for a spawn in flight.
@@ -608,6 +720,7 @@ async fn a_rejected_enqueue_keeps_the_pending_turn_and_an_accepted_one_clears_it
                 Some(seeded.clone())
             );
             assert_eq!(persisted_pending_turn(&state, &id).await, Some(seeded));
+            crate::session::update_config(|config| config.sandbox.required = true).unwrap();
             let response = acp_prompt(
                 State(Arc::clone(&state)),
                 Path(id.clone()),
@@ -637,10 +750,99 @@ async fn a_rejected_enqueue_keeps_the_pending_turn_and_an_accepted_one_clears_it
             assert_eq!(on_disk.queued_prompts.len(), 1);
             assert_eq!(on_disk.queued_prompts[0].text, "follow up");
             assert!(on_disk.pending_initial_turn.is_none());
+
+            use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
+            use crate::server::api::scheduled_prompts::scheduled_prompts_update;
+            let enqueued = queue_enqueue(
+                State(state.clone()),
+                Path(id.clone()),
+                dashboard_headers(),
+                Ok(Json(
+                    serde_json::from_value::<EnqueueRequest>(
+                        serde_json::json!({"id": "explicit", "text": "later"}),
+                    )
+                    .unwrap(),
+                )),
+            )
+            .await
+            .into_response();
+            assert_eq!(enqueued.status(), StatusCode::OK);
+            let scheduled = scheduled_prompts_update(
+                State(state.clone()),
+                Path(id),
+                Json(
+                    serde_json::from_value(serde_json::json!({
+                        "action": "create", "id": "saved", "text": "later", "due_at": null,
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .into_response();
+            assert_eq!(scheduled.status(), StatusCode::OK);
             live.client.shutdown().await.unwrap();
         })
     })
     .await;
+}
+
+/// An unavailable host cannot take new intent, displace the continuation, or publish a card.
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_policy_does_not_consume_pending_prompt_intent() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-sandbox-5253";
+    let state = structured_state(id, true).await;
+    state
+        .session_service
+        .set_pending_initial_turn(
+            id,
+            "queued before the park".to_owned(),
+            Vec::new(),
+            crate::daemon::PromptOrigin::Unknown,
+        )
+        .await;
+    let seeded = persisted_pending_turn(&state, id)
+        .await
+        .expect("continuation stored");
+    for (config, code) in [
+        ("[sandbox]\nrequired = true\n", "sandbox_required"),
+        ("not toml", "sandbox_config_unreadable"),
+    ] {
+        std::fs::write(crate::session::config::config_path().unwrap(), config).unwrap();
+        let response = acp_prompt(
+            State(state.clone()),
+            Path(id.to_owned()),
+            dashboard_headers(),
+            prompt_req("follow up"),
+        )
+        .await
+        .into_response();
+        let diff = acp_prompt_diff_comments(
+            State(state.clone()),
+            Path(id.to_owned()),
+            diff_req("review this"),
+        )
+        .await
+        .into_response();
+        for response in [response, diff] {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(response.headers()[crate::daemon::ERROR_CODE_HEADER], code);
+        }
+        assert!(state
+            .session_service
+            .queued_prompts_snapshot(id)
+            .await
+            .is_empty());
+        assert_eq!(
+            persisted_pending_turn(&state, id).await,
+            Some(seeded.clone())
+        );
+        assert!(!published(&state, id, |event| matches!(
+            event,
+            Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. }
+        )));
+    }
 }
 
 /// A Stop pressed right after Enter must wait out the prompt submission rather

@@ -802,6 +802,39 @@ async fn await_background_agent_resolved(
     fold_background_journal(&fixture.store, &fixture.client.id)
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_required_reattaches_a_live_host_worker() {
+    managed::with_managed(|scope| {
+        Box::pin(async move {
+            let live = crate::server::test_support::managed_control_session(
+                scope,
+                "required-live",
+                "claude",
+                None,
+            )
+            .await;
+            let owner = live.client.actual().connected_runner().unwrap();
+            let methods = live.native.requests();
+            crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+            let attached = scope
+                .reconcile_after(live.client, |state, id| async move {
+                    let record = worker_registry::load_strict(&id).unwrap().unwrap();
+                    state
+                        .acp_supervisor
+                        .attach(id, record.cwd, record.additional_dirs, false, None)
+                        .await
+                        .unwrap();
+                })
+                .await;
+            attached.ready().await;
+            assert_eq!(attached.actual().connected_runner(), Some(owner));
+            assert_eq!(live.native.requests(), methods);
+        })
+    })
+    .await;
+}
+
 /// The primary daemon-restart path: the worker `attach` just reached is
 /// provably alive, so an orphaned launch with a real transcript resumes
 /// tailing instead of being eagerly detached, and the tailer picks up the

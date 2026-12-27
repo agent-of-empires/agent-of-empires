@@ -1149,6 +1149,99 @@ impl<S: BroadcastSink> Supervisor<S> {
         Some(target)
     }
 
+    /// Caller holds native lifecycle exclusion through the journal removal and the scope update.
+    pub fn prepare_unretired_handoff_rebase<'a>(
+        &self,
+        row: &'a crate::session::Instance,
+        storage: &crate::session::Storage,
+    ) -> anyhow::Result<impl FnOnce() -> anyhow::Result<()> + 'a> {
+        use crate::acp::establishment::{EstablishmentRefusal, NativeSessionPermission};
+
+        let prepared = (|| -> anyhow::Result<_> {
+            let (lease, running) = {
+                let lifecycle = lock_recover(&self.lifecycle);
+                let Some(lease) = lifecycle.current_lease(&row.id) else {
+                    return Ok(None);
+                };
+                (
+                    lease,
+                    lifecycle.running(&row.id).and_then(|(_, owner)| owner),
+                )
+            };
+            let Some(source) = lease.native_scope()? else {
+                anyhow::ensure!(
+                    row.acp_session_id.is_none(),
+                    EstablishmentRefusal::Unconfirmed
+                );
+                return Ok(None);
+            };
+            let custody = lease
+                .retirement()
+                .identity_scope()
+                .ok_or(EstablishmentRefusal::Unconfirmed)?;
+            anyhow::ensure!(
+                running == Some(custody.owner)
+                    && !lease.cancellation().is_cancelled()
+                    && custody.source_context == Some(source.context)
+                    && custody.matches(row),
+                EstablishmentRefusal::Superseded
+            );
+            let projection = lease
+                .retirement()
+                .establishment_projection()
+                .ok_or(EstablishmentRefusal::Unconfirmed)?;
+            let receipt = projection
+                .receipt_snapshot()
+                .ok_or(EstablishmentRefusal::Unconfirmed)?;
+            let applied = projection
+                .applied()
+                .ok_or(EstablishmentRefusal::Unconfirmed)?;
+            let current = receipt.current_applied_postimage(row, storage, &custody.owner)?;
+            anyhow::ensure!(
+                current.attempt_id == applied.attempt_id
+                    && current.choice == applied.choice
+                    && source.choice.as_deref() == Some(&current.choice)
+                    && custody.scope.context == current.context,
+                EstablishmentRefusal::Superseded
+            );
+            let registry = worker_registry::try_registry_lock(&row.id)?
+                .ok_or(worker_registry::RegistryBusy)?;
+            NativeSessionPermission::check_stamp_owner(&receipt, &registry)?;
+            Ok(Some((lease, source, custody, registry)))
+        })()?;
+
+        Ok(move || {
+            let Some((lease, source, custody, _registry)) = prepared else {
+                return Ok(());
+            };
+            let retirement = lease.retirement();
+            let mut identity = lock_recover(&retirement.identity_scope);
+            let mut binding = lock_recover(&retirement.binding_checkpoint);
+            if lease.cancellation().is_cancelled() {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                identity
+                    .as_ref()
+                    .is_some_and(|scope| Arc::ptr_eq(scope, &custody))
+                    && binding.as_ref().is_some_and(|checkpoint| {
+                        checkpoint.source_context == source.context
+                            && checkpoint.destination.context == custody.scope.context
+                            && checkpoint.destination.choice == custody.scope.choice
+                    })
+                    && lease.resolve_establishment_scope(
+                        &source,
+                        custody.scope.clone(),
+                        row.lifecycle_generation,
+                    ),
+                EstablishmentRefusal::Superseded
+            );
+            *identity = None;
+            *binding = None;
+            Ok(())
+        })
+    }
+
     pub fn capture_worker_retirement(
         &self,
         session_id: &str,

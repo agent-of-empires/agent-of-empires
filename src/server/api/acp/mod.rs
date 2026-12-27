@@ -220,6 +220,9 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
         SupervisorError::Blocked(blocked) => {
             return crate::server::api::start_blocked_response(*blocked);
         }
+        SupervisorError::SandboxRequired(required) => {
+            return crate::server::api::sandbox_required_response(required)
+        }
         SupervisorError::SessionGone(_) => return session_not_found(),
         SupervisorError::Acp(_) | SupervisorError::InvalidAgentCommand(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -233,6 +236,7 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
 /// typed refusals `launch_error_response` maps.
 fn is_store_write_failure(error: &anyhow::Error) -> bool {
     !(error.is::<crate::session::StartBlocked>()
+        || error.is::<crate::session::config::SandboxRequired>()
         || error.is::<crate::session::SessionGone>()
         || error.is::<crate::session::LifecycleReservationError>()
         || error.is::<crate::session::NativeStoreUnavailable>())
@@ -353,6 +357,9 @@ async fn launch_store_for(
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         return crate::server::api::start_blocked_response(*blocked);
+    }
+    if let Some(required) = error.downcast_ref::<crate::session::config::SandboxRequired>() {
+        return crate::server::api::sandbox_required_response(required);
     }
     if let Some(login) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
         return crate::server::api::sandbox_login_required_response(login);

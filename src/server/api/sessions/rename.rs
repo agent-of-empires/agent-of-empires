@@ -962,7 +962,7 @@ async fn edit_session(
     // Never call the supervisor while a storage/publication lock is held.
     drop(lifecycle);
     if moves_workspace || after.source_profile != before.source_profile {
-        quiesce_structured_worker(state, id, before.is_structured()).await?;
+        quiesce_structured_worker(state, id, &before).await?;
     }
     #[cfg(test)]
     if recovered.is_some() {
@@ -1369,16 +1369,17 @@ fn session_edit_error(
     )
 }
 
-/// Retire a structured worker before moving its cwd or profile, preserving its
-/// Native selection for Load. Callers hold instance exclusion through retirement,
-/// move and persistence; unproven retirement refuses the move.
+/// Retire the captured worker before moving its cwd or profile, only if a replacement is allowed.
 async fn quiesce_structured_worker(
     state: &Arc<AppState>,
     id: &str,
-    is_structured: bool,
+    row: &Instance,
 ) -> Result<(), axum::response::Response> {
-    if !is_structured {
+    if !row.is_structured() {
         return Ok(());
+    }
+    if let Some(refused) = crate::server::api::refuse_host_launch(row.is_sandboxed()) {
+        return Err(refused);
     }
     let retired = async {
         let target = state.acp_supervisor.capture_retirement(id)?;
@@ -1565,6 +1566,9 @@ pub async fn attach_session_project(
                 }
                 AttachError::NotFound => session_not_found(),
                 AttachError::Refused(code) => attach_project_refusal(*code),
+                AttachError::SandboxPolicy(cause) => {
+                    crate::server::api::sandbox_policy_response(cause)
+                }
                 AttachError::Unconfirmed => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 AttachError::TurnInFlight if strict => {
                     attach_project_refusal(ApiErrorCode::SessionRunning)

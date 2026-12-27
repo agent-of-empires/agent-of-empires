@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use super::{
     evict_oldest_settled, prompt_receipt_key, PendingPromptOutcome, PromptReceipt,
-    PromptReceiptScope, QueuePersistFailed, SendTurnContext, SendTurnRequest, SessionCaller,
-    SessionService, Undo, MAX_QUEUED_PROMPTS_PER_SESSION, MAX_QUEUED_TEXT_BYTES,
+    PromptReceiptScope, QueuePersistFailed, SandboxRefusal, SendTurnContext, SendTurnRequest,
+    SessionCaller, SessionService, Undo, MAX_QUEUED_PROMPTS_PER_SESSION, MAX_QUEUED_TEXT_BYTES,
     SCHEDULED_PROMPT_RECEIPT_PREFIX,
 };
 use crate::session::{Instance, ScheduledPrompt};
@@ -57,6 +57,8 @@ pub(crate) enum ScheduledPromptError {
     UnknownSave,
     /// The prompt's delivery state no longer matches the action.
     Stale,
+    /// The message would wait for a worker that may not start.
+    Sandbox(SandboxRefusal),
     NotPersisted,
 }
 
@@ -139,11 +141,23 @@ impl SessionService {
                 .await
                 .map_err(|_| ScheduledPromptError::NotPersisted)?;
         }
+        let refused = match action {
+            ScheduledPromptAction::Cancel { .. } => None,
+            _ => self.undeliverable_message(id).await,
+        };
         self.persist_scheduled_prompts(id, |inst| {
             if !usable_session(inst) {
                 return Err(ScheduledPromptError::NotFound);
             }
+            let previous = refused.map(|refused| (refused, inst.scheduled_prompts.clone()));
             apply_action(inst, action)?;
+            // A repeated save changes nothing, so it still reports the row it made.
+            if let Some((refused, previous)) = previous {
+                if inst.scheduled_prompts != previous {
+                    inst.scheduled_prompts = previous;
+                    return Err(ScheduledPromptError::Sandbox(refused));
+                }
+            }
             Ok(inst.scheduled_prompts.clone())
         })
         .await

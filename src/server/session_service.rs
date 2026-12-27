@@ -741,6 +741,8 @@ pub(crate) enum SendTurnError {
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
     ResumeFailed(crate::acp::supervisor::SupervisorError),
+    /// Pre-publish: the turn has no usable host worker and policy forbids launching one.
+    Sandbox(SandboxRefusal),
     /// Pre-publish: the worker did not become ready within
     /// `WORKER_READY_TIMEOUT` (slow sandbox / spawn). The worker is still
     /// coming; retryable, and nothing was published, so the transcript is
@@ -819,9 +821,59 @@ pub(crate) enum PromptTouch {
     /// any mutation. Checked under the per-session lock, so an ignore that
     /// committed after the caller's own read still wins.
     Ignored,
+    /// Accepting the prompt would require a prohibited host launch.
+    Sandbox(SandboxRefusal),
     WorkerNotReady,
     ControlStateUnavailable,
     AdmissionRefused(axum::response::Response),
+}
+
+/// Why a message that needs a new host worker is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SandboxRefusal {
+    /// `sandbox.required` is on.
+    Required,
+    /// The global config cannot be read, so it may hold the setting.
+    ConfigUnreadable,
+}
+
+impl SandboxRefusal {
+    /// The refusal to launch a worker for a row with this `sandboxed`, if any.
+    fn for_launch(sandboxed: bool) -> Option<Self> {
+        let error = crate::session::config::enforce_sandbox(sandboxed).err()?;
+        if error.is::<crate::session::config::SandboxRequired>() {
+            return Some(Self::Required);
+        }
+        tracing::warn!(target: "server.session_service", %error, "cannot read sandbox.required; refusing new host launches");
+        Some(Self::ConfigUnreadable)
+    }
+
+    fn from_response(response: &axum::response::Response) -> Option<Self> {
+        let code = response.headers().get(crate::daemon::ERROR_CODE_HEADER)?;
+        [Self::Required, Self::ConfigUnreadable]
+            .into_iter()
+            .find(|refused| code == refused.code().as_str())
+    }
+
+    pub(crate) fn code(self) -> crate::daemon::ApiErrorCode {
+        match self {
+            Self::Required => crate::daemon::ApiErrorCode::SandboxRequired,
+            Self::ConfigUnreadable => crate::daemon::ApiErrorCode::SandboxConfigUnreadable,
+        }
+    }
+
+    pub(crate) fn response(self) -> axum::response::Response {
+        super::api::api_error_with_code_header(self.code(), self.to_string())
+    }
+}
+
+impl std::fmt::Display for SandboxRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Required => crate::session::config::SandboxRequired.fmt(f),
+            Self::ConfigUnreadable => f.write_str(super::api::SANDBOX_CONFIG_UNREADABLE),
+        }
+    }
 }
 
 /// Everything [`SessionService::send_turn`] needs beyond the caller and
@@ -862,6 +914,7 @@ impl std::fmt::Display for SendTurnError {
             Self::NotOwner => write!(f, "session was not created by the calling plugin"),
             Self::ModeApplication(e) => write!(f, "mode application failed: {e}"),
             Self::ResumeFailed(e) => write!(f, "worker resume failed: {e}"),
+            Self::Sandbox(refused) => refused.fmt(f),
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
             Self::ControlStateUnavailable => write!(f, "session control state could not be read"),
             Self::Unavailable(unavailable) | Self::UnavailableAfterPublish(unavailable) => write!(
@@ -1137,8 +1190,12 @@ impl SessionService {
         spec.trust_hooks = None;
         spec.trust_review = None;
         spec.skip_on_create = false;
+        // A plugin cannot ask for a host session under `sandbox.required`; the key still hashes
+        // the requested value, so a retry of a create made before it turned on replays.
+        let required = crate::session::config::sandbox_required();
 
         let Some(key) = idempotency_key else {
+            spec.sandbox |= required;
             let outcome = spawn_structured_session(self, spec).await?;
             return Ok((outcome, true));
         };
@@ -1192,6 +1249,7 @@ impl SessionService {
             service: Arc::clone(self),
             scope,
         };
+        spec.sandbox |= required;
         let outcome = spawn_structured_session(self, spec).await?;
         Ok((outcome, true))
     }
@@ -1353,13 +1411,18 @@ impl SessionService {
     ) -> PromptTouch {
         use crate::acp::establishment::EstablishmentRefusal;
         use crate::acp::state::NativeObservationWait;
+        use crate::daemon::AcpWorkerState;
         use crate::session::SessionStore;
         let Ok(state) = self.native_state() else {
             return PromptTouch::WorkerNotReady;
         };
         let mut current_native = self.acp_supervisor.current_native_availability(id).await;
-        let worker_running =
-            self.acp_supervisor.worker_state(id).await == crate::daemon::AcpWorkerState::Running;
+        let worker_state = self.acp_supervisor.worker_state(id).await;
+        let worker_running = worker_state == AcpWorkerState::Running;
+        let can_attach = matches!(
+            worker_state,
+            AcpWorkerState::Absent | AcpWorkerState::Resuming
+        );
         let namespace = state.profile_namespace.clone().read_owned().await;
         let guard = self.instance_lock(id).await.lock_owned().await;
         let (worker_id, profile, title, generation, provider, view, was_idle_dormant) = {
@@ -1430,6 +1493,10 @@ impl SessionService {
                 Ok(Ok(Ok(prepared))) => prepared,
                 Ok(Ok(Err(outcome))) => return outcome,
                 Ok(Err(error)) => {
+                    // A malformed global config can make the native store unavailable too.
+                    if let Some(refused) = self.undeliverable_message(id).await {
+                        return PromptTouch::Sandbox(refused);
+                    }
                     tracing::warn!(target: "server.session_service", session = %id, %error,
                     "canonical prompt wake probe failed");
                     return PromptTouch::WorkerNotReady;
@@ -1440,9 +1507,15 @@ impl SessionService {
                     return PromptTouch::WorkerNotReady;
                 }
             };
-            let needs_resume = expected.is_structured()
-                && (expected.status == crate::session::Status::Stopped
-                    || expected.is_idle_dormant());
+            let needs_resume = prompt_requires_wake(&expected);
+            let sandbox_refusal = if needs_resume {
+                SandboxRefusal::for_launch(expected.is_sandboxed())
+            } else {
+                self.undeliverable_message(id).await
+            };
+            if let Some(refused) = sandbox_refusal {
+                return PromptTouch::Sandbox(refused);
+            }
             let control_unreadable = match self.prompt_native_unavailability(id).await {
                 Ok(Some(unavailable)) => return PromptTouch::Unavailable(unavailable),
                 Ok(None) => false,
@@ -1525,7 +1598,17 @@ impl SessionService {
                 .await
                 {
                     Ok(prepared) => prepared,
-                    Err(response) => return PromptTouch::AdmissionRefused(response),
+                    Err(response) => {
+                        if let Some(refused) = SandboxRefusal::from_response(&response) {
+                            return PromptTouch::Sandbox(refused);
+                        }
+                        if response.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+                            if let Some(refused) = self.host_launch_refusal(id).await {
+                                return PromptTouch::Sandbox(refused);
+                            }
+                        }
+                        return PromptTouch::AdmissionRefused(response);
+                    }
                 }
             } else {
                 (expected, None)
@@ -1572,6 +1655,7 @@ impl SessionService {
         // Runtime-owned wake retains exclusion if its HTTP/plugin caller disappears.
         let _exclusion = (namespace, guard);
         let mut resume_reservation = resume_reservation;
+        let journal = Arc::clone(&self.acp_event_store);
         let mut commit = move || -> anyhow::Result<PromptTouch> {
             let _identity = crate::session::acquire_session_identity_lock()?;
             let _title = crate::session::acquire_session_title_lock(&worker_id)?;
@@ -1599,6 +1683,27 @@ impl SessionService {
                 ) {
                     refused = Some(outcome);
                     anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
+                }
+                if let Some(policy) = SandboxRefusal::for_launch(row.is_sandboxed()) {
+                    let usable = if resume_reservation.is_some() {
+                        false
+                    } else {
+                        match has_deliverable_host_owner(
+                            row,
+                            native.storage(),
+                            current_native.as_mut(),
+                            can_attach,
+                            &journal,
+                        ) {
+                            Ok(usable) => usable,
+                            Err(error) if error.is::<NativeObservationWait>() => return Err(error),
+                            Err(_) => false,
+                        }
+                    };
+                    if !usable {
+                        refused = Some(PromptTouch::Sandbox(policy));
+                        anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
+                    }
                 }
                 if let Some(original) = initial_prompt.as_ref() {
                     let admitted = current_native
@@ -1664,7 +1769,7 @@ impl SessionService {
                     refused = Some(PromptTouch::Unavailable(unavailable));
                     anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
                 }
-                                if let Some((before, moved)) = &account_move {
+                if let Some((before, moved)) = &account_move {
                     if row.tool == before.tool
                         && row.agent_session_binding == before.agent_session_binding
                     {
@@ -1674,7 +1779,7 @@ impl SessionService {
                             "the row changed while the wake carried its conversation; it wakes on its account");
                     }
                 }
-let idle_dormant = was_idle_dormant || row.is_idle_dormant();
+                let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                 let wake = row.is_snoozed() || idle_dormant;
                 apply_prompt_persist_to_disk(row, wake);
                 Ok(idle_dormant)
@@ -1709,11 +1814,19 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                         // No row update committed. All storage locks are free, so the
                         // next probe can recheck the same actor and creation attempt.
                         if !wait.settle_before(observation_deadline).await {
-                            return PromptTouch::Establishment(EstablishmentRefusal::Unconfirmed);
+                            return match self.host_launch_refusal(id).await {
+                                Some(refused) => PromptTouch::Sandbox(refused),
+                                None => {
+                                    PromptTouch::Establishment(EstablishmentRefusal::Unconfirmed)
+                                }
+                            };
                         }
                         commit = retry;
                     }
                     Err(error) => {
+                        if let Some(refused) = self.undeliverable_message(id).await {
+                            return PromptTouch::Sandbox(refused);
+                        }
                         if let Some(refusal) = error.downcast_ref::<EstablishmentRefusal>() {
                             return PromptTouch::Establishment(*refusal);
                         }
@@ -1892,6 +2005,92 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
         .await
     }
 
+    /// Why the session has no worker after a wait for one, if its launch is refused.
+    pub(crate) async fn refused_launch(&self, id: &str) -> Option<SandboxRefusal> {
+        if self.acp_supervisor.worker_state(id).await == crate::daemon::AcpWorkerState::Absent {
+            return self.host_launch_refusal(id).await;
+        }
+        self.undeliverable_message(id).await
+    }
+
+    /// The refusal for a message that would need a new host worker.
+    pub(crate) async fn undeliverable_message(&self, id: &str) -> Option<SandboxRefusal> {
+        let refused = self.host_launch_refusal(id).await?;
+        let (profile, created_at, generation) = {
+            let instances = self.instances.read().await;
+            let row = instances
+                .iter()
+                .find(|row| row.id == id && row.is_structured())?;
+            (
+                row.source_profile.clone(),
+                row.created_at,
+                row.lifecycle_generation,
+            )
+        };
+        let current = self.acp_supervisor.current_native_availability(id).await;
+        let can_attach = matches!(
+            self.acp_supervisor.worker_state(id).await,
+            crate::daemon::AcpWorkerState::Absent | crate::daemon::AcpWorkerState::Resuming,
+        );
+        let journal = Arc::clone(&self.acp_event_store);
+        let id = id.to_owned();
+        let mut current = current;
+        let mut observe = move || -> anyhow::Result<bool> {
+            let fence = crate::session::NativeInputFence::capture_route(
+                &profile, &id, created_at, generation, false, None,
+            )?;
+            Ok(fence
+                .lock_observation_project(
+                    |row, storage| {
+                        if row.is_sandboxed() {
+                            return Ok(true);
+                        }
+                        has_deliverable_host_owner(
+                            row,
+                            storage,
+                            current.as_mut(),
+                            can_attach,
+                            &journal,
+                        )
+                    },
+                    false,
+                )?
+                .is_some_and(|(_, usable)| usable))
+        };
+        let deadline = tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT;
+        loop {
+            let observed = tokio::task::spawn_blocking(move || {
+                let usable = observe();
+                (observe, usable)
+            })
+            .await;
+            match observed {
+                Ok((_, Ok(true))) => return None,
+                Ok((retry, Err(error))) => {
+                    let Ok(wait) = error.downcast::<crate::acp::state::NativeObservationWait>()
+                    else {
+                        return Some(refused);
+                    };
+                    if !wait.settle_before(deadline).await {
+                        return Some(refused);
+                    }
+                    observe = retry;
+                }
+                _ => return Some(refused),
+            }
+        }
+    }
+
+    async fn host_launch_refusal(&self, id: &str) -> Option<SandboxRefusal> {
+        let host = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|row| row.id == id && row.is_structured() && !row.is_sandboxed());
+        host.then(|| SandboxRefusal::for_launch(false)).flatten()
+    }
+
     async fn send_turn_inner(
         self: &Arc<Self>,
         caller: &SessionCaller,
@@ -1922,7 +2121,15 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
         use crate::server::acp_reconciler::ResumeTrigger;
         // Ownership gate, before ANY side effect (no wake, resume, publish, or forward for
         // a denied caller).
-        let (acp_mode_id, yolo_mode, agent_key, profile, project_path, initial_candidate) = {
+        let (
+            acp_mode_id,
+            yolo_mode,
+            agent_key,
+            profile,
+            project_path,
+            initial_candidate,
+            unresolved,
+        ) = {
             let instances = self.instances.read().await;
             let Some(inst) = instances.iter().find(|i| i.id == id) else {
                 return Err(SendTurnError::SessionNotFound);
@@ -1936,6 +2143,7 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                 return Err(SendTurnError::WorkerNotReady);
             }
             let mut initial_candidate = false;
+            let mut unresolved = None;
             if let Err(refusal) = inst.require_resolved_acp_selection() {
                 let original = resume_reservation
                     .as_ref()
@@ -1956,7 +2164,7 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                             if attempt.same_source(original))
                     })
                 {
-                    return Err(SendTurnError::ResumeFailed(refusal.into()));
+                    unresolved = Some(refusal);
                 }
             }
             (
@@ -1966,8 +2174,24 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                 inst.source_profile.clone(),
                 inst.project_path.clone(),
                 initial_candidate,
+                unresolved,
             )
         };
+        let starts_process = woke_idle_dormant
+            || resume_reservation
+                .as_ref()
+                .is_some_and(|reservation| !reservation.lease().is_borrowed_attach());
+        let sandbox_refusal = if starts_process {
+            self.host_launch_refusal(id).await
+        } else {
+            self.undeliverable_message(id).await
+        };
+        if let Some(refused) = sandbox_refusal {
+            return Err(SendTurnError::Sandbox(refused));
+        }
+        if let Some(refusal) = unresolved {
+            return Err(SendTurnError::ResumeFailed(refusal.into()));
+        }
         let initial = if initial_candidate {
             self.acp_supervisor
                 .prepare_initial_prompt(id, text, attachments)
@@ -2113,7 +2337,20 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                 Err(crate::acp::supervisor::SupervisorError::Acp(
                     crate::acp::acp_client::AcpError::ConnectionUnavailable(unavailable),
                 )) => return Err(SendTurnError::Unavailable(unavailable)),
-                Err(e) => return Err(SendTurnError::ResumeFailed(e)),
+                Err(crate::acp::supervisor::SupervisorError::SandboxRequired(_)) => {
+                    return Err(SendTurnError::Sandbox(SandboxRefusal::Required));
+                }
+                Err(e) => {
+                    if !matches!(
+                        e,
+                        crate::acp::supervisor::SupervisorError::StopSuperseded(_)
+                    ) {
+                        if let Some(refused) = self.undeliverable_message(id).await {
+                            return Err(SendTurnError::Sandbox(refused));
+                        }
+                    }
+                    return Err(SendTurnError::ResumeFailed(e));
+                }
             }
         }
         // Gate the publish below on the worker actually being there.
@@ -2122,8 +2359,33 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
             if let Err(e) = self.acp_supervisor.wait_until_ready(id).await {
                 if let Some(result) = stop_refusal {
                     if let Ok(Ok(error)) = tokio::time::timeout_at(deadline, result).await {
+                        if matches!(
+                            error,
+                            crate::acp::supervisor::SupervisorError::SandboxRequired(_)
+                        ) {
+                            return Err(SendTurnError::Sandbox(SandboxRefusal::Required));
+                        }
+                        if !matches!(
+                            error,
+                            crate::acp::supervisor::SupervisorError::StopSuperseded(_)
+                        ) {
+                            if let Some(refused) = self.refused_launch(id).await {
+                                return Err(SendTurnError::Sandbox(refused));
+                            }
+                        }
                         return Err(SendTurnError::ResumeFailed(error));
                     }
+                }
+                let refused = if matches!(
+                    e,
+                    crate::acp::supervisor::SupervisorError::SandboxRequired(_)
+                ) {
+                    Some(SandboxRefusal::Required)
+                } else {
+                    self.refused_launch(id).await
+                };
+                if let Some(refused) = refused {
+                    return Err(SendTurnError::Sandbox(refused));
                 }
                 if let Some(unavailable) = self
                     .prompt_native_unavailability(id)
@@ -4844,6 +5106,9 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
         }) {
             return;
         }
+        if self.host_launch_refusal(id).await.is_some() {
+            return;
+        }
         let Ok(control) = self.fold_control_state(id).await else {
             return;
         };
@@ -4860,6 +5125,7 @@ let idle_dormant = was_idle_dormant || row.is_idle_dormant();
             if inst.is_idle_dormant()
                 && inst.ensure_startable().is_ok()
                 && inst.require_resolved_acp_selection().is_ok()
+                && SandboxRefusal::for_launch(inst.is_sandboxed()).is_none()
             {
                 inst.idle_dormant_since = None;
             }
@@ -6009,6 +6275,70 @@ fn spec_payload_hash(spec: &StructuredSessionSpec) -> String {
     out
 }
 
+fn prompt_requires_wake(row: &Instance) -> bool {
+    row.is_structured() && (row.status == crate::session::Status::Stopped || row.is_idle_dormant())
+}
+
+/// Called under the canonical row's Native lifecycle fence. A running phase or a
+/// socket path alone cannot exempt an unsandboxed worker from the launch policy.
+fn has_deliverable_host_owner(
+    row: &Instance,
+    storage: &crate::session::Storage,
+    current: Option<&mut crate::acp::state::CurrentNativeAvailability>,
+    can_attach: bool,
+    journal: &crate::acp::event_store::EventStore,
+) -> anyhow::Result<bool> {
+    use crate::process::worker_registry;
+    if prompt_requires_wake(row)
+        || row.ensure_startable().is_err()
+        || !row.launch_is_finalized()
+        || row.terminal_handoff.is_some()
+        || worker_registry::stop_requested(&row.id)
+    {
+        return Ok(false);
+    }
+    if let Some(current) = current {
+        if row.require_resolved_acp_selection().is_err() {
+            return Ok(current.initial_prompt_attempt(row, storage)?.is_some());
+        }
+        let selected = current
+            .scope
+            .choice
+            .as_ref()
+            .is_some_and(|choice| choice.matches(row));
+        return Ok(current.scope.context
+            == crate::acp::state::NativeEventContext::capture(row, storage)?
+            && current.refresh(&row.id, selected)?
+            && current.ready
+            && current.qualify_owner(&row.id)?);
+    }
+    if !can_attach || row.require_resolved_acp_selection().is_err() {
+        return Ok(false);
+    }
+    let Some(registry) = worker_registry::try_registry_lock(&row.id)? else {
+        return Ok(false);
+    };
+    if registry.stop()?.is_some() {
+        return Ok(false);
+    }
+    let Some(record) = registry.record()? else {
+        return Ok(false);
+    };
+    drop(registry);
+    if record.session_id != row.id
+        || record.source_profile.as_deref() != Some(row.source_profile.as_str())
+        || worker_registry::control_protocol_refusal(&record).is_some()
+        || !worker_registry::is_record_live(&record)
+        || !worker_registry::is_runner_current(&record)
+    {
+        return Ok(false);
+    }
+    let owner = crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record);
+    // Qualify the stored route, not a new handshake. Actual reattachment still
+    // needs the original producer and its exact incoming Native receipt.
+    Ok(journal.certified_attach_store(row, storage, &owner).is_ok())
+}
+
 fn prompt_touch_rejection(
     row: &crate::session::Instance,
     generation: u64,
@@ -6537,6 +6867,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn create_probe_waits_for_finalization_and_rejects_an_orphan() {
         let _home = crate::session::test_support::isolate_app_dir();
         let spec = test_spec();
@@ -6583,6 +6914,13 @@ mod tests {
             panic!("must replay finalized result")
         };
         assert_eq!(instance.id, id);
+        // The key is the request's, so a requirement that arrived since does not conflict.
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        let (replayed, created) = service
+            .create_structured_session(test_spec(), Some("cron"), Some("job-1"))
+            .await
+            .unwrap();
+        assert_eq!((replayed.instance.id, created), (id, false));
     }
 
     #[tokio::test]
@@ -10079,11 +10417,34 @@ ready_markers = ["ask anything"]
             "no_revive",
             "unfinished",
             "superseded",
+            "sandbox_required",
+            "sandbox_required_idle",
+            "sandbox_required_socketless_idle",
+            "sandbox_unreadable",
+            "sandbox_unreadable_idle",
         ] {
+            let config = match reason {
+                r if r.starts_with("sandbox_required") => "[sandbox]\nrequired = true\n",
+                r if r.starts_with("sandbox_unreadable") => "not toml",
+                _ => "",
+            };
             let mut visible = Instance::new("prompt-wake", "/tmp/aoe-prompt-wake");
             visible.source_profile = "default".into();
             visible.view = crate::session::View::Structured;
             visible.idle_dormant_since = Some(crate::time::Timestamp::now());
+            if reason.ends_with("_idle") {
+                // Not stopped, but no worker runs, so a prompt would start one.
+                visible.idle_dormant_since = None;
+                visible.status = crate::session::Status::Idle;
+            }
+            if reason == "sandbox_required_socketless_idle" {
+                // Its process runs on, but without a socket nothing can take the prompt.
+                crate::acp::supervisor::test_support::save_agent_record(
+                    &visible.id,
+                    "claude",
+                    false,
+                );
+            }
             let mut persisted = visible.clone();
             match reason {
                 "archived" => persisted.archive(),
@@ -10105,6 +10466,15 @@ ready_markers = ["ask anything"]
             let memory_before = serde_json::to_value(&visible).unwrap();
             let disk_before = std::fs::read(storage.sessions_path()).unwrap();
             let mut status_rx = state.status_tx.subscribe();
+            let config_path = crate::session::config::config_path().unwrap();
+            std::fs::write(&config_path, config).unwrap();
+            if config == "not toml" {
+                // As in the Daemon, whose reload fails on that config.
+                *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+                    code: crate::daemon::ReloadFailureCode::ProfileData,
+                    profiles: vec!["default".into()],
+                };
+            }
             let outcome = if reason == "ignored" {
                 state
                     .session_service
@@ -10116,6 +10486,7 @@ ready_markers = ["ask anything"]
                     .touch_and_wake_on_prompt(&visible.id, reason == "no_revive")
                     .await
             };
+            std::fs::write(&config_path, "").unwrap();
             match reason {
                 "archived" => assert!(matches!(
                     outcome,
@@ -10127,6 +10498,21 @@ ready_markers = ["ask anything"]
                 )),
                 "ignored" => assert!(matches!(outcome, PromptTouch::Ignored)),
                 "no_revive" => assert!(matches!(outcome, PromptTouch::RevivalRefused)),
+                r if r.starts_with("sandbox_required") => {
+                    assert!(
+                        matches!(outcome, PromptTouch::Sandbox(SandboxRefusal::Required)),
+                        "{reason}"
+                    )
+                }
+                "sandbox_unreadable" | "sandbox_unreadable_idle" => {
+                    assert!(
+                        matches!(
+                            outcome,
+                            PromptTouch::Sandbox(SandboxRefusal::ConfigUnreadable)
+                        ),
+                        "{reason}"
+                    )
+                }
                 _ => assert!(matches!(outcome, PromptTouch::WorkerNotReady)),
             }
             assert_eq!(
