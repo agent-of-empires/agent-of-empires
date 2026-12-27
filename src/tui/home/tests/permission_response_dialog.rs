@@ -137,11 +137,13 @@ fn takeover_answers_with_the_declared_reply_keys() {
     else {
         panic!("expected the declaration's response");
     };
-    agent.with_definition(|definition| {
-        let response = definition.permission_response.unwrap();
-        assert_eq!(response.allow, [crate::agents::KeyToken::Literal("y")]);
-        assert_eq!(response.deny, [crate::agents::KeyToken::Literal("n")]);
-    });
+    agent
+        .with_definition(|definition| {
+            let response = definition.permission_response.unwrap();
+            assert_eq!(response.allow, [crate::agents::KeyToken::Literal("y")]);
+            assert_eq!(response.deny, [crate::agents::KeyToken::Literal("n")]);
+        })
+        .expect("declared definition");
 }
 
 #[test]

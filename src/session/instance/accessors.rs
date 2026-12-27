@@ -297,7 +297,7 @@ impl Instance {
     /// included; a wrapper gets none.
     pub fn quick_response_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
         if self.declared_agent().is_some() {
-            return crate::agents::get_agent(&self.tool);
+            return None;
         }
         crate::agents::execution_definition(&self.tool, &self.command).or_else(|| {
             crate::agents::native_definition(&self.tool)
