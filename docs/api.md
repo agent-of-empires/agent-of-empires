@@ -1469,6 +1469,8 @@ authoritative launch settings within the daemon's admitted operation. Omitted
 settings remain unchanged; a refused operation does not persist these edits.
 Structured sessions replace their ACP worker without creating a tmux session.
 The outgoing worker must exit before its replacement is admitted.
+While an agent switch of the session runs, the request returns HTTP `409` with
+`AoE-Error-Code: switch_in_progress`; retry once the switch ends.
 
 `expected_terminal_profile` guards a plain restart: the request must carry
 `aoe-runtime-epoch`, and the session must still be a Terminal session in that
