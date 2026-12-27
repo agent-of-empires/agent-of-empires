@@ -2962,12 +2962,16 @@ mod tests {
         row.source_profile = profile;
         row.swap_account_from("other", false);
         let mut refused = false;
+        let recorded_binding = row.agent_session_binding.clone();
         let moved = carry.and_then(|mut carry| {
             if state.contains("required") {
                 carry.require();
             }
             carry.run_for(&mut row).map_err(|_| refused = true).ok()
         });
+        if refused {
+            assert_eq!(row.agent_session_binding, recorded_binding, "{state}");
+        }
         let launch = row
             .prepare_launch_command(row.conversation_state())
             .unwrap();
@@ -3081,10 +3085,11 @@ mod tests {
             (away, other, "required", Some(true), true, "other-account"),
             (away, other, "stale newer", Some(true), true, "other-account"),
             (away, other, "stale oversize", Some(true), false, "other-account"),
-            (away, other, "stale required oversize", Some(true), false, "other-account"),
+            (away, other, "stale required oversize", None, true, "elsewhere refused"),
+            // One shared root, so the carry only exists for the reserved id.
+            (away, None, "required oversize", None, true, "elsewhere refused"),
             (other, other, "stale newer", Some(false), true, "other-account"),
-            // One store holds the id, so a required copy that fails still refuses.
-            (Some(".claude"), other, "required oversize", None, false, "other-account refused"),
+            (Some(".claude"), other, "required oversize", None, true, ".claude refused"),
             (away, None, "written", Some(true), true, ".claude"),
             (None, None, "written", Some(false), true, ".claude"),
             (None, None, "new profile", Some(true), true, "incoming-account"),
