@@ -186,14 +186,8 @@ impl GitWorktree {
     /// mounted read-write into a sandbox, so its own `gitdir:` line proves nothing:
     /// only the admin dir, outside that mount, can vouch that the link is real.
     pub(super) fn admin_points_back_to(admin: &Path, workdir: &Path) -> bool {
-        let Ok(Some(raw)) = Self::read_pointer(admin, "gitdir") else {
+        let Ok(Some(back)) = Self::worktree_git_file(admin) else {
             return false;
-        };
-        let back = Path::new(raw.trim());
-        let back = if back.is_absolute() {
-            back.to_path_buf()
-        } else {
-            admin.join(back)
         };
         let git_file = workdir.join(".git");
         matches!(
@@ -202,14 +196,22 @@ impl GitWorktree {
         )
     }
 
-    /// The text of a `.git` or `gitdir` file, if there is one. Bounded and without waiting, because
-    /// an agent can put anything there.
-    pub(crate) fn read_pointer(dir: &Path, name: &str) -> anyhow::Result<Option<String>> {
-        let Some(dir) = crate::session::AnchoredDir::find(dir)? else {
+    /// The `<workdir>/.git` that the admin dir's `gitdir` file names, if there is one.
+    pub(crate) fn worktree_git_file(admin: &Path) -> anyhow::Result<Option<PathBuf>> {
+        let Some(path) = Self::read_pointer(admin, "gitdir")? else {
             return Ok(None);
         };
-        let text = dir.read_regular(Path::new(name), 8192)?;
-        Ok(text.and_then(|text| String::from_utf8(text).ok()))
+        let path = relocate::path_from_git_bytes(path.trim_ascii(), "gitdir")?;
+        Ok(Some(admin.join(path)))
+    }
+
+    /// What a `.git` or `gitdir` file says, if there is one. Bounded and without waiting, because
+    /// an agent can put anything there.
+    pub(crate) fn read_pointer(dir: &Path, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        match crate::session::AnchoredDir::find(dir)? {
+            Some(dir) => dir.read_regular(Path::new(name), 8192),
+            None => Ok(None),
+        }
     }
 
     /// `path` with its parent canonicalized and its last component left alone, so a

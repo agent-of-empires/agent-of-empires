@@ -62,13 +62,19 @@ impl Drop for SavedFiles {
 pub struct AttachmentRoot {
     /// The linked worktree around the folder, or the folder itself.
     checkout: PathBuf,
-    /// Tells `checkout` from something else that is there later.
-    inode: u64,
     /// The folder's path in `checkout`.
     path: PathBuf,
-    /// The worktree's directory in the repository, where `gitdir` has its path wherever it moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    admin: Option<PathBuf>,
+    worktree: Option<LinkedWorktree>,
+}
+
+/// Finds a linked worktree again after a move.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct LinkedWorktree {
+    /// Its directory in the repository, where `gitdir` says where it is.
+    admin: PathBuf,
+    /// Tells it from whatever takes its place.
+    inode: u64,
 }
 
 impl AttachmentRoot {
@@ -78,46 +84,40 @@ impl AttachmentRoot {
         each_file(&folder, session_id, |_, _| Ok(()))?;
         let linked = folder.ancestors().find_map(|dir| {
             let git_file = GitWorktree::read_pointer(dir, ".git").ok()??;
-            let admin = GitWorktree::gitfile_target(dir, &git_file)?;
-            admin.join("gitdir").is_file().then_some((dir, admin))
+            let admin = GitWorktree::gitfile_target(dir, &String::from_utf8_lossy(&git_file))?;
+            let inode = dir.metadata().ok()?.ino();
+            let linked = admin.join("gitdir").is_file();
+            linked.then_some((dir, LinkedWorktree { admin, inode }))
         });
-        let (checkout, admin) = match linked {
-            Some((worktree, admin)) => (worktree, Some(admin)),
-            None => (folder.as_path(), None),
-        };
+        let (checkout, worktree) = linked.unzip();
+        let checkout = checkout.unwrap_or(folder.as_path());
         Ok(Self {
             checkout: checkout.into(),
-            inode: checkout.metadata()?.ino(),
             path: folder.strip_prefix(checkout)?.into(),
-            admin,
+            worktree,
         })
     }
 
     /// Removes the files that the Session saved here, and nothing else that was put there. An
     /// error comes with the folder it is about.
     pub(crate) fn remove(&self, session_id: &str) -> Result<(), (PathBuf, anyhow::Error)> {
-        let clean = |checkout: &Path| {
-            let folder = checkout.join(&self.path);
-            each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
-        };
-        let mut here = clean(&self.checkout);
-        if let Ok(now) = self.checkout.metadata() {
-            if now.ino() == self.inode {
-                return here;
+        let mut checkout = self.checkout.clone();
+        if let Some(LinkedWorktree { admin, inode }) = &self.worktree {
+            let git_file = GitWorktree::worktree_git_file(admin);
+            let git_file = git_file.map_err(|error| (admin.clone(), error))?;
+            // `None` if nothing is there.
+            let is_ours = |place: &Path| place.metadata().ok().map(|now| now.ino() == *inode);
+            match (git_file.as_deref().and_then(Path::parent), is_ours(&checkout)) {
+                // Git has given the directory to another worktree.
+                (Some(other), Some(true)) if is_ours(other) != Some(true) => {}
+                (Some(worktree), _) => checkout = worktree.into(),
+                // The worktree is gone, and something else is in its place.
+                (None, Some(false)) => return Ok(()),
+                (None, _) => {}
             }
-            // Something else is there now, so an error says nothing about our files.
-            here = Ok(());
         }
-        let Some(admin) = &self.admin else {
-            return here;
-        };
-        let git_file = GitWorktree::read_pointer(admin, "gitdir");
-        let git_file = git_file.map_err(|error| (admin.clone(), error))?;
-        let git_file = git_file.map(|text| admin.join(text.trim()));
-        match git_file.as_deref().and_then(Path::parent) {
-            Some(worktree) if worktree != self.checkout => clean(worktree),
-            _ => here,
-        }
+        let folder = checkout.join(&self.path);
+        each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
     }
 }
 

@@ -4337,37 +4337,31 @@ mod tests {
     /// A worktree moves when another Session gets a project, a repository when somebody moves it.
     #[test]
     fn attached_files_are_found_after_a_move() {
-        use std::os::unix::fs::PermissionsExt;
-        for worktree_moves in [true, false] {
-            let (tmp, main_repo, worktree, owner) = test_worktree_fixture("feature/moves");
-            let mut folder = worktree.join("packages/app");
-            std::fs::create_dir_all(&folder).unwrap();
-            let root = AttachmentRoot::new(&folder, &owner.id).unwrap();
-            save_in(&folder, &owner.id, None).keep();
-            let to = tmp.path().join("moved");
-            let access = |mode| {
-                std::fs::set_permissions(&worktree, std::fs::Permissions::from_mode(mode)).unwrap();
-            };
-            if worktree_moves {
-                let (from, to) = (worktree.to_str().unwrap(), to.to_str().unwrap());
-                test_git_in(&main_repo, &["worktree", "move", from, to]);
-                folder = Path::new(to).join("packages/app");
-                // Somebody else's folder takes the old place.
-                std::fs::create_dir(&worktree).unwrap();
-                access(0o000);
-            } else {
-                std::fs::rename(&main_repo, &to).unwrap();
-            }
-            let files = folder.join(".aoe-attachments");
-            assert!(files.exists());
-            root.remove(&owner.id).unwrap();
-            assert!(!files.exists(), "worktree_moves={worktree_moves}");
-            if worktree_moves {
-                test_git_in(&main_repo, &["worktree", "remove", to.to_str().unwrap()]);
-                root.remove(&owner.id).unwrap();
-            }
-            access(0o755);
-        }
+        let (tmp, main_repo, worktree, owner) = test_worktree_fixture("feature/moves");
+        let folder = worktree.join("packages/app");
+        std::fs::create_dir_all(&folder).unwrap();
+        let root = AttachmentRoot::new(&folder, &owner.id).unwrap();
+        let attach = || save_in(&folder, &owner.id, None).keep()["id"].clone();
+        let to = tmp.path().join("moved");
+
+        let file = attach();
+        std::fs::rename(&main_repo, &to).unwrap();
+        root.remove(&owner.id).unwrap();
+        assert!(!file.exists());
+        std::fs::rename(&to, &main_repo).unwrap();
+
+        let file = to.join(attach().strip_prefix(&worktree).unwrap());
+        let (from, moved) = (worktree.to_str().unwrap(), to.to_str().unwrap());
+        test_git_in(&main_repo, &["worktree", "move", from, moved]);
+        assert!(file.exists());
+        // A backup takes the old place.
+        std::fs::create_dir_all(&folder).unwrap();
+        let backup = attach();
+        root.remove(&owner.id).unwrap();
+        assert!(!file.exists());
+        test_git_in(&main_repo, &["worktree", "remove", moved]);
+        root.remove(&owner.id).unwrap();
+        assert!(backup.exists());
     }
 
     #[test]
