@@ -488,8 +488,8 @@ fn point_at_unsaved_move(inst: &mut Instance) -> Result<(), String> {
         inst.project_path = holding.to_string_lossy().into_owned();
     } else if holding.exists() && !original.exists() {
         return Err(format!(
-            "the checkout is in {}, but git could not confirm that it belongs to this session; \
-             try again, or move it back to {} yourself",
+            "the checkout is in {0}, but git could not confirm that it belongs to this session; \
+             try again, or run `git worktree move '{0}' '{1}'` in its repository and restore again",
             holding.display(),
             original.display()
         ));
