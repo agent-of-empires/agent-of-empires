@@ -936,11 +936,17 @@ fn render_active(
     let mut total: u16 = rows.iter().map(|(h, _, _)| h).sum();
     // No phone reads half a QR code, so in a small terminal the sentence gets its room.
     let qr_height: u16 = qr_rows.iter().map(|(h, _, _)| h).sum();
-    let qr_fits = qr_width <= row_width as usize && total + qr_height <= content.height;
-    let qr_drawn = !is_tunnel || qr_fits;
+    let qr_drawn = qr_width <= row_width as usize && total + qr_height <= content.height;
     if qr_drawn {
         total += qr_height;
         rows.splice(qr_at..qr_at, qr_rows);
+    } else if qr_height > 0 {
+        let (height, note) = wrapped(Line::styled(
+            "Make the window larger to see a QR code.",
+            dimmed,
+        ));
+        total += height;
+        rows.insert(qr_at, (height, note, None));
     }
     let handoff = handoff_line(*mode, url, one_time.is_some(), qr_drawn);
     if let Some(text) = handoff.filter(|_| scannable) {
@@ -1413,6 +1419,7 @@ mod tests {
             for shown in [
                 "Open the address on any device and type the code, then choose Allow here.",
                 "Code: BCDF-GHJK",
+                "Make the window larger to see a QR code.",
                 "A new one follows.",
                 "URL: https://host.tailnet.ts.net/ ",
                 "Esc: close",
@@ -1444,6 +1451,31 @@ mod tests {
         assert!(draws_qr(&buf));
         assert!(text_in(&buf, buf.area)
             .contains("This QR code holds your access token. It is not a one-time code."));
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_local_view_draws_a_whole_qr_code_or_says_why_not() {
+        let url = format!("http://192.0.2.7:8080/?token={}", "a".repeat(64));
+        let view = view(ServeViewState::Active {
+            mode: ServeMode::Local,
+            transport: None,
+            urls: vec![ServeUrl { label: None, url }],
+            url_index: 0,
+            passphrase: None,
+            funnel: crate::server::tunnel::FunnelReach::Ours,
+            opened_at: Instant::now(),
+            log_offset: 0,
+        });
+        for (height, whole) in [(40, true), (24, false)] {
+            let buf = crate::tui::dialogs::test_render::draw(80, height, |f, _| {
+                render(&view, f, f.area(), &Theme::default())
+            });
+            let screen = text_in(&buf, buf.area);
+            assert_eq!(draws_qr(&buf), whole, "{screen}");
+            assert_eq!(screen.contains("Make the window larger"), !whole);
+            assert!(screen.contains("URL: http://192.0.2.7:8080/ "), "{screen}");
+        }
     }
 
     #[test]
