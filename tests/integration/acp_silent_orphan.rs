@@ -1,7 +1,7 @@
-//! A managed Native prompt cannot be settled by the local silent-orphan heuristic.
+//! The watchdog cancels a managed Native prompt without inventing its completion.
 
 use crate::acp::protocol::{AcpOriginalRequestResult, AcpPromptObservation};
-use crate::acp::state::{Event, TurnIdentity};
+use crate::acp::state::Event;
 use crate::acp::supervisor::test_support::runner_config;
 use crate::server::managed::{shim_node, shim_path, with_managed, ManagedClient, ManagedScope};
 use std::time::{Duration, Instant};
@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 struct TurnOutcome {
     /// None means no usage arrived; Some records whether any update carried cost.
     usage_cost: Option<bool>,
-    identity: Option<TurnIdentity>,
     stopped: Option<String>,
 }
 
@@ -30,15 +29,6 @@ impl TurnOutcome {
                         if marker.is_none() {
                             return;
                         }
-                    }
-                    Event::TurnStarted {
-                        generation,
-                        ordinal,
-                    } => {
-                        self.identity = Some(TurnIdentity {
-                            generation,
-                            ordinal,
-                        });
                     }
                     Event::ToolCallCompleted { content, .. }
                         if marker.is_some_and(|marker| content.contains(marker)) =>
@@ -62,15 +52,6 @@ impl TurnOutcome {
                 Ok(Some(Event::UsageUpdated { usage })) => {
                     self.usage_cost =
                         Some(self.usage_cost.unwrap_or(false) || usage.cost.is_some());
-                }
-                Ok(Some(Event::TurnStarted {
-                    generation,
-                    ordinal,
-                })) => {
-                    self.identity = Some(TurnIdentity {
-                        generation,
-                        ordinal,
-                    });
                 }
                 Ok(Some(Event::Stopped { reason, .. })) => {
                     self.stopped = Some(reason);
@@ -120,20 +101,9 @@ async fn managed_silent_prompt_needs_its_original_result() {
             outcome.await_activity(&mut client, None).await;
             assert_eq!(outcome.usage_cost, Some(false));
             outcome
-                .drain_turn(&mut client, Instant::now() + Duration::from_secs(1))
-                .await;
-            assert_eq!(outcome.stopped, None, "silence cannot settle Native input");
-            let identity = outcome.identity.expect("the original turn was published");
-            client
-                .app_state()
-                .acp_supervisor
-                .cancel_prompt(&client.id, Some(identity))
-                .await
-                .unwrap();
-            outcome
                 .drain_turn(&mut client, Instant::now() + Duration::from_secs(5))
                 .await;
-            assert_eq!(outcome.stopped.as_deref(), Some("cancelled"));
+            assert_eq!(outcome.stopped.as_deref(), Some("prompt_orphaned"));
             let retained = client
                 .app_state()
                 .acp_event_store

@@ -1094,6 +1094,7 @@ impl DaemonControlClient {
     /// Drop a local waiter the daemon abandons before the runner completes the
     /// turn, so the next local prompt is not refused as a duplicate. The
     /// runner's late `PromptCompleted` for the abandoned id is then ignored.
+    #[cfg(test)]
     pub fn release_local_prompt(&self) {
         let mut completion = self.completion.lock().expect("completion mutex poisoned");
         if let PromptCompletion::Pending { prompt_req_id, .. } = &*completion {
@@ -1344,7 +1345,17 @@ pub(super) async fn connect_runner_control(
                 warn!(target: "acp.protocol", frame_kind = ?std::mem::discriminant(&frame), "runner sent a non-Hello frame before admission");
                 return Err(unconfirmed());
             }
-            Ok(None) => return Err(unconfirmed()),
+            Ok(None) => return Err(AcpError::AttachInterrupted),
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                    )
+                }) =>
+            {
+                return Err(AcpError::AttachInterrupted);
+            }
             Err(error) => {
                 warn!(target: "acp.protocol", ?error, "runner Hello decoding failed");
                 return Err(unconfirmed());
@@ -1359,7 +1370,16 @@ pub(super) async fn connect_runner_control(
         .await
         .map_err(|error| {
             warn!(target: "acp.protocol", ?error, "runner Attach write failed");
-            unconfirmed()
+            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                )
+            }) {
+                AcpError::AttachInterrupted
+            } else {
+                unconfirmed()
+            }
         })?;
         Ok((
             read_half,
@@ -1372,7 +1392,7 @@ pub(super) async fn connect_runner_control(
     let (mut read_half, write_half, peer_process, prompt_head, mut native_autonomous) =
         tokio::time::timeout(bound, dial)
             .await
-            .map_err(|_| unconfirmed())??;
+            .map_err(|_| AcpError::AttachTimedOut)??;
 
     info!(
         target: "acp.protocol",
@@ -1754,6 +1774,12 @@ pub(super) async fn connect_runner_control(
                             if scope.correlation() == correlation {
                                 *id = Some(prompt_req_id);
                                 *window = Some(window_id);
+                                if let Some(local) = reader_connection_state
+                                    .native_prompt_window.lock().unwrap().as_mut()
+                                    .filter(|local| Some(local.correlation) == correlation)
+                                {
+                                    local.id = Some(window_id);
+                                }
                             }
                         }
                     }

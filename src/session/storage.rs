@@ -2708,11 +2708,22 @@ impl Storage {
                 .is_some_and(|intent| !intent.is_null()),
             "row retains terminal handoff authority and cannot be decoded"
         );
-        anyhow::ensure!(
-            !row.get("acp_establishment")
-                .is_some_and(|authority| !authority.is_null()),
-            "row retains ACP establishment authority and cannot be decoded"
-        );
+        if let Some(authority) = row
+            .get("acp_establishment")
+            .filter(|value| !value.is_null())
+        {
+            use crate::acp::establishment::AcpEstablishment;
+
+            // Applied records carry no pending effect. Unrecognized or
+            // malformed authority must not be discarded by recovery reads.
+            anyhow::ensure!(
+                matches!(
+                    serde::Deserialize::deserialize(authority),
+                    Ok(AcpEstablishment::Applied { .. })
+                ),
+                "row may retain unresolved ACP establishment authority and cannot be decoded"
+            );
+        }
         Ok(())
     }
 
@@ -5747,17 +5758,24 @@ mod tests {
 
     #[test]
     fn retained_authority_policy_does_not_depend_on_row_label() -> Result<()> {
-        for (field, authority) in [
-            ("terminal_handoff", None),
-            ("terminal_handoff", Some(serde_json::Value::Null)),
+        for (field, authority, retained) in [
+            ("terminal_handoff", None, false),
+            ("terminal_handoff", Some(serde_json::Value::Null), false),
             (
                 "terminal_handoff",
                 Some(serde_json::json!({"id": "retained"})),
+                true,
             ),
-            ("acp_establishment", Some(serde_json::Value::Null)),
+            ("acp_establishment", Some(serde_json::Value::Null), false),
             (
                 "acp_establishment",
                 Some(serde_json::json!({"state": "unknown"})),
+                true,
+            ),
+            (
+                "acp_establishment",
+                Some(serde_json::json!({"state": "applied", "attempt_id": "invalid"})),
+                true,
             ),
         ] {
             let root = tempdir()?;
@@ -5766,7 +5784,6 @@ mod tests {
             let healthy = Instance::new("healthy", "/tmp/healthy");
             let mut corrupt = serde_json::to_value(Instance::new("corrupt", "/tmp/corrupt"))?;
             corrupt["title"] = serde_json::json!(17);
-            let retained = authority.as_ref().is_some_and(|value| !value.is_null());
             if let Some(authority) = authority {
                 corrupt[field] = authority;
             }
@@ -5794,6 +5811,123 @@ mod tests {
             }
             assert_eq!(fs::read(&path)?, bytes);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_applied_row_does_not_hide_healthy_sessions() -> Result<()> {
+        let root = tempdir()?;
+        let path = root.path().join("sessions.json");
+        let storage = Storage::new_for_test_path("applied-row-recovery", path.clone());
+        let healthy = Instance::new("healthy", "/tmp/healthy");
+        let mut corrupt = serde_json::to_value(Instance::new("corrupt", "/tmp/corrupt"))?;
+        corrupt["title"] = serde_json::json!(17);
+        corrupt["acp_session_id"] = serde_json::json!("established");
+        corrupt["acp_establishment"] = serde_json::json!({
+            "state": "applied",
+            "attempt_id": "00000000-0000-0000-0000-000000000001"
+        });
+        let bytes = serde_json::to_vec(&serde_json::json!([healthy, corrupt]))?;
+        fs::write(&path, &bytes)?;
+
+        let rows = storage.load()?;
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            [healthy.id.as_str()]
+        );
+        let quarantine = path.with_file_name("sessions.corrupt.jsonl");
+        let preserved: serde_json::Value = serde_json::from_str(&fs::read_to_string(quarantine)?)?;
+        assert_eq!(preserved, corrupt);
+        assert!(storage.load_instances_complete().is_err());
+        assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn copied_profile_loads_without_reauthorizing_unresolved_attempts() -> Result<()> {
+        use crate::acp::establishment::{
+            EstablishmentBlockReason, EstablishmentExpected, EstablishmentRecoveryAction,
+            EstablishmentRecoveryRequest, EstablishmentRefusal, EstablishmentTarget,
+        };
+
+        let original = tempdir()?;
+        let copied = tempdir()?;
+        let bound = |dir: &Path| -> Result<Storage> {
+            let path = dir.join("sessions.json");
+            let mut store = Storage::new_for_test_path("copied-profile", path);
+            store.files = Some(Box::new(ProfileFiles::open(
+                &store.sessions_path,
+                ProfileRootPolicy::Canonical,
+            )?));
+            Ok(store)
+        };
+        let original = bound(original.path())?;
+        let healthy = Instance::new("healthy", "/tmp/healthy");
+        let mut pending = Instance::new("pending", "/tmp/pending");
+        pending.view = crate::session::View::Structured;
+        pending.acp_session_id = Some("saved".into());
+        let attempt = pending.arm_acp_establishment(&original, None)?;
+        let producer = uuid::Uuid::new_v4();
+        let attempt = pending.bind_acp_producer(&original, &attempt, producer)?;
+        assert!(attempt.matches_pending(&pending, &original)?);
+
+        let mut blocked = Instance::new("blocked", "/tmp/blocked");
+        blocked.view = crate::session::View::Structured;
+        blocked.acp_session_id = Some("another-saved".into());
+        let blocked_attempt = blocked.arm_acp_establishment(&original, None)?;
+        blocked.block_acp_establishment(
+            &original,
+            &blocked_attempt,
+            EstablishmentBlockReason::Rejected,
+        )?;
+        let bytes = serde_json::to_vec(&[&healthy, &pending, &blocked])?;
+        fs::write(&original.sessions_path, &bytes)?;
+        let copied_path = copied.path().join("sessions.json");
+        fs::copy(&original.sessions_path, &copied_path)?;
+        let copied_store = bound(copied.path())?;
+
+        let (rows, _) = copied_store.load_complete_with_groups()?;
+        assert_eq!(rows[0].id, healthy.id);
+        for (row, old) in [(&rows[1], &pending), (&rows[2], &blocked)] {
+            assert_eq!(row.acp_establishment, old.acp_establishment);
+            assert_eq!(row.acp_session_id, old.acp_session_id);
+            assert!(matches!(
+                row.require_resolved_acp_selection(),
+                Err(EstablishmentRefusal::Unresolved)
+            ));
+        }
+        assert!(!blocked_attempt.matches_physical_source(&rows[2], &copied_store)?);
+        let mut restored = rows.into_iter().nth(1).unwrap();
+        let refused = restored
+            .bind_acp_producer(&copied_store, &attempt, producer)
+            .unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<EstablishmentRefusal>(),
+            Some(&EstablishmentRefusal::Superseded)
+        );
+        let revision = EstablishmentExpected::capture(&restored, &copied_store)?.revision()?;
+        let same = EstablishmentRecoveryRequest {
+            revision,
+            action: EstablishmentRecoveryAction::Same,
+        }
+        .resolve(&restored, &copied_store)?;
+        let refused = restored
+            .arm_acp_establishment(&copied_store, Some(&same))
+            .unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<EstablishmentRefusal>(),
+            Some(&EstablishmentRefusal::Superseded)
+        );
+        let fresh = EstablishmentRecoveryRequest {
+            revision,
+            action: EstablishmentRecoveryAction::Fresh,
+        }
+        .resolve(&restored, &copied_store)?;
+        let replacement = restored.arm_acp_establishment(&copied_store, Some(&fresh))?;
+        assert_eq!(replacement.target, EstablishmentTarget::New);
+        assert_ne!(replacement.id, attempt.id);
+        assert!(replacement.matches_pending(&restored, &copied_store)?);
+        assert_eq!(fs::read(&copied_path)?, bytes);
         Ok(())
     }
 

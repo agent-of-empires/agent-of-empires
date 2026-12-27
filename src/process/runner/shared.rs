@@ -163,11 +163,22 @@ enum EstablishmentWait {
     Registry,
 }
 
+struct LiveFreshPredecessor {
+    cache: NativeSessionCache,
+    history_fence: Option<Arc<crate::session::NativeInputFence>>,
+    callback_original: Option<Arc<crate::acp::establishment::NativeCallbackOriginal>>,
+    replay: Option<NativeReplayAccount>,
+    autonomous_latest: Option<control_protocol::NativeAutonomousStamp>,
+    autonomous: Option<Arc<control_protocol::NativeAutonomousSnapshot>>,
+    autonomous_bytes: usize,
+}
+
 enum EstablishmentAdmission {
     Installed {
         owner: crate::acp::runner_lifecycle::RunnerIdentity,
         fence: Arc<crate::session::NativeInputFence>,
         scope: crate::acp::establishment::NativeRequestScope,
+        predecessor: Option<LiveFreshPredecessor>,
     },
     Wait {
         reason: EstablishmentWait,
@@ -514,6 +525,9 @@ pub(super) struct ControlChannel {
     native_loss: Option<QueuedControl>,
     native_loss_delivered: Option<u64>,
     replay: Option<NativeReplayAccount>,
+    // The failed Fresh replay barrier is still sent, but is no longer the
+    // selected session's history after a definite refusal.
+    refused_fresh_replay: Option<NativeReplayAccount>,
     autonomous: Option<Arc<control_protocol::NativeAutonomousSnapshot>>,
     autonomous_bytes: usize,
 }
@@ -553,12 +567,16 @@ impl ControlChannel {
             previous = Some(frame.ordinal);
         }
         if previous.is_some_and(|ordinal| ordinal != delivery.through)
-            || self.replay.as_ref().is_none_or(|account| {
-                account.attempt_id != receipt.attempt.id
-                    || account.notifications != delivery.through
-                    || account.open
-                    || account.lost
-            })
+            || self
+                .replay
+                .iter()
+                .chain(&self.refused_fresh_replay)
+                .all(|account| {
+                    account.attempt_id != receipt.attempt.id
+                        || account.notifications != delivery.through
+                        || account.open
+                        || account.lost
+                })
         {
             delivery.lost = true;
         }
@@ -642,8 +660,9 @@ impl ControlChannel {
             if let Some(frame) = removed.replay {
                 if let Some(replay) = self
                     .replay
-                    .as_mut()
-                    .filter(|replay| replay.attempt_id == frame.attempt_id)
+                    .iter_mut()
+                    .chain(&mut self.refused_fresh_replay)
+                    .find(|replay| replay.attempt_id == frame.attempt_id)
                 {
                     replay.lost = true;
                 }
@@ -2960,7 +2979,7 @@ impl RunnerShared {
         }
         let mut store = store;
         let mut registry_deadline = None;
-        let (owner, fence, scope) = loop {
+        let (owner, fence, scope, predecessor) = loop {
             let shared = Arc::clone(self);
             let original = Arc::clone(&attempt);
             let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -3089,6 +3108,15 @@ impl RunnerShared {
                     store: store.clone().map(Arc::new),
                     operation: None,
                 };
+                let predecessor = handshake.session.take().map(|cache| LiveFreshPredecessor {
+                    cache,
+                    history_fence: native.history_fence.take(),
+                    callback_original: native.callback_original.take(),
+                    replay: channel.replay.take(),
+                    autonomous_latest: native.autonomous_latest.take(),
+                    autonomous: channel.autonomous.take(),
+                    autonomous_bytes: channel.autonomous_bytes,
+                });
                 handshake.session = Some(NativeSessionCache {
                     receipt: Arc::new(NativeEstablishmentReceipt {
                         attempt: Arc::clone(&original),
@@ -3145,6 +3173,7 @@ impl RunnerShared {
                     owner,
                     fence,
                     scope,
+                    predecessor,
                 })
             })
             .await;
@@ -3153,7 +3182,8 @@ impl RunnerShared {
                     owner,
                     fence,
                     scope,
-                })) => break (owner, fence, scope),
+                    predecessor,
+                })) => break (owner, fence, scope, predecessor),
                 Ok(Ok(EstablishmentAdmission::Wait {
                     reason,
                     previous,
@@ -3316,6 +3346,19 @@ impl RunnerShared {
                     HandshakeFailureOrigin::LocalTransport,
                 ),
             };
+            let predecessor = predecessor.filter(|_| {
+                closure.closed
+                    && !closure.lost
+                    && failure_origin == HandshakeFailureOrigin::NativeResponse
+                    && matches!(
+                        outcome,
+                        NativeEstablishmentOutcome::Failed {
+                            reason: EstablishmentBlockReason::Rejected
+                                | EstablishmentBlockReason::Unsupported,
+                        }
+                    )
+            });
+            let restored = predecessor.is_some();
             let frame = {
                 let mut handshake = shared.handshake.lock().await;
                 let cached = handshake
@@ -3349,14 +3392,30 @@ impl RunnerShared {
                         )));
                     }
                 }
-                cached.frame(shared.native_availability(), true)
+                let frame = cached.frame(shared.native_availability(), true);
+                if let Some(previous) = predecessor {
+                    let mut channel = shared.control.lock().await;
+                    let mut native = shared.native_channel.lock().expect("native channel lock");
+                    native.receipt = Some(Arc::clone(&previous.cache.receipt));
+                    native.history_fence = previous.history_fence;
+                    native.postimage = previous.cache.postimage.clone();
+                    native.callback_original = previous.callback_original;
+                    native.autonomous_latest = previous.autonomous_latest;
+                    channel.refused_fresh_replay =
+                        std::mem::replace(&mut channel.replay, previous.replay);
+                    channel.autonomous = previous.autonomous;
+                    channel.autonomous_bytes = previous.autonomous_bytes;
+                    handshake.session = Some(previous.cache);
+                }
+                frame
             };
             shared.control_space.notify_waiters();
             shared
                 .enqueue_handshake(attachment_id, frame, dispatch_release.is_some())
                 .await;
-            drop(dispatch_release);
-            {
+            if restored {
+                shared.control.lock().await.refused_fresh_replay = None;
+            } else {
                 let mut handshake = shared.handshake.lock().await;
                 let cached = handshake
                     .session
@@ -3365,6 +3424,7 @@ impl RunnerShared {
                 assert_eq!(cached.receipt.attempt.id, attempt.id);
                 cached.collector_finished = true;
             }
+            drop(dispatch_release);
             shared.control_space.notify_waiters();
         });
     }

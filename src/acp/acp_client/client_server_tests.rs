@@ -1819,12 +1819,64 @@ done
                         outcome => panic!("unexpected reset outcome: {outcome:?}"),
                     };
                     assert_eq!(actual, expected, "{reply}");
+                    if expected == "unconfirmed" {
+                        assert!(client.send_prompt("must not reach an uncertain conversation", &[]).await.is_err());
+                        assert_eq!(requests(&capture, "session/prompt"), 0);
+                    }
                     assert_eq!(requests(&capture, "session/new"), 2);
                     let _ = client.shutdown().await;
                     scope.finish_conversation_case().await;
                 }
             })
         }).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn native_opencode_empty_reply_recovers_provider_error() {
+        crate::server::managed::with_managed(|scope| {
+            Box::pin(async move {
+                let temp = scope.tempdir();
+                let db = temp.path().join("opencode.db");
+                rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .execute_batch(
+                        r#"CREATE TABLE session_message (
+                            session_id TEXT, type TEXT, time_created INTEGER, data TEXT
+                        );
+                        INSERT INTO session_message VALUES (
+                            'sid-1', 'assistant', 9223372036854775807,
+                            '{"error":{"message":"provider refused this prompt"}}'
+                        );"#,
+                    )
+                    .unwrap();
+                scope.save_environment(&["OPENCODE_DB"]);
+                std::env::set_var("OPENCODE_DB", &db);
+                let (path, _) = FakeAgent::default().write(temp.path());
+                let script = std::fs::read_to_string(&path).unwrap().replace(
+                    r#""sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}"#,
+                    r#""sessionUpdate":"usage_update","used":10,"size":1000,"cost":{"amount":0,"currency":"USD"}"#,
+                );
+                std::fs::write(&path, script).unwrap();
+                let mut config = reset_fake_spawn_config(&path, temp.path());
+                config.agent_key = "opencode".into();
+                config.tool = "opencode".into();
+                let mut client = scope.spawn(config, "opencode-recovered-error").await.unwrap();
+                client.ready().await;
+                client.send_prompt("hello", &[]).await.unwrap();
+                let events = identity_events_until_stop(&mut client).await;
+                assert!(events.iter().any(|event| matches!(event,
+                    Event::PromptRuntimeError { message, evidence: Some(evidence), .. }
+                        if message == "provider refused this prompt"
+                            && evidence.source == crate::session::ErrorEvidenceSource::TranscriptRecovery
+                )));
+                assert!(events.iter().any(|event| matches!(event,
+                    Event::Stopped { reason, .. } if reason == "prompt_failed"
+                )));
+                client.shutdown().await.unwrap();
+            })
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -2454,7 +2506,9 @@ done
             assert!(!events.iter().any(|event| matches!(event,
                 Event::SessionCleared | Event::AcpSessionAssigned { .. }
             )));
-            assert!(client.send_prompt("after failed reset", &[]).await.is_err());
+            assert_eq!(client.selected_native_session(), "sid-1");
+            client.send_prompt("after a refused clear", &[]).await.unwrap();
+            assert_eq!(identity_texts(&identity_events_until_stop(&mut client).await), ["live"]);
         }
         for stored in scope.state.acp_event_store.replay_from(&client.id, 0).unwrap() {
             if matches!(stored.event.as_ref(), Event::AgentMessageChunk { text, .. } if text == "retained" || text == "rejected") {
@@ -2463,7 +2517,7 @@ done
         }
         let wire = std::fs::read_to_string(temp.path().join("identity-capture.ndjson")).unwrap();
         assert_eq!(wire.matches("\"method\":\"session/new\"").count(), 2);
-        assert_eq!(wire.matches("\"method\":\"session/prompt\"").count(), if same_id { 2 } else { 1 });
+        assert_eq!(wire.matches("\"method\":\"session/prompt\"").count(), 2);
         client.shutdown().await.unwrap();
         scope.finish_conversation_case().await;
     } })).await;

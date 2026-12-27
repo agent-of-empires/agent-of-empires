@@ -3989,6 +3989,68 @@ fn admit_restart(
     Ok(())
 }
 
+fn changes_structured_tool(row: &Instance, body: &crate::daemon::RestartSessionBody) -> bool {
+    row.is_structured() && body.tool.as_ref().is_some_and(|tool| *tool != row.tool)
+}
+
+/// A route-changing restart may park a resolved source, but never an unfinished attempt.
+fn check_structured_restart_selection(
+    row: &Instance,
+    parks_conversation: bool,
+) -> Result<(), crate::acp::establishment::EstablishmentRefusal> {
+    use crate::acp::establishment::EstablishmentRefusal;
+    if parks_conversation {
+        if row
+            .acp_establishment
+            .as_ref()
+            .is_some_and(|authority| authority.unresolved())
+        {
+            return Err(EstablishmentRefusal::Unresolved);
+        }
+        // The destination is checked independently, including any parked target it restores.
+        return Ok(());
+    }
+    row.require_resolved_acp_selection()
+}
+
+fn swapped_structured_selection_needs_new(
+    row: &Instance,
+) -> Result<bool, crate::acp::establishment::EstablishmentRefusal> {
+    use crate::acp::establishment::EstablishmentRefusal;
+    if row.selected_acp_target().is_ok() {
+        return Ok(false);
+    }
+    if row.agent_session_id.is_some()
+        || row.pi_session_path.is_some()
+        || row.import_pending == Some(true)
+        || !matches!(row.resume_intent, crate::session::ResumeIntent::Default)
+    {
+        return Err(EstablishmentRefusal::NoSelection);
+    }
+    Ok(true)
+}
+
+fn prepare_swapped_structured_selection(
+    row: &mut Instance,
+    storage: &Storage,
+) -> anyhow::Result<()> {
+    use crate::acp::establishment::{
+        EstablishmentExpected, EstablishmentRecovery, EstablishmentRecoveryAction,
+    };
+    check_structured_restart_selection(row, true)?;
+    let start_new = swapped_structured_selection_needs_new(row)?;
+    // The previous attempt belongs to the parked tool, not to the incoming selection.
+    row.acp_establishment = None;
+    if start_new {
+        let recovery = EstablishmentRecovery {
+            expected: EstablishmentExpected::capture(row, storage)?,
+            action: EstablishmentRecoveryAction::Fresh,
+        };
+        row.arm_acp_establishment(storage, Some(&recovery))?;
+    }
+    Ok(())
+}
+
 fn restore_refused_restart(
     store: &dyn crate::session::SessionStore,
     before: &Instance,
@@ -4245,12 +4307,7 @@ fn reserve_structured_restart(
         probe.acp_establishment == instance.acp_establishment,
         crate::acp::establishment::EstablishmentRefusal::Superseded
     );
-    if !(matches!(restart_origin, RestartOrigin::Explicit)
-        && keeps_prepared_restart_route(body)
-        && probe.prepared_acp_retry().is_some())
-    {
-        probe.require_resolved_acp_selection()?;
-    }
+    let explicit = matches!(restart_origin, RestartOrigin::Explicit);
     let launched = crate::session::conversation_carry::launched_account(&probe).is_some();
     let account_swap = keeps_account(
         &probe,
@@ -4259,7 +4316,14 @@ fn reserve_structured_restart(
             .filter(|target| *target != instance.source_profile),
         body.tool.as_deref(),
     );
+    let parks_conversation = explicit && !account_swap && changes_structured_tool(&probe, body);
+    if !(explicit && keeps_prepared_restart_route(body) && probe.prepared_acp_retry().is_some()) {
+        check_structured_restart_selection(&probe, parks_conversation)?;
+    }
     admit_restart(&mut probe, body, account_swap, launched, false)?;
+    if parks_conversation {
+        swapped_structured_selection_needs_new(&probe)?;
+    }
     if probe.is_sandboxed() {
         // Strictly, under the locks, before the caller stops the worker; the target
         // profile's store when the restart moves the session.
@@ -5526,8 +5590,13 @@ async fn prepare_agent_session_inner(
     let prepared_retry = accepts_prepared_retry
         .then(|| instance.prepared_acp_retry())
         .flatten();
-    if instance.is_structured() && restart.is_some() && prepared_retry.is_none() {
-        if let Err(error) = instance.require_resolved_acp_selection() {
+    if let Some(body) = restart
+        .as_deref()
+        .filter(|_| instance.is_structured() && prepared_retry.is_none())
+    {
+        // The native reservation classifies the tool change before retiring the source.
+        let may_park_conversation = explicit && changes_structured_tool(&instance, body);
+        if let Err(error) = check_structured_restart_selection(&instance, may_park_conversation) {
             return structured_lifecycle_error(&state, error.into());
         }
     }
@@ -5852,6 +5921,11 @@ async fn prepare_agent_session_inner(
                 carry.require();
             }
         }
+        let parks_conversation = explicit_restart
+            && !account_swap
+            && worker_restart
+                .as_deref()
+                .is_some_and(|body| changes_structured_tool(&outgoing, body));
         let mut replaced = ReplacedLaunch::default();
         if let Some(body) = &worker_restart {
             let mut probe = outgoing.clone();
@@ -5966,6 +6040,9 @@ async fn prepare_agent_session_inner(
                     restart_before =
                         (!candidate.is_structured()).then(|| Box::new(candidate.clone()));
                     admit_restart(candidate, body, account_swap, launched, false)?;
+                    if parks_conversation {
+                        prepare_swapped_structured_selection(candidate, target_native.storage())?;
+                    }
                     moved = Some(candidate.clone());
                     Ok(())
                 },
@@ -6113,6 +6190,9 @@ async fn prepare_agent_session_inner(
                         batch_generation.is_some(),
                     )?;
                     row.rebase_acp_generation(native.storage())?;
+                    if parks_conversation {
+                        prepare_swapped_structured_selection(row, native.storage())?;
+                    }
                     return Ok(Some(row.clone()));
                 }
                 let now = crate::time::Timestamp::now();
@@ -6875,6 +6955,76 @@ mod restart_reason_tests {
             crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
             Some(crate::daemon::ApiErrorCode::ManagedResumeRefused(cause))
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn explicit_tool_restart_prepares_new_only_without_a_restored_target() {
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentTarget};
+
+        let _app = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("tool restart", "/tmp/tool-restart");
+        row.view = crate::session::View::Structured;
+        row.status = Status::Idle;
+        row.tool = "claude".into();
+        row.acp_session_id = Some("claude-saved".into());
+        let source = row.arm_acp_establishment(&storage, None).unwrap();
+        assert!(matches!(
+            check_structured_restart_selection(&row, true),
+            Err(crate::acp::establishment::EstablishmentRefusal::Unresolved)
+        ));
+        row.acp_establishment = Some(AcpEstablishment::Applied {
+            attempt_id: source.id,
+        });
+        let body = crate::daemon::RestartSessionBody {
+            tool: Some("codex".into()),
+            ..Default::default()
+        };
+        for saved in [false, true] {
+            let mut candidate = row.clone();
+            if saved {
+                let mut parked = Instance::new("parked tool", "/tmp/tool-restart");
+                parked.tool = "codex".into();
+                parked.acp_session_id = Some("codex-saved".into());
+                parked.swap_tool("claude");
+                candidate.prior_tool_session_ids = parked.prior_tool_session_ids;
+            }
+            storage
+                .update(|rows, _| {
+                    admit_restart(&mut candidate, &body, false, false, false)?;
+                    prepare_swapped_structured_selection(&mut candidate, &storage)?;
+                    *rows = vec![candidate];
+                    Ok(())
+                })
+                .unwrap();
+            let candidate = storage.load_instances_complete().unwrap().remove(0);
+            assert_eq!(candidate.tool, "codex");
+            assert_eq!(
+                candidate.prior_tool_session_ids["claude"]
+                    .acp_session_id
+                    .as_deref(),
+                Some("claude-saved"),
+            );
+            if saved {
+                assert!(candidate.acp_establishment.is_none());
+                assert_eq!(
+                    candidate.selected_acp_target().unwrap(),
+                    EstablishmentTarget::Load {
+                        session_id: "codex-saved".into(),
+                        import: false,
+                    },
+                );
+            } else {
+                let attempt = candidate
+                    .acp_establishment
+                    .as_ref()
+                    .and_then(AcpEstablishment::attempt)
+                    .expect("tool and pending attempt commit before launch finalizes");
+                assert_eq!(attempt.target, EstablishmentTarget::New);
+                assert!(attempt.matches_pending(&candidate, &storage).unwrap());
+            }
+        }
     }
 
     #[test]

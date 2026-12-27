@@ -312,6 +312,11 @@ pub struct SessionIngress {
     failure: Notify,
 }
 
+pub(super) struct FreshPredecessorIngress {
+    original: Option<Arc<OriginalCallbackGrant>>,
+    history: Option<Arc<OriginalIngressHistory>>,
+}
+
 #[derive(Default)]
 struct IdentityState {
     current: Option<SessionId>,
@@ -1176,7 +1181,56 @@ impl SessionIngress {
 
     /// Called under the mutation fence, or before the connection starts.
     pub fn begin(&self) -> u64 {
+        Self::begin_locked(&mut self.state.lock().unwrap())
+    }
+
+    pub(super) fn begin_live_fresh(&self) -> FreshPredecessorIngress {
         let mut state = self.state.lock().unwrap();
+        let predecessor = FreshPredecessorIngress {
+            original: state.original.take(),
+            history: state.history.take(),
+        };
+        Self::begin_locked(&mut state);
+        predecessor
+    }
+
+    pub(super) fn restore_refused_fresh(
+        &self,
+        predecessor: FreshPredecessorIngress,
+        rejected: &crate::acp::establishment::NativeEstablishmentReceipt,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.failed
+            || state.pending.is_some()
+            || !state.callbacks_revoked
+            || !state.original.as_ref().is_some_and(|grant| {
+                grant.attempt.same_source(&rejected.attempt) && grant.owner == rejected.owner
+            })
+            || !predecessor.original.as_ref().is_some_and(|grant| {
+                rejected
+                    .attempt
+                    .preimage
+                    .authority
+                    .is_some_and(|key| key.id == grant.attempt.id)
+                    && grant.owner == rejected.owner
+                    && grant.postimage.get().is_some_and(|postimage| {
+                        postimage.choice == rejected.attempt.preimage
+                            && postimage.choice.acp_session_id.as_deref()
+                                == state.current.as_ref().map(|id| id.0.as_ref())
+                    })
+            })
+        {
+            return false;
+        }
+        state.original = predecessor.original;
+        state.history = predecessor.history;
+        state.callbacks_revoked = false;
+        drop(state);
+        self.changed.notify_waiters();
+        true
+    }
+
+    fn begin_locked(state: &mut IdentityState) -> u64 {
         state.generation += 1;
         let generation = state.generation;
         state.original = None;

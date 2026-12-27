@@ -33,8 +33,6 @@ pub(super) struct ResumeTarget {
     pub(super) source_profile: String,
     pub(super) in_flight_turn: bool,
     pub(super) historical_control_known: bool,
-    /// Actual work or a recent background finish awaiting the agent's answer.
-    pub(super) holds_live_work: bool,
     pub(super) scheduled_wake: bool,
     selection: ResumeSelection,
     yolo_mode: bool,
@@ -74,7 +72,6 @@ impl ResumeTarget {
             source_profile: inst.source_profile.clone(),
             in_flight_turn: false,
             historical_control_known: true,
-            holds_live_work: false,
             scheduled_wake: false,
             selection,
             yolo_mode: inst.yolo_mode,
@@ -156,27 +153,9 @@ enum AdoptDecision {
     /// No usable record: sweep and fresh-spawn.
     FreshSpawn,
     Attach,
-    RespawnStaleIdle,
-    /// Build-stale worker mid-turn: adopt until the turn drains (#1754).
+    /// Build-stale worker: observe any work missed while detached, then drain it (#1754).
     AdoptStaleForDrain,
     ReplaceIncompatibleRunner,
-}
-
-/// A build-stale runner still speaks the protocol, so its turn may drain; a
-/// runner-generation mismatch cannot attach at all and is replaced at once.
-fn adopt_decision(
-    live: bool,
-    build_current: bool,
-    runner_current: bool,
-    holds_live_work: bool,
-) -> AdoptDecision {
-    match (live, runner_current, build_current, holds_live_work) {
-        (false, ..) => AdoptDecision::FreshSpawn,
-        (true, false, ..) => AdoptDecision::ReplaceIncompatibleRunner,
-        (true, true, true, _) => AdoptDecision::Attach,
-        (true, true, false, true) => AdoptDecision::AdoptStaleForDrain,
-        (true, true, false, false) => AdoptDecision::RespawnStaleIdle,
-    }
 }
 
 /// Run only after admission proved absence or the exact predecessor was retired.
@@ -413,33 +392,28 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
             return ResumeOutcome::Retry;
         }
     };
-    let sandboxed = state
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|i| i.id == id && i.is_sandboxed());
-    let mut decision = record.as_ref().map_or(AdoptDecision::FreshSpawn, |r| {
-        adopt_decision(
-            worker_registry::is_record_live(r),
-            // A worker whose replacement `sandbox.required` would refuse stays on its old build.
-            worker_registry::is_build_current(r)
-                || crate::session::config::enforce_sandbox(sandboxed).is_err(),
-            worker_registry::is_runner_current(r),
-            target.holds_live_work,
-        )
-    });
-    if legacy.is_some() {
-        decision = AdoptDecision::ReplaceIncompatibleRunner;
-    } else if !target.historical_control_known {
-        decision = match decision {
-            AdoptDecision::Attach
-            | AdoptDecision::AdoptStaleForDrain
-            | AdoptDecision::FreshSpawn => decision,
-            AdoptDecision::RespawnStaleIdle => AdoptDecision::AdoptStaleForDrain,
-            AdoptDecision::ReplaceIncompatibleRunner => return ResumeOutcome::Retry,
-        };
-    }
+    let decision = match &record {
+        _ if legacy.is_some() => AdoptDecision::ReplaceIncompatibleRunner,
+        Some(record) if worker_registry::retained_process_may_be_alive(record) => {
+            if !worker_registry::is_runner_current(record) {
+                return target.unavailable(
+                    worker_registry::ControlAdmissionRefusal::from_record(
+                        record,
+                        worker_registry::ControlRefusalReason::ProtocolIncompatible,
+                    ),
+                    None,
+                );
+            }
+            if worker_registry::is_build_current(record) {
+                AdoptDecision::Attach
+            } else {
+                // Even a complete journal can miss work started while detached.
+                // Attach and replay before deciding whether the stale build can retire.
+                AdoptDecision::AdoptStaleForDrain
+            }
+        }
+        _ => AdoptDecision::FreshSpawn,
+    };
     let kind = match decision {
         AdoptDecision::Attach | AdoptDecision::AdoptStaleForDrain => ResumeKind::Attach,
         _ if target.selection != ResumeSelection::Resolved => {
@@ -449,12 +423,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
     };
     let predecessor = record
         .as_ref()
-        .filter(|_| {
-            matches!(
-                decision,
-                AdoptDecision::ReplaceIncompatibleRunner | AdoptDecision::RespawnStaleIdle,
-            )
-        })
+        .filter(|_| decision == AdoptDecision::ReplaceIncompatibleRunner)
         .map(crate::acp::runner_lifecycle::RunnerIdentity::from_record);
     // Take the lease before launch preparation so a stop landing from here on is honored.
     let mut reservation = match admit(
@@ -513,7 +482,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                 let attach = attach_retained_target(&state.session_service, &target, reservation);
                 match timeout_at(attach_deadline, attach).await {
                     Ok(Ok(())) => {
-                        // Flagged only once attached: a failed attach respawns on the current binary.
+                        // Mark only an attached worker so a stale live turn can drain.
                         // An old build kept for `sandbox.required` is flagged too, to be replaced
                         // once the setting allows it.
                         if !worker_registry::is_build_current(&record) {
@@ -541,17 +510,21 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                         crate::acp::acp_client::AcpError::RetainedRuntimeUnavailable(refusal),
                     ))) => return target.unavailable(*refusal, Some(&originating_lease)),
                     Ok(Err(SupervisorError::Acp(
-                        crate::acp::acp_client::AcpError::AttachTimedOut,
-                    ))) => {
-                        // An incomplete observation is not evidence against
-                        // this already attested retained owner. Release only
-                        // the borrowed attachment and let the existing tick retry.
-                        return ResumeOutcome::Retry;
+                        crate::acp::acp_client::AcpError::AttachTimedOut
+                        | crate::acp::acp_client::AcpError::AttachInterrupted,
+                    )))
+                    | Err(_) => {
+                        tracing::debug!(target: "acp.supervisor", session = %id,
+                            "retained attach interrupted; preserving the original runner");
+                        return ResumeOutcome::AttachInterrupted {
+                            scope: target.native_scope,
+                            refusal: worker_registry::ControlAdmissionRefusal::from_record(
+                                &record,
+                                worker_registry::ControlRefusalReason::OwnershipUnconfirmed,
+                            ),
+                        };
                     }
                     Ok(Err(e)) => {
-                        if !target.historical_control_known {
-                            return ResumeOutcome::Retry;
-                        }
                         if worker_registry::retained_process_may_be_alive(&record) {
                             return target.unavailable(
                                 worker_registry::ControlAdmissionRefusal::from_record(
@@ -575,11 +548,6 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                                 ResumeOutcome::Retry
                             };
                         }
-                    }
-                    Err(_) => {
-                        tracing::warn!(target: "acp.supervisor", session = %id,
-                            "attach timed out; preserving the original runner owner");
-                        return ResumeOutcome::Retry;
                     }
                 }
                 // The failed attach released its lease; the spawn needs one that counts toward capacity.
@@ -629,27 +597,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                     };
                 }
             }
-            AdoptDecision::RespawnStaleIdle => {
-                // A policy change during admission must not retire an attachable host runner.
-                if crate::session::config::enforce_sandbox(sandboxed).is_err() {
-                    return ResumeOutcome::Retry;
-                }
-                tracing::info!(
-                    target: "acp.supervisor",
-                    session = %id,
-                    old_build = %record.build_version,
-                    new_build = crate::build_info::build_version(),
-                    "respawning idle build-stale structured view worker on current binary"
-                );
-                if let Err(error) = worker_registry::terminate_record_and_wait(record, ()).await {
-                    return if error.is::<worker_registry::RegistryBusy>() {
-                        ResumeOutcome::RegistryBusy
-                    } else {
-                        ResumeOutcome::Retry
-                    };
-                }
-            }
-            // A dead record can still hold a live pid whose socket vanished.
+            // Admission and exact retirement still have to prove the route is absent.
             AdoptDecision::FreshSpawn => {
                 if let Err(error) = worker_registry::terminate_record_and_wait(record, ()).await {
                     return if error.is::<worker_registry::RegistryBusy>() {
@@ -1268,7 +1216,14 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
             &state.acp_event_store,
             &id,
             "draining stale worker live work",
-            |s, id| s.holds_live_work(id),
+            |s, id| {
+                if !s.unresolved_approval_nonces(id).is_empty()
+                    || !s.unresolved_elicitation_nonces(id).is_empty()
+                {
+                    return Ok(Known(true));
+                }
+                s.holds_live_work(id)
+            },
         )
         .await;
         if !matches!(busy, Some(Ok(Known(false)))) {
@@ -1570,31 +1525,6 @@ mod tests {
         assert_eq!(marker(&persisted[0]), None);
     }
 
-    /// A live stale worker must never be classified dead, which would lose its PID.
-    #[test]
-    fn adopt_decision_truth_table() {
-        use AdoptDecision::*;
-        let cases = [
-            ((false, false, false, false), FreshSpawn),
-            ((false, true, true, true), FreshSpawn),
-            ((true, true, true, false), Attach),
-            ((true, true, true, true), Attach),
-            ((true, false, true, false), RespawnStaleIdle),
-            ((true, false, true, true), AdoptStaleForDrain),
-            ((true, true, false, false), ReplaceIncompatibleRunner),
-            ((true, true, false, true), ReplaceIncompatibleRunner),
-            ((true, false, false, false), ReplaceIncompatibleRunner),
-            ((true, false, false, true), ReplaceIncompatibleRunner),
-        ];
-        for ((live, build, runner, holds_live_work), expected) in cases {
-            assert_eq!(
-                adopt_decision(live, build, runner, holds_live_work),
-                expected,
-                "live={live} build={build} runner={runner} holds_live_work={holds_live_work}"
-            );
-        }
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn legacy_orphan_closes_before_automatic_and_prompt_wake_load_the_same_conversation() {
@@ -1603,7 +1533,12 @@ mod tests {
             event_store::ControlKnowledge::Indeterminate,
             Event,
         };
-        for explicit in [false, true] {
+        use crate::session::Status;
+        for (explicit, status) in [
+            (false, Status::Running),
+            (true, Status::Running),
+            (false, Status::Error),
+        ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
             let project = tempfile::tempdir().unwrap();
@@ -1612,7 +1547,7 @@ mod tests {
             row.tool = "claude".into();
             row.agent_name = Some("claude".into());
             row.view = crate::session::View::Structured;
-            row.status = crate::session::Status::Running;
+            row.status = status;
             row.acp_session_id = Some("retained-v87-sid".into());
             crate::server::test_support::select_retained_for_test(&mut row);
             let (started, mut launched) = tokio::sync::mpsc::unbounded_channel();
@@ -1657,8 +1592,7 @@ mod tests {
                     ResumeTrigger::Started
                 ));
             } else {
-                let mut target = ResumeTarget::from_instance(&row);
-                target.historical_control_known = false;
+                let target = ResumeTarget::from_instance(&row);
                 assert!(matches!(
                     resume_one(state.clone(), target).await,
                     ResumeOutcome::SpawnFinished
@@ -1701,10 +1635,12 @@ mod tests {
             return;
         }
 
-        for (case, hello, busy) in [
-            ("idle", "matching", false),
-            ("busy", "matching", true),
-            ("foreign", "different", false),
+        for (case, hello) in [
+            ("idle", "matching"),
+            ("busy", "matching"),
+            ("approval", "matching"),
+            ("never-prompted", "matching"),
+            ("foreign", "different"),
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
@@ -1793,27 +1729,36 @@ while True:
                 ..EventMetadata::history()
             };
             let store = &state.acp_event_store;
-            store
-                .record(
-                    &row.id,
-                    1,
-                    &crate::acp::state::test_support::stopped("end_turn"),
-                    &metadata,
-                )
-                .unwrap();
-            let head = if busy {
-                store
-                    .record(
-                        &row.id,
-                        2,
-                        &crate::acp::state::test_support::chunk("still working"),
-                        &metadata,
-                    )
-                    .unwrap();
-                2
-            } else {
-                1
+            let mut head = 0;
+            let mut append = |event| {
+                head += 1;
+                store.record(&row.id, head, &event, &metadata).unwrap();
             };
+            if case == "approval" {
+                append(crate::acp::Event::ApprovalRequested {
+                    approval: crate::acp::permissions::build_approval(
+                        crate::acp::state::ToolCall {
+                            prompt: None,
+                            id: "legacy-tool".into(),
+                            name: "Read".into(),
+                            kind: "read".into(),
+                            args_preview: "{}".into(),
+                            started_at: crate::time::Timestamp::now(),
+                            parent_tool_call_id: None,
+                            memory_recall: None,
+                            tool_presentation: None,
+                            diffs: Vec::new(),
+                        },
+                        vec![],
+                    ),
+                });
+            }
+            if case != "never-prompted" {
+                append(crate::acp::state::test_support::stopped("end_turn"));
+            }
+            if case == "busy" {
+                append(crate::acp::state::test_support::chunk("still working"));
+            }
             state.acp_supervisor.hydrate_seqs([(row.id.clone(), head)]);
             let mut tick = Tick::default();
             tick.run(&state).await;
@@ -2111,7 +2056,17 @@ while True:
     #[tokio::test]
     #[serial_test::serial]
     async fn reconciler_attach_timeout_rearms_same_runner_without_orphaning_its_turn() {
-        use super::super::test_fixtures::Tick;
+        retained_attach_timeouts_preserve_original_turn(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reconciler_stops_retrying_a_retained_attach_at_its_bound() {
+        retained_attach_timeouts_preserve_original_turn(true).await;
+    }
+
+    async fn retained_attach_timeouts_preserve_original_turn(exhaust: bool) {
+        use super::super::{test_fixtures::Tick, RETAINED_ATTACH_ATTEMPTS};
         use crate::acp::event_store::ControlKnowledge::Known;
         use crate::acp::Event;
         use crate::server::managed::with_managed;
@@ -2121,7 +2076,7 @@ while True:
                 self.0.resume().expect("resume original captured runner");
             }
         }
-        with_managed(|scope| {
+        with_managed(move |scope| {
             Box::pin(async move {
                 let mut live = crate::server::test_support::managed_control_session(
                     scope,
@@ -2176,10 +2131,55 @@ while True:
                                 | Event::AgentStartupError { .. }
                                 | Event::AcpConnectionUnavailable { .. }
                         )));
+                        if exhaust {
+                            for _ in 1..RETAINED_ATTACH_ATTEMPTS {
+                                tokio::time::timeout(Duration::from_secs(10), tick.run(&state))
+                                    .await
+                                    .expect("each attachment is independently bounded");
+                            }
+                        }
                         drop(paused);
+                        if exhaust {
+                            // Even a responsive original is not redialed once parked.
+                            tick.run(&state).await;
+                            assert!(state
+                                .acp_supervisor
+                                .current_native_availability(&id)
+                                .await
+                                .is_none());
+                            let events = state.acp_event_store.replay_from(&id, 0).unwrap();
+                            assert_eq!(
+                                events
+                                    .iter()
+                                    .filter(|stored| matches!(
+                                        stored.event.as_ref(),
+                                        Event::AcpConnectionUnavailable { .. }
+                                    ))
+                                    .count(),
+                                1,
+                            );
+                            assert!(!events.iter().any(|stored| matches!(
+                                stored.event.as_ref(),
+                                Event::Stopped { .. } | Event::AgentStartupError { .. }
+                            )));
+                            assert!(matches!(
+                                trigger_resume_background(
+                                    &state.session_service,
+                                    &id,
+                                    worker_registry::ResumeAuthority::Explicit,
+                                    LaunchOrigin::Interactive,
+                                    None,
+                                )
+                                .await
+                                .unwrap(),
+                                ResumeTrigger::Started
+                            ));
+                        }
                         tokio::time::timeout(Duration::from_secs(10), async {
                             loop {
-                                tick.run(&state).await;
+                                if !exhaust {
+                                    tick.run(&state).await;
+                                }
                                 if state
                                     .acp_supervisor
                                     .current_native_availability(&id)
@@ -2192,7 +2192,7 @@ while True:
                             }
                         })
                         .await
-                        .expect("a later tick installs the same borrowed Native actor");
+                        .expect("reattach installs the same borrowed Native actor");
                         let retained = worker_registry::load(&id).unwrap().unwrap();
                         assert_eq!(
                             crate::acp::runner_lifecycle::RunnerIdentity::from_record(&retained),

@@ -10,6 +10,9 @@ use crate::events;
 
 pub(crate) type InterruptedPrompt = (String, Vec<crate::daemon::PromptAttachmentRef>);
 
+pub(crate) const LEGACY_REPLAY_SKIPPED_NOTICE: &str = "legacy-quota-replay-skipped";
+pub(crate) const LEGACY_QUOTA_RESTART_STOP: &str = "restart_legacy_quota";
+
 /// A session parked on a provider rate limit.
 #[derive(Debug, Clone)]
 pub struct RateLimitPark {
@@ -22,6 +25,8 @@ pub struct RateLimitPark {
     pub observed_at_ms: i64,
     /// The window an inherited reset was reported for; `None` when the park's reset is its own.
     pub inherited_window: Option<String>,
+    /// The park survived migration, but its interrupted work was never attested.
+    pub legacy_unqualified: bool,
     pub cap_reached: bool,
     pub last_resume_attempt_ms: Option<i64>,
     pub scheduled_wake_failures: i64,
@@ -185,6 +190,7 @@ impl EventStore {
                             .as_ref()
                             .map_or(park.recorded_at_ms, |source| source.observed_at_ms),
                         inherited_window: provenance.and_then(|source| source.source_window),
+                        legacy_unqualified: park.legacy_unqualified,
                         cap_reached: park.cap_reached,
                         last_resume_attempt_ms: park.last_resume_attempt_ms,
                         scheduled_wake_failures,
@@ -242,6 +248,9 @@ impl EventStore {
             };
             if park.seq != park_seq {
                 return Ok(Indeterminate);
+            }
+            if park.legacy_unqualified {
+                return Ok(Known((None, false)));
             }
             let Known(prompt_seq) = cursor.projection.interrupted_prompt else {
                 return Ok(Indeterminate);
@@ -439,6 +448,58 @@ mod tests {
             resets_at: Timestamp::now(),
             manual,
         }
+    }
+
+    #[test]
+    fn only_a_host_notice_releases_a_migrated_park() {
+        let (_tmp, store) = open_store(0);
+        let id = "migrated";
+        record_from(&store, id, 1, [rate_limit_event(0)]);
+        store
+            .test_conn()
+            .execute(
+                "UPDATE acp_events SET scope=?2, qualification_json=NULL WHERE session_id=?1",
+                params![id, EventScope::LegacyUnqualified as i64],
+            )
+            .unwrap();
+        store.control_cache.forget(id);
+
+        let restart_stop = stopped(LEGACY_QUOTA_RESTART_STOP);
+        store
+            .record(id, 2, &restart_stop, &EventMetadata::host(&restart_stop))
+            .unwrap();
+        let notice = Event::SessionNotice {
+            key: Some(LEGACY_REPLAY_SKIPPED_NOTICE.into()),
+            severity: "warning".into(),
+            title: "Interrupted message was not sent again".into(),
+            description: None,
+        };
+        store
+            .record(id, 3, &notice, &EventMetadata::history())
+            .unwrap();
+        store.control_cache.forget(id);
+        assert_eq!(
+            store.rate_limit_park_snapshot(id).unwrap(),
+            (3, Known(Some(false)))
+        );
+
+        store
+            .record(id, 4, &notice, &EventMetadata::host(&notice))
+            .unwrap();
+        store.control_cache.forget(id);
+        assert_eq!(
+            store.rate_limit_park_snapshot(id).unwrap(),
+            (4, Known(None))
+        );
+        assert_eq!(store.rate_limit_redelivery_streak(id).unwrap(), Known(0));
+
+        store
+            .record(id, 5, &restart_stop, &EventMetadata::host(&restart_stop))
+            .unwrap();
+        assert_eq!(
+            store.rate_limit_park_snapshot(id).unwrap(),
+            (5, Known(None))
+        );
     }
 
     #[test]

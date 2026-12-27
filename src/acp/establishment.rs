@@ -3178,6 +3178,9 @@ impl Instance {
         Ok(postimage)
     }
 
+    /// Validate stored metadata, not current runtime authority. A profile restored
+    /// to another directory retains its unresolved attempt without reauthorizing
+    /// it. Admission and effect fences still require the original physical binding.
     pub fn validate_acp_establishment(&self, storage: &Storage) -> anyhow::Result<()> {
         let Some(authority) = &self.acp_establishment else {
             return Ok(());
@@ -3200,7 +3203,6 @@ impl Instance {
                 && attempt.session_id == self.id
                 && attempt.created_at == self.created_at
                 && attempt.generation == self.lifecycle_generation
-                && attempt.context == NativeEventContext::capture(self, storage)?
                 && attempt.destination.matches(self)
                 && attempt.destination.authority == Some(authority.key())
                 && attempt

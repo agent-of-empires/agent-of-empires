@@ -79,6 +79,29 @@ fn usable_session(inst: &Instance) -> bool {
 impl SessionService {
     /// Keep a previously saved continuation when a scheduled wake has replay disabled.
     pub(crate) async fn defer_rate_limit_continuation(self: &Arc<Self>, id: &str) -> bool {
+        self.hold_synthesized_quota_replay(
+            id,
+            "Automatic replay is disabled.",
+            DEFERRED_RATE_LIMIT_REPLAY,
+        )
+        .await
+    }
+
+    pub(crate) async fn skip_legacy_quota_replay(self: &Arc<Self>, id: &str) -> bool {
+        self.hold_synthesized_quota_replay(
+            id,
+            "The interrupted message could not be verified and was not sent again.",
+            crate::acp::event_store::LEGACY_REPLAY_SKIPPED_NOTICE,
+        )
+        .await
+    }
+
+    async fn hold_synthesized_quota_replay(
+        self: &Arc<Self>,
+        id: &str,
+        reason: &'static str,
+        code: &'static str,
+    ) -> bool {
         if !self.instances.read().await.iter().any(|row| {
             row.id == id
                 && row
@@ -97,8 +120,8 @@ impl SessionService {
                 return ((), None);
             };
             let key = turn.key();
-            turn.error = Some("Automatic replay is disabled.".into());
-            turn.error_code = Some(DEFERRED_RATE_LIMIT_REPLAY.into());
+            turn.error = Some(reason.into());
+            turn.error_code = Some(code.into());
             let undo: Undo = Box::new(move |inst| {
                 if let Some(turn) = inst
                     .pending_initial_turn

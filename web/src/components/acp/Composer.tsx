@@ -212,7 +212,12 @@ export function Composer(props: Props) {
     // A recalled queued message is another text than the draft, so recalling or leaving it drops a recording.
     { hints: props.sessionTitle ? [props.sessionTitle] : [], enabled: dictating, scope: recall.recallId },
   );
-  const pendingSend = useRef<{ text: string; files: PromptAttachmentInput[]; dictated: object | null } | null>(null);
+  const pendingSend = useRef<{
+    sessionId: string;
+    text: string;
+    files: PromptAttachmentInput[];
+    dictated: object | null;
+  } | null>(null);
   const cancelPendingSend = useCallback(() => {
     pendingSend.current = null;
   }, []);
@@ -376,7 +381,7 @@ export function Composer(props: Props) {
     if (clearing) {
       const text = client.getState().text;
       const files = attachments.supported;
-      if (text.trim() || files.length) pendingSend.current = { text, files, dictated: dictation.latest() };
+      if (text.trim() || files.length) pendingSend.current = { sessionId, text, files, dictated: dictation.latest() };
       return;
     }
     pendingSend.current = null;
@@ -406,28 +411,44 @@ export function Composer(props: Props) {
   };
 
   const completePendingSend = useEffectEvent(() => {
-    if (!canSubmit || props.active === false || clearUnconfirmed || props.blockedReason) {
+    const pending = pendingSend.current;
+    if (!pending) return;
+    if (
+      pending.sessionId !== sessionId ||
+      props.active === false ||
+      clearUnconfirmed ||
+      pending.text !== client.getState().text ||
+      pending.files.length !== attachments.supported.length ||
+      !pending.files.every((file, index) => file === attachments.supported[index])
+    ) {
       pendingSend.current = null;
+      return;
+    }
+    // The Daemon sends only settled readiness. A revocation can mean a new
+    // conversation, so keep the draft but require a new Send.
+    if (!canSubmit || props.blockedReason) {
+      pendingSend.current = null;
+      if (!props.blockedReason) reportError("Your message was not sent. Your draft is kept. Send it again when ready.");
       return;
     }
     // A dictation keeps a waiting Send until it ends: unchanged text then still goes.
     if (clearing || dictation.busy) return;
-    const pending = pendingSend.current;
     pendingSend.current = null;
-    if (
-      pending &&
-      // A recording made since then can still be tried again: the text is not complete.
-      !dictation.unfinished(pending.dictated) &&
-      pending.text === client.getState().text &&
-      pending.files.length === attachments.supported.length &&
-      pending.files.every((file, index) => file === attachments.supported[index])
-    ) {
-      submitComposer();
-    }
+    // A recording made since then can still be tried again: the text is not complete.
+    if (!dictation.unfinished(pending.dictated)) submitComposer();
   });
   useEffect(() => {
     completePendingSend();
-  }, [canSubmit, props.active, props.blockedReason, props.queueClearState, dictation.busy]);
+  }, [
+    sessionId,
+    canSubmit,
+    props.active,
+    props.blockedReason,
+    props.queueClearState,
+    composerText,
+    attachments.supported,
+    dictation.busy,
+  ]);
 
   usePluginDraftOperations(sessionId, client, taRef, markEdited);
   const { composerFieldRef } = props;

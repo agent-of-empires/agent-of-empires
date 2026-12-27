@@ -2,6 +2,9 @@
 
 use serde::Serialize;
 
+use crate::acp::establishment::{
+    EstablishmentExpected, EstablishmentRecovery, EstablishmentRecoveryAction, EstablishmentRefusal,
+};
 use crate::acp::protocol::{
     ContainerState, TerminalCheckResponse, TerminalContext, TerminalConversation, TerminalExpected,
     TerminalSwitchReason, TerminalSwitchRequest,
@@ -65,7 +68,7 @@ fn resolve_structured_seed(
     import_pending: bool,
     transcript_present: bool,
 ) -> StructuredSeed {
-    if let Some(id) = acp_session_id {
+    if let Some(id) = acp_session_id.filter(|id| !id.is_empty()) {
         return StructuredSeed {
             stored_acp_session_id: Some(id.to_string()),
             seed_history_replay: import_pending,
@@ -233,6 +236,34 @@ pub async fn acp_enable(
     view_response(&state, id, View::Structured).await
 }
 
+/// An explicit switch can start a conversation only when it has nothing to load or import.
+fn structured_switch_needs_new(
+    row: &Instance,
+    seed: &StructuredSeed,
+) -> Result<bool, EstablishmentRefusal> {
+    if row
+        .acp_establishment
+        .as_ref()
+        .is_some_and(|authority| authority.unresolved())
+    {
+        return Err(EstablishmentRefusal::Unresolved);
+    }
+    if seed.stored_acp_session_id.is_some() || row.selected_acp_target().is_ok() {
+        return Ok(false);
+    }
+    if seed.seed_history_replay
+        || row.fork_pending.is_some()
+        || matches!(
+            row.resume_intent,
+            ResumeIntent::Use(_) | ResumeIntent::Fork { .. }
+        )
+        || row.acp_session_id.as_ref().is_some_and(|id| !id.is_empty())
+    {
+        return Err(EstablishmentRefusal::NoSelection);
+    }
+    Ok(true)
+}
+
 /// Reserve the worker before committing and publishing the structured view.
 async fn commit_structured_view(
     state: &Arc<AppState>,
@@ -252,7 +283,9 @@ async fn commit_structured_view(
             &agent_for_transition,
             inst_for_transition.selected_claude_conversation().map(|(sid, _)| sid),
         );
-        let kind = if seed.stored_acp_session_id.is_some() {
+        let kind = if seed.stored_acp_session_id.is_some()
+            || inst_for_transition.selected_acp_target().is_ok()
+        {
             crate::acp::supervisor::ResumeKind::Spawn
         } else {
             crate::acp::supervisor::ResumeKind::SpawnFirst
@@ -318,15 +351,7 @@ async fn commit_structured_view(
             &agent_for_transition,
             current.selected_claude_conversation().map(|(sid, _)| sid),
         );
-        if current.acp_establishment.as_ref().is_some_and(|authority| authority.unresolved()) {
-            anyhow::bail!(crate::acp::establishment::EstablishmentRefusal::Unresolved);
-        }
-        if matches!(current.resume_intent, ResumeIntent::Cleared)
-            || (!seed.stored_acp_session_id.as_ref().is_some_and(|id| !id.is_empty())
-                && current.selected_acp_target().is_err())
-        {
-            anyhow::bail!(crate::acp::establishment::EstablishmentRefusal::NoSelection);
-        }
+        let start_new = structured_switch_needs_new(&current, &seed)?;
         let generation = current.lifecycle_generation.checked_add(1)
             .ok_or(crate::session::LifecycleReservationError::GenerationOverflow)?;
         anyhow::ensure!(
@@ -375,6 +400,13 @@ async fn commit_structured_view(
             slot.last_error_evidence = None;
             slot.lifecycle_generation = generation;
             slot.acp_load_session_capable = None;
+            if start_new {
+                let recovery = EstablishmentRecovery {
+                    expected: EstablishmentExpected::capture(slot, storage.storage())?,
+                    action: EstablishmentRecoveryAction::Fresh,
+                };
+                slot.arm_acp_establishment(storage.storage(), Some(&recovery))?;
+            }
             let mut committed = slot.clone();
             committed.source_profile.clone_from(&profile);
             Ok((committed, seed.import_terminal))
@@ -418,6 +450,7 @@ async fn commit_structured_view(
         }
     };
     reservation.expected_lifecycle_generation = Some(committed.lifecycle_generation);
+    reservation.establishment = committed.prepared_acp_retry().cloned().map(Arc::new);
     *instance = committed;
     state.runtime.publish(state).await.map_err(|error| {
         tracing::error!(target: "acp.switch", session = %id, %error, "view publication failed");
@@ -6051,6 +6084,65 @@ mod tests {
                 s.import_terminal,
                 acp.is_none() && expected == agent_sid && replay,
             );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switch_without_saved_conversation_commits_new_but_keeps_saved_load() {
+        use crate::acp::establishment::EstablishmentTarget;
+
+        let _app = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let mut fresh = Instance::new("first structured start", project.path().to_str().unwrap());
+        fresh.source_profile = "default".into();
+        fresh.view = View::Terminal;
+        fresh.tool = "codex".into();
+        fresh.terminal_scopes = Some(Vec::new());
+        let mut retained = Instance::new("retained load", project.path().to_str().unwrap());
+        retained.source_profile = fresh.source_profile.clone();
+        retained.view = View::Terminal;
+        retained.tool = fresh.tool.clone();
+        retained.terminal_scopes = Some(Vec::new());
+        retained.acp_session_id = Some("saved".into());
+        let rows = vec![fresh.clone(), retained.clone()];
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state(rows);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        for (mut row, saved) in [(fresh, false), (retained, true)] {
+            let generation = row.lifecycle_generation;
+            let namespace = state.profile_namespace.clone().read_owned().await;
+            let (_, reservation) =
+                commit_structured_view(&state, &mut row, None, "codex", namespace)
+                    .await
+                    .expect("switch commits");
+            let storage = crate::session::Storage::new_unwatched("default").unwrap();
+            let persisted = storage
+                .load_instances_complete()
+                .unwrap()
+                .into_iter()
+                .find(|candidate| candidate.id == row.id)
+                .unwrap();
+            assert_eq!(persisted.view, View::Structured);
+            assert_eq!(persisted.lifecycle_generation, generation + 1);
+            if saved {
+                assert_eq!(
+                    persisted.selected_acp_target().unwrap(),
+                    EstablishmentTarget::Load {
+                        session_id: "saved".into(),
+                        import: false,
+                    },
+                );
+                assert!(reservation.establishment.is_none());
+            } else {
+                let attempt = reservation
+                    .establishment
+                    .as_ref()
+                    .expect("new launch authority");
+                assert_eq!(attempt.target, EstablishmentTarget::New);
+                assert!(attempt.matches_pending(&persisted, &storage).unwrap());
+            }
         }
     }
 

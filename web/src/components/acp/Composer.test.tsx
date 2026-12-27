@@ -151,6 +151,7 @@ describe("toolbar and send", () => {
     "text edited",
     "text restored",
     "file replaced",
+    "file restored",
     "view covered",
     "page left",
     "submit authority lost",
@@ -173,9 +174,10 @@ describe("toolbar and send", () => {
     if (changed === "text edited" || changed === "text restored") {
       fireEvent.change(textarea(), { target: { value: "new draft" } });
       if (changed === "text restored") fireEvent.change(textarea(), { target: { value: "waiting draft" } });
-    } else if (changed === "file replaced") {
+    } else if (changed === "file replaced" || changed === "file restored") {
       props.pendingAttachments = [{ ...file }];
       rerender(<Harness {...props} />);
+      if (changed === "file restored") props.pendingAttachments = [file];
     } else if (changed === "view covered") {
       rerender(<Harness {...props} active={false} />);
     } else if (changed === "page left") {
@@ -193,6 +195,23 @@ describe("toolbar and send", () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
     expect(props.setPendingAttachments).not.toHaveBeenCalled();
     expect(props.clearSentAttachments).not.toHaveBeenCalled();
+  });
+
+  it("sends the unchanged draft and attachment exactly once after Clear", () => {
+    const enqueuePrompt = vi.fn();
+    const file = { kind: "image" as const, mimeType: "image/png", name: "draft.png", dataB64: "AQID" };
+    const props = { enqueuePrompt, pendingAttachments: [file], clearSentAttachments: vi.fn() };
+    const { textarea, rerender } = mount({ ...props, queueClearState: "pending" });
+
+    fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+
+    rerender(<Harness {...props} />);
+    rerender(<Harness {...props} connected={false} canSubmit={false} />);
+    rerender(<Harness {...props} />);
+    expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("waiting draft", [file]);
+    expect(props.clearSentAttachments).toHaveBeenCalledTimes(1);
   });
 
   it("sends a waiting draft once a dictation started during Clear ends having written nothing", async () => {

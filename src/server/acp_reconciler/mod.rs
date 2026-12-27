@@ -25,7 +25,9 @@ use crate::session::Instance;
 
 #[cfg(test)]
 pub(crate) use rate_limit::install_rate_limit_continuation;
-pub(crate) use rate_limit::{discard_restart_continuation, prepare_restart_continuation};
+pub(crate) use rate_limit::{
+    discard_restart_continuation, prepare_restart_continuation, release_legacy_quota,
+};
 #[cfg(test)]
 pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes};
 pub(crate) use rate_limit::{
@@ -161,9 +163,17 @@ pub struct ResumeDeferral {
     entry: DeferredResume,
 }
 
+/// Total interrupted attachments allowed for the same retained runner and session route.
+const RETAINED_ATTACH_ATTEMPTS: u8 = 3;
+
 #[derive(Debug, Clone)]
 enum DeferredResume {
     Capacity,
+    InterruptedAttach {
+        scope: crate::acp::state::NativeObservationScope,
+        refusal: crate::process::worker_registry::ControlAdmissionRefusal,
+        attempts: u8,
+    },
     Unavailable {
         scope: crate::acp::state::NativeObservationScope,
         refusal: crate::process::worker_registry::ControlAdmissionRefusal,
@@ -189,6 +199,11 @@ enum ResumeOutcome {
     /// A purge fenced admission; re-arm without charging the crash-loop budget.
     AdmissionDeferred,
     NeedsConversationChoice,
+    /// The borrowed attach was interrupted without evidence of a protocol or identity mismatch.
+    AttachInterrupted {
+        scope: Option<crate::acp::state::NativeObservationScope>,
+        refusal: crate::process::worker_registry::ControlAdmissionRefusal,
+    },
     /// Spawn finished with or without error; `attempted` stays set so a
     /// permanently failing spawn does not loop.
     SpawnFinished,
@@ -228,7 +243,7 @@ async fn defer_control_refusal(
             refusal: previous_refusal,
             ..
         } => previous.context == scope.context && *previous_refusal == refusal,
-        DeferredResume::Capacity => false,
+        DeferredResume::Capacity | DeferredResume::InterruptedAttach { .. } => false,
     });
     if !same
         && state
@@ -593,7 +608,12 @@ pub async fn reconcile_acp_workers(
                     refusal,
                     originating_epoch,
                 } => Some((scope.clone(), *refusal, *originating_epoch)),
-                DeferredResume::Capacity => None,
+                DeferredResume::InterruptedAttach {
+                    scope,
+                    refusal,
+                    attempts,
+                } if *attempts >= RETAINED_ATTACH_ATTEMPTS => Some((scope.clone(), *refusal, None)),
+                DeferredResume::Capacity | DeferredResume::InterruptedAttach { .. } => None,
             });
         if worker_state == AcpWorkerState::Absent
             || (worker_state == AcpWorkerState::Resuming && previous.is_some())
@@ -790,11 +810,8 @@ pub async fn reconcile_acp_workers(
         )
         .await
         {
-            Some(Ok(Known(live))) => target.holds_live_work = live,
-            Some(Ok(Indeterminate)) => {
-                target.historical_control_known = false;
-                target.holds_live_work = true;
-            }
+            Some(Ok(Known(_))) => {}
+            Some(Ok(Indeterminate)) => target.historical_control_known = false,
             Some(Err(error)) => {
                 tracing::warn!(target: "acp.supervisor", session = %id, %error, "live work query refused");
                 continue;
@@ -870,6 +887,7 @@ pub async fn reconcile_acp_workers(
                 ResumeOutcome::RegistryBusy
                     | ResumeOutcome::AdmissionDeferred
                     | ResumeOutcome::NeedsConversationChoice
+                    | ResumeOutcome::AttachInterrupted { .. }
                     | ResumeOutcome::CapacityDeferred { .. }
                     | ResumeOutcome::Unavailable { .. }
             )
@@ -915,6 +933,38 @@ pub async fn reconcile_acp_workers(
                         message,
                     )
                     .await;
+                }
+            }
+            ResumeOutcome::AttachInterrupted { scope, refusal } => {
+                attempted.remove(&id);
+                if let Some(scope) = scope {
+                    let attempts = match resume_deferred.get(&id).map(|previous| &previous.entry) {
+                        Some(DeferredResume::InterruptedAttach {
+                            scope: previous_scope,
+                            refusal: previous_refusal,
+                            attempts,
+                        }) if previous_scope.context == scope.context
+                            && *previous_refusal == refusal =>
+                        {
+                            attempts.saturating_add(1)
+                        }
+                        _ => 1,
+                    };
+                    let report = attempts >= RETAINED_ATTACH_ATTEMPTS;
+                    resume_deferred.insert(
+                        id.clone(),
+                        ResumeDeferral {
+                            entry: DeferredResume::InterruptedAttach {
+                                scope: scope.clone(),
+                                refusal,
+                                attempts,
+                            },
+                        },
+                    );
+                    if report {
+                        defer_control_refusal(state, &id, scope, refusal, None, resume_deferred)
+                            .await;
+                    }
                 }
             }
             ResumeOutcome::Unavailable {

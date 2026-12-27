@@ -467,6 +467,7 @@ pub(crate) enum QuotaResume {
     Automatic { park_seq: u64 },
     QueuedAtCap { park_seq: u64 },
     LoginQueue { park_seq: u64 },
+    LegacyScheduled { park_seq: u64 },
 }
 
 pub(crate) async fn resume_rate_limited(
@@ -496,6 +497,11 @@ pub(crate) async fn resume_rate_limited(
             return Ok(())
         }
         QuotaResume::LoginQueue { park_seq } if park.seq != park_seq => return Ok(()),
+        QuotaResume::LegacyScheduled { park_seq }
+            if park.seq != park_seq || !park.legacy_unqualified =>
+        {
+            return Ok(())
+        }
         _ => {}
     }
     let (profile, generation) = {
@@ -513,16 +519,7 @@ pub(crate) async fn resume_rate_limited(
     {
         return Err(crate::acp::acp_client::AcpError::ConnectionUnavailable(unavailable).into());
     }
-    let Known(streak) = query_control(
-        &state.acp_event_store,
-        id,
-        "quota release budget",
-        |store, id| store.rate_limit_redelivery_streak(id),
-    )
-    .await?
-    else {
-        return Err(SupervisorError::ControlStateUnavailable);
-    };
+    let streak = release_streak(state, id, &park).await?;
     let mut resume_at = park
         .info
         .as_ref()
@@ -617,6 +614,47 @@ pub(crate) async fn resume_rate_limited(
     } else {
         crate::process::worker_registry::ResumeAuthority::Automatic
     };
+    if park.legacy_unqualified {
+        let saved_id = {
+            let rows = state.instances.read().await;
+            let row = rows
+                .iter()
+                .find(|row| {
+                    row.id == id && row.lifecycle_generation == generation && is_resumable(row)
+                })
+                .ok_or_else(|| SupervisorError::SpawnCancelled(id.to_owned()))?;
+            let now = Timestamp::now();
+            if (matches!(kind, QuotaResume::QueuedAtCap { .. }) && row.queued_prompts.is_empty())
+                || (matches!(kind, QuotaResume::LegacyScheduled { .. })
+                    && (!schedule_retry_is_due(&park, now)
+                        || !crate::server::session_service::has_due_prompt(row, now)))
+            {
+                return Ok(());
+            }
+            row.acp_session_id
+                .clone()
+                .ok_or(crate::acp::establishment::EstablishmentRefusal::NoSelection)?
+        };
+        let (frontier, matches_park) = legacy_quota_frontier(state, id, park.seq).await?;
+        if !matches_park {
+            return Ok(());
+        }
+        // Persist automatic startup pacing without arming replay of historical work.
+        if !matches!(kind, QuotaResume::Manual | QuotaResume::LoginQueue { .. })
+            && !state.acp_supervisor.publish_if_seq(
+                id,
+                &crate::acp::Event::RateLimitAutoResumed {
+                    resets_at: resume_at,
+                    manual: false,
+                },
+                frontier,
+            )
+        {
+            return Err(SupervisorError::NativeStoreUnavailable);
+        }
+        super::resume::ensure_rate_limit_worker(state, id, authority, false).await?;
+        return release_legacy_quota(state, id, generation, &saved_id, park.seq, &submission).await;
+    }
     let prepared = if matches!(kind, QuotaResume::QueuedAtCap { .. }) {
         None
     } else {
@@ -911,26 +949,18 @@ async fn reap_rate_limit_resumes_at(
                 if schedule_capped_queue(state, &id, park.seq).await {
                     attempted.remove(&id);
                 }
-            } else if scheduled_due
-                && retry_after.is_none_or(|at| now >= at)
-                && release_for_due_schedule(state, &id, park.seq, now).await
-            {
-                attempted.remove(&id);
-                released.insert(id, ParkRelease::Scheduled(park.seq));
+            } else if scheduled_due && retry_after.is_none_or(|at| now >= at) {
+                if let Some(release) = try_schedule_quota_wake(state, &id, &park, now).await {
+                    attempted.remove(&id);
+                    released.insert(id, release);
+                }
             } else {
                 skip("redelivery cap park remains held");
             }
             continue;
         }
         let calendar = ParkCalendar::new(&park);
-        let Ok(Known(streak)) = query_control(
-            &state.acp_event_store,
-            &id,
-            "rate-limit redelivery streak",
-            |s, id| s.rate_limit_redelivery_streak(id),
-        )
-        .await
-        else {
+        let Ok(streak) = release_streak(state, &id, &park).await else {
             continue;
         };
         let on_parked_account = on_parked_account(&row, &park);
@@ -941,7 +971,7 @@ async fn reap_rate_limit_resumes_at(
         };
         let scheduled_at = calendar.scheduled_at(&account, streak);
         let first_sight = park.last_resume_attempt_ms.is_none();
-        if workerless && failover_settings.enabled && first_sight {
+        if workerless && failover_settings.enabled && first_sight && !park.legacy_unqualified {
             if let Some((evidence, until)) = calendar.evidence(scheduled_at, &account) {
                 failover::record_limit(state, &row, &park, &evidence, until, park.observed_at_ms)
                     .await;
@@ -961,6 +991,7 @@ async fn reap_rate_limit_resumes_at(
         // falls through to the timed resume, whose budget ends in the terminal park.
         if workerless
             && failover_settings.enabled
+            && !park.legacy_unqualified
             && first_sight
             && on_parked_account
             && streak < RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES
@@ -991,9 +1022,11 @@ async fn reap_rate_limit_resumes_at(
             continue;
         }
         if !auto_resume {
-            if scheduled_due && release_for_due_schedule(state, &id, park.seq, now).await {
-                attempted.remove(&id);
-                released.insert(id, ParkRelease::Scheduled(park.seq));
+            if scheduled_due {
+                if let Some(release) = try_schedule_quota_wake(state, &id, &park, now).await {
+                    attempted.remove(&id);
+                    released.insert(id, release);
+                }
             }
             continue;
         }
@@ -1013,6 +1046,101 @@ async fn reap_rate_limit_resumes_at(
         released.insert(id, ParkRelease::QuotaTask);
     }
     released
+}
+
+async fn release_streak(
+    state: &AppState,
+    id: &str,
+    park: &RateLimitPark,
+) -> Result<i64, SupervisorError> {
+    // A legacy park schedules a return to the conversation, not a redelivery.
+    if park.legacy_unqualified {
+        return Ok(0);
+    }
+    match query_control(
+        &state.acp_event_store,
+        id,
+        "quota release budget",
+        |store, id| store.rate_limit_redelivery_streak(id),
+    )
+    .await?
+    {
+        Known(streak) => Ok(streak),
+        Indeterminate => Err(SupervisorError::ControlStateUnavailable),
+    }
+}
+
+/// Clear only the exact legacy park, after verified readiness of the saved
+/// conversation. The persisted notice is also the release marker.
+pub(crate) async fn release_legacy_quota(
+    state: &AppState,
+    id: &str,
+    generation: u64,
+    saved_id: &str,
+    park_seq: u64,
+    _submission: &tokio::sync::OwnedMutexGuard<()>,
+) -> Result<(), SupervisorError> {
+    let control = state
+        .session_service
+        .fold_control_state(id)
+        .await
+        .map_err(|_| SupervisorError::ControlStateUnavailable)?;
+    let (frontier, matches_park) = legacy_quota_frontier(state, id, park_seq).await?;
+    if !matches_park
+        || !control.connection_ready
+        || control.connection_unavailable.is_some()
+        || control.turn_active
+        || crate::process::worker_registry::stop_requested(id)
+        || !state.instances.read().await.iter().any(|row| {
+            row.id == id
+                && row.lifecycle_generation == generation
+                && row.acp_session_id.as_deref() == Some(saved_id)
+                && is_resumable(row)
+        })
+    {
+        return Err(SupervisorError::SpawnCancelled(id.to_owned()));
+    }
+    if !state.session_service.skip_legacy_quota_replay(id).await
+        || !state.acp_supervisor.publish_if_seq(
+            id,
+            &crate::acp::Event::SessionNotice {
+                key: Some(crate::acp::event_store::LEGACY_REPLAY_SKIPPED_NOTICE.into()),
+                severity: "warning".into(),
+                title: "Interrupted message was not sent again".into(),
+                description: Some(
+                    "The update could not verify the interrupted message. Your conversation is saved. Send the message again if needed."
+                        .into(),
+                ),
+            },
+            frontier,
+        )
+    {
+        return Err(SupervisorError::NativeStoreUnavailable);
+    }
+    Ok(())
+}
+
+async fn legacy_quota_frontier(
+    state: &AppState,
+    id: &str,
+    park_seq: u64,
+) -> Result<(u64, bool), SupervisorError> {
+    query_control(
+        &state.acp_event_store,
+        id,
+        "legacy quota release frontier",
+        move |store, id| {
+            let frontier = store.highest_seq(id)?;
+            let park = store.rate_limit_park(id)?;
+            Ok((
+                frontier,
+                matches!(park, Known(Some(park)) if park.seq == park_seq && park.legacy_unqualified)
+                    && store.has_in_flight_main_turn(id)? != Known(true)
+                    && store.has_open_agent_turn(id)? != Known(true),
+            ))
+        },
+    )
+    .await
 }
 
 fn quota_turn_closed(
@@ -1042,6 +1170,27 @@ fn schedule_retry_is_due(park: &RateLimitPark, now: Timestamp) -> bool {
             .is_none_or(|last| {
                 now >= last + crate::time::Duration::seconds(RATE_LIMIT_MIN_PARK_SECS)
             })
+}
+
+async fn try_schedule_quota_wake(
+    state: &Arc<AppState>,
+    id: &str,
+    park: &RateLimitPark,
+    now: Timestamp,
+) -> Option<ParkRelease> {
+    if !park.legacy_unqualified {
+        return release_for_due_schedule(state, id, park.seq, now)
+            .await
+            .then_some(ParkRelease::Scheduled(park.seq));
+    }
+    let submission = state.session_service.try_prompt_submission(id).await?;
+    schedule_quota_release(
+        state.clone(),
+        id.to_owned(),
+        submission,
+        QuotaResume::LegacyScheduled { park_seq: park.seq },
+    );
+    Some(ParkRelease::QuotaTask)
 }
 
 async fn release_for_due_schedule(
@@ -1212,6 +1361,197 @@ mod tests {
             newest_startup_cause(&state, id),
             Some(crate::acp::state::StartupCause::SandboxLoginUnsupported)
         );
+    }
+
+    fn record_migrated_quota_park(state: &AppState, id: &str) -> u64 {
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+
+        state.acp_supervisor.flush_events();
+        let store = &state.acp_event_store;
+        let frontier = store.highest_seq(id).unwrap();
+        let now = Timestamp::now();
+        let old = now - crate::time::Duration::days(1);
+        for (index, event) in [
+            crate::acp::state::test_support::prompt("unattested interrupted input"),
+            Event::RateLimit {
+                info: RateLimitInfo {
+                    status: "usage limit reached".into(),
+                    kind: "usage".into(),
+                    resets_at: Some(old),
+                },
+            },
+            crate::acp::state::test_support::stopped("rate_limited"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            store
+                .record_quota_calendar_at(
+                    id,
+                    frontier + index as u64 + 1,
+                    event,
+                    &EventMetadata::history(),
+                    old.as_millis(),
+                    None,
+                )
+                .unwrap();
+        }
+        let conn = store.test_conn();
+        conn.execute(
+            "UPDATE acp_events SET scope=?3, qualification_json=NULL
+             WHERE session_id=?1 AND seq>?2",
+            rusqlite::params![id, frontier as i64, EventScope::LegacyUnqualified as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE acp_rate_limit_budgets SET known=0 WHERE session_id=?1",
+            [id],
+        )
+        .unwrap();
+        store.control_cache().forget(id);
+        state
+            .acp_supervisor
+            .hydrate_seqs([(id.to_owned(), frontier + 3)]);
+        assert!(known_park(state, id).legacy_unqualified);
+        assert_eq!(store.rate_limited_turn_prompt(id).unwrap(), Indeterminate);
+        assert_eq!(
+            store.rate_limit_redelivery_streak(id).unwrap(),
+            Indeterminate
+        );
+        frontier + 3
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn legacy_quota_releases_saved_conversation_without_replaying() {
+        use crate::server::session_service::QueueSender;
+        use axum::{
+            extract::{Path, State},
+            http::StatusCode,
+            response::IntoResponse,
+            Json,
+        };
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                for action in ["resume-now", "automatic", "restart"] {
+                    let live = managed_control_session(scope, action, "claude", None).await;
+                    let id = live.id().to_owned();
+                    let state = &live.state;
+                    let frontier = record_migrated_quota_park(state, &id);
+                    state
+                        .session_service
+                        .enqueue_prompt_durably(
+                            &id,
+                            "user-follow-up".into(),
+                            "user typed queued follow-up".into(),
+                            Vec::new(),
+                            None,
+                            QueueSender::default(),
+                            false,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .expect("persist user queue");
+                    if action == "resume-now" {
+                        let mut rows = state.instances.write().await;
+                        let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                        row.pending_initial_turn =
+                            Some(crate::session::PendingInitialTurn::for_test(
+                                "user typed initial input",
+                            ));
+                    }
+                    if action == "automatic" {
+                        state
+                            .session_service
+                            .set_pending_initial_turn(
+                                &id,
+                                "unattested synthesized retry".into(),
+                                Vec::new(),
+                                crate::daemon::PromptOrigin::Aoe,
+                            )
+                            .await;
+                    }
+                    let request =
+                        || Ok(Json(serde_json::from_value(serde_json::json!({})).unwrap()));
+                    match action {
+                        "resume-now" => {
+                            let response = crate::server::api::acp::spawn_acp(
+                                State(state.clone()),
+                                Path(id.clone()),
+                                request(),
+                            )
+                            .await
+                            .into_response();
+                            assert_eq!(response.status(), StatusCode::OK);
+                        }
+                        "automatic" => {
+                            enable_auto_resume(true);
+                            let mut attempted = HashSet::new();
+                            let releases =
+                                reap_rate_limit_resumes(state, &mut attempted, &HashSet::new())
+                                    .await;
+                            assert!(matches!(releases.get(&id), Some(ParkRelease::QuotaTask)));
+                            settle_delivery(state, &id).await;
+                            enable_auto_resume(false);
+                        }
+                        "restart" => {
+                            let response = crate::server::api::acp::restart_acp(
+                                State(state.clone()),
+                                Path(id.clone()),
+                                request(),
+                            )
+                            .await
+                            .into_response();
+                            assert_eq!(response.status(), StatusCode::OK);
+                            assert!(live
+                                .native
+                                .requests()
+                                .iter()
+                                .any(|method| method == "session/load"));
+                        }
+                        _ => unreachable!(),
+                    }
+                    assert!(
+                        !live
+                            .native
+                            .requests()
+                            .iter()
+                            .any(|method| method == "session/prompt"),
+                        "{action} must not send unattested text or a synthetic continue",
+                    );
+                    let store = &state.acp_event_store;
+                    store.control_cache().forget(&id);
+                    assert!(matches!(store.rate_limit_park(&id).unwrap(), Known(None)));
+                    assert_eq!(store.rate_limit_redelivery_streak(&id).unwrap(), Known(0));
+                    let events = store.replay_from(&id, frontier).unwrap();
+                    assert!(events.iter().any(|stored| matches!(stored.event.as_ref(),
+                        Event::SessionNotice { key: Some(key), .. }
+                            if key == crate::acp::event_store::LEGACY_REPLAY_SKIPPED_NOTICE)));
+                    let rows = state.instances.read().await;
+                    let row = rows.iter().find(|row| row.id == id).unwrap();
+                    assert_eq!(row.acp_session_id.as_deref(), Some(live.sid.as_str()));
+                    assert!(row
+                        .queued_prompts
+                        .iter()
+                        .any(|entry| entry.text == "user typed queued follow-up"));
+                    if action == "resume-now" {
+                        let pending = row.pending_initial_turn.as_ref().unwrap();
+                        assert_eq!(pending.text, "user typed initial input");
+                        assert!(pending.error.is_none());
+                    }
+                    if action == "automatic" {
+                        let pending = row.pending_initial_turn.as_ref().unwrap();
+                        assert_eq!(
+                            pending.error_code.as_deref(),
+                            Some(crate::acp::event_store::LEGACY_REPLAY_SKIPPED_NOTICE),
+                        );
+                    }
+                }
+            })
+        })
+        .await;
     }
 
     fn delivered_prompts(state: &AppState, id: &str, frontier: u64) -> Vec<(String, bool)> {

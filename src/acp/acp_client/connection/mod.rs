@@ -81,6 +81,7 @@ pub struct ConnectionState {
         std::sync::Mutex<Option<(crate::acp::establishment::AttemptId, Arc<serde_json::Value>)>>,
     pub(super) admission: std::sync::Mutex<()>,
     pub(super) initial_prompt: std::sync::Mutex<Option<super::commands::InitialPromptState>>,
+    pub(super) native_prompt_window: std::sync::Mutex<Option<NativePromptWindow>>,
     sdk_closing: AtomicBool,
     unavailable_wake: tokio::sync::Notify,
     ordered_loss_wake: tokio::sync::Notify,
@@ -139,6 +140,13 @@ pub struct ConnectionState {
     pub test_terminal: OnceLock<Arc<super::lifecycle::TerminalClaim>>,
     #[cfg(any(test, debug_assertions))]
     pub test_in_flight: OnceLock<Arc<AtomicBool>>,
+}
+
+pub(super) struct NativePromptWindow {
+    pub epoch: u64,
+    pub correlation: crate::acp::establishment::NativeOperationCorrelation,
+    pub origin: crate::acp::state::NativeEventOrigin,
+    pub id: Option<crate::acp::protocol::AcpPromptWindowId>,
 }
 
 #[derive(Default)]
@@ -371,6 +379,32 @@ impl ConnectionState {
             .expect("connection admission poisoned");
         self.establishment_declined.store(true, Ordering::Release);
         self.unavailable_wake.notify_waiters();
+    }
+
+    pub(super) fn restore_refused_fresh(
+        &self,
+        attempt: crate::acp::establishment::AttemptId,
+    ) -> bool {
+        let _admission = self
+            .admission
+            .lock()
+            .expect("connection admission poisoned");
+        let mut rejection = self
+            .original_establishment_rejection
+            .lock()
+            .expect("original establishment rejection");
+        if self.is_stopping()
+            || self.loss().is_some()
+            || self.driver_finished()
+            || !self.establishment_declined.load(Ordering::Acquire)
+            || !rejection.as_ref().is_some_and(|(id, _)| *id == attempt)
+        {
+            return false;
+        }
+        rejection.take();
+        self.establishment_declined.store(false, Ordering::Release);
+        self.record_usable();
+        true
     }
 
     pub(super) fn record_usable(&self) {

@@ -11,7 +11,8 @@ use crate::acp::protocol::{
 use crate::acp::state::StartupCause;
 use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
 use crate::server::acp_reconciler::{
-    discard_restart_continuation, prepare_restart_continuation, resume_rate_limited, QuotaResume,
+    discard_restart_continuation, prepare_restart_continuation, release_legacy_quota,
+    resume_rate_limited, QuotaResume,
 };
 use crate::server::api::find_instance;
 use crate::server::api::sessions::{
@@ -989,7 +990,10 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     };
     let mut installed_turn = None;
     // A worker can reach its quota park while restart settles its stop.
-    let park = if req.recovery.is_none() {
+    let retries_saved = req.recovery.is_some_and(|recovery| {
+        recovery.action == crate::acp::establishment::EstablishmentRecoveryAction::Same
+    });
+    let park = if req.recovery.is_none() || retries_saved {
         match tokio::task::spawn_blocking({
             let (state, id) = (state.clone(), id.clone());
             move || {
@@ -1001,7 +1005,8 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         .map_err(anyhow::Error::from)
         .and_then(|result| result)
         {
-            Ok(Known(park)) => park,
+            Ok(Known(park)) => park.filter(|park| !retries_saved || park.legacy_unqualified),
+            Ok(Indeterminate) if retries_saved => None,
             Ok(Indeterminate) => {
                 admission.release_unissued_selection(producer).await;
                 return supervisor_error_response(
@@ -1014,6 +1019,18 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
                 return launch_error_response("read rate-limit park for restart", &error);
             }
         }
+    } else {
+        None
+    };
+    let legacy_quota = if let Some(park) = park.as_ref().filter(|park| park.legacy_unqualified) {
+        let Some(saved_id) = instance.acp_session_id.as_deref() else {
+            admission.release_unissued_selection(producer).await;
+            return supervisor_error_response(
+                "resume legacy quota park",
+                &crate::acp::establishment::EstablishmentRefusal::NoSelection.into(),
+            );
+        };
+        Some((park.seq, saved_id))
     } else {
         None
     };
@@ -1053,8 +1070,10 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             }
             return launch_error_response("prepare rate-limit continuation for restart", &error);
         }
-        reservation.manual_rate_limit_resume =
-            rate_limit_resume_marker_resets_at(Some(park), Timestamp::now());
+        if !park.legacy_unqualified {
+            reservation.manual_rate_limit_resume =
+                rate_limit_resume_marker_resets_at(Some(park), Timestamp::now());
+        }
     }
     let request = SpawnRequest {
         launch_admission: Some(admission),
@@ -1091,6 +1110,27 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
                 return worker_not_ready_response(
                     "worker_not_ready: replacement worker is no longer running",
                 );
+            }
+            if let Some((park_seq, saved_id)) = legacy_quota {
+                if let Err(error) = state.acp_supervisor.wait_until_ready(&id).await {
+                    return supervisor_error_response("wait for saved conversation", &error);
+                }
+                let submission = state.session_service.prompt_submission(&id).await;
+                if restart.is_cancelled() {
+                    return cancelled(installed_turn).await;
+                }
+                if let Err(error) = release_legacy_quota(
+                    &state,
+                    &id,
+                    instance.lifecycle_generation,
+                    saved_id,
+                    park_seq,
+                    &submission,
+                )
+                .await
+                {
+                    return supervisor_error_response("resume legacy quota park", &error);
+                }
             }
             state.acp_supervisor.note_restart_succeeded(&id);
             Json(SpawnAcpResponse {
@@ -1291,6 +1331,25 @@ async fn retire_restart_worker(
     }
     let owner = state.clone();
     let id = expected.id.clone();
+    let preserve_legacy_quota = recovery.as_ref().is_none_or(|recovery| {
+        recovery.action == crate::acp::establishment::EstablishmentRecoveryAction::Same
+    }) && matches!(
+        crate::server::acp_reconciler::query_flushed(
+            &state.acp_supervisor,
+            &state.acp_event_store,
+            &id,
+            "legacy quota before restart retirement",
+            |store, id| store.rate_limit_park(id),
+        )
+        .await,
+        Some(Ok(Known(Some(park)))) if park.legacy_unqualified
+    );
+    if preserve_legacy_quota && expected.acp_session_id.is_none() {
+        return Err(supervisor_error_response(
+            "resume legacy quota park",
+            &crate::acp::establishment::EstablishmentRefusal::NoSelection.into(),
+        ));
+    }
     let prepare_id = id.clone();
     let profile = expected.source_profile.clone();
     let created_at = expected.created_at;
@@ -1421,6 +1480,7 @@ async fn retire_restart_worker(
             std::time::Duration::from_secs(5),
             restart,
             terminal,
+            preserve_legacy_quota,
         )
         .await
         .map_err(|error| restart_supervisor_error_response("restart shutdown failed", &error))?;
@@ -6021,6 +6081,7 @@ mod tests {
             recorded_at_ms: 0,
             observed_at_ms: 0,
             inherited_window: None,
+            legacy_unqualified: false,
             cap_reached,
             last_resume_attempt_ms: None,
             scheduled_wake_failures: 0,

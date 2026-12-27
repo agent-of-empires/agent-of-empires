@@ -679,6 +679,8 @@ fn deserialize_optional_receipt<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Opaque incarnation equality, not permission to recover or create a conversation.
+/// A restored profile can carry a context from a different physical directory.
+/// That context cannot authorize effects in the restored profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeEventContext([u8; 32]);
 
@@ -1230,6 +1232,7 @@ pub struct NativeAvailabilityProjection {
     pub control_failure: Option<(u64, NativeControlFailure)>,
     pub prompt_wake_eligible: bool,
     pub prepared_retry: bool,
+    pub retry_same: bool,
     pub host_prompt_intent: Option<uuid::Uuid>,
     context: Option<NativeEventContext>,
     owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
@@ -1261,6 +1264,7 @@ impl NativeAvailabilityProjection {
                     && current.unavailable.is_none()
                     && current.client.initial_prompt_intent_available(),
                 prepared_retry: false,
+                retry_same: false,
                 host_prompt_intent: current.client.initial_prompt_identity(),
                 context: Some(context),
                 owner: current.owner,
@@ -1288,6 +1292,7 @@ impl NativeAvailabilityProjection {
             context: Some(context),
             prompt_wake_eligible: false,
             prepared_retry: false,
+            retry_same: false,
             host_prompt_intent: None,
             owner: current_refusal
                 .and_then(|refusal| refusal.owner)

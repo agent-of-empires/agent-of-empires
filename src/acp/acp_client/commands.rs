@@ -1,7 +1,7 @@
 //! The command channel the connection task pumps, and how each connection
 //! attempt reaches its agent.
 
-use agent_client_protocol::v1::schema::ContentBlock;
+use agent_client_protocol::v1::schema::{ContentBlock, TextContent};
 use tokio::sync::oneshot;
 
 use crate::daemon::PromptAttachmentRef;
@@ -61,7 +61,11 @@ pub struct PreparedInitialPrompt {
 }
 
 impl PreparedInitialPrompt {
-    pub fn commit(mut self, seq: u64) -> Result<(), super::errors::AcpError> {
+    pub fn commit(
+        mut self,
+        seq: u64,
+        wrapped: Option<String>,
+    ) -> Result<(), super::errors::AcpError> {
         let queued = self.queued.take().expect("reserved initial intent");
         let permit = self.permit.take().expect("reserved actor capacity");
         let result = self.client.connection_state.admit(|| {
@@ -72,6 +76,17 @@ impl PreparedInitialPrompt {
                 .ok_or(super::errors::AcpError::NotRunning)?;
             if pending.cancellation.is_cancelled() {
                 return Err(super::errors::AcpError::NotRunning);
+            }
+            if let Some(wrapped) = wrapped {
+                let input = pending.input.as_mut().expect("unissued initial input");
+                if let Some(ContentBlock::Text(block)) = input.blocks.first_mut() {
+                    input.original = Some(std::mem::replace(&mut block.text, wrapped));
+                } else {
+                    input.original = Some(String::new());
+                    input
+                        .blocks
+                        .insert(0, ContentBlock::Text(TextContent::new(wrapped)));
+                }
             }
             pending.seq = Some(seq);
             drop(permit.send(queued));

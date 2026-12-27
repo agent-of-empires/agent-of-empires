@@ -1134,14 +1134,51 @@ impl Shared {
             historical
         };
         let handled = self.aoe.handled();
-        let restored = history
-            .as_ref()
-            .and_then(|history| {
-                restore_wake_tool_title(&history.tool_context, &notification.update)
-            })
-            .and_then(|title| {
-                restored_wake_tool_event(self.profile, handled, &notification.update, &title)
-            });
+        let restored_title = history.as_ref().and_then(|history| {
+            restore_wake_tool_title(&history.tool_context, &notification.update)
+        });
+        // Only an authenticated root update from this locally written turn
+        // may drive the watchdog. Retained replay and foreign windows cannot.
+        if !suppress_replay && child_route.is_none() {
+            if let (Some(_), Some(AcpPromptObservation::Written { window_id })) =
+                (&history, evidence.prompt_observation)
+            {
+                let epoch = self
+                    .connection_state
+                    .native_prompt_window
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|local| {
+                        local.id == Some(window_id)
+                            && original_source == Some(local.origin)
+                            && evidence.physical_source.map(|source| source.witness)
+                                == Some(local.origin)
+                    })
+                    .map(|local| local.epoch);
+                if let Some(epoch) = epoch {
+                    let (lifecycle, wakeup) = classify_watchdog_notification_signals(
+                        &notification.update,
+                        restored_title.as_deref(),
+                        self.profile,
+                        handled,
+                        false,
+                    );
+                    forward_lifecycle_signals(
+                        true,
+                        &self.lifecycle_tx,
+                        epoch,
+                        lifecycle,
+                        wakeup,
+                        &self.session_label,
+                    )
+                    .await;
+                }
+            }
+        }
+        let restored = restored_title.as_deref().and_then(|title| {
+            restored_wake_tool_event(self.profile, handled, &notification.update, title)
+        });
         let native_session = notification.session_id;
         let mut tool_input = history
             .as_ref()

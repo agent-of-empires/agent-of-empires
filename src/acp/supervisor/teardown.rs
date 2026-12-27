@@ -2853,6 +2853,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
         restart: &RestartRequestGuard,
         terminal: StopTerminal,
+        preserve_legacy_quota: bool,
     ) -> Result<(), SupervisorError> {
         if restart.session_id() != session_id {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
@@ -2890,6 +2891,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 preserve_restart: true,
                 keeps_carried: true,
                 terminal: Some(terminal),
+                stop_reason: preserve_legacy_quota
+                    .then_some(crate::acp::event_store::LEGACY_QUOTA_RESTART_STOP),
                 ..StopFence::default()
             },
             false,

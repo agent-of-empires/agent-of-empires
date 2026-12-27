@@ -766,6 +766,10 @@ struct Emissions {
     next: u64,
     verified_proxy: bool,
     window: Option<ProjectionWindow>,
+    fresh_predecessor: Option<(
+        ProjectionWindow,
+        Option<crate::acp::event_store::ReplayCommit>,
+    )>,
 }
 
 #[derive(Default)]
@@ -944,9 +948,73 @@ impl ProjectionState {
         {
             return false;
         }
-        *self.replay.lock().expect("original replay progress") = None;
         let first = emissions.next;
-        emissions.window = Some(ProjectionWindow::new(attempt, first, true));
+        let previous = emissions
+            .window
+            .replace(ProjectionWindow::new(attempt, first, true));
+        emissions.fresh_predecessor = previous.map(|window| {
+            (
+                window,
+                self.replay.lock().expect("original replay progress").take(),
+            )
+        });
+        drop(emissions);
+        self.changed.notify_waiters();
+        true
+    }
+
+    /// The caller holds native row exclusion and has proved the exact Applied
+    /// predecessor is again the lease's current scope.
+    pub(super) fn restore_refused_fresh(
+        &self,
+        rejected: &NativeEstablishmentReceipt,
+        predecessor: &Arc<EstablishmentDelivery>,
+    ) -> bool {
+        use super::establishment::{EstablishmentOrigin, NativeEstablishmentOutcome};
+        let mut emissions = self.emissions.lock().expect("SDK projection lock");
+        let matches = emissions.window.as_ref().is_some_and(|window| {
+            window.attempt.origin == EstablishmentOrigin::LiveFresh
+                && window.receipt.as_deref() == Some(rejected)
+                && matches!(
+                    rejected.outcome,
+                    NativeEstablishmentOutcome::Failed {
+                        reason: EstablishmentBlockReason::Rejected
+                            | EstablishmentBlockReason::Unsupported,
+                    }
+                )
+                && rejected.replay.closed
+                && !rejected.replay.lost
+                && !window.sealed
+                && !window.lost
+                && window.delivery.as_ref().is_some_and(|delivery| {
+                    delivery.complete
+                        && matches!(
+                            &*delivery.resolution.borrow(),
+                            EstablishmentResolution::Blocked
+                        )
+                })
+        }) && emissions
+            .fresh_predecessor
+            .as_ref()
+            .is_some_and(|(window, _)| {
+                window
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|delivery| Arc::ptr_eq(delivery, predecessor))
+                    && matches!(
+                        &*predecessor.resolution.borrow(),
+                        EstablishmentResolution::Applied(_)
+                    )
+            });
+        if !matches {
+            return false;
+        }
+        let (previous, replay) = emissions
+            .fresh_predecessor
+            .take()
+            .expect("matched predecessor");
+        emissions.window = Some(previous);
+        *self.replay.lock().expect("original replay progress") = replay;
         drop(emissions);
         self.changed.notify_waiters();
         true
@@ -1629,6 +1697,7 @@ impl ProjectionState {
                         EstablishmentRefusal::Superseded
                     );
                     window.clear_after_seq = certified_clear_after_seq;
+                    emissions.fresh_predecessor = None;
                 }
                 Ok(resolved)
             }

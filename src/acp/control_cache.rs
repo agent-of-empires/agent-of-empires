@@ -813,14 +813,24 @@ impl ControlStateCache {
             .as_ref()
             .filter(|current| current.scope.context == scope.context)
             .map_or(scope, |current| current.scope.clone());
-        let (_native_guard, (selected, establishment_revision, prepared_retry)) =
+        let (_native_guard, (selected, establishment_revision, prepared_retry, retry_same)) =
             match scope.fence.lock_observation_project(
                 |row, storage| {
+                    use crate::acp::establishment::{
+                        AcpEstablishment, EstablishmentBlockReason, EstablishmentTarget,
+                    };
+
                     let selected = scope
                         .choice
                         .as_ref()
                         .is_some_and(|choice| choice.matches(row));
-                    let expected = if row.require_resolved_acp_selection().is_err() {
+                    let authority = row.acp_establishment.as_ref();
+                    let attempt = authority.and_then(AcpEstablishment::attempt);
+                    let stale = match attempt {
+                        Some(attempt) => !attempt.matches_physical_source(row, storage)?,
+                        None => false,
+                    };
+                    let expected = if stale || row.require_resolved_acp_selection().is_err() {
                         Some(
                             crate::acp::establishment::EstablishmentExpected::capture(
                                 row, storage,
@@ -831,11 +841,27 @@ impl ControlStateCache {
                         None
                     };
                     let prepared_retry = if let Some(attempt) = row.prepared_acp_retry() {
-                        expected.is_some() && attempt.matches_pending(row, storage)?
+                        !stale && expected.is_some() && attempt.matches_pending(row, storage)?
                     } else {
                         false
                     };
-                    Ok((selected, expected, prepared_retry))
+                    // A fixed load target can be reopened even when its previous outcome
+                    // is unknown. A New or Fork could create a second conversation.
+                    let retry_same = expected.is_some()
+                        && !stale
+                        && row.launch_is_finalized()
+                        && attempt.is_some_and(|attempt| {
+                            matches!(&attempt.target, EstablishmentTarget::Load { .. })
+                        })
+                        && !matches!(
+                            authority,
+                            Some(AcpEstablishment::Blocked {
+                                reason: EstablishmentBlockReason::Unsupported,
+                                ..
+                            })
+                        )
+                        && row.validate_acp_establishment(storage).is_ok();
+                    Ok((selected, expected, prepared_retry, retry_same))
                 },
                 true,
             ) {
@@ -901,6 +927,7 @@ impl ControlStateCache {
             refusal,
         );
         projection.prepared_retry = prepared_retry;
+        projection.retry_same = retry_same;
         projection.control_failure = failed_control
             .filter(|(seq, subject)| {
                 *seq > control_seq
@@ -1186,6 +1213,72 @@ mod tests {
 
     fn seed() -> AcpState {
         AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn projects_same_recovery_for_refused_or_interrupted_saved_load_only() {
+        use crate::acp::establishment::{
+            EstablishmentBlockReason, EstablishmentExpected, EstablishmentRecovery,
+            EstablishmentRecoveryAction,
+        };
+        use crate::session::{Instance, ResumeIntent, Storage, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let cache = ControlStateCache::new();
+        for (intent, reason, retry_same) in [
+            (
+                ResumeIntent::Use("saved".into()),
+                EstablishmentBlockReason::Rejected,
+                true,
+            ),
+            (
+                ResumeIntent::Use("saved".into()),
+                EstablishmentBlockReason::OutcomeUnknown,
+                true,
+            ),
+            (
+                ResumeIntent::Fork {
+                    from: "saved".into(),
+                },
+                EstablishmentBlockReason::OutcomeUnknown,
+                false,
+            ),
+            (
+                ResumeIntent::Default,
+                EstablishmentBlockReason::OutcomeUnknown,
+                false,
+            ),
+        ] {
+            let mut row = Instance::new("recover", home.path().to_str().unwrap());
+            row.view = View::Structured;
+            row.source_profile = "default".into();
+            row.resume_intent = intent;
+            let fresh = matches!(&row.resume_intent, ResumeIntent::Default).then(|| {
+                EstablishmentRecovery {
+                    expected: EstablishmentExpected::capture(&row, &storage).unwrap(),
+                    action: EstablishmentRecoveryAction::Fresh,
+                }
+            });
+            let attempt = row.arm_acp_establishment(&storage, fresh.as_ref()).unwrap();
+            row.block_acp_establishment(&storage, &attempt, reason)
+                .unwrap();
+            let id = row.id.clone();
+            let route = (
+                row.source_profile.clone(),
+                row.created_at,
+                row.lifecycle_generation,
+            );
+            crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row]);
+
+            let (projection, revision) = cache
+                .native_projection(&id, None, 0, Some(route), None)
+                .unwrap();
+            assert!(revision.is_some());
+            assert!(!projection.prepared_retry);
+            assert_eq!(projection.retry_same, retry_same);
+        }
     }
 
     fn approval() -> Event {

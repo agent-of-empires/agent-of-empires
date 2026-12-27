@@ -68,6 +68,10 @@ enum ControlPayload<'a> {
         #[serde(default)]
         manual: bool,
     },
+    SessionNotice {
+        #[serde(borrow)]
+        key: Option<Cow<'a, str>>,
+    },
     AvailableCommandsUpdated {},
     ModesAvailable {},
     CurrentModeChanged {},
@@ -94,6 +98,7 @@ impl ControlPayload<'_> {
             Self::AcpConnectionUnavailable { .. } => "AcpConnectionUnavailable",
             Self::AgentStartupError { .. } => "AgentStartupError",
             Self::RateLimitAutoResumed { .. } => "RateLimitAutoResumed",
+            Self::SessionNotice { .. } => "SessionNotice",
             Self::AvailableCommandsUpdated { .. } => "AvailableCommandsUpdated",
             Self::ModesAvailable { .. } => "ModesAvailable",
             Self::CurrentModeChanged { .. } => "CurrentModeChanged",
@@ -166,6 +171,7 @@ pub(super) struct ControlRow<'a> {
     pub owner_before: Option<NativeOperationCorrelation>,
     pub effect: ControlEffect,
     pub startup_channel_loss: bool,
+    pub skipped_legacy_replay: bool,
 }
 
 fn scan_controls(
@@ -179,16 +185,23 @@ fn scan_controls(
     let mut statement = conn.prepare_cached(
         "SELECT seq, created_at, discriminant, scope, qualification_json, event_json
          FROM acp_events WHERE session_id = ?1 AND seq >= ?2
-           AND discriminant IN (
+           AND (discriminant IN (
                'ThinkingStarted', 'PromptRuntimeError', 'Stopped', 'RateLimit',
                'UserPromptSent', 'UserDiffCommentsPrompt', 'AgentMessageChunk', 'AgentThoughtChunk', 'ToolCallStarted',
                'AgentSwitched', 'SessionCleared', 'SessionContextReset',
                'AcpConnectionUnavailable', 'AgentStartupError', 'RateLimitAutoResumed',
                'AvailableCommandsUpdated', 'ModesAvailable', 'CurrentModeChanged',
                'AcpSessionAssigned', 'PromptCapabilities', 'AuthStatusUpdated')
+           OR (discriminant = 'SessionNotice'
+               AND CASE WHEN json_valid(event_json)
+                        THEN json_extract(event_json, '$.SessionNotice.key') END = ?3))
          ORDER BY seq ASC",
     )?;
-    let mut rows = statement.query(params![session_id, from])?;
+    let mut rows = statement.query(params![
+        session_id,
+        from,
+        super::rate_limit::LEGACY_REPLAY_SKIPPED_NOTICE,
+    ])?;
     while let Some(row) = rows.next()? {
         let seq = u64::try_from(row.get::<_, i64>(0)?).context("negative ACP control sequence")?;
         let json = row.get_ref(5)?.as_str()?;
@@ -226,6 +239,9 @@ fn scan_controls(
                 owner_before,
                 effect,
                 startup_channel_loss: payload.startup_channel_loss(),
+                skipped_legacy_replay: matches!(&payload,
+                    ControlPayload::SessionNotice { key: Some(key) }
+                        if key == super::rate_limit::LEGACY_REPLAY_SKIPPED_NOTICE),
             },
             &metadata,
         )?;
@@ -257,6 +273,7 @@ pub(super) struct ParkAnchor {
     pub quota: Option<QuotaAnchor>,
     pub recorded_at_ms: i64,
     pub repaired_idle: bool,
+    pub legacy_unqualified: bool,
     pub cap_reached: bool,
     pub last_resume_attempt_ms: Option<i64>,
 }
@@ -357,6 +374,7 @@ impl ControlProjection {
             quota: None,
             recorded_at_ms: row.created_at_ms,
             repaired_idle: false,
+            legacy_unqualified: true,
             cap_reached: false,
             last_resume_attempt_ms: None,
         };
@@ -368,6 +386,8 @@ impl ControlProjection {
                     created_at_ms: row.created_at_ms,
                 });
                 self.park = Known(Some(park));
+                self.interrupted_prompt = ControlKnowledge::Indeterminate;
+                self.interrupted_agent = ControlKnowledge::Indeterminate;
             }
             ControlKind::Stopped(reason)
                 if reason == "rate_limited" || reason == RATE_LIMIT_EXHAUSTED_RETRIES_REASON =>
@@ -381,6 +401,10 @@ impl ControlProjection {
                     park.cap_reached = true;
                 }
                 self.park = Known(Some(park));
+                if park.legacy_unqualified {
+                    self.interrupted_prompt = ControlKnowledge::Indeterminate;
+                    self.interrupted_agent = ControlKnowledge::Indeterminate;
+                }
             }
             ControlKind::Resumed { .. } => {
                 if let Known(Some(mut park)) = self.park {
@@ -401,6 +425,17 @@ impl ControlProjection {
     fn consume(&mut self, row: ControlRow<'_>, metadata: &EventMetadata) -> Result<()> {
         use crate::acp::state::RATE_LIMIT_EXHAUSTED_RETRIES_REASON;
         use ControlKnowledge::{Indeterminate, Known};
+
+        if row.skipped_legacy_replay
+            && metadata.host_action
+            && matches!(self.park, Known(Some(park)) if park.legacy_unqualified)
+        {
+            self.park = Known(None);
+            self.interrupted_prompt = Known(None);
+            self.interrupted_agent = Known(false);
+            self.advance_budget(BudgetStep::Reset)?;
+            return Ok(());
+        }
 
         if metadata.native_autonomous.is_some() {
             match row.effect {
@@ -496,6 +531,7 @@ impl ControlProjection {
                     quota: Some(quota),
                     recorded_at_ms: row.created_at_ms,
                     repaired_idle,
+                    legacy_unqualified: false,
                     cap_reached: false,
                     last_resume_attempt_ms: None,
                 }));
@@ -540,7 +576,10 @@ impl ControlProjection {
                     return Ok(());
                 }
                 let cap = reason == RATE_LIMIT_EXHAUSTED_RETRIES_REASON;
-                if reason == "rate_limited" || cap {
+                let keeps_legacy_park = reason == super::rate_limit::LEGACY_QUOTA_RESTART_STOP
+                    && metadata.host_action
+                    && matches!(self.park, Known(Some(park)) if park.legacy_unqualified);
+                if reason == "rate_limited" || cap || keeps_legacy_park {
                     let mut park = match self.park {
                         Known(Some(park)) => park,
                         _ => ParkAnchor {
@@ -548,6 +587,7 @@ impl ControlProjection {
                             quota: None,
                             recorded_at_ms: row.created_at_ms,
                             repaired_idle: false,
+                            legacy_unqualified: false,
                             cap_reached: false,
                             last_resume_attempt_ms: None,
                         },
@@ -625,7 +665,7 @@ impl ControlProjection {
                 Known(Some(mut park)) => {
                     park.last_resume_attempt_ms = Some(row.created_at_ms);
                     self.park = Known(Some(park));
-                    self.advance_budget(if manual {
+                    self.advance_budget(if manual || park.legacy_unqualified {
                         BudgetStep::Disarm
                     } else {
                         BudgetStep::Arm
@@ -695,14 +735,18 @@ impl ControlCursor {
                 expected -= 1;
             }
         }
-        let mut cursor = Self {
-            seq,
-            projection: ControlProjection::new(highest.is_none()),
-            effects: OperationEffects::default(),
-            empty_without_budget: highest.is_none() && durable.is_none(),
-        };
         let (retained_frontier, autonomous) =
             super::EventStore::retained_publication_state(conn, session_id)?;
+        let empty = highest.is_none() && durable.is_none() && retained_frontier == 0;
+        let mut cursor = Self {
+            seq,
+            projection: ControlProjection::new(empty),
+            effects: OperationEffects::default(),
+            empty_without_budget: empty,
+        };
+        // Complete history can establish the initial absence of a park, but
+        // never turn an ambiguous historical quota observation into clearance.
+        let mut clear_from_start = from == 1 && retained_frontier <= seq;
         if let Some(fact) = autonomous.as_ref().filter(|fact| fact.started < from) {
             cursor.projection.autonomous_open = fact.activity_before(from);
             cursor.effects.restore_autonomous(
@@ -716,8 +760,23 @@ impl ControlCursor {
             session_id,
             from,
             &mut cursor.effects,
-            |row, metadata| projection.consume(row, metadata),
+            |row, metadata| {
+                use crate::acp::state::RATE_LIMIT_EXHAUSTED_RETRIES_REASON;
+                clear_from_start &= !matches!(
+                    row.kind,
+                    ControlKind::Quota
+                        | ControlKind::Resumed { .. }
+                        | ControlKind::Stopped(
+                            "rate_limited" | RATE_LIMIT_EXHAUSTED_RETRIES_REASON
+                        )
+                ) && !(row.effect == ControlEffect::Indeterminate
+                    && matches!(row.kind, ControlKind::Diagnostic | ControlKind::Stopped(_)));
+                projection.consume(row, metadata)
+            },
         )?;
+        if clear_from_start && matches!(projection.park, ControlKnowledge::Indeterminate) {
+            projection.park = Known(None);
+        }
         if let Some(fact) = autonomous {
             cursor.projection.autonomous_open = fact.activity();
             cursor
@@ -778,6 +837,9 @@ impl ControlCursor {
                 owner_before,
                 effect,
                 startup_channel_loss,
+                skipped_legacy_replay: matches!(event,
+                    crate::acp::state::Event::SessionNotice { key: Some(key), .. }
+                        if key == super::rate_limit::LEGACY_REPLAY_SKIPPED_NOTICE),
             },
             metadata,
         )?;
@@ -1112,6 +1174,38 @@ mod tests {
                     EventStore::open(&tmp.path().join("acp.db"), 0, Default::default()).unwrap();
                 assert_state(&cold);
             }
+        }
+    }
+
+    #[test]
+    fn cold_startup_metadata_is_clear_only_with_complete_history() {
+        for removed in [None, Some(1), Some(2), Some(0)] {
+            let (tmp, store) = open_store(0);
+            let metadata = Event::AvailableCommandsUpdated { commands: vec![] };
+            for seq in 1..=3 {
+                store
+                    .record("s", seq, &metadata, &EventMetadata::history())
+                    .unwrap();
+            }
+            if let Some(seq) = removed {
+                store
+                    .conn()
+                    .execute(
+                        "DELETE FROM acp_events WHERE session_id='s' AND (seq=?1 OR ?1=0)",
+                        [seq],
+                    )
+                    .unwrap();
+            }
+            drop(store);
+            let cold = EventStore::open(&tmp.path().join("acp.db"), 0, Default::default()).unwrap();
+            let knowledge = cold.rate_limit_park("s").unwrap();
+            assert!(
+                match removed {
+                    None => matches!(knowledge, Known(None)),
+                    Some(_) => matches!(knowledge, Indeterminate),
+                },
+                "removed={removed:?}: {knowledge:?}"
+            );
         }
     }
 

@@ -58,6 +58,8 @@ pub enum AcpError {
     Transport(String),
     #[error("runner attach handshake timed out")]
     AttachTimedOut,
+    #[error("runner attach handshake was interrupted")]
+    AttachInterrupted,
     #[error("The session is busy. Try again in a moment.")]
     RegistryBusy,
     #[error("protocol violation: {0}")]

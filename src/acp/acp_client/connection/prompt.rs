@@ -58,12 +58,27 @@ async fn initial_prompt_cancelled(cancellation: Option<&tokio_util::sync::Cancel
 
 struct LocalPromptScope {
     shared: std::sync::Arc<super::notifications::Shared>,
+    epoch: u64,
     terminal_epoch: u64,
     correlation: Option<NativeOperationCorrelation>,
 }
 
 impl Drop for LocalPromptScope {
     fn drop(&mut self) {
+        {
+            let mut window = self
+                .shared
+                .connection_state
+                .native_prompt_window
+                .lock()
+                .unwrap();
+            if window
+                .as_ref()
+                .is_some_and(|window| window.epoch == self.epoch)
+            {
+                window.take();
+            }
+        }
         self.shared
             .terminal_claim
             .with_current_epoch(self.terminal_epoch, || {
@@ -102,6 +117,28 @@ fn observe_select_win(command: bool) {
             }
         }
     });
+}
+
+const AUTHORITY_RECHECK: Duration = Duration::from_millis(10);
+
+enum ShutdownAuthority {
+    Current,
+    Busy,
+    Refused,
+}
+
+fn shutdown_authority(scope: &Option<NativeRequestContext>, native: bool) -> ShutdownAuthority {
+    match scope {
+        Some(scope) => match scope.try_effect_guard() {
+            Ok(_) => ShutdownAuthority::Current,
+            Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {
+                ShutdownAuthority::Busy
+            }
+            Err(_) => ShutdownAuthority::Refused,
+        },
+        None if native => ShutdownAuthority::Refused,
+        None => ShutdownAuthority::Current,
+    }
 }
 
 enum Flow {
@@ -402,6 +439,7 @@ impl Session {
         // Every later return, including SDK/control failure, releases this slot.
         let _local_scope = LocalPromptScope {
             shared: shared.clone(),
+            epoch,
             terminal_epoch,
             correlation,
         };
@@ -447,7 +485,7 @@ impl Session {
                 fast_grace: silent_orphan_fast_grace(),
                 off_protocol_grace_floor: OFF_PROTOCOL_WORK_GRACE_FLOOR,
             },
-            orphan_check_enabled: !native && base_grace > Duration::ZERO,
+            orphan_check_enabled: base_grace > Duration::ZERO,
             orphan_check_period,
             orphan_check: Box::pin(tokio::time::sleep(orphan_check_period)),
             cancel_grace: Box::pin(tokio::time::sleep(CANCEL_ESCALATION_GRACE)),
@@ -489,6 +527,17 @@ impl Session {
             self.settle_initial_prompt(&scope, correlation, true).await;
             return Ok(false);
         }
+        if let Some((correlation, origin)) =
+            correlation.zip(scope.as_ref().and_then(NativeRequestContext::origin))
+        {
+            *shared.connection_state.native_prompt_window.lock().unwrap() =
+                Some(super::NativePromptWindow {
+                    epoch,
+                    correlation,
+                    origin,
+                    id: None,
+                });
+        }
         let mut prompt_fut = self.send_prompt(blocks, scope, correlation).await;
         if cancellation
             .as_ref()
@@ -526,15 +575,27 @@ impl Session {
                     if turn.flags.cancelling
                         && shared.connection_state.loss().is_none() =>
                 {
-                    if current_effect(&turn.scope, native, || ()).is_ok() {
-                        turn.flags.agent_unresponsive = true;
-                        turn.flags.shutdown = true;
-                        Flow::Break
-                    } else {
-                        // Losing business permission does not cancel ownership of
-                        // the already-admitted original completion waiter.
-                        turn.flags.cancelling = false;
-                        Flow::Continue
+                    match shutdown_authority(&turn.scope, native) {
+                        ShutdownAuthority::Current => {
+                            turn.flags.agent_unresponsive = true;
+                            turn.flags.shutdown = true;
+                            Flow::Break
+                        }
+                        ShutdownAuthority::Busy => {
+                            #[cfg(any(test, debug_assertions))]
+                            if let Some(entered) = shared.connection_state
+                                .test_prompt_admission_busy.lock().unwrap().take()
+                            {
+                                let _ = entered.send(());
+                            }
+                            turn.cancel_grace.as_mut().reset(Instant::now() + AUTHORITY_RECHECK);
+                            Flow::Continue
+                        }
+                        ShutdownAuthority::Refused => {
+                            // Business refusal does not release the original result waiter.
+                            turn.flags.cancelling = false;
+                            Flow::Continue
+                        }
                     }
                 }
                 envelope = self.lifecycle_rx.recv() => {
@@ -542,7 +603,7 @@ impl Session {
                     observe_select_win(false);
                     match envelope {
                         Some(envelope)
-                            if !native && envelope.epoch == turn.epoch
+                            if envelope.epoch == turn.epoch
                                 && shared.connection_state.loss().is_none() =>
                         {
                             turn.apply(envelope.signal);
@@ -559,6 +620,7 @@ impl Session {
                 }
                 _ = turn.orphan_check.as_mut(),
                     if turn.orphan_check_enabled
+                        && !turn.flags.cancelling
                         && !turn.flags.orphan_cancel_sent
                         && shared.connection_state.loss().is_none() =>
                 {
@@ -1278,7 +1340,12 @@ impl Session {
             .watchdog
             .effective_grace(turn.cfg, subagents_active)
             .as_secs();
-        if fire && turn.watchdog.cost_seen() && off_protocol.is_none() && !subagents_active {
+        if fire
+            && self.control.is_none()
+            && turn.watchdog.cost_seen()
+            && off_protocol.is_none()
+            && !subagents_active
+        {
             // The turn finished but the PromptResponse never came: end cleanly
             // as prompt_complete with no flag set (#2237).
             info!(
@@ -1287,11 +1354,6 @@ impl Session {
                 grace_secs,
                 "silent-orphan watchdog: turn wrapped up (cost-populated usage) without PromptResponse; ending cleanly as prompt_complete"
             );
-            // The runner may still be running the turn; without this the next
-            // local prompt hits the stale waiter and kills the connection.
-            if let Some(control) = self.control.as_ref() {
-                control.release_local_prompt();
-            }
             return Flow::Break;
         }
         if !fire {
@@ -1307,7 +1369,9 @@ impl Session {
         if let Err(error) = self.send_cancel(turn.scope.clone()).await {
             // Permission may have expired during the await. That is not evidence
             // that the native agent ignored a cancellation.
-            if current_effect(&turn.scope, self.control.is_some(), || ()).is_err() {
+            if let ShutdownAuthority::Refused =
+                shutdown_authority(&turn.scope, self.control.is_some())
+            {
                 turn.flags.prompt_orphaned = false;
                 return Flow::Continue;
             }
@@ -1381,23 +1445,23 @@ impl Session {
         }
 
         while let Ok(envelope) = self.lifecycle_rx.try_recv() {
-            if !native && envelope.epoch == turn.epoch {
+            if envelope.epoch == turn.epoch {
                 turn.apply(envelope.signal);
             }
         }
 
-        let finished = !native
-            && turn.watchdog.cost_seen()
-            && turn.watchdog.off_protocol_work_seen().is_none();
+        let finished =
+            turn.watchdog.cost_seen() && turn.watchdog.off_protocol_work_seen().is_none();
 
-        if !native
-            && !turn.flags.prompt_failed
+        if !turn.flags.prompt_failed
             && !turn.flags.rejected
             && shared.profile.key == "opencode"
             && finished
             && !turn.watchdog.saw_progress()
             && turn.result_current
-            && current_effect(&turn.scope, native, || ()).is_ok()
+            && current_effect_wait(turn.scope.as_ref(), native, &shared.connection_state, || ())
+                .await
+                .is_ok()
         {
             if let Some(message) =
                 recover_opencode_prompt_error(&self.acp_session_id.0, prompt_started_at_ms)
@@ -1493,6 +1557,23 @@ impl Session {
             "turn finished; original local prompt slot settled"
         );
 
-        turn.flags.shutdown && current_effect(&turn.scope, native, || ()).is_ok()
+        if !turn.flags.shutdown {
+            return false;
+        }
+        loop {
+            match shutdown_authority(&turn.scope, native) {
+                ShutdownAuthority::Current => return true,
+                ShutdownAuthority::Refused => return false,
+                ShutdownAuthority::Busy => {
+                    // Terminal publication can briefly hold the registry lock.
+                    // Retry authority only, never the Cancel or Force stop write.
+                    tokio::select! {
+                        biased;
+                        _ = shared.connection_state.wait_callback_end() => return false,
+                        _ = tokio::time::sleep(AUTHORITY_RECHECK) => {}
+                    }
+                }
+            }
+        }
     }
 }

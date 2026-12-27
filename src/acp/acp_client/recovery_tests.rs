@@ -1107,6 +1107,51 @@ async fn captured_cancel_survives_physical_admission_contention() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn local_cancel_escalates_after_registry_contention_clears() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut runner = Runner::new(scope).await;
+            runner.start("local turn with an ignored cancel").await;
+            let start = runner.events.len();
+            runner.cancel().await;
+            runner
+                .event_since(start, |event| {
+                    matches!(event, Event::CancelRequested { .. })
+                })
+                .await;
+            let grace = armed(&runner.state()).await;
+            let connection = runner.actual().test_connection_state();
+            let registry =
+                crate::process::worker_registry::acquire_registry_lock(&runner.client.id).unwrap();
+            let (busy, observed) = oneshot::channel();
+            *connection.test_prompt_admission_busy.lock().unwrap() = Some(busy);
+
+            tokio::time::pause();
+            tokio::time::advance(grace.deadline.saturating_duration_since(Instant::now())).await;
+            tokio::time::resume();
+            bounded(observed)
+                .await
+                .expect("escalation encounters registry contention");
+            drop(registry);
+
+            runner.stopped_since(start, "agent_unresponsive").await;
+            assert_eq!(
+                runner
+                    .native
+                    .requests()
+                    .iter()
+                    .filter(|method| method.as_str() == "session/cancel")
+                    .count(),
+                1
+            );
+            runner.shutdown().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn cancel_armed_before_its_send_survives_control_loss_mid_send() {
     let thread = std::thread::current();
     if crate::process::runner::test_support::managed_runner::child_if_requested(

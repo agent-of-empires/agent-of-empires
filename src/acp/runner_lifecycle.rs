@@ -1097,6 +1097,15 @@ impl Lease {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub(crate) fn has_retired_proxy_birth(&self) -> bool {
+        self.construction
+            .retired_proxy_runners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(Option::is_some)
+    }
+
     pub fn captured_retired_proxy(&self, captured: RunnerIdentity) -> bool {
         self.construction
             .retired_proxy_runners
@@ -1197,6 +1206,11 @@ impl Lease {
 
     fn cancel_before_birth(&self) -> bool {
         self.cancellation().cancel();
+        self.seal_unborn()
+    }
+
+    /// Keep a born construction untouched when a caller can only abandon an unborn one.
+    fn seal_unborn(&self) -> bool {
         let _birth = self.lock_birth();
         if self
             .construction
@@ -1207,6 +1221,7 @@ impl Lease {
         {
             return false;
         }
+        self.cancellation().cancel();
         let mut prime = self
             .construction
             .prime
@@ -2120,6 +2135,38 @@ impl LifecycleTable {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = prime;
         Ok((self.lease(&session_id, epoch), identity))
+    }
+
+    /// Restore the exact installed lease after a refused respawn that never
+    /// crossed the birth gate. The caller retags the same worker under its lock.
+    pub(crate) fn rollback_unborn_respawn(&mut self, lease: &Lease, original: &Lease) -> bool {
+        if lease.session_id != original.session_id {
+            return false;
+        }
+        let Some(entry) = self.current(lease) else {
+            return false;
+        };
+        if !matches!(entry.phase, Phase::Respawning { cancel: None, .. })
+            || lease.stop_completion_pending()
+            || !lease.seal_unborn()
+        {
+            return false;
+        }
+        entry.epoch = original.epoch;
+        entry.construction = Arc::clone(&original.construction);
+        entry.phase = Phase::Running {
+            identity: lease.previous_runner(),
+        };
+        true
+    }
+
+    /// Discard a refused respawn after its predecessor was already retired.
+    pub(crate) fn abandon_unborn_respawn(&mut self, lease: &Lease) -> bool {
+        self.current(lease)
+            .is_some_and(|entry| matches!(entry.phase, Phase::Respawning { cancel: None, .. }))
+            && !lease.stop_completion_pending()
+            && lease.seal_unborn()
+            && self.abandon(lease)
     }
 
     /// Turn a starting or respawning epoch that did build a runner into a
@@ -3196,6 +3243,37 @@ mod tests {
         assert_eq!(table.running(ID).map(|(l, _)| l), Some(new.clone()));
         assert!(table.release_running(&new));
         assert!(!table.is_owned(ID));
+    }
+
+    #[test]
+    fn a_refused_respawn_cannot_rollback_a_birth_or_pending_stop() {
+        for born in [false, true] {
+            let mut table = LifecycleTable::new(10);
+            let original = table.admit(ID, ResumeKind::Spawn).unwrap();
+            table.install(&original, Some(identity(1, 10))).unwrap();
+            let (respawn, _) = table.begin_respawn(&original).unwrap();
+            if born {
+                assert!(respawn.record_runner(identity(2, 11)));
+            } else {
+                assert!(matches!(
+                    table.begin_stop(ID, "user_stopped", false),
+                    StopDecision::CancelRequested
+                ));
+            }
+
+            assert!(!table.rollback_unborn_respawn(&respawn, &original));
+            assert_eq!(table.current_lease(ID), Some(respawn.clone()));
+            if born {
+                assert_eq!(respawn.spawned_runner(), Some(identity(2, 11)));
+                assert!(!respawn.cancellation().is_cancelled());
+            } else {
+                assert_eq!(
+                    table.cancel_requested(&respawn).as_deref(),
+                    Some("user_stopped")
+                );
+                assert_eq!(respawn.retirement_previous_runner(), Some(identity(1, 10)));
+            }
+        }
     }
 
     #[test]

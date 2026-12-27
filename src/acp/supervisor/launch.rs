@@ -147,6 +147,10 @@ impl LiveFreshProposal {
     }
 
     fn check_current(&self) -> anyhow::Result<()> {
+        self.check_installed(true)
+    }
+
+    fn check_installed(&self, require_available: bool) -> anyhow::Result<()> {
         use crate::acp::establishment::EstablishmentRefusal;
         let workers = self
             .workers
@@ -176,7 +180,7 @@ impl LiveFreshProposal {
                 && !self.lease.stop_completion_pending()
                 && self.owner.birth_fingerprint.is_some()
                 && client.connected_runner() == Some(self.owner)
-                && client.ensure_available().is_ok(),
+                && (!require_available || client.ensure_available().is_ok()),
             EstablishmentRefusal::Superseded
         );
         Ok(())
@@ -395,6 +399,70 @@ impl LiveFreshProposal {
                 _ = tokio::time::sleep_until(
                     deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(2)),
                 ) => {}
+            }
+        }
+    }
+
+    pub(crate) async fn restore_refused_fresh(
+        self: &Arc<Self>,
+        rejected: Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<crate::acp::state::NativeObservationScope> {
+        use crate::acp::establishment::EstablishmentRefusal;
+        loop {
+            let proposal = Arc::clone(self);
+            let rejected = Arc::clone(&rejected);
+            let result = tokio::task::spawn_blocking(move || {
+                let storage = proposal.admission.store.storage();
+                let _native =
+                    storage.acquire_instance_lifecycle_lock(proposal.lease.session_id())?;
+                proposal.check_installed(false)?;
+                proposal.check_owner()?;
+                let row = storage
+                    .load_instances_complete()?
+                    .into_iter()
+                    .find(|row| row.id == proposal.lease.session_id())
+                    .ok_or(crate::session::SessionGone)?;
+                let scope = crate::acp::state::NativeObservationScope::capture(&row, storage)?;
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline
+                        && rejected.attempt.as_ref() == proposal.attempt.as_ref()
+                        && rejected.owner == proposal.owner
+                        && rejected.same_store(proposal.receipt.store.as_ref())
+                        && proposal.expected.matches(&row, storage)?
+                        && row.matches_restored_acp_establishment(&rejected.attempt)
+                        && proposal.lease.native_scope()?.is_some_and(|current| {
+                            current.context == scope.context && current.choice == scope.choice
+                        }),
+                    EstablishmentRefusal::Superseded
+                );
+                proposal
+                    .receipt
+                    .current_applied_postimage(&row, storage, &proposal.owner)?;
+                proposal.journal.establishment_seal(&proposal.receipt)?;
+                anyhow::ensure!(
+                    proposal
+                        .projection
+                        .restore_refused_fresh(&rejected, &proposal.predecessor),
+                    EstablishmentRefusal::Unconfirmed
+                );
+                Ok(scope)
+            })
+            .await?;
+            match result {
+                Err(error)
+                    if (error.is::<worker_registry::RegistryBusy>()
+                        || error.is::<super::NativeObservationBusy>())
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep_until(
+                        deadline.min(
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(10),
+                        ),
+                    )
+                    .await;
+                }
+                result => return result,
             }
         }
     }
@@ -2078,18 +2146,29 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Ok(client);
         }
         let label = session_id.to_owned();
+        let launch_epoch = lease.epoch();
+        // Deferred work lives on the lease, so it must not own the worker table or lifecycle.
+        let current_workers = Arc::downgrade(&self.workers);
+        let current_lifecycle = Arc::downgrade(&self.lifecycle);
         reservation.deferred = Some(Pending::PostInstall(
             Box::pin(async move {
                 if let Some((resumable, open_tasks)) = recovery {
-                    if !resumable.is_empty() {
-                        if let Err(error) = client.resume_background_tailing(resumable).await {
-                            warn!(target: "acp.resource", session = %label, %error, "agent tracking restore command failed");
+                    if tokio::time::timeout_at(deadline, async {
+                        if !resumable.is_empty() {
+                            if let Err(error) = client.resume_background_tailing(resumable).await {
+                                warn!(target: "acp.resource", session = %label, %error, "agent tracking restore command failed");
+                            }
                         }
-                    }
-                    if !open_tasks.is_empty() {
-                        if let Err(error) = client.resume_task_tailing(open_tasks).await {
-                            warn!(target: "acp.resource", session = %label, %error, "task tracking restore command failed");
+                        if !open_tasks.is_empty() {
+                            if let Err(error) = client.resume_task_tailing(open_tasks).await {
+                                warn!(target: "acp.resource", session = %label, %error, "task tracking restore command failed");
+                            }
                         }
+                    })
+                    .await
+                    .is_err()
+                    {
+                        warn!(target: "acp.resource", session = %label, "background tracking restore timed out");
                     }
                 }
                 if let Some(mode_id) = mode.as_deref() {
@@ -2099,9 +2178,36 @@ impl<S: BroadcastSink> Supervisor<S> {
                     ))
                     .await;
                     let restored = async {
+                        use crate::acp::establishment::EstablishmentRefusal;
                         if mode_waits_for_native {
                             client.wait_until_usable().await?;
                         }
+                        // Conversation setup has its own lifecycle. Spend the registry budget
+                        // only once the original client can accept this operation.
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                        {
+                            let workers = current_workers.upgrade().ok_or(AcpError::NotRunning)?;
+                            let lifecycle =
+                                current_lifecycle.upgrade().ok_or(AcpError::NotRunning)?;
+                            let workers = tokio::time::timeout_at(deadline, workers.lock())
+                                .await
+                                .map_err(|_| AcpError::RegistryBusy)?;
+                            let lifecycle = lock_recover(&lifecycle);
+                            let current = workers.get(&label).is_some_and(|handle| {
+                                handle.launch_epoch == launch_epoch
+                                    && Arc::ptr_eq(&handle.client, &client)
+                                    && !handle.lease.cancellation().is_cancelled()
+                                    && lifecycle.running(&label).is_some_and(|(lease, owner)| {
+                                        lease == handle.lease && owner == identity
+                                    })
+                            });
+                            if !current {
+                                return Err(EstablishmentRefusal::Superseded.into());
+                            }
+                        }
+                        // Native permission capture rechecks the frozen attempt, durable
+                        // selection, and runner ownership before the mode can reach the agent.
                         client
                             .set_mode_for_establishment(mode_id, mode_attempt.as_ref(), deadline)
                             .await
@@ -2125,10 +2231,6 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<Arc<AcpClient>, SupervisorError> {
         let cancellation = reservation.lease.retirement().deferred_cancellation();
         let id = reservation.lease.session_id();
-        let deadline = reservation.registry_deadline;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(SupervisorError::RegistryBusy);
-        }
         let Some(super::DeferredConstruction::PostInstall(work, ..)) =
             reservation.deferred.as_mut()
         else {
@@ -2137,8 +2239,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let client = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(id)),
-            result = tokio::time::timeout_at(deadline, work) =>
-                result.map_err(|_| SupervisorError::RegistryBusy)?,
+            client = work => client,
         };
         reservation.deferred.take();
         Ok(client)
@@ -4661,6 +4762,53 @@ pub(super) mod tests {
         );
         assert!(broadcast.contains(&("queued-original".to_owned(), 1)));
         assert!(broadcast.contains(&("installing-other".to_owned(), 1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn chosen_mode_can_queue_after_the_installation_budget_expires() {
+        use crate::acp::startup_claim::retry_test_gate::RevertGate;
+
+        let (_home, _tmp) = isolate_home();
+        let id = "slow-launch-mode";
+        let supervisor = Supervisor::new(VecSink::new());
+        let reservation = supervisor
+            .reserve_spawn(
+                id,
+                ResumeKind::Spawn,
+                worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap();
+        let (client, _events, commands) =
+            AcpClient::fake_for_test_cmd_recording(AcpSessionId(id.into()));
+        let client = Arc::new(client);
+        let (_keep_open, inbound) = mpsc::channel(4);
+        let (gate, reached) = RevertGate::arm(&format!("{id}#mode"));
+        let (result, ()) = tokio::join!(
+            supervisor.install_worker(
+                id,
+                reservation,
+                Arc::clone(&client),
+                inbound,
+                None,
+                super::super::ConstructionFinish::new(
+                    WorkerKind::Stdio,
+                    None,
+                    Some("plan".into()),
+                    false,
+                ),
+            ),
+            async {
+                reached.await.unwrap();
+                tokio::time::advance(Duration::from_secs(4)).await;
+                gate.release();
+            }
+        );
+        assert!(Arc::ptr_eq(&result.unwrap(), &client));
+        client.test_flush_commands().await;
+        assert_eq!(*commands.lock().unwrap(), ["set_mode"]);
+        supervisor.test_remove_worker(id).await;
     }
 
     #[tokio::test(flavor = "current_thread")]

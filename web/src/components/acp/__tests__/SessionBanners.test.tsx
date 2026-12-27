@@ -365,40 +365,44 @@ describe("StartupWaitLine", () => {
     />
   );
 
-  it.each(["Retry", "Start fresh"])("%s shows a changed-session refusal without reporting success", async (action) => {
-    reducedMotion(true);
-    const message = "The session changed before the agent restart finished. Check the session before trying again.";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 409,
-        text: async () => JSON.stringify({ error: "restart_recovery_refused", message }),
-      }),
-    );
-    const onRestarted = vi.fn();
-    render(
-      <StartupWaitLine
-        sessionId="s1"
-        agent="Claude Code"
-        queuedPending={false}
-        canRestart
-        unresolved
-        preparedRetry
-        restartEpoch={0}
-        establishmentRevision={startupRevision()}
-        onRestarted={onRestarted}
-      />,
-    );
+  it.each(["Retry", "Retry same", "Start fresh"])(
+    "%s shows a changed-session refusal without reporting success",
+    async (action) => {
+      reducedMotion(true);
+      const message = "The session changed before the agent restart finished. Check the session before trying again.";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({
+          ok: false,
+          status: 409,
+          text: async () => JSON.stringify({ error: "restart_recovery_refused", message }),
+        }),
+      );
+      const onRestarted = vi.fn();
+      render(
+        <StartupWaitLine
+          sessionId="s1"
+          agent="Claude Code"
+          queuedPending={false}
+          canRestart
+          unresolved
+          preparedRetry={action === "Retry"}
+          retrySame={action === "Retry same"}
+          restartEpoch={0}
+          establishmentRevision={startupRevision()}
+          onRestarted={onRestarted}
+        />,
+      );
 
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: action, exact: true })));
-    if (action === "Start fresh") {
-      await act(async () => fireEvent.click(screen.getByTestId("startup-fresh-confirm")));
-    }
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: action, exact: true })));
+      if (action === "Start fresh") {
+        await act(async () => fireEvent.click(screen.getByTestId("startup-fresh-confirm")));
+      }
 
-    expect(screen.getByTestId("startup-wait-restart-error").textContent).toBe(message);
-    expect(onRestarted).not.toHaveBeenCalled();
-  });
+      expect(screen.getByTestId("startup-wait-restart-error").textContent).toBe(message);
+      expect(onRestarted).not.toHaveBeenCalled();
+    },
+  );
 
   it("refuses Start fresh without a current recovery comparison", () => {
     vi.useFakeTimers();
@@ -1135,6 +1139,32 @@ describe("host-only Stop while the same Native constructor is pending", () => {
     prepared.state.prepared_retry = false;
     view.rerender(recovery(reducer(eligible, prepared)));
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start fresh" })).toBeTruthy();
+  });
+
+  it("retries an attested saved load and hides Retry same when the daemon withdraws eligibility", async () => {
+    const post = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });
+    vi.stubGlobal("fetch", post);
+    const initial = currentControlSnapshot(emptyAcpState(), { ready: false }, 2);
+    initial.state.establishment_revision = revision;
+    initial.state.retry_same = true;
+    const recovery = (state: AcpState) => (
+      <SessionBanners {...props} state={state} startingAgent={null} acpWorkerState="absent" />
+    );
+    const eligible = reducer(emptyAcpState(), initial);
+    const view = render(recovery(eligible));
+    expect(screen.getByText(/start fresh without the earlier context/)).toBeTruthy();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry same" })));
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0]![0]).toBe(`/api/sessions/${props.sessionId}/acp/restart`);
+    expect(JSON.parse(post.mock.calls[0]![1].body)).toEqual({ recovery: { revision, action: "same" } });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    const blocked = currentControlSnapshot(eligible, { ready: false }, 3);
+    blocked.state.establishment_revision = Array<number>(32).fill(2);
+    blocked.state.retry_same = false;
+    view.rerender(recovery(reducer(eligible, blocked)));
+    expect(screen.queryByRole("button", { name: /^Retry/ })).toBeNull();
     expect(screen.getByRole("button", { name: "Start fresh" })).toBeTruthy();
   });
 

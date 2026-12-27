@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { CancelButton, ConfirmButton, Dialog, Spinner } from "../Dialog";
@@ -116,7 +116,21 @@ export function SessionBanners({
         <InteractionErrorBanner message={startupError} onDismiss={dismissError} />
       )}
       {state.connectionUnavailable ? (
-        <NativeChannelNotice observation={state.connectionUnavailable} current />
+        <NativeChannelNotice observation={state.connectionUnavailable} current>
+          {state.connectionUnavailable.source === "runner_record" &&
+            !needsRecovery &&
+            canRestart &&
+            !trashedAt &&
+            !archivedAt &&
+            !snoozedUntil &&
+            acpWorkerState === "absent" && (
+              <RestartDisconnectedAgent
+                key={sessionId}
+                sessionId={sessionId}
+                onRestarted={() => onRestarted?.(state.restartEpoch)}
+              />
+            )}
+        </NativeChannelNotice>
       ) : state.connectionUnavailableNotice ? (
         <NativeChannelNotice observation={state.connectionUnavailableNotice} current={false} />
       ) : null}
@@ -148,6 +162,7 @@ export function SessionBanners({
           agent={startingAgent ?? state.agent ?? tool ?? "agent"}
           unresolved={needsRecovery}
           preparedRetry={state.preparedRetry}
+          retrySame={state.retrySame}
           sentPending={state.turnActive || state.hostPromptIntent != null}
           queuedPending={state.queuedPrompts.length > 0}
           canRestart={
@@ -191,7 +206,15 @@ export function SessionBanners({
   );
 }
 
-function NativeChannelNotice({ observation, current }: { observation: AcpConnectionUnavailability; current: boolean }) {
+function NativeChannelNotice({
+  observation,
+  current,
+  children,
+}: {
+  observation: AcpConnectionUnavailability;
+  current: boolean;
+  children?: ReactNode;
+}) {
   return (
     <div
       className="border-b border-status-warning/30 bg-status-warning/10 px-4 py-2 text-xs text-status-warning"
@@ -204,6 +227,36 @@ function NativeChannelNotice({ observation, current }: { observation: AcpConnect
           : "We could not confirm the connection to the agent."}{" "}
         Your saved messages are still available.
       </div>
+      {children}
+    </div>
+  );
+}
+
+function RestartDisconnectedAgent({ sessionId, onRestarted }: { sessionId: string; onRestarted: () => void }) {
+  const { state, error, respawn } = useRespawnSession(sessionId, sessionId, { restart: "recovery" });
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  return (
+    <div className="mt-2">
+      <p>
+        Restart keeps your saved conversation but may interrupt work still running. It will not resend earlier messages.
+      </p>
+      <button
+        type="button"
+        className={`${BUTTON_SECONDARY_SM} mt-2`}
+        disabled={state === "retrying" || state === "ok"}
+        onClick={async () => {
+          if ((await respawn()) && mounted.current) onRestarted();
+        }}
+      >
+        {state === "retrying" ? "Restarting…" : "Restart session"}
+      </button>
+      {error && <p role="alert">{error}</p>}
     </div>
   );
 }
@@ -223,6 +276,7 @@ export function StartupWaitLine({
   agent,
   unresolved = false,
   preparedRetry = false,
+  retrySame = false,
   sentPending = false,
   queuedPending,
   canRestart,
@@ -235,6 +289,7 @@ export function StartupWaitLine({
   agent: string;
   unresolved?: boolean;
   preparedRetry?: boolean;
+  retrySame?: boolean;
   /** Queued prompts wait on this start; the Daemon sends them to the replacement. */
   queuedPending: boolean;
   canRestart: boolean;
@@ -316,9 +371,12 @@ export function StartupWaitLine({
     if (restarted) reportRestart();
   };
   const retrySelection = async () => {
+    const revision = establishmentRevision;
+    if (!canRestart || (!preparedRetry && !retrySame) || revision === null) return;
     setRetryingSelection(true);
     setFreshError(null);
-    if ((await respawn()) && currentSession.current === sessionId) reportRestart();
+    const restarted = await respawn(retrySame ? { revision, action: "same" } : undefined);
+    if (restarted && currentSession.current === sessionId) reportRestart();
   };
   const reportRestart = () => {
     onRestarted?.(restartEpoch);
@@ -344,7 +402,10 @@ export function StartupWaitLine({
     >
       {unresolved ? (
         <span className="min-w-0 flex-1 wrap-anywhere">
-          We could not confirm which conversation can receive messages. Your saved messages are still available.
+          {retrySame
+            ? "The agent could not open this conversation. Your messages are saved."
+            : "We could not confirm which conversation can receive messages. Your saved messages are still available."}
+          {retrySame && offerRestart && " Retry same, or start fresh without the earlier context."}
         </span>
       ) : (
         <>
@@ -359,7 +420,7 @@ export function StartupWaitLine({
           </span>
         </>
       )}
-      {offerRestart && preparedRetry && establishmentRevision !== null && (
+      {offerRestart && (preparedRetry || retrySame) && establishmentRevision !== null && (
         <button
           type="button"
           className={`${BUTTON_SECONDARY_SM} shrink-0`}
@@ -367,7 +428,7 @@ export function StartupWaitLine({
           aria-busy={restartState === "retrying" && retryingSelection}
           onClick={retrySelection}
         >
-          {restartState === "retrying" && retryingSelection ? "Retrying…" : "Retry"}
+          {restartState === "retrying" && retryingSelection ? "Retrying…" : retrySame ? "Retry same" : "Retry"}
         </button>
       )}
       {offerRestart && (

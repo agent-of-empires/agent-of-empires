@@ -412,6 +412,34 @@ describe("StartupErrorBanner Retry", () => {
   });
 });
 
+it("offers an ordinary restart for an unreachable retained worker without choosing a new conversation", async () => {
+  const spy = stubApi({ restart: json({}) });
+  const onRestarted = vi.fn();
+  const { getByRole } = render(
+    <SessionBanners
+      sessionId="s-1"
+      state={{
+        ...emptyAcpState(),
+        connectionUnavailable: { source: "runner_record", cause: "ownership_unconfirmed", phase: "establishing" },
+      }}
+      startingAgent={null}
+      canRestart
+      acpWorkerState="absent"
+      trashedAt={null}
+      archivedAt={null}
+      snoozedUntil={null}
+      dismissError={vi.fn()}
+      onRestarted={onRestarted}
+    />,
+  );
+  expect(calls(spy, "/acp/restart")).toBe(0);
+  fireEvent.click(getByRole("button", { name: "Restart session" }));
+  await waitFor(() => expect(onRestarted).toHaveBeenCalledOnce());
+  expect(spy.mock.calls).toEqual([
+    ["/api/sessions/s-1/acp/restart", expect.objectContaining({ method: "POST", body: "{}" })],
+  ]);
+});
+
 describe("StartupErrorBanner Details", () => {
   it("shows a declared sign-in command without enabling Retry for a replayed error", async () => {
     const spy = stubApi({ info: json(claude({ agent: "zeta-runner", display_name: "Zeta Runner" })) });

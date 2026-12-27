@@ -1387,7 +1387,7 @@ impl Session {
         };
 
         shared.begin_native_compaction_original(proposal.owner(), proposal.attempt().id);
-        shared.ingress.begin();
+        let predecessor_ingress = shared.ingress.begin_live_fresh();
         if let Err(error) = control.install_original_ingress() {
             drop(identity.take());
             drop(duration.take());
@@ -1422,6 +1422,53 @@ impl Session {
 
         let settled = Self::settle_establishment(&shared, &control, id, None, false).await;
         drop(application);
+        if settled.is_err() {
+            if let Some(rejected) = receipt.as_ref().filter(|receipt| {
+                use crate::acp::establishment::{
+                    EstablishmentBlockReason, NativeEstablishmentOutcome,
+                };
+                receipt.attempt.id == proposal.attempt().id
+                    && matches!(
+                        receipt.outcome,
+                        NativeEstablishmentOutcome::Failed {
+                            reason: EstablishmentBlockReason::Rejected
+                                | EstablishmentBlockReason::Unsupported,
+                        }
+                    )
+                    && state
+                        .original_establishment_rejection
+                        .lock()
+                        .expect("original establishment rejection")
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == receipt.attempt.id)
+            }) {
+                let _fence = shared.ingress.fence.write().await;
+                match proposal
+                    .restore_refused_fresh(Arc::clone(rejected), deadline)
+                    .await
+                {
+                    Ok(scope)
+                        if control.native_session_ready()
+                            && shared
+                                .ingress
+                                .restore_refused_fresh(predecessor_ingress, rejected) =>
+                    {
+                        let predecessor = rejected
+                            .attempt
+                            .preimage
+                            .authority
+                            .expect("verified Applied predecessor");
+                        shared.begin_native_compaction_original(proposal.owner(), predecessor.id);
+                        control.set_establishment_context(proposal.store(), Some(scope));
+                        state.restore_refused_fresh(rejected.attempt.id);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warn!(target: "acp.establishment", %error, "refused Live Fresh predecessor still unconfirmed");
+                    }
+                }
+            }
+        }
         settled.map_err(|error| {
             use crate::acp::establishment::{EstablishmentBlockReason, NativeEstablishmentOutcome};
             let message =

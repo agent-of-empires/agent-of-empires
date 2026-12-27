@@ -85,20 +85,7 @@ test("Stop cancels the turn whatever the agent is doing", async ({ page, spawnSe
       await idle.fill(c.prompt);
       await page.getByRole("button", { name: "Send message", exact: true }).click();
       await expect.poll(replay).toContain(c.marker);
-      await expect(stopButton(page)).toBeVisible({ timeout: 15_000 });
-      // A same-frontier refresh can disable Stop after Playwright's actionability check.
-      await page.waitForFunction(
-        () => {
-          const button = document.querySelector<HTMLButtonElement>(
-            '[data-testid="composer-actions"] button[aria-label="Stop"]',
-          );
-          if (!button || button.disabled) return false;
-          button.click();
-          return true;
-        },
-        undefined,
-        { timeout: 15_000 },
-      );
+      await stopButton(page).click({ timeout: 15_000 });
       await expect(idle).toBeVisible({ timeout: 15_000 });
       await expect(stopButton(page)).toBeHidden({ timeout: 15_000 });
       await expect.poll(cancelledTurns).toBe(cancelledBefore + 1);

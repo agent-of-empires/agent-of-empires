@@ -38,6 +38,11 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum gap allowed between Pongs before we tear down a stuck socket.
 const PONG_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+#[cfg(test)]
+tokio::task_local! {
+    static NATIVE_SETTLING: Arc<tokio::sync::Notify>;
+}
+
 /// The app-level keepalive frame emitted on every ping tick.
 fn heartbeat_frame() -> String {
     r#"{"kind":"heartbeat"}"#.to_string()
@@ -1101,32 +1106,19 @@ async fn send_native_state(
             reduced.native_control_seq,
         )
         .await;
-    let contended = observation.is_contended();
-    if contended {
-        let original = crate::acp::control_cache::OriginalDecisions::default();
-        if (cold.native != Some(observation.projection)
-            || cold.establishment_revision != observation.establishment_revision
-            || cold.rate_limit_park != park
-            || !cold.original_decision_nonces.is_empty())
-            && !send_projected_reduced_state(
-                socket,
-                session_id,
-                seq,
-                reduced,
-                cold,
-                LiveControlProjection {
-                    native: observation.projection,
-                    establishment_revision: None,
-                    rate_limit_park: park,
-                    original: &original,
-                },
-            )
-            .await
-        {
-            return false;
-        }
+    // Contention is not a revocation. Keep the last delivered snapshot (if
+    // any) until the observation settles against the captured owner.
+    #[cfg(test)]
+    if observation.is_contended() {
+        let _ = NATIVE_SETTLING.try_with(|notify| notify.notify_one());
     }
-    let mut original = match owner
+    let (native, establishment_revision) = owner
+        .session_service
+        .settle_native_control_observation(session_id, observation)
+        .await;
+    // A native exclusion can outlast an answer or retirement. Sample actual
+    // responder custody after the wait, never before it.
+    let original = match owner
         .session_service
         .acp_control_cache
         .original_decisions(session_id, seq.max(cold.snapshot_seq).max(reduced.last_seq))
@@ -1138,34 +1130,13 @@ async fn send_native_state(
             return false;
         }
     };
-    if !contended
-        && only_if_changed
-        && cold.native == Some(observation.projection)
-        && cold.establishment_revision == observation.establishment_revision
+    if only_if_changed
+        && cold.native == Some(native)
+        && cold.establishment_revision == establishment_revision
         && cold.rate_limit_park == park
         && cold.original_decision_nonces == original.nonces
     {
         return true;
-    }
-    let (native, establishment_revision) = owner
-        .session_service
-        .settle_native_control_observation(session_id, observation)
-        .await;
-    // A native exclusion can outlast a human answer or retirement. Re-read
-    // actual responder custody after that wait; never resend a stale capability.
-    if contended {
-        original = match owner
-            .session_service
-            .acp_control_cache
-            .original_decisions(session_id, seq.max(cold.snapshot_seq).max(reduced.last_seq))
-            .await
-        {
-            Ok(original) => original,
-            Err(error) => {
-                warn!(target: "acp.ws", %error, "refresh original decision projection");
-                return false;
-            }
-        };
     }
     send_projected_reduced_state(
         socket,
@@ -1250,6 +1221,7 @@ fn reduced_state_payload(
     state["host_prompt_intent"] = serde_json::json!(native.host_prompt_intent);
     state["establishment_revision"] = serde_json::json!(establishment_revision);
     state["prepared_retry"] = serde_json::json!(native.prepared_retry);
+    state["retry_same"] = serde_json::json!(native.retry_same);
     state["rate_limit_park"] = serde_json::json!(rate_limit_park);
     let channel_loss = native
         .unavailable
@@ -2409,7 +2381,6 @@ mod tests {
     async fn contended_native_observation_requalifies_at_the_same_frontier_without_holding_guards()
     {
         use crate::server::managed::with_managed;
-        use futures_util::StreamExt;
         #[derive(Clone, Copy, Debug)]
         enum Change {
             None,
@@ -2499,15 +2470,7 @@ mod tests {
                     });
                     entered.await.unwrap();
                     let (mut socket, server) =
-                        connect_for_session(state.clone(), &id, "frames=0").await;
-                    let unknown = receive_kind(&mut socket, "reduced_state").await;
-                    assert_eq!(unknown["seq"], frontier);
-                    assert_eq!(
-                        unknown["state"]["connection_ready"], false,
-                        "{lifecycle_contention}/{change:?}"
-                    );
-                    assert!(unknown["state"]["connection_unavailable"].is_null());
-                    assert_eq!(unknown["state"]["prompt_wake_eligible"], false);
+                        connect_while_native_settles(state.clone(), &id).await;
                     assert!(
                         state.instances.try_write().is_ok(),
                         "instances must be free during qualification"
@@ -2662,36 +2625,7 @@ mod tests {
                     }
                     release.send(()).unwrap();
                     blocker.await.unwrap();
-                    // Only the connect snapshot's settlement counts. A later runtime
-                    // snapshot must not hide a failed qualification at this frontier.
-                    let settled = tokio::time::timeout(Duration::from_secs(10), async {
-                        let mut settled = None;
-                        loop {
-                            let message =
-                                socket.next().await.expect("socket remains open").unwrap();
-                            let tokio_tungstenite::tungstenite::Message::Text(text) = message
-                            else {
-                                continue;
-                            };
-                            let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                            match frame["kind"].as_str() {
-                                Some("reduced_state") => {
-                                    assert!(
-                                        settled.is_none(),
-                                        "connect must emit exactly one settled snapshot: {frame}"
-                                    );
-                                    settled = Some(frame);
-                                }
-                                Some("transcript_snapshot") => {
-                                    break settled
-                                        .expect("connect sends settlement before transcript");
-                                }
-                                _ => panic!("unexpected connect frame: {frame}"),
-                            }
-                        }
-                    })
-                    .await
-                    .expect("contended connect completes after explicit release");
+                    let settled = receive_initial_settlement(&mut socket).await;
                     let current = state.acp_supervisor.current_native_availability(&id).await;
                     let same_actor = current
                         .as_ref()
@@ -2819,11 +2753,7 @@ mod tests {
                     let _ = released.recv_timeout(std::time::Duration::from_secs(10));
                 });
                 entered.await.unwrap();
-                let (mut socket, server) =
-                    connect_for_session(state.clone(), &id, "frames=0").await;
-                let unknown = receive_kind(&mut socket, "reduced_state").await;
-                assert_eq!(unknown["seq"], frontier);
-                assert_eq!(unknown["state"]["connection_ready"], false);
+                let (mut socket, server) = connect_while_native_settles(state.clone(), &id).await;
                 let project = std::path::PathBuf::from(
                     state
                         .instances
@@ -2845,7 +2775,7 @@ mod tests {
                 assert!(worker_registry::is_record_live(&replacement.record));
                 release.send(()).unwrap();
                 blocker.await.unwrap();
-                let invalidated = receive_kind(&mut socket, "reduced_state").await;
+                let invalidated = receive_initial_settlement(&mut socket).await;
                 assert_eq!(invalidated["seq"], frontier);
                 assert_eq!(invalidated["state"]["connection_ready"], false);
                 assert_eq!(invalidated["state"]["prompt_wake_eligible"], false);
@@ -3103,13 +3033,8 @@ mod tests {
                     let checked = std::panic::AssertUnwindSafe(async {
                         entered.await.unwrap();
                         let (mut socket, server) =
-                            connect_for_session(state.clone(), &id, "frames=0").await;
+                            connect_while_native_settles(state.clone(), &id).await;
                         servers.push(server);
-                        let fenced = receive_kind(&mut socket, "reduced_state").await;
-                        assert_eq!(fenced["seq"], frontier);
-                        assert_eq!(fenced["state"]["connection_ready"], false);
-                        assert!(fenced["state"]["connection_unavailable"].is_null());
-                        assert_eq!(fenced["state"]["prompt_wake_eligible"], false);
                         let captured = state
                             .acp_supervisor
                             .current_native_availability(&id)
@@ -3121,7 +3046,7 @@ mod tests {
                         assert!(current.lifecycle.try_lock().is_ok());
                         release.take().unwrap().send(()).unwrap();
                         blocker.take().unwrap().await.unwrap();
-                        let settled = receive_kind(&mut socket, "reduced_state").await;
+                        let settled = receive_initial_settlement(&mut socket).await;
                         assert_eq!(settled["seq"], frontier);
                         assert_eq!(
                             settled["state"]["connection_ready"], !uncertain_selection,
@@ -4148,11 +4073,76 @@ mod tests {
         session_id: &str,
         query: &str,
     ) -> (TestSocket, tokio::task::JoinHandle<()>) {
+        connect_for_session_with_route(state, session_id, query, axum::routing::get(acp_ws)).await
+    }
+
+    async fn connect_while_native_settles(
+        state: Arc<AppState>,
+        session_id: &str,
+    ) -> (TestSocket, tokio::task::JoinHandle<()>) {
+        let settling = Arc::new(tokio::sync::Notify::new());
+        let probe = Arc::clone(&settling);
+        let route = axum::routing::get(
+            move |ws: WebSocketUpgrade,
+                  State(state): State<Arc<AppState>>,
+                  Path(id): Path<String>,
+                  Query(q): Query<AcpWsQuery>| {
+                let probe = Arc::clone(&probe);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        NATIVE_SETTLING
+                            .scope(probe, serve(&mut socket, id, state, q))
+                            .await;
+                    })
+                }
+            },
+        );
+        let (mut socket, server) =
+            connect_for_session_with_route(state, session_id, "frames=0", route).await;
+        receive_kind(&mut socket, "protocol").await;
+        tokio::time::timeout(Duration::from_secs(10), settling.notified())
+            .await
+            .expect("the socket captured an observation blocked by the test lock");
+        (socket, server)
+    }
+
+    async fn receive_initial_settlement(socket: &mut TestSocket) -> serde_json::Value {
+        use futures_util::StreamExt;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut settled = None;
+            while let Some(message) = socket.next().await {
+                let tokio_tungstenite::tungstenite::Message::Text(text) = message.unwrap() else {
+                    continue;
+                };
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                match frame["kind"].as_str() {
+                    Some("reduced_state") => {
+                        assert!(
+                            settled.replace(frame).is_none(),
+                            "connect sent a provisional snapshot"
+                        );
+                    }
+                    Some("transcript_snapshot") => {
+                        return settled.expect("connect sends settlement before transcript");
+                    }
+                    _ => panic!("unexpected connect frame: {frame}"),
+                }
+            }
+            panic!("socket closed before connect settled")
+        })
+        .await
+        .expect("contended connect completes after explicit release")
+    }
+
+    async fn connect_for_session_with_route(
+        state: Arc<AppState>,
+        session_id: &str,
+        query: &str,
+        route: axum::routing::MethodRouter<Arc<AppState>>,
+    ) -> (TestSocket, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let router = axum::Router::new()
-            .route("/{id}", axum::routing::get(acp_ws))
-            .with_state(state);
+        let router = axum::Router::new().route("/{id}", route).with_state(state);
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });

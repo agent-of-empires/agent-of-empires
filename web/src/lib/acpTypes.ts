@@ -699,6 +699,8 @@ export interface ReducedState {
   establishment_revision?: EstablishmentRevision | null;
   /** The current pending selection can be retried without replaying an uncertain request. */
   prepared_retry?: boolean;
+  /** The current saved load can be retried using establishment_revision. */
+  retry_same?: boolean;
   last_seq?: number;
   operation_error?: OperationErrorEvidence | null;
   /** Whether late progress belongs to a failed prompt, even without its terminal frame. */
@@ -850,6 +852,7 @@ export interface AcpState {
   establishmentRevision: EstablishmentRevision | null;
   /** Live daemon eligibility, never inferred from history. */
   preparedRetry: boolean;
+  retrySame: boolean;
   interactionError: InteractionError | null;
   /** Queued rows shown again while their DELETE is unanswered; they are not editable until it settles. */
   unresolvedRemovals: string[];
@@ -1534,6 +1537,7 @@ export function emptyAcpState(): AcpState {
     hostPromptIntent: null,
     establishmentRevision: null,
     preparedRetry: false,
+    retrySame: false,
     inflightPromptIds: [],
     integrationLost: null,
     integrationLostSnapshotSeq: null,
@@ -1586,6 +1590,7 @@ export function revokeNativeAuthority(state: AcpState): AcpState {
     state.hostPromptIntent == null &&
     state.establishmentRevision == null &&
     !state.preparedRetry &&
+    !state.retrySame &&
     state.connectionUnavailable === null &&
     state.rateLimitRetriesExhausted === null &&
     state.rateLimitParked === null
@@ -1600,6 +1605,7 @@ export function revokeNativeAuthority(state: AcpState): AcpState {
     hostPromptIntent: null,
     establishmentRevision: null,
     preparedRetry: false,
+    retrySame: false,
     connectionUnavailableNotice: state.connectionUnavailable ?? state.connectionUnavailableNotice,
     connectionUnavailable: null,
     rateLimitRetriesExhausted: null,
@@ -1721,6 +1727,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   next.hostPromptIntent = state.hostPromptIntent;
   next.establishmentRevision = state.establishmentRevision;
   next.preparedRetry = state.preparedRetry;
+  next.retrySame = state.retrySame;
   next.promptFailed = state.promptFailed;
   next.originalDecisionNonces = state.originalDecisionNonces;
   next.promptWakeEligible = state.promptWakeEligible;
@@ -1968,6 +1975,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
     next.preparedRetry = false;
+    next.retrySame = false;
     next.startupError = event.AgentStartupError.message;
     next.startupCause = diagnosed;
     next.startupRefusalCode = undefined;
@@ -1988,6 +1996,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
     next.preparedRetry = false;
+    next.retrySame = false;
     next.lastError = event.PromptRuntimeError.message;
     next.lastErrorEvidence = event.PromptRuntimeError.evidence ?? null;
     closeTurn(next);
@@ -2001,6 +2010,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
     next.preparedRetry = false;
+    next.retrySame = false;
     return next;
   }
   if ("ApprovalResolved" in event || "ElicitationResolved" in event) {
@@ -2075,6 +2085,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
     next.preparedRetry = false;
+    next.retrySame = false;
     next.lifecycleRuns = [];
     next.sessionUsage = null;
     next.usageBaseline = null;
@@ -2486,6 +2497,7 @@ export function applyReducedState(
         : (reduced.establishment_revision ?? null)
       : null,
     preparedRetry: authoritative && reduced.prepared_retry === true,
+    retrySame: authoritative && reduced.retry_same === true,
     availableCommands: holds("available_commands") ? state.availableCommands : reduced.available_commands,
     availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
     currentModeId: reduced.current_mode_id,
@@ -2828,6 +2840,7 @@ export function normaliseTurnState(
     hostPromptIntent: null,
     establishmentRevision: null,
     preparedRetry: false,
+    retrySame: false,
     promptWakeEligible: state.promptWakeEligible === true,
     turnActive: serverTurnActive,
     oldestSeq,
