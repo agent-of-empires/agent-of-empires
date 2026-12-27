@@ -2616,14 +2616,16 @@ fn migrate_target_with(
         recovery_exposure(app, &migration_targets(app, &roots)?, exposure)?.refusal(None)
     {
         Some(format!("{message}; this sandbox stays pending"))
-    } else if !reap(id)? {
-        // Last, so nothing above defers the move of a removed container.
-        Some(
-            "container runtime could not confirm whether its old container can be removed"
-                .to_owned(),
-        )
     } else {
-        None
+        // Last, so nothing above defers the move of a removed container.
+        let reaped = reap(id);
+        if matches!(&reaped, Err(error) if error.is::<LaunchRefused>()) {
+            discard_stage(app, &mut receipt, &path)?;
+        }
+        (!reaped?).then(|| {
+            "container runtime could not confirm whether its old container can be removed"
+                .to_owned()
+        })
     };
     if let Some(message) = liveness_blocker {
         progress::sandbox_deferred(id, message);
@@ -2741,7 +2743,12 @@ fn reconcile_in_with(
     let needed = |tool: &str| launched(tool) || first.contains(tool);
     let mut targets: Vec<_> = targets.into_keys().collect();
     targets.sort_by_key(|(_, _, tool)| (!first.contains(tool), !launched(tool)));
+    // One refusal covers every store of its session.
+    let mut refused = BTreeSet::new();
     for (path, id, tool) in targets {
+        if refused.contains(&id) {
+            continue;
+        }
         if move_stores || only.is_some() {
             let moved = migrate_target_with(
                 app,
@@ -2752,6 +2759,11 @@ fn reconcile_in_with(
             );
             let finished = matches!(moved, Ok(true));
             if let Err(error) = moved {
+                if error.is::<LaunchRefused>() {
+                    progress::sandbox_deferred(&id, &error);
+                    refused.insert(id);
+                    continue;
+                }
                 // A launch of another tool, and a sweep a conflict stops, leave
                 // this store pending.
                 if !needed(&tool)
@@ -2831,18 +2843,20 @@ thread_local! {
     static TEST_RECONCILE_PROBES: std::cell::Cell<Option<TestReconcileProbes>> = const { std::cell::Cell::new(None) };
 }
 
+/// Why a session stays unmoved with its container: its next launch could be refused.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct LaunchRefused(String);
+
 /// [`layout::reap_migrated_container`] for a session other than the one now
-/// launching: its container stays while its next launch could be refused.
+/// launching: [`LaunchRefused`] while its next launch could be refused.
 pub(super) fn reap_unlaunched_container(
     id: &str,
     runtime: &crate::containers::ContainerRuntime,
 ) -> Result<bool> {
     match unlaunched_refusal(id) {
         Ok(None) => {}
-        Ok(Some(refusal)) => {
-            progress::sandbox_deferred(id, refusal);
-            return Ok(false);
-        }
+        Ok(Some(refusal)) => return Err(LaunchRefused(refusal).into()),
         Err(error) => {
             tracing::warn!(target: "session.store", %id, "cannot check the credential a move carries: {error:#}");
         }

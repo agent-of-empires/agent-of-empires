@@ -836,9 +836,9 @@ impl Instance {
             );
         }
 
-        // The image and config of a container removed below, which goes only once
-        // nothing but its replacement's create is left to refuse.
-        let mut replacement = None;
+        // The image of a container removed below, which goes only once no check of
+        // its replacement is left to refuse.
+        let mut replacement_image = None;
         if container.exists()? {
             let obsolete =
                 wrong_tool || container.sandbox_store_generation_matches()? == Some(false);
@@ -869,8 +869,7 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_config_mounts_project(&config)?;
                 }
-                let ready = ready_image.take().map_or_else(ensure_image, Ok)?;
-                replacement = Some((ready, config));
+                replacement_image = Some(ready_image.take().map_or_else(ensure_image, Ok)?);
                 admitted = true;
                 // Read again: the hook ran unlocked, and only a container this
                 // launch must replace may be running here.
@@ -906,8 +905,7 @@ impl Instance {
             }
         }
 
-        let recreate = replacement.is_some();
-        let (replacement_image, validated) = replacement.unzip();
+        let recreate = replacement_image.is_some();
         let used_image = replacement_image
             .or(ready_image)
             .map_or_else(ensure_image, Ok)?;
@@ -937,20 +935,15 @@ impl Instance {
         if let Some(sandbox) = self.sandbox_info.as_mut() {
             sandbox.image = used_image;
         }
-        // A declared trust file is staged afresh, so the earlier config cannot name it.
-        let stages_trust = declaration
-            .agent()
-            .is_some_and(|agent| agent.contribution().trust.is_some());
-        let mut config = if let Some(config) = validated.filter(|_| !stages_trust) {
-            config
-        } else {
-            // No earlier container is left to mount a trust record this launch cannot clear.
-            container_config::discard_staged_declared_trust(
-                selection,
-                &profile_config.session,
-                &self.id,
-            );
-            self.container_config_pass(
+        // No earlier container is left to mount a trust record this launch cannot clear.
+        container_config::discard_staged_declared_trust(
+            selection,
+            &profile_config.session,
+            &self.id,
+        );
+        // Built again for a replacement: its store can have changed since the check.
+        let mut config = self
+            .container_config_pass(
                 &launch_config,
                 container_config::CredentialFold::Freshest,
                 Some(&declaration),
@@ -960,8 +953,7 @@ impl Instance {
                     container_config::ConfigPass::Build
                 },
             )?
-            .context("the sandbox config was only checked")?
-        };
+            .context("the sandbox config was only checked")?;
         // The profile `spawn_prepared_launch` gives `scope_prefix_for`, so the
         // container lands in its session's slice.
         config.cgroup_parent =
@@ -3485,7 +3477,7 @@ sandbox = "always"
              case \"$*\" in\n\
              rm*) [ ! -e no-rm ] || {{ echo 'permission denied' >&2; exit 1; }}; touch removed; exit 0;;\n\
              stop*) echo false > running; exit 0;;\n\
-             image*|pull*) [ ! -e blanked ] || echo '{{}}' > \"$(cat blanked)\"; [ ! -e no-image ] || {{ echo 'permission denied' >&2; exit 1; }}; exit 0;;\n\
+             image*|pull*) [ ! -e during ] || . ./during; [ ! -e no-image ] || {{ echo 'permission denied' >&2; exit 1; }}; exit 0;;\n\
              container\\ inspect*) if [ -e removed ]; then echo 'Error: No such container: c' >&2; exit 1; fi;;\n\
              *) echo 'permission denied' >&2; exit 1;;\n\
              esac\n\
@@ -3537,6 +3529,11 @@ sandbox = "always"
             ("ready blanked", ("codex", "2", "false"), true),
             ("pending blanked", ("claude", "2", "false"), true),
             ("legacy blanked", ("claude", "1", "false"), true),
+            ("pending linked blanked", ("claude", "2", "false"), true),
+            // The checked store loses a file its replacement mounts, and another
+            // agent's config directory becomes this one's.
+            ("ready emptied", ("codex", "2", "false"), true),
+            ("ready joined root", ("codex", "2", "false"), true),
             ("pending api key", ("claude", "2", "false"), true),
             // Its own mount, or a declared one, reaches the retired originals.
             ("pending exposed", ("codex", "2", "true"), false),
@@ -3578,7 +3575,7 @@ sandbox = "always"
             // A link where the trust file is staged never reaches the replacement.
             ("ready trust", ("codex", "2", "false"), true),
         ] {
-            for stale in ["calls", "removed", "no-image", "blanked"] {
+            for stale in ["calls", "removed", "no-image", "during"] {
                 let _ = std::fs::remove_file(path(stale));
             }
             let recovery = path(crate::migrations::v033_isolate_sandbox_content::RECOVERY);
@@ -3620,6 +3617,12 @@ sandbox = "always"
                     _ => Vec::new(),
                 };
                 config.session.agent_config_dir.clear();
+                if case.ends_with("joined root") {
+                    for (tool, dir) in [("claude", "shared"), ("antigravity", "other")] {
+                        let dir = path(dir).to_str().unwrap().to_owned();
+                        config.session.agent_config_dir.insert(tool.into(), dir);
+                    }
+                }
                 if case.ends_with("shared root") {
                     // Bundled Claude and Antigravity seed one root differently.
                     for tool in ["claude", "antigravity"] {
@@ -3681,7 +3684,8 @@ sandbox = "always"
                     let shared = path(".claude/sandbox-v2/.credentials.json");
                     std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
                     std::fs::write(&shared, usable_credential()).unwrap();
-                    std::fs::write(path("blanked"), shared.to_str().unwrap()).unwrap();
+                    let blank = format!("echo '{{}}' > '{}'", shared.display());
+                    std::fs::write(path("during"), blank).unwrap();
                 }
             } else if case.ends_with("exposed") {
                 std::fs::create_dir_all(&legacy).unwrap();
@@ -3695,6 +3699,17 @@ sandbox = "always"
                 std::fs::create_dir_all(&orphans).unwrap();
                 let orphan = orphans.join("00000000000000aa");
                 std::os::unix::fs::symlink(path("project"), orphan).unwrap();
+            }
+            if case.ends_with("emptied") {
+                let lose = format!("rm '{}'", store.join(".claude.json").display());
+                std::fs::write(path("during"), lose).unwrap();
+            } else if case.ends_with("joined root") {
+                std::fs::write(path("during"), "ln -s shared other").unwrap();
+            } else if case.contains("migrate") {
+                // Another store of the session, which the same refusal keeps.
+                let prior = &mut instance.prior_tool_session_ids;
+                prior.insert("codex".into(), Default::default());
+                std::fs::create_dir_all(path(".codex/sandbox-v2").join(&instance.id)).unwrap();
             }
             assert_eq!(instance.sandbox_store_move_pending(), !ready, "{case}");
             if case.contains("provider") {
@@ -3760,9 +3775,26 @@ sandbox = "always"
                 save(&instance);
             }
 
-            if case.contains("migrate") {
-                crate::migrations::v027_isolate_sandbox_stores::reconcile_pending(true).unwrap();
+            let migrate = || {
+                use crate::migrations::{progress, v027_isolate_sandbox_stores as stores};
+                let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let sink = told.clone();
+                let _reporter = progress::install(Some(std::sync::Arc::new(move |event| {
+                    if let progress::Event::SandboxDeferred { message, .. } = event {
+                        sink.lock().unwrap().push(message);
+                    }
+                })));
+                stores::reconcile_pending(true).unwrap();
                 crate::migrations::v033_isolate_sandbox_content::reconcile_pending(true).unwrap();
+                let told = told.lock().unwrap().clone();
+                told
+            };
+            if case.contains("migrate") {
+                let told = migrate();
+                assert_eq!(told.len(), 1, "{case}: {told:?}");
+                assert!(told[0].contains("was not moved"), "{case}: {told:?}");
+                let named = format!("`{}`", copy.display());
+                assert!(told[0].contains(&named), "{case}: {told:?}");
             } else if case.contains("restart") {
                 instance
                     .discard_reserved_restart_container(&storage, 0)
@@ -3799,6 +3831,15 @@ sandbox = "always"
                 let staged = std::fs::symlink_metadata(&staged).unwrap();
                 assert!(staged.is_file(), "{case}");
                 assert!(calls.contains(":/root/.trusted.json"), "{case}");
+            }
+            if case.contains("emptied ") {
+                assert!(store.join(".claude.json").is_file(), "{case}");
+            }
+            if case.contains("migrate") {
+                // What the reason asks for lets the session move.
+                std::fs::remove_file(&copy).unwrap();
+                assert_eq!(migrate(), [""; 0], "{case}");
+                assert!(path("removed").exists(), "{case}");
             }
             let conflict = case.contains("shared root ");
             assert_eq!(

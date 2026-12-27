@@ -296,7 +296,7 @@ impl SeedRows {
             let rows = declaration.rows();
             decided.extend(rows.iter().filter(|r| r.tool_name == agent.name).cloned());
         }
-        let mut seeds = Self::checked(root, &decided, home, session)?;
+        let mut seeds = Self::resolved(root, &decided, home, session, false)?;
         if let Some(certified) = certified {
             seeds.join(certified, session)?;
         }
@@ -332,27 +332,30 @@ impl SeedRows {
         Ok(())
     }
 
-    /// The rows of the root a launch of `mount` refreshes from `host`.
+    /// The rows of the root a launch of `mount` refreshes from `host`. One that is
+    /// `admitted` has passed the check of them, which is not made again.
     pub(super) fn for_mount(
         mount: &AgentConfigMount,
         host: &Path,
         store: &Path,
         home: &Path,
         session: &SessionConfig,
+        admitted: bool,
     ) -> Result<Self> {
         let root = ContentRoot {
             path: store.to_path_buf(),
             host: canonical_expected_path(host)?,
             roles: vec![mount.container_suffix.clone()],
         };
-        Self::checked(&root, std::slice::from_ref(mount), home, session)
+        Self::resolved(&root, std::slice::from_ref(mount), home, session, admitted)
     }
 
-    fn checked(
+    fn resolved(
         root: &ContentRoot,
         decided: &[AgentConfigMount],
         home: &Path,
         session: &SessionConfig,
+        admitted: bool,
     ) -> Result<Self> {
         let mut roots = [root.clone()];
         expand_content_roles(&mut roots, home, session)?;
@@ -370,7 +373,7 @@ impl SeedRows {
         let claims: Vec<Claims> = rows.iter().map(Claims::of).collect();
         for (index, first) in claims.iter().enumerate() {
             for (offset, second) in claims[index + 1..].iter().enumerate() {
-                if let Some(found) = first.difference(second) {
+                if let Some(found) = first.difference(second).filter(|_| !admitted) {
                     let second = &rows[index + 1 + offset];
                     return Err(conflict(&host, &rows[index], second, found).into());
                 }

@@ -1682,7 +1682,12 @@ fn run_pass(
         .partition(|(id, _)| only == Some(id.as_str()));
     for (id, keys) in peers.into_iter().chain(own) {
         scope.check_available()?;
-        if !reap(id)? {
+        let reaped = reap(id).or_else(|error| {
+            let refused = error.downcast::<super::v033_isolate_sandbox_content::LaunchRefused>()?;
+            blockers.insert(id.clone(), refused.to_string());
+            anyhow::Ok(false)
+        })?;
+        if !reaped {
             deferred_rows.extend(keys.iter().copied());
         }
     }

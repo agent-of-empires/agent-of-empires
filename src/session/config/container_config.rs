@@ -1211,7 +1211,7 @@ fn check_moving_credential(
     check_shared_credential(mount, host, &store, source, fold, needs_shared)
 }
 
-/// How the next launch could refuse the credential copy a move carries, for a
+/// Why the next launch could refuse the credential copy a move carries, for a
 /// move no launch asked for. What that launch authenticates with is unknown, so
 /// it is taken to need the shared file.
 pub(crate) fn unlaunched_refusal(
@@ -1225,11 +1225,16 @@ pub(crate) fn unlaunched_refusal(
         .iter()
         .filter(|mount| root.roles.contains(&mount.container_suffix))
     {
-        match check_moving_credential(mount, &root.host, instance_id, legacy_store, fold, true) {
-            Err(error) if error.is::<OversizedCredentialCopy>() => {
-                return Ok(Some(error.to_string()));
-            }
-            checked => checked?,
+        let checked =
+            check_moving_credential(mount, &root.host, instance_id, legacy_store, fold, true);
+        if let Err(error) = checked {
+            let refusal = error.downcast::<OversizedCredentialCopy>()?;
+            return Ok(Some(format!(
+                "This session was not moved. Its saved login file `{}` is too large for AoE to \
+                 read, and there is no usable shared login. The session and its container are \
+                 unchanged. Delete that file, then run `aoe migrate` again.",
+                refusal.copy.display()
+            )));
         }
     }
     Ok(None)
@@ -2005,7 +2010,7 @@ pub(crate) fn check_sandbox_seeds(
             .clone()
             .unwrap_or_else(|| home.join(&mount.host_rel));
         let store = host.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
-        let seeds = SeedRows::for_mount(mount, &host, &store, &home, session)?;
+        let seeds = SeedRows::for_mount(mount, &host, &store, &home, session, false)?;
         check_configured_resources(&seeds, &host, &store, &home, session, workspace)?;
     }
     Ok(())
@@ -2069,6 +2074,7 @@ fn prepare_sandbox_dir(
     instance_id: Option<&str>,
     fold: CredentialFold,
     needs_shared: bool,
+    admitted: bool,
     auto_propagate: bool,
     session_config: &super::SessionConfig,
     workspace: &Path,
@@ -2082,6 +2088,7 @@ fn prepare_sandbox_dir(
         home,
         fold,
         needs_shared,
+        admitted,
         auto_propagate,
         session_config,
         workspace,
@@ -2099,6 +2106,7 @@ fn prepare_sandbox_dir_from(
     home: &Path,
     fold: CredentialFold,
     needs_shared: bool,
+    admitted: bool,
     auto_propagate: bool,
     session_config: &super::SessionConfig,
     workspace: &Path,
@@ -2115,6 +2123,7 @@ fn prepare_sandbox_dir_from(
         home,
         fold,
         needs_shared,
+        admitted,
         auto_propagate,
         session_config,
         workspace,
@@ -2132,13 +2141,21 @@ fn seed_sandbox_dir_from(
     home: &Path,
     fold: CredentialFold,
     needs_shared: bool,
+    admitted: bool,
     auto_propagate: bool,
     session_config: &super::SessionConfig,
     workspace: &Path,
 ) -> Result<PathBuf> {
     // Every caller has just run `check_sandbox_seeds`, which also checks what
     // configurations name.
-    let seeds = SeedRows::for_mount(mount, &host_dir, &sandbox_dir, home, session_config)?;
+    let seeds = SeedRows::for_mount(
+        mount,
+        &host_dir,
+        &sandbox_dir,
+        home,
+        session_config,
+        admitted,
+    )?;
     let mount = seeds
         .rows()
         .iter()
@@ -2930,6 +2947,7 @@ pub(crate) fn refresh_agent_configs_with<'a>(
                 &home,
                 fold,
                 true,
+                false,
                 auto_propagate,
                 &profile_config.session,
                 workspace,
@@ -2940,6 +2958,7 @@ pub(crate) fn refresh_agent_configs_with<'a>(
                 Some(instance_id),
                 fold,
                 true,
+                false,
                 auto_propagate,
                 &profile_config.session,
                 workspace,
@@ -4370,6 +4389,7 @@ pub(crate) fn build_container_config(
                 &home,
                 credential_fold,
                 needs_shared,
+                pass == ConfigPass::Admitted,
                 auto_propagate,
                 profile_session_config,
                 Path::new(&workspace_path),
@@ -4380,6 +4400,7 @@ pub(crate) fn build_container_config(
                 Some(instance_id),
                 credential_fold,
                 needs_shared,
+                pass == ConfigPass::Admitted,
                 auto_propagate,
                 profile_session_config,
                 Path::new(&workspace_path),
@@ -5522,7 +5543,7 @@ mod tests {
     ) -> Result<PathBuf> {
         certify_fixture_content(&sandbox, &mount.container_suffix)?;
         super::prepare_sandbox_dir_from(
-            mount, host, sandbox, home, fold, true, true, session, workspace,
+            mount, host, sandbox, home, fold, true, false, true, session, workspace,
         )
     }
     fn setup_host_dir(dir: &TempDir) -> std::path::PathBuf {
@@ -5707,6 +5728,7 @@ mod tests {
                 None,
                 CredentialFold::Freshest,
                 true,
+                false,
                 true,
                 &session,
                 dir.path(),
@@ -6186,6 +6208,7 @@ mod tests {
                 home.path(),
                 CredentialFold::Freshest,
                 needs_shared,
+                false,
                 true,
                 &crate::session::config::SessionConfig::default(),
                 home.path(),
