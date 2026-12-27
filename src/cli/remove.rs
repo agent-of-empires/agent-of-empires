@@ -57,7 +57,8 @@ pub struct RemoveArgs {
 
     /// Stop and remove the session's sandbox container when it keeps the worktree from moving to
     /// the trash folder. The files the session wrote outside its mounted folders are lost, also
-    /// if you restore the session. Works on a session that is already in the trash.
+    /// if you restore the session. Works on a session that is already in the trash. With this
+    /// flag AoE does not try to keep the container, so add it only after a refusal.
     #[arg(long, conflicts_with = "purge")]
     remove_container: bool,
 }

@@ -535,11 +535,17 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
             tracing::warn!(target: "session.trash", session = %inst.id, error = %e,
                 "git could not move a trashed worktree back");
             return RestoreOutcome::Failed {
-                reason: released.still_holds(&e.to_string()).unwrap_or_else(|| {
+                // A restore cannot remove the container, so it does not offer to.
+                reason: if released.still_holds(&e.to_string()).is_some() {
+                    "The session's stopped sandbox container probably still holds it, so the \
+                     session stays in the trash. Remove the container with your container \
+                     runtime, then restore the session again. That deletes the files the session \
+                     wrote outside its mounted folders"
+                } else {
                     "Git could not move it, so the session stays in the trash. The AoE log has \
                      the cause"
-                        .into()
-                }),
+                }
+                .into(),
             };
         }
     };

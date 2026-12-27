@@ -234,10 +234,15 @@ pub(crate) async fn attach_project(
                 && container
                     .is_some_and(|container| !container.exists_under_any_name().unwrap_or(true));
             if removed {
-                error = error.context(
-                    "The session's sandbox container had already been removed; the next start \
-                     creates a new one",
-                );
+                const REMOVED: &str = "The session's sandbox container had already been removed; \
+                                       the next start creates a new one";
+                // A client that is not strict shows only the outermost context.
+                let context = if strict {
+                    REMOVED.to_owned()
+                } else {
+                    format!("{error}. {REMOVED}")
+                };
+                error = error.context(context);
             }
             if error.is::<AttachMetadataUnconfirmed>() {
                 return Err(unconfirmed(id, &error));

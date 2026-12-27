@@ -273,6 +273,7 @@ pub struct RenameArgs {
 
     /// Remove the session's stopped sandbox container when it keeps the worktree
     /// from moving. The files the session wrote outside its mounted folders are lost.
+    /// With this flag AoE does not try to keep the container, so add it only after a refusal.
     #[arg(long)]
     remove_container: bool,
 }
@@ -292,6 +293,7 @@ pub struct SetWorktreeNameArgs {
 
     /// Remove the session's stopped sandbox container when it keeps the worktree
     /// from moving. The files the session wrote outside its mounted folders are lost.
+    /// With this flag AoE does not try to keep the container, so add it only after a refusal.
     #[arg(long)]
     remove_container: bool,
 }
@@ -382,6 +384,7 @@ pub struct AddProjectArgs {
     pub attach_existing_branch: bool,
     /// Stop and remove the session's sandbox container when it keeps the session's folder
     /// from moving. The files the session wrote outside its mounted folders are lost.
+    /// With this flag AoE does not try to keep the container, so add it only after a refusal.
     #[arg(long)]
     pub remove_container: bool,
 }
