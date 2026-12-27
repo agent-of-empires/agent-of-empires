@@ -4292,12 +4292,21 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_later_agent_switch_repairs_an_identity_the_listener_missed() {
-        for lagged in [false, true] {
+        // A pinned row takes only an admitted save, which is what the missed one was.
+        for (lagged, pinned) in [(false, false), (true, false), (true, true)] {
             let _tmp = crate::session::test_support::isolate_app_dir();
             let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
                 Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
             });
             let (_project, state, id) = switch_fixture(launcher).await;
+            if pinned {
+                let intent = crate::session::ResumeIntent::Use("acp-pinned".into());
+                state.instances.write().await[0].resume_intent = intent;
+                crate::server::test_support::seed_instances_on_disk_for_test(
+                    "default",
+                    state.instances.read().await.clone(),
+                );
+            }
             let listener = crate::server::acp_events::acp_event_listener(state.clone());
             let failure = (!lagged)
                 .then(|| crate::server::test_support::fail_session_writes_for_test("default"));
@@ -4334,7 +4343,7 @@ mod tests {
             assert_eq!(
                 stored_pick(),
                 pick("claude", Some("acp-new")),
-                "lagged={lagged}"
+                "lagged={lagged} pinned={pinned}"
             );
             listener.abort();
         }

@@ -189,7 +189,9 @@ pub(crate) fn repair_identity(
 ) {
     if IdentityRow::of(row) == *expected {
         let id = row.id.clone();
-        apply_acp_session_change(row, &id, Some(change), false, true);
+        // The missed frame came from the Session's own admitted worker, so a pin or a
+        // pending fork or import does not refuse it.
+        apply_acp_session_change(row, &id, Some(change), true, true);
     }
 }
 
