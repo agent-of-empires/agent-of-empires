@@ -2355,7 +2355,15 @@ impl Instance {
                 .then(|| {
                     target
                         .and_then(|(_, binding, _)| binding)
-                        .filter(|binding| binding.is_known())
+                        // A written reserved id stays in its store. Core does not read a
+                        // transcript for a plugin's capture.
+                        .filter(|binding| {
+                            binding.is_known()
+                                || (!sidecar_backend
+                                    && transcript_confirms_reserved_claude_conversation(
+                                        binding, None,
+                                    ))
+                        })
                         .and_then(|binding| binding.execution.as_ref())
                         .filter(|execution| !execution.stores.is_empty())
                 })
