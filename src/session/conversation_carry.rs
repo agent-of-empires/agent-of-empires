@@ -760,6 +760,14 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
     Ok(())
 }
 
+pub fn copy_fork_conversation(
+    _source_store: &Path,
+    _child: &Instance,
+    _session_id: &str,
+) -> Result<()> {
+    anyhow::bail!("not implemented")
+}
+
 /// Whether AoE knows where this agent keeps one conversation inside its config
 /// root. Teaching another agent to carry means giving it a locator alongside
 /// [`claude_transcripts_for`].
@@ -1157,5 +1165,252 @@ mod tests {
         set_age(&on_b, 60);
         carry(&account_b, &account_a, &["sid-a"]).run();
         assert_eq!(std::fs::read_to_string(&on_a).unwrap(), "first\nsecond\n");
+    }
+
+    /// A `docker` that runs the helper's script with the local `sh` on the mounted folder,
+    /// reading through mode bits as container root would.
+    #[cfg(unix)]
+    const FAKE_DOCKER: &str = r#"#!/bin/bash
+dir="$(dirname "$0")"
+case "$1" in
+  rm) echo "$*" >> "$dir/rm" ;;
+  run)
+    printf '%s\0' "$@" > "$dir/run"
+    [ -e "$dir/broken" ] && exit 125
+    [ -e "$dir/stuck" ] && exec sleep 600
+    while [ $# -gt 0 ] && [ "$1" != aoe-sandbox:test ]; do
+      case "$1" in -v|--volume) mount=$2 ;; esac
+      shift
+    done
+    shift
+    src=${mount%%:*} rest=${mount#*:}
+    args=()
+    for arg; do args+=("${arg//"${rest%%:*}"/"$src"}"); done
+    locked="$(cat "$dir/locked")"
+    mode="$(stat -c %a "$locked" 2>/dev/null || stat -f %Lp "$locked")"
+    chmod u+rwx "$locked"
+    sh "${args[@]}"
+    status=$?
+    chmod "$mode" "$locked"
+    exit $status ;;
+esac
+"#;
+
+    const FORK_SID: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn unfinished_last_line(store: &Path) {
+        set_age(&seed_transcript(store, "old", FORK_SID, "stale\n"), 3600);
+        seed_transcript(store, "real", FORK_SID, "a\nb\n{\"cut");
+    }
+
+    fn no_complete_line(store: &Path) {
+        seed_transcript(store, "real", FORK_SID, "{\"cut");
+    }
+
+    fn no_file(store: &Path) {
+        seed_transcript(store, "real", "another-id", "a\n");
+    }
+
+    fn no_store(_: &Path) {}
+
+    fn over_the_size_limit(store: &Path) {
+        let path = seed_transcript(store, "real", FORK_SID, "a\n");
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_len(TRANSCRIPT_MAX_BYTES as u64 + 1).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn only_skipped_entries(store: &Path) {
+        use std::os::unix::fs::symlink;
+        let outside = store.with_file_name("outside");
+        let secret = seed_transcript(&outside, "real", FORK_SID, "SECRET\n");
+        let projects = store.join("projects");
+        for name in ["linked-file", "folder/x", "pipe"] {
+            std::fs::create_dir_all(projects.join(name)).unwrap();
+        }
+        let leaf = format!("{FORK_SID}.jsonl");
+        symlink(&secret, projects.join("linked-file").join(&leaf)).unwrap();
+        symlink(secret.parent().unwrap(), projects.join("linked-dir")).unwrap();
+        std::fs::create_dir(projects.join("folder").join(&leaf)).unwrap();
+        let fifo = projects.join("pipe").join(&leaf);
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn skipped_entries_beside_a_regular_file(store: &Path) {
+        set_age(&seed_transcript(store, "real", FORK_SID, "a\nb\n"), 3600);
+        only_skipped_entries(store);
+    }
+
+    fn entries(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(root).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            if meta.is_dir() {
+                found.extend(entries(&path));
+            } else {
+                found.push((path, meta.len(), meta.modified().unwrap()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    fn helper_argv_problems(argv: &str, source: &Path) -> Vec<String> {
+        let args: Vec<&str> = argv.split('\0').collect();
+        let pair = |flag: &str, value: &str| args.windows(2).any(|w| w == [flag, value]);
+        let mounts: Vec<&str> = args
+            .windows(2)
+            .filter(|w| ["-v", "--volume", "--mount"].contains(&w[0]))
+            .map(|w| w[1])
+            .collect();
+        let prefix = format!("{}:", source.display());
+        let mut problems = Vec::new();
+        if !pair("--network", "none") || !pair("--user", "0") {
+            problems.push("helper needs `--network none --user 0`".to_string());
+        }
+        let read_only = |m: &str| m.ends_with(":ro") || m.ends_with(":ro,z");
+        if !matches!(mounts[..], [m] if m.starts_with(&prefix) && read_only(m)) {
+            problems.push(format!("helper mounts {mounts:?}"));
+        }
+        if !args.iter().any(|a| a.contains("/proc/self/fd/3")) {
+            problems.push("helper script does not check the file it opened".to_string());
+        }
+        problems
+    }
+
+    type Plant = fn(&Path);
+    type Row<'a> = (Plant, Option<&'a str>, Option<&'a str>, &'a str);
+
+    #[cfg(unix)]
+    fn lock(bin: &Path, path: PathBuf) -> crate::session::test_support::BlockedFolder {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(bin.join("locked"), path.to_str().unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        crate::session::test_support::BlockedFolder(path)
+    }
+
+    fn fork_child() -> (Instance, PathBuf) {
+        let mut child = Instance::new("child", "/tmp");
+        child.tool = "claude".into();
+        child.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        child.sandbox_info.as_mut().unwrap().image = "aoe-sandbox:test".into();
+        let home = dirs::home_dir().unwrap();
+        let store = container_config::sandbox_store_dir("claude", &home, None, &child.id);
+        let store = store.unwrap().unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        (child, store)
+    }
+
+    fn contents(root: &Path) -> Vec<(PathBuf, String)> {
+        entries(root)
+            .into_iter()
+            .map(|(path, ..)| {
+                let body = std::fs::read_to_string(&path).unwrap();
+                (path.strip_prefix(root).unwrap().to_path_buf(), body)
+            })
+            .collect()
+    }
+
+    fn stuck_helper_problem(bin: &Path, argv: &str) -> Option<String> {
+        let args: Vec<&str> = argv.split('\0').collect();
+        let name = args.windows(2).find(|w| w[0] == "--name").map(|w| w[1]);
+        let removed = std::fs::read_to_string(bin.join("rm")).unwrap_or_default();
+        (!name.is_some_and(|name| removed.contains(name)))
+            .then(|| format!("stuck helper {name:?} not removed: {removed:?}"))
+    }
+
+    #[cfg(unix)]
+    fn fork_row_problems(bin: &Path, (plant, locked, expected, fault): Row) -> Vec<String> {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().canonicalize().unwrap().join("source");
+        plant(&source);
+        let before = entries(&source);
+        for name in ["run", "rm", "broken", "stuck", "locked"] {
+            let _ = std::fs::remove_file(bin.join(name));
+        }
+        if !fault.is_empty() {
+            std::fs::write(bin.join(fault), "").unwrap();
+        }
+        let restore = locked.map(|relative| lock(bin, source.join(relative)));
+        let (child, store) = fork_child();
+        let result = copy_fork_conversation(&source, &child, FORK_SID);
+        drop(restore);
+
+        let mut wrong = Vec::new();
+        match (result.err().map(|error| format!("{error:#}")), expected) {
+            (None, Some(_)) => {}
+            (Some(error), None) if error.contains("conversation") => {}
+            (error, _) => wrong.push(format!("returned {error:?}")),
+        }
+        let file = PathBuf::from(format!("projects/real/{FORK_SID}.jsonl"));
+        let wanted: Vec<_> = expected
+            .map(|body| (file, body.to_string()))
+            .into_iter()
+            .collect();
+        let copied = contents(&store);
+        if copied != wanted {
+            wrong.push(format!("child store holds {copied:?}"));
+        }
+        if entries(&source) != before {
+            wrong.push("source store changed".to_string());
+        }
+        let argv = std::fs::read_to_string(bin.join("run")).ok();
+        match (&argv, locked) {
+            (Some(argv), Some(_)) => wrong.extend(helper_argv_problems(argv, &source)),
+            (None, None) => {}
+            _ => wrong.push(format!("helper ran: {}", argv.is_some())),
+        }
+        if fault == "stuck" {
+            wrong.extend(stuck_helper_problem(bin, argv.as_deref().unwrap_or("")));
+        }
+        wrong
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_fork_copies_complete_lines_of_a_regular_file_or_refuses() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let _app = crate::session::test_support::isolate_app_dir();
+        let bin = tempfile::tempdir().unwrap();
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            bin.path(),
+            "docker",
+            FAKE_DOCKER,
+        );
+        let file = format!("projects/real/{FORK_SID}.jsonl");
+        let (direct, denied, copy) = (None, Some("projects"), Some("a\nb\n"));
+        let mut rows: Vec<Row> = Vec::new();
+        for locked in [direct, denied] {
+            rows.push((unfinished_last_line, locked, copy, ""));
+            rows.push((skipped_entries_beside_a_regular_file, locked, copy, ""));
+            rows.push((no_complete_line, locked, None, ""));
+            rows.push((no_file, locked, None, ""));
+            rows.push((over_the_size_limit, locked, None, ""));
+            rows.push((only_skipped_entries, locked, None, ""));
+        }
+        rows.push((unfinished_last_line, Some("projects/real"), copy, ""));
+        rows.push((unfinished_last_line, Some(&file), copy, ""));
+        rows.push((no_store, direct, None, ""));
+        rows.push((unfinished_last_line, denied, None, "broken"));
+        rows.push((unfinished_last_line, denied, None, "stuck"));
+        // The helper's script reads /proc, which only its Linux container has.
+        rows.retain(|row| cfg!(target_os = "linux") || row.1.is_none());
+
+        let problems: Vec<String> = rows
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let (locked, fault) = (row.1, row.3);
+                let wrong = fork_row_problems(&bin.path().join("bin"), row);
+                (!wrong.is_empty())
+                    .then(|| format!("row {index} {locked:?} {fault}: {}", wrong.join("; ")))
+            })
+            .collect();
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 }
