@@ -430,7 +430,7 @@ impl ServeArgs {
                     .passphrase
                     .as_deref()
                     .is_some_and(|value| !value.is_empty()),
-            "The saved Web exposure requires AOE_SERVE_PASSPHRASE or an explicit passphrase"
+            "Your saved Web settings need a passphrase. Set AOE_SERVE_PASSPHRASE and try again"
         );
         Ok(())
     }

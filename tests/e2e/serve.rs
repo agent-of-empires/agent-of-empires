@@ -87,7 +87,8 @@ fn serve_settings_survive_autostart() {
     h.remove_env("AOE_SERVE_PASSPHRASE");
     let error = h.run_cli_exit(2, &["list"]);
     assert!(
-        error.contains("AOE_SERVE_PASSPHRASE") && error.contains("aoe serve --core-only"),
+        error.contains("Set AOE_SERVE_PASSPHRASE and try again")
+            && error.contains("aoe serve --core-only"),
         "{error}"
     );
     h.set_env("AOE_SERVE_PASSPHRASE", SERVE_FIXTURE_PASSPHRASE);
@@ -259,7 +260,7 @@ fn serve_settings_preserve_token_mode_second_factor() {
     h.remove_env("AOE_SERVE_PASSPHRASE");
     let error = h.run_cli_err(&["acp", "status", "no-such-session"]);
     assert!(
-        error.contains("saved Web exposure requires AOE_SERVE_PASSPHRASE"),
+        error.contains("Set AOE_SERVE_PASSPHRASE and try again"),
         "{error}"
     );
     assert!(!daemon_pid_path(&h).exists());
