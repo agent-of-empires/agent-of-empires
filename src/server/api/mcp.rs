@@ -462,9 +462,18 @@ fn bad_body() -> axum::response::Response {
         .into_response()
 }
 
-/// A bundle-owned name is refused with 403 and a taken global name with 409; any
-/// other failure is an opaque 500.
+/// A bundle-owned name is refused with 403 and a taken global name with 409; a
+/// half-applied promotion says so, and any other failure is an opaque 500.
 fn refusal_or_internal(error: anyhow::Error) -> axum::response::Response {
+    if let Some(mcp_state::ChoiceNotRecorded(name)) = error.downcast_ref() {
+        tracing::warn!(target: "http.api", error = ?error, "mcp choice not recorded");
+        return api_error_with_code_header(
+            ApiErrorCode::McpChoiceNotRecorded,
+            format!(
+                "\"{name}\" may already be a global server, but AoE could not record your choice. Try again."
+            ),
+        );
+    }
     match error.downcast::<McpWriteError>() {
         Ok(refused @ McpWriteError::ReadOnly(_)) => write_error(refused),
         Ok(McpWriteError::Exists(name)) => api_error_with_code_header(

@@ -226,11 +226,12 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
 /// One locked step (drift store, then global `mcp.json`), so a concurrent drop
 /// cannot land in between; a failed global write leaves the entry keepable.
 pub fn keep_removed(agent: &str, store: &str, name: &str) -> Result<bool> {
-    let kept = with_locked_state(|state| {
+    let kept = with_promotion(name, |state, promoted| {
         let Some(def) = state.snapshot_mut(agent, store).and_then(|m| m.get(name)) else {
             return Ok(false);
         };
         super::mcp_overrides::promote_global_server(def)?;
+        *promoted = true;
         state.forget(agent, store, name);
         Ok::<_, super::mcp_overrides::McpWriteError>(true)
     })??;
@@ -238,8 +239,8 @@ pub fn keep_removed(agent: &str, store: &str, name: &str) -> Result<bool> {
 }
 
 /// Drop a server from a store's snapshot. Finalizes a keep-on-removal "drop"
-/// decision (or the second half of [`keep_removed`]). The server stops being
-/// reported as kept-on-removal on the next open. A no-op if already gone.
+/// decision. The server stops being reported as kept-on-removal on the next open.
+/// A no-op if already gone.
 pub fn forget_native(agent: &str, store: &str, name: &str) -> Result<()> {
     with_locked_state(|state| state.forget(agent, store, name))
 }
@@ -276,7 +277,7 @@ pub fn resolve_conflict(
     }
 
     // An error leaves the snapshot alone, so the conflict stays open.
-    let applied = with_locked_state(|state| {
+    let applied = with_promotion(&name, |state, promoted| {
         let Some(entry) = state
             .snapshot_mut(&conflict.agent, &conflict.store)
             .and_then(|snapshot| snapshot.get_mut(&name))
@@ -286,6 +287,7 @@ pub fn resolve_conflict(
         };
         if winner == ConflictWinner::Aoe {
             super::mcp_overrides::promote_global_server(&conflict.previous)?;
+            *promoted = true;
         }
         *entry = conflict.current.clone();
         Ok::<_, super::mcp_overrides::McpWriteError>(true)
@@ -295,6 +297,23 @@ pub fn resolve_conflict(
         ResolveStatus::Applied
     } else {
         ResolveStatus::Stale
+    })
+}
+
+/// The global `mcp.json` write landed and the drift store write after it failed.
+#[derive(Debug, thiserror::Error)]
+#[error("\"{0}\" was promoted but mcp_state.json was not updated")]
+pub struct ChoiceNotRecorded(pub String);
+
+/// [`with_locked_state`] for a closure that sets the flag once it has promoted `name`.
+fn with_promotion<R>(name: &str, f: impl FnOnce(&mut McpState, &mut bool) -> R) -> Result<R> {
+    let mut promoted = false;
+    with_locked_state(|state| f(state, &mut promoted)).map_err(|error| {
+        if promoted {
+            error.context(ChoiceNotRecorded(name.to_string()))
+        } else {
+            error
+        }
     })
 }
 
@@ -397,6 +416,35 @@ mod tests {
         assert_eq!(status, ResolveStatus::Stale);
         let app_dir = crate::session::get_app_dir().unwrap();
         assert!(!app_dir.join("mcp.json").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_store_write_failing_after_promotion_says_so_and_can_be_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = set_tmp_home();
+        let conflict = make_conflict("claude");
+        // Only the drift store's directory is read-only, so the global write lands.
+        let path = mcp_state_path().unwrap();
+        let dir = path.with_file_name("ro");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::rename(&path, dir.join("state")).unwrap();
+        std::os::unix::fs::symlink(dir.join("state"), &path).unwrap();
+        drop(crate::session::LockedDataFile::open(&path).unwrap());
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        let fp = conflict.fingerprint();
+
+        mode(0o500);
+        let failed = resolve_conflict(&conflict, ConflictWinner::Aoe, &fp);
+        mode(0o700);
+
+        let error = failed.unwrap_err();
+        assert!(
+            error.downcast_ref::<ChoiceNotRecorded>().is_some(),
+            "{error:?}"
+        );
+        let retried = resolve_conflict(&conflict, ConflictWinner::Aoe, &fp).unwrap();
+        assert_eq!(retried, ResolveStatus::Applied);
     }
 
     #[test]

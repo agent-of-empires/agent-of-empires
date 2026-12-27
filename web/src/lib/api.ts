@@ -4190,7 +4190,7 @@ export interface McpRefusal {
 async function mcpRefusal(res: Response): Promise<McpRefusal | "elevation" | null> {
   const code = res.headers.get("AoE-Error-Code");
   if (code === "elevation_required") return "elevation";
-  if (code !== "mcp_server_exists") return null;
+  if (code !== "mcp_server_exists" && code !== "mcp_choice_not_recorded") return null;
   const body = (await res.json()) as { message: string };
   return { refused: body.message };
 }

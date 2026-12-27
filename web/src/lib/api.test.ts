@@ -2187,6 +2187,7 @@ describe("closing a home tab after another page started a newer shell with its n
 
 it.each([
   ["mcp_server_exists", 409, { refused: "taken" }],
+  ["mcp_choice_not_recorded", 500, { refused: "taken" }],
   ["elevation_required", 403, "elevation"],
   ["", 409, "stale"],
 ])("MCP drift actions report a %s %s refusal", async (code, status, expected) => {

@@ -176,6 +176,7 @@ pub enum ApiErrorCode {
     InvalidMcpToggleKey,
     McpServerNotFound,
     McpServerExists,
+    McpChoiceNotRecorded,
     McpServerUnsupported,
     McpServerNotOwned,
     McpServerNoLoginNeeded,
@@ -328,6 +329,7 @@ impl ApiErrorCode {
             Self::InvalidMcpToggleKey => "invalid_mcp_toggle_key",
             Self::McpServerNotFound => "mcp_server_not_found",
             Self::McpServerExists => "mcp_server_exists",
+            Self::McpChoiceNotRecorded => "mcp_choice_not_recorded",
             Self::McpServerUnsupported => "mcp_server_unsupported",
             Self::McpServerNotOwned => "mcp_server_not_owned",
             Self::McpServerNoLoginNeeded => "mcp_server_no_login_needed",
@@ -488,6 +490,7 @@ impl ApiErrorCode {
             Self::StartFailed
             | Self::SandboxMigrationFailed
             | Self::QueueClearNotSaved
+            | Self::McpChoiceNotRecorded
             | Self::DaemonRestartFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
                 StatusCode::UNPROCESSABLE_ENTITY
@@ -654,6 +657,7 @@ impl ApiErrorCode {
             b"invalid_mcp_toggle_key" => Self::InvalidMcpToggleKey,
             b"mcp_server_not_found" => Self::McpServerNotFound,
             b"mcp_server_exists" => Self::McpServerExists,
+            b"mcp_choice_not_recorded" => Self::McpChoiceNotRecorded,
             b"mcp_server_unsupported" => Self::McpServerUnsupported,
             b"mcp_server_not_owned" => Self::McpServerNotOwned,
             b"mcp_server_no_login_needed" => Self::McpServerNoLoginNeeded,
@@ -1205,6 +1209,7 @@ mod tests {
             McpServerNotOwned,
             McpServerNotFound,
             McpServerExists,
+            McpChoiceNotRecorded,
             McpProjectRequired,
             McpLoginInvalid,
             McpLoginNotFound,
