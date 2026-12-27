@@ -593,6 +593,22 @@ test.describe("pull choice focus (#6112)", () => {
     await expect(box).toBeFocused();
     await expect(box).not.toBeInViewport();
   });
+
+  test("a finished download does not scroll back to the box when the first choice was scrolled away", async ({
+    page,
+  }) => {
+    // 1280x800 at 400% zoom: only a window this low can scroll the first choice away and keep the second.
+    const { now, box, choice } = await openPullRow(page, 320, 200);
+    await box.focus();
+    await now("available", true);
+    await expect(choice(WAIT)).toBeFocused();
+    await choice(NOW).evaluate((e) => e.closest("label")!.scrollIntoView({ block: "start" }));
+    await expect(choice(WAIT)).not.toBeInViewport();
+    await expect(choice(NOW)).toBeInViewport();
+    await now("available");
+    await expect(box).toBeFocused();
+    await expect(box).not.toBeInViewport();
+  });
 });
 
 test.describe("create failure", () => {
