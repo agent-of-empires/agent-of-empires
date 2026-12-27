@@ -270,7 +270,8 @@ impl MyWords {
         })
     }
 
-    /// With `heard`, takes only these texts away, and the word itself when none is left.
+    /// With `heard`, takes only these texts away, and the word itself along with its last one. With an
+    /// empty `heard`, takes the word away only if it has no texts.
     pub fn remove(&mut self, word: &str, heard: Option<&[String]>) {
         self.words.retain_mut(|known| {
             if !same(&known.word, word) {
@@ -279,8 +280,10 @@ impl MyWords {
             let Some(heard) = heard else {
                 return false;
             };
+            let before = known.heard.len();
             known.heard.retain(|text| !has(heard, text));
-            !known.heard.is_empty()
+            let removed_none = known.heard.len() == before;
+            !known.heard.is_empty() || (removed_none && !heard.is_empty())
         });
     }
 
@@ -434,6 +437,25 @@ mod tests {
             list.set(request).unwrap();
         }
         list
+    }
+
+    #[test]
+    fn undo_of_an_added_word_keeps_what_another_client_made_of_it() {
+        for (added_with, now, left) in [
+            (vec!["ratty"], vec!["ratty"], None),
+            // Its replacement was taken out elsewhere, to keep it as a hint.
+            (vec!["ratty"], vec![], Some(vec![])),
+            (vec![], vec![], None),
+            (vec![], vec!["ratty"], Some(vec!["ratty"])),
+        ] {
+            let mut list = list(&[("Ratatui", now.as_slice())]);
+            let heard: Vec<String> = added_with.iter().map(|text| text.to_string()).collect();
+            list.remove("Ratatui", Some(heard.as_slice()));
+            let kept = list.words.first().map(|word| word.heard.clone());
+            let left = left
+                .map(|texts: Vec<&str>| texts.into_iter().map(String::from).collect::<Vec<_>>());
+            assert_eq!(kept, left, "added with {added_with:?}, now {now:?}");
+        }
     }
 
     #[test]

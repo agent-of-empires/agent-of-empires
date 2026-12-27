@@ -83,7 +83,9 @@ export function MyWordForm({
     // Another Client may have saved a text with a comma in it.
     const untouched = heard === entry.heard.join(", ");
     const texts = untouched ? entry.heard : heard.split(/[,，、､،]/).map(cleanSpeechWord);
-    const sent = { word: cleanSpeechWord(word), heard: texts.filter(Boolean) };
+    const wanted = cleanSpeechWord(word);
+    // The Daemon does not keep the word itself, and Undo must name only texts it kept.
+    const sent = { word: wanted, heard: texts.filter((text) => text && text !== wanted) };
     const began = draft?.was ?? was;
     const result = await saveSpeechWord(sent, replaces, began);
     setBusy(false);

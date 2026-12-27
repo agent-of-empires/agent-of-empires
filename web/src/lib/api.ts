@@ -5143,8 +5143,8 @@ export const undoSpeechWord = (sent: SpeechWord, before: SpeechWord | undefined)
       !words.some(
         (known) =>
           sameText(known.word, sent.word) &&
-          // The Daemon drops an added word once it has no texts left.
-          ((!before && !known.heard.length) ||
+          // A word added without texts goes away unless it got one since.
+          ((!before && !sent.heard.length && !known.heard.length) ||
             sent.heard.some((text) => !has(before?.heard ?? [], text) && has(known.heard, text))),
       ),
   );

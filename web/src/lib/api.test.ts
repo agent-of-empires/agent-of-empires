@@ -2236,14 +2236,16 @@ it.each([
 });
 
 it.each([
-  ["still there", [speechWord("GitHub")], false],
-  ["gone", [], true],
-  ["kept for a text added elsewhere", [speechWord("GitHub", "get hub")], true],
-])("judges Undo of a word added without texts, when no answer came, by the list: %s", async (_, list, ok) => {
+  ["without texts, still there", [], [speechWord("GitHub")], false],
+  ["without texts, gone", [], [], true],
+  ["without texts, kept for one added elsewhere", [], [speechWord("GitHub", "get hub")], true],
+  ["with a text, still there", ["git tub"], [speechWord("GitHub", "git tub")], false],
+  ["with a text taken out elsewhere", ["git tub"], [speechWord("GitHub")], true],
+])("judges Undo of an added word, when no answer came, by the list: %s", async (_, heard, list, ok) => {
   fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("GitHub")], hinted: 1 }));
   fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
   fetchSpy.mockResolvedValueOnce(json({ words: list, hinted: list.length }));
-  expect((await api.undoSpeechWord(speechWord("GitHub"), undefined)).ok).toBe(ok);
+  expect((await api.undoSpeechWord(speechWord("GitHub", ...heard), undefined)).ok).toBe(ok);
 });
 
 it("counts a delete without an answer as done while a word the Daemon keeps apart is left", async () => {

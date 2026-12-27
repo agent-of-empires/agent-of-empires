@@ -398,6 +398,32 @@ it("undoes a changed suggestion to what its edit began with, not to a text taken
   expect(sent[2]!.heard).toEqual(["odd os"]);
 });
 
+it("undoes a word saved as it was heard by the texts the Daemon kept", async () => {
+  const word = { word: "cron job", heard: [] };
+  const undone = vi.fn();
+  let words = [] as (typeof word)[];
+  const answer = () => HttpResponse.json({ words, hinted: words.length });
+  server.use(
+    http.get("*/api/speech/words", answer),
+    http.put("*/api/speech/words", () => ((words = [word]), answer())),
+    http.delete("*/api/speech/words", async ({ request }) => {
+      undone(await request.json());
+      words = [];
+      return answer();
+    }),
+    http.get("*/api/speech/suggestions", () =>
+      HttpResponse.json({ on: true, waiting: [{ heard: "cron job", wanted: "cronjob", times: 2 }], dismissed: [] }),
+    ),
+  );
+  render(<MyWords showSuggested={{}} />);
+  fireEvent.click(await screen.findByRole("button", { name: /^Change cronjob/ }));
+  fireEvent.change(screen.getByLabelText("Word"), { target: { value: "cron job" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Undo cron job" }));
+  await screen.findByRole("button", { name: "Add cronjob" });
+  expect(undone).toHaveBeenCalledExactlyOnceWith(word);
+});
+
 it.each(["Add GitHub", "Change GitHub"])("%s gives a word in the list the capitals the user wrote", async (first) => {
   const sent: unknown[] = [];
   let words = [{ word: "github", heard: [] as string[] }];
