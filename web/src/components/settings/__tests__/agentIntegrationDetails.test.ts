@@ -135,7 +135,7 @@ describe("agentIntegrationDetails", () => {
       "native replies: no",
       "sandbox mount: copies ~/.agent into the sandbox at /root/.agent (refreshed each launch: hooks.json; seeded when absent: skills\\u{1b}; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json; home paths rewritten in: plugins/a.json)",
       "sandbox mount: copies ~/.bare into the sandbox at /root/.bare",
-      "sandbox login: runs agent 'sign in'",
+      "sandbox login: runs agent 'sign in' in a container when you log the sandboxes in",
     ]);
   });
 

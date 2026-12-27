@@ -1309,7 +1309,7 @@ pub fn launch_env_line(
 pub fn sandbox_login_line(integration: &AgentIntegrationContribution) -> Option<String> {
     let login = integration.credential.as_ref()?.login.as_ref()?;
     Some(format!(
-        "  sandbox login: runs {}",
+        "  sandbox login: runs {} in a container when you log the sandboxes in",
         login
             .argv
             .iter()
@@ -5415,7 +5415,7 @@ api_version = 36
             // The TUI passes the disclosure, whose command is display-escaped.
             own.command = Some(display_command("A=\u{200b} claude-next"));
             let lines = shown("aoe.claude", &own);
-            let line = "  sandbox login: runs claude-next 'sign in'";
+            let line = "  sandbox login: runs claude-next 'sign in' in a container when you log the sandboxes in";
             assert_eq!(lines.contains(line), listed, "{lines}");
         }
         let fallback = shown("aoe.claude", &integration("claude", ".elsewhere"));
