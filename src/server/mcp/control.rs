@@ -1301,8 +1301,8 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
             }))
         }
         Some(
-            code @ ("parent_not_found" | "parent_sandboxed" | "read_only" | "elevation_required"
-            | "out_of_scope"),
+            code @ ("parent_not_found" | "parent_sandboxed" | "sandbox_required" | "read_only"
+            | "elevation_required" | "out_of_scope"),
         ) => tool_error(code, message),
         _ => {
             let code = match status {
@@ -1377,6 +1377,10 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
             tool_error("busy", message)
         }
         PromptSubmitError::Blocked(blocked) => tool_error("invalid_request", blocked.to_string()),
+        PromptSubmitError::Sandbox(refused)
+        | PromptSubmitError::Turn(SendTurnError::Sandbox(refused)) => {
+            tool_error(refused.code().as_str(), refused.to_string())
+        }
         PromptSubmitError::Ignored => tool_error(
             "ignored",
             "The session is ignored because another session manages it. A person must \

@@ -252,6 +252,7 @@ pub struct NewSessionDialog {
     /// repo default.
     pub(super) base_branch: Input,
     pub(super) sandbox_enabled: bool,
+    pub(super) sandbox_required: bool,
     pub(super) sandbox_image: Input,
     pub(super) docker_available: bool,
     pub(super) yolo_mode: bool,
@@ -679,11 +680,12 @@ impl NewSessionDialog {
             ],
         );
 
-        let sandbox_enabled = docker_available
-            && initial_overrides
-                .as_ref()
-                .and_then(|o| o.sandbox_enabled)
-                .unwrap_or(config.sandbox.enabled_by_default);
+        let sandbox_enabled = config.sandbox.required
+            || docker_available
+                && initial_overrides
+                    .as_ref()
+                    .and_then(|o| o.sandbox_enabled)
+                    .unwrap_or(config.sandbox.enabled_by_default);
         let worktree_enabled = initial_overrides
             .and_then(|o| o.worktree_enabled)
             .unwrap_or(config.worktree.enabled);
@@ -770,6 +772,7 @@ impl NewSessionDialog {
             worktree_config_mode: false,
             worktree_config_focused_field: 0,
             sandbox_enabled,
+            sandbox_required: config.sandbox.required,
             sandbox_image: Input::new(config.sandbox.effective_image()),
             docker_available,
             yolo_mode,
@@ -910,7 +913,7 @@ impl NewSessionDialog {
         if self.terminal_fork() {
             self.structured_capable = false;
         } else {
-            self.fork_leaves_sandbox = self.sandbox_enabled;
+            self.fork_leaves_sandbox = self.sandbox_enabled && !self.sandbox_required;
             self.set_sandbox_enabled(false);
             self.seed_defaults_for_path();
         }
@@ -967,7 +970,7 @@ impl NewSessionDialog {
         }
         self.tool_index = index;
         if self.selected_tool_host_only() {
-            self.sandbox_enabled = false;
+            self.sandbox_enabled = self.sandbox_required;
             self.worktree_enabled = false;
             self.worktree_branch.reset();
         }
@@ -1039,8 +1042,18 @@ impl NewSessionDialog {
         }
     }
 
+    fn toggle_sandbox(&mut self) {
+        if self.sandbox_required {
+            self.error_message = Some("Required by sandbox.required in config.toml.".into());
+            return;
+        }
+        self.set_sandbox_enabled(!self.sandbox_enabled);
+        self.sandbox_dirty = true;
+    }
+
     /// Switch the sandbox, loading or dropping the environment that goes with it.
     fn set_sandbox_enabled(&mut self, enabled: bool) {
+        let enabled = enabled || (self.sandbox_required && !self.structured_fork());
         self.sandbox_enabled = enabled;
         if enabled {
             let config = self.resolve_config_for_path(&self.profile);
@@ -1255,14 +1268,17 @@ impl NewSessionDialog {
     /// Seeds the sandbox toggle unless the user, or an inherited session, already chose it. A scratch
     /// session belongs to no project, so it passes no override and takes the resolved default.
     fn seed_sandbox(&mut self, config: &crate::session::Config, overridden: Option<bool>) {
-        if self.sandbox_dirty {
+        self.sandbox_required = config.sandbox.required;
+        if self.sandbox_dirty && !self.sandbox_required {
             return;
         }
-        let on = overridden.unwrap_or(config.sandbox.enabled_by_default)
-            && self.docker_available
-            && !self.selected_tool_host_only();
+        let on = self.sandbox_required
+            || overridden.unwrap_or(config.sandbox.enabled_by_default)
+                && self.docker_available
+                && !self.selected_tool_host_only();
         if self.structured_fork() {
-            self.fork_leaves_sandbox = on;
+            // With the sandbox required, the Daemon refuses the fork and names the setting.
+            self.fork_leaves_sandbox = on && !self.sandbox_required;
             return;
         }
         if on != self.sandbox_enabled {
@@ -1405,7 +1421,8 @@ impl NewSessionDialog {
             mcp_access: take(open),
             worktree: take(open && !is_host_only),
             sandbox: take(
-                open && self.docker_available && !is_host_only && !self.structured_fork(),
+                open && !self.structured_fork()
+                    && (self.sandbox_required || (self.docker_available && !is_host_only)),
             ),
             group: take(open),
             count: next,
@@ -1536,12 +1553,14 @@ impl NewSessionDialog {
         self.yolo_mode_default = config.session.yolo_mode_default;
         self.yolo_mode = self.yolo_mode_default;
         self.yolo_choice = None;
-        self.sandbox_enabled = self.docker_available
-            && overrides
-                .as_ref()
-                .and_then(|o| o.sandbox_enabled)
-                .unwrap_or(config.sandbox.enabled_by_default)
-            && !self.selected_tool_host_only();
+        self.sandbox_required = config.sandbox.required;
+        self.sandbox_enabled = self.sandbox_required
+            || self.docker_available
+                && overrides
+                    .as_ref()
+                    .and_then(|o| o.sandbox_enabled)
+                    .unwrap_or(config.sandbox.enabled_by_default)
+                && !self.selected_tool_host_only();
         self.worktree_enabled = overrides
             .and_then(|o| o.worktree_enabled)
             .unwrap_or(config.worktree.enabled)
@@ -1644,7 +1663,8 @@ impl NewSessionDialog {
             workspace_repo_dir_picker_active: false,
             worktree_config_mode: false,
             worktree_config_focused_field: 0,
-            sandbox_enabled: false,
+            sandbox_enabled: config.sandbox.required,
+            sandbox_required: config.sandbox.required,
             sandbox_image: Input::new(config.sandbox.effective_image()),
             docker_available: false,
             yolo_mode: false,
@@ -1748,6 +1768,7 @@ impl NewSessionDialog {
             worktree_config_mode: false,
             worktree_config_focused_field: 0,
             sandbox_enabled: false,
+            sandbox_required: false,
             sandbox_image: Input::new(SandboxConfig::default().effective_image()),
             docker_available: false,
             yolo_mode: false,
@@ -2011,8 +2032,7 @@ impl NewSessionDialog {
                 }
             }
         } else if self.focused_field == fields.sandbox {
-            self.set_sandbox_enabled(!self.sandbox_enabled);
-            self.sandbox_dirty = true;
+            self.toggle_sandbox();
         }
     }
 
@@ -2312,8 +2332,7 @@ impl NewSessionDialog {
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
                 if self.focused_field == fields.sandbox =>
             {
-                self.set_sandbox_enabled(!self.sandbox_enabled);
-                self.sandbox_dirty = true;
+                self.toggle_sandbox();
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')

@@ -2193,4 +2193,22 @@ describe("closing a home tab after another page started a newer shell with its n
     await api.killTerminal("home", 4);
     expect(deletes()).toEqual([{ input_pane: "own" }, { input_pane: "newer" }]);
   });
+
+  it("sends one request for two closes, and another once that one got no answer in time", async () => {
+    await start("own");
+    const deadline = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+    fetchSpy.mockImplementation(
+      (_url, init) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error()))),
+    );
+    const closes = [api.killTerminal("home", 4), api.killTerminal("home", 4)];
+    await vi.waitFor(() => expect(deletes()).toHaveLength(1));
+    deadline.abort();
+    expect(await Promise.all(closes)).toEqual([false, false]);
+    expect(deletes()).toHaveLength(1);
+    fetchSpy.mockResolvedValue(new Response(null, { status: 204 }));
+    expect(await api.killTerminal("home", 4)).toBe(true);
+    expect(deletes()).toHaveLength(2);
+    vi.restoreAllMocks();
+  });
 });

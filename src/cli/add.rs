@@ -145,7 +145,8 @@ pub struct AddArgs {
     sandbox_image: Option<String>,
 
     /// Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the
-    /// project's own sandbox setting. Cannot be combined with --fork-from.
+    /// project's own sandbox setting. Refused while `sandbox.required` is on. Cannot be combined
+    /// with --fork-from.
     #[arg(long = "no-sandbox", conflicts_with_all = ["sandbox", "sandbox_image"])]
     no_sandbox: bool,
 
