@@ -2558,6 +2558,19 @@ impl SessionConfig {
                 );
             }
         }
+        for (name, native) in &self.agent_execution_as {
+            if name.is_empty()
+                || native != "claude"
+                || !self.runs_own_acp_cmd(name)
+                || self.clear_alias_profile(name).is_some()
+            {
+                continue;
+            }
+            tracing::warn!(target: "session.store",
+                "agent_clear_alias: '{}' runs Claude Code with its own ACP command without a valid reset alias; forwarding /clear can leave AoE with the old conversation ID. Set the [session.agent_clear_alias] entry for {:?} to \"/clear\" if the adapter resets with /clear",
+                name, name
+            );
+        }
         for (name, command) in &self.agent_acp_cmd {
             if name.is_empty() {
                 tracing::warn!(target: "session.store", "agent_acp_cmd: entry with empty agent name will be ignored");
