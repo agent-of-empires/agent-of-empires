@@ -5,7 +5,7 @@
 import { test, expect } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { installSidebarMocks, workspaceId, type MockSessionInput } from "./helpers/sidebarMocks";
-import { dragRow, readVisibleSessionTitles } from "./helpers/sidebar";
+import { dragRow, openMobileSidebar, readVisibleSessionTitles } from "./helpers/sidebar";
 import { sessionResponse } from "./helpers/sessions";
 
 const TOGGLE = "[data-testid='sidebar-view-toggle']";
@@ -270,6 +270,52 @@ test.describe("shared sidebar view (#5896)", () => {
     await page.keyboard.press("ControlOrMeta+b");
     await expect(page.locator(TOGGLE)).toBeHidden();
     await expect(menu).toBeHidden();
+  });
+
+  test.describe("phone drawer", () => {
+    test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+    test("List options caps its width at a 320px viewport with 24px root text", async ({ page }) => {
+      await installSidebarMocks(page, { sessions, repositoryOrder: ["/tmp/repo-b", "/tmp/repo-a"] });
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page.goto("/");
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = "24px";
+      });
+      await openMobileSidebar(page);
+      await page.locator(TOGGLE).click();
+      const menu = page.getByTestId("sidebar-view-menu");
+      await expect(menu).toBeVisible();
+      const box = (await menu.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(8);
+      expect(box.x + box.width).toBeLessThanOrEqual(312);
+    });
+
+    test("List options closes with the phone drawer when checkVisibility is absent", async ({ page }) => {
+      await page.addInitScript(() => {
+        delete (Element.prototype as { checkVisibility?: unknown }).checkVisibility;
+      });
+      await installSidebarMocks(page, { sessions, repositoryOrder: ["/tmp/repo-b", "/tmp/repo-a"] });
+      await page.goto("/");
+      await openMobileSidebar(page);
+      await page.locator(TOGGLE).click();
+      const menu = page.getByTestId("sidebar-view-menu");
+      await expect(menu).toBeVisible();
+      await page.evaluate(() => {
+        const fire = (type: string, x: number) => {
+          const touch = new Touch({ identifier: 0, target: document.body, clientX: x, clientY: 400 });
+          const lifted = type === "touchend";
+          document.body.dispatchEvent(
+            new TouchEvent(type, { bubbles: true, touches: lifted ? [] : [touch], changedTouches: [touch] }),
+          );
+        };
+        fire("touchstart", 280);
+        for (let i = 1; i <= 5; i++) fire("touchmove", 280 - i * 48);
+        fire("touchend", 40);
+      });
+      await expect(menu).toBeHidden();
+      await expect(page.locator(TOGGLE)).toBeHidden();
+    });
   });
 
   test("List options follows its button down when a banner opens above", async ({ page }) => {

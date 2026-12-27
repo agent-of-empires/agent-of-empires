@@ -60,6 +60,7 @@ function Option({
 /** The sidebar's one view control, as Claude Code desktop keeps a single icon by its list: the grouping and sort
  *  every Client shares, this browser's plugin sorts, and whether the filter bar shows. Its name says the view. */
 export function SidebarViewMenu({
+  sidebarOpen = true,
   groupBy,
   onGroupByChange,
   sort,
@@ -74,6 +75,8 @@ export function SidebarViewMenu({
   filterOpen,
   onToggleFilter,
 }: {
+  /** False while the sidebar or phone drawer is closed; closes the portalled menu with it. */
+  sidebarOpen?: boolean;
   groupBy: SidebarGroupBy;
   onGroupByChange: (groupBy: SidebarGroupBy) => void;
   sort: SidebarSort;
@@ -93,25 +96,22 @@ export function SidebarViewMenu({
   onToggleFilter: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  // Closing the desktop sidebar or phone drawer leaves this mounted; focus mode, full-page views and the compact rail unmount it.
+  if (!sidebarOpen && open) setOpen(false);
   const reasonId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
-  // Portalled and fixed, so neither the sidebar's scroll box nor its stacking context cuts it off, and clamped to
-  // the window: 15rem can be wider than a narrow sidebar. Checked every frame while open, so it follows the trigger
-  // through a scroll, a resize or a banner above, and closes with the sidebar that hides it (Cmd/Ctrl+B). Its height
-  // stops at the window's bottom edge, so a long list scrolls inside it.
+  // Portalled and fixed, so the sidebar's scroll box and stacking context cannot clip it, and clamped to the window:
+  // 15rem can outgrow a narrow sidebar or a small viewport with enlarged text. Tracked every frame while open so it
+  // follows the trigger through a scroll, a resize or a banner above; its height stops at the window's bottom edge.
   useLayoutEffect(() => {
     const menu = menuRef.current;
     const anchor = anchorRef.current;
     if (!open || !menu || !anchor) return;
     let frame = 0;
     const place = () => {
-      if (anchor.checkVisibility?.({ visibilityProperty: true }) === false) {
-        setOpen(false);
-        return;
-      }
       const a = anchor.getBoundingClientRect();
       const { width, height } = menu.getBoundingClientRect();
       const { x } = clampMenuPosition({
@@ -184,7 +184,7 @@ export function SidebarViewMenu({
               }
               moveMenuFocus(e);
             }}
-            className="fixed z-50 w-60"
+            className="fixed z-50 w-60 max-w-[calc(100vw-16px)]"
             style={pos ?? undefined}
           >
             {lockReason && (

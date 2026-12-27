@@ -5,8 +5,9 @@ import { SidebarViewMenu } from "../sidebar/SidebarViewMenu";
 
 afterEach(cleanup);
 
-function setup() {
+function setup(sidebarOpen = true) {
   const props = {
+    sidebarOpen,
     groupBy: "project" as const,
     onGroupByChange: vi.fn(),
     sort: "custom" as const,
@@ -18,9 +19,10 @@ function setup() {
     onToggleFilter: vi.fn(),
     onNewGroup: vi.fn(),
   };
-  render(<SidebarViewMenu {...props} />);
+  const view = render(<SidebarViewMenu {...props} />);
   const open = () => fireEvent.click(screen.getByTestId("sidebar-view-toggle"));
-  return { props, open };
+  const rerender = (next: Partial<typeof props>) => view.rerender(<SidebarViewMenu {...props} {...next} />);
+  return { props, open, rerender };
 }
 
 describe("SidebarViewMenu", () => {
@@ -43,5 +45,21 @@ describe("SidebarViewMenu", () => {
       props.onPluginSortChange.mock.calls,
       props.onToggleFilter.mock.calls.length,
     ]).toEqual([[["newest"]], [[{ pluginId: "p", entryId: "metric" }]], 1]);
+  });
+
+  it("closes when the sidebar closes without checkVisibility", () => {
+    const desc = Object.getOwnPropertyDescriptor(Element.prototype, "checkVisibility");
+    Reflect.deleteProperty(Element.prototype, "checkVisibility");
+    try {
+      const { open, rerender } = setup(true);
+      open();
+      expect(screen.getByTestId("sidebar-view-menu")).toBeTruthy();
+      rerender({ sidebarOpen: false });
+      expect(screen.queryByTestId("sidebar-view-menu")).toBeNull();
+      rerender({ sidebarOpen: true });
+      expect(screen.queryByTestId("sidebar-view-menu")).toBeNull();
+    } finally {
+      if (desc) Object.defineProperty(Element.prototype, "checkVisibility", desc);
+    }
   });
 });
