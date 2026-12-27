@@ -492,6 +492,16 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
             inst.pre_trash_project_path = None;
             return RestoreOutcome::NoChange;
         }
+        if !current.exists() {
+            return RestoreOutcome::Failed {
+                reason: format!(
+                    "the checkout is no longer in the trash, and git could not confirm that {0} is \
+                     it; if you moved it there, run `git worktree repair {0}` in the repository and \
+                     restore again",
+                    original.display()
+                ),
+            };
+        }
         return RestoreOutcome::Failed {
             reason: format!(
                 "original worktree path {} is occupied; move or remove it first",
@@ -592,12 +602,10 @@ pub(crate) fn has_live_agent_pane(inst: &Instance) -> bool {
 /// Whether the row names the wrong place for its checkout, or must give it back, so a purge
 /// that drops the row first would leave the checkout behind.
 pub fn needs_repair_before_purge(inst: &Instance) -> bool {
-    match plan_trashed_reconcile(inst) {
-        ReconcilePlan::Nothing | ReconcilePlan::Relocate => false,
-        ReconcilePlan::RestoreDefaultBranch | ReconcilePlan::PointAtHolding { .. } => true,
-        // The purge deletes what the row names, and the user may have reused the original path.
-        ReconcilePlan::PointAtOriginal(original) => is_own_checkout(inst, &original),
-    }
+    !matches!(
+        plan_trashed_reconcile(inst),
+        ReconcilePlan::Nothing | ReconcilePlan::Relocate
+    )
 }
 
 fn plan_trashed_reconcile(inst: &Instance) -> ReconcilePlan {
@@ -684,7 +692,9 @@ fn plan_trashed_reconcile_cached(
     if holding_matches_registered_worktree(inst, &holding, &original) {
         return ReconcilePlan::PointAtHolding { holding, original };
     }
-    if original.exists() && original != current {
+    // Only the checkout itself: a purge deletes what the row names, and the user may have put other
+    // files there.
+    if original != current && is_own_checkout(inst, &original) {
         return ReconcilePlan::PointAtOriginal(original);
     }
     ReconcilePlan::Nothing
@@ -1368,6 +1378,25 @@ mod tests {
         assert!(matches!(back, RestoreOutcome::NoChange), "{back:?}");
         assert_eq!(inst.project_path, original);
         assert!(inst.pre_trash_project_path.is_none());
+
+        // Moved back by hand, git cannot tell it from other files until it is repaired.
+        relocate_worktree_to_trash(&mut inst);
+        std::fs::rename(&holding, &original).unwrap();
+        assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Nothing);
+        let refused = restore_worktree_location(&mut inst);
+        assert!(
+            matches!(&refused, RestoreOutcome::Failed { reason } if reason.contains("git worktree repair")),
+            "{refused:?}"
+        );
+        let repaired = std::process::Command::new("git")
+            .args(["worktree", "repair", &original])
+            .current_dir(&inst.worktree_info.as_ref().unwrap().main_repo_path)
+            .status()
+            .unwrap();
+        assert!(repaired.success());
+        let back = restore_worktree_location(&mut inst);
+        assert!(matches!(back, RestoreOutcome::NoChange), "{back:?}");
+        assert_eq!(inst.project_path, original);
 
         // A crash lost the new path, and the restore comes before the background reconcile.
         relocate_worktree_to_trash(&mut inst);
