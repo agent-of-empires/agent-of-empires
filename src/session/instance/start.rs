@@ -2877,6 +2877,9 @@ mod tests {
         if let Some(account) = account {
             config += &format!("[session.agent_config_dir]\nother = \"~/{account}\"\n");
         }
+        if state.ends_with("outgoing dir") {
+            config += "[session.agent_config_dir]\nclaude = \"~/outgoing\"\n";
+        }
         let app = crate::session::get_app_dir().unwrap();
         std::fs::write(app.join("config.toml"), config).unwrap();
         row.command = "claude".into();
@@ -2932,7 +2935,7 @@ mod tests {
 
         // A profile-changing restart whose incoming environment names its own store.
         let _incoming = crate::tmux::status_rules::ProfileRegistryGuard::take("incoming");
-        let profile = if state == "new profile" {
+        let profile = if state.starts_with("new profile") {
             let path = crate::session::config::profile_config::get_profile_config_path("incoming")
                 .unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2958,6 +2961,14 @@ mod tests {
                 let binding = row.agent_session_binding.as_mut().unwrap();
                 binding.provenance = ConversationProvenance::Observed;
             }
+            "two stores" => {
+                let binding = row.agent_session_binding.as_mut().unwrap();
+                binding.provenance = ConversationProvenance::Observed;
+                let execution = binding.execution.as_mut().unwrap();
+                execution.stores.push(directory.path().join("second"));
+            }
+            // The destination attests when the swap is planned, not when the carry runs.
+            _ if state.starts_with("unattested") => row.command = "codex".into(),
             _ => {}
         }
         row.source_profile = profile;
@@ -2970,6 +2981,13 @@ mod tests {
             }
             carry.run_for(&mut row).map_err(|_| refused = true).ok()
         });
+        if state.starts_with("unattested") {
+            row.command = "claude".into();
+        }
+        if state == "two stores" {
+            let kept = row.agent_session_binding == recorded_binding;
+            return (moved, kept, "binding".to_owned());
+        }
         if refused {
             assert_eq!(row.agent_session_binding, recorded_binding, "{state}");
         }
@@ -2980,6 +2998,10 @@ mod tests {
         let landed = state.contains("stale")
             && std::fs::read_to_string(store.join(&transcript)).is_ok_and(|text| text == "stale");
         let mut store = store.file_name().unwrap().to_str().unwrap().to_owned();
+        let copy = directory.path().join(".claude").join(&transcript);
+        if (state.starts_with("unattested") || state.ends_with("outgoing dir")) && copy.exists() {
+            store += " and a copy in .claude";
+        }
         if landed {
             store += " holding the configured copy";
         }
@@ -3104,6 +3126,12 @@ mod tests {
             (away, None, "late", Some(true), true, ".claude"),
             (away, None, "unwritten", Some(false), false, ".claude"),
             (away, None, "observed", Some(true), false, ".claude"),
+            // Nothing is copied or repointed without an attested destination or a single source.
+            (away, None, "unattested", Some(false), true, "elsewhere"),
+            (away, None, "unattested required", Some(false), true, "elsewhere"),
+            (away, None, "two stores", Some(false), true, "binding"),
+            // The planned root comes from the outgoing environment, which nothing attests.
+            (Some("outgoing"), None, "new profile, outgoing dir", Some(true), true, "incoming-account"),
         ];
         let seen = cases
             .map(|(recorded, account, state, ..)| (state, swap_reserved(recorded, account, state)));
