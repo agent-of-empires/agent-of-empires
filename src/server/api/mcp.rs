@@ -448,7 +448,7 @@ fn refusal_or_internal(error: anyhow::Error) -> axum::response::Response {
         Ok(McpWriteError::Exists(name)) => api_error_with_code_header(
             ApiErrorCode::McpServerExists,
             format!(
-                "A global server named \"{name}\" already exists with different settings. Nothing was changed. Edit or delete that server first, then try again."
+                "A global server named \"{name}\" already exists with different settings. Nothing was changed. Remove that global server first, then try again."
             ),
         ),
         _ => internal_error(),
