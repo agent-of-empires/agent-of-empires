@@ -1721,10 +1721,13 @@ fn owed_changes(
 ///
 /// The row's last terminal start settled what was logged before it: the terminal then chose the
 /// conversation a switch back carried in, which is not logged until a worker loads it. A tool
-/// swap settled what was logged up to the conversation it parked. Later changes are owed unless
-/// the row shows them: a held id shows its last assignment, and without one the first clear or
-/// reset replaced it. An undecodable assignment may be the held id's. An empty row shows none. A
-/// waiting fork owes its whole log, which its launch emptied.
+/// swap settled what was logged up to the conversation it parked. Of the later changes a held id
+/// owes the first clear or reset after its last assignment and what follows. It keeps its id when
+/// another or an unreadable id was assigned after its own last assignment and then cleared or
+/// reset, unless a clear directly follows its own: a swap logs nothing, and a tool that ended its
+/// conversation parks none, so those may be another tool's. With no assignment of its own logged,
+/// the last unreadable one counts as its own, without that exception. An empty row owes them all.
+/// A waiting fork owes its whole log, which its launch emptied.
 ///
 /// [`Dropped`]: AcpSessionChange::Dropped
 fn owed_since_older_build(
@@ -1757,14 +1760,23 @@ fn owed_since_older_build(
             let last = |wanted: &dyn Fn(&AcpSessionChange) -> bool| {
                 since.iter().rposition(|(_, change)| wanted(change))
             };
-            let shown =
-                last(&|change| matches!(change, AcpSessionChange::Assigned(id) if id == held))
-                    .or_else(|| last(&|change| matches!(change, AcpSessionChange::Dropped)))
-                    .unwrap_or(0);
-            since[shown..]
+            let assigned =
+                last(&|change| matches!(change, AcpSessionChange::Assigned(id) if id == held));
+            let from = assigned
+                .or_else(|| last(&|change| matches!(change, AcpSessionChange::Dropped)))
+                .map_or(0, |at| at + 1);
+            let after = &since[from..];
+            let ends = |(_, change): &KeptChange| ends_conversation(change);
+            let cleared =
+                assigned.is_some() && matches!(after.first(), Some((_, AcpSessionChange::Cleared)));
+            let other_ended = after
                 .iter()
-                .position(|(_, change)| ends_conversation(change))
-                .map_or(read, |at| start + shown + at)
+                .position(|change| !ends(change))
+                .is_some_and(|other| after[other..].iter().any(ends));
+            match after.iter().position(ends) {
+                Some(at) if cleared || !other_ended => start + from + at,
+                _ => read,
+            }
         }
     };
     let mut owed = changes.split_off(owed);
@@ -6221,7 +6233,6 @@ mod tests {
             // The carried id never loaded: its reset and replacement were logged, not saved.
             (carried, "reset new", new),
             (carried, "old clear other terminal reset new", new),
-            (carried, "old terminal reset new clear", None),
             (None, "old terminal reset new", new),
             // No worker loaded the carried id yet, or a clear was saved before the switch.
             (carried, "old clear other terminal", carried),
@@ -6236,8 +6247,14 @@ mod tests {
             (old, "old clear", None),
             (old, "old clear new", new),
             (new, "old clear new", new),
-            // The other tool parked nothing, and the held id then failed to load.
-            (old, "old other clear reset new", new),
+            // Another id was assigned and then ended, perhaps by a tool that so parked nothing.
+            (old, "old other clear", old),
+            (old, "old reset other clear", old),
+            (old, "old parked other clear", old),
+            (old, "old other clear reset new", old),
+            (carried, "old terminal reset new clear", carried),
+            // The held id's own clear lands whatever follows it.
+            (old, "old clear reset new clear", None),
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut row = Instance::new("legacy", "/tmp");
