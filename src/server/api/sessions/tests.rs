@@ -5129,6 +5129,57 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
     );
 }
 
+/// The create path through to the launch: a broken hop leaves the fork without children.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_structured_fork_create_hands_the_parents_subagents_to_the_launch() {
+    use crate::acp::state::Event;
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let project = tempfile::tempdir().unwrap();
+    let acp_id = "11111111-1111-4111-8111-111111111111";
+    let mut parent = make_test_instance();
+    parent.source_profile = "test".into();
+    parent.tool = "claude".into();
+    parent.view = crate::session::View::Structured;
+    parent.acp_session_id = Some(acp_id.into());
+    let parent_id = parent.id.clone();
+    crate::server::test_support::seed_instances_on_disk_for_test("test", vec![parent.clone()]);
+    let (launcher, launched) = crate::server::test_support::capturing_launcher(|config| {
+        let ids = config.fork_children.iter().map(|c| c.session_id.clone());
+        ids.collect::<Vec<_>>()
+    });
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(vec![parent], launcher);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let subagent = serde_json::from_value(serde_json::json!({
+        "session_id": "child", "parent_session_id": acp_id,
+    }))
+    .unwrap();
+    let log = [
+        Event::AcpSessionAssigned {
+            acp_session_id: acp_id.into(),
+        },
+        Event::SubagentUpdated {
+            subagent,
+            at: crate::time::Timestamp::now(),
+        },
+    ];
+    for (seq, event) in (1..).zip(&log) {
+        state
+            .acp_event_store
+            .record(&parent_id, seq, event)
+            .unwrap();
+    }
+
+    let request = serde_json::json!({
+        "path": project.path(), "tool": "claude", "view": "structured", "fork_from": acp_id,
+    });
+    let (_, _, body) = post_create_raw(&state, request).await;
+    assert_eq!(*launched.lock().unwrap(), [["child"]], "{body}");
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn create_refuses_a_structured_fork_across_a_sandbox() {
