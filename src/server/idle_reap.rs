@@ -69,11 +69,9 @@ pub(super) async fn reap_idle_sessions(
         let push = state.push.clone();
         state.runtime.work.spawn("server.idle_reap", async move {
             let _permit = sem.acquire().await;
-            if let Some(push) = &push {
-                push.expect_auto_stop(&cand.session_id);
-            }
             let claim = {
                 let cand = cand.clone();
+                let push = push.clone();
                 let file_watch = file_watch.clone();
                 tokio::task::spawn_blocking(move || {
                     crate::session::idle_reap::claim_idle_stop(
@@ -82,14 +80,19 @@ pub(super) async fn reap_idle_sessions(
                         &cand.session_id,
                         now,
                         cand.threshold_secs,
+                        || {
+                            if let Some(push) = &push {
+                                push.expect_auto_stop(&cand.session_id);
+                            }
+                        },
                     )
                 })
                 .await
             };
             let instance = match claim {
                 Ok(Ok(Some(instance))) => instance,
-                // Not eligible anymore (peer reaper won, user woke it) or a
-                // storage error already logged downstream: nothing to do.
+                // Not eligible anymore: stopped by someone else, or woken.
+                Ok(Ok(None)) => return,
                 _ => {
                     if let Some(push) = &push {
                         push.take_auto_stop(&cand.session_id);

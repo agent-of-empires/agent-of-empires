@@ -1017,8 +1017,8 @@ impl PushState {
         })
     }
 
-    /// Announces that the idle stop is about to stop `session_id`. The session's next status
-    /// change takes the mark.
+    /// Marks the stop the idle stop is saving for `session_id`. The session's next status change
+    /// takes the mark.
     pub(super) fn expect_auto_stop(&self, session_id: &str) {
         let mut marks = self.auto_stops.lock().unwrap_or_else(|e| e.into_inner());
         marks.insert(session_id.to_string());
@@ -1523,19 +1523,23 @@ async fn fire_due_pushes(
     let profiles = app_state.canonical_metadata.read().await.profiles.clone();
     let web_config = app_state.web_config.clone();
 
+    // An archive or delete of a stopped session brings no status change that would drop its entry.
+    let listed: std::collections::HashSet<&str> = instances
+        .iter()
+        .filter(|i| !i.is_archived())
+        .map(|i| i.id.as_str())
+        .collect();
+    dwell.retain(|id, _| listed.contains(id.as_str()));
+
     for due in to_fire {
         let (instance_id, instance_title, event) = (due.id.clone(), due.title.clone(), due.event);
-        // If the instance vanished (externally deleted, tmux killed, storage file
-        // hand-edited) between the dwell timer starting and firing, skip rather than
-        // sending a notification that deep-links to a 404.
-        let Some(instance) = instances.iter().find(|i| i.id == instance_id) else {
-            dwell.remove(&instance_id);
+        // A session that vanished while its timer ran would get a link to a 404.
+        let Some(instance) = instances
+            .iter()
+            .find(|i| i.id == instance_id && !i.is_archived())
+        else {
             continue;
         };
-        if instance.is_archived() {
-            dwell.remove(&instance_id);
-            continue;
-        }
         if !notification_matches_live_instance(event, instance) {
             // The row moved on before its change reached this consumer, such as a Retry's
             // Starting over an Error: the candidate stays pending so that change decides it.
@@ -1707,7 +1711,8 @@ pub async fn fire_wake_fired_push(
     }
 }
 
-/// Its `seq` keeps it when the status notification it replaces is withdrawn as the session wakes.
+/// Its `seq` keeps it when the status notification it replaces is withdrawn as the session wakes:
+/// above that clear, which is one above a notification sent up to this very millisecond.
 fn wake_fired_payload(
     session_id: &str,
     session_title: &str,
@@ -1729,7 +1734,7 @@ fn wake_fired_payload(
         "url": url,
         "tag": session_tag(session_id),
         "session_id": session_id,
-        "seq": Timestamp::now().as_millis(),
+        "seq": Timestamp::now().as_millis() + 2,
     })
 }
 
@@ -1776,6 +1781,18 @@ impl SandboxLoginPush {
             tag: sandbox_login_tag(session_id),
         }
     }
+
+    /// `seq` orders it against the clears of its tag, in whichever order they arrive.
+    fn payload(&self, session_id: &str, url: &str, seq: i64) -> serde_json::Value {
+        serde_json::json!({
+            "title": self.title,
+            "body": self.body,
+            "url": url,
+            "tag": self.tag,
+            "session_id": session_id,
+            "seq": seq,
+        })
+    }
 }
 
 /// Fire the one push of a login-needed episode for the unattended session `session_id`.
@@ -1784,6 +1801,7 @@ pub async fn fire_sandbox_login_push(
     session_id: &str,
     tool: &str,
 ) {
+    let seq = Timestamp::now().as_millis();
     let Some(push) = state.push.as_ref().cloned() else {
         return;
     };
@@ -1828,14 +1846,7 @@ pub async fn fire_sandbox_login_push(
         let client = client.clone();
         let push = push.clone();
         let permit_sem = push.send_semaphore.clone();
-        let payload = super::push_send::PushPayload {
-            kind: None,
-            title: content.title.to_string(),
-            body: content.body.clone(),
-            url,
-            tag: content.tag.clone(),
-            session_id: session_id.to_string(),
-        };
+        let payload = content.payload(session_id, &url, seq);
         let login = state.login_manager.clone();
         state
             .runtime
@@ -4073,7 +4084,11 @@ mod tests {
         let mut row = crate::session::Instance::new("s", "/tmp");
         row.status = Status::Waiting;
         let id = row.id.clone();
-        let state = crate::server::test_support::build_test_app_state_configured(vec![row], |s| {
+        let mut archived = crate::session::Instance::new("a", "/tmp");
+        archived.archived_at = Some(Timestamp::now());
+        let archived_id = archived.id.clone();
+        let rows = vec![row, archived];
+        let state = crate::server::test_support::build_test_app_state_configured(rows, |s| {
             s.push = Some(Arc::new(push));
         });
         let entered = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60));
@@ -4081,26 +4096,33 @@ mod tests {
             waiting_since: entered,
             ..DwellState::default()
         };
-        let mut dwell = HashMap::from([(id.clone(), waiting)]);
+        let stopped = DwellState {
+            shown: Some((NotificationEvent::Idle, 7)),
+            ..DwellState::default()
+        };
+        let mut dwell = HashMap::from([(id.clone(), waiting), (archived_id.clone(), stopped)]);
         let client = super::super::push_send::build_client().unwrap();
         fire_due_pushes(state, &client, &semaphore, &mut dwell, &mut None).await;
         let shown = dwell[&id].shown.map(|(event, _)| event);
         assert_eq!(shown, Some(NotificationEvent::Waiting));
+        assert!(!dwell.contains_key(&archived_id), "archived and forgotten");
     }
 
     /// The worker closes a notification without a `seq` on every clear of its tag.
     #[test]
     fn a_wakeup_outlives_the_clear_of_the_status_notification_it_replaces() {
-        let shown = Timestamp::now().as_millis() - 1;
+        let clear = Timestamp::now().as_millis() + 1;
         let wake = wake_fired_payload("s", "", None, "https://aoe.example.test/session/s");
         assert_eq!(wake["tag"], session_tag("s"));
-        assert!(wake["seq"].as_i64().is_some_and(|seq| seq > shown));
+        assert!(wake["seq"].as_i64().is_some_and(|seq| seq > clear));
     }
 
     #[test]
     fn a_status_notification_does_not_replace_a_login_request() {
         let login = SandboxLoginPush::new("s", "claude", None);
         assert_ne!(login.tag, session_tag("s"));
+        // Without a `seq`, a late clear closes a newer request.
+        assert_eq!(login.payload("s", "https://aoe.example.test/", 7)["seq"], 7);
     }
 
     /// #5671: a Retry's rollback to Error resumes the earlier error instead of arming a second
