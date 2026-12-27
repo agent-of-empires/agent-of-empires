@@ -3663,6 +3663,9 @@ function AppContent({
                     onEditProjectSettings={handleEditProjectSettings}
                     savedProjects={sidebar.savedProjects}
                     projects={projects}
+                    listsLoaded={
+                      sessionsLoaded && !error && !sessionsIncomplete && projectsReady && pluginPages !== null
+                    }
                     onAddProject={handleAddProject}
                     onEditProject={handleEditProject}
                     onRemoveProject={handleRemoveProject}

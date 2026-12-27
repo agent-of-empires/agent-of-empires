@@ -76,14 +76,15 @@ export function projectLabeller(paths: string[], projects: ProjectInfo[]) {
   };
 }
 
-/** The Filter menu's Status, Agent and Project picks, plus its sections and chips with the plugin facets. Counts are
- *  over the Sessions of the rows above the footer, as the result line counts, whatever else is on. */
+/** The Filter menu's Status, Agent and Project picks, `saved` at first, plus its sections and chips with the plugin
+ *  facets. Counts are over the Sessions of the rows above the footer, as the result line counts, whatever else is on. */
 export function useMenuFilters(
   groups: SidebarGroup[],
   projects: ProjectInfo[],
   facets: ReturnType<typeof useFacetFilter>,
+  saved: MenuSelection = EMPTY,
 ) {
-  const [selection, setSelection] = useState<MenuSelection>(EMPTY);
+  const [selection, setSelection] = useState(saved);
   const toggle = useCallback(
     (key: MenuKey, value: string) =>
       setSelection((prev) => {
@@ -176,5 +177,21 @@ export function useMenuFilters(
       })),
   );
 
-  return { sections, chips, sessionTest: tests.session, pathTest: tests.path, clear };
+  /** Drops the picks of what is gone: an Agent no Session has, a Project without Sessions that isn't registered, and a
+   *  value its plugin doesn't offer. */
+  const dropGone = () => {
+    const rows = groups.flatMap((g) => g.workspaces.map((v) => v.workspace));
+    const agents = new Set(rows.flatMap((w) => w.sessions.map((s) => s.tool)));
+    const paths = new Set(
+      [...rows.map((w) => w.projectPath), ...projects.map((p) => p.path)].map(normalizeProjectPathKey),
+    );
+    setSelection({
+      ...selection,
+      agent: new Set([...selection.agent].filter((a) => agents.has(a))),
+      project: new Set([...selection.project].filter((p) => paths.has(normalizeProjectPathKey(p)))),
+    });
+    facets.dropGone();
+  };
+
+  return { selection, sections, chips, sessionTest: tests.session, pathTest: tests.path, clear, dropGone };
 }
