@@ -46,6 +46,7 @@ pub struct ConfirmDialog {
     message_scroll: u16,
     message_scroll_max: u16,
     message_page: u16,
+    message_unreadable: bool,
     /// An extra confirm key beside `y` and Enter, so the hotkey that opened
     /// the dialog also accepts it. Unset elsewhere, so no stray keystroke can
     /// fire an unrelated destructive confirm.
@@ -71,6 +72,7 @@ impl ConfirmDialog {
             message_scroll: 0,
             message_scroll_max: 0,
             message_page: 1,
+            message_unreadable: false,
             confirm_char: None,
             buttons: ("Yes".to_string(), "No".to_string()),
             yes_button_area: Rect::default(),
@@ -141,7 +143,7 @@ impl ConfirmDialog {
             return Some(DialogResult::Continue);
         }
         if self.yes_button_area.contains(pos) {
-            return Some(DialogResult::Submit(()));
+            return Some(self.submit());
         }
         if self.no_button_area.contains(pos) {
             return Some(DialogResult::Cancel);
@@ -206,6 +208,14 @@ impl ConfirmDialog {
         }
     }
 
+    fn submit(&self) -> DialogResult<()> {
+        if self.message_unreadable {
+            DialogResult::Continue
+        } else {
+            DialogResult::Submit(())
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<()> {
         match key.code {
             KeyCode::PageUp => {
@@ -221,15 +231,15 @@ impl ConfirmDialog {
             }
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => DialogResult::Cancel,
             KeyCode::Enter => match self.focus {
-                Focus::Yes => DialogResult::Submit(()),
+                Focus::Yes => self.submit(),
                 Focus::No => DialogResult::Cancel,
                 Focus::Checkbox(_) => {
                     self.toggle_focused_checkbox();
                     DialogResult::Continue
                 }
             },
-            KeyCode::Char('y') | KeyCode::Char('Y') => DialogResult::Submit(()),
-            KeyCode::Char(c) if self.is_confirm_char(c) => DialogResult::Submit(()),
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.submit(),
+            KeyCode::Char(c) if self.is_confirm_char(c) => self.submit(),
             KeyCode::Char(' ') => {
                 self.toggle_focused_checkbox();
                 DialogResult::Continue
@@ -314,10 +324,17 @@ impl ConfirmDialog {
         self.message_page = visible_rows.max(1);
         self.message_scroll_max = message_rows.saturating_sub(visible_rows);
         self.message_scroll = self.message_scroll.min(self.message_scroll_max);
-        if self.message_scroll_max > 0 {
-            block = block.title_bottom(
-                Line::styled(" PgUp/PgDn: scroll ", Style::default().fg(theme.hint)).centered(),
-            );
+        self.message_unreadable = chunks[0].is_empty();
+        let hint = if self.message_unreadable {
+            Some(" Resize terminal ")
+        } else if self.message_scroll_max > 0 {
+            Some(" PgUp/PgDn: scroll ")
+        } else {
+            None
+        };
+        if let Some(hint) = hint {
+            block =
+                block.title_bottom(Line::styled(hint, Style::default().fg(theme.hint)).centered());
         }
         frame.render_widget(block, dialog_area);
         self.render_message(frame, chunks[0], theme);
@@ -627,6 +644,41 @@ mod tests {
         assert!(matches!(
             d.handle_key(key(KeyCode::Enter)),
             DialogResult::Cancel
+        ));
+    }
+
+    #[test]
+    fn confirm_cannot_submit_when_no_message_row_fits() {
+        let mut d = ConfirmDialog::new("Remove", "This permanently removes files.", "remove")
+            .confirmed_by('r');
+        render_to(&mut d, 80, 24);
+        let old_yes = d.yes_button_area;
+        let (screen, _, _) = render_to(&mut d, 26, 4);
+        assert!(!screen.contains("permanently"), "{screen}");
+        d.focus = Focus::Yes;
+        for code in [KeyCode::Char('y'), KeyCode::Char('r'), KeyCode::Enter] {
+            assert!(
+                matches!(d.handle_key(key(code)), DialogResult::Continue),
+                "{code:?}"
+            );
+        }
+        assert!(screen.contains("Resize terminal"), "{screen}");
+        assert!(d.yes_button_area.is_empty());
+        assert!(d.handle_click(old_yes.x, old_yes.y).is_none());
+        assert!(matches!(
+            d.handle_key(key(KeyCode::Esc)),
+            DialogResult::Cancel
+        ));
+        let (large, _, _) = render_to(&mut d, 80, 24);
+        assert!(large.contains("permanently removes files"), "{large}");
+        assert!(!large.contains("Resize terminal"));
+        assert!(matches!(
+            d.handle_click(d.yes_button_area.x, d.yes_button_area.y),
+            Some(DialogResult::Submit(()))
+        ));
+        assert!(matches!(
+            d.handle_key(key(KeyCode::Char('y'))),
+            DialogResult::Submit(())
         ));
     }
 }
