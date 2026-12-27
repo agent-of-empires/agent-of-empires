@@ -350,6 +350,7 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
     // `_terminal_guard` restores the terminal on drop.
     drop(terminal);
     drop(_terminal_guard);
+    app.drain_agent_plugin_dismissals().await;
     if telemetry::consent_in_flight() {
         eprintln!("Waiting for the Daemon to save the telemetry setting…");
     }

@@ -1725,10 +1725,14 @@ impl App {
         self.tool_detection = None;
         self.home.apply_restart_results();
         self.home.cleanup_pending_creation().await;
-        let dismissals = std::mem::take(&mut self.home.agent_plugin_dismissals);
-        crate::tui::agent_plugin_notices::drain(dismissals).await;
 
         Ok(())
+    }
+
+    /// Separate from [`Self::run`] so that its error returns cannot skip it.
+    pub(crate) async fn drain_agent_plugin_dismissals(&mut self) {
+        let pending = std::mem::take(&mut self.home.agent_plugin_dismissals);
+        crate::tui::agent_plugin_notices::drain(pending).await;
     }
 
     fn render(&mut self, frame: &mut Frame) {
