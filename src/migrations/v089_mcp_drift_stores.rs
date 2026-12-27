@@ -2,6 +2,7 @@
 //! agent. The old state does not say which file it came from, so it moves to the
 //! home default.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -10,6 +11,11 @@ use tracing::{info, warn};
 
 use crate::session::mcp::mcp_model::native_config_path;
 use crate::session::LockedDataFile;
+
+/// Agent or store to server name to definition.
+type ByName = BTreeMap<String, BTreeMap<String, Value>>;
+/// Agent to native config file to server name to definition.
+type ByStore = BTreeMap<String, ByName>;
 
 pub fn run() -> Result<()> {
     let home = dirs::home_dir().context("could not resolve home dir for v089")?;
@@ -38,26 +44,29 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
     let Some(old) = state.remove("native_snapshots") else {
         return Ok(());
     };
-    let stores = state.entry("store_snapshots").or_insert_with(|| json!({}));
-    let (Value::Object(old), Some(stores)) = (old, stores.as_object_mut()) else {
-        warn!(target: "migrations.v089", path = %path.display(), "unexpected MCP drift state shape; not migrated");
-        return Ok(());
+    let stores = state.remove("store_snapshots").unwrap_or_else(|| json!({}));
+    // All or nothing: one unexpected level leaves the whole file as it is.
+    let parsed = serde_json::from_value::<ByName>(old)
+        .and_then(|old| Ok((old, serde_json::from_value::<ByStore>(stores)?)));
+    let (old, mut stores) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            warn!(target: "migrations.v089", %error, path = %path.display(), "unexpected MCP drift state shape; not migrated");
+            return Ok(());
+        }
     };
     for (agent, snapshot) in old {
         // An agent with no native file never had a server recorded.
         let Some(file) = native_config_path(&agent, home, None) else {
             continue;
         };
-        if let Some(by_file) = stores
+        stores
             .entry(agent)
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-        {
-            by_file
-                .entry(file.to_string_lossy().into_owned())
-                .or_insert(snapshot);
-        }
+            .or_default()
+            .entry(file.to_string_lossy().into_owned())
+            .or_insert(snapshot);
     }
+    state.insert("store_snapshots".into(), json!(stores));
     crate::session::backup_before_migration(&path)?;
     lock.replace_and_sync(serde_json::to_string_pretty(&state)?.as_bytes())?;
     info!(target: "migrations.v089", "keyed MCP drift snapshots by native config file");
@@ -67,6 +76,18 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unexpected_nested_shape_is_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_state.json");
+        let state = r#"{"native_snapshots":{"claude":{"fs":{}}},"store_snapshots":{"claude":1}}"#;
+        std::fs::write(&path, state).unwrap();
+
+        run_in(dir.path(), Path::new("/aoe-v089-test/u")).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), state);
+    }
 
     #[test]
     fn moves_snapshots_to_the_home_stores_and_a_second_run_changes_nothing() {
