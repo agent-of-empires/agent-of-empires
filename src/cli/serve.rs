@@ -2786,8 +2786,81 @@ fn bail_foreign_pid(pid: i32) -> Result<()> {
 
 #[tracing::instrument(target = "serve.shutdown", skip_all)]
 pub(crate) async fn stop_daemon() -> Result<()> {
-    let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    stop_daemon_locked(&transaction, AfterStop::Nothing, true).await
+    let mut stopped = None;
+    let transaction = {
+        let mut acquire = std::pin::pin!(crate::daemon::lifecycle::Transaction::acquire());
+        loop {
+            tokio::select! {
+                biased;
+                transaction = &mut acquire => break transaction?,
+                () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            }
+            // Once: whatever starts next, such as a rollback, is stopped under the lock.
+            if stopped.is_none() {
+                stopped = stop_starting_daemon().await?;
+            }
+        }
+    };
+    match stopped {
+        Some(pid) if daemon_status() == DaemonStatus::Absent => {
+            clear_serve_state(pid as i32);
+            println!("Stopped aoe serve daemon (PID {pid})");
+            Ok(())
+        }
+        _ => stop_daemon_locked(&transaction, AfterStop::Nothing, true).await,
+    }
+}
+
+/// Stops a Daemon that is still starting, whose start holds the lifecycle lock.
+async fn stop_starting_daemon() -> Result<Option<u32>> {
+    let Some(pid) = crate::daemon::lifecycle::starting_pid() else {
+        return Ok(None);
+    };
+    // Capture before inspecting, so a reused PID is never signalled.
+    let Some(birth) = crate::process::process_birth_identity(pid)? else {
+        return Ok(None);
+    };
+    let Some(process) = crate::process::CapturedProcess::capture(pid, &birth)? else {
+        return Ok(None);
+    };
+    let ours = tokio::task::spawn_blocking(move || {
+        daemon_status() == DaemonStatus::Verified(pid) && !serve_launch_contradicts(pid)
+    })
+    .await?;
+    if !ours || process.exited()? {
+        return Ok(None);
+    }
+    tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to starting daemon");
+    terminate(&process, UNREADY_DAEMON_GRACE).await?;
+    Ok(Some(pid))
+}
+
+/// SIGTERM, then SIGKILL after `grace`; returns once the process has exited.
+async fn terminate(
+    process: &crate::process::CapturedProcess,
+    grace: std::time::Duration,
+) -> Result<()> {
+    process.signal(nix::libc::SIGTERM)?;
+    let term_deadline = std::time::Instant::now() + grace;
+    let mut kill_deadline = None;
+    while !process.exited()? {
+        let now = std::time::Instant::now();
+        match kill_deadline {
+            Some(deadline) => anyhow::ensure!(
+                now < deadline,
+                "Daemon physical exit remains unproven after shutdown; preserving serve state"
+            ),
+            None if now >= term_deadline => {
+                // Authority stays with the handle captured before SIGTERM.
+                // A zombie has exited even while kill(pid, 0) still succeeds.
+                process.signal(nix::libc::SIGKILL)?;
+                kill_deadline = Some(now + std::time::Duration::from_secs(2));
+            }
+            None => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2924,26 +2997,7 @@ async fn stop_daemon_locked(
         "Daemon incarnation changed during authorization; preserving serve state"
     );
     tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to daemon");
-    process.signal(nix::libc::SIGTERM)?;
-    let term_deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
-    let mut kill_deadline = None;
-    while !process.exited()? {
-        let now = std::time::Instant::now();
-        match kill_deadline {
-            Some(deadline) => anyhow::ensure!(
-                now < deadline,
-                "Daemon physical exit remains unproven after shutdown; preserving serve state"
-            ),
-            None if now >= term_deadline => {
-                // Authority stays with the handle captured before SIGTERM.
-                // A zombie has exited even while kill(pid, 0) still succeeds.
-                process.signal(nix::libc::SIGKILL)?;
-                kill_deadline = Some(now + std::time::Duration::from_secs(2));
-            }
-            None => {}
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    terminate(&process, std::time::Duration::from_secs(7)).await?;
     // Held so the state is deleted only while nothing else owns the namespace.
     let _lifetime = lifetime_after_exit(transaction, next).await?.context(
         "Daemon exited, but another process holds the serve lifetime lease; preserving serve state",

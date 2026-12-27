@@ -462,23 +462,32 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
 /// A stop must not wait for a startup step that never ends.
 #[tokio::test]
 #[parallel]
-async fn a_signal_ends_a_daemon_that_is_still_starting() {
+async fn a_signal_or_stop_ends_a_daemon_that_is_still_starting() {
     let service = Supervised::new("autostart_signal");
     stop(service.start_ready().await).await;
     let app = app_dir_in(service.h.home_path());
 
-    let identity = fs::File::create(app.join(".title-mutation.lock")).unwrap();
-    fs2::FileExt::lock_exclusive(&identity).unwrap();
-    let mut daemon = service.start();
-    // The second step follows the signal handlers; the lock holds the start after it.
-    let installed = format!("{} 2", daemon.id().unwrap());
-    wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
-        let progress = fs::read_to_string(app.join("daemon/startup.progress")).unwrap_or_default();
-        (progress == installed).then_some(()).ok_or(progress)
-    });
-    terminate(&daemon);
-    let status = tokio::time::timeout(Duration::from_secs(60), daemon.wait()).await;
-    assert!(status.unwrap().unwrap().success());
+    for command in [false, true] {
+        let identity = fs::File::create(app.join(".title-mutation.lock")).unwrap();
+        fs2::FileExt::lock_exclusive(&identity).unwrap();
+        let mut daemon = service.start();
+        // The second step follows the signal handlers; the lock holds the start after it.
+        let installed = format!("{} 2", daemon.id().unwrap());
+        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+            let progress =
+                fs::read_to_string(app.join("daemon/startup.progress")).unwrap_or_default();
+            (progress == installed).then_some(()).ok_or(progress)
+        });
+        if command {
+            let stopped = service.h.run_cli_ok(&["serve", "--stop"]);
+            assert!(stopped.contains("Stopped aoe serve daemon"), "{stopped}");
+            assert!(!app.join("serve.pid").exists());
+        } else {
+            terminate(&daemon);
+        }
+        let status = tokio::time::timeout(Duration::from_secs(60), daemon.wait()).await;
+        assert!(status.unwrap().unwrap().success());
+    }
 }
 
 /// An older Daemon left no record, so a Client can win the first restart after an update.

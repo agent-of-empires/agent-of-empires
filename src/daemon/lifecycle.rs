@@ -81,6 +81,11 @@ pub fn startup_progress() -> Option<String> {
     std::fs::read_to_string(lock_path(PROGRESS_FILE).ok()?).ok()
 }
 
+/// The Daemon that last reported startup progress. A killed one leaves its report behind.
+pub fn starting_pid() -> Option<u32> {
+    startup_progress()?.split_whitespace().next()?.parse().ok()
+}
+
 /// Resolves once `progress` has not changed for `limit`.
 pub async fn stalled(limit: Duration, mut progress: impl FnMut() -> Option<String>) {
     let mut seen = progress();
