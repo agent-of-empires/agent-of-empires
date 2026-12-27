@@ -819,6 +819,21 @@ impl AgentAvailability {
     }
 }
 
+/// Whether an installed plugin declares `tool`, active or not.
+fn installed_declares(registry: &super::PluginRegistry, tool: &str) -> bool {
+    registry
+        .all()
+        .iter()
+        .chain(registry.edited())
+        .any(|plugin| {
+            plugin
+                .manifest
+                .agent_integrations
+                .iter()
+                .any(|entry| entry.tool == tool)
+        })
+}
+
 /// `Unavailable` only when no native agent or bundled fallback has `tool`, no installed
 /// plugin declares it (a disabled or unapproved one is held, not missing), the featured
 /// index names a provider, and that provider plugin is not installed, loaded or skipped at
@@ -831,13 +846,7 @@ pub fn agent_availability(
     if crate::agents::native_definition(tool).is_some() {
         return AgentAvailability::Available;
     }
-    let declared = registry.all().iter().any(|plugin| {
-        plugin
-            .manifest
-            .agent_integrations
-            .iter()
-            .any(|entry| entry.tool == tool)
-    });
+    let declared = installed_declares(registry, tool);
     match featured.provider_of_agent(tool) {
         Some((plugin_id, entry))
             if !declared && registry.get(plugin_id).is_none() && !installed_on_disk(plugin_id) =>
@@ -887,7 +896,8 @@ pub fn missing_plugin_agents(
 }
 
 /// The pinned plugins that would take over a bundled fallback in `used` and are not
-/// installed, one offer per plugin. A disabled plugin is installed.
+/// installed, one offer per plugin. A disabled plugin is installed. A tool an installed
+/// plugin already declares gets no offer.
 pub fn fallback_plugin_offers<'a>(
     registry: &super::PluginRegistry,
     featured: &super::featured::FeaturedIndex,
@@ -905,6 +915,7 @@ pub fn fallback_plugin_offers<'a>(
             || offers.iter().any(|offer| offer.plugin_id == plugin_id)
             || registry.get(plugin_id).is_some()
             || installed_on_disk(plugin_id)
+            || installed_declares(registry, tool)
         {
             continue;
         }
@@ -6077,6 +6088,11 @@ switches = ["--verbose", "--session"]
         };
         let pinned = index("{ \"1.0.0\" = \"sha256:x\" }");
         let installed = bundled_manifest("acme.x", 28, "xagent", "launch command");
+        let alternate = bundled_manifest("aoe.y", 28, "claude", "launch command");
+        let acp_only = bundled_manifest("aoe.y", 49, "claude", "")
+            + "[agent_integrations.acp]\nid = \"claude\"\ndisplay_name = \"Claude\"\n\
+               failure_policy = \"refuse\"\n[agent_integrations.acp.proxy]\n\
+               command = \"proxy\"\nprotocol_version = 1\nprimitive_schema_version = 1\n";
         let cases = [
             (&pinned, vec![], vec!["claude"], vec!["Claude Code"]),
             // One plugin is offered once, whichever of its agents run.
@@ -6084,6 +6100,9 @@ switches = ["--verbose", "--session"]
             (&pinned, vec![], vec!["xagent", "codex"], vec![]),
             (&index("{}"), vec![], vec!["claude"], vec![]),
             (&pinned, vec![(installed, false)], vec!["claude"], vec![]),
+            // Another plugin declares it: a second declaration would be ambiguous.
+            (&pinned, vec![(alternate, true)], vec!["claude"], vec![]),
+            (&pinned, vec![(acp_only, true)], vec!["claude"], vec![]),
         ];
         for (featured, plugins, used, expected) in cases {
             let offers =

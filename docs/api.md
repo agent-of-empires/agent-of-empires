@@ -918,8 +918,8 @@ would never run.
 ## GET /api/app-state/agent-plugin-notices
 
 Lists the plugins that will take over an agent AoE still bundles, when a session
-launches that agent, the plugin is not installed, and the notice for that agent
-is not dismissed. Trashed sessions do not count. Each row has `plugin_id`, `tool`
+launches that agent, the plugin is not installed, no installed plugin already
+declares that tool, and the notice for that agent is not dismissed. Trashed sessions do not count. Each row has `plugin_id`, `tool`
 (the agent's tool id), `agent` (the display name) and `install_command`.
 
 A terminal session launches its `tool`. A structured session launches its
