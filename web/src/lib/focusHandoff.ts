@@ -4,23 +4,30 @@ const ignoreRepeat = (e: KeyboardEvent) => {
 };
 
 /** Makes one ref for controls that replace each other: when one leaves with focus, focus moves to the one mounted
- *  instead. */
-export function focusHandoffRef() {
+ *  instead, or to `fallback` where a hidden parent keeps that one from taking it. */
+export function focusHandoffRef(fallback?: () => HTMLElement | null) {
   const mounted = new Set<HTMLButtonElement>();
   // One left with focus, and the one replacing it has yet to mount.
   let awaiting = false;
+  const handTo = (el: HTMLElement) => {
+    el.focus();
+    if (document.activeElement === el) return;
+    const instead = fallback?.();
+    instead?.addEventListener("keydown", ignoreRepeat);
+    instead?.focus();
+  };
   return (el: HTMLButtonElement) => {
     mounted.add(el);
     el.addEventListener("keydown", ignoreRepeat);
     // Only fills the focus the other lost, never takes it from where the user has since put it.
-    if (awaiting && document.activeElement === document.body) el.focus();
+    if (awaiting && document.activeElement === document.body) handTo(el);
     return () => {
       mounted.delete(el);
       el.removeEventListener("keydown", ignoreRepeat);
       if (document.activeElement !== el) return;
       const [other] = mounted;
       if (other) {
-        other.focus();
+        handTo(other);
         return;
       }
       awaiting = true;

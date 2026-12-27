@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import { focusHandoffRef } from "../lib/focusHandoff";
+import { phonePageBack } from "../lib/pageBackFocus";
 import type { SandboxImageBannerState } from "./useSandboxImageBanner";
 
 export interface SandboxImageContextValue {
@@ -16,5 +17,6 @@ export function useSandboxImage(): SandboxImageContextValue | null {
   return useContext(SandboxImageContext);
 }
 
-/** Ref for the banner's × and the top bar's pull chip, which replace each other. */
-export const sandboxNoticeRef = focusHandoffRef();
+/** Ref for the banner's × and the top bar's pull chip, which replace each other. A phone's full page hides the top
+ *  bar, so its Back takes the focus there. */
+export const sandboxNoticeRef = focusHandoffRef(phonePageBack);

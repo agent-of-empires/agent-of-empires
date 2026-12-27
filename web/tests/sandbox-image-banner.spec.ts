@@ -80,3 +80,29 @@ for (const width of [1280, 375]) {
     await expect(hide).not.toBeFocused();
   });
 }
+
+for (const [path, back] of [
+  ["/settings", "Back"],
+  ["/settings/idle-and-sleep", "All settings"],
+  ["/plugins/acme.board/board", "Back"],
+] as const) {
+  test(`at 375px ${path} takes the focus on its own Back, since it hides the chip`, async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 800 });
+    await mockDaemon(page, { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 });
+    const url = "/api/plugins/acme.board/pages/board";
+    const pages = [{ plugin_id: "acme.board", id: "board", title: "Board", icon: "kanban", url, capabilities: [] }];
+    await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [], notifications: [], pages } }));
+    await page.route(`**${url}/ticket`, (r) => r.fulfill({ status: 204 }));
+    await page.route(`**${url}`, (r) => r.fulfill({ contentType: "text/html", body: "<p>Board</p>" }));
+    await page.goto(path);
+    const hide = page.getByRole("button", { name: "Hide sandbox image notice" });
+    await hide.focus();
+    await page.keyboard.down("Enter");
+    await expect(hide).toBeHidden();
+    await expect(page.getByRole("button", { name: back, exact: true })).toBeFocused();
+    // A held Enter repeats on Back, which must not leave the page.
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    await expect(page).toHaveURL(path);
+  });
+}
