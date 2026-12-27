@@ -20,9 +20,6 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 const RETRY_REFUSED: Duration = Duration::from_secs(60);
 /// The least an allowed code lives on in the Daemon.
 const ALLOWED_FOR: Duration = Duration::from_secs(30);
-/// How soon after "allowed" an end means that no device signed in: its sign-in would still show in
-/// the Daemon. One missed answer takes longer, and may hide a restart, which forgets that too.
-const SURE_FOR: Duration = Duration::from_secs(2);
 /// How long the end of a code stays announced before the next one shows.
 const ANNOUNCED_FOR: Duration = Duration::from_secs(4);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -240,7 +237,8 @@ async fn run(
         });
         let mut device = String::new();
         let (mut allowed, mut refused) = (false, false);
-        let mut seen_allowed = None;
+        // Whether the last answer was "allowed".
+        let mut seen_allowed = false;
         let pause = loop {
             tokio::select! {
                 () = tokio::time::sleep(POLL_EVERY) => {}
@@ -284,7 +282,7 @@ async fn run(
                 }
                 Ok(DeviceCodeStatus::Allowed) => {
                     allowed = true;
-                    seen_allowed = Some(Instant::now());
+                    seen_allowed = true;
                     expires_at = Instant::now() + ALLOWED_FOR;
                     show(DeviceStep::SigningIn {
                         device: device.clone(),
@@ -301,11 +299,15 @@ async fn run(
                     break ANNOUNCED_FOR;
                 }
                 // Without an answer, what is shown stays while the code can still live.
-                Err(Failure::Refused | Failure::Other) if Instant::now() < expires_at => {}
+                Err(Failure::Refused | Failure::Other) if Instant::now() < expires_at => {
+                    seen_allowed = false;
+                }
                 Err(_) if device.is_empty() || (refused && !allowed) => break Duration::ZERO,
-                Err(_) => {
-                    let sure = seen_allowed.is_some_and(|at: Instant| at.elapsed() < SURE_FOR);
-                    show(DeviceStep::Ended(if allowed && !sure {
+                Err(failure) => {
+                    // The Daemon shows a sign-in for minutes, so a code that ends right after
+                    // "allowed" was not used. A missed answer may hide a restart, which forgets both.
+                    let unused = seen_allowed && failure == Failure::Ended;
+                    show(DeviceStep::Ended(if allowed && !unused {
                         "That device may be signed in. See the dashboard: Settings, Devices & passkeys."
                     } else {
                         "That device did not sign in. A new code follows."
@@ -357,6 +359,9 @@ mod tests {
         makes: Arc<Mutex<Result<(), Failure>>>,
         status: Arc<Mutex<Result<DeviceCodeStatus, Failure>>>,
         calls: Arc<Mutex<Vec<String>>>,
+        /// How long a status takes, and how many were given.
+        slow: Arc<Mutex<Duration>>,
+        answered: Arc<Mutex<usize>>,
     }
 
     impl FakeDaemon {
@@ -365,6 +370,8 @@ mod tests {
                 makes: Arc::new(Mutex::new(Ok(()))),
                 status: Arc::new(Mutex::new(Err(Failure::Other))),
                 calls: Arc::default(),
+                slow: Arc::default(),
+                answered: Arc::default(),
             }
         }
 
@@ -409,7 +416,11 @@ mod tests {
         }
 
         async fn status(&self, _id: &str) -> Result<DeviceCodeStatus, Failure> {
-            self.status.lock().unwrap().clone()
+            let status = self.status.lock().unwrap().clone();
+            let slow = *self.slow.lock().unwrap();
+            tokio::time::sleep(slow).await;
+            *self.answered.lock().unwrap() += 1;
+            status
         }
 
         async fn allow(&self, id: &str) -> Result<(), Failure> {
@@ -556,6 +567,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_allowed_code_that_ends_tells_a_failed_sign_in_from_an_unseen_one() {
         let view = View::open();
+        // A slow answer is not a missed one.
+        *view.daemon.slow.lock().unwrap() = POLL_EVERY * 2;
         for (id, missed, told) in [
             ("1", false, "did not sign in"),
             ("2", true, "may be signed in"),
@@ -566,7 +579,9 @@ mod tests {
                 .await;
             if missed {
                 view.daemon.set(Err(Failure::Other));
-                tokio::time::sleep(POLL_EVERY * 2).await;
+                let answered = *view.daemon.answered.lock().unwrap();
+                view.until(|_| *view.daemon.answered.lock().unwrap() > answered)
+                    .await;
             }
             view.daemon.set(Err(Failure::Ended));
             view.until(|step| matches!(step, DeviceStep::Ended(why) if why.contains(told)))
