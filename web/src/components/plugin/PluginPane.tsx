@@ -29,8 +29,19 @@ interface ScrollerProps {
   children: ReactNode;
 }
 
+/** Whether the middle of a control shows in every box around it: a section, the pane or the page around it can scroll. */
+function isInView(control: Element): boolean {
+  const { top, bottom } = control.getBoundingClientRect();
+  const middle = (top + bottom) / 2;
+  for (let box = control.parentElement; box; box = box.parentElement) {
+    const edge = box.getBoundingClientRect();
+    if (middle < edge.top || middle > edge.bottom) return false;
+  }
+  return true;
+}
+
 /** When an update removes the focused control, the focus moves in the same step: to the one control that does the same,
- *  if the update put it elsewhere in the pane, else to the scroller. The keyboard keeps its place, and no button gets
+ *  if the update put it elsewhere in view, else to the scroller. The keyboard keeps its place, and no button gets
  *  the focus later, under a key meant for something else. */
 class PaneScroller extends Component<ScrollerProps> {
   private readonly scroller = createRef<HTMLDivElement>();
@@ -46,7 +57,7 @@ class PaneScroller extends Component<ScrollerProps> {
     const action = prev.scope === this.props.scope && focused.dataset.paneAction;
     if (action) {
       const same = scroller.querySelectorAll<HTMLElement>(`[data-pane-action="${CSS.escape(action)}"]`);
-      if (same.length === 1) same[0]!.focus({ preventScroll: true });
+      if (same.length === 1 && isInView(same[0]!)) same[0]!.focus({ preventScroll: true });
     }
     if (document.activeElement !== document.body) return;
     // Only while it holds this focus: a lasting tabindex takes a pane without controls out of the browser's Tab order.

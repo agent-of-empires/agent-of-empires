@@ -552,9 +552,19 @@ jobs:
       - uses: $/.github/actions/debug-rerun
       # checkout cleans the workspace, so a persistent target dir lives outside it,
       # one per runner. It replaces kache, whose S3 role needs RunsOn.
-      - name: Use persistent target dir
+      # The runner empties RUNNER_TEMP before and after each job, so what tests
+      # leave in TMPDIR goes with it. Keep that path short: tests bind sockets there.
+      # The runner's folder above it holds a `.env`, and aoe refuses a managed
+      # Gemini session on the host below a folder with one.
+      - name: Use persistent target dir and own temp dir
         if: runner.environment == 'self-hosted'
-        run: echo "CARGO_TARGET_DIR=$HOME/cargo-target/$RUNNER_NAME" >> "$GITHUB_ENV"
+        run: |
+          mkdir -p "$RUNNER_TEMP/t"
+          touch "$RUNNER_TEMP/job-start"
+          {
+            echo "CARGO_TARGET_DIR=$HOME/cargo-target/$RUNNER_NAME"
+            echo "TMPDIR=$RUNNER_TEMP/t"
+          } >> "$GITHUB_ENV"
       - if: runner.environment != 'self-hosted'
         uses: $/.github/actions/kache
         timeout-minutes: 8
@@ -602,6 +612,36 @@ jobs:
         run: cargo nextest run --test integration -E 'test(cli_read_daemon::) | test(storage_concurrency::) | test(plugin_install::) | test(migration_pipeline::) | test(update_command::)' --no-fail-fast
       - name: Cargo test (macOS, acp live-daemon e2e)
         run: cargo nextest run --test e2e --no-tests=fail --no-capture -E 'test(acp_)'
+      # Covers what emptying RUNNER_TEMP does not: mounted disk images, and the
+      # tests that always use /tmp.
+      - name: Remove what the tests left (self-hosted Mac)
+        if: always() && runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          left="$RUNNER_TEMP/left"
+          # Only folders created since this job started.
+          find /private/tmp -maxdepth 1 -type d -user "$(id -un)" -name '.tmp*' \
+            -newerBm "$RUNNER_TEMP/job-start" > "$left" || true
+          # macOS pgrep skips its own ancestors, so a match is another runner's
+          # job, and some of the folders may be its own.
+          if pgrep -x -u "$(id -u)" Runner.Worker; then : > "$left"; fi
+          # If mount fails, the step ends here with nothing removed.
+          mount > "$RUNNER_TEMP/mounts"
+          { echo "$RUNNER_TEMP/t"; cat "$left"; } | while read -r dir; do
+            sed -n 's/^.* on \(.*\) (.*/\1/p' "$RUNNER_TEMP/mounts" | { grep -F "$dir/" || true; } | {
+              attached=
+              while read -r volume; do hdiutil detach -force "$volume" || attached=1; done
+              # The image file lies beside its mount point; do not delete it while attached.
+              if [ -n "$attached" ]; then
+                echo "Not removed by this step: $dir. A disk image in it could not be detached."
+              else
+                # Some tests leave read-only folders. find does not follow links.
+                find "$dir" -xdev -type d ! -perm -700 -exec chmod u+rwx {} \; || true
+                rm -rf "$dir" || true
+              fi
+            }
+          done
 
   vitest:
     name: Vitest

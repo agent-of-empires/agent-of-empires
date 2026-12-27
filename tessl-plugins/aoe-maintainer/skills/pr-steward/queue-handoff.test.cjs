@@ -98,7 +98,10 @@ const repo = ${JSON.stringify(repo)};
 const issue = ${JSON.stringify(issue)};
 const actor = ${JSON.stringify(actor)};
 let data;
-if (args[1] === repo + '/rules/branches/main') {
+if (args[1] === '-X') {
+  fs.appendFileSync(process.env.WRITE_LOG, JSON.stringify(args) + '\\n');
+  data = {};
+} else if (args[1] === repo + '/rules/branches/main') {
   data = opts.rules ?? [{type: 'required_status_checks', parameters: {required_status_checks: [{context: 'Build', integration_id: 7}]}}];
 } else if (args[1] === 'graphql' && args.some(a => a.includes('statusCheckRollup'))) {
   const check = {id: 'build', __typename: 'CheckRun', name: 'Build', isRequired: true, status: 'COMPLETED', conclusion: 'SUCCESS',
@@ -148,7 +151,7 @@ else if (args[1].startsWith(repo + '/issues/') && args[1].endsWith('/comments') 
 else if (args[1] === repo + '/collaborators/visitor/permission') { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
 else if (args[1] === repo + '/collaborators/jerome-benoit/permission') data = {user: ${JSON.stringify(primary)}, permission: 'write'};
 else if (args[1] === issue + '/comments' && args.includes('POST')) {
-  if (opts.denied) { console.error('gh: Forbidden (HTTP 403)'); process.exit(1); }
+  if (opts.postError) { console.error('gh: ' + opts.postError); process.exit(1); }
   fs.appendFileSync(process.env.WRITE_LOG, JSON.stringify(args) + '\\n');
   data = {id: 1};
 } else throw new Error('Unexpected forge operation: ' + args.join(' '));
@@ -170,13 +173,14 @@ process.stdout.write(JSON.stringify(data));
 
     const unstable = pr({ mergeStateStatus: 'UNSTABLE' });
     const notify = ['--notify', [...maintainers].join(' ')];
+    const unavailable = /^### Queue follow-up\n\nUnavailable in this sweep/;
     for (const [check, sha] of [[{ conclusion: 'FAILURE' }, ''], [{ name: 'Other' }, ''],
       [{ checkSuite: { app: { databaseId: 9 } } }, '']]) {
       writeFileSync(log, '');
       assert.match(command(unstable, check, sha, {}, ...notify), /Eligibility not confirmed/);
       assert.equal(readFileSync(log, 'utf8'), '');
     }
-    assert.throws(() => command(unstable, {}, 'b'.repeat(40), {}, ...notify), /incomplete Github queue snapshot/i);
+    assert.match(command(unstable, {}, 'b'.repeat(40), {}, ...notify), unavailable);
     assert.match(command(unstable, {}, '', {}, ...notify), /queue manually/);
     const [readyWrite] = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
     expectPost(readyWrite[5].slice(5), 'initial', primary.login, /use the native merge queue/);
@@ -211,8 +215,8 @@ process.stdout.write(JSON.stringify(data));
     }
     assert.match(command(unstable, { conclusion: 'FAILURE' }, '', { merge, mergePages: [[build]] }, ...notify), /queue manually/);
     writeFileSync(log, '');
-    assert.throws(() => command(unstable, {}, '', { pages: [[build], [build]] }, ...notify), /incomplete Github queue snapshot/i);
-    assert.throws(() => command(unstable, {}, '', { rules: [{ type: 'required_status_checks' }] }, ...notify), /incomplete Github queue snapshot/i);
+    assert.match(command(unstable, {}, '', { pages: [[build], [build]] }, ...notify), unavailable);
+    assert.match(command(unstable, {}, '', { rules: [{ type: 'required_status_checks' }] }, ...notify), unavailable);
     const guard = { ...build, name: 'Self-merge guard', checkSuite: { ...build.checkSuite,
       workflowRun: { ...build.checkSuite.workflowRun, event: 'pull_request_target',
         file: { path: '.github/workflows/other.yml' } } } };
@@ -225,7 +229,7 @@ process.stdout.write(JSON.stringify(data));
     writeFileSync(log, '');
     const malformed = { ...older, checkSuite: { ...older.checkSuite,
       workflowRun: { ...older.checkSuite.workflowRun, runNumber: undefined } } };
-    assert.throws(() => command(unstable, {}, '', { pages: [[malformed, build]] }, ...notify), /incomplete Github queue snapshot/i);
+    assert.match(command(unstable, {}, '', { pages: [[malformed, build]] }, ...notify), unavailable);
     assert.equal(readFileSync(log, 'utf8'), '');
 
     const later = pr({ headRefOid: 'b'.repeat(40), reviewDecision: 'REVIEW_REQUIRED' });
@@ -233,7 +237,9 @@ process.stdout.write(JSON.stringify(data));
     assert.match(freshReport, /`bbbbbbbbbbbb`.*Review not approved/);
     assert.doesNotMatch(freshReport, /queue manually/);
     assert.match(command(pr(), {}, '', { closed: true }, ...notify), /queue manually/);
-    assert.match(command(pr(), {}, '', { denied: true }, ...notify), /Handoff write denied/);
+    for (const [postError, note] of [['Forbidden (HTTP 403)', 'write denied'], ['Server Error (HTTP 500)', 'not confirmed']]) {
+      assert.match(command(pr(), {}, '', { postError }, ...notify), new RegExp(`Handoff ${note}[^|]+\\| PR \\|[^]+queue manually`));
+    }
 
     const comments = [
       { id: 1, user: actor, body: `<!-- pr-steward-handoff 6243:${head}:ready initial jerome-benoit -->`, created_at: exit.createdAt },
@@ -256,9 +262,9 @@ process.stdout.write(JSON.stringify(data));
         pageInfo: { hasPreviousPage: true, startCursor: 'not-needed' } },
     };
     const revised = ejected({ headRefOid: revisedHead, currentApprovals: latest });
-    assert.throws(() => command(revised, {}, '', { comments: [priorReceipt], reviewPages: {
+    assert.match(command(revised, {}, '', { comments: [priorReceipt], reviewPages: {
       ...reviewPages, earlier: { nodes: [] },
-    } }, ...notify), /incomplete Github queue snapshot/i);
+    } }, ...notify), unavailable);
     assert.equal(readFileSync(log, 'utf8'), '');
     command(revised, {}, '', { comments: [priorReceipt], reviewPages }, ...notify);
     const [renewedWrite] = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
@@ -303,6 +309,29 @@ process.stdout.write(JSON.stringify(data));
     } });
     assert.match(readFileSync(join(temp, 'queue-follow-up.md'), 'utf8'), /^\| #6243 \|.*Draft; no queue action/m);
     assert.equal(readFileSync(log, 'utf8'), '');
+
+    // An incomplete queue read still publishes the report, with the queue rows it had.
+    const [assemble] = skill.match(/cat digest-header\.md .+? > digest\.md/);
+    const publish = skill.match(/```sh\n(if \[ -n "\$COMMENT_ID" \][\s\S]+?)\n```/)[1];
+    const row = `| #6243 | \`${head.slice(0, 12)}\` | unassigned | none | In queue (QUEUED) <!-- queue-history --> |`;
+    const table = `| PR | Status |\n| --- | --- |\n${row}`;
+    writeFileSync(join(temp, 'digest-rest.md'), '\n### Conflicted\n\nNone.\n');
+    let body = `<!-- pr-steward -->\n## PR steward report, 2026-12-03\n\n### Queue follow-up\n\n${table}\n\n\n### Conflicted\n\n| #1 | old |\n`;
+    for (const today of ['2026-12-04', '2026-12-05']) {
+      writeFileSync(log, '');
+      writeFileSync(join(temp, 'digest-header.md'), `<!-- pr-steward -->\n## PR steward report, ${today}\n\n`);
+      execFileSync('bash', ['-s'], { cwd: temp, input: `set -eo pipefail\n${script}\n${assemble}\n${publish}\n`, env: {
+        ...env(pr({ queueEvents: null }), {}, '', { reports: { 6000: [{ id: 300, body }] } }),
+        REPO: repo.slice('repos/'.length), ME: actor.login,
+        DIGEST_ISSUE: '6000', COMMENT_ID: '300', MAINTAINER_IDS: [...maintainers].join(' '),
+      } });
+      const writes = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+      assert.deepEqual(writes, [['api', '-X', 'PATCH', `${repo}/issues/comments/300`, '-F', 'body=@digest.md']]);
+      body = readFileSync(join(temp, 'digest.md'), 'utf8');
+      assert.ok(body.includes(`${today}\n\n### Queue follow-up\n\nUnavailable in this sweep`));
+      assert.ok(body.includes(`read on 2026-12-03:\n\n${table}\n\n\n### Conflicted\n\nNone.\n`));
+      assert.equal(body.split('Unavailable').length, 2);
+    }
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

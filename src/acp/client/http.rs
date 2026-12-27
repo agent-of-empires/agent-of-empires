@@ -20,10 +20,12 @@ use crate::acp::protocol::{
     SwitchProviderRequest, SwitchProviderResponse,
 };
 use crate::daemon::DaemonEndpoint;
-use crate::plugin::ui_state::UiSnapshot;
+use crate::plugin::ui_state::{TerminalPage, UiSnapshot};
 
 /// The daemon revives, waits for readiness and delivers before it answers a terminal send.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// The plugins' answer waits for this one, so a slow tmux must not hold it up.
+const HOME_TERMINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// ACP restart waits for sandbox preparation, hooks and the adapter handshake.
 const ACP_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
@@ -35,10 +37,12 @@ const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
 /// installed on the TUI's own machine, so its local registry cannot resolve or
 /// execute it. Mirrors the server's `PluginCommandView`; only the execution
 /// fields are kept.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct PluginCommandView {
     pub fqid: String,
     pub plugin_id: String,
+    #[serde(default)]
+    pub title: String,
     #[serde(default)]
     pub keybinds: Vec<String>,
     #[serde(default)]
@@ -127,6 +131,8 @@ pub struct HttpClient {
 pub enum HttpError {
     #[error("daemon HTTP request or response failed")]
     Transport,
+    #[error("plugin command not sent")]
+    NotSent,
     #[error("structured view session {0} not found on the daemon")]
     SessionNotFound(String),
     #[error(
@@ -609,6 +615,28 @@ impl HttpClient {
         let res = self.execute(self.http.get(&url)).await?;
         let res = check_global_status(res)?;
         Ok(crate::daemon::decode_json::<UiSnapshot>(res).await?)
+    }
+
+    /// The home terminal's row. `None` when the Daemon refuses one (read-only, CityHall) or
+    /// predates it.
+    pub async fn home_terminal_page(&self) -> Result<Option<TerminalPage>, HttpError> {
+        let url = format!("{}/api/home-terminal", self.endpoint.base_url);
+        let request = self.http.get(&url).timeout(HOME_TERMINAL_TIMEOUT);
+        let res = self.execute(request).await?;
+        if matches!(res.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+            return Ok(None);
+        }
+        let res = check_global_status(res)?;
+        // An older Daemon answers an unknown path with the dashboard's page.
+        let json = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
+        if !json {
+            return Ok(None);
+        }
+        let shells = crate::daemon::decode_json::<crate::daemon::HomeTerminals>(res).await?;
+        Ok(Some(TerminalPage::home_terminal(shells.tmux_session)))
     }
 
     /// `GET /api/sandbox/image-status` for the configured image. `fresh` skips the cached

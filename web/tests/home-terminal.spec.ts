@@ -7,19 +7,28 @@ import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
 
-async function boot(page: Page, path: string, running: number[] = []) {
-  await mockTerminalApis(page);
+async function boot(
+  page: Page,
+  path: string,
+  running: number[] = [],
+  terminals: Parameters<typeof mockTerminalApis>[1] = {},
+) {
+  // Its empty session list gives way to the other mock's.
   await mockSettingsApis(page);
+  await mockTerminalApis(page, terminals);
   const calls: string[] = [];
   // The panes the live sockets asked for, in order. A mocked pane is its index and how often that was started.
   const shown: string[] = [];
   const starts = new Map<string, number>();
   const sockets = new Map<string, WebSocketRoute>();
   const list = { fails: false };
-  await page.route(/\/api\/home-terminal(\?.*)?$/, (r) => {
+  // Requests of a method wait for its entry here.
+  const held: Record<string, Promise<void>> = {};
+  await page.route(/\/api\/home-terminal(\?.*)?$/, async (r) => {
     const method = r.request().method();
     const { search } = new URL(r.request().url());
     calls.push(method + search + (method === "DELETE" ? r.request().postData() : ""));
+    await held[method];
     if (method === "GET") return list.fails ? r.fulfill({ status: 500 }) : r.fulfill({ json: { running } });
     if (method === "DELETE") return r.fulfill({ status: 204, body: "" });
     starts.set(search, (starts.get(search) ?? 0) + 1);
@@ -37,7 +46,7 @@ async function boot(page: Page, path: string, running: number[] = []) {
     });
   });
   await page.goto(path);
-  return { calls, inputs, sockets, shown, list, running };
+  return { calls, inputs, sockets, shown, list, held, running };
 }
 
 test("Ctrl+` and the top bar open This computer on a page without a Session, and + starts a free shell", async ({
@@ -60,11 +69,17 @@ test("Ctrl+` and the top bar open This computer on a page without a Session, and
     await page.keyboard.type("l");
     expect(inputs).toContain("?index=0l");
   }).toPass();
+  await page.keyboard.press("ControlOrMeta+Backquote");
+  await expect(first).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+  await page.keyboard.press("ControlOrMeta+Backquote");
+  await expect(input).toBeFocused();
 
   await page.getByRole("button", { name: "New terminal for This computer" }).click();
   await expect(page.getByTestId("pane-tab-terminal:home:2")).toHaveText("This computer · 3");
-  await page.getByRole("button", { name: "Close this computer · 3" }).click();
+  await page.getByRole("button", { name: "Close this computer · 3" }).press("Enter");
   await expect(page.getByTestId("pane-tab-terminal:home:2")).toHaveCount(0);
+  await expect(first).toBeFocused();
   expect(calls).toContain('DELETE?index=2{"input_pane":"?index=2#1"}');
 
   await toggle.click();
@@ -72,8 +87,9 @@ test("Ctrl+` and the top bar open This computer on a page without a Session, and
   await toggle.click();
   await expect(first).toBeVisible();
   // Shell 0 only hides: the TUI shows it too.
-  await page.getByRole("button", { name: "Close this computer", exact: true }).click();
+  await page.getByRole("button", { name: "Close this computer", exact: true }).press("Enter");
   await expect(first).toHaveCount(0);
+  await expect(toggle).toBeFocused();
   expect(calls.filter((c) => c.startsWith("DELETE?index=0"))).toEqual([]);
 });
 
@@ -103,11 +119,21 @@ test("a tab whose shell ended shows and ends no newer one, and the switcher asks
 
 test("two quick clicks on + start two shells, and none starts while the running ones are unknown", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
-  const { calls, list } = await boot(page, "/settings");
+  const { calls, list, held } = await boot(page, "/settings");
   await page.getByTestId("pane-toggle-terminal").click();
   const tabs = page.locator('[data-testid^="pane-tab-terminal:home:"]');
   await expect(tabs).toHaveCount(1);
+  // The first shell's start asks for the list once more, which must not count as a click's.
+  const started = () => calls.indexOf("POST?index=0");
+  await expect.poll(() => started() >= 0 && calls.includes("GET", started())).toBe(true);
+  const lists = () => calls.filter((c) => c === "GET").length;
+  const before = lists();
+  const answer = Promise.withResolvers<void>();
+  held.GET = answer.promise;
   await page.getByRole("button", { name: "New terminal for This computer" }).dblclick();
+  // Both clicks choose from the same answer.
+  await expect.poll(lists).toBe(before + 2);
+  answer.resolve();
   await expect(tabs).toHaveCount(3);
   // A tab starts its shell once it is shown.
   for (const index of [1, 2]) {
@@ -118,6 +144,55 @@ test("two quick clicks on + start two shells, and none starts while the running 
   await page.getByRole("button", { name: "New terminal for This computer" }).click();
   await expect(page.getByRole("button", { name: /Could not open a new terminal/ })).toBeVisible();
   await expect(tabs).toHaveCount(3);
+});
+
+test("focus put back into a closing shell moves to the tab that takes its place", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const { calls, held } = await boot(page, "/settings");
+  await page.getByTestId("pane-toggle-terminal").click();
+  const tab = (index: number) => page.getByTestId(`pane-tab-terminal:home:${index}`);
+  for (const index of [1, 2, 3]) {
+    await page.getByRole("button", { name: "New terminal for This computer" }).click();
+    await expect(tab(index)).toBeVisible();
+  }
+  await tab(1).click();
+  const answer = Promise.withResolvers<void>();
+  held.DELETE = answer.promise;
+  await page.getByRole("button", { name: "Close this computer · 2" }).click();
+  await expect.poll(() => calls.some((c) => c.startsWith("DELETE"))).toBe(true);
+  await page.locator("[data-page-terminal-panel] textarea").focus();
+  answer.resolve();
+  await expect(tab(1)).toHaveCount(0);
+  await expect(tab(2)).toBeFocused();
+});
+
+test("a shell that is still starting leaves the focus where the user moved it", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const { held, sockets } = await boot(page, "/settings");
+  const answer = Promise.withResolvers<void>();
+  held.POST = answer.promise;
+  await page.getByTestId("pane-toggle-terminal").click();
+  await expect(page.getByText("Starting terminal...")).toBeVisible();
+  const search = page.getByPlaceholder("Search settings...");
+  await search.click();
+  answer.resolve();
+  // The socket opens after the terminal had its chance to take the focus.
+  await expect.poll(() => sockets.size).toBe(1);
+  await expect(page.locator("[data-page-terminal-panel] textarea")).toBeAttached();
+  await expect(search).toBeFocused();
+});
+
+test("picking the other mode of the shell on screen leaves it ready to type", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const auxiliary = ["host", "container"].map((kind) => ({ target: { kind, index: 0 }, state: "alive" }));
+  await boot(page, "/settings", [], { sessionFields: { is_sandboxed: true, auxiliary } });
+  await page.getByTestId("pane-toggle-terminal").click();
+  for (const mode of ["host", "container"]) {
+    await page.getByTestId("terminal-switcher-toggle").click();
+    await page.getByTestId(`terminal-switcher-item-pinch-test-0-${mode}`).click();
+    await expect(page.getByTestId(`shell-mode-${mode}`)).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator("[data-page-terminal-panel] textarea")).toBeFocused();
+  }
 });
 
 test.describe("phone", () => {
@@ -131,7 +206,11 @@ test.describe("phone", () => {
     await expect(page.getByRole("heading", { name: "This computer" })).toBeVisible();
     await expect(page.getByRole("button", { name: /Type in terminal/ })).toBeVisible();
     expect(calls).toContain("POST?index=0");
-    await page.getByRole("button", { name: "Back" }).click();
+    const back = page.getByRole("button", { name: "Back" });
+    await back.focus();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(page.getByRole("banner").getByRole("button", { name: "Back" })).toBeFocused();
+    await back.click();
     await expect(page).not.toHaveURL(/\/terminal/);
   });
 });

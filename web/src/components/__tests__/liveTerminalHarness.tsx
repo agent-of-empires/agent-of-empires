@@ -41,6 +41,7 @@ export function liveProps(over: Partial<MobileLiveTerminalProps> = {}): MobileLi
     frame: liveFrame(),
     readOnly: false,
     connected: true,
+    isOwner: true,
     active: true,
     reading: false,
     sendResize: vi.fn(),

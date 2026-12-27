@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::plugin_files::{page_files_address, page_files_source, PAGE_FILES_PREFIX};
-use super::{api_error, AppState};
+use super::{api_error, api_error_with_code_header, AppState};
 use crate::daemon::{
     ApplyUpdateBody, InstallPreviewBody, PluginJob, PluginJobAccepted, PluginJobKind, PluginJobLog,
     PluginJobResponse, PluginJobStatus, PluginPageTerminal, PluginPageTerminalBody,
@@ -1168,9 +1168,8 @@ pub async fn invoke_plugin_command(
         }
     }
     let Some((plugin_id, has_action)) = resolved else {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "unknown_command",
+        return api_error_with_code_header(
+            crate::daemon::ApiErrorCode::UnknownCommand,
             format!("No active plugin command {fqid}"),
         );
     };
@@ -1190,16 +1189,14 @@ pub async fn invoke_plugin_command(
         .iter()
         .any(|i| i.id == body.session_id)
     {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "unknown_session",
+        return api_error_with_code_header(
+            crate::daemon::ApiErrorCode::UnknownSession,
             format!("No session {}", body.session_id),
         );
     }
     let Some(host) = state.plugin_host.as_ref() else {
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no_host",
+        return api_error_with_code_header(
+            crate::daemon::ApiErrorCode::NoHost,
             "Plugin host is not running",
         );
     };
@@ -1210,9 +1207,8 @@ pub async fn invoke_plugin_command(
     {
         (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response()
     } else {
-        api_error(
-            StatusCode::NOT_FOUND,
-            "no_worker",
+        api_error_with_code_header(
+            crate::daemon::ApiErrorCode::NoWorker,
             format!("No running worker for plugin {plugin_id}"),
         )
     }
@@ -2339,6 +2335,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn succeed(state: &AppState, response: Response) {
+        let status = finish(state, response).await.status;
+        assert!(matches!(status, PluginJobStatus::Succeeded), "{status:?}");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
     async fn local_plugin_jobs_pin_consent_and_preserve_dev_source() {
@@ -2437,10 +2439,7 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(
-            finish(&state, response).await.status,
-            PluginJobStatus::Succeeded
-        ));
+        succeed(&state, response).await;
         assert!(built.exists());
         assert!(node_calls.exists());
         let before = Config::load().unwrap().plugins["aoe.dev-fixture"].clone();
@@ -2480,10 +2479,7 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(
-            finish(&state, response).await.status,
-            PluginJobStatus::Succeeded
-        ));
+        succeed(&state, response).await;
         let entry = Config::load().unwrap().plugins["aoe.dev-fixture"].clone();
         assert_eq!(entry.source, Some(recorded_source));
         assert!(entry.dev);
@@ -2504,10 +2500,7 @@ mod tests {
             Path("aoe.dev-fixture".into()),
         )
         .await;
-        assert!(matches!(
-            finish(&state, response).await.status,
-            PluginJobStatus::Succeeded
-        ));
+        succeed(&state, response).await;
         assert!(!installed.exists());
         assert!(!Config::load()
             .unwrap()
