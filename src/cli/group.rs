@@ -304,8 +304,6 @@ mod tests {
                 }
             }
         });
-        let _ = shutdown_tx.send(());
-        let _ = handle.join();
 
         let client = DaemonClient::new(&format!("http://{address}"), None).unwrap();
 
@@ -321,5 +319,8 @@ mod tests {
             replaced.is_err(),
             "another Daemon's default is not used, got: {replaced:?}"
         );
+
+        let _ = shutdown_tx.send(());
+        let _ = handle.join();
     }
 }
