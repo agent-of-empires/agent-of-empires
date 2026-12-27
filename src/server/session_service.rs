@@ -4505,6 +4505,9 @@ pub(crate) enum TerminalPromptBlocker {
     BypassNotAccepted,
     /// A status rule shows the agent on a dialog or question for a person.
     AgentWaiting,
+    /// A bundled fallback without a pane detector could not read its screen, so AoE
+    /// could not rule out a dialog: the Oh My Pi install text applies.
+    OmpUnreadable,
     /// A person's unsent text is in the input box.
     InputLineBusy,
     /// The agent drew a dialog of its own over the input box; the declaration's
@@ -4558,6 +4561,7 @@ impl TerminalPromptBlocker {
             Self::FolderTrustRefused => ApiErrorCode::AgentFolderTrustRefused,
             Self::BypassNotAccepted => ApiErrorCode::AgentBypassNotAccepted,
             Self::AgentWaiting => ApiErrorCode::AgentWaiting,
+            Self::OmpUnreadable => ApiErrorCode::AgentWaiting,
             Self::InputLineBusy => ApiErrorCode::InputLineBusy,
             Self::DeclaredBlock => ApiErrorCode::AgentBlocked,
             Self::PaneUnreadable => ApiErrorCode::AgentBlocked,
@@ -4585,6 +4589,10 @@ impl std::fmt::Display for TerminalPromptBlocker {
                  typed. Open the session once and accept it.",
             ),
             Self::AgentWaiting => f.write_str(
+                "The agent is waiting on a dialog or question in its terminal, so the prompt was not \
+                 typed. Answer it in the session, then send the prompt.",
+            ),
+            Self::OmpUnreadable => f.write_str(
                 "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal.",
             ),
             Self::InputLineBusy => f.write_str(
@@ -4662,7 +4670,7 @@ fn pane_accepts_automatic_input(
                 Some(&screen),
             ) == crate::tmux::NoDetectorVerdict::Waiting =>
             {
-                return Err(TerminalPromptBlocker::AgentWaiting.into());
+                return Err(TerminalPromptBlocker::OmpUnreadable.into());
             }
             None if crate::tmux::no_detector_verdict(
                 &instance.source_profile,
@@ -7958,7 +7966,7 @@ mod tests {
             .expect_err("the aliased wrapper cannot rule out a dialog");
         assert_eq!(
             error.downcast_ref::<TerminalPromptBlocker>(),
-            Some(&TerminalPromptBlocker::AgentWaiting)
+            Some(&TerminalPromptBlocker::OmpUnreadable)
         );
     }
 

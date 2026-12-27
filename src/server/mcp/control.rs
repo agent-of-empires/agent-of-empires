@@ -866,6 +866,17 @@ impl McpServer {
                 false,
                 PromptDelivery::BlockedWaiting,
                 Some(
+                    "The agent is waiting on a dialog in its terminal, such as a folder-trust \
+                     question. Nothing was typed: a person answers it there, then send the \
+                     prompt."
+                        .to_string(),
+                ),
+                None,
+            ),
+            PaneReadiness::OmpUnreadable => (
+                false,
+                PromptDelivery::BlockedWaiting,
+                Some(
                     "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal."
                         .to_string(),
                 ),
@@ -988,9 +999,15 @@ impl McpServer {
                 AGENT_BLOCKED,
                 TerminalPromptBlocker::DeclaredBlock.to_string(),
             ))),
-            readiness if refuses_send(readiness) => Err(Box::new(tool_error(
+            PaneReadiness::OmpUnreadable => Err(Box::new(tool_error(
                 "waiting",
                 "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal.",
+            ))),
+            readiness if refuses_send(readiness) => Err(Box::new(tool_error(
+                "waiting",
+                "The agent is waiting on a dialog or question in its terminal, or its pane could \
+                 not be read, so nothing was typed. A person answers a dialog there; retry once \
+                 the pane can be read.",
             ))),
             _ => match pane {
                 Some(pane) => Ok(pane),
@@ -1074,6 +1091,9 @@ enum PaneReadiness {
     AtPrompt,
     /// A rule matched a dialog or question waiting for a person.
     Waiting,
+    /// A bundled fallback without a pane detector could not read its screen, so AoE
+    /// could not rule out a dialog.
+    OmpUnreadable,
     /// The screen matched a blocked marker the agent's plugin integration declares, so the
     /// input box is not what takes input, whatever its status rules say.
     DeclaredBlock,
@@ -1186,7 +1206,7 @@ fn readiness_without_detector(
         &instance.detect_as,
         screen,
     ) {
-        crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::Waiting,
+        crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::OmpUnreadable,
         crate::tmux::NoDetectorVerdict::Allowed if input_line == crate::tmux::InputLine::Draft => {
             PaneReadiness::Drafted
         }
@@ -1203,6 +1223,7 @@ fn refuses_send(readiness: PaneReadiness) -> bool {
     matches!(
         readiness,
         PaneReadiness::Waiting
+            | PaneReadiness::OmpUnreadable
             | PaneReadiness::DeclaredBlock
             | PaneReadiness::Drafted
             | PaneReadiness::Unreadable
@@ -1808,7 +1829,7 @@ blocked_markers = ["reached the concurrent session limit"]
                 false,
                 PaneReadiness::NoPromptRule,
             ),
-            ("omp-no-detector", "omp", 0, false, PaneReadiness::Waiting),
+            ("omp-no-detector", "omp", 0, false, PaneReadiness::OmpUnreadable),
         ] {
             let mut instance = Instance::new(
                 &format!("mcp-one-capture-{case}"),

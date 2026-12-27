@@ -2115,6 +2115,21 @@ pub(crate) fn owns_status(
     if !eligible_at(instance, status) {
         return false;
     }
+    // A below-floor OMP plugin (below 0.9.1) has no declared pane rules, so its
+    // session with no report must not count as detected: shown_status falls back
+    // and bubbles do not read Idle.
+    if instance.tool == "omp" {
+        if let Some(declaration) = instance.launch_declaration.as_ref() {
+            if declaration.plugin == "agent-of-empires.omp" {
+                let registry = super::registry();
+                if let Some(plugin) = registry.get(&declaration.plugin) {
+                    if version_less_than(&plugin.manifest.version, "0.9.1") {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
     let registry = super::registry();
     let claim = provider(&registry, &instance.tool);
     if !takeover_allows_provider(instance, claim.as_ref().ok().copied().flatten()) {
