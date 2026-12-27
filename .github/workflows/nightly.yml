@@ -9,10 +9,10 @@ on:
     - cron: '41 2 * * *'
   workflow_dispatch:
 
-# A dispatch on a branch only runs the test jobs, so it must not hold up or
-# replace a run on main, which publishes.
+# Runs on main publish, one at a time. A dispatch on a branch only runs the test
+# jobs, so it must not hold up or replace one.
 concurrency:
-  group: nightly-${{ github.ref }}
+  group: ${{ github.ref == 'refs/heads/main' && 'nightly' || format('nightly-{0}', github.ref) }}
   cancel-in-progress: false
 
 permissions:
