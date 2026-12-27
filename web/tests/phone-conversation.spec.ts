@@ -75,6 +75,27 @@ test("a tap elsewhere closes Send options, and new text does not bring it back",
   await expect(menu).toBeHidden();
 });
 
+test("Escape in a dialog over Send options leaves the menu and the focus alone", async ({ page }) => {
+  await keepFocusOnTap(page);
+  await page.route("**/acp/scheduled-prompts", (r) => r.fulfill({ json: [] }));
+  await openConversation(page);
+  const message = page.locator("[data-session-composer] textarea");
+  await message.fill("Water the beds");
+  await page.getByRole("button", { name: "Send options" }).tap();
+  const menu = page.getByRole("group", { name: "Send later" });
+  await expect(menu).toBeVisible();
+
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(palette).toBeHidden();
+  await expect(message).toBeFocused();
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+});
+
 // The first width swaps the phone layout for the wide one, which builds the conversation anew; the second does not.
 for (const landscape of [
   { width: 844, height: 390 },

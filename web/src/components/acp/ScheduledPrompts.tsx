@@ -54,7 +54,11 @@ export function SendLaterMenu({
     trigger.current?.focus();
   }
   // Safari on iPhone does not focus a tapped button, so there may be no blur to close on.
-  useOutsideDismiss(open, [box], (event) => (event.type === "keydown" ? close() : dismiss()));
+  useOutsideDismiss(open, [box], (event) => {
+    if (event.type !== "keydown") dismiss();
+    // A dialog opened over the menu takes Escape for itself.
+    else if (!(event.target as Element).closest('[aria-modal="true"]')) close();
+  });
   // Or it would be back with the next text.
   if (open && disabled) dismiss();
 
