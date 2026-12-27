@@ -25,8 +25,8 @@ pub struct LogLevelArgs {
 pub async fn run(args: LogLevelArgs) -> Result<()> {
     let endpoint = match crate::acp::client::discovery::discover_local() {
         Err(crate::acp::client::DiscoveryError::NoLocalDaemon) => bail!(
-            "No aoe serve daemon is running.\n{}",
-            crate::daemon::serve_files::dashboard_start_advice()
+            "No aoe serve daemon is running; {}",
+            crate::daemon::serve_files::asked_start_advice()
         ),
         located => located?,
     };

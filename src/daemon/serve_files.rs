@@ -80,7 +80,7 @@ fn not_restarted_in(service: &Service, state: &ServiceState, waited: Duration) -
         "aoe is not running, and {} did not restart it within {} seconds. Start {}",
         service.manager.name(),
         waited.as_secs(),
-        how_to_start(state)
+        how_to_start(service, state)
     )
 }
 
@@ -105,16 +105,18 @@ fn service_advice(service: &Service, state: &ServiceState) -> String {
     format!(
         "{title} starts aoe, so do not start another one. It may be restarting: try again in a \
          few seconds. If aoe stays down, start {}",
-        how_to_start(state)
+        how_to_start(service, state)
     )
 }
 
-fn how_to_start(state: &ServiceState) -> String {
+fn how_to_start(service: &Service, state: &ServiceState) -> String {
     match state {
         ServiceState::Loaded(command) => format!("it with `{command}`."),
-        _ => "that service again. If you removed it, see \"Running under systemd or launchd\" \
-              in the web dashboard guide."
-            .into(),
+        _ => format!(
+            "the {} again. If you removed it, see \"Running under systemd or launchd\" in the web \
+             dashboard guide.",
+            service_title(service)
+        ),
     }
 }
 
@@ -203,13 +205,17 @@ mod tests {
                 "com.example.aoe is not loaded",
                 true,
             ),
-            (ServiceState::Unknown, "that service", false),
+            (
+                ServiceState::Unknown,
+                "start the launchd service com.example.aoe",
+                false,
+            ),
         ] {
             for advice in [
                 service_advice(&service, &state),
                 not_restarted_in(&service, &state, Duration::from_secs(30)),
             ] {
-                assert!(advice.contains(names), "{advice}");
+                assert!(advice.to_lowercase().contains(names), "{advice}");
                 assert_eq!(advice.contains("aoe serve"), serve, "{advice}");
             }
         }

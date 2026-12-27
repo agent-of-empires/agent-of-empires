@@ -2414,10 +2414,11 @@ async fn replay_managed_launch(
         }
     };
     let Some(pid) = tokio::task::spawn_blocking(daemon_pid).await? else {
-        bail!(
-            "No running aoe serve daemon to restart.\n{}",
-            crate::daemon::serve_files::dashboard_start_advice()
-        );
+        // The service's own start needs the lock.
+        drop(transaction);
+        let advice =
+            tokio::task::spawn_blocking(crate::daemon::serve_files::dashboard_start_advice).await?;
+        bail!("No running aoe serve daemon to restart.\n{advice}");
     };
     let transaction = migrate_managed_launch(transaction, false).await?;
 
