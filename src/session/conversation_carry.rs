@@ -605,13 +605,12 @@ impl ConversationCarry {
         };
         let fork_parent = instance.unwritten_fork_parent(); // drops a spent parent
         let unwritten_fork = fork_parent.is_some();
-        // Before the planned copy, which would leave a newer file in the recorded one's place.
         let incoming = destination.as_ref().and_then(|d| d.stores.first());
         let (owned, moved) = self.move_reserved(instance, incoming.unwrap_or(&self.target_root));
         let Some(destination) = destination.filter(|_| !self.reserved_only) else {
             return Ok(moved);
         };
-        // The recorded store's id never takes the configured store's copy.
+        // An id recorded outside the configured source never takes that store's copy.
         let mut planned = self.clone();
         planned
             .session_ids
@@ -662,7 +661,8 @@ impl ConversationCarry {
 
     /// Points a reserved id that its recorded store would keep at the incoming account's, after
     /// a best-effort copy from there. A pending fork's child stays, so its launch still checks
-    /// that store. Returns the id that store owns, and whether it moved.
+    /// that store. Returns the id if a store other than the configured source owns it, and
+    /// whether it moved.
     fn move_reserved(&self, instance: &mut Instance, target: &Path) -> (Option<String>, bool) {
         let decides = instance
             .agent_session_binding
@@ -677,8 +677,10 @@ impl ConversationCarry {
         let binding = instance.agent_session_binding.as_mut();
         match binding.and_then(|b| Some((&b.session_id, b.execution.as_mut()?))) {
             Some((sid, execution)) if decides => {
+                let owned =
+                    (real(&execution.stores[0]) != real(&self.source_root)).then(|| sid.clone());
                 if real(&execution.stores[0]) == real(target) {
-                    return (Some(sid.clone()), false);
+                    return (owned, false);
                 }
                 let mut recorded = self.clone();
                 recorded.target_root = target.to_path_buf();
@@ -688,7 +690,7 @@ impl ConversationCarry {
                 recorded.run();
                 execution.stores = vec![target.to_path_buf()];
                 execution.exported_default_store = None;
-                (Some(sid.clone()), true)
+                (owned, true)
             }
             _ => (None, false),
         }
