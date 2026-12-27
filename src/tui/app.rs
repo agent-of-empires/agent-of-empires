@@ -3980,27 +3980,32 @@ pub(in crate::tui) fn hand_over(
     pane: Option<&crate::session::LegacyToolObservation>,
     lease: &crate::tui::session_feed::NativeLease,
 ) -> Result<()> {
-    let mut target = tmux_name;
-    if let Some(pane) = pane {
-        let same = if tmux_name.starts_with(crate::tmux::PAGE_PREFIX) {
-            crate::tmux::utils::input_pane(tmux_name).map(|current| current == *pane)
-        } else {
-            Some(crate::tmux::utils::is_input_pane(tmux_name, pane)?)
+    // Whether tmux confirmed the pane. The permission comes last, as it can be revoked while tmux
+    // answers.
+    let check = || -> Result<bool> {
+        let same = match pane {
+            None => None,
+            Some(pane) if tmux_name.starts_with(crate::tmux::PAGE_PREFIX) => {
+                crate::tmux::utils::input_pane(tmux_name).map(|current| current == *pane)
+            }
+            Some(pane) => Some(crate::tmux::utils::is_input_pane(tmux_name, pane)?),
         };
         anyhow::ensure!(
             same != Some(false),
             "its program ended or was started again"
         );
-        if same.is_some() {
-            // No later session on this tmux server gets this ID.
-            target = &pane.identity.session_id;
-        }
-    }
-    // Last, as the permission can be revoked while tmux answers.
-    anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
+        anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
+        Ok(same.is_some())
+    };
+    let confirmed = check()?;
+    let target: &str = match pane {
+        // No later session on this tmux server gets this ID.
+        Some(pane) if confirmed => &pane.identity.session_id,
+        _ => tmux_name,
+    };
     let target = crate::tmux::Session::from_name(target);
     target.reset_size_to_latest_client();
-    target.attach()
+    target.attach_if(|| check().map(drop))
 }
 
 fn spawn_background_tool(

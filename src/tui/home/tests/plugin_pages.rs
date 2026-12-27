@@ -210,6 +210,63 @@ fn tab_hands_the_terminal_only_to_the_shell_that_was_opened() {
     assert_eq!(sizing, "manual", "the next shell's size was touched");
 }
 
+/// Puts a `tmux` first on `PATH` that handles the commands `arms` match, and runs the others.
+#[cfg(unix)]
+fn tmux_with(arms: &str) -> (tempfile::TempDir, crate::session::test_support::EnvGuard) {
+    let bin = tempfile::tempdir().unwrap();
+    let tmux = bin.path().join("tmux");
+    let script = format!(
+        "#!/bin/sh\nbin=${{0%/*}}\ncase \" $* \" in {arms} esac\nPATH=${{PATH#*:}}\nexec tmux \"$@\"\n"
+    );
+    std::fs::write(&tmux, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&tmux, mode).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let path = format!("{}:{path}", bin.path().display());
+    let guard = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
+    (bin, guard)
+}
+
+/// Each change happens while tmux handles the sizing, after the first check.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn tab_attaches_nothing_when_the_permission_or_the_program_goes_meanwhile() {
+    require_tmux!();
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    for (revoke, refusal) in [(true, "permission revoked"), (false, "started again")] {
+        let pane = TmuxTestSession::new(&format!("{}meanwhile", crate::tmux::PAGE_PREFIX));
+        let session = crate::tmux::Session::from_name(pane.name());
+        session.create("/tmp", Some("cat"), "default").unwrap();
+        let opened = crate::tmux::utils::input_pane(pane.name()).unwrap();
+        let (bin, _path) = tmux_with(
+            r#"*' window-size latest '*) echo > "$bin/sizing"; read -r _ < "$bin/changed";;
+            *' attach-session '*|*' switch-client '*) : > "$bin/attached"; exit 1;;"#,
+        );
+        let [sizing, changed] = ["sizing", "changed"].map(|name| bin.path().join(name));
+        for pipe in [&sizing, &changed] {
+            nix::unistd::mkfifo(pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        }
+        let lease = NativeLease::valid_for_test();
+        let (held, name) = (lease.clone(), pane.name().to_owned());
+        // Not joined, so that a handoff without the sizing fails instead of hanging.
+        std::thread::spawn(move || {
+            std::fs::read(sizing).unwrap();
+            if revoke {
+                held.cancel_continuation();
+            } else {
+                let respawn = ["respawn-pane", "-k", "-t", &name, "cat"];
+                let status = crate::tmux::tmux_command().args(respawn).status();
+                assert!(status.unwrap().success());
+            }
+            std::fs::write(changed, "\n").unwrap();
+        });
+        let error = crate::tui::app::hand_over(pane.name(), Some(&opened), &lease).unwrap_err();
+        assert!(!bin.path().join("attached").exists(), "{refusal}");
+        assert!(error.to_string().contains(refusal), "{error:#}");
+    }
+}
+
 /// Only the home terminal needs tmux to confirm its pane; another program refuses both.
 #[cfg(unix)]
 #[test]
@@ -236,19 +293,7 @@ fn tab_opens_a_plugin_page_when_tmux_cannot_tell_its_pane() {
     };
     assert_eq!(sizing_after(&page.0, &pane_running(1)), "manual");
 
-    let bin = tempfile::tempdir().unwrap();
-    let tmux = bin.path().join("tmux");
-    let script = r#"#!/bin/sh
-case " $* " in *' list-panes '*|*' attach-session '*|*' switch-client '*) exit 1;; esac
-PATH=${PATH#*:}
-exec tmux "$@"
-"#;
-    std::fs::write(&tmux, script).unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-    std::fs::set_permissions(&tmux, mode).unwrap();
-    let path = std::env::var("PATH").unwrap();
-    let path = format!("{}:{path}", bin.path().display());
-    let _path = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
+    let _tmux = tmux_with("*' list-panes '*|*' attach-session '*|*' switch-client '*) exit 1;;");
     assert_eq!(sizing_after(&page.0, &page.1), "latest");
     assert_eq!(sizing_after(&shell.0, &shell.1), "manual");
 }
