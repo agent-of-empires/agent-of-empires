@@ -10,12 +10,14 @@ const WEB_ONLY_TAG = "Web dashboard only";
 export const TERMINAL_APP_TITLE = "Terminal app";
 
 /** What the page says once for all its rows: whether it shows the Profile picker, so a row a Profile can't change
- *  says so, and whether every row it shows is for the dashboard. `onSaveFailed` shows the page's save error for a row
- *  that failed before it had anything to save. */
-export const SettingsPageContext = createContext<{ profilePage: boolean; allWeb: boolean; onSaveFailed?: () => void }>({
-  profilePage: false,
-  allWeb: false,
-});
+ *  says so, and whether every row it shows is for the dashboard. `trackSave` runs the save of a row that writes by
+ *  itself, so the page shows its progress, its result and its error. */
+export const SettingsPageContext = createContext<{
+  profilePage: boolean;
+  allWeb: boolean;
+  readOnly?: boolean;
+  trackSave: (save: () => Promise<string | null>) => Promise<unknown>;
+}>({ profilePage: false, allWeb: false, trackSave: (save) => save() });
 
 const PLATFORM_NAMES: Record<Platform, string> = { macos: "macOS", linux: "Linux" };
 

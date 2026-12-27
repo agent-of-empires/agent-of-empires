@@ -32,7 +32,7 @@ import {
 } from "../lib/api";
 import { claimThemeWrite, confirmThemeWrite, isLatestThemeWrite } from "../lib/themeWrites";
 import { dispatchThemePickerChanged } from "../hooks/useResolvedTheme";
-import { loadSettings, saveField, showSaveFailed, useProfileSettings } from "../lib/settingsStore";
+import { loadSettings, saveField, trackSave, useProfileSettings } from "../lib/settingsStore";
 import type { ProfileInfo, SettingsFieldDescriptor } from "../lib/types";
 import { SchemaSection } from "./settings/SchemaSection";
 import { SettingsFolds, SettingsFoldsOutlet } from "./settings/SettingsFolds";
@@ -1253,7 +1253,12 @@ export function SettingsView({
               className="space-y-5 disabled:opacity-50 border-0 m-0 p-0 min-w-0"
             >
               <SettingsPageContext.Provider
-                value={{ profilePage: showProfilePicker, allWeb, onSaveFailed: () => showSaveFailed(selectedProfile) }}
+                value={{
+                  profilePage: showProfilePicker,
+                  allWeb,
+                  readOnly,
+                  trackSave: (save) => trackSave(selectedProfile, save),
+                }}
               >
                 <SettingsFolds>{renderTabContent()}</SettingsFolds>
               </SettingsPageContext.Provider>

@@ -762,9 +762,9 @@ export function fetchSystemHealth(): Promise<SystemHealth | null> {
 
 /** Settings as they apply: the served profile's overrides over the
  *  machine-wide values, or `profile`'s when named. */
-export function fetchSettings(profile?: string): Promise<SettingsResponse | null> {
+export function fetchSettings(profile?: string, signal?: AbortSignal): Promise<SettingsResponse | null> {
   const params = profile ? `?profile=${encodeURIComponent(profile)}` : "";
-  return fetchJson<SettingsResponse>(`/api/settings${params}`);
+  return fetchJson<SettingsResponse>(`/api/settings${params}`, signal && { signal });
 }
 
 /** The machine-wide layer alone, for editors that show or set the value a
@@ -1647,9 +1647,13 @@ export async function invokePluginCommand(fqid: string, sessionId: string): Prom
 /** Save settings; the server puts each field in the layer `fetchSettings`
  *  reads it from: `profile` (default: the served one) where it may override,
  *  machine-wide otherwise. */
-export function updateSettings(updates: Record<string, unknown>, profile?: string): Promise<SaveOutcome> {
+export function updateSettings(
+  updates: Record<string, unknown>,
+  profile?: string,
+  signal?: AbortSignal,
+): Promise<SaveOutcome> {
   const params = profile ? `?profile=${encodeURIComponent(profile)}` : "";
-  return announceOutcome(sendSave(`/api/settings${params}`, jsonInit("PATCH", updates)));
+  return announceOutcome(sendSave(`/api/settings${params}`, { ...jsonInit("PATCH", updates), signal }));
 }
 
 /** An Agent's default model for new Structured view Sessions in a profile, as the Daemon resolves it. */

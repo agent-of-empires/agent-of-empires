@@ -334,9 +334,21 @@ export async function saveField(
   return outcome !== "rejected";
 }
 
-/** Shows the error of a rejected save, for a change that failed before it reached `saveField`. */
-export function showSaveFailed(profile: string): void {
-  publish(entry(profile), { error: REJECTED_ERROR });
+/** Runs a save that writes by itself and resolves to its error, or null: "Saving…" while it is out, then what the
+ *  Daemon has now and the error. */
+export async function trackSave(profile: string, save: () => Promise<string | null>): Promise<void> {
+  const e = entry(profile);
+  e.gen++;
+  e.pending++;
+  publish(e, { error: e.unconfirmed.size > 0 ? e.view.error : null });
+  const error = await save().catch(() => UNCERTAIN_ERROR);
+  e.gen++;
+  e.pending--;
+  publish(e, {});
+  const loaded = loadSettings(profile);
+  if (e.pending === 0) for (const resolve of e.afterDrain.splice(0)) resolve();
+  await loaded;
+  if (error) publish(e, { error });
 }
 
 export function resetSettingsStore(): void {

@@ -1,4 +1,5 @@
-import { fetchSettings, updateSettings, type SettingsResponse } from "./api";
+import { WRITE_RECEIPT_DEADLINE_MS, fetchSettings, updateSettings, type SettingsResponse } from "./api";
+import { UNCERTAIN_ERROR } from "./settingsStore";
 
 /** Another Daemon's own dashboard. */
 export interface SavedServer {
@@ -30,34 +31,48 @@ export const parseServers = (settings: SettingsResponse | null | undefined): Ser
   others: readServers(settings?.web?.servers),
 });
 
-/** True once saved, the reason when the list refuses the change, false when the save failed. */
+/** True once saved, the reason when the list refuses the change or the save can't be confirmed, false when it failed. */
 export type ServerSave = true | false | string;
 
-const patchServers = async (servers: string[]) => (await updateSettings({ web: { servers } })) === "committed";
+const MAX_SENDS = 2;
+
+/** Applies `edit` to the list as the Daemon has it now, which another window may have changed. After an unconfirmed
+ *  save it reads the list again, and sends the edit once more if it is not there. */
+async function saveEdit(edit: (now: SavedServer[]) => SavedServer[] | string): Promise<ServerSave> {
+  const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
+  for (let sends = 0; ; sends++) {
+    const settings = await fetchSettings(undefined, signal);
+    if (!settings) return sends > 0 ? UNCERTAIN_ERROR : false;
+    const now = parseServers(settings).others;
+    const next = edit(now);
+    if (typeof next === "string") return next;
+    if (next.length === now.length) return true;
+    if (sends === MAX_SENDS) return UNCERTAIN_ERROR;
+    const servers = next.map((s) => `${s.name}=${s.address}`);
+    const outcome = await updateSettings({ web: { servers } }, undefined, signal);
+    if (outcome !== "uncertain") return outcome === "committed";
+  }
+}
 
 let lastEdit: Promise<unknown> = Promise.resolve();
 
-/** Saves `edit` of the list as the Daemon has it now, which another window may have changed. Edits run one at a time,
- *  so a quick second one starts from the first. */
-function editServers(
-  edit: (now: SavedServer[]) => SavedServer[] | string,
-  save: (servers: string[]) => Promise<boolean>,
-): Promise<ServerSave> {
-  const run = lastEdit.then(async () => {
-    const settings = await fetchSettings();
-    if (!settings) return false;
-    const next = edit(parseServers(settings).others);
-    return typeof next === "string" ? next : save(next.map((s) => `${s.name}=${s.address}`));
-  });
+/** Edits run one at a time, so a quick second one starts from the first. */
+function editServers(edit: (now: SavedServer[]) => SavedServer[] | string): Promise<ServerSave> {
+  const run = lastEdit.then(() => saveEdit(edit));
   lastEdit = run.catch(() => undefined);
   return run;
 }
 
-export const addServer = (server: SavedServer, save = patchServers) =>
-  editServers((now) => addressProblem(server.address, now, window.location.origin) ?? [...now, server], save);
+const sameServer = (a: SavedServer) => (b: SavedServer) => a.name === b.name && a.address === b.address;
 
-export const removeServer = ({ name, address }: SavedServer, save = patchServers) =>
-  editServers((now) => now.filter((s) => s.name !== name || s.address !== address), save);
+export const addServer = (server: SavedServer) =>
+  editServers((now) =>
+    now.some(sameServer(server))
+      ? now
+      : (addressProblem(server.address, now, window.location.origin) ?? [...now, server]),
+  );
+
+export const removeServer = (server: SavedServer) => editServers((now) => now.filter((s) => !sameServer(server)(s)));
 
 function originOf(address: string): string | null {
   try {
