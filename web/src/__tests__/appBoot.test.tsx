@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import App from "../App";
 import { ToastProvider } from "../components/Toasts";
@@ -13,6 +13,7 @@ import { TOKEN_EXPIRED_EVENT, installFetchErrorToasts } from "../lib/fetchInterc
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   resetSettingsSchemaCache();
 });
 
@@ -167,4 +168,37 @@ it("a new token opens the dashboard without the errors from before it", async ()
   fireEvent.submit(screen.getByRole("textbox"));
   await screen.findAllByRole("button", { name: /^New session/i });
   expect(screen.queryByTestId(/^error-(line|count)$/)).toBeNull();
+});
+
+it("a late Allow in a tab that went back leaves the login that another tab started with", async () => {
+  vi.useFakeTimers();
+  const tick = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
+  const sent: unknown[] = [];
+  let signedIn = false;
+  let answer!: (res: Response) => void;
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input).split("?")[0]!;
+    if (path === "/api/login/status") return Promise.resolve(ok({ required: true, authenticated: signedIn }));
+    if (path === "/api/login/device/claim") return Promise.resolve(ok({ number: 47 }));
+    if (!/device\/collect|logout/.test(path)) return Promise.resolve(bootResponse(path));
+    sent.push([path, JSON.parse(String(init?.body ?? "{}")).finish]);
+    return new Promise<Response>((resolve) => (answer = resolve));
+  });
+  const first = within(renderApp().container);
+  await tick();
+  fireEvent.click(first.getByRole("button", { name: /code/i }));
+  fireEvent.change(first.getByRole("textbox"), { target: { value: "BCDF-GHJK" } });
+  fireEvent.click(first.getByRole("button", { name: "Continue" }));
+  await tick();
+  await tick(1500);
+  fireEvent.click(first.getByRole("button", { name: "Back" }));
+
+  signedIn = true;
+  const second = within(renderApp().container);
+  await tick();
+  expect(second.getAllByRole("button", { name: /^New session/i })).not.toHaveLength(0);
+  answer(ok({}));
+  await tick(5000);
+  first.getByRole("textbox");
+  expect(sent).toEqual([["/api/login/device/collect", false]]);
 });

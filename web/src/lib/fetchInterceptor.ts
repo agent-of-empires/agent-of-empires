@@ -16,6 +16,9 @@ export const LOGIN_REQUIRED_EVENT = "aoe:login-required";
 /** A sensitive route needs a fresh passphrase (`403 elevation_required`). */
 export const ELEVATION_REQUIRED_EVENT = "aoe:elevation-required";
 
+/** The passphrase was just confirmed, so what asked for it can go on. */
+export const ELEVATION_CONFIRMED_EVENT = "aoe:elevation-confirmed";
+
 /** Classify a 401 body without consuming it. Null for another status, or a body that was cut off. */
 export async function classifyAuthError(res: Response): Promise<"login_required" | "unauthorized" | null> {
   if (res.status !== 401) return null;

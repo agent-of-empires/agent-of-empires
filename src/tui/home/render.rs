@@ -13,9 +13,9 @@ use super::hover_preview::HoverBody;
 use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
-    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_IDLE, ICON_PINNED,
-    ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION,
-    ICON_UNKNOWN, ICON_UNREAD,
+    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_HOME_TERMINAL,
+    ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
+    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
 };
 use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
@@ -2209,7 +2209,11 @@ impl HomeView {
                     .bold(),
             ),
             Item::PluginPage { page, .. } => (
-                ICON_PLUGIN_PAGE,
+                if page.is_home_terminal() {
+                    ICON_HOME_TERMINAL
+                } else {
+                    ICON_PLUGIN_PAGE
+                },
                 Cow::Borrowed(page.title.as_str()),
                 Style::default().fg(if page.state == TerminalPageState::NeedsApproval {
                     theme.dimmed
@@ -2253,19 +2257,7 @@ impl HomeView {
                                     Status::Creating => spinner_starting(&inst.created_at),
                                 }
                             };
-                            // Unread paints only on resting rows (Idle/Unknown); a
-                            // live status keeps its own color and spinner. Sunk rows
-                            // (archived/snoozed) never paint it, since the user
-                            // dismissed them; the flag stays on disk and comes back on
-                            // restore. Snooze is checked in every sort mode here, not
-                            // just Attention, so a snoozed unread row still drops the
-                            // dot (#2571).
-                            let unread_resting = crate::session::unread_enabled()
-                                && inst.is_unread()
-                                && !inst.is_archived()
-                                && !inst.is_ignored()
-                                && !inst.is_snoozed()
-                                && matches!(inst.status, Status::Idle | Status::Unknown);
+                            let unread_resting = inst.shows_unread();
                             let color = if is_shown_dormant && !unread_resting {
                                 theme.dormant()
                             } else {
@@ -2638,7 +2630,10 @@ impl HomeView {
             return Some(state.tmux_name.clone());
         }
         if let Some(page) = self.plugin_page_at_cursor() {
-            return page.tmux_session.clone();
+            // On another tmux server than the Daemon's, the name can be another shell's.
+            let same_tmux =
+                !page.is_home_terminal() || self.session_feed.native_interaction_available();
+            return page.tmux_session.clone().filter(|_| same_tmux);
         }
         self.pane_tmux_name(self.selected_session.as_deref()?)
     }
@@ -3396,15 +3391,16 @@ impl HomeView {
     }
 
     /// The tmux session a passive-resize key stands for: a session's ID, or the tmux name of a
-    /// plugin page's view, which belongs to no session.
+    /// plugin page's view or of the home terminal, which belong to no session.
     fn passive_tmux_name(&self, key: &str) -> Option<String> {
         match self.get_instance(key) {
             Some(inst) => Some(crate::tmux::Session::resolve_name_for_display(
                 key,
                 &inst.title,
             )),
-            None => key
-                .starts_with(crate::tmux::PAGE_PREFIX)
+            None => [crate::tmux::PAGE_PREFIX, crate::tmux::HOME_TERMINAL_PREFIX]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
                 .then(|| key.to_owned()),
         }
     }

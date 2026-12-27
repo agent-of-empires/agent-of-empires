@@ -17,8 +17,8 @@ export const CONNECTED_DEVICES_ROW: SettingsSearchRow = {
   id: "connected-devices",
   tab: "devices",
   label: "Connected devices",
-  summary: "Browsers and phones signed in to the Web dashboard; sign one out.",
-  keywords: ["phone", "sign out", "log out", "browser"],
+  summary: "Browsers and phones signed in to the Web dashboard; add one, or sign one out.",
+  keywords: ["phone", "add a device", "pair", "qr code", "sign in", "sign out", "log out", "browser"],
 };
 
 export const PASSKEYS_ROW: SettingsSearchRow = {

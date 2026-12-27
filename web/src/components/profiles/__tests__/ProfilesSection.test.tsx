@@ -148,6 +148,18 @@ async function mountAndSelectWork(readOnly?: boolean, onRenamed?: () => void) {
 // The shown Profile's field; one kept for a Profile no longer shown is hidden.
 const description = (api: Api) => api.getByRole("textbox", { name: "Description" }) as HTMLInputElement;
 
+/** Resolves once `field`, locked now, takes edits again. */
+function unlocked(field: HTMLInputElement) {
+  expect(field.disabled).toBe(true);
+  return new Promise<void>((resolve) => {
+    new MutationObserver((_, observer) => {
+      if (field.disabled) return;
+      observer.disconnect();
+      resolve();
+    }).observe(field, { attributeFilter: ["disabled"] });
+  });
+}
+
 function renameTo(api: Api, name: string) {
   fireEvent.click(api.getByRole("button", { name: "Rename work" }));
   const input = api.getByLabelText("Profile name");
@@ -530,7 +542,11 @@ describe("ProfilesSection", () => {
 
   it("brings back a description refused as the page unmounted: the banner, a resend before Edit configuration, and Try again", async () => {
     let refuse = true;
-    patchWith(() => Promise.resolve(refuse ? jsonResponse({ error: "invalid" }, 400) : jsonResponse({ ok: true })));
+    const resent = Promise.withResolvers<void>();
+    patchWith(() => {
+      if (sentDescriptions().length === 2) resent.resolve();
+      return Promise.resolve(refuse ? jsonResponse({ error: "invalid" }, 400) : jsonResponse({ ok: true }));
+    });
     const first = await mountAndSelectWork();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
@@ -541,12 +557,14 @@ describe("ProfilesSection", () => {
     } finally {
       vi.useRealTimers();
     }
-    await waitFor(() => expect(refusedDraft("work")).not.toBeNull());
+    expect(await newestSave("work")).toBe("rejected");
     expect(sentDescriptions(), "the unmount sends the waiting text").toEqual(["client repos"]);
     const api = mount();
     await waitFor(() => api.getByText("The description for work didn't save. Open work to try again."));
     fireEvent.click(api.getByRole("button", { name: `${settingsPage("theme").label} \u2192` }));
-    await waitFor(() => expect(sentDescriptions(), "work's text is sent again first").toHaveLength(2));
+    // The field is locked until the check ends, so without a resend this fails by name instead of timing out.
+    await Promise.race([resent.promise, unlocked(description(api))]);
+    expect(sentDescriptions(), "work's text is sent again first").toHaveLength(2);
     await waitFor(() => expect(description(api).disabled, "the check has settled").toBe(false));
     expect(api.getByTestId("loc").textContent).toBe("/settings/profiles");
     await selectWork(api);
@@ -554,6 +572,7 @@ describe("ProfilesSection", () => {
     expect(api.getByText("Couldn't save")).toBeTruthy();
     refuse = false;
     fireEvent.click(api.getByRole("button", { name: "Try again" }));
+    expect(await newestSave("work")).toBe("committed");
     await waitFor(() => api.getByText("Saved"));
     expect(sentDescriptions()).toEqual(["client repos", "client repos", "client repos"]);
   });
