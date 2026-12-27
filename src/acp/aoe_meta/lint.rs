@@ -51,6 +51,8 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
     let mut started: HashSet<String> = HashSet::new();
     // Subagent sessions the runtime admits next to the current one.
     let mut children: HashSet<String> = HashSet::new();
+    // Every `(parent, child)` announcement: a result can admit earlier ones.
+    let mut announced: Vec<(String, String)> = Vec::new();
     let mut order: ArrivalOrder<Seen> = ArrivalOrder::default();
     let mut session: Option<String> = None;
     // Session carried by updates before the first result.
@@ -83,8 +85,15 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 leases.clear();
                 runs.clear();
                 started.clear();
-                children.clear();
                 order.session_reset();
+            }
+            if session.as_deref() != Some(id) {
+                children.clear();
+                for (parent, child) in &announced {
+                    if parent == id || children.contains(parent) {
+                        children.insert(child.clone());
+                    }
+                }
             }
             session = Some(id.to_string());
         }
@@ -141,16 +150,18 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             .to_string();
         // The runtime drops an update for another session before it reads the
         // envelope, but the frame still holds its adapter position.
-        let foreign = frame
-            .pointer("/params/sessionId")
-            .and_then(|v| v.as_str())
-            .is_some_and(|id| {
-                session.as_deref().is_some_and(|current| current != id) && !children.contains(id)
-            });
+        let frame_session = frame.pointer("/params/sessionId").and_then(|v| v.as_str());
+        let foreign = frame_session.is_some_and(|id| {
+            session.as_deref().is_some_and(|current| current != id) && !children.contains(id)
+        });
         // An admitted session's announcement admits the child frames after it.
-        if !foreign && update_kind == "subagent_update" {
-            if let Some(child) = update.get("sessionId").and_then(|id| id.as_str()) {
-                children.insert(child.to_string());
+        if update_kind == "subagent_update" {
+            let child = update.get("sessionId").and_then(|id| id.as_str());
+            if let (Some(parent), Some(child)) = (frame_session, child) {
+                announced.push((parent.to_string(), child.to_string()));
+                if !foreign {
+                    children.insert(child.to_string());
+                }
             }
         }
         if foreign && super::is_anchored(update) {
@@ -429,13 +440,21 @@ mod tests {
             update("t", "a", None),
             // A new session drops the old one's children.
             update("child", "a", None),
+            // Announced before its own session's result, as the runtime buffers it.
+            announce("u", "early"),
+            new_session("u"),
+            update("early", "z", None),
+            update("early", "z", None),
         ]
         .join("\n");
         let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
             .into_iter()
             .map(|f| (f.line, f.code))
             .collect();
-        assert_eq!(found, [3, 11, 12].map(|line| (line, "tool_call_replayed")));
+        assert_eq!(
+            found,
+            [3, 11, 12, 21].map(|line| (line, "tool_call_replayed"))
+        );
     }
 
     #[test]
