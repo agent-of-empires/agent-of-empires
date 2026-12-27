@@ -49,6 +49,8 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
     // Open background tasks and workflow runs, by primitive and id.
     let mut runs: HashSet<(&'static str, String)> = HashSet::new();
     let mut started: HashSet<String> = HashSet::new();
+    // Subagent sessions the runtime admits next to the current one.
+    let mut children: HashSet<String> = HashSet::new();
     let mut order: ArrivalOrder<Seen> = ArrivalOrder::default();
     let mut session: Option<String> = None;
     // Session carried by updates before the first result.
@@ -81,6 +83,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 leases.clear();
                 runs.clear();
                 started.clear();
+                children.clear();
                 order.session_reset();
             }
             session = Some(id.to_string());
@@ -141,7 +144,15 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
         let foreign = frame
             .pointer("/params/sessionId")
             .and_then(|v| v.as_str())
-            .is_some_and(|id| session.as_deref().is_some_and(|current| current != id));
+            .is_some_and(|id| {
+                session.as_deref().is_some_and(|current| current != id) && !children.contains(id)
+            });
+        // An admitted session's announcement admits the child frames after it.
+        if !foreign && update_kind == "subagent_update" {
+            if let Some(child) = update.get("sessionId").and_then(|id| id.as_str()) {
+                children.insert(child.to_string());
+            }
+        }
         if foreign && super::is_anchored(update) {
             continue;
         }
@@ -386,6 +397,11 @@ mod tests {
             }
             frame.to_string()
         };
+        let announce = |parent: &str, child: &str| {
+            json!({"method": "session/update", "params": {"sessionId": parent,
+                "update": {"sessionUpdate": "subagent_update", "sessionId": child}}})
+            .to_string()
+        };
         let new_session = |id: &str| json!({"result": {"sessionId": id}}).to_string();
         let keyed = Some(json!({"v": 4, "key": "k1"}));
         let stream = [
@@ -401,15 +417,25 @@ mod tests {
                 Some(json!({"v": 4, "key": "k2", "ephemeral": true})),
             ),
             update("other", "b", None),
+            announce("s", "child"),
+            announce("child", "grandchild"),
+            update("child", "c", None),
+            update("child", "c", None),
+            update("grandchild", "c", None),
+            // Announced by no admitted session, so still foreign.
+            announce("other", "stray"),
+            update("stray", "a", None),
             new_session("t"),
             update("t", "a", None),
+            // A new session drops the old one's children.
+            update("child", "a", None),
         ]
         .join("\n");
         let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
             .into_iter()
             .map(|f| (f.line, f.code))
             .collect();
-        assert_eq!(found, [(3, "tool_call_replayed")]);
+        assert_eq!(found, [3, 11, 12].map(|line| (line, "tool_call_replayed")));
     }
 
     #[test]
