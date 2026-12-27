@@ -48,12 +48,13 @@ export async function waitForAcpReady(
   sessionId: string,
   timeoutMs = 30_000,
   home?: string,
+  afterSeq = 0,
 ): Promise<void> {
   let lastReducedState: unknown = null;
   try {
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     const url = new URL(
-      `/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=0&protocol=${RUNTIME_PROTOCOL_VERSION}`,
+      `/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${afterSeq}&protocol=${RUNTIME_PROTOCOL_VERSION}`,
       baseUrl,
     );
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -85,7 +86,7 @@ export async function waitForAcpReady(
         };
         if (frame.session_id !== sessionId) return;
         const startupError = findStartupError([frame]);
-        if (startupError) {
+        if (startupError && typeof frame.seq === "number" && frame.seq > afterSeq) {
           finish(new Error(`ACP startup failed: ${startupError}`));
           return;
         }
@@ -93,7 +94,7 @@ export async function waitForAcpReady(
           frame.kind !== "reduced_state" ||
           typeof frame.seq !== "number" ||
           !Number.isSafeInteger(frame.seq) ||
-          frame.seq < 0 ||
+          frame.seq < afterSeq ||
           frame.seq < lastSeq
         ) {
           return;

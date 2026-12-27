@@ -251,18 +251,18 @@ async fn persist_failure_response(
         session = %id,
         "failed to persist {what}: {err:#}"
     );
-    let shutdown_ok = match state.acp_supervisor.capture_retirement(id) {
-        Ok(target) if target.lease.as_ref() == Some(expected) => {
-            crate::server::acp_events::retire_native_worker(
-                state,
-                id,
-                target,
-                std::time::Duration::from_secs(5),
-            )
-            .await
-            .is_ok()
-        }
-        _ => false,
+    let shutdown_ok = if let Some(target) = state.acp_supervisor.capture_owned_retirement(expected)
+    {
+        crate::server::acp_events::retire_native_worker(
+            state,
+            id,
+            target,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .is_ok()
+    } else {
+        false
     };
     let worker_state = state.acp_supervisor.worker_state(id).await;
     let stopped = shutdown_ok && worker_state == crate::daemon::AcpWorkerState::Absent;
@@ -2386,18 +2386,23 @@ mod tests {
     /// Shared by the agent switch and the selector picks: names the operation,
     /// stops the worker, and answers 500.
     #[tokio::test]
+    #[serial_test::serial]
     async fn persist_failure_names_the_operation_and_stops_the_worker() {
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = crate::server::test_support::build_test_app_state(vec![]);
         state.acp_supervisor.test_insert_worker("sess").await;
-
-        let resp = persist_failure_response(
-            &state,
-            "sess",
-            &state.acp_supervisor.current_lease("sess").unwrap(),
-            "agent switch",
-            &anyhow::anyhow!("disk full"),
-        )
-        .await;
+        let lease = state.acp_supervisor.current_lease("sess").unwrap();
+        let cause = anyhow::anyhow!("disk full");
+        let registry = crate::process::worker_registry::try_registry_lock("sess")
+            .unwrap()
+            .unwrap();
+        let resp = persist_failure_response(&state, "sess", &lease, "agent switch", &cause);
+        tokio::pin!(resp);
+        assert!(futures_util::poll!(resp.as_mut()).is_pending());
+        drop(registry);
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), resp)
+            .await
+            .expect("persistence failure retires the captured worker after registry contention");
 
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)

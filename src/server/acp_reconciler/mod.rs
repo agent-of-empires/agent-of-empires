@@ -184,6 +184,7 @@ enum ResumeOutcome {
     RegistryBusy,
     /// A purge fenced admission; re-arm without charging the crash-loop budget.
     AdmissionDeferred,
+    NeedsConversationChoice,
     /// Spawn finished with or without error; `attempted` stays set so a
     /// permanently failing spawn does not loop.
     SpawnFinished,
@@ -864,6 +865,7 @@ pub async fn reconcile_acp_workers(
                 &outcome,
                 ResumeOutcome::RegistryBusy
                     | ResumeOutcome::AdmissionDeferred
+                    | ResumeOutcome::NeedsConversationChoice
                     | ResumeOutcome::CapacityDeferred { .. }
                     | ResumeOutcome::Unavailable { .. }
             )
@@ -871,7 +873,7 @@ pub async fn reconcile_acp_workers(
             refund_respawn_attempt(respawn_history, &id);
         }
         match outcome {
-            ResumeOutcome::RegistryBusy => {
+            ResumeOutcome::RegistryBusy | ResumeOutcome::NeedsConversationChoice => {
                 attempted.remove(&id);
             }
             ResumeOutcome::Retry => {

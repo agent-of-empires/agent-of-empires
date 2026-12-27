@@ -855,17 +855,24 @@ pub struct RetirementTarget {
     pub(crate) exact_settlement: Option<ExactRetirementSettlement>,
 }
 impl RetirementTarget {
-    #[cfg(any(test, debug_assertions))]
-    pub fn from_lease_for_test(lease: Lease) -> Self {
+    fn from_owned_lease(lease: Lease) -> Self {
         let (identity, prime) = lease.constructed_ownership();
         Self {
             scopes: lease.scopes(),
             lease: Some(lease),
             identity,
             prime,
-            journalled: true,
+            journalled: false,
             term_grace: None,
             exact_settlement: None,
+        }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn from_lease_for_test(lease: Lease) -> Self {
+        Self {
+            journalled: true,
+            ..Self::from_owned_lease(lease)
         }
     }
 
@@ -1124,6 +1131,22 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
     ) -> Result<RetirementTarget, SupervisorError> {
         self.capture_retirement_inner(session_id, None)
+    }
+
+    /// The exact owned lease can be captured while the Stop's registry check is still busy.
+    pub fn capture_owned_retirement(&self, expected: &Lease) -> Option<RetirementTarget> {
+        let session_id = expected.session_id();
+        let lifecycle = lock_recover(&self.lifecycle);
+        if lifecycle.current_lease(session_id).as_ref() != Some(expected) {
+            return None;
+        }
+        let mut target = RetirementTarget::from_owned_lease(expected.clone());
+        target.identity = target.identity.or_else(|| {
+            lifecycle
+                .running(session_id)
+                .and_then(|(_, identity)| identity)
+        });
+        Some(target)
     }
 
     pub fn capture_worker_retirement(

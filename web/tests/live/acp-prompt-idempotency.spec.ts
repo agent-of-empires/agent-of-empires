@@ -131,9 +131,14 @@ test("restoring a missing project lets Start retry the same conversation choice"
     renameSync(parked, project);
   }
 
+  await waitForReplayContains(serve.baseUrl, sessionId, "project path no longer exists");
+  const failedFrontier = (await replayFrames(serve.baseUrl, sessionId)).reduce<number>((cursor, frame) => {
+    const seq = (frame as { seq?: number } | null)?.seq;
+    return typeof seq === "number" ? Math.max(cursor, seq) : cursor;
+  }, 0);
   const retried = await postAcp(serve.baseUrl, sessionId, "/spawn", {});
   expect(retried.status, await retried.text()).toBe(200);
-  await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
+  await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home, failedFrontier);
   const api = driver(serve, sessionId);
   expect((await api.prompt({ prompt_id: "after-restore", text: "start after restoring the project" })).status).toBe(
     202,

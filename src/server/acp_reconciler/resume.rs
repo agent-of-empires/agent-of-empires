@@ -36,13 +36,32 @@ pub(super) struct ResumeTarget {
     /// Actual work or a recent background finish awaiting the agent's answer.
     pub(super) holds_live_work: bool,
     pub(super) scheduled_wake: bool,
+    selection: ResumeSelection,
     yolo_mode: bool,
     /// The resolved launch command, honored like tmux does (#1766).
     command: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeSelection {
+    Resolved,
+    ExplicitRetry,
+    AwaitingChoice,
+}
+
 impl ResumeTarget {
     pub(super) fn from_instance(inst: &Instance) -> Self {
+        let selection = match inst.require_resolved_acp_selection() {
+            Err(crate::acp::establishment::EstablishmentRefusal::Unresolved)
+                if inst.prepared_acp_retry().is_some() =>
+            {
+                ResumeSelection::ExplicitRetry
+            }
+            Err(crate::acp::establishment::EstablishmentRefusal::Unresolved) => {
+                ResumeSelection::AwaitingChoice
+            }
+            _ => ResumeSelection::Resolved,
+        };
         Self {
             id: inst.id.clone(),
             lifecycle_generation: inst.lifecycle_generation,
@@ -57,6 +76,7 @@ impl ResumeTarget {
             historical_control_known: true,
             holds_live_work: false,
             scheduled_wake: false,
+            selection,
             yolo_mode: inst.yolo_mode,
             command: inst.command.clone(),
         }
@@ -335,6 +355,9 @@ async fn legacy_idle_frontier(
 }
 
 pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -> ResumeOutcome {
+    if target.selection == ResumeSelection::ExplicitRetry {
+        return ResumeOutcome::NeedsConversationChoice;
+    }
     let id = target.id.clone();
     let in_flight_turn = target.in_flight_turn;
     if target.native_scope.is_none() && target.freeze_native_scope(None).await.is_err() {
@@ -412,6 +435,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
     }
     let kind = match decision {
         AdoptDecision::Attach | AdoptDecision::AdoptStaleForDrain => ResumeKind::Attach,
+        _ if target.selection != ResumeSelection::Resolved => {
+            return ResumeOutcome::NeedsConversationChoice;
+        }
         _ => target.spawn_kind(),
     };
     let predecessor = record
@@ -524,6 +550,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                                 ),
                                 Some(&originating_lease),
                             );
+                        }
+                        if target.selection != ResumeSelection::Resolved {
+                            return ResumeOutcome::NeedsConversationChoice;
                         }
                         tracing::warn!(target: "acp.supervisor", session = %id,
                             "dead runner attachment failed; following existing retirement policy: {e}");
