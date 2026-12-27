@@ -670,13 +670,14 @@ pub async fn lock_for_startup(
     args.resolve_launch(Some(requested))?;
     match tokio::task::spawn_blocking(daemon_status).await? {
         DaemonStatus::Verified(pid) if pid != std::process::id() => {
+            // This start can fail below. Once the other Daemon stops, auto-start must still leave
+            // the next one to the manager.
+            if own_service_manager(args).is_some() {
+                record_service_manager(args);
+            }
             transaction = migrate_managed_launch(transaction, false).await?;
             let launch = tokio::task::spawn_blocking(move || managed_launch(pid)).await??;
             if !launch.core_only || args.core_only || args.daemon_child {
-                // Once the other Daemon stops, auto-start must leave the next start to the manager.
-                if own_service_manager(args).is_some() {
-                    record_service_manager(args);
-                }
                 return Err(daemon_running_error(pid));
             }
             validate_launch_args(profile, args).await?;
