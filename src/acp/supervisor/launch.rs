@@ -2240,7 +2240,7 @@ pub(crate) fn host_claude_config_dir(
         &cfg.environment,
     )
     .ok()?;
-    Some(crate::session::capture::canonicalize_allowing_missing_leaf(&dir).unwrap_or(dir))
+    Some(crate::session::capture::store::identity(&dir))
 }
 
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the

@@ -16,7 +16,7 @@ pub fn declared_store(agent: &str) -> Option<&'static AgentStoreDeclaration> {
 
 /// The identity a store path is compared by: symlinks resolved, a missing
 /// leaf compared lexically.
-fn identity(path: &Path) -> PathBuf {
+pub(crate) fn identity(path: &Path) -> PathBuf {
     super::canonicalize_allowing_missing_leaf(path).unwrap_or_else(|| path.to_path_buf())
 }
 
