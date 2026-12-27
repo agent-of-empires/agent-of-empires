@@ -1370,6 +1370,92 @@ fn native_drop_defers_dialogs_and_preserves_refusal_diagnostics() {
     );
 }
 
+#[test]
+#[serial]
+fn deferred_refusal_reason_survives_when_its_draft_row_is_gone_or_trashed() {
+    use crate::tui::home::send::NATIVE_UNAVAILABLE;
+    use crate::tui::session_feed::SessionFeedResult;
+    for gone in [true, false] {
+        let (mut env, native, ids) = a_pending_send(1, "hello");
+        let id = &ids[0];
+        drop(native);
+        env.view.apply_session_feed_before_input();
+        assert!(env.view.info_dialog.is_none());
+        let SessionFeedResult::Snapshot(mut snapshot) =
+            super::session_feed_tests::daemon_snapshot(&env.view, id, "Idle")
+        else {
+            unreachable!()
+        };
+        let next = std::sync::Arc::make_mut(&mut snapshot);
+        if gone {
+            next.contents.sessions.clear();
+        } else {
+            next.contents.sessions[0].trashed_at = Some(crate::time::Timestamp::now().to_rfc3339());
+            next.contents.sessions[0].lifecycle_generation += 1;
+        }
+        env.view
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+        env.view.apply_session_feed_before_input();
+        assert!(env.view.info_dialog.is_none(), "no modal before draw");
+        assert!(env.view.refused_send.is_none(), "no stale reopen authority");
+        assert!(
+            env.view.send_drafts.is_empty(),
+            "no draft on a gone or trashed row"
+        );
+        env.view.apply_session_feed();
+        let refusal = env.view.info_dialog.as_ref().unwrap();
+        assert_eq!(refusal.title(), "Send Failed");
+        assert!(refusal.message().starts_with(NATIVE_UNAVAILABLE));
+        env.view.handle_key(key(KeyCode::Enter), None);
+        assert!(env.view.send_message_dialog.is_none());
+        assert!(env.view.send_drafts.is_empty());
+    }
+}
+
+#[test]
+#[serial]
+fn multiple_deferred_refusals_retain_reasons_and_separate_drafts() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    let mut env = create_test_env_with_sessions(2);
+    let ids = [
+        env.view.instance_at(0).id.clone(),
+        env.view.instance_at(1).id.clone(),
+    ];
+    // Two refusal callbacks in one pre-input feed pass. The original implementation
+    // only had one reopen slot, but the pending visible diagnostic must not disappear.
+    env.view.defer_runtime_dialogs = true;
+    env.view.refuse_send(
+        &ids[0],
+        LiveSendTarget::Agent,
+        "one",
+        "draft one",
+        "first refusal",
+    );
+    env.view.refuse_send(
+        &ids[1],
+        LiveSendTarget::Agent,
+        "two",
+        "draft two",
+        "second refusal",
+    );
+    assert!(env.view.info_dialog.is_none());
+    env.view.defer_runtime_dialogs = false;
+    env.view.apply_session_feed();
+    let message = env.view.info_dialog.as_ref().unwrap().message();
+    assert!(message.contains("first refusal"));
+    assert!(message.contains("second refusal"));
+    for (id, text) in ids.iter().zip(["draft one", "draft two"]) {
+        assert_eq!(
+            env.view
+                .send_drafts
+                .get(&(id.clone(), LiveSendTarget::Agent))
+                .map(String::as_str),
+            Some(text)
+        );
+    }
+}
+
 /// A send the person's own action supersedes keeps its text without a dialog: the next send
 /// dialog for that session opens with it, and one already open for it receives it too.
 #[test]

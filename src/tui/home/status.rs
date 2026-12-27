@@ -260,6 +260,9 @@ impl HomeView {
             && self.pending_namespace_intent.is_none()
             && self.pending_creation.is_none()
             && self.runtime_outcome_messages.is_empty()
+            && self.runtime_command_diagnostics.is_empty()
+            && !self.runtime_command_prompt
+            && self.deferred_refusal_dialog.is_none()
             && self
                 .info_dialog
                 .as_ref()
@@ -442,9 +445,7 @@ impl HomeView {
         &mut self,
         errors: Vec<crate::tui::session_feed::SessionCommandError>,
     ) -> bool {
-        if errors.is_empty() {
-            return false;
-        }
+        let had_errors = !errors.is_empty();
         for error in &errors {
             if self
                 .start_after_trash
@@ -486,29 +487,64 @@ impl HomeView {
             }
         }
 
-        // The full batch, so a diagnostic shown next to the indeterminate
-        // dialog is not the only trace of the other failures in this drain.
-        let diagnostics = errors
-            .iter()
-            .map(|error| format!("{}: {}", error.id, error.message))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        if let Some((id, message)) = self.pending_indeterminate_queue.first().cloned() {
-            self.open_indeterminate_dialog(&id, &message);
-            if errors.len() > 1 {
-                self.info_dialog = Some(crate::tui::dialogs::InfoDialog::sized_to_fit(
-                    "Runtime change",
-                    &diagnostics,
-                ));
-            }
-        } else {
-            self.info_dialog = Some(crate::tui::dialogs::InfoDialog::sized_to_fit(
-                "Runtime change",
-                &diagnostics,
-            ));
+        if had_errors {
+            self.runtime_command_diagnostics.extend(
+                errors
+                    .iter()
+                    .map(|error| format!("{}: {}", error.id, error.message)),
+            );
+            self.runtime_command_prompt |= !self.pending_indeterminate_queue.is_empty();
         }
-        true
+        // Quarantines and other bookkeeping are immediate; modal presentation is not.
+        had_errors | (!self.defer_runtime_dialogs && self.promote_runtime_command_dialogs())
+    }
+
+    pub(super) fn promote_runtime_command_dialogs(&mut self) -> bool {
+        let mut changed = self.promote_deferred_refusal();
+        if self.deferred_refusal_dialog.is_some() {
+            return changed;
+        }
+        if let Some(dialog) = &self.info_dialog {
+            if dialog.title() == "Send Failed" && !self.runtime_command_diagnostics.is_empty() {
+                let diagnostics = std::mem::take(&mut self.runtime_command_diagnostics).join("\n");
+                let message = format!("{}\n\nRuntime change:\n{diagnostics}", dialog.message());
+                self.info_dialog = Some(
+                    InfoDialog::sized_to_fit("Send Failed", &message)
+                        .with_scroll_mode(crate::tui::dialogs::ScrollMode::Top),
+                );
+                changed = true;
+            }
+            // Never replace a refusal, or open a confirmation under another overlay.
+            return changed;
+        }
+        if self.has_non_live_send_overlay() {
+            return changed;
+        }
+        let diagnostics = std::mem::take(&mut self.runtime_command_diagnostics);
+        let prompt = std::mem::take(&mut self.runtime_command_prompt);
+        if prompt {
+            if let Some((id, message)) = self.pending_indeterminate_queue.first().cloned() {
+                if !diagnostics.is_empty() && diagnostics.as_slice() != [format!("{id}: {message}")]
+                {
+                    self.info_dialog = Some(InfoDialog::sized_to_fit(
+                        "Runtime change",
+                        &diagnostics.join("\n"),
+                    ));
+                    self.runtime_command_prompt = true;
+                } else {
+                    self.open_indeterminate_dialog(&id, &message);
+                }
+                return true;
+            }
+        }
+        if !diagnostics.is_empty() {
+            self.info_dialog = Some(InfoDialog::sized_to_fit(
+                "Runtime change",
+                &diagnostics.join("\n"),
+            ));
+            changed = true;
+        }
+        changed
     }
 
     fn open_indeterminate_dialog(&mut self, id: &str, message: &str) {
@@ -892,6 +928,7 @@ impl HomeView {
         use crate::tui::session_feed::{SessionFeedResult, SidebarSource};
         use std::sync::mpsc::TryRecvError;
 
+        self.defer_runtime_dialogs = !promote_dialogs;
         let pending_before =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         let mut snapshot_applied = false;
@@ -1063,6 +1100,7 @@ impl HomeView {
         }
         let outcomes_changed = self.apply_runtime_outcomes(promote_dialogs)
             | (promote_dialogs && self.promote_prompt_failure());
+        self.defer_runtime_dialogs = false;
         let pending_after =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         updated

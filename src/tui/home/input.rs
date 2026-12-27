@@ -1565,6 +1565,7 @@ impl HomeView {
                     }
                 }
                 self.promote_next_indeterminate();
+                self.reopen_refused_send();
                 None
             }
             "adopt_legacy_tool" => {
@@ -1955,6 +1956,9 @@ impl HomeView {
                     DialogResult::Cancel => {
                         self.confirm_dialog = None;
                         self.pending_indeterminate_resolution = None;
+                        if action == "resolve_indeterminate" {
+                            self.keep_refused_send_as_draft();
+                        }
                         self.pending_stop_session = None;
                         self.pending_stop_auxiliary = None;
                         self.pending_legacy_tool_preparation = None;
@@ -2966,8 +2970,12 @@ impl HomeView {
             match dialog.handle_key(key) {
                 DialogResult::Continue => {}
                 DialogResult::Cancel => {
+                    let resolving = dialog.action() == "resolve_indeterminate";
                     self.confirm_dialog = None;
                     self.pending_indeterminate_resolution = None;
+                    if resolving {
+                        self.keep_refused_send_as_draft();
+                    }
                     self.pending_stop_session = None;
                     self.pending_stop_auxiliary = None;
                     self.pending_legacy_tool_preparation = None;

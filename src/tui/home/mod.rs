@@ -596,6 +596,11 @@ pub struct HomeView {
     pending_namespace_intent: Option<NamespaceIntent>,
     namespace_unknown_message: Option<String>,
     runtime_outcome_messages: Vec<String>,
+    // Feed application before input records these without opening an unseen modal.
+    defer_runtime_dialogs: bool,
+    deferred_refusal_dialog: Option<String>,
+    runtime_command_diagnostics: Vec<String>,
+    runtime_command_prompt: bool,
     pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
     /// Pending approvals for pane runtimes, which answer through the integration
     /// dialog and need its `accepted_decision`/`retry` metadata.

@@ -24,7 +24,12 @@ fn cancelled_or_failed_resolution_keeps_the_real_quarantine_recoverable() {
         ("a", "b") | ("b", "a")
     ));
     assert!(!env.view.session_feed.can_submit("a"));
-    env.view.info_dialog = None;
+    assert!(env.view.info_dialog.is_some());
+    assert!(env.view.confirm_dialog.is_none());
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
+    env.view.apply_restart_results();
+    assert!(env.view.confirm_dialog.is_some());
     env.view
         .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None);
     assert!(env.view.pending_indeterminate_resolution.is_none());

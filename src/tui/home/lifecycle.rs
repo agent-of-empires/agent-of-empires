@@ -306,6 +306,10 @@ impl HomeView {
             pending_namespace_intent: None,
             namespace_unknown_message: None,
             runtime_outcome_messages: Vec::new(),
+            defer_runtime_dialogs: false,
+            deferred_refusal_dialog: None,
+            runtime_command_diagnostics: Vec::new(),
+            runtime_command_prompt: false,
             sidebar_source: crate::tui::session_feed::SidebarSource::Disconnected,
             runtime_failure_reason: None,
             offline_attention: crate::tui::dialogs::DaemonAttention::Offline,
@@ -726,6 +730,10 @@ impl HomeView {
             self.info_dialog = None;
             // A refusal waiting under this dialog was never shown. Without a draft holding its
             // text, such as for a trashed row, the refusal itself is shown.
+            if self.deferred_refusal_dialog.is_some() {
+                // The old dialog recovered before the newly deferred refusal was drawn.
+                return true;
+            }
             if let Some((session_id, target, title, _, refusal)) = self.refused_send.take() {
                 if self.send_drafts.contains_key(&(session_id, target)) {
                     self.flash_status(format!(

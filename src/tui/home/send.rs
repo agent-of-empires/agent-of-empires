@@ -141,7 +141,19 @@ impl HomeView {
         message: &str,
         refusal: &str,
     ) {
-        if self.info_dialog.is_none() {
+        if self.defer_runtime_dialogs || self.deferred_refusal_dialog.is_some() {
+            // Refusal diagnostics survive even if a later snapshot removes the draft's row.
+            let reason = self
+                .deferred_refusal_dialog
+                .get_or_insert_with(|| refusal.to_owned());
+            if reason.as_str() != refusal {
+                reason.push_str("\n\n");
+                reason.push_str(refusal);
+            }
+            if !self.defer_runtime_dialogs {
+                self.promote_deferred_refusal();
+            }
+        } else if self.info_dialog.is_none() {
             self.info_dialog = Some(InfoDialog::sized_to_fit("Send Failed", refusal));
         }
         // The draft keeps the text if this refusal is never dismissed or another replaces it. A
@@ -240,6 +252,63 @@ impl HomeView {
     /// dialog opened behind the refusal stays as it is; the refused text is the session's draft.
     pub(super) fn dismiss_info_dialog(&mut self) {
         self.info_dialog = None;
+        if self.deferred_refusal_dialog.is_some() {
+            return;
+        }
+        if self.refused_send.is_some() && self.send_message_dialog.is_none() {
+            // A confirmation waiting behind this refusal must be visible before the
+            // send reopens; otherwise Enter could unlock the row through the send.
+            self.promote_runtime_command_dialogs();
+            if self.runtime_command_prompt || self.pending_indeterminate_resolution.is_some() {
+                return;
+            }
+        }
+        self.reopen_refused_send();
+    }
+
+    pub(super) fn promote_deferred_refusal(&mut self) -> bool {
+        if self.info_dialog.is_some() {
+            return false;
+        }
+        if let Some(refusal) = self.deferred_refusal_dialog.take() {
+            self.info_dialog = Some(InfoDialog::sized_to_fit("Send Failed", &refusal));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn keep_refused_send_as_draft(&mut self) {
+        if self.deferred_refusal_dialog.is_some() {
+            return;
+        }
+        if let Some((session_id, target, title, _, _)) = self.refused_send.take() {
+            if self.send_drafts.contains_key(&(session_id, target)) {
+                self.flash_status(format!(
+                    "Your message to {title} wasn't sent; it's kept as a draft."
+                ));
+            }
+        }
+    }
+
+    pub(super) fn reopen_refused_send(&mut self) {
+        if self.deferred_refusal_dialog.is_some() || self.info_dialog.is_some() {
+            return;
+        }
+        if self.confirm_dialog.is_some() {
+            if self.pending_indeterminate_resolution.is_none() {
+                self.keep_refused_send_as_draft();
+            }
+            return;
+        }
+        if self.refused_send.as_ref().is_some_and(|(id, ..)| {
+            self.pending_indeterminate_queue
+                .iter()
+                .any(|(queued, _)| queued == id)
+        }) {
+            self.keep_refused_send_as_draft();
+            return;
+        }
         if let Some((session_id, target, title, message, _)) = self.refused_send.take() {
             if self
                 .get_instance(&session_id)
