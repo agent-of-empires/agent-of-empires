@@ -19,10 +19,11 @@ use crate::git::GitWorktree;
 pub(crate) const DIR: &str = ".aoe-attachments";
 /// No attachment is larger.
 pub const MAX_BYTES: usize = 10 * 1024 * 1024;
+/// The dashboard shows the first 200 characters of a refusal.
 pub const NOT_SAVED: &str =
-    "AoE could not save the attached files in the project folder, where the agent reads them. \
-     Check the folder's free space and permissions, and that the Sandbox is running. Then send \
-     the files again. The daemon log has the cause.";
+    "AoE could not save the attached files in the project folder. Check its free space and \
+     permissions, and that the Sandbox is running. Then send the files again. The daemon log has \
+     the cause.";
 /// Names the Session and the file that a numbered directory was made for.
 const MARKER: &str = ".gitignore";
 
