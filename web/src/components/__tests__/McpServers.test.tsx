@@ -126,7 +126,6 @@ describe("McpServers keep / drop", () => {
     await waitFor(() => expect(call).toHaveBeenCalledWith("gone", "claude", "/h/.claude.json"));
     await waitFor(() => expect(screen.queryByLabelText(`${action} gone`)).toBeNull());
   });
-});
 
   it("shows the Daemon's sentence when keep is refused", async () => {
     fetchMcpServers.mockResolvedValue(keptResponse());
@@ -135,7 +134,9 @@ describe("McpServers keep / drop", () => {
     fireEvent.click(await screen.findByLabelText("keep gone"));
     expect(await screen.findByText(/already exists/)).toBeTruthy();
   });
-XX
+});
+
+describe("McpServers add / edit / delete", () => {
   const OWNED = {
     name: "fs",
     transport: "stdio",

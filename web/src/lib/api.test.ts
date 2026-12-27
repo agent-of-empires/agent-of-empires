@@ -2184,3 +2184,16 @@ describe("closing a home tab after another page started a newer shell with its n
     vi.restoreAllMocks();
   });
 });
+
+it.each([
+  ["resolve", () => api.resolveMcpConflict("n", "a", "/s", "aoe", "fp")],
+  ["keep", () => api.keepMcpServer("n", "a", "/s")],
+])("MCP %s returns the Daemon's refusal sentence", async (_name, call) => {
+  const headers = { "AoE-Error-Code": "mcp_server_exists" };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ message: "taken" }, { status: 409, headers })),
+  );
+  expect(await call()).toEqual({ refused: "taken" });
+  vi.unstubAllGlobals();
+});
