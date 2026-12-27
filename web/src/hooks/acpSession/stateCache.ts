@@ -87,12 +87,15 @@ function storedEntry(sessionId: string): PersistedEntry | null {
   return { savedAt: kept.savedAt, state: { ...state, ...kept.state, queuedPrompts } };
 }
 
-/** Whether evicting a transcript would lose something, because no kept copies are as new. */
+/** Whether evicting a transcript would lose something, because no kept copies are as new, or bring back a kept
+ *  row that was removed since. */
 function holdsOnlyCopy(sessionId: string, { savedAt, state }: PersistedEntry): boolean {
   // Too old to load again; the next sweep removes it.
   if (Date.now() - savedAt > STATE_TTL_MS) return false;
-  if ((keptCopies(sessionId)?.savedAt ?? -Infinity) >= savedAt) return false;
+  const kept = keptCopies(sessionId);
+  if (kept && kept.savedAt >= savedAt) return false;
   try {
+    if (kept?.state.queuedPrompts.some((q) => !isDurable(sessionId, q.id))) return true;
     return onlyCopies(sessionId, state) !== null;
   } catch {
     // Malformed, so it doesn't load either.
@@ -125,6 +128,14 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Evicts saved transcripts but `spared`, oldest first, until the write fits: the Daemon has those conversations. */
+export function storeWithEviction(key: string, value: string, spared = key): boolean {
+  while (!safeSetItem(key, value)) {
+    if (!evictOldestPersistedAcpState(spared)) return false;
+  }
+  return true;
 }
 
 // Optimistic rows and in-flight ids are ephemeral, and attachment bytes would blow the quota
@@ -549,17 +560,21 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
 export function persistState(sessionId: string, state: AcpState, savedAt = Date.now()): void {
   const persisted = toPersistedState(state, (id) => isDurable(sessionId, id));
   const [key, kept] = [storageKey(sessionId), keptKey(sessionId)];
-  const body = (saved: Partial<AcpState>) => JSON.stringify({ savedAt, state: saved });
-  // On a quota failure evict one entry and retry once; the cache is best effort.
-  const write = (k: string, value: string) =>
-    safeSetItem(k, value) || (evictOldestPersistedAcpState(key) && safeSetItem(k, value));
   const copies = onlyCopies(sessionId, persisted);
+  // Newer than the copies they replace, in case only the transcript has room for them.
+  if (copies) savedAt = Math.max(savedAt, (keptCopies(sessionId)?.savedAt ?? 0) + 1);
+  const body = (saved: Partial<AcpState>) => JSON.stringify({ savedAt, state: saved });
   // The copies go first, because another tab may be evicting this transcript. Without room for them the transcript
   // shrinks to them in place, so that one copy always stays. No save removes them: another tab may just have written
   // newer ones, and a newer transcript overrides them anyway.
-  if (copies && !write(kept, body(copies)) && safeSetItem(key, body({ lastSeq: 0, activity: [], ...copies })))
+  if (
+    copies &&
+    !storeWithEviction(kept, body(copies), key) &&
+    safeSetItem(key, body({ lastSeq: 0, activity: [], ...copies }))
+  )
     safeSetItem(kept, body(copies));
-  write(key, body(persisted));
+  // On a quota failure evict one entry and retry once; the cache is best effort.
+  if (!safeSetItem(key, body(persisted)) && evictOldestPersistedAcpState(key)) safeSetItem(key, body(persisted));
 }
 
 // Rows with no user prompt and older history pending would open mid-turn. Drop the rows and cursor so replay

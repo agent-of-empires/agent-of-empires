@@ -2,7 +2,7 @@
 
 import { useMemo, useSyncExternalStore } from "react";
 
-import { evictOldestPersistedAcpState } from "../hooks/acpSession/stateCache";
+import { evictOldestPersistedAcpState, storeWithEviction } from "../hooks/acpSession/stateCache";
 import type { PromptAttachmentInput } from "./acpTypes";
 import {
   clearAttachments,
@@ -47,21 +47,13 @@ function readMarker(sessionId: string): AttachmentMarker | null {
   return parseMarker(safeGetItem(attachmentKey(sessionId)));
 }
 
-/** Evicts saved transcripts, oldest first, until the write fits: the Daemon has those conversations, but no draft. */
-function storeDraftItem(key: string, value: string): boolean {
-  while (!safeSetItem(key, value)) {
-    if (!evictOldestPersistedAcpState(key)) return false;
-  }
-  return true;
-}
-
 /** Writes the marker unless a newer one is there. The read and the write are separate storage calls,
  *  so another tab can slip in between; the marker is only a hint. False only when the write failed. */
 function writeMarker(sessionId: string, saved: boolean, rev: Revision): boolean {
   const current = readMarker(sessionId);
   if (current && compareRevisions(current.rev, rev) > 0) return true;
   const value = `${saved ? "S" : "C"}:${rev[0]}:${rev[1]}`;
-  if (storeDraftItem(attachmentKey(sessionId), value)) return true;
+  if (storeWithEviction(attachmentKey(sessionId), value)) return true;
   // Storage refused the write; a leftover saved marker would keep the draft dot up, so drop it.
   if (!saved) safeRemoveItem(attachmentKey(sessionId));
   return false;
@@ -138,7 +130,7 @@ const yielded = new Map<string, string>();
 
 /** Whether storage took the write. */
 export function setDraft(sessionId: string, text: string): boolean {
-  return draftWritten(sessionId, text, text.length === 0 || storeDraftItem(draftKey(sessionId), text));
+  return draftWritten(sessionId, text, text.length === 0 || storeWithEviction(draftKey(sessionId), text));
 }
 
 /** What follows a draft write; `ok` is whether it fit. */
@@ -253,7 +245,7 @@ export function useScheduleAttempt(sessionId: string): ScheduleAttempt | undefin
 export function saveScheduleAttempt(attempt: ScheduleAttempt): boolean {
   const { sessionId, text } = attempt;
   if (getDraft(sessionId) !== text && !setDraft(sessionId, text)) return false;
-  if (!storeDraftItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`, JSON.stringify(attempt))) {
+  if (!storeWithEviction(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`, JSON.stringify(attempt))) {
     notifyDraftPersistFailure(sessionId);
     return false;
   }

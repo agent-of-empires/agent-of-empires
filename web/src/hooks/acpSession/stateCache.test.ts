@@ -442,9 +442,12 @@ describe("pending queued rows", () => {
     // An older dashboard saved a newer prompt after the kept one.
     persistState("pr-newer", rejected);
     writeEntry("pr-newer", { ...rejected, rejectedPrompts: [{ ...rejection, id: "rejected-9" }] }, Date.now() + 1);
+    // The kept copies still have the row that was removed since, and no mark says so.
+    persistState("pr-removed", unique);
+    persistState("pr-removed", plain, Date.now() + 1);
     while (evictOldestPersistedAcpState(""));
     const left = Object.keys(localStorage).filter((k) => k.startsWith(STORAGE_KEY_PREFIX));
-    expect(left.sort()).toEqual(["pr-label", "pr-newer", "pr-row"].map(key));
+    expect(left.sort()).toEqual(["pr-label", "pr-newer", "pr-removed", "pr-row"].map(key));
     expect(loadPersistedState("pr-newer")?.rejectedPrompts.map((r) => r.id)).toEqual(["rejected-9"]);
 
     const loaded = loadPersistedState("pr-kept")!;
@@ -492,6 +495,13 @@ describe("pending queued rows", () => {
       if (done >= at) expect(loadedIds("pr-both"), `write ${at}`).toEqual(["a"]);
       vi.restoreAllMocks();
     }
+  });
+
+  it("keeps a new only copy that fits into the transcript alone, in the same millisecond as older copies", () => {
+    persistState("pr-tie", { ...plain, rejectedPrompts: [rejection] });
+    leaveRoom(5);
+    persistState("pr-tie", withRows(row("a", { text: "x".repeat(JSON.stringify(plain).length - 300) })));
+    expect(loadedIds("pr-tie")).toEqual(["a"]);
   });
 
   it("overrides the kept copies with a newer transcript, and removes them with their Session or once expired", async () => {
