@@ -452,9 +452,14 @@ fn probe_lacks_session_env(spec: &crate::acp::agent_registry::AgentSpec) -> bool
             .any(|(key, _)| !forwards_env_key(key.as_ref()))
 }
 
+/// Whether a session of `row` under `config` may run another copy than the probed one.
+fn may_run_another_copy(config: &crate::session::Config, row: &ResolvedAcpAgent) -> bool {
+    config_may_change_copy(config, row.paired_tool.as_deref()) || probe_lacks_session_env(&row.spec)
+}
+
 /// The version issue and handshake-only notes for `row`. `probe` is for a tool the user
-/// installs; a pinned copy is judged by its pin. `provisional` says a session may run
-/// another copy than the probed one.
+/// installs; a pinned copy is judged by its pin. `provisional` is
+/// [`may_run_another_copy`].
 fn version_verdict(
     row: &ResolvedAcpAgent,
     command_present: bool,
@@ -761,8 +766,7 @@ async fn doctor(
             row,
             command_present,
             prebuilt,
-            config_may_change_copy(&config, row.paired_tool.as_deref())
-                || probe_lacks_session_env(spec),
+            may_run_another_copy(&config, row),
             probe.as_ref(),
         );
         agent_entries.push(AgentDoctorEntry {
@@ -1766,7 +1770,7 @@ mod tests {
                 let probe =
                     crate::acp::version_probe::probe_binary_version(wrapper.to_str().unwrap())
                         .await;
-                let provisional = probe_lacks_session_env(&row.spec);
+                let provisional = may_run_another_copy(&crate::session::Config::default(), row);
                 assert_eq!(provisional, deferred, "{exported}");
                 let (issue, notes) = version_verdict(row, true, false, provisional, Some(&probe));
                 assert_eq!(
