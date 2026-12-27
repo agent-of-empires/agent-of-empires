@@ -108,7 +108,7 @@ fn unavailable(message: &'static str) -> Response {
 }
 
 pub(super) fn preview_failed(error: anyhow::Error) -> Response {
-    tracing::warn!(%error, "maintenance preview failed");
+    tracing::warn!(error = %format_args!("{error:#}"), "maintenance preview failed");
     preflight_refusal(&error).unwrap_or_else(|| {
         unavailable("Nothing was changed. The Daemon could not prepare the preview; check the Daemon log and retry.")
     })
@@ -153,7 +153,7 @@ pub(super) fn apply_failed(error: anyhow::Error) -> Response {
     {
         return stale_plan();
     }
-    tracing::warn!(%error, "maintenance outcome unavailable");
+    tracing::warn!(error = %format_args!("{error:#}"), "maintenance outcome unavailable");
     if !error.is::<crate::session::SessionCommitApplied>() {
         if let Some(response) = preflight_refusal(&error) {
             return response;
@@ -174,6 +174,31 @@ mod tests {
         extract::{Extension, State},
         Json,
     };
+
+    #[tokio::test]
+    async fn maintenance_logs_the_cause_without_exposing_it_in_the_response() {
+        for (respond, cause) in [
+            (
+                preview_failed as fn(anyhow::Error) -> Response,
+                "private preview failure",
+            ),
+            (apply_failed, "private apply failure"),
+        ] {
+            let (capture, logs) = crate::server::test_helpers::capture_logs();
+            let response = respond(anyhow::anyhow!("{cause}").context(ImportInventoryFailed));
+            drop(capture);
+            {
+                let log = logs.lock().unwrap();
+                let log = String::from_utf8_lossy(&log);
+                assert!(log.contains("could not read the Claude conversation inventory"));
+                assert!(log.contains(cause), "{log}");
+            }
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains(cause));
+        }
+    }
 
     #[tokio::test]
     async fn profile_read_refusal_distinguishes_no_write_from_unknown_outcome() {
