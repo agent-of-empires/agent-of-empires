@@ -3,7 +3,7 @@
 // the endpoint answers it through the agent's plugin, so the POST body is the pin.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { PaneApprovals } from "./PaneApprovals";
 import type { PendingApprovalSummary } from "../../lib/types";
@@ -77,13 +77,16 @@ describe("PaneApprovals", () => {
     );
     render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
 
-    fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
+    const allow = screen.getByRole("button", { name: /Allow/ });
+    allow.focus();
+    fireEvent.click(allow);
     const elsewhere = document.createElement("button");
     document.body.appendChild(elsewhere);
     elsewhere.focus();
-    release();
+    // Runs the focus effect too, so a stolen focus shows.
+    await act(async () => release());
 
-    await screen.findByRole("button", { name: /Retry Allow/ });
+    screen.getByRole("button", { name: /Retry Allow/ });
     expect(document.activeElement).toBe(elsewhere);
     elsewhere.remove();
   });
@@ -122,10 +125,8 @@ describe("PaneApprovals", () => {
     expect(deny.getAttribute("aria-disabled")).toBe("true");
     expect(document.activeElement).toBe(deny);
 
-    release();
-    await waitFor(() =>
-      expect(screen.getByTestId("pane-approval-error").textContent).toBe("that approval is no longer pending"),
-    );
+    await act(async () => release());
+    expect(screen.getByTestId("pane-approval-error").textContent).toBe("that approval is no longer pending");
     expect(deny.getAttribute("aria-disabled")).toBeNull();
     expect(document.activeElement).toBe(deny);
   });
@@ -210,10 +211,12 @@ describe("PaneApprovals", () => {
 
     const allow = screen.getByRole("button", { name: /Allow/ });
     allow.focus();
-    fireEvent.click(allow);
+    await act(async () => {
+      fireEvent.click(allow);
+    });
 
     const status = screen.getByTestId("pane-approval-error");
-    await waitFor(() => expect(status.textContent).toContain("not confirmed"));
+    expect(status.textContent).toContain("not confirmed");
     expect(status.getAttribute("role")).toBe("status");
     expect(status.getAttribute("aria-live")).toBe("polite");
     expect((screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement).disabled).toBe(false);
