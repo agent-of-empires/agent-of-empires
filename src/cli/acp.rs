@@ -1729,6 +1729,8 @@ mod tests {
             config.session.custom_agents.clear();
             config.session.agent_config_dir = named(tool);
             assert_eq!(config_may_change_copy(&config, Some("opencode")), changes);
+            config.session.agent_config_dir = [(tool.to_string(), "rel/dir".to_string())].into();
+            assert!(!config_may_change_copy(&config, Some("opencode")));
         }
     }
 

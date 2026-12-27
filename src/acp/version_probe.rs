@@ -29,9 +29,9 @@ pub fn extract_semver(raw: &str) -> Option<Version> {
 }
 
 pub async fn probe_binary_version(binary: &str) -> ProbeStatus {
-    match super::acp_client::find_agent_binary(binary) {
-        Some(path) => probe_path_version(&path).await,
-        None => ProbeStatus::Missing,
+    match which::which(binary) {
+        Ok(path) => probe_path_version(&path).await,
+        Err(_) => ProbeStatus::Missing,
     }
 }
 
