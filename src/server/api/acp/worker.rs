@@ -2290,6 +2290,15 @@ mod tests {
                     .await
             );
 
+            // The refusal's body is fixed text; only the log names the retirement error.
+            let (_logs_guard, logs) = crate::server::test_helpers::capture_logs();
+            let _diag = crate::test_diag::on_panic("late assignment after a stop", move || {
+                format!(
+                    "first_assignment={first_assignment} retire={retire}\n{}",
+                    String::from_utf8_lossy(&logs.lock().unwrap())
+                )
+            });
+
             let storage = Storage::open_unwatched("default").unwrap();
             let expected_status = if retire {
                 let stopped = shutdown_acp(
@@ -2394,9 +2403,20 @@ mod tests {
                 );
             }
 
-            let resumed = crate::server::api::sessions::resume_structured_stop(&state, cached)
-                .await
-                .unwrap_or_else(|response| panic!("manual resume failed: {}", response.status()));
+            let resumed =
+                match crate::server::api::sessions::resume_structured_stop(&state, cached).await {
+                    Ok(resumed) => resumed,
+                    Err(response) => {
+                        let status = response.status();
+                        let body = axum::body::to_bytes(response.into_body(), 4096)
+                            .await
+                            .unwrap();
+                        panic!(
+                            "manual resume failed: {status} {}",
+                            String::from_utf8_lossy(&body)
+                        );
+                    }
+                };
             assert_eq!(resumed.status, Status::Idle);
             assert!(!resumed.is_idle_dormant());
             if !retire {

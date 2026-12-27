@@ -1226,6 +1226,8 @@ impl Instance {
                     self.apply_conversation_observation(&observation);
                 }
             }
+            let restored = self.restore_unwritten_fork()?;
+            let refuse = |error| super::resume::refuse_restored_fork(restored, error);
             let validate_target = self.launch_validates_target();
             let managed = !matches!(self.resume_intent, ResumeIntent::Cleared)
                 && (self.agent_session_id.is_some()
@@ -1234,14 +1236,15 @@ impl Instance {
                         ResumeIntent::Use(_) | ResumeIntent::Fork { .. }
                     ));
             let mut handoff_prior = None;
-            let (execution, unpinned) = self.resolve_launch_routing()?;
+            let (execution, unpinned) = self.resolve_launch_routing().map_err(refuse)?;
             if let Some(execution) = execution.as_ref() {
                 handoff_prior = self.hand_off_prime_fork_parent(execution)?;
                 if validate_target {
                     self.validate_conversation_target(
                         &execution.binding,
                         execution.target_session_id.as_deref(),
-                    )?;
+                    )
+                    .map_err(refuse)?;
                 }
             }
             let prior_canonical = if handoff_prior.is_some() {

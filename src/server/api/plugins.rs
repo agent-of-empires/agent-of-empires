@@ -2411,6 +2411,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn succeed(state: &AppState, response: Response) {
+        let status = finish(state, response).await.status;
+        assert!(matches!(status, PluginJobStatus::Succeeded), "{status:?}");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
     async fn local_plugin_jobs_pin_consent_and_preserve_dev_source() {
@@ -2509,10 +2515,7 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(
-            finish(&state, response).await.status,
-            PluginJobStatus::Succeeded
-        ));
+        succeed(&state, response).await;
         assert!(built.exists());
         assert!(node_calls.exists());
         let before = Config::load().unwrap().plugins["aoe.dev-fixture"].clone();
@@ -2552,10 +2555,7 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(
-            finish(&state, response).await.status,
-            PluginJobStatus::Succeeded
-        ));
+        succeed(&state, response).await;
         let entry = Config::load().unwrap().plugins["aoe.dev-fixture"].clone();
         assert_eq!(entry.source, Some(recorded_source));
         assert!(entry.dev);
@@ -2576,10 +2576,7 @@ mod tests {
             Path("aoe.dev-fixture".into()),
         )
         .await;
-        assert!(matches!(
-            finish(&state, response).await.status,
-            PluginJobStatus::Succeeded
-        ));
+        succeed(&state, response).await;
         assert!(!installed.exists());
         assert!(!Config::load()
             .unwrap()
