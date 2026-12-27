@@ -3574,6 +3574,95 @@ fn restore_refused_restart(
     })
 }
 
+/// Added to the error of a failed switch that left the session on the agent it had.
+#[derive(Debug, thiserror::Error)]
+#[error("the session stays on its current agent")]
+struct SwitchUndone;
+
+/// Puts back the agent of a switch that failed with `error` before the new agent ran. The
+/// caller holds the title and lifecycle locks.
+fn undo_failed_switch(
+    store: &dyn crate::session::SessionStore,
+    (before, admitted): &(Box<Instance>, Box<Instance>),
+    refused_status: Status,
+    error: anyhow::Error,
+) -> (anyhow::Error, Option<Instance>) {
+    match restore_refused_restart(store, before, admitted, refused_status) {
+        Ok(Some(row)) => (error.context(SwitchUndone), Some(row)),
+        Ok(None) => (error, None),
+        Err(failed) => {
+            tracing::warn!(target: "session.restart", session = %admitted.id, error = %format_args!("{failed:#}"),
+                "could not put the session back on its agent after a failed switch");
+            (error, None)
+        }
+    }
+}
+
+/// [`undo_failed_switch`] once the launch may have created a container for the new agent. When
+/// that one cannot be removed the row keeps the new agent: the old agent's next launch would
+/// otherwise take the new container for its own and delete the old one.
+fn undo_failed_switch_launch(
+    store: &dyn crate::session::SessionStore,
+    admission: &(Box<Instance>, Box<Instance>),
+    set_aside: bool,
+    error: anyhow::Error,
+) -> (anyhow::Error, Option<Instance>) {
+    let admitted = &admission.1;
+    let undone = (|| {
+        let current = store.load()?.iter().any(|row| {
+            row.id == admitted.id
+                && row.lifecycle_generation == admitted.lifecycle_generation
+                && row.lifecycle_reservation.is_none()
+        });
+        anyhow::ensure!(
+            current,
+            crate::session::LifecycleReservationError::Superseded
+        );
+        if set_aside {
+            crate::containers::DockerContainer::from_session_id(&admitted.id)
+                .undo_switch(&admitted.container_agent_identity()?)?;
+        }
+        Ok(())
+    })();
+    match undone {
+        Ok(()) => undo_failed_switch(store, admission, Status::Starting, error),
+        Err(failed) => {
+            tracing::warn!(target: "session.restart", session = %admitted.id, error = %format_args!("{failed:#}"),
+                "could not take the old sandbox container back after a failed switch");
+            (error, None)
+        }
+    }
+}
+
+/// What a user reads about a failed switch. The raw cause is in the log.
+fn switch_undone_text(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<DockerError>() {
+        Some(
+            cause @ (DockerError::NotInstalled
+            | DockerError::DaemonNotRunning
+            | DockerError::PermissionDenied
+            | DockerError::ContainerKept(_)),
+        ) => format!("The session stays on its current agent. {cause}"),
+        _ => "AoE could not start the new agent, so the session stays on its current agent. \
+              Check the agent and sandbox settings, then switch again. The Daemon log has the \
+              cause."
+            .to_owned(),
+    }
+}
+
+/// Shows `text` as the session's launch error.
+async fn publish_launch_error(state: &AppState, id: &str, text: &str) {
+    let mut instances = state.instances.write().await;
+    if let Some(row) = instances.iter_mut().find(|row| row.id == id) {
+        row.last_error.set(text);
+        row.last_error_evidence = None;
+        state
+            .mutation_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        state.runtime.request_publish();
+    }
+}
+
 /// Whether a restart into `tool` (under `target`, when it moves profile) swaps the account of
 /// the same agent and so keeps the row's conversation and provider, as the restart itself
 /// decides.
@@ -3616,10 +3705,6 @@ pub(super) fn apply_restart_settings(
     if let Some(command) = command {
         row.command = command.to_owned();
     }
-}
-
-fn container_kept(error: &anyhow::Error) -> bool {
-    matches!(error.downcast_ref(), Some(DockerError::ContainerKept(_)))
 }
 
 fn launch_rejection(
@@ -3916,6 +4001,84 @@ struct StructuredRestartLaunch {
     /// A limit rejecting this launch is the target account's: it comes back on the error and
     /// parks nothing.
     defers_rate_limit: bool,
+    /// The row before and after a switch to another agent, and whether that set the container
+    /// aside.
+    switch: Option<((Box<Instance>, Box<Instance>), bool)>,
+}
+
+/// Whether the launch failed before it started a process of the agent.
+fn failed_before_agent(error: &anyhow::Error) -> bool {
+    use crate::acp::acp_client::AcpError;
+    use crate::acp::supervisor::SupervisorError;
+    match error.downcast_ref::<SupervisorError>() {
+        None => true,
+        Some(SupervisorError::Acp(error)) => matches!(
+            error,
+            AcpError::AdapterSetup { .. }
+                | AcpError::AgentCliMissing { .. }
+                | AcpError::AdapterUnavailable { .. }
+                | AcpError::ProjectPathMissing { .. }
+                | AcpError::AdapterDefinitionChanged { .. }
+                | AcpError::ProxyLaunchConfig(_)
+                | AcpError::FsRootIdentityMismatch { .. }
+        ),
+        Some(error) => matches!(
+            error,
+            SupervisorError::UnknownAgent(_)
+                | SupervisorError::AgentRetired(_)
+                | SupervisorError::AgentNotAllowed(_)
+                | SupervisorError::InvalidAgentCommand(_)
+                | SupervisorError::CapacityFull { .. }
+        ),
+    }
+}
+
+/// [`undo_failed_switch_launch`] for a structured launch, which gave its locks up.
+async fn undo_structured_switch(
+    state: &Arc<AppState>,
+    id: &str,
+    (admission, set_aside): ((Box<Instance>, Box<Instance>), bool),
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let _namespace = state.profile_namespace.read().await;
+    let _submission = state.session_service.prompt_submission(id).await;
+    let lock = state.instance_lock(id).await;
+    let _guard = lock.lock().await;
+    let worker_state = state.clone();
+    let undone = tokio::task::spawn_blocking(move || {
+        use crate::session::SessionStore;
+        let id = admission.1.id.clone();
+        let locked = (|| {
+            let native = crate::server::session_store::NativeSessionStore::open(
+                worker_state,
+                &admission.1.source_profile,
+                Some(id.clone()),
+            )?;
+            let title = crate::session::acquire_session_title_lock(&id)?;
+            let lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
+            anyhow::Ok((native, title, lifecycle))
+        })();
+        match locked {
+            Ok((native, _title, _lifecycle)) => {
+                undo_failed_switch_launch(&native, &admission, set_aside, error).0
+            }
+            Err(failed) => {
+                tracing::warn!(target: "session.restart", session = %id, error = %format_args!("{failed:#}"),
+                    "could not put the session back on its agent after a failed switch");
+                error
+            }
+        }
+    })
+    .await;
+    match undone {
+        Ok(error) => {
+            if error.is::<SwitchUndone>() {
+                publish_launch_error(state, id, &switch_undone_text(&error)).await;
+            }
+            error
+        }
+        Err(failed) => failed.into(),
+    }
 }
 
 /// Without auto-resume a terminal launch starts a fresh conversation and still reports success,
@@ -3964,9 +4127,11 @@ pub(super) async fn continue_interrupted_prompt(
 async fn finish_structured_restart(
     state: &Arc<AppState>,
     id: &str,
-    launch: StructuredRestartLaunch,
+    mut launch: StructuredRestartLaunch,
 ) -> axum::response::Response {
     let reason = launch.reason;
+    let switch = launch.switch.take();
+    let mut agent_ran = false;
     let result = async {
         use crate::session::SessionStore;
         let namespace = state.profile_namespace.read().await;
@@ -3983,6 +4148,7 @@ async fn finish_structured_restart(
             carry,
             reason: _,
             defers_rate_limit,
+            switch: _,
         } = launch;
         // Read before the spawn: the new worker's session assignment retires the park.
         let resumes_rate_limit = if account_swap {
@@ -4089,6 +4255,7 @@ async fn finish_structured_restart(
             .spawn_inner(request, reservation)
             .await
             .map_err(anyhow::Error::new);
+        agent_ran = spawned.is_ok();
         crate::server::session_spawn::finish_structured_launch(
             state, native, id, generation, spawned,
         )
@@ -4099,6 +4266,12 @@ async fn finish_structured_restart(
         Ok::<_, anyhow::Error>((generation, profile))
     }
     .await;
+    let result = match (result, switch) {
+        (Err(error), Some(switch)) if !agent_ran && failed_before_agent(&error) => {
+            Err(undo_structured_switch(state, id, switch, error).await)
+        }
+        (result, _) => result,
+    };
     match result {
         Ok((generation, profile)) => {
             tracing::info!(target: "session.restart", session = %id, view = "structured", reason, "session restarted");
@@ -4148,7 +4321,13 @@ async fn finish_structured_restart(
                         .into_response();
                 }
             }
-            tracing::warn!(target: "http.api.sessions", session = %id, %error, "structured restart failed");
+            tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"), "structured restart failed");
+            if error.is::<SwitchUndone>() {
+                return crate::server::api::api_error_with_code_header(
+                    ApiErrorCode::StartFailed,
+                    switch_undone_text(&error),
+                );
+            }
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "start_failed",
@@ -5342,19 +5521,23 @@ async fn prepare_agent_session_inner(
             },
             _ => OldContainer::Keep,
         };
+        let switching =
+            matches!(old_container, OldContainer::Replace { .. }) && started.is_sandboxed();
+        let mut set_aside = false;
         if old_container != OldContainer::Keep && started.is_structured() {
-            if let Err(error) = started.clear_reserved_restart_container(
+            match started.clear_reserved_restart_container(
                 store,
                 reservation_generation,
                 old_container.clone(),
             ) {
-                if let (true, Some((before, admitted))) =
-                    (container_kept(&error), &restart_admission)
-                {
-                    restore_refused_restart(store, before, admitted, Status::Error)?;
+                Ok(aside) => set_aside = aside,
+                Err(mut error) => {
+                    if let (true, Some(admission)) = (switching, &restart_admission) {
+                        error = undo_failed_switch(store, admission, Status::Error, error).0;
+                    }
+                    restore_replaced_arguments(&mut started, reservation_generation, store);
+                    return Err(error);
                 }
-                restore_replaced_arguments(&mut started, reservation_generation, store);
-                return Err(error);
             }
         }
         #[cfg(test)]
@@ -5365,7 +5548,7 @@ async fn prepare_agent_session_inner(
                 launch_hook_gate::Stage::BeforeSandboxRetirement,
             ));
         }
-        let reservation = match started.prepare_reserved_launch_hooks(
+        let mut reservation = match started.prepare_reserved_launch_hooks(
             store,
             worker_restart.is_none(),
             old_container.clone(),
@@ -5377,21 +5560,21 @@ async fn prepare_agent_session_inner(
             },
         ) {
             Ok(reservation) => reservation,
-            Err(error) => {
-                if error.is::<crate::session::LaunchIndeterminateCause>() || container_kept(&error)
-                {
-                    if let Some((before, admitted)) = &restart_admission {
+            Err(mut error) => {
+                if error.is::<crate::session::LaunchIndeterminateCause>() || switching {
+                    if let Some(admission) = &restart_admission {
                         let _title = crate::session::acquire_session_title_lock(&started.id)?;
                         let _lifecycle = native
                             .storage()
                             .acquire_instance_lifecycle_lock(&started.id)?;
-                        restore_refused_restart(store, before, admitted, Status::Error)?;
+                        error = undo_failed_switch(store, admission, Status::Error, error).0;
                     }
                 }
                 restore_replaced_arguments(&mut started, reservation_generation, store);
                 return Err(error);
             }
         };
+        reservation.set_aside |= set_aside;
         drop(identity);
         Ok(Some((
             reservation,
@@ -5440,6 +5623,8 @@ async fn prepare_agent_session_inner(
     };
     let hooked = match hooked {
         Ok(Ok(Some((reservation, started, native, hooks, carry)))) if started.is_structured() => {
+            let switching = matches!(carry.2, crate::session::OldContainer::Replace { .. })
+                && started.is_sandboxed();
             return finish_structured_restart(
                 &state,
                 &id,
@@ -5452,6 +5637,10 @@ async fn prepare_agent_session_inner(
                     carry: carry.1,
                     reason,
                     defers_rate_limit: failover_claim.is_some(),
+                    switch: carry
+                        .3
+                        .filter(|_| switching)
+                        .map(|admission| (admission, reservation.set_aside)),
                 },
             )
             .await;
@@ -5472,6 +5661,12 @@ async fn prepare_agent_session_inner(
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 use crate::session::SessionStore;
                 let generation = reservation.generation;
+                let set_aside = reservation.set_aside;
+                let switching = started.is_sandboxed()
+                    && matches!(
+                        conversation_carry.2,
+                        crate::session::OldContainer::Replace { .. }
+                    );
                 let admitted_extra_args = started.extra_args.clone();
                 let admitted_command = started.command.clone();
                 use crate::session::ResumeAttemptPolicy;
@@ -5505,16 +5700,16 @@ async fn prepare_agent_session_inner(
                     started.finish_reserved_launch(&native, size, options, reservation, hooks)
                         .map(|outcome| (outcome, None))
                 };
-                let (outcome, send_pane) = match finalized {
+                let (mut outcome, send_pane) = match finalized {
                     Ok((outcome, pane)) => (Ok(outcome), pane),
                     Err(error) => (Err(error), None),
                 };
                 let pending = outcome.as_ref().err().and_then(
                     |error| error.downcast_ref::<crate::session::LaunchFinalizationPending>(),
-                );
+                ).cloned();
                 let refused_before_removal = outcome.as_ref().is_err_and(|error| {
                     error.is::<crate::session::RevivalStateChangedBeforeRemoval>()
-                }) || pending.is_some_and(|pending| {
+                }) || pending.as_ref().is_some_and(|pending| {
                     pending.cause == crate::session::LaunchIndeterminateCause::NonExclusivePane
                 }) || matches!(&outcome, Ok(crate::session::StartOutcome::Indeterminate {
                     cause: crate::session::LaunchIndeterminateCause::NonExclusivePane
@@ -5555,6 +5750,19 @@ async fn prepare_agent_session_inner(
                             started = restored;
                         }
                     }
+                } else if switching && pending.is_none() && !started.launch_created_pane {
+                    outcome = match (outcome, restart_admission.take()) {
+                        (Err(error), Some(admission)) => {
+                            let (error, restored) =
+                                undo_failed_switch_launch(&native, &admission, set_aside, error);
+                            if let Some(mut restored) = restored {
+                                crate::server::reload::merge_runtime_fields(started, &mut restored);
+                                started = restored;
+                            }
+                            Err(error)
+                        }
+                        (outcome, _) => outcome,
+                    };
                 }
                 let panes = match crate::tmux::batch_pane_metadata() {
                     Ok(panes) => Some(panes),
@@ -5563,8 +5771,7 @@ async fn prepare_agent_session_inner(
                         None
                     }
                 };
-                if let Some(pending) = pending {
-                    let mut pending = pending.clone();
+                if let Some(mut pending) = pending {
                     if refused_before_removal {
                         if let Some((before, admitted)) = restart_admission {
                             pending = pending.with_restart_rollback(*before, *admitted);
@@ -5693,7 +5900,7 @@ async fn prepare_agent_session_inner(
             } else if error.is::<super::ensure::RestoredShellCollision>() {
                 crate::server::api::api_error_with_code_header(
                     crate::daemon::ApiErrorCode::RestoredShellCollision,
-                    error.to_string(),
+                    super::ensure::RestoredShellCollision.to_string(),
                 )
             } else if let Some(response) =
                 launch_rejection(&state, &error, report_start || report_restart)
@@ -5721,6 +5928,11 @@ async fn prepare_agent_session_inner(
                     code,
                     code.sandbox_migration_message().unwrap(),
                 )
+            } else if error.is::<SwitchUndone>() {
+                tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"), "agent switch failed");
+                let text = switch_undone_text(&error);
+                publish_launch_error(&state, &id, &text).await;
+                crate::server::api::api_error_with_code_header(ApiErrorCode::StartFailed, text)
             } else {
                 tracing::warn!(target: "http.api.sessions", session = %id, %error, "session start failed");
                 let message = "Session start failed; check the Daemon logs for the cause";

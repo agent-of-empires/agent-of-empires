@@ -2857,6 +2857,51 @@ mod tests {
         }
     }
 
+    /// A row waits only for a runtime that cannot answer or cannot keep a container. A fault of
+    /// the machine itself ends the pass, as it does for any other step.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_local_fault_while_setting_a_container_aside_ends_the_pass() {
+        use crate::containers::error::DockerError;
+        use crate::session::test_support::container_files_runtime;
+        use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+        // (runtime, what goes wrong, whether the pass goes on).
+        for (kind, fault, deferred) in [
+            (Docker, "rename", false),
+            (Docker, "inspect", true),
+            (AppleContainer, "", true),
+        ] {
+            let case = format!("{kind:?} {fault}");
+            let (temp, _app_guard, _app, _home) = isolated();
+            let (_path, containers) = container_files_runtime(temp.path(), ":");
+            let id = "1111111111111111";
+            let name = crate::containers::DockerContainer::generate_name(id);
+            let container = containers.join(&name);
+            match fault {
+                "inspect" => fs::create_dir(&container).unwrap(),
+                _ => fs::write(&container, "false").unwrap(),
+            }
+            if fault == "rename" {
+                let docker = temp.path().join("runtime-bin/docker");
+                let script = fs::read_to_string(&docker).unwrap();
+                fs::write(&docker, script.replace("mv \"$2\"", "mv /absent")).unwrap();
+            }
+            let reaped = reap_migrated_container(id, &kind.into());
+            match reaped {
+                Ok(done) => assert!(deferred && !done, "{case}"),
+                Err(error) => assert!(
+                    !deferred && matches!(error.downcast_ref(), Some(DockerError::RenameFailed(_))),
+                    "{case}: {error:#}"
+                ),
+            }
+            assert!(container.exists(), "{case}");
+            let kept = crate::containers::DockerContainer::new(id, "", kind.into()).retire();
+            let text = kept.unwrap_err().to_string();
+            assert!(!text.contains("did not start"), "{case}: {text}");
+        }
+    }
+
     /// An approved OMP takeover removes `omp` from the agent listing, but a
     /// legacy store still belongs to the identity its own contract names. The
     /// cohort has to migrate on every pass, not only while no plugin provides

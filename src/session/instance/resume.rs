@@ -71,6 +71,8 @@ pub struct PreparedLaunchReservation {
     pub generation: u64,
     pub(super) revival: Option<RevivalTarget>,
     retired: Option<Option<PrimeRootPublication>>,
+    /// Whether the session's container was set aside for one of another agent.
+    pub set_aside: bool,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -866,22 +868,21 @@ impl Instance {
         }
     }
 
+    /// Whether the container was set aside for one of another agent.
     pub fn clear_reserved_restart_container(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
         old_container: OldContainer,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let planned = if self.is_structured() && self.sandbox_info.is_some() {
             self.ensure_workspace_mount_is_project(storage, true)
         } else {
             Ok(())
         };
-        if let Err(error) = planned.and_then(|()| self.clear_old_sandbox_container(old_container)) {
-            self.fail_reserved_launch(storage, generation, &error, None, None);
-            return Err(error);
-        }
-        Ok(())
+        planned
+            .and_then(|()| self.clear_old_sandbox_container(old_container))
+            .inspect_err(|error| self.fail_reserved_launch(storage, generation, error, None, None))
     }
 
     pub fn prepare_reserved_launch_hooks(
@@ -904,13 +905,17 @@ impl Instance {
             }
         }
 
+        let mut set_aside = false;
         let retired = if old_container != OldContainer::Keep
             && self.is_sandboxed()
             && !self.is_structured()
         {
             let result = self.retire_terminal_sandbox(revival.as_ref(), old_container);
             match result {
-                Ok(publication) => Some(publication),
+                Ok((publication, aside)) => {
+                    set_aside = aside;
+                    Some(publication)
+                }
                 Err(error) => {
                     if error.is::<LaunchIndeterminateCause>() {
                         let expected = self.conversation_state();
@@ -930,6 +935,7 @@ impl Instance {
             generation,
             revival,
             retired,
+            set_aside,
         })
     }
 
@@ -1172,6 +1178,7 @@ impl Instance {
             generation,
             revival,
             retired,
+            set_aside: _,
         } = reservation;
         self.launch_created_pane = false;
         let (_title_lock, _lifecycle_lock) =
@@ -1465,22 +1472,22 @@ impl Instance {
         &self,
         revival: Option<&RevivalTarget>,
         old_container: OldContainer,
-    ) -> Result<Option<PrimeRootPublication>> {
+    ) -> Result<(Option<PrimeRootPublication>, bool)> {
         if matches!(old_container, OldContainer::Replace { .. }) {
             DockerContainer::from_session_id(&self.id)
                 .yields_to_agent(&self.container_agent_identity()?)?;
         }
         let publication = self.prime_root_publication(true);
         self.kill_for_revival_locked(revival)?;
-        self.clear_old_sandbox_container(old_container)?;
-        Ok(publication)
+        let set_aside = self.clear_old_sandbox_container(old_container)?;
+        Ok((publication, set_aside))
     }
 
     /// A failure fails the restart: relaunching into the old container would run the new tool
-    /// against the previous tool's config store.
-    fn clear_old_sandbox_container(&self, old_container: OldContainer) -> Result<()> {
+    /// against the previous tool's config store. Whether the container was set aside.
+    fn clear_old_sandbox_container(&self, old_container: OldContainer) -> Result<bool> {
         if !self.is_sandboxed() || old_container == OldContainer::Keep {
-            return Ok(());
+            return Ok(false);
         }
         let mut container = DockerContainer::from_session_id(&self.id);
         if let OldContainer::Replace { built_for } = old_container {
@@ -1491,7 +1498,7 @@ impl Instance {
             container.recover_aside(recorded)?;
             // One already built for this agent stays: an earlier switch away from it failed.
             if !container.yields_to_agent(&self.container_agent_identity()?)? {
-                return Ok(());
+                return Ok(false);
             }
             // The launch tells a labelled container's tool itself. It takes an unlabelled one for
             // the session's, so that one comes back only for the tool it was built for.
@@ -1503,7 +1510,8 @@ impl Instance {
             if container.is_running()? {
                 container.stop().map_err(plainly(NOT_STOPPED))?;
             }
-            return Ok(container.set_aside(&aside)?);
+            container.set_aside(&aside)?;
+            return Ok(true);
         }
         match container.discard() {
             crate::containers::Teardown::Removed => {
@@ -1512,9 +1520,9 @@ impl Instance {
                     session = %self.id,
                     "removed sandbox container; it will be recreated on start"
                 );
-                Ok(())
+                Ok(false)
             }
-            crate::containers::Teardown::AlreadyGone => Ok(()),
+            crate::containers::Teardown::AlreadyGone => Ok(false),
             crate::containers::Teardown::Failed(e) => anyhow::bail!(
                 "failed to remove sandbox container {}; remove it before restarting, or the \
                  restart reuses it: {e}",

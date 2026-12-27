@@ -1611,12 +1611,16 @@ mod tests {
         let fails = runtime.path().join("run-fails");
         let (_state, store) = native(&instance).await;
         // Each step switches from one tool to the other, or only starts again (`None`).
-        for (from, to, run, comes_back) in [
-            (Some("fish"), "bash", "create", false),
-            (None, "bash", "start", false),
-            (Some("bash"), "fish", "create", true),
+        // The switch that creates a container is undone, as when its agent cannot start.
+        for (from, to, run, created) in [
+            (Some("fish"), "bash", "create", None),
+            (None, "bash", "start", None),
+            (Some("bash"), "fish", "create", Some(false)),
+            (Some("fish"), "bash", "nothing", Some(true)),
+            (None, "fish", "create", Some(false)),
         ] {
             let case = format!("{from:?} to {to}, {run} fails");
+            let comes_back = to == "fish";
             std::fs::write(&fails, run).unwrap();
             let (store, mut instance) = (store.clone(), instance.clone());
             instance.tool = to.into();
@@ -1633,13 +1637,16 @@ mod tests {
                     instance.clear_reserved_restart_container(&*store, generation, old)?;
                 }
                 let hook = &mut Instance::mint_before_start_env;
-                instance
-                    .ensure_structured_agent_container_in(&*store, hook)
-                    .map(|(_, created)| created)
+                let (container, created) =
+                    instance.ensure_structured_agent_container_in(&*store, hook)?;
+                if created {
+                    container.undo_switch(to)?;
+                }
+                anyhow::Ok(created)
             })
             .await
             .unwrap();
-            assert_eq!(launched.ok(), comes_back.then_some(false), "{case}");
+            assert_eq!(launched.ok(), created, "{case}");
             let now = std::fs::read_to_string(&old).unwrap();
             assert_eq!(now == *name, comes_back, "{case}: {now}");
         }

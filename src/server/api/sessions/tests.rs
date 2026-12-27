@@ -13055,20 +13055,31 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
     Ok(())
 }
 
-/// A switch that cannot keep the old container leaves the session on its agent, in both views:
-/// on Apple Container before anything stops, on Docker when an earlier container is still aside.
+/// A switch that fails before the new agent runs leaves the session on its agent and keeps its
+/// container, in both views, and tells the user so without the runtime's own output.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
 async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Result<()> {
     use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
-    for (runtime, structured) in [
-        (AppleContainer, false),
-        (AppleContainer, true),
-        (Docker, false),
-        (Docker, true),
-    ] {
-        let case = format!("{runtime:?} structured={structured}");
+    // (runtime, what goes wrong, what the user reads, the container's state after it).
+    let rows = [
+        (AppleContainer, "cannot keep", "", Some("true")),
+        (Docker, "one aside", "more than one sandbox", Some("true")),
+        (Docker, "check", "could not start the new agent", None),
+        (
+            Docker,
+            "no image",
+            "could not start the new agent",
+            Some("false"),
+        ),
+    ];
+    let views = [false, true];
+    for ((runtime, fault, says, left), structured) in rows
+        .into_iter()
+        .flat_map(|row| views.map(|structured| (row, structured)))
+    {
+        let case = format!("{runtime:?} {fault} structured={structured}");
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_app_state(|state| {
             state.has_acknowledged_agent_hooks = true;
@@ -13102,8 +13113,13 @@ async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Res
             container_workdir: None,
             workspace_root_identity: None,
         });
-        std::fs::write(containers.join(&name), "true")?;
-        if runtime == Docker {
+        if fault == "check" {
+            // The fake runtime cannot read a directory, so every inspect of it fails.
+            std::fs::create_dir(containers.join(&name))?;
+        } else {
+            std::fs::write(containers.join(&name), "true")?;
+        }
+        if fault == "one aside" {
             std::fs::write(containers.join(format!("old-{name}")), "false")?;
         }
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
@@ -13124,20 +13140,33 @@ async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Res
         .into_response();
         let answer = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
         let answer = String::from_utf8_lossy(&answer);
-        let says = match runtime {
-            AppleContainer => "stays on its current agent",
-            _ => "more than one sandbox container",
-        };
         assert!(answer.contains(says), "{case}: {answer}");
+        let shown = state.instances.read().await[0].last_error.clone();
+        let shown = shown.as_deref().unwrap_or_default();
+        for text in [&*answer, shown] {
+            assert!(!text.contains("irectory"), "{case}: {text}");
+            assert!(!text.contains("container not found"), "{case}: {text}");
+        }
+        if fault != "one aside" {
+            assert!(
+                answer.contains("stays on its current agent"),
+                "{case}: {answer}"
+            );
+        }
+        if left != Some("true") {
+            assert!(
+                answer.contains(shown) && !shown.is_empty(),
+                "{case}: {shown}"
+            );
+        }
         let stored = Storage::open_unwatched("default")?.load()?.remove(0);
         assert_eq!(stored.tool, "codex", "{case}");
         let untouched = stored.lifecycle_generation == row.lifecycle_generation;
         assert_eq!(untouched, runtime == AppleContainer, "{case}: refused late");
-        assert_eq!(
-            std::fs::read_to_string(containers.join(&name))?,
-            "true",
-            "{case}: the container was stopped"
-        );
+        let container = containers.join(&name);
+        assert!(container.exists(), "{case}: the container is gone");
+        let state = std::fs::read_to_string(container).ok();
+        assert_eq!(state.as_deref(), left, "{case}: the container");
     }
     Ok(())
 }

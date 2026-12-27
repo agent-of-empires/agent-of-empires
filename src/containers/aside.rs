@@ -303,6 +303,18 @@ impl DockerContainer {
         Ok(())
     }
 
+    /// Undoes a switch to the agent that `identity` names, which set a container aside and whose
+    /// agent never ran: removes the one built for it and takes the replaced one back.
+    pub fn undo_switch(&self, identity: &str) -> Result<()> {
+        if self.asides()?.is_empty() {
+            return Ok(());
+        }
+        if self.exists()? && self.agent_tool()?.as_deref() == Some(identity) {
+            self.remove(true)?;
+        }
+        self.restore_aside()
+    }
+
     /// Whether a container is still set aside, as this launch last saw it.
     pub(crate) fn has_aside(&self) -> bool {
         self.aside
@@ -320,10 +332,19 @@ impl DockerContainer {
     /// Frees the container's name for a new one. Refuses a running container.
     pub(crate) fn set_aside(&mut self, aside: &Aside) -> Result<()> {
         self.ensure_replaceable()?;
+        self.rename_aside(aside, |text, error| plainly(text)(error))
+    }
+
+    /// `tell` maps a failure of the runtime, given the text a user would read.
+    fn rename_aside(
+        &mut self,
+        aside: &Aside,
+        tell: impl Fn(&'static str, DockerError) -> DockerError,
+    ) -> Result<()> {
         let to = aside.name(&self.name);
         self.runtime
             .rename(&self.name, &to)
-            .map_err(plainly(NOT_SET_ASIDE))?;
+            .map_err(|error| tell(NOT_SET_ASIDE, error))?;
         // A rename does not refuse a container that came up since it was seen stopped.
         match self.runtime.is_container_running(&to) {
             Ok(false) => {
@@ -333,8 +354,8 @@ impl DockerContainer {
             running => {
                 self.runtime
                     .rename(&to, &self.name)
-                    .map_err(plainly(NOT_NAMED_BACK))?;
-                running.map_err(plainly(NOT_SET_ASIDE))?;
+                    .map_err(|error| tell(NOT_NAMED_BACK, error))?;
+                running.map_err(|error| tell(NOT_SET_ASIDE, error))?;
                 Err(DockerError::ContainerKept(
                     "The sandbox container was started meanwhile, so AoE kept it. Stop it, then \
                      try again"
@@ -344,18 +365,26 @@ impl DockerContainer {
         }
     }
 
-    /// [`Self::set_aside`] once the mounts are outdated: whatever container the session has must not run
-    /// on its old mounts again.
+    /// [`Self::set_aside`] once the mounts are outdated: whatever container the session has must
+    /// not run on its old mounts again. A failure of the runtime comes back as it is, since a
+    /// store migration tells one that cannot answer from a local fault.
     pub(crate) fn retire(&mut self) -> Result<()> {
         if self.exists()? {
-            return self.set_aside(&Aside::Retired);
+            if !self.runtime.supports_rename() {
+                return Err(DockerError::ContainerKept(format!(
+                    "The session needs a new sandbox container. {} cannot keep the old one until \
+                     the new one works, so AoE left the old one in place. To go on, {RECREATE}. \
+                     That deletes the files the session wrote outside its mounts",
+                    self.runtime.base.name
+                )));
+            }
+            self.ensure_replaceable()?;
+            return self.rename_aside(&Aside::Retired, |_, error| error);
         }
         let retired = Aside::Retired.name(&self.name);
         for name in self.asides()? {
             if name != retired {
-                self.runtime
-                    .rename(&name, &retired)
-                    .map_err(plainly(NOT_SET_ASIDE))?;
+                self.runtime.rename(&name, &retired)?;
             }
         }
         Ok(())
