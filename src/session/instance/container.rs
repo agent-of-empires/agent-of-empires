@@ -3793,7 +3793,9 @@ sandbox = "always"
                 let told = migrate();
                 assert_eq!(told.len(), 1, "{case}: {told:?}");
                 assert!(told[0].contains("was not moved"), "{case}: {told:?}");
-                let named = format!("`{}`", copy.display());
+                // The reason names the real path; CI reaches the temp dir through a link.
+                let parent = copy.parent().unwrap().canonicalize().unwrap();
+                let named = format!("`{}`", parent.join(copy.file_name().unwrap()).display());
                 assert!(told[0].contains(&named), "{case}: {told:?}");
             } else if case.contains("restart") {
                 instance
