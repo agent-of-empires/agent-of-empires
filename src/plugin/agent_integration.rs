@@ -1726,6 +1726,22 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             display_command(&mount.container_dir),
         ));
     }
+    if let Some(login) = integration
+        .credential
+        .as_ref()
+        .filter(|_| applies_sandbox_mounts(plugin_id, integration))
+        .and_then(|credential| credential.login.as_ref())
+    {
+        lines.push(format!(
+            "  sandbox login: runs {}",
+            login
+                .argv
+                .iter()
+                .map(|arg| display_arg(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
     if let Some(acp) = &integration.acp {
         let inherited = takes_over
             .then(|| crate::acp::AgentRegistry::builtin_env_for(&integration.tool))
@@ -5386,6 +5402,18 @@ api_version = 36
             ),
             "{applied}"
         );
+        for (dir, listed) in [(".claude", true), (".elsewhere", false)] {
+            let mut own = integration("claude", dir);
+            let (_, bundled) = crate::plugin::bundled_agents::credentials()
+                .find(|(tool, _)| *tool == "claude")
+                .unwrap();
+            let mut credential = bundled.clone();
+            credential.login.as_mut().unwrap().argv = vec!["claude-next".into(), "sign in".into()];
+            own.credential = Some(credential);
+            let lines = shown("aoe.claude", &own);
+            let line = "  sandbox login: runs claude-next 'sign in'";
+            assert_eq!(lines.contains(line), listed, "{lines}");
+        }
         let fallback = shown("aoe.claude", &integration("claude", ".elsewhere"));
         assert!(
             fallback

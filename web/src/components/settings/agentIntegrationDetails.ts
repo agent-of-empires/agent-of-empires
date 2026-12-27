@@ -208,6 +208,8 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       }`,
     );
   }
+  const login = agent.credential?.login;
+  if (login) details.push(`sandbox login: runs ${login.argv.map(displayArg).join(" ")}`);
   const acp = agent.acp;
   if (acp) {
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);
