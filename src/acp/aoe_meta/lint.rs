@@ -52,6 +52,8 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
     let mut started: HashSet<(String, String)> = HashSet::new();
     // Held back: the first result can show a session the runtime drops.
     let mut replays: Vec<(String, Finding)> = Vec::new();
+    // The first result's line and the sessions it admits.
+    let mut selected: Option<(usize, HashSet<String>)> = None;
     // Subagent sessions the runtime admits next to the current one.
     let mut children: HashSet<String> = HashSet::new();
     // Every `(parent, child)` announcement: a result can admit earlier ones.
@@ -87,10 +89,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 keys.clear();
                 leases.clear();
                 runs.clear();
-                // Before the first result nothing is replaced.
-                if session.is_some() {
-                    started.clear();
-                }
+                started.clear();
                 order.session_reset();
             }
             if session.as_deref() != Some(id) {
@@ -101,7 +100,9 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                     }
                 }
                 if session.is_none() {
-                    replays.retain(|(of, _)| of == id || children.contains(of));
+                    let mut admitted = children.clone();
+                    admitted.insert(id.to_string());
+                    selected = Some((n, admitted));
                 }
             }
             session = Some(id.to_string());
@@ -333,6 +334,10 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             "no _meta.aoe.proxy hello on an initialize response".into(),
         );
     }
+    // At the end: a held frame can be delivered after the result that drops it.
+    if let Some((line, admitted)) = &selected {
+        replays.retain(|(of, f)| f.line > *line || admitted.contains(of));
+    }
     findings.extend(replays.into_iter().map(|(_, finding)| finding));
     findings.sort_by_key(|f| f.line);
     findings
@@ -478,15 +483,15 @@ mod tests {
             update("other", "a", None),
             update("other", "a", None),
             update("s", "a", None),
-            new_session("s"),
             update("s", "a", None),
+            new_session("s"),
         ]
         .join("\n");
         let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
             .into_iter()
             .map(|f| f.line)
             .collect();
-        assert_eq!(found, [5]);
+        assert_eq!(found, [4]);
     }
 
     #[test]
