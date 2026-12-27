@@ -922,12 +922,6 @@ impl ContainerRuntime {
         )
     }
 
-    /// Whether the engine runs in a VM on this machine that shares its files. Such an engine can
-    /// keep hold of a stopped container's folder; one that reads the same files cannot.
-    pub(super) fn shares_folders_with_a_vm(&self) -> bool {
-        matches!(self.host_files(), HostFiles::Shared | HostFiles::SharedHome)
-    }
-
     fn host_files(&self) -> HostFiles {
         let Ok(engine) = super::execution::RuntimeExecutionSnapshot::capture(self) else {
             return HostFiles::Unseen;

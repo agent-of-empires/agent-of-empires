@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::session::attach_project::{
-    AttachMetadataUnconfirmed, AttachMoveFailed, AttachOutcome, AttachPrimaryRecovered,
+    AttachMetadataUnconfirmed, AttachOutcome, AttachPrimaryRecovered,
     AttachPrimaryRecoveryRequired, AttachRefusedWithRetainedPaths, AttachReplanRefused,
     AttachRollbackIncomplete, AttachRolledBack, ExistingBranch,
 };
@@ -217,23 +217,19 @@ pub(crate) async fn attach_project(
             &instance,
             plan,
             quiesced.lifecycle_generation,
-            remove_container,
         )
     })
     .await;
     let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(mut error) => {
-            let container =
-                container_stopped.then(|| crate::containers::DockerContainer::from_session_id(id));
-            let held = container
-                .as_ref()
-                .filter(|_| error.is::<AttachMoveFailed>())
-                .and_then(|container| container.still_holds_folder(&format!("{error:#}")));
-            let removed = remove_container
-                && container
-                    .is_some_and(|container| !container.exists_under_any_name().unwrap_or(true));
-            if removed {
+            let held = container_stopped
+                .then(|| {
+                    crate::containers::DockerContainer::from_session_id(id)
+                        .still_holds_folder(&format!("{error:#}"))
+                })
+                .flatten();
+            if container_stopped && remove_container {
                 error = error.context(
                     "The session's sandbox container had already been removed; the next start \
                      creates a new one",
@@ -524,7 +520,7 @@ mod tests {
         support::refresh_canonical_metadata_for_test(&state).await;
 
         let error = run_blocking(&state, "default", &id, move |storage| {
-            attach_planned(storage, &row.id, &row, planned, None, false)
+            attach_planned(storage, &row.id, &row, planned, None)
         })
         .await
         .unwrap_err();
@@ -610,7 +606,7 @@ mod tests {
                     crate::session::anchored_fs::FAIL_SYNC_ONCE
                         .set(disk.sessions_path().parent().map(Path::to_path_buf));
                 }
-                attach_planned(storage, &row.id, &row, plan, None, false)
+                attach_planned(storage, &row.id, &row, plan, None)
             })
             .await
             .unwrap_err();

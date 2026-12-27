@@ -564,9 +564,28 @@ impl HomeView {
     }
 
     pub(super) fn confirm_container_removal(&mut self) {
-        let Some(removal) = self.pending_container_removal.take() else {
+        let Some(mut removal) = self.pending_container_removal.take() else {
             return;
         };
+        if let crate::tui::session_feed::SessionRequest::Trash {
+            body,
+            expected_epoch,
+        } = &mut removal.request
+        {
+            // The user agreed for a session in the trash, not for one restored since.
+            let current = self
+                .get_instance(&removal.id)
+                .filter(|row| row.is_trashed())
+                .map(|row| (row.lifecycle_generation, row.source_profile.clone()));
+            let epoch = self.session_feed.applied_epoch();
+            let (Some((generation, profile)), Some(epoch)) = (current, epoch) else {
+                self.flash_status("The session changed meanwhile, so AoE kept its container");
+                return;
+            };
+            body.expected_generation = Some(generation);
+            body.expected_profile = Some(profile);
+            *expected_epoch = epoch.to_owned();
+        }
         if let Err(error) = self
             .session_feed
             .submit_request(removal.id, removal.request)
@@ -1447,19 +1466,8 @@ impl HomeView {
                             reason,
                             container_removal_required: true,
                         } => {
-                            // The question is about the session as it is now: the Daemon refuses
-                            // the answer once the session was restored or changed since.
-                            let Some(row) = self
-                                .session_feed
-                                .applied_session(&id)
-                                .filter(|row| row.trashed_at.is_some())
-                            else {
-                                continue;
-                            };
                             let body = crate::daemon::TrashSessionBody {
                                 remove_container: true,
-                                expected_generation: Some(row.lifecycle_generation),
-                                expected_profile: Some(row.profile.clone()),
                                 ..Default::default()
                             };
                             self.container_removal_queue.push(ContainerRemoval {
