@@ -2876,9 +2876,10 @@ async fn save_assignment(
                     });
                 }
                 // The row may hold a newer change from the event log, or this one and then a tool
-                // swap. Only the launch that issued it completes one the row already recorded.
+                // swap. A worker's own launch alone completes one the row already recorded.
                 let newest = row.acp_change_seq < Some(assignment_seq)
-                    || (correlated && row.acp_change_seq == Some(assignment_seq));
+                    || (row.acp_change_seq == Some(assignment_seq)
+                        && (correlated || issuing_epoch.is_none()));
                 if newest {
                     apply_acp_session_change(row, &id, Some(&change), correlated, true);
                     row.acp_change_seq = Some(assignment_seq);
