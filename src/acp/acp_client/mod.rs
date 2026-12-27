@@ -193,6 +193,8 @@ struct SessionState {
     rate_limit_rejections: Arc<rate_limit::CapturedWindows>,
     /// Deadline per window that has no reset and no turn yet.
     unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    /// When the report that last set each window's state was received, in epoch ms.
+    window_set_at: Arc<std::sync::Mutex<HashMap<String, i64>>>,
     turns: Arc<TurnTracker>,
     claims: Arc<aoe_ingress::Claims>,
     /// The pinned execution's card headers; unset falls back to the profile's.
@@ -260,6 +262,7 @@ impl Default for SessionState {
             cancel_deadline: Arc::default(),
             rate_limit_rejections: Arc::default(),
             unowned_windows: Arc::default(),
+            window_set_at: Arc::default(),
             turns: Arc::default(),
             claims: Arc::default(),
             tool_presentations: std::sync::OnceLock::new(),

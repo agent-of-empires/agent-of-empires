@@ -639,7 +639,7 @@ impl Session {
                 self.session_from_storage = false;
                 self.shared.turns.end(owner);
                 // Before the replay below, which may arm the new conversation.
-                clear_captured_rejections(&self.shared.rate_limit_rejections);
+                self.shared.forget_windows();
                 self.shared.between_prompt.reset_for_prompt();
                 for event in self.shared.aoe.session_reset() {
                     self.shared.emit(event).await;

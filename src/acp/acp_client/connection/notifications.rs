@@ -78,6 +78,9 @@ fn received_ms(received_at: Option<i64>, now_ms: i64) -> i64 {
 /// How long a rejected window with no reset, reported between turns, waits for one.
 const UNOWNED_WINDOW_MS: i64 = 60_000;
 
+/// Windows whose receipt time is remembered, as their names are agent text.
+const MAX_WINDOW_TIMES: usize = 64;
+
 pub(super) struct Shared {
     pub(super) event_tx: mpsc::Sender<Event>,
     /// Admits only the lifecycle-selected native session; everything the
@@ -122,6 +125,7 @@ pub(super) struct Shared {
     /// Rejected quota windows, each with its reset when one was reported (#3028, #3152).
     pub(super) rate_limit_rejections: Arc<CapturedWindows>,
     unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    window_set_at: Arc<std::sync::Mutex<HashMap<String, i64>>>,
     /// Epoch-ms the latest turn opened; an adopted turn's real start is unknown.
     turn_started_ms: AtomicI64,
     turns_opened: AtomicU64,
@@ -213,6 +217,7 @@ impl Shared {
             turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             unowned_windows: state.unowned_windows.clone(),
+            window_set_at: state.window_set_at.clone(),
             turn_started_ms: AtomicI64::new(0),
             turns_opened: AtomicU64::new(0),
             cancel_deadline: state.cancel_deadline.clone(),
@@ -956,12 +961,49 @@ impl Shared {
             return false;
         }
         let window = report.window.clone().unwrap_or_default();
+        let rejected = report.status == RateLimitStatus::Rejected
+            && report.overage != Some(OverageStatus::Allowed);
+        let kept = || {
+            let captures = self.rate_limit_rejections.lock();
+            captures
+                .expect("rate-limit capture mutex poisoned")
+                .get(&window)
+                .copied()
+        };
+        let mut set_at = self
+            .window_set_at
+            .lock()
+            .expect("window times mutex poisoned");
+        // The gate can release reports out of receipt order. Keep what that order gives:
+        // an older one only dates a window left undated, with a reset then still ahead.
+        if let Some(&newer) = set_at.get(&window).filter(|&&newer| received_ms < newer) {
+            let dates = rejected
+                && report
+                    .resets_at
+                    .as_deref()
+                    .and_then(|at| crate::time::Timestamp::parse_rfc3339(at).ok())
+                    .is_some_and(|at| at.as_unix_secs() > newer / 1000);
+            if !dates || kept() != Some(None) {
+                return false;
+            }
+        }
         let mut unowned = self
             .unowned_windows
             .lock()
             .expect("unowned windows mutex poisoned");
         let retained =
             record_primitive_rate_limit(&self.rate_limit_rejections, report, received_ms / 1000);
+        // An undated rejection that leaves a kept reset in place sets nothing.
+        if !rejected || (retained && (report.resets_at.is_some() || kept() == Some(None))) {
+            let at = set_at.entry(window.clone()).or_insert(received_ms);
+            *at = received_ms.max(*at);
+            if set_at.len() > MAX_WINDOW_TIMES {
+                let oldest = set_at.iter().min_by_key(|(_, at)| **at);
+                if let Some(oldest) = oldest.map(|(window, _)| window.clone()) {
+                    set_at.remove(&oldest);
+                }
+            }
+        }
         if retained && report.resets_at.is_none() && !self.turn_open() {
             unowned.insert(window, received_ms.saturating_add(UNOWNED_WINDOW_MS));
         } else {
@@ -972,6 +1014,10 @@ impl Shared {
 
     /// The opening turn takes the windows still in time; the late ones are dropped.
     fn claim_unowned_windows(&self, now_ms: i64) {
+        let mut set_at = self
+            .window_set_at
+            .lock()
+            .expect("window times mutex poisoned");
         let mut unowned = self
             .unowned_windows
             .lock()
@@ -983,8 +1029,18 @@ impl Shared {
         for (window, deadline) in unowned.drain() {
             if now_ms > deadline && captures.get(&window) == Some(&None) {
                 captures.remove(&window);
+                set_at.remove(&window);
             }
         }
+    }
+
+    /// For a new prompt or conversation, which no earlier report concerns.
+    pub(super) fn forget_windows(&self) {
+        clear_captured_rejections(&self.rate_limit_rejections);
+        self.window_set_at
+            .lock()
+            .expect("window times mutex poisoned")
+            .clear();
     }
 
     /// The limit a failed prompt hit: from the turn's `turn_error` when one came, else from
@@ -1399,6 +1455,38 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key(""));
+    }
+
+    /// Reports of one window applied out of order end as receipt order would.
+    #[tokio::test]
+    async fn an_older_report_applied_late_does_not_undo_a_newer_one() {
+        use serde_json::json;
+        const FAR: &str = "2100-01-01T00:00:00Z";
+        let far = Some(Some(4_102_444_800));
+        let dated = json!({"status": "rejected", "resets_at": FAR});
+        let past = json!({"status": "rejected", "resets_at": "1970-01-01T00:02:30Z"});
+        let undated = json!({"status": "rejected"});
+        let allowed = json!({"status": "allowed"});
+        // The first is received at 200 s, the second at 100 s.
+        for (newer, older, want) in [
+            (&dated, &allowed, far),
+            (&allowed, &dated, None),
+            (&undated, &dated, far),
+            (&undated, &past, Some(None)),
+        ] {
+            let (shared, _event_rx) = echo_shared(true);
+            for (report, stamp) in [(newer, 200), (older, 100)] {
+                let report = serde_json::from_value(report.clone()).unwrap();
+                shared.record_window(&report, Some(stamp), now_ms(), None);
+            }
+            let got = shared
+                .rate_limit_rejections
+                .lock()
+                .unwrap()
+                .get("")
+                .copied();
+            assert_eq!(got, want, "{newer} then {older}");
+        }
     }
 
     /// A cancelled turn that ends normally does not consume a kept rejected window.

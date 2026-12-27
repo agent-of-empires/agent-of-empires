@@ -244,7 +244,7 @@ impl Session {
             tokio::select! {
                 biased;
                 _gate = shared.aoe.lifecycle_gate.lock() => {
-                    clear_captured_rejections(&shared.rate_limit_rejections);
+                    shared.forget_windows();
                     *shared.turn_error.lock().expect("turn error mutex poisoned") = None;
                     shared.adopted_turn_signals_lost.store(false, Ordering::Relaxed);
                     break shared.prompt_epoch.fetch_add(1, Ordering::Relaxed) + 1;
