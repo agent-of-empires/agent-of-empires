@@ -413,6 +413,7 @@ pub(crate) fn build_test_app_state_with_event_capacity(
             .expect("MCP login manager"),
         ),
         mcp_callback_base: None,
+        remote_serve_url: None,
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: None,
         push_login_gate: tokio::sync::Mutex::new(()),
