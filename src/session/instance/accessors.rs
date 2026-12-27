@@ -300,8 +300,8 @@ impl Instance {
             return crate::agents::get_agent(&self.tool);
         }
         crate::agents::execution_definition(&self.tool, &self.command).or_else(|| {
-            crate::agents::native_definition(&self.tool)?;
-            self.execution_agent().ok()
+            crate::agents::native_definition(&self.tool)
+                .filter(|agent| self.launch_invokes_resolved_agent_directly(agent))
         })
     }
 

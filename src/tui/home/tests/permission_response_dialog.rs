@@ -78,13 +78,22 @@ fn takeover_gives_native_keys_only_to_the_retained_native_command() {
     );
     assert!(crate::agents::get_agent("claude").is_none());
 
-    for (command, opens) in [
-        ("claude", true),
-        ("claude --verbose", true),
-        ("claude-next", false),
-        ("/opt/wrappers/claude --verbose", false),
+    for (command, override_command, opens) in [
+        ("claude", "", true),
+        ("claude --verbose", "", true),
+        ("claude-next", "", false),
+        // An override hides the declaration; the plugin's command still gets no native keys.
+        ("claude-next", "my-claude", false),
+        ("/opt/wrappers/claude --verbose", "", false),
     ] {
         let mut env = create_test_env_empty();
+        let config = if override_command.is_empty() {
+            String::new()
+        } else {
+            format!("[session.agent_command_override]\nclaude = \"{override_command}\"\n")
+        };
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::write(app_dir.join("config.toml"), config).unwrap();
         let id = add_session_with_tool(&mut env.view, "session-one", "claude");
         env.view.mutate_instance(&id, |inst| {
             inst.status = Status::Idle;
@@ -104,6 +113,35 @@ fn takeover_gives_native_keys_only_to_the_retained_native_command() {
             ));
         }
     }
+}
+
+/// A plain `claude` row under a takeover answers with the plugin's keys, not the bundled ones.
+#[test]
+#[serial]
+fn takeover_answers_with_the_declared_reply_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+    crate::session::test_support::install_agent_plugin(
+        "aoe.claude",
+        "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 28\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n[agent_integrations.reply_fallback]\nallow = [{ kind = \"literal\", value = \"y\" }]\ndeny = [{ kind = \"literal\", value = \"n\" }]\n",
+    );
+    let mut env = create_test_env_empty();
+    let id = add_session_with_tool(&mut env.view, "session-one", "claude");
+    env.view
+        .mutate_instance(&id, |inst| inst.status = Status::Idle);
+    env.view.selected_session = Some(id);
+    let _ = env.view.handle_key(key(KeyCode::Char('a')), None);
+    let Some(PermissionResponseTarget::Declared { agent, .. }) =
+        &env.view.pending_permission_response
+    else {
+        panic!("expected the declaration's response");
+    };
+    agent.with_definition(|definition| {
+        let response = definition.permission_response.unwrap();
+        assert_eq!(response.allow, [crate::agents::KeyToken::Literal("y")]);
+        assert_eq!(response.deny, [crate::agents::KeyToken::Literal("n")]);
+    });
 }
 
 #[test]
