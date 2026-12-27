@@ -345,8 +345,8 @@ fn recorded_path(admin: &Path) -> Option<PathBuf> {
     Some(Path::new(recorded.trim()).parent()?.to_path_buf())
 }
 
-/// The admin directory in the session's repository whose recorded path satisfies `wanted`.
-fn find_record(inst: &Instance, wanted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+/// The session's admin directory while git records its checkout in the holding area.
+fn holding_record(inst: &Instance) -> Option<PathBuf> {
     let info = inst.worktree_info.as_ref()?;
     let repo = git2::Repository::open(&info.main_repo_path).ok()?;
     let records = repo.commondir().join("worktrees").canonicalize().ok()?;
@@ -354,31 +354,31 @@ fn find_record(inst: &Instance, wanted: impl Fn(&Path) -> bool) -> Option<PathBu
         .ok()?
         .flatten()
         .map(|entry| entry.path())
-        .find(|admin| recorded_path(admin).is_some_and(|path| wanted(&path)))
+        .find(|admin| recorded_path(admin).is_some_and(|path| is_holding_path(&path, &inst.id)))
 }
 
-/// Whether Trash moved the checkout but a crash lost its new path, so that whatever is at
-/// `project_path` now is not the checkout.
-pub(crate) fn has_unsaved_move(inst: &Instance) -> bool {
+/// The checkout in the holding area when Trash moved it but a crash lost its new path. Whatever is
+/// at `project_path` then is not the checkout.
+pub(crate) fn unsaved_move(inst: &Instance) -> Option<PathBuf> {
     let original = Path::new(&inst.project_path);
-    inst.pre_trash_project_path.is_none()
-        && is_managed_single_worktree(inst)
-        && !is_holding_path(original, &inst.id)
-        && find_record(inst, |path| is_holding_path(path, &inst.id))
-            .is_some_and(|record| checkout_record(inst, original) != Some(record))
+    if inst.pre_trash_project_path.is_some()
+        || !is_managed_single_worktree(inst)
+        || is_holding_path(original, &inst.id)
+    {
+        return None;
+    }
+    let holding = trash_holding_path(original, &inst.id).filter(|path| path.exists())?;
+    (checkout_record(inst, original) != Some(holding_record(inst)?)).then_some(holding)
 }
 
-/// Whether the checkout is gone from `project_path` while git still records it there: something
+/// Whether the checkout is gone from the holding area while git still records it there: something
 /// other than git moved or deleted it.
-pub(crate) fn checkout_left_without_git(inst: &Instance) -> bool {
+pub(crate) fn left_holding_without_git(inst: &Instance) -> bool {
     let current = Path::new(&inst.project_path);
     is_managed_single_worktree(inst)
+        && is_holding_path(current, &inst.id)
         && matches!(current.try_exists(), Ok(false))
-        && find_record(inst, |path| {
-            path == current
-                || (is_holding_path(current, &inst.id) && is_holding_path(path, &inst.id))
-        })
-        .is_some()
+        && holding_record(inst).is_some()
 }
 
 /// The admin directory that the `.git` file at `original` names, if it is in the session's repository.
@@ -542,7 +542,7 @@ fn point_at_unsaved_move(inst: &mut Instance) -> Result<(), String> {
     if holding_matches_registered_worktree(inst, &holding, &original) {
         inst.pre_trash_project_path = Some(inst.project_path.clone());
         inst.project_path = holding.to_string_lossy().into_owned();
-    } else if has_unsaved_move(inst) && original.exists() {
+    } else if original.exists() && unsaved_move(inst).is_some() {
         return Err(format!(
             "the checkout was moved to {}, and the files at {} are not it; move those files \
              somewhere else and restore again",
@@ -552,7 +552,7 @@ fn point_at_unsaved_move(inst: &mut Instance) -> Result<(), String> {
     } else if holding.exists() && !original.exists() {
         return Err(format!(
             "the checkout is in {0}, but git could not confirm that it belongs to this session; \
-             try again, or run `git worktree move '{0}' '{1}'` in its repository and restore again",
+             try again, or run `git worktree move -f -f '{0}' '{1}'` in its repository and restore again",
             holding.display(),
             original.display()
         ));

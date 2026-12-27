@@ -12521,7 +12521,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         "path reused",
         "checked out again",
         "unsaved move",
-        "moved out after a failed purge",
+        "moved out",
     ] {
         // Only a default branch goes back to its original path.
         let branch = match case {
@@ -12565,18 +12565,15 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         match case {
             "path reused" => std::fs::remove_dir_all(&holding)?,
             "checked out again" => {
-                std::fs::remove_dir_all(&holding)?;
-                let original = original.to_str().unwrap();
-                run_git(&bare, &["worktree", "add", "-f", original, branch]);
+                let (holding, original) = (holding.to_str().unwrap(), original.to_str().unwrap());
+                run_git(&bare, &["worktree", "remove", "-f", "-f", holding]);
+                run_git(&bare, &["worktree", "add", original, branch]);
             }
             "unsaved move" => {
                 row.project_path = row.pre_trash_project_path.take().unwrap();
                 run_git(&holding, &["checkout", "-b", "other"]);
             }
-            "moved out after a failed purge" => {
-                row.record_failed_purge(false);
-                std::fs::rename(&holding, &moved_out)?;
-            }
+            "moved out" => std::fs::rename(&holding, &moved_out)?,
             _ => {}
         }
         let unrelated = original.join("unrelated");
@@ -12627,8 +12624,8 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         let kept_in_trash = matches!(case, "repair fails" | "unsaved move");
         assert_eq!(holding.exists(), kept_in_trash, "{case}");
         assert_eq!(unrelated.exists(), case != "returned", "{case}");
-        assert_eq!(git.branch_exists(branch)?, case != "path reused", "{case}");
-        if case == "moved out after a failed purge" {
+        assert!(git.branch_exists(branch)?, "{case}");
+        if case == "moved out" {
             // What the kept record is for: git can take the checkout back.
             let moved_out = moved_out.to_str().unwrap();
             run_git(&bare, &["worktree", "repair", moved_out]);
