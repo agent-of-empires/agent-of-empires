@@ -1,6 +1,7 @@
 //! The Filter dialog: the rows its picks leave.
 
 use super::*;
+use crate::session::config::update_config;
 use crate::tui::home::session_filter::StatusPick;
 
 /// Three sessions with distinct Statuses and Agents, refreshed into the list.
@@ -132,4 +133,15 @@ fn unread_is_a_choice_of_its_own_and_idle_leaves_it_out() {
     env.view.handle_key(key(KeyCode::Char('u')), None);
     env.view.handle_key(key(KeyCode::Char('i')), None);
     assert_eq!(titles(&env), vec!["read"]);
+
+    // Turned off meanwhile, for example in the dashboard.
+    env.view.handle_key(key(KeyCode::Char('u')), None);
+    update_config(|config| config.session.unread_indicator = false).unwrap();
+    env.view.try_refresh_from_config_watcher().unwrap();
+    let idle = [StatusPick::Is(Status::Idle)];
+    assert_eq!(env.view.sessions_filter.statuses, idle);
+    assert_eq!(titles(&env).len(), 2);
+    let screen = render_home_to_string(&mut env.view, 100, 30);
+    assert!(!screen.contains("Unread"), "{screen}");
+    crate::session::set_unread_enabled(true);
 }

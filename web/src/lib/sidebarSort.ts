@@ -272,7 +272,7 @@ export function triageMenuShape(state: TriageState): TriageMenuShape {
 }
 
 /** Whether a Session's own row shows the unread dot while the indicator is on: a live status outranks it, and an
- *  archived or snoozed row hides it. */
+ *  archived or snoozed row hides it. The open row hides it too, but opening a Session marks it read. */
 export function showsUnread(s: SessionResponse): boolean {
   return (
     s.unread === true &&

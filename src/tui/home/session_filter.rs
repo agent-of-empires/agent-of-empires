@@ -216,6 +216,15 @@ impl HomeView {
         ));
     }
 
+    /// Unread is a choice only while the indicator is on, and its rows are Idle ones otherwise.
+    pub(super) fn unread_indicator_changed(&mut self) {
+        let statuses = &mut self.sessions_filter.statuses;
+        statuses.retain(|pick| *pick != StatusPick::Unread);
+        if self.session_filter_dialog.is_some() {
+            self.open_session_filter();
+        }
+    }
+
     /// Copy the dialog's picks into the list's filter and rebuild the rows when they changed.
     pub(super) fn sync_session_filter(&mut self) {
         let Some(dialog) = &self.session_filter_dialog else {
