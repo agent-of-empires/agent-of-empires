@@ -16589,21 +16589,26 @@ async fn check_repaired_idle_quota_continues_once_after_an_account_switch() {
                         )
                     })
                     .expect("replacement assigns the carried conversation");
-                assert_eq!(
-                    resumes[0].seq > ready.seq,
-                    automatic,
-                    "automatic={automatic}"
+                assert!(
+                    ready.seq < resumes[0].seq,
+                    "automatic={automatic}: the park must survive until the replacement is ready"
                 );
                 let prompts: Vec<_> = tail
                     .iter()
                     .filter_map(|stored| match stored.event.as_ref() {
                         Event::UserPromptSent {
                             text, synthesized, ..
-                        } => Some((text.as_str(), *synthesized)),
+                        } => Some((stored.seq, text.as_str(), *synthesized)),
                         _ => None,
                     })
                     .collect();
-                assert_eq!(prompts, [("continue", true)]);
+                let [(prompt_seq, "continue", true)] = prompts.as_slice() else {
+                    panic!("automatic={automatic}: expected one synthesized continuation, got {prompts:?}");
+                };
+                assert!(
+                    resumes[0].seq < *prompt_seq,
+                    "automatic={automatic}: the park must be released before delivery"
+                );
                 settle_account_launch(&fixture, &agent, &managed).await;
             })
         })

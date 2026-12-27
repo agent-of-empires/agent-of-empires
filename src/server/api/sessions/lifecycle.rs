@@ -4708,7 +4708,8 @@ async fn finish_structured_restart(
             Ok::<_, anyhow::Error>((started, Arc::new(native), reservation))
         })
         .await??;
-        // Automatic failover keeps the park until the replacement really starts.
+        // Swaps with rollback (including explicit required-carry swaps) keep the park until
+        // the replacement is ready. A rejected target must leave the original park in place.
         let deferred_quota = if defers_rate_limit {
             quota
         } else {
