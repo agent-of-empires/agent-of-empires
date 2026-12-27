@@ -2943,25 +2943,24 @@ const fn default_serve_port() -> u16 {
     DEFAULT_SERVE_PORT
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "serve", category = "Web")]
 pub struct ServeConfig {
+    /// Start the Web dashboard when a CLI or TUI client autostarts the Daemon.
+    #[serde(default)]
+    #[setting(
+        label = "Web dashboard on autostart",
+        widget = "toggle",
+        global_only,
+        web = "elevation:changes the Daemon's network exposure",
+        summary = "Start the dashboard with the saved Web settings on the next automatic start."
+    )]
+    pub enabled: bool,
+
     /// The last exposure policy committed by the Daemon's managed settings update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[setting(skip)]
     pub bootstrap: Option<ServeBootstrap>,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[setting(skip)]
-    pub last_update: Option<ServeSettingsCommit>,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[setting(skip)]
-    pub pending_update: Option<ServeSettingsPending>,
-
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    #[setting(skip)]
-    pub machine_revisions: std::collections::BTreeMap<String, uuid::Uuid>,
 
     /// Replay the saved Tunnel even when MCP has not opted into TCP autostart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3047,10 +3046,8 @@ pub struct ServeConfig {
 impl Default for ServeConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
             bootstrap: None,
-            last_update: None,
-            pending_update: None,
-            machine_revisions: Default::default(),
             tunnel_opt_in: false,
             port: DEFAULT_SERVE_PORT,
             funnel_port: FunnelPort::default(),
@@ -3062,31 +3059,8 @@ impl Default for ServeConfig {
     }
 }
 
-/// Durable evidence for the most recent managed exposure update.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServeSettingsCommit {
-    pub id: uuid::Uuid,
-    pub predecessor_instance: Option<String>,
-    pub successor_pid: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub preserved_fields: Vec<String>,
-}
-
-/// Durable launch intent awaiting the external readiness check.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServeSettingsPending {
-    pub commit: ServeSettingsCommit,
-    pub successor_instance: String,
-    #[serde(default)]
-    pub baseline_revisions: std::collections::BTreeMap<String, uuid::Uuid>,
-    #[serde(default)]
-    pub fields: Vec<String>,
-    pub before: toml::Table,
-    pub after: toml::Table,
-}
-
 /// Companion policy needed to autostart the last configured Web exposure safely.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServeBootstrap {
     pub host: String,
     pub auth: crate::daemon::serve_launch::AuthMode,

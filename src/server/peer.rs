@@ -25,19 +25,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ConnectionPeer {
     }
 }
 
-pub(super) struct OwnerUnixListener {
-    listener: tokio::net::UnixListener,
-    activation: Option<tokio_util::sync::CancellationToken>,
-}
-
-impl OwnerUnixListener {
-    pub(super) fn restrict_to_self_until(
-        &mut self,
-        activation: tokio_util::sync::CancellationToken,
-    ) {
-        self.activation = Some(activation);
-    }
-}
+pub(super) struct OwnerUnixListener(pub tokio::net::UnixListener);
 
 impl axum::serve::Listener for OwnerUnixListener {
     type Io = tokio::net::UnixStream;
@@ -45,16 +33,8 @@ impl axum::serve::Listener for OwnerUnixListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            match self.listener.accept().await {
+            match self.0.accept().await {
                 Ok((stream, _)) => {
-                    if self
-                        .activation
-                        .as_ref()
-                        .is_some_and(|gate| !gate.is_cancelled())
-                        && crate::process::unix_peer_pid(&stream) != Some(std::process::id())
-                    {
-                        continue;
-                    }
                     let Ok(uid) = crate::process::unix_peer_uid(&stream) else {
                         continue;
                     };
@@ -68,7 +48,7 @@ impl axum::serve::Listener for OwnerUnixListener {
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.listener.local_addr()?;
+        self.0.local_addr()?;
         Ok(ConnectionPeer::UnixOwner {
             uid: nix::unistd::geteuid().as_raw(),
         })
@@ -167,13 +147,7 @@ pub(super) async fn bind_private(
         _identity: identity,
     };
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok((
-        OwnerUnixListener {
-            listener,
-            activation: None,
-        },
-        lease,
-    ))
+    Ok((OwnerUnixListener(listener), lease))
 }
 
 #[cfg(test)]

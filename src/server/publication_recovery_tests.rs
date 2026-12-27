@@ -56,7 +56,6 @@ async fn publication_restart_child() {
             extra_allowed_hosts: Vec::new(),
             extra_allowed_origins: Vec::new(),
             cityhall_plugins: Vec::new(),
-            before_serving: None,
         },
         transaction,
     )

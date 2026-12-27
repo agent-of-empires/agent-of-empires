@@ -590,10 +590,11 @@ Checks hit GitHub at most once a day; the dashboard re-polls the cached status h
 
 ## Serve
 
-Background `aoe serve` with `--remote`, `--host`, `--port`, or `--auth` updates a running managed Daemon. A successful replacement saves the Web exposure for future CLI and TUI autostarts. To remove that TCP opt-in, stop the Daemon and remove the `[serve.bootstrap]` table. With no saved exposure or other TCP opt-in, autostart remains Unix-socket only. See [Web dashboard recovery](web-dashboard.md#private-api-and-recovery) for failed replacements and credential requirements.
+Background `aoe serve` with `--remote`, `--host`, `--port`, or `--auth` updates a running managed Daemon and saves its Web exposure for future CLI and TUI autostarts. Turn off **Web dashboard on autostart** in global Settings to remove that opt-in. The switch does not affect a running Daemon or disable MCP's separate TCP opt-in. See [Web dashboard recovery](web-dashboard.md#private-api-and-recovery) for failed replacements and credential requirements.
 
 ```toml
 [serve]
+enabled = false           # start the dashboard automatically with saved settings
 port = 8080               # debug builds default to 8081
 funnel_port = "443"       # "443", "8443" or "10000", quoted
 remote = false            # open a public tunnel when AoE autostarts the Daemon

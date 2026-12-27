@@ -809,16 +809,6 @@ fn apply_machine_patch(
         if patch.pointer("/serve/remote").is_some() {
             updated.serve.tunnel_opt_in = updated.serve.remote;
         }
-        if let Some(fields) = patch.get("serve").and_then(serde_json::Value::as_object) {
-            let revision = uuid::Uuid::new_v4();
-            for field in fields.keys() {
-                let group = crate::cli::serve::serve_settings_group(field);
-                updated
-                    .serve
-                    .machine_revisions
-                    .insert(group.to_owned(), revision);
-            }
-        }
         let logging_changed = config.logging.default_level != updated.logging.default_level
             || config.logging.targets != updated.logging.targets;
         *config = updated;

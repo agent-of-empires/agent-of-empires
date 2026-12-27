@@ -958,6 +958,24 @@ impl SettingsView {
                 ) {
                     *slot = saved.clone();
                 }
+                let mut exposure = serde_json::Map::new();
+                for key in ["enabled", "remote"] {
+                    if edited["serve"][key] != baseline["serve"][key] {
+                        exposure.insert(key.to_owned(), edited["serve"][key].clone());
+                        edited["serve"][key] = baseline["serve"][key].clone();
+                    }
+                }
+                if !exposure.is_empty() {
+                    let patch = serde_json::json!({"serve": exposure});
+                    let client = crate::daemon::local_unix_client(
+                        crate::daemon::host_transport::local_socket_path()?,
+                    )?;
+                    let runtime = tokio::runtime::Handle::try_current()?;
+                    tokio::task::block_in_place(|| runtime.block_on(client.patch_settings(&patch)))
+                        .map_err(|error| {
+                            anyhow::anyhow!("Could not change Web autostart: {error}")
+                        })?;
+                }
                 let baseline_plugins: std::collections::BTreeMap<
                     String,
                     crate::session::PluginConfig,

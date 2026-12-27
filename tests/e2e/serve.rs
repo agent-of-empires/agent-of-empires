@@ -36,420 +36,188 @@ fn seed_orphan_cleanup(h: &TuiTestHarness, names: &[&str]) -> PathBuf {
     path
 }
 
-#[test]
-#[parallel]
-fn serve_settings_survive_autostart_and_failed_replacement() {
-    let mut h = TuiTestHarness::new_in_tmp("serve_settings");
+const SERVE_FIXTURE_PASSPHRASE: &str = "fixture-serve-settings-passphrase";
+
+fn tunnel_settings_harness(name: &str) -> TuiTestHarness {
+    let mut h = TuiTestHarness::new_in_tmp(name);
     h.stop_daemon_on_drop();
     h.remove_env("AOE_SERVE_PORT");
-    h.set_env("AOE_SERVE_PASSPHRASE", "fixture-serve-settings-passphrase");
+    h.set_env("AOE_SERVE_PASSPHRASE", SERVE_FIXTURE_PASSPHRASE);
     let bin = h.install_path_command("cloudflared");
     std::fs::write(
         bin.join("cloudflared"),
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then\n\
-           if [ -e \"$HOME/tunnel-preflight-gate\" ]; then\n\
-             kill -STOP \"$PPID\"\n\
-             printf '%s %s\\n' \"$PPID\" \"$$\" > \"$HOME/tunnel-preflight-pids\"\n\
-             mv \"$HOME/tunnel-preflight-pids\" \"$HOME/tunnel-preflight-waiting\"\n\
-             while [ -e \"$HOME/tunnel-preflight-gate\" ]; do sleep 0.05; done\n\
-           fi\n\
-           exit 0\n\
-         fi\n\
-         if [ -e \"$HOME/tunnel-gate\" ]; then\n\
-           touch \"$HOME/tunnel-waiting\"\n\
-           while [ -e \"$HOME/tunnel-gate\" ]; do sleep 0.05; done\n\
-         fi\n\
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n\
+         [ -e \"$HOME/fail-tunnel\" ] && exit 1\n\
          echo 'https://fixture.trycloudflare.com' >&2\nexec sleep 3600\n",
     )
     .unwrap();
-    let bin = h.install_path_command("tailscale");
-    std::fs::write(bin.join("tailscale"), "#!/bin/sh\nexit 1\n").unwrap();
-    let app = app_dir_in(h.home_path());
-    let config = app.join("config.toml");
-    h.append_config("[mcp]\nenabled = false\n[serve]\nremote = true\nno_tailscale = true\nfunnel_port = \"8443\"\n");
-    let launch_path = daemon_launch_path(&h);
-    let read_launch = || -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(&launch_path).unwrap()).unwrap()
-    };
+    h
+}
 
+fn read_daemon_launch(h: &TuiTestHarness) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(daemon_launch_path(h)).unwrap()).unwrap()
+}
+
+#[test]
+#[parallel]
+fn serve_settings_survive_autostart() {
+    let mut h = tunnel_settings_harness("serve_settings");
+    let port = pick_free_port().to_string();
     h.run_cli_ok(&["serve", "--core-only"]);
     let core_pid = daemon_pid(&h).unwrap();
-    let port = pick_free_port().to_string();
-    h.set_env("AOE_SERVE_PORT", &port);
-    let refused = h.run_cli_err(&[
-        "serve",
-        "--auth",
-        "none",
-        "--behind-proxy",
-        "--allowed-host",
-        "127.0.0.1",
-    ]);
+    let output = h.run_cli(&["serve", "--remote", "--no-tailscale", "--port", &port]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(out.contains("Waiting for the Daemon"), "{out}");
+    assert!(out.contains("https://fixture.trycloudflare.com"), "{out}");
+    for line in out.lines().filter(|line| {
+        line.contains("Waiting for the Daemon")
+            || line.contains("were saved")
+            || line.contains("running in the background")
+    }) {
+        println!("{line}");
+    }
+    println!("  https://fixture.trycloudflare.com (fixture URL; credentials omitted)");
+    if cfg!(feature = "web") {
+        let qr_notice = stderr
+            .lines()
+            .find(|line| line.contains("Scan this QR code"))
+            .expect("a remote launch should print a QR code");
+        println!("{qr_notice}");
+    }
+    let pid = daemon_pid(&h).unwrap();
+    assert_ne!(pid, core_pid);
+    let unchanged = h.run_cli_ok(&["serve", "--remote", "--no-open"]);
+    assert!(unchanged.contains("no restart was needed"), "{unchanged}");
+    assert_eq!(daemon_pid(&h), Some(pid));
+
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.remove_env("AOE_SERVE_PASSPHRASE");
+    let error = h.run_cli_exit(2, &["list"]);
     assert!(
-        refused.contains("cannot be combined with AOE_SERVE_PASSPHRASE"),
-        "{refused}"
+        error.contains("AOE_SERVE_PASSPHRASE") && error.contains("aoe serve --core-only"),
+        "{error}"
     );
-    assert_eq!(daemon_pid(&h), Some(core_pid));
+    h.set_env("AOE_SERVE_PASSPHRASE", SERVE_FIXTURE_PASSPHRASE);
+    h.run_cli_ok(&["list"]);
+    let launch = read_daemon_launch(&h);
+    assert_eq!(launch["port"], port.parse::<u16>().unwrap());
+    assert_eq!(launch["remote"], true);
+}
+
+#[test]
+#[parallel]
+fn serve_settings_tui_can_turn_off_autostart() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("serve_settings_tui");
+    h.stop_daemon_on_drop();
+    h.run_cli_ok(&["serve", "--core-only"]);
     h.run_cli_ok(&[
         "serve",
-        "--host",
-        "127.0.0.1",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    h.spawn_tui();
+    h.wait_for_ready();
+    h.send_keys("s");
+    h.wait_for("Settings");
+    h.send_keys("/");
+    h.type_text("Web dashboard on autostart");
+    h.wait_for("Web dashboard on autostart");
+    h.send_keys("Enter");
+    h.send_keys("Enter");
+    h.send_keys("C-s");
+    let config = app_dir_in(h.home_path()).join("config.toml");
+    wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
+        let raw = std::fs::read_to_string(&config).map_err(|error| error.to_string())?;
+        let saved: toml::Table = toml::from_str(&raw).map_err(|error| error.to_string())?;
+        (saved["serve"]["enabled"].as_bool() == Some(false))
+            .then_some(())
+            .ok_or_else(|| h.capture_screen())
+    });
+    h.send_keys("Escape");
+    h.send_keys("Escape");
+    h.wait_for_ready();
+    h.send_keys("q");
+    h.wait_for("Quit Agent of Empires");
+    h.send_keys("y");
+    h.wait_for_exit(Duration::from_secs(10));
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.run_cli_ok(&["list"]);
+    assert_eq!(read_daemon_launch(&h)["core_only"], true);
+}
+
+#[test]
+#[parallel]
+fn serve_settings_failed_replacement_preserves_config_and_rollback() {
+    let h = tunnel_settings_harness("serve_settings_failure");
+    let port = pick_free_port().to_string();
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.run_cli_ok(&["serve", "--remote", "--no-tailscale", "--port", &port]);
+    let pid = daemon_pid(&h);
+    let config = app_dir_in(h.home_path()).join("config.toml");
+    let saved = std::fs::read(&config).unwrap();
+    let occupied = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let taken = occupied.local_addr().unwrap().port().to_string();
+    let error = h.run_cli_err(&["serve", "--port", &taken, "--no-open"]);
+    assert!(
+        error.contains(&format!("Cannot bind Web Daemon to 127.0.0.1:{taken}")),
+        "{error}"
+    );
+    assert_eq!(daemon_pid(&h), pid);
+    assert_eq!(std::fs::read(&config).unwrap(), saved);
+
+    std::fs::write(h.home_path().join("fail-tunnel"), "").unwrap();
+    let error = h.run_cli_err(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    assert!(error.contains("aoe serve --rollback"), "{error}");
+    assert_eq!(std::fs::read(&config).unwrap(), saved);
+    std::fs::remove_file(h.home_path().join("fail-tunnel")).unwrap();
+    h.run_cli_ok(&["serve", "--rollback"]);
+    let launch = read_daemon_launch(&h);
+    assert_eq!(launch["port"], port.parse::<u16>().unwrap());
+    assert_eq!(launch["remote"], true);
+}
+
+#[test]
+#[parallel]
+fn serve_settings_resolve_auth_again_for_changed_host() {
+    let mut h = TuiTestHarness::new_in_tmp("serve_settings_host");
+    h.stop_daemon_on_drop();
+    h.set_env("AOE_SERVE_PASSPHRASE", "fixture-serve-settings-passphrase");
+    let port = pick_free_port().to_string();
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &port,
         "--auth",
         "passphrase",
         "--no-open",
     ]);
-    h.remove_env("AOE_SERVE_PORT");
-    assert_ne!(daemon_pid(&h), Some(core_pid));
-    assert_eq!(read_launch()["host"], "127.0.0.1");
-    assert_eq!(read_launch()["auth_mode"], "passphrase");
-    assert!(wait_for_port(port.parse().unwrap(), Duration::from_secs(2)));
-    let retained: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(app.join("serve.rollback.launch")).unwrap()).unwrap();
-    assert_eq!(retained["pid"], core_pid);
-    h.run_cli_ok(&["serve", "--stop"]);
-    h.run_cli_ok(&["list"]);
-    assert_eq!(read_launch()["remote"], false);
-    let dormant: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
-    assert_eq!(dormant["serve"]["remote"].as_bool(), Some(true));
-
-    let snapshot = std::fs::read(&config).unwrap();
-    let gate = h.home_path().join("tunnel-gate");
-    let waiting = h.home_path().join("tunnel-waiting");
-    std::fs::write(&gate, "").unwrap();
-    let port_before_probe_failure = read_launch()["port"].clone();
-    let mut failed_probe = h.spawn_cli(&[
-        "serve",
-        "--remote",
-        "--no-tailscale",
-        "--auth",
-        "token",
-        "--port",
-        &pick_free_port().to_string(),
-    ]);
-    wait_for_tunnel_fixture(&waiting, &mut failed_probe);
-    let missing_socket = app.join("daemon/api.unready.sock");
-    std::fs::rename(app.join("daemon/api.sock"), &missing_socket).unwrap();
-    std::fs::remove_file(&gate).unwrap();
-    std::fs::remove_file(&waiting).unwrap();
-    let failed = failed_probe.wait_with_output().unwrap();
-    let error = String::from_utf8_lossy(&failed.stderr);
-    assert!(!failed.status.success());
-    assert!(error.contains("aoe serve --rollback"), "{error}");
-    assert_eq!(std::fs::read(&config).unwrap(), snapshot);
-    std::fs::remove_file(missing_socket).unwrap();
-    h.run_cli_ok(&["serve", "--rollback"]);
-    assert_eq!(read_launch()["port"], port_before_probe_failure);
-
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::write(&gate, "").unwrap();
-        let mut unconfirmed =
-            h.spawn_cli(&["serve", "--remote", "--no-tailscale", "--auth", "token"]);
-        wait_for_tunnel_fixture(&waiting, &mut unconfirmed);
-        let pid = read_launch()["pid"].as_u64().unwrap() as i32;
-        let suspended = suspend_settings_helper(pid);
-        std::fs::remove_file(&gate).unwrap();
-        wait_for_staged_policy(&config);
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGTERM,
-        )
-        .unwrap();
-        wait_until(Duration::from_secs(30), Duration::from_millis(50), || {
-            let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
-                .map_err(|error| error.to_string())?;
-            status
-                .lines()
-                .any(|line| line.starts_with("State:\tZ"))
-                .then_some(())
-                .ok_or_else(|| "Unconfirmed successor has not exited".into())
-        });
-        drop(suspended);
-        let stopped = unconfirmed.wait_with_output().unwrap();
-        let error = String::from_utf8_lossy(&stopped.stderr);
-        assert!(!stopped.status.success());
-        assert!(error.contains("exited before readiness"), "{error}");
-        assert!(error.contains("aoe serve --rollback"), "{error}");
-        h.run_cli_ok(&["serve", "--rollback"]);
-        assert_eq!(read_launch()["port"], port_before_probe_failure);
-        assert_eq!(std::fs::read(&config).unwrap(), snapshot);
-        std::fs::remove_file(&waiting).unwrap();
-    }
-
-    h.run_cli_ok(&["serve", "--stop"]);
-    h.run_cli_ok(&["serve", "--core-only"]);
-    patch_saved_remote(&app, &[false]);
-    #[cfg(target_os = "linux")]
-    let preflight = {
-        let path = h.home_path().join("tunnel-preflight-gate");
-        std::fs::write(&path, "").unwrap();
-        path
-    };
-    std::fs::write(&gate, "").unwrap();
-    let mut pending = h.spawn_cli(&["serve", "--remote", "--auth", "token"]);
-    #[cfg(target_os = "linux")]
-    {
-        let ready = h.home_path().join("tunnel-preflight-waiting");
-        wait_for_tunnel_fixture(&ready, &mut pending);
-        let pids = std::fs::read_to_string(&ready).unwrap();
-        let mut pids = pids
-            .split_whitespace()
-            .map(|pid| pid.parse::<i32>().unwrap());
-        let helper = suspend_verified_settings_helper(pids.next().unwrap());
-        let probe = pids.next().unwrap();
-        patch_saved_remote(&app, &[true, false]);
-        std::fs::remove_file(preflight).unwrap();
-        wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
-            let status = std::fs::read_to_string(format!("/proc/{probe}/status"))
-                .map_err(|error| error.to_string())?;
-            status
-                .lines()
-                .any(|line| line.starts_with("State:\tZ"))
-                .then_some(())
-                .ok_or_else(|| "Tunnel preflight has not exited".into())
-        });
-        drop(helper);
-    }
-    wait_for_tunnel_fixture(&waiting, &mut pending);
-    let saved_tcp_port = pick_free_port();
-    h.append_config(&format!(
-        "[serve]\nport = {saved_tcp_port}\nfunnel_port = \"10000\"\n"
-    ));
-    #[cfg(target_os = "linux")]
-    let suspended = suspend_settings_helper(read_launch()["pid"].as_u64().unwrap() as i32);
-    std::fs::remove_file(&gate).unwrap();
-    #[cfg(target_os = "linux")]
-    {
-        let staged = wait_for_staged_policy(&config);
-        assert_eq!(
-            staged["serve"]["bootstrap"]["auth"].as_str(),
-            Some("passphrase")
-        );
-        drop(suspended);
-    }
-    let completed = pending.wait_with_output().unwrap();
+    let pid = daemon_pid(&h);
+    let refused = h.run_cli_err(&["serve", "--host", "0.0.0.0", "--no-open"]);
+    assert!(refused.contains("specify a free port"), "{refused}");
+    assert_eq!(daemon_pid(&h), pid);
+    let port = pick_free_port().to_string();
+    let output = h.run_cli(&["serve", "--host", "0.0.0.0", "--port", &port, "--no-open"]);
     assert!(
-        completed.status.success(),
+        output.status.success(),
         "{}",
-        String::from_utf8_lossy(&completed.stderr)
+        String::from_utf8_lossy(&output.stderr)
     );
-    #[cfg(target_os = "linux")]
-    {
-        let output = String::from_utf8_lossy(&completed.stdout);
-        assert!(
-            output.contains("newer saved values were preserved for: remote"),
-            "{output}"
-        );
-    }
-    let committed: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
-    assert_eq!(
-        committed["serve"]["remote"].as_bool(),
-        Some(!cfg!(target_os = "linux"))
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("SECURITY WARNING: Binding to 0.0.0.0")
     );
-    assert_eq!(committed["serve"]["funnel_port"].as_str(), Some("10000"));
-    assert_eq!(
-        committed["serve"]["port"].as_integer(),
-        Some(i64::from(saved_tcp_port))
-    );
-    assert_ne!(
-        read_launch()["port"].as_u64(),
-        Some(u64::from(saved_tcp_port))
-    );
-    assert!(primary_serve_url(&h)
-        .unwrap()
-        .starts_with("https://fixture.trycloudflare.com/"));
-    h.run_cli_ok(&["serve", "--stop"]);
-    h.run_cli_ok(&["serve", "--core-only"]);
-    h.run_cli_ok(&["serve", "--port", &pick_free_port().to_string()]);
-    assert_eq!(read_launch()["remote"], false);
-    h.run_cli_ok(&["serve", "--remote", "--no-tailscale"]);
-    patch_saved_remote(&app, &[false]);
-    h.run_cli_ok(&["serve", "--port", &pick_free_port().to_string()]);
-    assert_eq!(read_launch()["remote"], true);
-    let future_config: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
-    assert_eq!(future_config["serve"]["remote"].as_bool(), Some(false));
-    h.run_cli_ok(&["serve", "--remote", "--no-tailscale"]);
-    let saved = std::fs::read(&config).unwrap();
-    let predecessor = read_launch();
-    let blocked = bind_saved_port(Ipv4Addr::LOCALHOST);
-    let error = h.run_cli_err(&[
-        "serve",
-        "--port",
-        &blocked.local_addr().unwrap().port().to_string(),
-    ]);
-    assert!(error.contains("aoe serve --rollback"), "{error}");
-    assert_eq!(std::fs::read(&config).unwrap(), saved);
-    assert!(!daemon_pid_path(&h).exists());
-    let retained: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(app.join("serve.rollback.launch")).unwrap()).unwrap();
-    assert_eq!(retained, predecessor);
-    h.run_cli_ok(&["serve", "--rollback"]);
-    assert_eq!(read_launch()["port"], predecessor["port"]);
-
-    h.run_cli_ok(&["serve", "--stop"]);
-    h.run_cli_ok(&["list"]);
-    let autostart = read_launch();
-    for field in [
-        "core_only",
-        "host",
-        "port",
-        "auth_mode",
-        "remote",
-        "no_tailscale",
-    ] {
-        assert_eq!(autostart[field], predecessor[field], "{field}");
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::remove_file(&waiting).unwrap();
-        std::fs::write(&gate, "").unwrap();
-        let mut restricted = h.spawn_cli(&[
-            "serve",
-            "--remote",
-            "--no-tailscale",
-            "--read-only",
-            "--cityhall",
-        ]);
-        wait_for_tunnel_fixture(&waiting, &mut restricted);
-        let suspended = suspend_settings_helper(read_launch()["pid"].as_u64().unwrap() as i32);
-        std::fs::remove_file(&gate).unwrap();
-        wait_for_staged_policy(&config);
-        nix::sys::signal::kill(suspended.0, nix::sys::signal::Signal::SIGKILL).unwrap();
-        drop(suspended);
-        let completed = restricted.wait_with_output().unwrap();
-        assert!(
-            completed.status.success(),
-            "{}",
-            String::from_utf8_lossy(&completed.stderr)
-        );
-        let confirmed: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
-        assert_eq!(
-            confirmed["serve"]["bootstrap"]["read_only"].as_bool(),
-            Some(true)
-        );
-        assert_eq!(
-            confirmed["serve"]["bootstrap"]["cityhall"].as_bool(),
-            Some(true)
-        );
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let client =
-                agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock")).unwrap();
-            let denied = client
-                .patch_serve_settings(
-                    daemon_pid(&h).unwrap(),
-                    &serde_json::json!({
-                        "revision": 2, "request_id": uuid::Uuid::new_v4(), "port": 8090,
-                    }),
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(denied, agent_of_empires::daemon::DaemonClientError::Status { status, .. }
-                if status == reqwest::StatusCode::FORBIDDEN),
-                "{denied}"
-            );
-        });
-    }
-}
-
-fn patch_saved_remote(app: &std::path::Path, values: &[bool]) {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let client =
-                agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock")).unwrap();
-            for remote in values {
-                client
-                    .patch_settings(&serde_json::json!({"serve": {"remote": remote}}))
-                    .await
-                    .unwrap();
-            }
-        });
-}
-
-#[cfg(target_os = "linux")]
-fn wait_for_staged_policy(config: &std::path::Path) -> toml::Table {
-    wait_until(Duration::from_secs(30), Duration::from_millis(50), || {
-        let config: toml::Table = std::fs::read_to_string(config)
-            .map_err(|error| error.to_string())?
-            .parse::<toml::Table>()
-            .map_err(|error| error.to_string())?;
-        if config["serve"].get("pending_update").is_none() {
-            return Err("Successor did not stage policy while the helper was stopped".into());
-        }
-        Ok(config)
-    })
-}
-
-#[cfg(target_os = "linux")]
-struct ResumeSettingsHelper(nix::unistd::Pid);
-
-#[cfg(target_os = "linux")]
-impl Drop for ResumeSettingsHelper {
-    fn drop(&mut self) {
-        let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn suspend_settings_helper(successor: i32) -> ResumeSettingsHelper {
-    let child_status = std::fs::read_to_string(format!("/proc/{successor}/status")).unwrap();
-    let parent: i32 = child_status
-        .lines()
-        .find_map(|line| line.strip_prefix("PPid:"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    suspend_verified_settings_helper(parent)
-}
-
-#[cfg(target_os = "linux")]
-fn suspend_verified_settings_helper(parent: i32) -> ResumeSettingsHelper {
-    use nix::{
-        sys::signal::{kill, Signal},
-        unistd::Pid,
-    };
-
-    let cmdline = std::fs::read(format!("/proc/{parent}/cmdline")).unwrap();
-    assert!(cmdline
-        .split(|byte| *byte == 0)
-        .any(|arg| arg == b"__apply-serve-settings"));
-    let helper = ResumeSettingsHelper(Pid::from_raw(parent));
-    kill(helper.0, Signal::SIGSTOP).unwrap();
-    wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
-        let status = std::fs::read_to_string(format!("/proc/{parent}/status"))
-            .map_err(|error| error.to_string())?;
-        status
-            .lines()
-            .any(|line| line.starts_with("State:\tT"))
-            .then_some(())
-            .ok_or_else(|| "Settings helper did not stop".to_owned())
-    });
-    helper
-}
-
-fn wait_for_tunnel_fixture(waiting: &std::path::Path, command: &mut std::process::Child) {
-    use std::io::Read as _;
-
-    wait_until(Duration::from_secs(30), Duration::from_millis(25), || {
-        if let Some(status) = command.try_wait().unwrap() {
-            let mut error = String::new();
-            command
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_string(&mut error)
-                .unwrap();
-            panic!("Successor exited before reaching Tunnel startup ({status}): {error}");
-        }
-        waiting
-            .exists()
-            .then_some(())
-            .ok_or_else(|| "Successor has not reached Tunnel startup".into())
-    });
+    let launch: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(daemon_launch_path(&h)).unwrap()).unwrap();
+    assert_eq!(launch["auth_mode"], "token");
+    assert_eq!(launch["port"], port.parse::<u16>().unwrap());
 }
 
 #[test]

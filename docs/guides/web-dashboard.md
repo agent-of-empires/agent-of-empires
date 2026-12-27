@@ -63,7 +63,7 @@ The bundled [`aoe.web` plugin](../plugins.md#bundled-plugins) is enabled by defa
 
 When a CLI or TUI acquisition needs to start a Daemon, it reads the global service settings. A Web exposure saved through the Daemon or an enabled [MCP server](mcp-control.md) requests TCP unless the registered `aoe.web` plugin is disabled. Builds with the `web` Cargo feature also serve the dashboard on that listener. `[serve] remote` alone does not opt into TCP or open a Tunnel just because TCP is enabled. See [Tunnel replay settings](configuration.md#serve) for the conditions and passphrase requirement. Profile overrides cannot change this global policy. Explicit `--core-only` still suppresses TCP.
 
-Configured TCP startup failures are reported without automatically starting core-only. See [configured startup recovery](mcp-control.md#when-configured-tcp-cannot-start).
+Configured TCP startup failures are reported without automatically starting core-only. Run `aoe serve --core-only` to recover access to your Sessions, then turn off **Web dashboard on autostart** in global Settings if the saved Web configuration should no longer apply. See [configured startup recovery](mcp-control.md#when-configured-tcp-cannot-start).
 
 `aoe plugin enable aoe.web` can acquire a private daemon while the plugin is disabled. Re-enabling the plugin does not promote that daemon; the next fresh acquisition may enable configured TCP serving. Readable global configuration that disables the plugin blocks explicit TCP starts. See [configuration recovery](mcp-control.md#when-configured-tcp-cannot-start) for unreadable settings.
 
