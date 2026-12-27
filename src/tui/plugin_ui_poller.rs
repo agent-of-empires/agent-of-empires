@@ -97,6 +97,9 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
             return PluginUiUpdate::failed();
         }
     };
+    // The ui-state snapshot is published independently of the command list:
+    // a failed `/api/plugins/commands` fetch must not discard a successful
+    // snapshot or stop future Home updates.
     let snapshot = match client.plugin_ui_state().await {
         Ok(snapshot) => snapshot,
         Err(HttpError::Unauthorized) => {
@@ -111,26 +114,18 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
             return PluginUiUpdate::failed();
         }
     };
-    match client.plugin_commands().await {
-        Ok(commands) => PluginUiUpdate::snapshot(snapshot, Some(commands)),
-        Err(HttpError::Unauthorized) => {
-            tracing::debug!(
-                target: "tui.plugin_ui",
-                "plugin UI poll stopped: daemon auth rejected"
-            );
-            PluginUiUpdate::unauthorized()
-        }
+    let commands = match client.plugin_commands().await {
+        Ok(commands) => Some(commands),
         Err(error) => {
             tracing::debug!(
                 target: "tui.plugin_ui",
                 error = %error,
                 "plugin command list fetch failed; keeping last command list"
             );
-            // The UI snapshot succeeded, so apply it and retain the previous
-            // command list instead of discarding both.
-            PluginUiUpdate::snapshot(snapshot, None::<Vec<PluginCommandView>>)
+            None
         }
-    }
+    };
+    PluginUiUpdate::snapshot(snapshot, commands)
 }
 
 async fn invoke_plugin_command(fqid: &str, session_id: &str) -> Result<(), HttpError> {
@@ -411,7 +406,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Instant;
 
-    use super::{PluginUiPoller, PluginUiState, PluginUiUpdate};
+    use super::{HttpError, PluginUiPoller, PluginUiState, PluginUiUpdate};
     use crate::plugin::ui_state::{UiEntry, UiSnapshot};
     use crate::tui::worker::Worker;
     use aoe_plugin_api::UiSlot;
@@ -462,5 +457,27 @@ mod tests {
         assert!(state.stopped);
         assert_eq!(state.snapshot.entries, current.entries);
         assert!(!state.pending);
+    }
+
+    #[test]
+    fn pending_invocation_retention() {
+        let mut state = PluginUiState::default();
+
+        // First invocation: seeded worker with a known result.
+        let first_worker = Worker::seeded_for_test("aoe-plugin-command-invoke", Ok(()));
+        state.pending_invoke = Some(first_worker);
+
+        // Second invocation while first is pending returns PluginJobActive.
+        let result = state.invoke_command("plugin.acme.desks.open", "session-1");
+        assert!(matches!(result, Err(HttpError::PluginJobActive)));
+
+        // poll_invoke retains the first result and clears the pending slot.
+        assert!(matches!(state.poll_invoke(), Some(Ok(()))));
+        assert!(state.pending_invoke.is_none());
+
+        // Collecting it cleared the pending slot, so a new invoke is accepted.
+        assert!(state
+            .invoke_command("plugin.acme.desks.open", "session-1")
+            .is_ok());
     }
 }

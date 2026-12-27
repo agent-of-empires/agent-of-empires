@@ -4995,14 +4995,34 @@ impl HomeView {
             });
         }
 
+        // Same-title plugin commands (from different plugins, or with different
+        // dot-joined qualified ids) are indistinguishable unless their identifier
+        // is shown. Count titles first so only ambiguous ones get disambiguated.
+        let title_counts: std::collections::HashMap<&str, usize> = self
+            .plugin_ui
+            .commands
+            .iter()
+            .filter(|command| command.action.is_none())
+            .fold(std::collections::HashMap::new(), |mut acc, command| {
+                *acc.entry(command.title.as_str()).or_insert(0) += 1;
+                acc
+            });
+
         for command in &self.plugin_ui.commands {
             if command.action.is_some() {
                 continue;
             }
-            let title = if command.title.is_empty() {
-                command.fqid.clone()
-            } else {
-                command.title.clone()
+            let title = match (
+                command.title.is_empty(),
+                title_counts
+                    .get(command.title.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1,
+            ) {
+                (true, _) => command.fqid.clone(),
+                (false, true) => format!("{} ({})", command.title, command.fqid),
+                (false, false) => command.title.clone(),
             };
             entries.push(PaletteCommand {
                 id: "plugin-command",

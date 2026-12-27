@@ -147,3 +147,37 @@ fn a_plugin_command_refuses_when_the_selection_changes_while_the_palette_is_open
         Some("Session Changed")
     );
 }
+
+#[test]
+#[serial]
+fn same_title_plugin_commands_show_their_fqid_in_the_title() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view
+        .plugin_ui
+        .commands
+        .push(command("plugin.acme.desks.open", "Open desks", None));
+    env.view
+        .plugin_ui
+        .commands
+        .push(command("plugin.acme.other.open", "Open desks", None));
+
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        None,
+    );
+    assert!(env.view.command_palette.is_some());
+    for c in "open desks".chars() {
+        env.view.handle_key(key(KeyCode::Char(c)), None);
+    }
+
+    // Both commands render, each disambiguated by its qualified id.
+    let screen = render_home_to_string(&mut env.view, 160, 40);
+    assert!(
+        screen.contains("Open desks (plugin.acme.desks.open)"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Open desks (plugin.acme.other.open)"),
+        "{screen}"
+    );
+}
