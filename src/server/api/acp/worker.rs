@@ -1666,7 +1666,8 @@ async fn switch_acp_agent_inner(
         match found {
             Some(Ok(conversation)) => previous.acp_session_id = conversation,
             Some(Err(error)) => tracing::warn!(target: "acp.switch", session = %id,
-                "could not check the log for a cleared conversation: {error:#}"),
+                error = %format_args!("{error:#}"),
+                "could not check the log for a cleared conversation"),
             None => {}
         }
     }
@@ -1678,7 +1679,8 @@ async fn switch_acp_agent_inner(
                 "previous agent not restored: the session changed during the launch"),
             Err(error) => {
                 tracing::error!(target: "acp.switch", session = %id,
-                    "failed to restore the previous agent: {error:#}");
+                    error = %format_args!("{error:#}"),
+                    "failed to restore the previous agent");
                 return super::super::api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "persist_failed",
