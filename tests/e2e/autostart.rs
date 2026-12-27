@@ -555,6 +555,25 @@ async fn a_signal_or_stop_ends_a_daemon_that_is_still_starting() {
     assert!(!launcher.wait().unwrap().success());
 }
 
+/// The bundle is fetched before the server starts, so this start has only its PID file to be found by.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[parallel]
+async fn a_stop_ends_a_daemon_that_waits_for_its_cityhall_bundle() {
+    let mut service = Supervised::new("autostart_bundle_stop");
+    let cityhall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/bundle", cityhall.local_addr().unwrap());
+    service.h.set_env("AOE_CITYHALL_BUNDLE_URL", &url);
+    let mut daemon = service.start();
+    let _unanswered = tokio::time::timeout(Duration::from_secs(60), cityhall.accept())
+        .await
+        .expect("the daemon never asked for its bundle")
+        .unwrap();
+
+    stop_blocked_start(&service.h);
+    daemon.wait().await.unwrap();
+}
+
 /// An older Daemon left no record, so a Client can win the first restart after an update.
 #[cfg(target_os = "linux")]
 #[tokio::test]

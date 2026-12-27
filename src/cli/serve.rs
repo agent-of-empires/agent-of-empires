@@ -1501,8 +1501,19 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     let _serve_lock = serve_lock;
 
     let _lifetime = transaction.lifetime()?;
+    // Before the bundle, which can take long: `--stop` only signals a start it can verify by PID.
+    if let Ok(path) = pid_file_path() {
+        publish_serve_pid(&path)?;
+        tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
+    }
     let progress = crate::daemon::lifecycle::StartupProgress::begin();
-    let cityhall_plugins = apply_cityhall_bundle(args.bundle_token.take()).await?;
+    let cityhall_plugins = match apply_cityhall_bundle(args.bundle_token.take()).await {
+        Ok(plugins) => plugins,
+        Err(error) => {
+            clear_serve_state(std::process::id() as i32);
+            return Err(error);
+        }
+    };
     // After the bundle, which can name the tmux server: the first tmux command settles it.
     clear_tmux_secrets().await;
 
@@ -1522,11 +1533,6 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
         "starting foreground serve",
     );
 
-    // Write PID file for non-daemon mode too (so --stop works either way)
-    if let Ok(path) = pid_file_path() {
-        publish_serve_pid(&path)?;
-        tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
-    }
     record_service(&args);
 
     let result = crate::server::start_server(
