@@ -2341,8 +2341,8 @@ export interface SwitchAgentResponse {
 /** Hand off an acp session from its current ACP backend to
  *  `target` (registry key, e.g. "codex"). Backend stops the old
  *  worker, spawns the new one, persists the agent change, and emits
- *  an AgentSwitched event. On failure (unknown target, spawn error)
- *  the instance is left untouched. `reason` is recorded on the event
+ *  an AgentSwitched event. On failure the agent stays and this throws, see
+ *  {@link postSwitch}. `reason` is recorded on the event
  *  and shown in the transcript divider: "rate_limited" for the
  *  recovery flow, "manual" for an explicit user switch. See #1282. */
 export async function switchAcpAgent(
@@ -2350,14 +2350,11 @@ export async function switchAcpAgent(
   target: string,
   model?: string | null,
   reason?: string | null,
-): Promise<SwitchAgentResponse | null> {
+): Promise<SwitchAgentResponse> {
   const body: { target: string; model?: string; reason?: string } = { target };
   if (model) body.model = model;
   if (reason) body.reason = reason;
-  return fetchJson<SwitchAgentResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`,
-    jsonInit("POST", body),
-  );
+  return postSwitch<SwitchAgentResponse>(sessionId, "switch-agent", body);
 }
 
 export interface SwitchProviderResponse {
@@ -2368,29 +2365,42 @@ export interface SwitchProviderResponse {
   status: string;
 }
 
-/** Re-route a Claude session to `provider`, keeping the transcript. Throws with
- *  the server's reason rather than collapsing to null: the refusals worth
- *  reading (an agent that does not route through a provider, a respawn that
- *  failed after the worker stopped) exist only in the body, and the second kind
- *  leaves the session changed, so the caller must not read a failure as a
- *  no-op. */
+/** Re-route a session to `provider`, keeping the transcript. A respawn that failed
+ *  after the worker stopped leaves the session changed, so the caller must not read
+ *  a failure as a no-op. */
 export async function switchAcpProvider(sessionId: string, provider: string): Promise<SwitchProviderResponse> {
-  const res = await fetch(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-provider`,
-    jsonInit("POST", { provider }),
-  );
-  const body = await res.text();
+  return postSwitch<SwitchProviderResponse>(sessionId, "switch-provider", { provider });
+}
+
+/** Throws with the server's reason rather than collapsing to null: what became of the
+ *  session and what to do next exist only in the body. */
+async function postSwitch<T>(sessionId: string, action: string, payload: unknown): Promise<T> {
+  let res: Response;
+  let body: string;
+  try {
+    res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload));
+    body = await res.text();
+  } catch {
+    throw new Error(
+      "The connection to the Daemon was lost, so the switch may or may not have happened. " +
+        "Check the session before you switch again.",
+    );
+  }
   if (!res.ok) {
-    // Structured refusals carry `message`; the respawn failures are plain text.
     let message: string | undefined;
     try {
       message = stringField(JSON.parse(body) as Payload, "message");
     } catch {
       message = undefined;
     }
-    throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
+    // Without one the answer is not a switch handler's, such as a proxy's error page.
+    throw new Error(
+      message ||
+        `The Daemon did not say what became of the switch (HTTP ${res.status}). ` +
+          "Check the session before you switch again.",
+    );
   }
-  return JSON.parse(body) as SwitchProviderResponse;
+  return JSON.parse(body) as T;
 }
 
 /** Response from the view-switch endpoints. `view` is the session's view
@@ -3427,6 +3437,97 @@ export function fetchPasskeys(): Promise<PasskeyInfo[] | null> {
 /** Elevation-gated; resolves false when the interceptor pops the passphrase prompt. */
 export function removePasskey(credentialId: string): Promise<boolean> {
   return fetchOk(`/api/passkeys/${encodeURIComponent(credentialId)}`, { method: "DELETE" });
+}
+
+export interface NewDeviceCode {
+  id: string;
+  code: string;
+  address: string;
+  /** Null from a Daemon built without the dashboard. */
+  qr_svg: string | null;
+  expires_in_secs: number;
+}
+
+export type DeviceCodeStatus =
+  | { state: "open"; expires_in_secs: number }
+  | {
+      state: "claimed";
+      number: number;
+      user_agent: string;
+      ip: string;
+      expires_in_secs: number;
+    }
+  | { state: "allowed" }
+  | { state: "signed_in" }
+  | { state: "too_many_guesses" };
+
+type DeviceCodeRefusal = { ok: false; code: string | null; error: string };
+
+/** For a question whose answer the screen cannot go on without: one that hangs is given up. */
+const withDeadline = (init: RequestInit): RequestInit => ({ ...init, signal: AbortSignal.timeout(10_000) });
+
+async function deviceCodeCall<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<{ ok: true; value: T } | DeviceCodeRefusal> {
+  try {
+    const res = await fetch(path, withDeadline(init));
+    const payload = (await res.json().catch(() => null)) as Payload | null;
+    if (res.ok && payload) return { ok: true, value: payload as T };
+    return {
+      ok: false,
+      code: res.headers.get("AoE-Error-Code") ?? stringField(payload, "error") ?? null,
+      error: rawMessage(payload) ?? `The Daemon answered ${res.status}`,
+    };
+  } catch {
+    return { ok: false, code: null, error: "Network error" };
+  }
+}
+
+/** Make a one-time code for a new device. Elevation-gated; a 403 pops the passphrase prompt (fetch interceptor). */
+export const createDeviceCode = () => deviceCodeCall<NewDeviceCode>("/api/login/device-codes", jsonInit("POST"));
+
+export const fetchDeviceCodeStatus = (id: string) =>
+  deviceCodeCall<DeviceCodeStatus>(`/api/login/device-codes/${encodeURIComponent(id)}`);
+
+/** Sign in the device that used the code. Elevation-gated, like making the code. */
+export const allowDevice = (id: string) =>
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}/allow`, jsonInit("POST"));
+
+export const closeDeviceCode = (id: string) =>
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}`, jsonInit("DELETE"));
+
+/** Use a code on the new device. The number shows on both devices, for the person to compare. */
+export function claimDeviceCode(code: string): Promise<{ ok: true; number: number } | { ok: false; error: string }> {
+  return withBindingSecret("Could not create device binding for this browser", async (secret) => {
+    const claimed = await deviceCodeCall<{ number: number }>(
+      "/api/login/device/claim",
+      jsonInit("POST", { code, device_binding_secret: secret }),
+    );
+    return claimed.ok
+      ? { ok: true as const, number: claimed.value.number }
+      : { ok: false as const, error: claimed.error };
+  });
+}
+
+/** Ask, on the new device, whether the code it used was allowed. Only with `finish` does an ok answer sign in, and then
+ *  every tab of this browser. A failure to reach the Daemon, as when a phone sleeps, keeps it waiting: only the Daemon's
+ *  own refusal ends the wait. */
+export function collectDeviceSignIn(
+  code: string,
+  finish: boolean,
+): Promise<{ ok: boolean; waiting?: boolean; error?: string }> {
+  return withBindingSecret("Could not access device binding for this browser", async (secret) => {
+    const reply = await send(
+      "/api/login/device/collect",
+      withDeadline(jsonInit("POST", { code, device_binding_secret: secret, finish })),
+    ).catch(() => null);
+    if (!reply) return { ok: false, waiting: true };
+    const { ok, status, payload } = reply;
+    if (status === 202) return { ok: false, waiting: true };
+    if (ok) return { ok: true };
+    return { ok: false, waiting: status >= 500, error: rawMessage(payload) ?? "The sign-in ended" };
+  });
 }
 
 /**
@@ -5049,20 +5150,45 @@ async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords)
 
 let lastAsked: Promise<unknown> = Promise.resolve();
 /** One at a time: each answer is the whole list, so a late one would bring an old list back. */
-function askWordsInTurn(init: RequestInit) {
+function askWordsInTurn(init: RequestInit, deadline = SETUP_REQUEST_TIMEOUT_MS) {
   // With a deadline, so that one without an answer cannot hold back the rest.
-  const asked = lastAsked.then(() => askWords({ ...init, signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) }));
+  const asked = lastAsked.then(() => askWords({ ...init, signal: AbortSignal.timeout(deadline) }));
   lastAsked = asked;
   return asked;
 }
 
 export const fetchSpeechWords = () => askWordsInTurn({});
 
+/** Without an answer a change may still be saved, so `saved` looks for it in the list. */
+async function changeWords(init: RequestInit, saved: (words: SpeechWord[]) => boolean) {
+  const answer = await askWordsInTurn(init);
+  if (answer.ok || answer.code !== null) return answer;
+  // Shorter, since the user has waited for one deadline already.
+  const now = await askWordsInTurn({}, 5_000);
+  return now.ok && saved(now.words) ? now : answer;
+}
+
+/** Letter by letter, as the Daemon does: a whole word would turn a final Σ into another letter. */
+const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
+const sameText = (a: string, b: string) => lower(a) === lower(b);
+
+/** Spaces as the Daemon keeps them. `\s` differs from it in U+0085 and U+FEFF. */
+export const cleanSpeechWord = (text: string) => text.replace(/\p{White_Space}+/gu, " ").replace(/^ | $/g, "");
+
 /** `replaces` is the word as it was before an edit. */
 export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
-  askWordsInTurn(jsonInit("PUT", { ...entry, replaces }));
+  changeWords(jsonInit("PUT", { ...entry, replaces }), (words) => {
+    // The Daemon drops extra spaces, repeats and the word itself.
+    const word = cleanSpeechWord(entry.word);
+    const heard = entry.heard.map(cleanSpeechWord).filter((text) => text !== word);
+    const kept = heard.filter((text, index) => heard.findIndex((other) => sameText(other, text)) === index);
+    // The new name can also be another word of the list, and then the rename was not saved.
+    if (replaces && !sameText(replaces, word) && words.some((known) => sameText(known.word, replaces))) return false;
+    return words.some((known) => known.word === word && known.heard.join("\n") === kept.join("\n"));
+  });
 
-export const deleteSpeechWord = (word: string) => askWordsInTurn(jsonInit("DELETE", { word }));
+export const deleteSpeechWord = (word: string) =>
+  changeWords(jsonInit("DELETE", { word }), (words) => !words.some((known) => sameText(known.word, word)));
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 
@@ -5095,9 +5221,17 @@ export function transcribeSpeech(wav: Blob, hints: string[], provider: string): 
 async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
   try {
     const reply = await fetch(url, init);
-    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    const body = await reply.json().catch((error: Error) => {
+      // By name, since Safari's error for a body that is not JSON is no `SyntaxError` object.
+      if (error.name === "SyntaxError" || !reply.ok) return null;
+      // The deadline passed or the connection broke while the body was read.
+      throw error;
+    });
+    const payload = (body as Payload | null) ?? {};
     if (reply.ok) return { ok: true, ...(payload as unknown as T) };
-    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    // A 4xx is a refusal, whatever became of its body. A 5xx can come from a proxy after the Daemon did the work.
+    const unnamed = reply.status < 500 ? "refused" : null;
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? unnamed;
     return { ok: false, code, message: stringField(payload, "message") ?? null };
   } catch {
     return { ok: false, code: null, message: null };

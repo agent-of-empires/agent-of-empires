@@ -1,20 +1,28 @@
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { openReviewPane } from "./helpers/panes";
-import { clickSidebarSession } from "./helpers/sidebar";
+import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
 
-async function openSessionWhileStarting(page: Page) {
+async function openSessionWhileStarting(page: Page, { narrow = false, fail = false, keyboard = false } = {}) {
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  let failed = false;
   await page.route("**/api/sessions/pinch-test/ensure", async (route) => {
     if (route.request().method() !== "POST") return route.fallback();
     started.resolve();
     await release.promise;
-    await route.fulfill({ json: { ok: true } });
+    if (fail && !failed) {
+      failed = true;
+      await route.fulfill({ status: 500, json: { message: "Terminal start failed" } });
+    } else await route.fulfill({ json: { ok: true } });
   });
   await page.goto("/");
-  await clickSidebarSession(page, "pinch-test");
+  if (narrow) await openMobileSidebar(page);
+  if (keyboard) {
+    await page.getByRole("link").filter({ hasText: "pinch-test" }).first().focus();
+    await page.keyboard.press("Enter");
+  } else await clickSidebarSession(page, "pinch-test");
   await started.promise;
   await expect(page.getByText("Starting session...")).toBeVisible();
   return release.resolve;
@@ -73,6 +81,25 @@ test.describe("Desktop live terminal input", () => {
     await expect(input).toBeFocused();
     await page.keyboard.type("ready");
     await expect.poll(() => Buffer.concat(handle.liveInput).toString()).toBe("ready");
+  });
+
+  test("a paired terminal that is still starting leaves the focus where the user moved it", async ({ page }) => {
+    const handle = await mockTerminalApis(page);
+    const release = Promise.withResolvers<void>();
+    await page.route("**/api/sessions/pinch-test/terminal?*", async (route) => {
+      await release.promise;
+      await route.fulfill({ body: "" });
+    });
+    await page.goto("/session/pinch-test");
+    await handle.waitForLiveReady();
+    await page.keyboard.press("ControlOrMeta+Backquote");
+    await expect(page.getByText("Starting session...")).toBeVisible();
+    const elsewhere = page.getByTestId("pane-menu-toggle");
+    await elsewhere.focus();
+    release.resolve();
+    // The first output comes after the terminal had its chance to take the focus.
+    await expect(page.locator('[data-term="paired"]')).toContainText("ready");
+    await expect(elsewhere).toBeFocused();
   });
 
   test("a click focuses the input and marks the pane; keys reach the PTY at the desktop font size", async ({
@@ -200,4 +227,52 @@ test.describe("Desktop live terminal input", () => {
 
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("copied through live-ws");
   });
+});
+
+for (const interaction of ["none", "move", "activate", "click"] as const) {
+  test(`narrow sidebar selection while the terminal starts (interaction: ${interaction})`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => matchMedia("(pointer: fine)").matches)).toBe(true);
+    const handle = await mockTerminalApis(page);
+    const release = await openSessionWhileStarting(page, { narrow: true, keyboard: interaction === "none" });
+    const drawer = page.getByRole("navigation", { name: "Sessions sidebar" });
+    await expect(drawer).toBeHidden();
+    const toggle = page.getByRole("button", { name: "Show sessions" });
+    await expect(toggle).toBeFocused();
+    const elsewhere = page.getByRole("button", { name: "pinch-test actions" });
+    if (interaction === "move") await elsewhere.focus();
+    if (interaction === "activate" || interaction === "click") {
+      // Activating the already-focused fallback has no focusin, but is a new user intent.
+      if (interaction === "activate") await page.keyboard.press("Enter");
+      else await toggle.click();
+      await expect(drawer).toBeVisible();
+    }
+    release();
+    await handle.waitForLiveReady();
+    if (interaction === "move") {
+      await expect(elsewhere).toBeFocused();
+    } else if (interaction === "activate" || interaction === "click") {
+      await expect(toggle).toBeFocused();
+    } else {
+      await expect(page.getByRole("textbox", { name: "Live terminal input" })).toBeFocused();
+      await page.keyboard.type("ready");
+      await expect.poll(() => Buffer.concat(handle.liveInput).toString()).toBe("ready");
+    }
+  });
+}
+
+test("failed terminal startup after narrow sidebar selection retains visible focus", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => matchMedia("(pointer: fine)").matches)).toBe(true);
+  const handle = await mockTerminalApis(page);
+  const release = await openSessionWhileStarting(page, { narrow: true, fail: true });
+  await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeHidden();
+  release();
+  await expect(page.getByText("Terminal start failed")).toBeVisible();
+  const toggle = page.getByRole("button", { name: "Show sessions" });
+  await expect(toggle).toBeFocused();
+  // Retry without moving focus, so a stale selection request would reclaim it.
+  await page.getByRole("button", { name: "Retry" }).evaluate((button: HTMLButtonElement) => button.click());
+  await handle.waitForLiveReady();
+  await expect(toggle).toBeFocused();
 });

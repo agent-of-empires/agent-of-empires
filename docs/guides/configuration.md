@@ -288,25 +288,18 @@ Put specific states such as `waiting` and `error` before broad `running` matches
 
 #### OMP terminal status
 
-When no approved, enabled OMP status integration owns the session, the bundled
-OMP detector reads the visible pane and locates activity, pinned errors,
-and blocking dialogs relative to the current composer. Question dialogs remain
-waiting when paging hides the selected option; session pickers accept bracketed
-key legends. Extension status rows, including plugin badges, do not need
-agent-specific matching rules.
-Editable composer text is excluded from dialog controls, even without status segments.
-
-A recognized working terminal title supplements visible controls; it does not
-override a blocking dialog or pinned error. Visible retry and compaction controls
-can indicate activity even when the turn timer is stopped. Disabling OMP title
-updates or terminal program-status reports does not disable visible-control detection.
-
-Untimed interrupt hints must start in the native two-space key column; alignment
-padding alone does not supply activity evidence.
-Custom editors or widgets can hide or replace these controls. Without a recognizable
-turn timer or working title, passive text that exactly reproduces a loader row
-remains indistinguishable from that control. Use the explicit status rules above
-for such interfaces; they remain authoritative, including their no-match behavior.
+OMP status comes from an approved, enabled OMP status integration. The plugin's
+manifest declares pane rules for activity, pinned errors and blocking dialogs,
+including question dialogs that stay waiting while paging hides the selected
+option. Without that integration, AoE keeps OMP's launch contract but reads no
+pane-derived status for OMP, and the session shows the fallback definition's
+default status. A markerless OMP session can still launch without the plugin,
+but when the Daemon cannot obtain a detector result, an initial Prompt is
+recorded as `agent_waiting` and is not retried: submit the retained Prompt
+directly in the Terminal view once OMP is ready. Working state that appears only
+in the terminal title is not represented by declared pane rules, so it is not
+available while the plugin's report is missing or stale. Use the explicit status
+rules above when a custom OMP setup needs different matching.
 
 ### Running a custom agent in the structured view
 
@@ -457,7 +450,7 @@ A launch runs exactly one of `before_start` (sandboxed) and `before_session` (ho
 
 `before_destroy` is not a launch hook: it runs on the host for every session, sandboxed or not, when the session is purged, before container and worktree cleanup. With `session.delete_to_trash` on (the default), moving a session to trash does not run it; it runs when retention expires, on `empty-trash`, or on `aoe remove --purge`. Its output is ignored and never logged. A failure is logged without blocking removal, and a command still running after 2 minutes is killed.
 
-`before_start` runs when a container is created or restarted, including after a runtime restart. An already-running container reuses its last values, backfilling only when none are stored. Values for a variable the agent's [providers](../plugin-api.md#provider-routing-api-75) declare count when AoE decides whether to keep the container: one that emits a new value for it on each run replaces the container each time it comes up. A replacement uses the run it was decided on, and a result the sandbox login check refuses keeps the container. Stdout `KEY=VALUE` lines become inherited container environment variables, never Docker argv; other lines are ignored and stdout is never logged. A non-zero exit aborts startup. Invalid identifier keys are warned and dropped; diagnostic keys containing spaces are ignored.
+`before_start` runs when a container is created or restarted, including after a runtime restart. An already-running container reuses its last values, backfilling only when none are stored. Values for a variable the agent's [providers](../plugin-api.md#provider-routing-api-75) declare count when AoE decides whether to keep the container: one that emits a new value for it on each run calls for a [new container](sandbox.md#when-aoe-replaces-a-container) each time it comes up. A replacement uses the run it was decided on, and a result the sandbox login check refuses keeps the container. Stdout `KEY=VALUE` lines become inherited container environment variables, never Docker argv; other lines are ignored and stdout is never logged. A non-zero exit aborts startup. Invalid identifier keys are warned and dropped; diagnostic keys containing spaces are ignored.
 
 Sandbox preparation retains its durable lifecycle reservation while host hooks run, but releases title, lifecycle and store-transition flocks, including native-content admission. Native HTTP and WebSocket entrypoints release their API locks too, so hooks can call the Daemon. Competing lifecycle operations receive a conflict. Before runtime effects, AoE reacquires locks, revalidates the reservation and session, and re-admits native content.
 

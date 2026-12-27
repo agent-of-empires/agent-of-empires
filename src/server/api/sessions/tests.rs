@@ -12854,6 +12854,118 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
     Ok(())
 }
 
+/// A switch that fails before the new agent runs leaves the session on its agent and keeps its
+/// container, in both views, and tells the user so without the runtime's own output.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Result<()> {
+    use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+    // (runtime, what goes wrong, what the user reads, the container's state after it).
+    let rows = [
+        (AppleContainer, "cannot keep", "", Some("true")),
+        (Docker, "one aside", "more than one sandbox", Some("true")),
+        (Docker, "check", "could not start the new agent", None),
+        (Docker, "no image", "couldn't pull image", Some("false")),
+    ];
+    let views = [false, true];
+    for ((runtime, fault, says, left), structured) in rows
+        .into_iter()
+        .flat_map(|row| views.map(|structured| (row, structured)))
+    {
+        let case = format!("{runtime:?} {fault} structured={structured}");
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })?;
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = runtime;
+        })?;
+        let root = tempfile::tempdir()?;
+        let (_path, containers) =
+            crate::session::test_support::container_files_runtime(root.path(), ":");
+        let mut row = Instance::new("switch", root.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.tool = "codex".into();
+        row.status = Status::Stopped;
+        if structured {
+            row.view = crate::session::View::Structured;
+            row.agent_name = Some("codex".into());
+            row.mark_idle_dormant();
+        }
+        let name = crate::containers::DockerContainer::from_session_id(&row.id).name;
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "ubuntu:latest".to_string(),
+            container_name: name.clone(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        if fault == "check" {
+            // The fake runtime cannot read a directory, so every inspect of it fails.
+            std::fs::create_dir(containers.join(&name))?;
+        } else {
+            std::fs::write(containers.join(&name), "true")?;
+        }
+        if fault == "one aside" {
+            std::fs::write(containers.join(format!("old-{name}")), "false")?;
+        }
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let body = crate::daemon::RestartSessionBody {
+            tool: Some("claude".into()),
+            ..Default::default()
+        };
+        let response = restart_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            HeaderMap::new(),
+            Ok(Some(Json(body))),
+        )
+        .await
+        .into_response();
+        let answer = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.contains(says), "{case}: {answer}");
+        let shown = state.instances.read().await[0].last_error.clone();
+        let shown = shown.as_deref().unwrap_or_default();
+        for text in [&*answer, shown] {
+            assert!(!text.contains("irectory"), "{case}: {text}");
+            assert!(!text.contains("container not found"), "{case}: {text}");
+            assert!(!text.contains("start the session"), "{case}: {text}");
+        }
+        assert!(
+            answer.contains("stays on its current agent"),
+            "{case}: {answer}"
+        );
+        assert!(answer.contains("switch again"), "{case}: {answer}");
+        // Apple Container refuses before the switch does anything, so no launch failed.
+        if runtime != AppleContainer {
+            assert!(
+                answer.contains(shown) && !shown.is_empty(),
+                "{case}: {shown}"
+            );
+        }
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(stored.tool, "codex", "{case}");
+        let untouched = stored.lifecycle_generation == row.lifecycle_generation;
+        assert_eq!(untouched, runtime == AppleContainer, "{case}: refused late");
+        let container = containers.join(&name);
+        assert!(container.exists(), "{case}: the container is gone");
+        let state = std::fs::read_to_string(container).ok();
+        assert_eq!(state.as_deref(), left, "{case}: the container");
+    }
+    Ok(())
+}
+
 /// One request purges the requested profile's trash, skips a busy row, and leaves
 /// other profiles and live rows alone.
 #[tokio::test]
@@ -16472,8 +16584,29 @@ async fn surfaces_follow_the_runtime_and_refuse_an_unknown_id() -> anyhow::Resul
     assert_eq!(body["terminal"], serde_json::Value::Null, "{body}");
     assert_eq!(body["structured"]["approvals"], "control", "{body}");
 
+    let response = session_surfaces(State(state.clone()), Path("missing".into()))
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "session_not_found",
+        "the surfaces refusal names the missing Session in its error code",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn surfaces_refuse_in_cityhall_mode() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut pane = Instance::new("surfaces cityhall", "/tmp");
+    pane.source_profile = "default".into();
+    let state = crate::server::test_support::build_test_app_state_cityhall(vec![pane.clone()]);
+    let (status, _) = surfaces_body(&state, pane.id.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = surfaces_body(&state, "missing".into()).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::FORBIDDEN);
     Ok(())
 }
 

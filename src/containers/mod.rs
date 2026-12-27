@@ -168,6 +168,7 @@ fn classify_running_probe(result: Result<bool>) -> Probe {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct DockerContainer {
     pub name: String,
     pub image: String,
@@ -267,6 +268,11 @@ impl DockerContainer {
 
     pub fn agent_tool_matches(&self, identity: &str) -> Result<Option<bool>> {
         self.runtime.agent_tool_matches(&self.name, identity)
+    }
+
+    /// The agent identity the container was built for, `None` when no label says it.
+    pub(crate) fn agent_tool(&self) -> Result<Option<String>> {
+        self.runtime.agent_tool(&self.name)
     }
 
     pub fn provider_inputs_match(&self, config: &ContainerConfig) -> Result<bool> {

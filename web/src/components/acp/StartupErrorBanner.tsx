@@ -101,6 +101,8 @@ function specificRemediation(
   name: string,
   /** Unknown until the install info loads; a command could then name the wrong terminal. */
   sandboxed: boolean | undefined,
+  /** The Daemon diagnosed a missing sign-in, so the message need not say so. */
+  signedOut: boolean,
 ): React.ReactNode {
   if (STOP_FENCE.test(message)) {
     return (
@@ -110,7 +112,7 @@ function specificRemediation(
       </>
     );
   }
-  if (!SANDBOX_START.test(message) && /authentic|login|api[_ -]?key/i.test(message)) {
+  if (signedOut || (!SANDBOX_START.test(message) && /authentic|login|api[_ -]?key/i.test(message))) {
     const steps = signInSteps(sandboxed === undefined ? null : profile.sign_in, name, sandboxed === true);
     // Retry respawns the Agent, which reads a new sign-in.
     return (
@@ -261,7 +263,9 @@ export function StartupErrorBanner({
     };
   }, [sessionId, infoRequest]);
 
-  const name = info?.display_name ?? AGENT_IN_MESSAGE.exec(message)?.[1] ?? "The agent";
+  const knownName = info?.display_name ?? AGENT_IN_MESSAGE.exec(message)?.[1];
+  const name = knownName ?? "the Agent";
+  const nameStart = knownName ?? "The Agent";
   // aoe installs a pinned adapter itself, so these causes name the fix instead of an npm install.
   const pinned =
     cause?.kind === "agent_cli_missing" ? (
@@ -281,7 +285,14 @@ export function StartupErrorBanner({
     ) : null;
   const specific = loginCase
     ? null
-    : (pinned ?? specificRemediation(message, profile, name, info ? info.sandboxed === true : undefined));
+    : (pinned ??
+      specificRemediation(
+        message,
+        profile,
+        name,
+        info ? info.sandboxed === true : undefined,
+        cause?.kind === "auth_required",
+      ));
   const notFound = ADAPTER_NOT_FOUND.test(message);
   const canInstall = !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
   const busy = retryState === "retrying" || install.state === "installing";
@@ -347,10 +358,10 @@ export function StartupErrorBanner({
             : loginUnsupported
               ? "Sandbox login not supported"
               : STOP_FENCE.test(message)
-                ? `${name} was stopped`
+                ? `${nameStart} was stopped`
                 : retriedError === null
-                  ? `${name} couldn't start in Structured view`
-                  : `${name} still couldn't start`}
+                  ? `${nameStart} couldn't start in Structured view`
+                  : `${nameStart} still couldn't start`}
         </h2>
         {changed && (
           <div
@@ -366,7 +377,7 @@ export function StartupErrorBanner({
           ) : (
             (specific ??
             (notFound ? (
-              <>{name}'s connector isn't installed where the Daemon runs.</>
+              <>{nameStart}'s connector isn't installed where the Daemon runs.</>
             ) : (
               <>
                 The connector, the program that links AoE to {name}, didn't start

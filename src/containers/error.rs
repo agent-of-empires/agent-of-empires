@@ -53,13 +53,19 @@ pub enum DockerError {
     #[error("Failed to inspect container: {0}")]
     InspectFailed(String),
 
-    /// `reason` names the source and the way out, never a value.
+    /// `reason` names the source and the way out, never a value, a host path or the runtime's
+    /// own output: remote clients read it.
     #[error("AoE kept the sandbox container, because it cannot tell what a new one would get for {name}: {reason}")]
     ProviderInputUnknown { name: String, reason: String },
 
     /// The old container stays. The text says why and the way out, in plain words.
     #[error("{0}")]
     ContainerKept(String),
+
+    /// [`Self::ContainerKept`] because the runtime cannot keep it next to the new one the
+    /// launch needs, whatever the launch needs that for.
+    #[error("{0}")]
+    CannotReplace(String),
 
     #[error("Cancelled: {0}")]
     Cancelled(String),

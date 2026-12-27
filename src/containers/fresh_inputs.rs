@@ -193,8 +193,10 @@ fn is_on(value: &str) -> bool {
 /// The entries of the env file at `path`, or why the runtime would refuse it or AoE cannot
 /// read it. The entries are secrets: keep them in memory.
 fn env_file(path: &str, kind: RuntimeKind) -> std::result::Result<Vec<String>, Unknown> {
+    // Shown to remote clients, so without the directory.
+    let name = Path::new(path).file_name().unwrap_or_default();
     let refused = |why: &str| {
-        format!("the env file {path:?} in sandbox.extra_run_args {why}; fix the file or remove the argument")
+        format!("the env file {name:?} in sandbox.extra_run_args {why}; fix the file or remove the argument")
     };
     // A FIFO or an open descriptor would be consumed here and be empty for the runtime.
     let regular = std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
@@ -738,7 +740,7 @@ impl<'a> FreshInputs<'a> {
         let way_out = "set it with `-e` in sandbox.extra_run_args";
         let Some(config) = config else {
             return Err(format!(
-                "AoE cannot read Docker's {path:?}, whose proxies set it; {way_out}"
+                "AoE cannot read Docker's config.json, whose proxies set it; {way_out}"
             ));
         };
         let proxy = |entry: Option<&serde_json::Value>| {
@@ -755,7 +757,7 @@ impl<'a> FreshInputs<'a> {
         // An entry for one daemon applies to it alone, and AoE does not know the address used.
         if proxies.values().any(|entry| proxy(Some(entry)) != default) {
             return Err(format!(
-                "the proxies in {path:?} set it for some daemons only; {way_out}"
+                "the proxies in Docker's config.json set it for some daemons only; {way_out}"
             ));
         }
         Ok(Some(default).filter(|value| !value.is_empty()))

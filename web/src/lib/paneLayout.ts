@@ -540,15 +540,18 @@ function readStore(): LayoutStore {
   return cachedStore;
 }
 
-function updateStore(fn: (s: LayoutStore) => LayoutStore): void {
+/** Returns whether `fn` changed the store. */
+function updateStore(fn: (s: LayoutStore) => LayoutStore): boolean {
   const current = readStore();
   const next = fn(current);
-  if (next === current) return;
-  // A failed write keeps the change in memory rather than re-reading the stale copy.
-  safeSetItem(LAYOUT_KEY, JSON.stringify(next));
+  if (next === current) return false;
+  const raw = JSON.stringify(next);
+  // The text written, not read back: another browser tab may have written since. A failed write keeps the change in
+  // memory rather than re-reading the stale copy.
+  cachedSource = safeSetItem(LAYOUT_KEY, raw) ? `4:${raw}` : storedSource();
   cachedStore = next;
-  cachedSource = storedSource();
   for (const l of listeners) l();
+  return true;
 }
 
 function subscribe(listener: () => void): () => void {
@@ -606,17 +609,6 @@ function withoutPageTab(page: PagePanel, id: TabId, available: (id: TabId) => bo
   return { ...page, tabs, active: page.active === id ? (left[at] ?? left[left.length - 1] ?? null) : page.active };
 }
 
-/** `page` without the terminal tabs a Session closed, whose shells may have ended with them. */
-function withoutClosed(
-  page: PagePanel,
-  before: DockLayout,
-  after: DockLayout,
-  available: (id: TabId) => boolean,
-): PagePanel {
-  const closed = terminalPlacements(before).filter((t) => !dockOf(after, t.id));
-  return closed.reduce((p, t) => withoutPageTab(p, t.id, available), page);
-}
-
 /** The page panel with the shared terminal tabs as they are now. */
 function shownPage(s: LayoutStore): PagePanel {
   const page = s.page ?? { open: false, tabs: [], active: null };
@@ -626,6 +618,24 @@ function shownPage(s: LayoutStore): PagePanel {
   return { ...page, tabs: [...own, ...shared.filter((id) => !own.includes(id))] };
 }
 
+/** `s` with its page panel without the terminal tabs a Session closed, whose shells may have ended with them.
+ *  Without a visible tab left the panel closes, as in `PagePanelApi.closeTab`. */
+function withoutClosed(
+  s: LayoutStore,
+  before: DockLayout,
+  after: DockLayout,
+  available: (id: TabId) => boolean,
+): LayoutStore {
+  const closed = terminalPlacements(before).filter((t) => !dockOf(after, t.id));
+  if (!s.page || closed.length === 0) return s;
+  const page = closed.reduce((p, t) => withoutPageTab(p, t.id, available), s.page);
+  // The stored tabs can lack ones opened in a dock.
+  const open = page.open && shownPage({ ...s, page }).tabs.some(available);
+  return { ...s, page: { ...page, open } };
+}
+
+const withPageHidden = (s: LayoutStore): LayoutStore => ({ ...s, page: { ...shownPage(s), open: false } });
+
 export interface PagePanelApi {
   panel: PagePanel;
   /** The panel's tabs now, also after an `await`. */
@@ -633,6 +643,9 @@ export interface PagePanelApi {
   /** Shows the panel on `tabId`, adding the tab if it is new. A Session's tab opens in the Sessions' docks too. */
   show: (tabId: TabId) => void;
   hide: () => void;
+  /** Hides the panel only while the stored layout is still the one `panel` came from: another browser tab may have
+   *  changed it since. Returns whether it did. */
+  hideIfUnchanged: () => boolean;
   /** Closes a tab here and in the Sessions' docks. The next active one is among those `available` shows, and without
    *  any the panel closes. */
   closeTab: (tabId: TabId, available: (id: TabId) => boolean) => void;
@@ -659,7 +672,8 @@ export function usePagePanel(): PagePanelApi {
       };
     });
   }, []);
-  const hide = useCallback(() => updateStore((s) => ({ ...s, page: { ...shownPage(s), open: false } })), []);
+  const hide = useCallback(() => void updateStore(withPageHidden), []);
+  const hideIfUnchanged = useCallback(() => updateStore((s) => (s === store ? withPageHidden(s) : s)), [store]);
   const closeTab = useCallback((tabId: TabId, available: (id: TabId) => boolean) => {
     updateStore((s) => {
       const page = withoutPageTab(shownPage(s), tabId, available);
@@ -670,7 +684,7 @@ export function usePagePanel(): PagePanelApi {
       };
     });
   }, []);
-  return { panel, currentTabs, show, hide, closeTab };
+  return { panel, currentTabs, show, hide, hideIfUnchanged, closeTab };
 }
 
 export interface PaneLayoutApi {
@@ -741,14 +755,15 @@ export function usePaneLayout(
         const current = derive(s);
         const updated = fn(current);
         if (updated === current) return s;
-        return {
+        const next: LayoutStore = {
           version: 4,
           sessions: { ...s.sessions, [sessionId]: updated },
           terminals: s.terminals
             ? terminalPlacements(updated)
             : firstSharedTerminals(s.sessions, sessionId, current, updated),
-          page: s.page && withoutClosed(s.page, current, updated, shownRef.current.tabAvailable),
+          page: s.page,
         };
+        return withoutClosed(next, current, updated, shownRef.current.tabAvailable);
       });
     },
     [sessionId, deriveRef, shownRef],

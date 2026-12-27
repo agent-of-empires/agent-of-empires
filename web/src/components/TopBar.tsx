@@ -170,6 +170,7 @@ export function TopBar({
             onClick={onToggleSidebar}
             aria-label={menuBadge > 0 ? `Show sessions, ${needsYouText}` : "Show sessions"}
             data-testid="topbar-menu"
+            data-sidebar-toggle=""
             className="md:hidden relative w-11 h-11 flex items-center justify-center shrink-0 rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
           >
             <Menu className="size-5" strokeWidth={1.75} aria-hidden />
@@ -191,6 +192,7 @@ export function TopBar({
           }`}
           title={toggleLabel}
           data-testid={onExitFocusMode ? "topbar-exit-focus" : undefined}
+          data-sidebar-toggle={onExitFocusMode ? undefined : ""}
           aria-label={badge > 0 ? `${toggleLabel}, ${needsYouText}` : toggleLabel}
         >
           {/* The badge is pinned to this icon box, not the button, so a labelled button keeps it on the icon. */}
@@ -383,6 +385,7 @@ export function TopBar({
       {/* Right zone: widens to the right-panel column when it's visible, so its controls sit over the panel. Like
          the left zone it gives up that width, never its controls, when a wide panel leaves the center short. */}
       <div
+        data-topbar-controls=""
         className={`flex items-center justify-end gap-1.5 px-3 ${
           rightColumnVisible ? "md:w-[var(--aoe-right-panel-width)]" : ""
         }`}

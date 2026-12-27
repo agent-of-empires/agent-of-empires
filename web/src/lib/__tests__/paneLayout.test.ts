@@ -232,6 +232,36 @@ describe("page terminal panel", () => {
     expect(page.current.panel.active).toBe("terminal:home:0");
   });
 
+  it("closes with its last visible tab closed in a Session's dock, and stays closed", () => {
+    const session = renderHook(() => usePaneLayout("s1", false, CLOSED, NO_PLUGINS, visible)).result;
+    const page = renderHook(() => usePagePanel()).result;
+    act(() => page.current.show("terminal:trashed:0"));
+    act(() => page.current.show("terminal:s1:1"));
+    // The stored panel does not hold this one yet, but shows it.
+    act(() => session.current.addTerminal("bottom", 2));
+    act(() => session.current.closeTab("terminal:s1:1"));
+    expect(page.current.panel.open).toBe(true);
+    act(() => session.current.closeTab("terminal:s1:2"));
+    act(() => session.current.addTerminal("bottom", 3));
+    expect(page.current.panel).toMatchObject({ open: false, tabs: ["terminal:trashed:0", "terminal:s1:3"] });
+  });
+
+  it.each([1, 2])("hides only the layout it checked when another browser tab writes before look %i at it", (look) => {
+    const page = renderHook(() => usePagePanel()).result;
+    act(() => page.current.show("terminal:s1:0"));
+    const newer = JSON.stringify({ ...saved(), page: { open: true, tabs: ["terminal:home:0"], active: null } });
+    const read = Storage.prototype.getItem;
+    let looks = 0;
+    const spy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key) {
+      if (++looks === look) localStorage.setItem(V4_KEY, newer);
+      return read.call(this, key);
+    });
+    act(() => void page.current.hideIfUnchanged());
+    spy.mockRestore();
+    expect(looks).toBeGreaterThanOrEqual(look);
+    expect(localStorage.getItem(V4_KEY)).toBe(newer);
+  });
+
   it("closes a Session's tab there too when the layouts were saved before tabs were shared", () => {
     const sessions = { s1: layout(["terminal:s1:0", "terminal:s1:1"]), s2: layout(["terminal:s2:0"]) };
     localStorage.setItem(V3_KEY, JSON.stringify({ version: 3, sessions }));

@@ -375,9 +375,10 @@ impl ContainerConfig {
         let env = env()?;
         let created_from = || {
             image(ImageOf::Container).map_err(|error| {
+                tracing::warn!(target: "containers.runtime", %error, "cannot read the container's image");
                 format!(
                     "AoE cannot read the image the container was created from, which may have \
-                     set it ({error}); {RECREATE}"
+                     set it; {RECREATE}"
                 )
             })
         };
@@ -390,10 +391,10 @@ impl ContainerConfig {
                 return Ok(image);
             }
             let image = image(ImageOf::Replacement).map_err(|error| {
-                format!(
-                    "AoE cannot read the image a new container would use, which may set it \
-                     ({error}); pull the image, then retry"
-                )
+                tracing::warn!(target: "containers.runtime", %error, "cannot read a new container's image");
+                "AoE cannot read the image a new container would use, which may set it; pull the \
+                 image, then retry"
+                    .to_owned()
             })?;
             Ok(read.get_or_init(|| image))
         };
@@ -1084,7 +1085,8 @@ mod tests {
             let again = launch(create(launched, new_image), new_image);
             assert_ne!(again, replaced, "{row:?} again");
         }
-        // The container's own image cannot be read: the error says so and blames nothing else.
+        // The container's own image cannot be read: the error says so without the runtime's
+        // output, and blames nothing else.
         for (kind, args) in [(Docker, ""), (Podman, ""), (Docker, parent)] {
             let plan = plan(args);
             let sources = plan.sources_at_create(kind, no_other, |_| None).unwrap();
@@ -1116,7 +1118,9 @@ mod tests {
             );
             let error = matched.unwrap_err().to_string();
             assert!(
-                error.contains("gone") && !error.contains("containers.conf"),
+                error.contains("image the container was created from")
+                    && !error.contains("gone")
+                    && !error.contains("containers.conf"),
                 "{error}"
             );
         }

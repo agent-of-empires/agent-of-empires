@@ -170,6 +170,7 @@ pub const KNOWN_SUB_TARGETS: &[&str] = &[
     "auth.rate_limit",
     "auth.passphrase",
     "auth.passkey",
+    "auth.device_code",
     "process.signal",
     "process.tree",
     "process.reap",

@@ -48,6 +48,7 @@ import type { ShellOwner } from "../lib/pairedShells";
 import {
   FOCUS_TERMINAL_EVENT,
   consumePendingTerminalFocus,
+  cancelPendingSessionInputFocus,
   focusIntentMatches,
   setPendingTerminalFocus,
   type FocusTerminalDetail,
@@ -527,6 +528,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         } else if (res.error === "lifecycle_busy" && sentWhileStarting) {
           setEnsureAfterStart(true);
         } else {
+          if (surface === "agent") cancelPendingSessionInputFocus(session.id);
           setEnsureState("error");
           setEnsureError(
             res.message ?? (surface === "home" ? "Could not start the terminal." : "Could not start session."),
@@ -701,6 +703,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           transport={live.state.transport}
           armAgentClipboard={armAgentClipboard}
           connected={live.state.connected}
+          isOwner={live.state.isOwner}
           active={active}
           reading={live.state.reading}
           sendResize={live.sendResize}

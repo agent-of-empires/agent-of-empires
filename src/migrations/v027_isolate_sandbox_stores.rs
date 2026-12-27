@@ -237,7 +237,7 @@ pub(super) fn reap_migrated_container(
     use crate::containers::error::DockerError;
     match crate::containers::DockerContainer::new(id, "", runtime.clone()).retire() {
         Ok(()) => Ok(true),
-        Err(DockerError::ContainerKept(reason)) => {
+        Err(DockerError::ContainerKept(reason) | DockerError::CannotReplace(reason)) => {
             progress::sandbox_deferred(id, reason);
             Ok(false)
         }
@@ -2827,8 +2827,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn an_orphan_store_takes_its_containers_with_it() {
+        use crate::session::test_support::{container_file_names, container_files_runtime};
         use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
-        use std::os::unix::fs::PermissionsExt;
         // (runtime, what stands before the container's name, whether a removal is refused).
         for (kind, prefix, refused) in [
             (Docker, "", false),
@@ -2844,32 +2844,61 @@ mod tests {
             fs::create_dir_all(root.join(orphan)).unwrap();
             let peer = row("1111111111111111").replace("gemini", "codex");
             fs::write(app.join("sessions.json"), format!("[{peer}]")).unwrap();
-            let bin = temp.path().join("bin");
-            fs::create_dir(&bin).unwrap();
-            let name = crate::containers::DockerContainer::generate_name(orphan);
-            let container = bin.join(format!("{prefix}{name}"));
-            fs::write(&container, "").unwrap();
             let refusal = if refused { "exit 1" } else { ":" };
-            let script = format!(
-                "#!/bin/sh\ncd '{}'\nfor target do :; done\n\
-                 case \"$1\" in ps) ls | grep aoe-sandbox; exit 0;; rename) mv \"$2\" \"$3\"; exit;; esac\n\
-                 [ -e \"$target\" ] || {{ echo 'No such container: container not found' >&2; exit 1; }}\n\
-                 case \"$1\" in rm|delete) {refusal}; rm \"$target\";; \
-                 inspect) echo '[{{\"status\":\"stopped\"}}]';; \
-                 container) echo false;; esac\n",
-                bin.display()
-            );
-            for binary in ["docker", "container"] {
-                fs::write(bin.join(binary), &script).unwrap();
-                fs::set_permissions(bin.join(binary), fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            let _path = crate::session::test_support::path_prepended(&bin);
+            let (_path, containers) = container_files_runtime(temp.path(), refusal);
+            let name = crate::containers::DockerContainer::generate_name(orphan);
+            fs::write(containers.join(format!("{prefix}{name}")), "false").unwrap();
 
             run().unwrap();
 
-            let left = fs::read_dir(&bin).unwrap().count() - 2;
+            let left = container_file_names(&containers).len();
             assert_eq!(left, usize::from(refused), "{case}");
             assert_eq!(root.join(orphan).exists(), refused, "{case}");
+        }
+    }
+
+    /// A row waits only for a runtime that cannot answer or cannot keep a container. A fault of
+    /// the machine itself ends the pass, as it does for any other step.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_local_fault_while_setting_a_container_aside_ends_the_pass() {
+        use crate::containers::error::DockerError;
+        use crate::session::test_support::container_files_runtime;
+        use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+        // (runtime, what goes wrong, whether the pass goes on).
+        for (kind, fault, deferred) in [
+            (Docker, "rename", false),
+            (Docker, "inspect", true),
+            (AppleContainer, "", true),
+        ] {
+            let case = format!("{kind:?} {fault}");
+            let (temp, _app_guard, _app, _home) = isolated();
+            let (_path, containers) = container_files_runtime(temp.path(), ":");
+            let id = "1111111111111111";
+            let name = crate::containers::DockerContainer::generate_name(id);
+            let container = containers.join(&name);
+            match fault {
+                "inspect" => fs::create_dir(&container).unwrap(),
+                _ => fs::write(&container, "false").unwrap(),
+            }
+            if fault == "rename" {
+                let docker = temp.path().join("runtime-bin/docker");
+                let script = fs::read_to_string(&docker).unwrap();
+                fs::write(&docker, script.replace("mv \"$2\"", "mv /absent")).unwrap();
+            }
+            let reaped = reap_migrated_container(id, &kind.into());
+            match reaped {
+                Ok(done) => assert!(deferred && !done, "{case}"),
+                Err(error) => assert!(
+                    !deferred && matches!(error.downcast_ref(), Some(DockerError::RenameFailed(_))),
+                    "{case}: {error:#}"
+                ),
+            }
+            assert!(container.exists(), "{case}");
+            let kept = crate::containers::DockerContainer::new(id, "", kind.into()).retire();
+            let text = kept.unwrap_err().to_string();
+            assert!(!text.contains("did not start"), "{case}: {text}");
         }
     }
 

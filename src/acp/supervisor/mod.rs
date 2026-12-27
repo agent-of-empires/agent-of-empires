@@ -218,6 +218,16 @@ pub enum SupervisorError {
     EventStoreUnavailable(String),
 }
 
+impl SupervisorError {
+    /// See [`AcpError::startup_cause`].
+    pub fn startup_cause(&self) -> Option<crate::acp::state::StartupCause> {
+        match self {
+            Self::Acp(error) => error.startup_cause(),
+            _ => None,
+        }
+    }
+}
+
 /// What the caller does with prompt text after it was published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptDisposition {
@@ -1078,6 +1088,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id: session_id.to_string(),
             requests: Arc::clone(&self.spawn_requests),
         })
+    }
+
+    /// Whether a switch of this session is under way, which decides what runs next.
+    pub fn is_switching(&self, session_id: &str) -> bool {
+        lock_recover(&self.spawn_requests)
+            .switches
+            .contains_key(session_id)
     }
 
     /// Fence replacement admission and cancel every spawn that has not yet

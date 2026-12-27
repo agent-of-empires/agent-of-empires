@@ -684,6 +684,15 @@ pub struct LaunchDeclaration {
     pub command: String,
 }
 
+/// See [`Instance::unsettled_container`].
+#[derive(Debug, Clone)]
+pub(crate) struct UnsettledContainer {
+    container: crate::containers::DockerContainer,
+    /// Whether this launch created it, so nothing but the launch has used it.
+    created: bool,
+    generation: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -1133,6 +1142,11 @@ pub struct Instance {
     /// its startup prompt may have been read already.
     #[serde(skip)]
     pub launch_created_pane: bool,
+
+    /// Runtime-only, launch-scoped: the container this launch runs in, while the one it replaced
+    /// is kept until the launch has its pane.
+    #[serde(skip)]
+    pub(crate) unsettled_container: Option<Box<UnsettledContainer>>,
 
     /// Runtime-only: the child sid that settled a pending fork before the
     /// launch capture ran, so the resume policy does not drop it.

@@ -23,6 +23,7 @@ mod install;
 mod pane;
 mod prompt;
 mod quickstart;
+mod switch_refused;
 mod view;
 mod worker;
 
@@ -232,6 +233,27 @@ async fn persist_failure_response(
     what: &str,
     err: &anyhow::Error,
 ) -> Response {
+    let outcome = if stop_unsaved_worker(state, id, what, err, true).await {
+        "the worker was stopped and the stored value is unchanged; retry"
+    } else {
+        "the worker may still be running the unsaved change"
+    };
+    super::api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "persist_failed",
+        format!("failed to save the {what} ({err:#}); {outcome}"),
+    )
+}
+
+/// Stops a worker whose change could not be saved, and asks for its stored agent with
+/// `respawn`. Whether the worker is stopped.
+async fn stop_unsaved_worker(
+    state: &AppState,
+    id: &str,
+    what: &str,
+    err: &anyhow::Error,
+    respawn: bool,
+) -> bool {
     tracing::error!(
         target: "http.api.acp",
         session = %id,
@@ -247,24 +269,16 @@ async fn persist_failure_response(
     let stopped = shutdown_ok && worker_state == crate::daemon::AcpWorkerState::Absent;
     // The reconciler skips a session it already attempted unless asked, and a
     // teardown still in flight settles after this returns.
-    if stopped
-        || matches!(
-            worker_state,
-            crate::daemon::AcpWorkerState::Resuming | crate::daemon::AcpWorkerState::Stopping
-        )
+    if respawn
+        && (stopped
+            || matches!(
+                worker_state,
+                crate::daemon::AcpWorkerState::Resuming | crate::daemon::AcpWorkerState::Stopping
+            ))
     {
         state.acp_supervisor.request_respawn(id);
     }
-    let outcome = if stopped {
-        "the worker was stopped and the stored value is unchanged; retry"
-    } else {
-        "the worker may still be running the unsaved change"
-    };
-    super::api_error(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "persist_failed",
-        format!("failed to save the {what} ({err:#}); {outcome}"),
-    )
+    stopped
 }
 
 /// A spawn request carrying the instance's persisted worker settings.
@@ -332,10 +346,6 @@ async fn launch_store_for(
 
 const START_OCCUPIED: &str =
     "The agent did not start because another start of this Session ended at the same time. Try again.";
-const SWITCH_OCCUPIED: &str =
-    "The agent was not switched because another start of this Session ended at the same time. Switch again.";
-const PROVIDER_OCCUPIED: &str =
-    "The provider was saved, but the agent did not start. Restart the Session to use it.";
 
 /// A reservation that succeeded after the container was left to another worker: that worker
 /// ended meanwhile, so nothing prepared the container for this launch.
@@ -344,37 +354,52 @@ fn container_occupied_response(message: &'static str) -> Response {
 }
 
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
+    if let Some(response) = typed_launch_error_response(context, error) {
+        return response;
+    }
+    tracing::warn!(target: "acp.supervisor", context, error = %format_args!("{error:#}"), "structured launch failed");
+    crate::server::api::container_kept_response(error).unwrap_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{context}: {error}"),
+        )
+            .into_response()
+    })
+}
+
+/// The answer to a launch error that has one of its own.
+fn typed_launch_error_response(context: &str, error: &anyhow::Error) -> Option<Response> {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
-        return crate::server::api::start_blocked_response(*blocked);
+        return Some(crate::server::api::start_blocked_response(*blocked));
     }
     if let Some(login) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
-        return crate::server::api::sandbox_login_required_response(login);
+        return Some(crate::server::api::sandbox_login_required_response(login));
     }
     if let Some(unsupported) = error.downcast_ref::<crate::session::SandboxLoginUnsupported>() {
-        return crate::server::api::sandbox_login_unsupported_response(unsupported);
+        return Some(crate::server::api::sandbox_login_unsupported_response(
+            unsupported,
+        ));
     }
     if let Some(hook) = error.downcast_ref::<crate::session::BeforeStartHookError>() {
         // The hook's own failure, in fixed words; a switch queues nothing.
-        return crate::server::api::before_start_hook_failed_response(hook);
+        return Some(crate::server::api::before_start_hook_failed_response(hook));
     }
     if error.is::<crate::session::SessionGone>() {
-        return session_not_found();
+        return Some(session_not_found());
     }
     if error.is::<crate::session::LifecycleReservationError>() {
-        return (
-            StatusCode::CONFLICT,
-            format!("spawn_cancelled: {context}: {error}"),
-        )
-            .into_response();
+        return Some(
+            (
+                StatusCode::CONFLICT,
+                format!("spawn_cancelled: {context}: {error}"),
+            )
+                .into_response(),
+        );
     }
     if error.is::<crate::session::NativeStoreUnavailable>() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "native_store_unavailable").into_response();
+        return Some((StatusCode::SERVICE_UNAVAILABLE, "native_store_unavailable").into_response());
     }
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("{context}: {error}"),
-    )
-        .into_response()
+    None
 }
 
 async fn pick_agent(

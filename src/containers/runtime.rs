@@ -21,7 +21,7 @@ pub enum RuntimeKind {
     Podman,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ContainerRuntime {
     pub(crate) base: RuntimeBase,
     pub kind: RuntimeKind,
@@ -861,6 +861,14 @@ impl ContainerRuntime {
             crate::containers::container_interface::AGENT_TOOL_LABEL,
             |value| value.is_none_or(|value| value == identity),
         )
+    }
+
+    pub(super) fn agent_tool(&self, name: &str) -> Result<Option<String>> {
+        if !self.base.supports_labels {
+            return Ok(None);
+        }
+        let key = crate::containers::container_interface::AGENT_TOOL_LABEL;
+        self.inspect_container_label(name, key)
     }
 
     /// `ContainerConfig::provider_inputs_match` for the container `name`, whose replacement

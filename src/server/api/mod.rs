@@ -343,6 +343,58 @@ pub(crate) fn api_error(
         .into_response()
 }
 
+/// The answer to a launch that kept the session's sandbox container, in the words of the
+/// refusal. The raw cause is in the log.
+pub(crate) fn container_kept_response(error: &anyhow::Error) -> Option<axum::response::Response> {
+    use crate::containers::error::DockerError::*;
+    match error.downcast_ref()? {
+        cause @ (ContainerKept(_) | CannotReplace(_) | ProviderInputUnknown { .. }) => {
+            let code = crate::daemon::ApiErrorCode::StartFailed;
+            Some(api_error_with_code_header(code, cause.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// What a user reads when a switch of session `id` to another `what` (agent, provider) failed
+/// and was undone. A cause without words of its own is only in the log.
+pub(crate) fn switch_undone_text(id: &str, what: &str, error: &anyhow::Error) -> String {
+    use crate::containers::error::DockerError::*;
+    let cause = error.downcast_ref();
+    let fix = match cause {
+        // A launch's own way out, Recreate container, does not help a switch.
+        Some(CannotReplace(_)) => {
+            let container = crate::containers::DockerContainer::from_session_id(id);
+            match container.ensure_switch_can_replace(what) {
+                Err(refused) => return refused.to_string(),
+                Ok(()) => None,
+            }
+        }
+        // What to try again is the switch.
+        Some(ContainerKept(text)) => Some(
+            text.replace("try again", "switch again")
+                .replace("Try again", "Switch again"),
+        ),
+        Some(cause @ (NotInstalled | PermissionDenied)) => Some(cause.to_string()),
+        Some(cause @ (DaemonNotRunning | ProviderInputUnknown { .. })) => {
+            Some(format!("{cause}. Then switch again"))
+        }
+        Some(ImagePullFailed { runtime, image, .. }) => Some(format!(
+            "{runtime} couldn't pull image {image}. Check the image name and the network, then \
+             switch again"
+        )),
+        _ => None,
+    };
+    match fix {
+        Some(fix) => format!("The session stays on its current {what}. {fix}."),
+        None => format!(
+            "The session stays on its current {what}, because AoE could not start the new {what}. \
+             Check the {what} and sandbox settings, then switch again. The Daemon log has the \
+             cause."
+        ),
+    }
+}
+
 /// [`api_error`] for a caller that switches on the code header: the header
 /// stays, and the body carries the same code and an actionable message, so a
 /// client that only reads the body still learns the cause.
@@ -1011,6 +1063,36 @@ mod tests {
             "/api/login/sessions/{id}",
             "login::revoke_session_handler",
             "Device revocation retains its elevation policy.",
+        ),
+        (
+            "POST",
+            "/api/login/device-codes",
+            "device_code::create_handler",
+            "Refused in read-only by its route layer.",
+        ),
+        (
+            "POST",
+            "/api/login/device-codes/{id}/allow",
+            "device_code::allow_handler",
+            "Refused in read-only by its route layer.",
+        ),
+        (
+            "DELETE",
+            "/api/login/device-codes/{id}",
+            "device_code::close_handler",
+            "Only ends a code; read-only never makes one.",
+        ),
+        (
+            "POST",
+            "/api/login/device/claim",
+            "device_code::claim_handler",
+            "Needs a live code; read-only never makes one.",
+        ),
+        (
+            "POST",
+            "/api/login/device/collect",
+            "device_code::collect_handler",
+            "Needs a claimed code; read-only never makes one.",
         ),
         (
             "POST",

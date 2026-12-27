@@ -65,7 +65,7 @@ export function useProviderSwitch(sessionId: string, providers: AgentProviderInf
         const result = await switchAcpProvider(sessionId, next);
         if (!entry.canonicalMoved) accepted = { value: result.provider, from: serverProvider };
       } catch (e) {
-        reportError(`Provider switch failed: ${e instanceof Error ? e.message : String(e)}`);
+        reportError(e instanceof Error ? e.message : String(e));
       } finally {
         publish(sessionId, entry, { pending: null, echo: accepted ?? entry.snapshot.echo });
       }
