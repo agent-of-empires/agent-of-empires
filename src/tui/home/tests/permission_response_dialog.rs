@@ -115,7 +115,7 @@ fn takeover_gives_native_keys_only_to_the_retained_native_command() {
     }
 }
 
-/// Under a takeover, a `claude` row answers with the plugin's keys, flags or not.
+/// Under a takeover, a `claude` row answers with the plugin's keys, flags or override or not.
 #[test]
 #[serial]
 fn takeover_answers_with_the_declared_reply_keys() {
@@ -126,8 +126,19 @@ fn takeover_answers_with_the_declared_reply_keys() {
         "aoe.claude",
         "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 28\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n[agent_integrations.reply_fallback]\nallow = [{ kind = \"literal\", value = \"y\" }]\ndeny = [{ kind = \"literal\", value = \"n\" }]\n",
     );
-    for command in ["", "claude --verbose"] {
+    for (command, override_command) in [
+        ("", ""),
+        ("claude --verbose", ""),
+        ("claude --verbose", "claude --verbose"),
+    ] {
         let mut env = create_test_env_empty();
+        let config = if override_command.is_empty() {
+            String::new()
+        } else {
+            format!("[session.agent_command_override]\nclaude = \"{override_command}\"\n")
+        };
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::write(app_dir.join("config.toml"), config).unwrap();
         let _driver = env.view.session_feed.terminal_driver_for_test();
         let id = add_session_with_tool(&mut env.view, "session-one", "claude");
         env.view.mutate_instance(&id, |inst| {
@@ -139,7 +150,7 @@ fn takeover_answers_with_the_declared_reply_keys() {
         let Some(PermissionResponseTarget::Declared { agent, .. }) =
             env.view.pending_permission_response.take()
         else {
-            panic!("expected the declaration's response: {command:?}");
+            panic!("expected the declaration's response: {command:?} {override_command:?}");
         };
         agent
             .with_definition(|definition| {

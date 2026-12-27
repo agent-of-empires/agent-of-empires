@@ -293,11 +293,13 @@ impl Instance {
     }
 
     /// The declaration whose reply keys fit this pane: the one that owns it, or
-    /// under a takeover the one whose program a flagged native command launches.
+    /// the one whose program this row launches directly, with flags or through a
+    /// command override.
     pub fn reply_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         self.declared_agent().or_else(|| {
             let native = self.directly_launched_native_agent()?;
-            self.tool_declaration()
+            let config = self.declaration_config()?;
+            self.claiming_declaration(&config.session)
                 .filter(|agent| agent.contribution().command.as_deref() == Some(native.binary))
         })
     }
@@ -410,15 +412,20 @@ impl Instance {
     }
 
     fn tool_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        let config = self.declaration_config()?;
+        self.tool_declaration_in(&config.session)
+    }
+
+    /// The config a declaration lookup reads; `None` when no plugin declares this tool.
+    fn declaration_config(&self) -> Option<crate::session::config::Config> {
         if !self.may_be_declared() {
             return None;
         }
-        let config = crate::session::config::repo_config::resolve_config_with_repo(
+        crate::session::config::repo_config::resolve_config_with_repo(
             &self.effective_profile(),
             Path::new(&self.project_path),
         )
-        .ok()?;
-        self.tool_declaration_in(&config.session)
+        .ok()
     }
 
     /// The in-agent command that reopens prior conversation `sid`, resolved through the
@@ -463,6 +470,14 @@ impl Instance {
         {
             return None;
         }
+        self.claiming_declaration(config)
+    }
+
+    /// The registry's claim on this tool, whether or not an override hides it.
+    fn claiming_declaration(
+        &self,
+        config: &crate::session::config::SessionConfig,
+    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         crate::plugin::agent_integration::declared_agent(
             crate::plugin::registry(),
             &self.tool,
