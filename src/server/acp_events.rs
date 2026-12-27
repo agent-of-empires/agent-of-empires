@@ -1051,6 +1051,15 @@ fn assignment_follows_startup_error(
     }
 }
 
+/// Whether a tagged frame's worker was replaced. With no lease its frame still counts,
+/// except during an agent switch, when the row may already be the target's.
+fn stale_assignment(state: &AppState, id: &str, issued: u64) -> bool {
+    match state.acp_supervisor.current_lease(id) {
+        Some(lease) => lease.epoch() != issued,
+        None => state.acp_supervisor.agent_switch_in_progress(id),
+    }
+}
+
 async fn persist_assigned_observation(
     state: &Arc<AppState>,
     frame: &crate::acp::protocol::AcpBroadcastFrame,
@@ -1062,12 +1071,10 @@ async fn persist_assigned_observation(
     let _namespace = state.profile_namespace.read().await;
     let lock = state.instance_lock(&frame.session_id).await;
     let _identity = lock.lock().await;
-    if frame.worker_generation.is_some_and(|issued| {
-        state
-            .acp_supervisor
-            .current_lease(&frame.session_id)
-            .is_some_and(|lease| lease.epoch() != issued)
-    }) {
+    if frame
+        .worker_generation
+        .is_some_and(|issued| stale_assignment(state, &frame.session_id, issued))
+    {
         return;
     }
     let (profile, generation, conversation, previous_id, cached_status) = {
@@ -1169,10 +1176,8 @@ async fn persist_assigned_observation(
                             .as_ref()
                             .is_none_or(|intent| intent.stage
                                 == crate::session::TerminalHandoffStage::RetirementPending)
-                        && issuing_epoch.is_none_or(|issued| owner
-                            .acp_supervisor
-                            .current_lease(&id)
-                            .is_none_or(|lease| lease.epoch() == issued)),
+                        && issuing_epoch
+                            .is_none_or(|issued| !stale_assignment(&owner, &id, issued)),
                     crate::session::LifecycleReservationError::Superseded
                 );
                 // Validate the fresh canonical row inside the metadata commit, not
@@ -2780,7 +2785,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_retired_workers_assigned_id_does_not_wake_a_committed_stop() {
-        for live in [false, true] {
+        // During an agent switch the row may already be the target's.
+        for (live, switching) in [(false, false), (true, false), (false, true)] {
             let _app_dir = crate::session::test_support::isolate_app_dir();
             let mut inst = Instance::new("acp-session", "/tmp/acp");
             inst.source_profile = "listener-retired-identity".into();
@@ -2801,6 +2807,12 @@ mod tests {
             if !live {
                 state.acp_supervisor.test_remove_worker(&id).await;
             }
+            let _switch = switching.then(|| {
+                state
+                    .acp_supervisor
+                    .begin_agent_switch_request(&id)
+                    .unwrap()
+            });
             let listener = tokio::spawn(acp_event_listener(state.clone()));
             let gate = pause_assignment_listener_for_test(&id, 1);
             state
@@ -2840,7 +2852,7 @@ mod tests {
                 .into_iter()
                 .find(|row| row.id == id)
                 .expect("row");
-            let expected_id = Some("assigned-acp-id");
+            let expected_id = (!switching).then_some("assigned-acp-id");
             assert_eq!(disk.acp_session_id.as_deref(), expected_id, "live={live}");
             assert_eq!(memory.acp_session_id.as_deref(), expected_id, "live={live}");
             // Retained identity does not grant readiness or change dormancy.
