@@ -2806,6 +2806,7 @@ method = "{tool}.session_id"
             inst.resume_intent = pending.clone();
             inst.agent_session_id = None;
             inst.agent_session_binding = None;
+            inst.lifecycle_generation = 1;
             inst.lifecycle_reservation = Some(crate::session::LifecycleReservation {
                 op: crate::session::LifecycleOperation::Launch,
                 generation: 1,
