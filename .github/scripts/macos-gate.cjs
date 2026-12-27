@@ -22,6 +22,7 @@ const EXACT = [
   'src/session/config/container_config.rs',
   'src/session/instance/container.rs',
   'src/session/sandbox_store_reclaim.rs',
+  'tests/integration/cli_read_daemon.rs', 'tests/integration/common/mod.rs',
   'tests/integration/migration_pipeline.rs', 'tests/integration/plugin_install.rs',
   'tests/integration/storage_concurrency.rs', 'tests/integration/update_command.rs',
   'build.rs', 'aoe-core/build.rs', 'build_linker.rs', 'rust-toolchain.toml',

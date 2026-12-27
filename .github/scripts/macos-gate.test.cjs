@@ -63,6 +63,8 @@ test('path and cfg rules', async () => {
     ['session trash', [{ filename: 'src/session/trash.rs', patch: '+x' }], 'true'],
     ['purge owners', [{ filename: 'src/session/purge_owners.rs', patch: '+x' }], 'true'],
     ['session projects', [{ filename: 'src/session/projects.rs', patch: '+x' }], 'true'],
+    ['daemon read tests', [{ filename: 'tests/integration/cli_read_daemon.rs', patch: '+x' }], 'true'],
+    ['integration test helpers', [{ filename: 'tests/integration/common/mod.rs', patch: '+x' }], 'true'],
     ['migration pipeline tests', [{ filename: 'tests/integration/migration_pipeline.rs', patch: '+x' }], 'true'],
     ['plugin install tests', [{ filename: 'tests/integration/plugin_install.rs', patch: '+x' }], 'true'],
     ['storage concurrency tests', [{ filename: 'tests/integration/storage_concurrency.rs', patch: '+x' }], 'true'],
