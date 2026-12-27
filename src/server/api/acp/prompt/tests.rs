@@ -3260,8 +3260,6 @@ async fn hook_failure_after_a_newer_stop_refuses_the_promoted_prompt() {
     assert!(crate::process::worker_registry::stop_requested(&id));
 }
 
-/// A `before_start` hook that fails during the send's admission is its own error: the text
-/// is queued and the pending initial turn stays, as for a login refusal.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
@@ -3317,6 +3315,9 @@ async fn a_send_runs_no_hook_while_an_agent_switch_refuses_launches() {
     ));
 }
 
+/// A `before_start` hook that fails during the send's admission is its own error: the text
+/// is queued and the pending initial turn stays, as for a login refusal.
+#[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
 async fn sandbox_login_send_keeps_the_turn_when_the_before_start_hook_fails() {
