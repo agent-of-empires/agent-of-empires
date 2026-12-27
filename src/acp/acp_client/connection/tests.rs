@@ -1152,11 +1152,14 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
         let update = format!(
             r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-prompted","update":{{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{{"amount":0.1,"currency":"USD"}},"_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}{overage}}}}}}}}}}}"#
         );
+        // The watchdog arms on progress, which must precede the cost marker.
+        let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-prompted","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}"#;
         let mut fake = spawn_fake_connection("s-prompted", None, false, move |id| {
             let response = format!(
                 r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{stop_reason}"}}}}"#
             );
-            std::iter::once(update.clone())
+            [chunk.to_string(), update.clone()]
+                .into_iter()
                 .chain((!stop_reason.is_empty()).then_some(response))
                 .collect()
         })
