@@ -476,19 +476,19 @@ impl LaunchDeclaration {
     pub(crate) fn for_instance(
         instance: &crate::session::Instance,
         registry: &std::sync::Arc<crate::plugin::PluginRegistry>,
-    ) -> Self {
-        let agent = instance.declared_agent_from(registry);
+    ) -> Result<Self> {
+        let agent = instance.declared_agent_from(registry)?;
         let command = if instance.command.is_empty() {
             instance.tool_command_with(agent.as_ref()).into_owned()
         } else {
             instance.command.clone()
         };
-        Self {
+        Ok(Self {
             tool: instance.tool.clone(),
             agent: agent
                 .filter(|agent| agent.contribution().command.as_deref() == Some(command.as_str())),
             command: Some(command),
-        }
+        })
     }
 
     pub(crate) fn tool(&self) -> &str {
@@ -8748,7 +8748,7 @@ sandbox = "pane_scoped"
             instance.command = stored.into();
             let config = super::super::Config::default();
             let declaration =
-                LaunchDeclaration::for_instance(&instance, &crate::plugin::registry());
+                LaunchDeclaration::for_instance(&instance, &crate::plugin::registry()).unwrap();
             let store = instance_roots(&instance).unwrap().remove(0).path;
             crate::session::test_support::install_agent_plugin("aoe.claude", updated);
             let selection = ContainerAgentSelection::for_launch(&declaration);

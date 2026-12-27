@@ -1217,7 +1217,7 @@ impl Instance {
     pub(super) fn take_launch_plan(&mut self) -> Result<super::LaunchPlan> {
         let planned = self.planned_launch.take();
         let Some(plan) = self.launch_plan.clone().or(planned) else {
-            return Ok(super::LaunchPlan::for_instance(self));
+            return super::LaunchPlan::for_instance(self);
         };
         anyhow::ensure!(
             plan.plans(self),
@@ -1588,8 +1588,15 @@ impl Instance {
         {
             return self.build_declared_launch_in(declared, stores, execution, unpinned, expected);
         }
-        if let Some(declared) = execution.is_none().then(|| self.declared_agent()).flatten() {
-            return self.build_declared_launch_in(&declared, stores, execution, unpinned, expected);
+        if execution.is_none() && crate::agents::get_agent(&self.tool).is_none() {
+            let config = crate::session::config::repo_config::resolve_config_with_repo(
+                &self.effective_profile(),
+                std::path::Path::new(&self.project_path),
+            )?;
+            if let Some(declared) = self.declared_agent_in(&config.session) {
+                return self
+                    .build_declared_launch_in(&declared, stores, execution, unpinned, expected);
+            }
         }
         let agent = execution
             .and_then(|execution| execution.agent.builtin())
@@ -4076,7 +4083,7 @@ contains = "working"
              provider_versions = [\">=0.1.0\"]\n[agent_integrations.launch]\n";
         install_agent_plugin("aoe.claude", manifest);
         let mut row = tool_instance("claude", temp.path().to_str().unwrap());
-        row.planned_launch = Some(super::super::LaunchPlan::for_instance(&row));
+        row.planned_launch = Some(super::super::LaunchPlan::for_instance(&row).unwrap());
         install_agent_plugin("aoe.claude", &manifest.replace("claude-x", "claude-y"));
         let prepared = row
             .prepare_launch_command(row.conversation_state())

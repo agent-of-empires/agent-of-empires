@@ -597,7 +597,7 @@ impl Instance {
         };
         // One registry snapshot for the whole come-up: the store move below
         // seeds a first copy from it, and the launch runs the plan it gives.
-        let plan = super::LaunchPlan::for_instance(self);
+        let plan = super::LaunchPlan::for_instance(self)?;
         let _pin = crate::plugin::pin_registry(plan.registry.clone());
         let mut ready_image = None;
         // Whether this launch passed the checks below, and nothing is left to keep
@@ -706,7 +706,7 @@ impl Instance {
         // same snapshot. Every step below runs this one value; a later reload
         // applies to the next launch.
         if !plan.plans(self) {
-            plan = super::LaunchPlan::for_instance(self);
+            plan = super::LaunchPlan::for_instance(self)?;
             admitted = false;
         }
         self.planned_launch = Some(plan.clone());
@@ -3590,6 +3590,8 @@ sandbox = "always"
                 _ => String::new(),
             };
             for (file, value) in [
+            // The broken project config hides which declaration the tool runs.
+            ("ready broken trust", ("codex", "2", "false"), false),
                 ("mounts", mounts.as_str()),
                 ("tool", tool),
                 ("generation", generation),
@@ -3696,6 +3698,12 @@ sandbox = "always"
             } else if case.ends_with("orphan") {
                 instance.tool = "codex".into();
                 let orphans = path(".codex/sandbox");
+            let project_config = path("project/.agent-of-empires/config.toml");
+            let _ = std::fs::remove_file(&project_config);
+            if case.contains("broken") {
+                std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+                std::fs::write(&project_config, "[session").unwrap();
+            }
                 std::fs::create_dir_all(&orphans).unwrap();
                 let orphan = orphans.join("00000000000000aa");
                 std::os::unix::fs::symlink(path("project"), orphan).unwrap();
@@ -3829,7 +3837,9 @@ sandbox = "always"
                 assert!(!pending || case.contains("migrate"), "{case}");
                 assert!(!recovery.exists(), "{case}");
             }
-            if case.contains(" trust ") {
+            if case.contains("broken") {
+                assert!(error.to_string().contains("config.toml"), "{case}");
+            } else if case.contains(" trust ") {
                 let staged = std::fs::symlink_metadata(&staged).unwrap();
                 assert!(staged.is_file(), "{case}");
                 assert!(calls.contains(":/root/.trusted.json"), "{case}");

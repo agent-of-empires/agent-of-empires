@@ -5547,7 +5547,8 @@ mod tests {
         let planned = container_config::LaunchDeclaration::for_instance(
             &instance,
             &crate::plugin::registry(),
-        );
+        )
+        .unwrap();
         let probes: ReconcileProbes<'_> = (&|_| Ok(false), &|_| Ok(true), &|_| Ok(Vec::new()));
         reconcile_in_with(
             &app,
@@ -5597,7 +5598,8 @@ mod tests {
         let planned = container_config::LaunchDeclaration::for_instance(
             &instance,
             &crate::plugin::registry(),
-        );
+        )
+        .unwrap();
         let reaped = std::cell::Cell::new(0);
         let reap = |_: &str| {
             reaped.set(reaped.get() + 1);

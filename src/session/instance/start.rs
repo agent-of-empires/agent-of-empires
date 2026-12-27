@@ -1722,7 +1722,7 @@ mod tests {
                 sandbox_launch: launched.clone(),
                 launch_declaration: None,
                 require_conversation_publication: false,
-                plan: super::super::LaunchPlan::for_instance(&inst),
+                plan: super::super::LaunchPlan::for_instance(&inst).unwrap(),
             };
             inst.apply_prepared_launch_state(&mut prepared, None);
             assert_eq!(inst.sandbox_launch, want, "{launched:?}");
@@ -1778,7 +1778,7 @@ mod tests {
             sandbox_launch: None,
             launch_declaration: None,
             require_conversation_publication: false,
-            plan: super::super::LaunchPlan::for_instance(&inst),
+            plan: super::super::LaunchPlan::for_instance(&inst).unwrap(),
         };
         inst.apply_prepared_launch_state(&mut prepared, None);
         let minted = inst.minted_launch.unwrap();
@@ -3621,6 +3621,46 @@ else:
         );
     }
 
+    /// Without its project config a launch cannot tell which command the tool runs.
+    #[test]
+    #[serial_test::serial]
+    fn a_host_start_refuses_a_tool_its_broken_project_config_decides() {
+        use crate::session::test_support::{install_agent_plugin, isolate_app_dir_at};
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let manifest = "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"1.0.0\"\n\
+             api_version = 75\ncapabilities = [\"session.integration\"]\n\
+             [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
+             provider_versions = [\">=0.1.0\"]\n[agent_integrations.launch]\n";
+        // A plugin's tool stores no command; a custom agent stores its own.
+        for (tool, command) in [("helper", ""), ("my-agent", "sleep 60")] {
+            let temp = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _app = isolate_app_dir_at(temp.path());
+            install_agent_plugin("acme.helper", manifest);
+            let project = temp.path().join("project");
+            std::fs::create_dir_all(project.join(".agent-of-empires")).unwrap();
+            std::fs::write(project.join(".agent-of-empires/config.toml"), "[session").unwrap();
+            let mut row = Instance::new("broken", project.to_str().unwrap());
+            row.tool = tool.into();
+            row.command = command.into();
+            assert_eq!(row.may_be_declared(), command.is_empty());
+            let profile = row.effective_profile();
+            crate::session::instance::test_helpers::seed_disk_for_sidecar_test(&profile, &row);
+            let pane = row.tmux_session().unwrap();
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
+
+            let started = row.start();
+
+            crate::tmux::refresh_session_cache();
+            assert!(!pane.exists(), "{tool} started: {started:?}");
+            let error = format!("{:#}", started.unwrap_err());
+            assert!(error.contains("Failed to parse"), "{tool}: {error}");
+        }
+    }
+
     fn instance_with_id(id: &str) -> Instance {
         let mut inst = Instance::new("tampered-id-test", "/tmp");
         inst.id = id.to_string();
@@ -3687,7 +3727,7 @@ else:
                 Ok(())
             })
             .unwrap();
-        row.planned_launch = Some(super::super::LaunchPlan::for_instance(&row));
+        row.planned_launch = Some(super::super::LaunchPlan::for_instance(&row).unwrap());
         // The update's default no longer invokes the agent directly.
         install_agent_plugin(
             "aoe.claude",
@@ -3727,7 +3767,7 @@ else:
         let mut row = Instance::new("override", temp.path().to_str().unwrap());
         row.tool = "claude".into();
         row.command = "claude-x".into();
-        let plan = super::super::LaunchPlan::for_instance(&row);
+        let plan = super::super::LaunchPlan::for_instance(&row).unwrap();
         row.with_launch_plan(plan, |row| {
             // The override keeps precedence over the declaration's mounts.
             assert!(row.declared_agent().is_none());
@@ -3755,7 +3795,7 @@ else:
         let mut row = Instance::new("pinned", temp.path().to_str().unwrap());
         row.tool = "claude".into();
         row.command = "claude-x".into();
-        let plan = super::super::LaunchPlan::for_instance(&row);
+        let plan = super::super::LaunchPlan::for_instance(&row).unwrap();
         install_agent_plugin("aoe.claude", &manifest.replace("claude-x", "claude-y"));
         let resolve = || {
             crate::session::config::container_config::resolve_active_agent(

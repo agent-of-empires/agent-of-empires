@@ -697,13 +697,13 @@ pub(crate) struct LaunchPlan {
 }
 
 impl LaunchPlan {
-    fn for_instance(instance: &Instance) -> Self {
+    fn for_instance(instance: &Instance) -> Result<Self> {
         let registry = instance.launch_registry();
-        Self {
+        Ok(Self {
             stored_command: instance.command.clone(),
-            declaration: container_config::LaunchDeclaration::for_instance(instance, &registry),
+            declaration: container_config::LaunchDeclaration::for_instance(instance, &registry)?,
             registry,
-        }
+        })
     }
 
     /// Whether `instance` still runs the tool and stored command this plan resolved.

@@ -388,33 +388,40 @@ impl Instance {
 
     fn tool_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         self.tool_declaration_from(&crate::plugin::registry())
+            .ok()
+            .flatten()
     }
 
-    /// [`Self::declared_agent`] read from `registry`.
+    /// [`Self::declared_agent`] read from `registry`, failing when the config that
+    /// decides it cannot be resolved.
     pub(crate) fn declared_agent_from(
         &self,
         registry: &std::sync::Arc<crate::plugin::PluginRegistry>,
-    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
-        self.tool_declaration_from(registry)
-            .filter(|agent| self.matches_declared_command(agent))
+    ) -> Result<Option<crate::plugin::agent_integration::DeclaredAgent>> {
+        Ok(self
+            .tool_declaration_from(registry)?
+            .filter(|agent| self.matches_declared_command(agent)))
     }
 
     fn tool_declaration_from(
         &self,
         registry: &std::sync::Arc<crate::plugin::PluginRegistry>,
-    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+    ) -> Result<Option<crate::plugin::agent_integration::DeclaredAgent>> {
         if let Some(plan) = &self.launch_plan {
-            return plan.declaration.agent().cloned();
+            return Ok(plan.declaration.agent().cloned());
         }
         if !self.may_be_declared_in(registry) {
-            return None;
+            return Ok(None);
         }
         let config = crate::session::config::repo_config::resolve_config_with_repo(
             &self.effective_profile(),
             Path::new(&self.project_path),
-        )
-        .ok()?;
-        Self::unoverridden_declaration(&self.tool, registry, &config.session)
+        )?;
+        Ok(Self::unoverridden_declaration(
+            &self.tool,
+            registry,
+            &config.session,
+        ))
     }
 
     /// The in-agent command that reopens prior conversation `sid`, resolved through the
