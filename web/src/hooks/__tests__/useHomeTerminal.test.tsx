@@ -53,6 +53,14 @@ it("closes with the last tab it can show, and a restored Session does not open i
   panel.list({ s1: {}, s2: {} });
   expect(panel.shown()).toBe(false);
 
+  // A tab opened while the list is incomplete counts too.
+  panel.list({});
+  panel.list({ s1: {} }, false);
+  panel.open("s1");
+  panel.list({});
+  panel.list({ s1: {} });
+  expect(panel.shown()).toBe(false);
+
   // Another window restores s1 and opens it before this list holds it again.
   panel.list({});
   panel.open("s1");

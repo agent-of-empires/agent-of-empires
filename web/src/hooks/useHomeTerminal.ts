@@ -82,9 +82,9 @@ export function useHomeTerminal({ enabled, onPage, listed, sessions, observedByI
   useEffect(() => {
     /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- the list is polled */
     for (const id of held) seen.current.add(id);
-    if (!enabled || !listed) return;
     if (tabs.length > 0) hadTab.current = true;
-    else if (panel.tabs.every((id) => seen.current.has(id))) {
+    if (!enabled || !listed) return;
+    if (tabs.length === 0 && panel.tabs.every((id) => seen.current.has(id))) {
       // After a change from another browser tab, the next read judges again.
       if (panel.open && hadTab.current && !hideIfUnchanged()) return;
       hadTab.current = false;
