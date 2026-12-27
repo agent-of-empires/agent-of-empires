@@ -5124,6 +5124,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         seed,
         crate::session::ForkSeed::Structured {
             parent_acp_session_id: acp_id.into(),
+            source_store: None,
         }
     );
 }

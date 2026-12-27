@@ -824,6 +824,51 @@ enum ForkCopyRefusal {
     Failed,
 }
 
+/// The native agent whose store a structured fork of the sandboxed `instance` reads or writes,
+/// and that store.
+fn fork_store(instance: &Instance) -> Option<(&'static AgentDef<'static>, PathBuf)> {
+    let profile = instance.effective_profile();
+    let agent = crate::session::fork::structured_fork_native_agent(
+        &instance.tool,
+        instance.agent_name.as_deref(),
+        &resolve_config_or_warn(&profile).session,
+    )?;
+    let home = dirs::home_dir()?;
+    let store = config_root(instance, &profile, &instance.tool, agent, &home)?;
+    Some((agent, store))
+}
+
+/// The store a structured fork of the sandboxed `source` copies from, or why it can't be forked,
+/// in the user's words.
+pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
+    const NOT_MOVED: &str = "This fork wasn't created, because the source session's sandbox hasn't moved to its own folder yet. Stop the other sandboxed sessions of this agent, run `aoe migrate`, then fork again.";
+    let profile = source.effective_profile();
+    let agent_name = source.agent_name.as_deref();
+    let path = source.repo_config_path();
+    if !crate::session::fork::structured_fork_capable_in(&profile, path, &source.tool, agent_name) {
+        return Err("A structured fork requires an ACP agent that supports forking");
+    }
+    if let Some(reason) =
+        crate::session::fork::sandbox_fork_refusal_in(&profile, path, &source.tool, agent_name)
+    {
+        return Err(reason);
+    }
+    let ready = crate::migrations::v033_isolate_sandbox_content::instance_ready(source)
+        .unwrap_or_else(|error| {
+            tracing::warn!(target: "session.store", session = %source.id, %error, "could not check the fork source's store");
+            false
+        });
+    if !ready {
+        return Err(NOT_MOVED);
+    }
+    let (agent, store) = fork_store(source).ok_or(NOT_MOVED)?;
+    if crate::migrations::v033_isolate_sandbox_content::structured_reset_pending(source, agent.name)
+    {
+        return Err("This fork wasn't created, because the source session's conversation is waiting to be reset. Start the source session once, then fork it again.");
+    }
+    Ok(store)
+}
+
 /// Put the newest file the agent keeps for `session_id` in `source_store` at the same path in
 /// the sandboxed fork `child`'s store, up to its last complete line.
 pub fn copy_fork_conversation(
@@ -845,20 +890,11 @@ fn try_copy_fork_conversation(
     child: &Instance,
     session_id: &str,
 ) -> Result<()> {
-    let profile = child.effective_profile();
-    let agent = crate::session::fork::structured_fork_native_agent(
-        &child.tool,
-        child.agent_name.as_deref(),
-        &resolve_config_or_warn(&profile).session,
-    )
-    .context("the fork names no native agent")?;
+    let (agent, child_store) = fork_store(child).context("the fork has no sandbox store")?;
     let pattern = agent
         .native_store
         .and_then(|store| store.conversation_files.as_deref())
         .context("the fork's agent names no conversation file")?;
-    let home = dirs::home_dir().context("no home directory")?;
-    let child_store = config_root(child, &profile, &child.tool, agent, &home)
-        .context("the fork has no sandbox store")?;
     let target = AnchoredDir::open(&child_store)?;
     let (kept, _) = claude_transcripts_for(&target, pattern, session_id)?;
     if !matched(kept).is_empty() {

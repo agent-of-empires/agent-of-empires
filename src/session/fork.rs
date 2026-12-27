@@ -22,17 +22,53 @@ pub enum ForkSeed {
     },
     /// Structured fork: send ACP `session/fork` against
     /// `parent_acp_session_id`; the adapter mints the child id.
-    Structured { parent_acp_session_id: String },
+    Structured {
+        parent_acp_session_id: String,
+        /// The sandboxed source's agent store, which only the Daemon sets.
+        source_store: Option<std::path::PathBuf>,
+    },
 }
 
-// Each sandbox has its own agent store, so ACP `session/fork` cannot cross one.
-pub const SANDBOXED_SOURCE_STRUCTURED_FORK: &str =
-    "This session runs in a sandbox, so its conversation can't be forked in Structured view yet.";
-pub const SANDBOXED_CHILD_STRUCTURED_FORK: &str = "A Structured view fork can't run in a sandbox, because the new sandbox wouldn't have the conversation. Fork without a sandbox instead.";
+// Each sandbox has its own agent store, so a conversation is only copied from one into another.
+pub const SANDBOXED_CHILD_STRUCTURED_FORK: &str = "A Structured view fork runs in a sandbox only when the session it forks does, because otherwise the new sandbox wouldn't have the conversation. Fork without a sandbox instead.";
 
 /// Why `store`'s agent can't fork from a sandbox, if it can't.
-pub fn sandbox_fork_refusal(_store: Option<&AgentStoreDeclaration>) -> Option<&'static str> {
-    None
+pub fn sandbox_fork_refusal(store: Option<&AgentStoreDeclaration>) -> Option<&'static str> {
+    store
+        .and_then(|store| store.conversation_files.as_ref())
+        .is_none()
+        .then_some("This agent doesn't say which file holds its conversation, so a sandboxed session of it can't be forked. Nothing was created. Start a new session instead.")
+}
+
+/// [`sandbox_fork_refusal`] for the store of the agent a structured fork of
+/// `tool`/`agent_name` runs.
+pub fn sandbox_fork_refusal_for(
+    tool: &str,
+    agent_name: Option<&str>,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static str> {
+    sandbox_fork_refusal(
+        structured_fork_native_agent(tool, agent_name, session)
+            .and_then(|agent| agent.native_store),
+    )
+}
+
+/// [`sandbox_fork_refusal_for`] for `profile` and the project at `project_path`.
+pub fn sandbox_fork_refusal_in(
+    profile: &str,
+    project_path: &std::path::Path,
+    tool: &str,
+    agent_name: Option<&str>,
+) -> Option<&'static str> {
+    sandbox_fork_refusal_for(
+        tool,
+        agent_name,
+        &crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            profile,
+            project_path,
+        )
+        .session,
+    )
 }
 
 /// Why a fork was refused, for a user-facing message.

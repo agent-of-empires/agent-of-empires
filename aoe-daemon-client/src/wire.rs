@@ -307,8 +307,9 @@ pub struct CreateSessionBody {
     /// Used only for new branches; empty selects the repository default.
     #[serde(default)]
     pub base_branch: Option<String>,
-    #[serde(default)]
-    pub sandbox: bool,
+    /// Omitted is off, except that a Structured fork follows its source session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
     #[serde(default)]
     pub extra_args: String,
     #[serde(default)]

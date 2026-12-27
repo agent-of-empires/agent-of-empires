@@ -245,11 +245,17 @@ pub(super) fn session_response_from_instance_with_plan(
         // Same rules as the create guard, so the web "Fork" action and server
         // acceptance cannot drift. list_sessions overlays custom agents.
         acp_can_fork: inst.is_structured()
-            && !inst.is_sandboxed()
             && crate::session::fork::structured_fork_capable(
                 &inst.tool,
                 inst.agent_name.as_deref(),
-            ),
+            )
+            && (!inst.is_sandboxed()
+                || crate::session::fork::sandbox_fork_refusal_for(
+                    &inst.tool,
+                    inst.agent_name.as_deref(),
+                    &crate::session::config::SessionConfig::default(),
+                )
+                .is_none()),
         structured_view_off: false,
         // Same agent resolution as `acp_agent` above; computed once here so
         // the web dashboard and native TUI stop mirroring the gate.

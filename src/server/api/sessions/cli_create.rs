@@ -97,10 +97,24 @@ pub(crate) fn unknown_agent_message<'a>(
     format!("{description}\nSupported agents: {}", names.join(", "))
 }
 
-struct InheritedSandbox {
-    image: String,
-    extra_env: Vec<String>,
-    hook_env: Vec<String>,
+/// What a fork of a sandboxed session takes from it.
+pub(super) struct InheritedSandbox {
+    pub(super) image: String,
+    pub(super) extra_env: Vec<String>,
+    pub(super) hook_env: Vec<String>,
+}
+
+impl From<&crate::session::Instance> for InheritedSandbox {
+    fn from(source: &crate::session::Instance) -> Self {
+        let info = source.sandbox_info.as_ref();
+        Self {
+            image: info.map(|i| i.image.clone()).unwrap_or_default(),
+            extra_env: info.and_then(|i| i.extra_env.clone()).unwrap_or_default(),
+            hook_env: info
+                .map(|i| i.before_start_hook_env.clone())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 pub(super) async fn resolve_cli_creation(
@@ -132,7 +146,7 @@ pub(super) async fn resolve_cli_creation(
                 && !body.worktree_enabled
                 && body.worktree_branch.is_none()
                 && !body.create_new_branch
-                && !body.sandbox
+                && body.sandbox != Some(true)
                 && !options.no_sandbox
                 && body.extra_env.is_empty()
                 && body.hook_env.is_empty()
@@ -144,18 +158,11 @@ pub(super) async fn resolve_cli_creation(
         body.path = source.project_path.clone();
         body.fork_session_id = Some(source.id.clone());
         inherited_tool = Some(source.tool.clone());
-        inherited_sandbox = Some(if source.is_sandboxed() {
-            let info = source.sandbox_info.as_ref();
-            Some(InheritedSandbox {
-                image: info.map(|i| i.image.clone()).unwrap_or_default(),
-                extra_env: info.and_then(|i| i.extra_env.clone()).unwrap_or_default(),
-                hook_env: info
-                    .map(|i| i.before_start_hook_env.clone())
-                    .unwrap_or_default(),
-            })
-        } else {
-            None
-        });
+        inherited_sandbox = Some(
+            source
+                .is_sandboxed()
+                .then(|| InheritedSandbox::from(source)),
+        );
     }
     if let Some(selector) = options.parent.as_deref() {
         let rows = state.instances.read().await;
@@ -187,7 +194,7 @@ pub(super) async fn resolve_cli_creation(
     })??;
     if let Some(parent) = parent.as_deref() {
         let rows = state.instances.read().await;
-        resolve_cli_parent(&rows, &profile, parent, Some(body.sandbox))?;
+        resolve_cli_parent(&rows, &profile, parent, body.sandbox)?;
     }
     Ok((body, warnings))
 }
@@ -370,7 +377,7 @@ fn resolve_host_creation(
     // Skipped when the agent and sandbox are already decided, so an unreadable registry
     // cannot refuse the request. Forks keep their source's agent and the profile's sandbox default.
     let needs_project_agent = body.tool.trim().is_empty() && options.command.is_none();
-    let needs_project_sandbox = !(body.sandbox || options.no_sandbox);
+    let needs_project_sandbox = !(body.sandbox == Some(true) || options.no_sandbox);
     let mut default_source = "session.default_tool".to_owned();
     if !body.scratch && inherited_tool.is_none() && (needs_project_agent || needs_project_sandbox) {
         if let Some(project) = crate::session::projects::find_by_canonical_path_strict(
@@ -705,7 +712,7 @@ fn resolve_host_creation(
     if let Some(source_sandbox) = inherited_sandbox {
         match source_sandbox {
             Some(inherited) => {
-                body.sandbox = true;
+                body.sandbox = Some(true);
                 let explicit =
                     (!inherited.image.trim().is_empty()).then_some(inherited.image.as_str());
                 body.sandbox_image = Some(config.sandbox.resolve_image(explicit));
@@ -713,16 +720,18 @@ fn resolve_host_creation(
                 body.hook_env = inherited.hook_env;
             }
             None => {
-                body.sandbox = false;
+                body.sandbox = Some(false);
                 body.sandbox_image = None;
             }
         }
     } else {
-        body.sandbox |= !options.no_sandbox
-            && (config.sandbox.required
-                || config.sandbox.enabled_by_default
-                    && crate::containers::get_container_runtime().is_available());
-        if body.sandbox {
+        let sandbox = body.sandbox == Some(true)
+            || !options.no_sandbox
+                && (config.sandbox.required
+                    || config.sandbox.enabled_by_default
+                        && crate::containers::get_container_runtime().is_available());
+        body.sandbox = Some(sandbox);
+        if sandbox {
             body.sandbox_image = Some(
                 config
                     .sandbox
@@ -739,7 +748,7 @@ fn resolve_host_creation(
             tool: &body.tool,
             agent_name: body.agent_name.as_deref(),
             command_override: &body.command_override,
-            sandboxed: body.sandbox,
+            sandboxed: body.sandbox == Some(true),
             project_path: (!(body.scratch
                 || body.worktree_enabled
                 || !body.extra_repo_paths.is_empty()))
@@ -1068,7 +1077,7 @@ provider_versions = ["^18"]
             None,
             "default",
         )
-        .map(|(body, _)| body.sandbox)
+        .map(|(body, _)| body.sandbox == Some(true))
     }
 
     /// Everything but a plain session in the project itself keeps the default.
@@ -1298,7 +1307,7 @@ mod parent_sandbox_tests {
             resolved.fork_session_id.as_deref(),
             Some("boxed-src-session")
         );
-        assert!(resolved.sandbox);
+        assert_eq!(resolved.sandbox, Some(true));
         assert_eq!(resolved.sandbox_image.as_deref(), Some("custom-fork-img:1"));
         assert_eq!(resolved.extra_env, vec!["EXTRA_VAR=from_parent"]);
         assert_eq!(resolved.hook_env, vec!["HOOK_VAR=from_parent"]);

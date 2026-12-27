@@ -204,6 +204,13 @@ fn claim_context_reset(
     ))
 }
 
+/// Whether a Structured launch of `agent` would still reset `instance`'s conversation.
+pub(crate) fn structured_reset_pending(instance: &crate::session::Instance, agent: &str) -> bool {
+    instance.sandbox_content_resets.iter().any(|reset| {
+        reset.tool == instance.tool && reset.agent == agent && reset.structured.pending
+    })
+}
+
 pub(crate) struct AcpLaunchContext {
     pub(crate) profile: String,
     pub(crate) stored_session_id: Option<String>,

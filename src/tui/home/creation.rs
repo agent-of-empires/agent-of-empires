@@ -723,6 +723,11 @@ pub(super) fn wizard_create_body(
     trust_hooks: Option<bool>,
     trust_review: Option<crate::daemon::CreationTrustFingerprint>,
 ) -> crate::daemon::CreateSessionBody {
+    // The Daemon gives a Structured fork its source's sandbox, so it takes none from here.
+    let structured_fork = matches!(
+        data.fork_seed,
+        Some(crate::session::ForkSeed::Structured { .. })
+    );
     crate::daemon::CreateSessionBody {
         title: Some(data.title.clone()),
         title_typed: data.title_typed,
@@ -735,12 +740,21 @@ pub(super) fn wizard_create_body(
         worktree_branch: data.worktree_branch.clone(),
         create_new_branch: data.create_new_branch,
         base_branch: data.base_branch.clone(),
-        sandbox: data.sandbox,
+        sandbox: (!structured_fork).then_some(data.sandbox),
         extra_args: data.extra_args.clone(),
-        sandbox_image: (!data.sandbox_image.is_empty()).then(|| data.sandbox_image.clone()),
+        sandbox_image: (!structured_fork && !data.sandbox_image.is_empty())
+            .then(|| data.sandbox_image.clone()),
         pull_latest_image: false,
-        extra_env: data.extra_env.clone(),
-        hook_env: data.hook_env.clone(),
+        extra_env: if structured_fork {
+            Vec::new()
+        } else {
+            data.extra_env.clone()
+        },
+        hook_env: if structured_fork {
+            Vec::new()
+        } else {
+            data.hook_env.clone()
+        },
         extra_repo_paths: data.extra_repo_paths.clone(),
         workspace: data.workspace,
         // The dialog collects one base for the whole session; per-repo bases
@@ -773,6 +787,7 @@ pub(super) fn wizard_create_body(
         fork_from: match &data.fork_seed {
             Some(crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
+                ..
             }) => Some(parent_acp_session_id.clone()),
             Some(crate::session::ForkSeed::Terminal { parent, .. }) => {
                 Some(parent.session_id.clone())
