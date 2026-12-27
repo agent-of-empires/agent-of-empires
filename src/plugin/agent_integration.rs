@@ -2115,22 +2115,30 @@ pub(crate) fn owns_status(
     if !eligible_at(instance, status) {
         return false;
     }
-    // A below-floor OMP plugin (below 0.9.1) has no declared pane rules, so its
-    // session with no report must not count as detected: shown_status falls back
-    // and bubbles do not read Idle.
-    if instance.tool == "omp" {
-        if let Some(declaration) = instance.launch_declaration.as_ref() {
-            if declaration.plugin == "agent-of-empires.omp" {
-                let registry = super::registry();
-                if let Some(plugin) = registry.get(&declaration.plugin) {
-                    if version_less_than(&plugin.manifest.version, "0.9.1") {
-                        return false;
-                    }
-                }
-            }
+    // A below-floor OMP plugin (below 0.9.1) has no declared pane rules, so a session
+    // with no usable report must not count as detected: shown_status falls back and
+    // bubbles do not read Idle. A session with a fresh report stays owned, because
+    // the report is the better signal. The floor applies to whatever provider claims
+    // the tool or its detection alias, covering sessions without a launch declaration
+    // and aliased wrappers too.
+    let registry = super::registry();
+    let below_floor_omp = [instance.tool.as_str(), alias].iter().any(|name| {
+        provider(&registry, name)
+            .ok()
+            .flatten()
+            .is_some_and(|plugin| {
+                plugin.id() == "agent-of-empires.omp"
+                    && version_less_than(&plugin.manifest.version, "0.9.1")
+            })
+    });
+    if below_floor_omp {
+        let has_usable_report = owned_status(instance, false)
+            .map(|(_, reported)| reported)
+            .unwrap_or(false);
+        if !has_usable_report {
+            return false;
         }
     }
-    let registry = super::registry();
     let claim = provider(&registry, &instance.tool);
     if !takeover_allows_provider(instance, claim.as_ref().ok().copied().flatten()) {
         return false;
@@ -3305,6 +3313,80 @@ contains = "plugin-says-busy"
             !crate::tmux::detect::declared_pane_rules().is_empty(),
             "0.9.1 OMP pane rules are installed"
         );
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn owns_status_skips_below_floor_omp_without_a_report() {
+        let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let omp = |version: &str| super::super::LoadedPlugin {
+            manifest: toml::from_str(&format!(
+                r#"
+id = "agent-of-empires.omp"
+name = "OMP"
+version = "{version}"
+api_version = 46
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "omp"
+command = "omp-next"
+provider_versions = [">=1.0.0"]
+[agent_integrations.launch]
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "plugin-says-busy"
+"#
+            ))
+            .unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let _registry = super::super::install_test_registry(vec![omp("0.9.0")]);
+        let project = tempfile::tempdir().unwrap();
+        let mut instance =
+            crate::session::Instance::new("host-test", project.path().to_str().unwrap());
+        instance.id = "host-test".into();
+        instance.tool = "omp".into();
+        instance.status = crate::session::Status::Idle;
+        // No report: a below-floor plugin must not count as detected.
+        assert!(!crate::plugin::agent_integration::owns_status(
+            &instance,
+            "omp",
+            instance.status,
+        ));
+        // A fresh report makes the session owned again.
+        let dir = crate::hooks::dir_guard::open_instance_dir("host-test").unwrap();
+        let leaf = "integration-agent-of-empires.omp.json";
+        let report = aoe_plugin_api::agent_integration::AgentIntegrationSnapshot {
+            schema_version: 1,
+            instance_id: "host-test".into(),
+            provider_version: "18.11.1".into(),
+            provider_session_id: "provider-session".into(),
+            writer_pid: std::process::id(),
+            launch_id: None,
+            revision: 1,
+            status: aoe_plugin_api::agent_integration::AgentIntegrationStatus::Idle,
+            reply_keys: vec![],
+            prompt: None,
+        };
+        crate::hooks::dir_guard::write_atomic(
+            dir.as_fd(),
+            leaf,
+            &serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        assert!(crate::plugin::agent_integration::owns_status(
+            &instance,
+            "omp",
+            instance.status,
+        ));
     }
 
     pub(crate) fn takeover_plugin(

@@ -4663,6 +4663,21 @@ fn pane_accepts_automatic_input(
             {
                 return Ok(false);
             }
+            None if {
+                let rules_tool = crate::tmux::status_rules::detection_tool(
+                    &instance.source_profile,
+                    &instance.tool,
+                    &instance.detect_as,
+                );
+                crate::tmux::status_rules::matched_rule(
+                    &instance.source_profile,
+                    &rules_tool,
+                    &screen,
+                ) == Some(crate::session::Status::Waiting)
+            } =>
+            {
+                return Err(TerminalPromptBlocker::AgentWaiting.into());
+            }
             None if crate::tmux::no_detector_verdict(
                 &instance.source_profile,
                 &instance.tool,

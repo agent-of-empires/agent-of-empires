@@ -1200,12 +1200,21 @@ fn readiness_without_detector(
     if declared_block {
         return PaneReadiness::DeclaredBlock;
     }
+    let matched_waiting_rule = screen.and_then(|screen| {
+        let rules_tool = crate::tmux::status_rules::detection_tool(
+            &instance.source_profile,
+            &instance.tool,
+            &instance.detect_as,
+        );
+        crate::tmux::status_rules::matched_rule(&instance.source_profile, &rules_tool, screen)
+    }) == Some(crate::session::Status::Waiting);
     match crate::tmux::no_detector_verdict(
         &instance.source_profile,
         &instance.tool,
         &instance.detect_as,
         screen,
     ) {
+        crate::tmux::NoDetectorVerdict::Waiting if matched_waiting_rule => PaneReadiness::Waiting,
         crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::OmpUnreadable,
         crate::tmux::NoDetectorVerdict::Allowed if input_line == crate::tmux::InputLine::Draft => {
             PaneReadiness::Drafted
