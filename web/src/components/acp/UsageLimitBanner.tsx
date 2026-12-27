@@ -16,7 +16,7 @@ import {
 import { reportError } from "../../lib/toastBus";
 import { formatDurationSecondsShort } from "../sidebar/format";
 import { BUTTON_INLINE, BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM } from "../../lib/surfaces";
-import type { PoolExhausted } from "../../lib/types";
+import type { AgentInfo, PoolExhausted } from "../../lib/types";
 import { NoFreeAccount, SwitchAccountModal } from "./SwitchAccountModal";
 import { SwitchAgentModal } from "./SwitchAgentModal";
 
@@ -209,8 +209,11 @@ export function UsageLimitBanner({
 }
 
 /** Other Agents a limited Session could continue in; empty until loaded, and read only while `limited`. */
-function useSwitchTargets(current: string | null, limited: boolean): { targets: string[]; listFailed: boolean } {
-  const [targets, setTargets] = useState<string[]>([]);
+function useSwitchTargets(
+  current: string | null,
+  limited: boolean,
+): { currentId: string | null; targets: string[]; listFailed: boolean } {
+  const [agents, setAgents] = useState<AgentInfo[] | null>(null);
   const [listFailed, setListFailed] = useState(false);
   useEffect(() => {
     if (!limited) return;
@@ -218,18 +221,24 @@ function useSwitchTargets(current: string | null, limited: boolean): { targets: 
     void fetchAgents().then((agents) => {
       if (cancelled) return;
       setListFailed(agents === null);
-      setTargets(
-        (agents ?? [])
-          .filter((a) => a.acp_capable && a.installed && a.acp_installed && a.acp_allowed !== false)
-          .map((a) => a.name)
-          .filter((name) => name !== current),
-      );
+      setAgents(agents);
     });
     return () => {
       cancelled = true;
     };
   }, [current, limited]);
-  return { targets, listFailed };
+
+  const currentId =
+    agents?.find(
+      (a) => a.acp_identity?.id === current || (current !== null && a.acp_identity?.aliases.includes(current)),
+    )?.acp_identity?.id ?? current;
+  const targets = (agents ?? [])
+    .filter(
+      (a) => a.acp_capable && a.installed && a.acp_installed && (a.acp_identity?.allowed ?? a.acp_allowed !== false),
+    )
+    .map((a) => a.acp_identity?.id ?? a.name)
+    .filter((id) => id !== currentId);
+  return { currentId, targets: [...new Set(targets)], listFailed };
 }
 
 /** Accounts a limited Session could swap to; empty until loaded, and read only while `limited`. */
@@ -281,7 +290,7 @@ export function UsageLimitSection({
 }) {
   // A limit with no reported reset still needs a key, and a cleared limit ends the incident.
   const resume = useRespawnSession(sessionId, rateLimit ? (rateLimit.resets_at ?? "unknown") : null);
-  const { targets, listFailed } = useSwitchTargets(agent, rateLimit !== null);
+  const { currentId, targets, listFailed } = useSwitchTargets(agent, rateLimit !== null);
   const { targets: accountTargets, listFailed: accountListFailed } = useAccountTargets(sessionId, rateLimit !== null);
   // Also opened from the sidebar row's "Switch account" item, limited or not.
   const [accountOpen, setAccountOpen] = useState(false);
@@ -320,7 +329,7 @@ export function UsageLimitSection({
           resumeState={resume.state}
           resumeError={resume.error}
           onResume={() => void resume.respawn()}
-          onSwitchAgent={targets.length > 0 ? () => setHandoff({ from: agent, eligible: targets }) : undefined}
+          onSwitchAgent={targets.length > 0 ? () => setHandoff({ from: currentId, eligible: targets }) : undefined}
           onSwitchAccount={accountTargets.length > 0 ? () => setAccountOpen(true) : undefined}
           switchListFailed={listFailed}
           accountListFailed={accountListFailed}

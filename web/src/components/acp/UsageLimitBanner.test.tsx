@@ -20,7 +20,7 @@ vi.mock("../../lib/api", () => ({
 }));
 vi.mock("../../lib/toastBus", () => ({ reportError: vi.fn() }));
 
-import { fetchAccountTargets, fetchAgents, switchSessionAccount } from "../../lib/api";
+import { fetchAccountTargets, fetchAcpAgents, fetchAgents, switchSessionAccount } from "../../lib/api";
 import { reportError } from "../../lib/toastBus";
 
 const NOW = new Date("2026-10-22T10:00:00Z");
@@ -170,12 +170,12 @@ const agent = (name: string, overrides: Partial<AgentInfo> = {}): AgentInfo => (
 
 describe("UsageLimitSection", () => {
   const LIMITED = { status: "limited", resets_at: null, kind: "usage" };
-  function mountSection(onPrefill = vi.fn(), failoverTo?: string) {
+  function mountSection(onPrefill = vi.fn(), failoverTo?: string, current = "claude", tool = "claude") {
     const section = (agent: string, rateLimit: typeof LIMITED | null, target: string | null = failoverTo ?? null) => (
       <MemoryRouter>
         <UsageLimitSection
           sessionId="s-1"
-          currentTool="claude"
+          currentTool={tool}
           authStatus={null}
           agent={agent}
           rateLimit={rateLimit}
@@ -187,13 +187,49 @@ describe("UsageLimitSection", () => {
         />
       </MemoryRouter>
     );
-    const view = render(section("claude", LIMITED));
+    const view = render(section(current, LIMITED));
     // What the switch itself does: a new Agent, and a Stopped that clears the limit.
     const switched = () => view.rerender(section("codex", null));
     const limit = (rateLimit: typeof LIMITED | null) => view.rerender(section("claude", rateLimit));
     const failover = (target: string | null) => view.rerender(section("claude", LIMITED, target));
     return { onPrefill, switched, limit, failover };
   }
+
+  const plugin = (name: string, id: string, aliases: string[] = []) =>
+    agent(name, { kind: "plugin", acp_identity: { id, aliases: [name, ...aliases], allowed: true } });
+
+  it.each(["zeta-tool", "zeta-acp", "zeta-legacy"])(
+    "does not offer a switch to its only Agent (%s)",
+    async (current) => {
+      vi.mocked(fetchAgents).mockResolvedValue([
+        plugin("zeta-tool", "zeta-acp", ["zeta-legacy"]),
+        agent("denied-tool", { acp_identity: { id: "denied-acp", aliases: ["denied-tool"], allowed: false } }),
+      ]);
+      await act(async () => {
+        mountSection(vi.fn(), undefined, current, "zeta-tool");
+      });
+      expect(screen.queryByRole("button", { name: "Switch Agent" })).toBeNull();
+      expect(screen.getByTestId("usage-limit-resume")).toBeTruthy();
+    },
+  );
+
+  it("offers another plugin's ACP id and allows switching back to the original tool", async () => {
+    vi.mocked(fetchAgents).mockResolvedValue([
+      plugin("zeta-tool", "zeta-acp"),
+      plugin("other-tool", "other-acp", ["other-legacy"]),
+    ]);
+    vi.mocked(fetchAcpAgents).mockResolvedValue([
+      { name: "zeta-acp", description: "Zeta", command: "zeta" },
+      { name: "other-acp", description: "Other", command: "other" },
+    ]);
+    mountSection(vi.fn(), undefined, "other-legacy", "zeta-tool");
+    fireEvent.click(await screen.findByRole("button", { name: "Switch Agent" }));
+    const target = await screen.findByRole("radio", { name: /zeta-acp/i });
+    expect((target as HTMLInputElement).disabled).toBe(false);
+    expect((target as HTMLInputElement).checked).toBe(true);
+    const current = screen.getByRole("radio", { name: /other-acp/i });
+    expect((current as HTMLInputElement).disabled).toBe(true);
+  });
 
   it("offers Try again for a later limit after an earlier retry succeeded", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, text: async () => "" }));

@@ -408,6 +408,8 @@ export interface AgentInfo {
   /** Has a one-shot mode for smart rename. Always false for custom agents. */
   oneshot_capable?: boolean;
   acp_capable: boolean;
+  /** Canonical registry switch id and equivalent names, when the tool has a registered adapter. */
+  acp_identity?: { id: string; aliases: string[]; allowed: boolean };
   /** The ACP adapter resolves on the host now; `on_create`/`on_launch` hooks don't count. Import and usage-limit alternatives need this. */
   acp_installed: boolean;
   /** A non-sandboxed structured create will accept this agent, in the requested profile and project

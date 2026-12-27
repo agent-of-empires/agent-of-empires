@@ -92,6 +92,9 @@ pub struct AgentInfo {
     /// valid `agent_acp_cmd`. The web wizard reads this to decide
     /// whether a session created for the agent runs in acp or tmux.
     pub acp_capable: bool,
+    /// The registered ACP switch identity, which can differ from the tool's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_identity: Option<AcpIdentity>,
     /// Whether this agent's ACP adapter resolves on the host now, for the requested profile with
     /// no sandbox and no project. Relative PATH entries and a host `before_session` hook count,
     /// as for a spawn; preparation hooks (`on_create`/`on_launch`) don't. The wizard's Import
@@ -151,6 +154,46 @@ pub struct AgentInfo {
 }
 
 #[derive(Serialize)]
+pub struct AcpIdentity {
+    pub id: String,
+    pub aliases: Vec<String>,
+    /// The ACP id still launches this registry agent and policy permits it.
+    pub allowed: bool,
+}
+
+fn acp_identity(
+    registry: &crate::acp::AgentRegistry,
+    tool: &str,
+    session: &crate::session::config::SessionConfig,
+    policy: &crate::acp::agent_policy::AgentPolicy,
+) -> Option<AcpIdentity> {
+    let row = registry.launched_row(tool, session)?;
+    let same_tool = |name: &str| {
+        registry
+            .launched_row(name, session)
+            .is_some_and(|candidate| {
+                candidate.id == row.id
+                    || (row.paired_tool.is_some() && candidate.paired_tool == row.paired_tool)
+            })
+    };
+    let mut aliases = row.aliases.clone();
+    aliases.push(tool.to_owned());
+    for (name, _) in registry.list() {
+        if name != &row.id && same_tool(name) {
+            aliases.push(name.clone());
+        }
+    }
+    aliases.retain(|name| name != &row.id && same_tool(name));
+    aliases.sort();
+    aliases.dedup();
+    Some(AcpIdentity {
+        id: row.id.clone(),
+        aliases,
+        allowed: policy.allows(&row.id) && same_tool(&row.id),
+    })
+}
+
+#[derive(Serialize)]
 pub struct AgentUnavailable {
     pub plugin_id: String,
     pub install_hint: String,
@@ -191,6 +234,7 @@ fn unavailable_agent_infos<'a>(
                 install_hint: install_hint.clone(),
                 oneshot_capable: false,
                 acp_capable: false,
+                acp_identity: None,
                 acp_installed: false,
                 acp_create_ready: false,
                 acp_allowed: false,
@@ -236,6 +280,7 @@ fn remote_held_agent_infos<'a>(
         install_hint: crate::plugin::agent_integration::remote_held_reason(agent),
         oneshot_capable: false,
         acp_capable: false,
+        acp_identity: None,
         acp_installed: false,
         acp_create_ready: false,
         acp_allowed: false,
@@ -333,6 +378,7 @@ fn build_custom_agent_infos(
                 install_hint: "Configured custom agent".to_string(),
                 oneshot_capable: false,
                 acp_capable: own_adapter || base.is_some(),
+                acp_identity: None,
                 acp_allowed: policy.allows(name),
                 // Set by `list_agents`, which holds the config the probe needs.
                 acp_installed: false,
@@ -434,6 +480,7 @@ pub async fn list_agents(
                     oneshot_capable: a.oneshot_flag.is_some(),
                     lifecycle: a.lifecycle,
                     acp_capable: acp_registry.get(a.name).is_some(),
+                    acp_identity: acp_identity(&acp_registry, a.name, &config.session, &policy),
                     acp_installed: false,
                     acp_create_ready: false,
                     acp_allowed: policy.allows(a.name),
@@ -511,6 +558,12 @@ pub async fn list_agents(
                     && aoe_plugin_api::agent_integration::direct_launch_words(integration.command)
                         .is_some(),
                 acp_capable,
+                acp_identity: acp_identity(
+                    &acp_registry,
+                    integration.tool,
+                    &config.session,
+                    &policy,
+                ),
                 acp_installed: false,
                 acp_create_ready: false,
                 acp_allowed: policy.allows(integration.tool),
@@ -4605,6 +4658,63 @@ mod tests {
     /// about other fields.
     fn unrestricted() -> crate::acp::agent_policy::AgentPolicy {
         crate::acp::agent_policy::AgentPolicy::for_test(false, &[])
+    }
+
+    #[test]
+    fn acp_switch_identity_uses_registry_id_and_effective_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        std::fs::write(dir.path().join("bin/proxy"), "").unwrap();
+        let plugin = crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(
+                r#"
+id = "acme.zeta"
+name = "Zeta"
+version = "1.0.0"
+api_version = 37
+capabilities = ["acp.agent.provide"]
+[[agent_integrations]]
+tool = "zeta-tool"
+[agent_integrations.acp]
+id = "zeta-acp"
+aliases = ["zeta-legacy"]
+display_name = "Zeta"
+failure_policy = "refuse"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 2
+primitive_schema_version = 4
+"#,
+            )
+            .unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: Some(dir.path().to_path_buf()),
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let registry = crate::acp::AgentRegistry::with_snapshot(
+            &crate::plugin::PluginRegistry::from_test_plugins(vec![plugin]),
+        );
+        let mut session = crate::session::config::SessionConfig::default();
+        let policy = crate::acp::agent_policy::AgentPolicy::for_test(true, &["zeta-acp"]);
+        let identity = acp_identity(&registry, "zeta-tool", &session, &policy).unwrap();
+        assert_eq!(identity.id, "zeta-acp");
+        assert_eq!(identity.aliases, ["zeta-legacy", "zeta-tool"]);
+        assert!(identity.allowed);
+        session
+            .agent_acp_cmd
+            .insert("zeta-legacy".into(), "custom-acp".into());
+        let identity = acp_identity(&registry, "zeta-tool", &session, &policy).unwrap();
+        assert_eq!(identity.aliases, ["zeta-tool"]);
+        let policy = crate::acp::agent_policy::AgentPolicy::for_test(true, &["zeta-tool"]);
+        assert!(
+            !acp_identity(&registry, "zeta-tool", &session, &policy)
+                .unwrap()
+                .allowed
+        );
     }
 
     /// #3241: policy is a separate axis from capability. A disallowed agent must

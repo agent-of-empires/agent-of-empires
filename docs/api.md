@@ -913,6 +913,11 @@ gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
 must not select it. A create naming such an agent returns `400` with
 `aoe-error-code: agent_unavailable` and the install hint in its message.
 
+A registry-backed structured Agent can report `acp_identity`: its ACP registry
+`id`, equivalent `aliases` for the requested profile, and `allowed` for that
+switch target's ID. Use the ID rather than the tool `name` when selecting a
+registered ACP handoff. This metadata does not replace the installation checks.
+
 An agent whose adapter a plugin declares has no `acp_install_command`: aoe
 installs that adapter itself, as it does the ones it pins, so a global copy
 would never run.
