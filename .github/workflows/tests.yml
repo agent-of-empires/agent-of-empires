@@ -532,8 +532,9 @@ jobs:
     # The mini takes one job at a time and GitHub has no priorities. PR jobs for
     # the mini (same condition as above) wait here instead, so at most one of them
     # competes there with queue and main runs. Every other job gets its own group.
+    # Skipped jobs stay out of the group; self-merge-guard-rerun.yml relies on that too.
     concurrency:
-      group: ${{ github.event_name == 'pull_request' && needs.macos-gate.outputs.run != 'false' && needs.cargo-linux.result != 'failure' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && vars.AOE_MINI_DISABLED != 'true' && 'aoe-mini-pull-requests' || format('cargo-macos-{0}', github.run_id) }}
+      group: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && vars.AOE_MINI_DISABLED != 'true' && 'aoe-mini-pull-requests' || format('cargo-macos-{0}', github.run_id) }}
       queue: max
     permissions:
       contents: read
