@@ -287,6 +287,12 @@ impl AoeIngress {
             ops.push((LeaseNamespace::WorkflowRun, op));
         }
         let was_open = self.leases.apply_all(&ops, now_ms)?;
+        if let (Some(lease), Some(_)) = (&envelope.lease, &envelope.wakeup) {
+            // The explicit op is first; a lease already open keeps what it covers.
+            if lease.op != aoe_meta::LeaseVerb::Release && !was_open[0] {
+                self.leases.mark_wakeup_only(&lease.id);
+            }
+        }
         let open = |slot: Option<usize>| slot.is_some_and(|i| was_open[i]);
         Ok((open(slots.0), open(slots.1)))
     }
@@ -525,9 +531,9 @@ mod tests {
         let i = ingress(true);
         let lease = json!({"v":4,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":60000}});
         assert_eq!(ids(i.ingest(frame("t1", lease), true, 0, 0)), ["t1"]);
-        assert!(i.leases.working(1) && i.leases.any_live(1));
+        assert!(i.leases.working(1) && i.leases.holds_reset(1));
         i.session_reset();
-        assert!(!i.leases.working(1) && !i.leases.any_live(1));
+        assert!(!i.leases.working(1) && !i.leases.holds_reset(1));
         // The new session can still take its own.
         let again = json!({"v":4,"key":"l2","lease":{"id":"bg2","kind":"task","ttl_ms":60000}});
         ids(i.ingest(frame("t2", again), true, 0, 2));
@@ -553,7 +559,7 @@ mod tests {
         for n in 0..2 {
             ids(i.ingest(frame("f", json!(null)), true, 0, n));
         }
-        assert!(!i.leases.any_live(1), "no historical lease is taken");
+        assert!(!i.leases.holds_reset(1), "no historical lease is taken");
         ids(i.ingest(frame("live", lease("new", None)), true, 0, 1));
         assert!(i.leases.working(2), "a live lease after the load applies");
     }

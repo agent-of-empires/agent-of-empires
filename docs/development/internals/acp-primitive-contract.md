@@ -24,7 +24,7 @@ A proxy adds `_meta.aoe.proxy = {plugin_id, protocol_version, primitive_schema_v
 
 A proxy must claim every one of those primitives it emits: a frame carrying one outside `handles` is a contract violation and the connection is lost with `ContractViolation`.
 
-A proxy that claims a primitive on a `tool_call` must rewrite the adapter's frame in place with `_meta.aoe` and must not replay the `tool_call` body as a separate annotation, or the call starts twice. `wakeup`, `background_task` and `monitor` are known only after the call, so anchor them to a later frame with `after_adapter_sequence`. A proxy that claims `wakeup` covers the pending window with a `lease`, since core no longer arms its between-prompt watchdog from the tool call.
+A proxy that claims a primitive on a `tool_call` must rewrite the adapter's frame in place with `_meta.aoe` and must not replay the `tool_call` body as a separate annotation, or the call starts twice. `wakeup`, `background_task` and `monitor` are known only after the call, so anchor them to a later frame with `after_adapter_sequence`. A proxy that claims `wakeup` covers the pending window with a `lease`, since core no longer arms its between-prompt watchdog from the tool call. A lease first acquired on the frame that carries the `wakeup` covers only that wakeup (see [Leases](#leases)).
 
 `rate_limit` turns off the `_claude/rateLimit` usage meta and the limit sentence in agent text at turn end, and `turn_error` turns off the `errorKind` and message text of a `session/prompt` error, including the `Authentication required` check. Terminal-repair (`src/server/acp_reconciler/idle.rs`) still parses a lone limit sentence until #5336 moves it. A lost integration claims neither, and ingest drops every frame, so only the prompt-error `errorKind` and the text fallback return; the `_claude/rateLimit` usage meta no longer reaches capture. A kept rejected `rate_limit` window parks a turn that ends in error, on its latest reset or else the unknown-reset schedule, only when the proxy claims `rate_limit`. A cancelled turn never parks.
 
@@ -66,7 +66,9 @@ A daemon can die mid-turn, and the next one adopts the turn from the runner. So 
 
 ## Leases
 
-`lease: {id, kind: busy|task|compaction, op: acquire|renew|release, ttl_ms}` holds the session as working without further frames. `ttl_ms` is 1 to 3,600,000 and required for acquire and renew. A lease expires on its own, so a dead proxy drains. A live `busy` or `task` lease suppresses the silent-orphan and between-prompt watchdogs; any live lease refuses a conversation reset. Replayed history never grants a lease, and a conversation reset releases every lease.
+`lease: {id, kind: busy|task|compaction, op: acquire|renew|release, ttl_ms}` holds the session as working without further frames. `ttl_ms` is 1 to 3,600,000 and required for acquire and renew. A lease expires on its own, so a dead proxy drains. A live `busy` or `task` lease suppresses the silent-orphan and between-prompt watchdogs; any live lease but a wakeup-only one refuses a conversation reset. Replayed history never grants a lease, and a conversation reset releases every lease.
+
+A lease first acquired on a frame that carries `wakeup` is wakeup-only: it covers only that wakeup. Its renewals keep that, even one that arrives after it expired, until it is released. Other work needs a lease with another id, and a live lease that already covers work never becomes wakeup-only. A wakeup-only lease holds the watchdogs as any `busy` or `task` lease does, with one exception: while a rejected `rate_limit` window that would park is kept, it does not stop an unprompted turn from ending and parking.
 
 ## Lifecycle primitives
 

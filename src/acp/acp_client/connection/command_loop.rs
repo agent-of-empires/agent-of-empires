@@ -33,7 +33,7 @@ use crate::acp::acp_client::errors::AcpError;
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::pre_assignment::CarriedPrompts;
 use crate::acp::acp_client::rate_limit::{
-    clear_captured_rejections, take_rate_limit_from_captured_rejection,
+    captured_rate_limit_reset, clear_captured_rejections, take_rate_limit_from_captured_rejection,
 };
 use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
@@ -469,9 +469,19 @@ impl Session {
         shared.expire_silent_subagents(now_ms()).await;
         // Before the idle fire resets tracking, after which a new turn may arm.
         let owner = shared.turns.current();
+        // A kept window parks past a wakeup-only lease, or the limited turn
+        // would stay open until the wake.
+        let limited =
+            captured_rate_limit_reset(&shared.rate_limit_rejections, crate::time::Timestamp::now())
+                .is_some();
+        let leased = if limited {
+            shared.aoe.leases.working_besides_wakeups(now_ms())
+        } else {
+            shared.aoe.leases.working(now_ms())
+        };
         let Some(cost_seen) = shared.between_prompt.take_idle_fire(
             now_ms(),
-            shared.aoe.leases.working(now_ms()),
+            leased,
             shared.subagent_working(now_ms()),
         ) else {
             return false;
@@ -563,7 +573,7 @@ impl Session {
         let work = self.shared.between_prompt.work_state();
         if work.is_busy()
             || self.shared.bg_tasks.has_non_monitor()
-            || self.shared.aoe.leases.any_live(now_ms())
+            || self.shared.aoe.leases.holds_reset(now_ms())
         {
             // Old-session events would be attributed to the new conversation.
             warn!(

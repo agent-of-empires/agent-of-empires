@@ -819,24 +819,49 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         )
     };
     let limit_text = r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"You've hit your 5-hour limit · resets 10pm (America/New_York)"}}"#;
-    // (name, updates, expected RateLimit resets_at and kind)
+    let window = format!(
+        r#""_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}}}"#
+    );
+    let leased = |ttl_ms: u64, extra: &str| {
+        usage(&format!(
+            r#","_meta":{{{window},"aoe":{{"v":4,"key":"k1","lease":{{"id":"l","kind":"task","op":"acquire","ttl_ms":{ttl_ms}}}{extra}}}}}"#
+        ))
+    };
+    // (name, updates, expected RateLimit resets_at and kind, seconds the park waits at least)
     let cases = [
         (
             "rejected window",
-            vec![usage(&format!(
-                r#","_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}}}}}"#
-            ))],
+            vec![usage(&format!(r#","_meta":{{{window}}}"#))],
             Some(resets_at),
             "five_hour",
+            0,
+        ),
+        (
+            "past a wakeup lease",
+            vec![leased(
+                600_000,
+                r#","wakeup":{"at":"2099-01-01T00:00:00Z"}"#,
+            )],
+            Some(resets_at),
+            "five_hour",
+            0,
+        ),
+        (
+            "after a task lease",
+            vec![leased(6_000, "")],
+            Some(resets_at),
+            "five_hour",
+            5,
         ),
         (
             "limit text only",
             vec![limit_text.to_string(), usage("")],
             None,
             "rate_limit",
+            0,
         ),
     ];
-    for (name, updates, want_reset, want_kind) in cases {
+    for (name, updates, want_reset, want_kind, min_wait) in cases {
         let mut fake = spawn_fake_connection("s-limit", None, false, |_| Vec::new()).await;
         tokio::time::timeout(Duration::from_secs(10), async {
             while !matches!(
@@ -847,6 +872,7 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         .await
         .expect("session commits");
 
+        let sent = std::time::Instant::now();
         for update in updates {
             write_line(
                 &fake.agent_write,
@@ -866,6 +892,10 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         })
         .await
         .expect("the connection must end after parking, closing the event channel");
+        assert!(
+            sent.elapsed() >= Duration::from_secs(min_wait),
+            "{name}: parked while the lease was live"
+        );
         tokio::time::timeout(Duration::from_secs(10), fake.connection)
             .await
             .expect("connection task ends")
