@@ -1007,16 +1007,12 @@ async fn rollback_daemon() -> Result<()> {
     let transaction = migrate_managed_launch(transaction, true).await?;
     tracing::info!(target: "serve.lifecycle", "rolling back to retained launch");
     if let Some(pending) = pending {
-        crate::session::update_config(|config| {
-            if config
-                .serve
-                .pending_update
-                .as_ref()
-                .is_some_and(|update| update.commit.id == pending.commit.id)
-            {
-                config.serve.pending_update = None;
-            }
-        })?;
+        if let Err(error) = abandon_staged_serve_policy(
+            pending.commit.id,
+            "Web serving update was abandoned by rollback before confirmation",
+        ) {
+            eprintln!("Could not record the abandoned Web settings update: {error:#}. Restoring the retained launch anyway.");
+        }
     }
     complete_rollback_after(start_daemon(&launch.profile, &args, &transaction, true).await)?;
     if committed {
@@ -2962,9 +2958,21 @@ pub(crate) fn stage_serve_settings(
             && serve_settings_result(id)?.read()?.is_none(),
         "Web serving request ID already admitted"
     );
+    let predecessor = std::process::id();
+    let config = if config.pending_update.is_some() {
+        let launch = managed_launch(predecessor)?;
+        reconcile_serve_policy_at_admission(&launch, config)?
+    } else {
+        config
+    };
+    if let Some(commit) = &config.last_update {
+        if serve_settings_result(commit.id)?.read()?.is_none() {
+            save_serve_settings_result(commit.id, Ok(commit.clone()))?;
+        }
+    }
     let request = ServeSettingsRequest {
         id,
-        predecessor: std::process::id(),
+        predecessor,
         baseline: serve_policy_table(&config)?,
         baseline_revisions: config.machine_revisions,
         change,
@@ -3030,21 +3038,7 @@ pub async fn finish_serve_settings() -> Result<()> {
         let transaction = migrate_managed_launch(transaction, false).await?;
         let launch = managed_launch(request.predecessor)?;
         let passphrase = recall_serve_passphrase(&launch)?;
-        let mut saved = crate::session::Config::load()?.serve;
-        if let Some(pending) = saved
-            .pending_update
-            .as_ref()
-            .filter(|pending| pending_owns_launch(pending, &launch))
-        {
-            // This verified successor admitted the new request.
-            confirm_serve_policy(pending.commit.id, &launch)?;
-            saved = crate::session::Config::load()?.serve;
-        }
-        if let Some(commit) = &saved.last_update {
-            if serve_settings_result(commit.id)?.read()?.is_none() {
-                save_serve_settings_result(commit.id, Ok(commit.clone()))?;
-            }
-        }
+        let saved: ServeConfig = request.baseline.clone().try_into()?;
         let settings = ServeSettingsWrite {
             profile: &profile,
             id: request.id,
@@ -3096,6 +3090,46 @@ fn serve_settings_committed(id: uuid::Uuid) -> bool {
         .is_ok_and(|config| config.last_update.is_some_and(|commit| commit.id == id))
 }
 
+fn reconcile_serve_policy_at_admission(
+    launch: &ServeLaunch,
+    config: ServeConfig,
+) -> Result<ServeConfig> {
+    let Some(pending) = config.pending_update else {
+        return Ok(config);
+    };
+    if pending_owns_launch(&pending, launch) {
+        let commit = confirm_serve_policy(pending.commit.id, launch)?;
+        discard_confirmed_web_rollback(&commit);
+        publish_serve_settings_confirmation(commit);
+    } else {
+        // The admitting managed Daemon owns the namespace, so a different successor
+        // cannot still confirm this request.
+        abandon_staged_serve_policy(
+            pending.commit.id,
+            "Web serving update was abandoned: its successor stopped before confirmation",
+        )?;
+    }
+    ServeConfig::load_strict()
+}
+
+fn abandon_staged_serve_policy(id: uuid::Uuid, reason: &str) -> Result<()> {
+    let receipt = serve_settings_result(id)?;
+    if receipt.read()?.is_none() {
+        receipt.replace(&serde_json::to_vec(&Err::<ServeSettingsCommit, _>(reason))?)?;
+    }
+    receipt.sync_parent()?;
+    crate::session::update_config(|config| {
+        if config
+            .serve
+            .pending_update
+            .as_ref()
+            .is_some_and(|pending| pending.commit.id == id)
+        {
+            config.serve.pending_update = None;
+        }
+    })
+}
+
 fn pending_owns_launch(pending: &ServeSettingsPending, launch: &ServeLaunch) -> bool {
     launch.pid == pending.commit.successor_pid
         && launch.instance_id.as_deref() == Some(pending.successor_instance.as_str())
@@ -3121,6 +3155,10 @@ fn stage_serve_policy(
         preserved_fields: Vec::new(),
     };
     crate::session::update_config(|config| -> Result<()> {
+        anyhow::ensure!(
+            config.serve.pending_update.is_none(),
+            "Unreconciled Web serving settings"
+        );
         let before = settings.baseline;
         let mut serve: crate::session::config::ServeConfig = before.clone().try_into()?;
         let mut fields = vec!["bootstrap"];
@@ -3246,67 +3284,87 @@ fn publish_serve_settings_confirmation(commit: ServeSettingsCommit) {
     }
 }
 
-pub(crate) async fn recover_staged_serve_policy() -> Result<()> {
+async fn wait_for_serve_recovery_transaction(
+    mut still_pending: impl FnMut() -> Result<bool>,
+) -> Result<Option<crate::daemon::lifecycle::Transaction>> {
     use crate::daemon::lifecycle::{Transaction, TransactionBusy};
     use std::time::Duration;
 
-    let pid = std::process::id();
-    let pending_for_pid = || -> Result<Option<ServeSettingsPending>> {
-        Ok(ServeConfig::load_strict()?
-            .pending_update
-            .filter(|pending| pending.commit.successor_pid == pid))
-    };
-    let Some(transaction) = tokio::time::timeout(SERVE_SETTINGS_WAIT, async {
-        loop {
-            if pending_for_pid()?.is_none() {
-                return Ok(None);
+    let mut delay = Duration::from_millis(100);
+    while still_pending()? {
+        match Transaction::try_acquire() {
+            Ok(transaction) => return Ok(Some(transaction)),
+            Err(error) if error.is::<TransactionBusy>() => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
             }
-            match Transaction::try_acquire() {
-                Ok(transaction) => return Ok(Some(transaction)),
-                Err(error) if error.is::<TransactionBusy>() => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(error) => return Err(error),
-            }
+            Err(error) => return Err(error),
         }
-    })
-    .await??
-    else {
-        return Ok(());
-    };
+    }
+    Ok(None)
+}
 
-    let Some(pending) = pending_for_pid()? else {
+pub(crate) async fn recover_staged_serve_policy() -> Result<()> {
+    use crate::daemon::DaemonClientError;
+    use std::time::Duration;
+
+    let pid = std::process::id();
+    let Some(pending) = ServeConfig::load_strict()?.pending_update else {
         return Ok(());
     };
     let launch = managed_launch(pid)?;
     if !pending_owns_launch(&pending, &launch) {
         return Ok(());
     }
+    let id = pending.commit.id;
+    let still_pending = || -> Result<bool> {
+        Ok(ServeConfig::load_strict()?
+            .pending_update
+            .is_some_and(|pending| {
+                pending.commit.id == id && pending_owns_launch(&pending, &launch)
+            }))
+    };
     let client =
         crate::daemon::local_unix_client(crate::daemon::host_transport::local_socket_path()?)?;
-    anyhow::ensure!(
-        tokio::time::timeout(
+    while let Some(transaction) = wait_for_serve_recovery_transaction(still_pending).await? {
+        if !still_pending()? || !instance_is_live(&launch, pid) {
+            break;
+        }
+        let probe = tokio::time::timeout(
             Duration::from_secs(5),
-            crate::daemon::local_daemon_ready(&client, pid)
+            crate::daemon::local_daemon_ready(&client, pid),
         )
-        .await??
-            && instance_is_live(&launch, pid),
-        "Could not verify the running Web settings successor"
-    );
-    let commit = confirm_serve_policy(pending.commit.id, &launch)?;
+        .await;
+        match probe {
+            Ok(Ok(true)) if instance_is_live(&launch, pid) => {
+                let commit = confirm_serve_policy(id, &launch)?;
+                discard_confirmed_web_rollback(&commit);
+                drop(transaction);
+                publish_serve_settings_confirmation(commit);
+                return Ok(());
+            }
+            Ok(Ok(_)) | Ok(Err(DaemonClientError::PeerIdentity)) => {
+                bail!("Could not verify the running Web settings successor");
+            }
+            _ => {}
+        }
+        drop(transaction);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Ok(())
+}
+
+fn discard_confirmed_web_rollback(commit: &ServeSettingsCommit) {
     if let Ok((predecessor, _)) = retained_launch() {
         if !predecessor.core_only
             && predecessor.instance_id.is_some()
-            && predecessor.instance_id == pending.commit.predecessor_instance
+            && predecessor.instance_id == commit.predecessor_instance
         {
             if let Err(error) = complete_rollback_after(Ok(())) {
                 tracing::warn!(target: "serve.lifecycle", "Could not consume rollback state: {error:#}");
             }
         }
     }
-    drop(transaction);
-    publish_serve_settings_confirmation(commit);
-    Ok(())
 }
 
 /// Says how to start AoE again when a failed restart left no Daemon behind.
@@ -4142,6 +4200,93 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn serve_settings_reconciles_previous_request_before_snapshot() -> Result<()> {
+        for same_successor in [true, false] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let launch = sample_launch();
+            let id = uuid::Uuid::new_v4();
+            crate::session::update_config(|config| -> Result<()> {
+                config.serve.port = 8080;
+                let before = serve_policy_table(&config.serve)?;
+                let mut after = before.clone();
+                after.insert("port".into(), toml::Value::Integer(8090));
+                config.serve.pending_update = Some(ServeSettingsPending {
+                    commit: ServeSettingsCommit {
+                        id,
+                        predecessor_instance: None,
+                        successor_pid: launch.pid,
+                        preserved_fields: Vec::new(),
+                    },
+                    successor_instance: if same_successor {
+                        launch.instance_id.clone().unwrap()
+                    } else {
+                        "old-instance".into()
+                    },
+                    baseline_revisions: Default::default(),
+                    fields: vec!["port".into()],
+                    before,
+                    after,
+                });
+                Ok(())
+            })??;
+
+            if !same_successor {
+                let path = crate::session::get_app_dir()?
+                    .join(format!("{SERVE_SETTINGS_RESULT_PREFIX}{id}"));
+                std::fs::create_dir(&path)?;
+                assert!(
+                    reconcile_serve_policy_at_admission(&launch, ServeConfig::load_strict()?)
+                        .is_err()
+                );
+                assert_eq!(
+                    ServeConfig::load_strict()?
+                        .pending_update
+                        .unwrap()
+                        .commit
+                        .id,
+                    id
+                );
+                std::fs::remove_dir(path)?;
+            }
+            let snapshot =
+                reconcile_serve_policy_at_admission(&launch, ServeConfig::load_strict()?)?;
+            let receipt: std::result::Result<ServeSettingsCommit, String> =
+                serde_json::from_str(&serve_settings_result(id)?.read()?.unwrap())?;
+            assert!(snapshot.pending_update.is_none());
+            if same_successor {
+                assert_eq!(snapshot.port, 8090);
+                assert_eq!(receipt.unwrap().id, id);
+            } else {
+                assert_eq!(snapshot.port, 8080);
+                assert!(receipt.unwrap_err().contains("abandoned"));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn serve_settings_recovery_waits_past_the_client_deadline() -> Result<()> {
+        use crate::daemon::lifecycle::Transaction;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let held = Transaction::try_acquire()?;
+        let wait = wait_for_serve_recovery_transaction(|| Ok(true));
+        tokio::pin!(wait);
+        tokio::select! {
+            result = &mut wait => panic!("Recovery ended while the lifecycle lock was held: {}", result.is_ok()),
+            _ = tokio::time::sleep(SERVE_SETTINGS_WAIT + std::time::Duration::from_secs(5)) => {}
+        }
+        drop(held);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), wait)
+                .await??
+                .is_some()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     #[serial_test::serial]
