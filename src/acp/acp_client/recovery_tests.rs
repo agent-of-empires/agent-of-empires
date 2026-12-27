@@ -581,6 +581,7 @@ async fn armed(state: &Arc<SessionState>) -> CancelGrace {
     .await
 }
 
+#[cfg(all(debug_assertions, unix))]
 #[tokio::test]
 #[serial_test::serial]
 async fn terminal_callbacks_wait_for_original_registry_authority() {

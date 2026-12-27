@@ -193,8 +193,8 @@ impl super::AcpClient {
         self.connection_state.clone()
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) async fn test_terminal_registry_contention(
+    #[cfg(all(debug_assertions, unix))]
+    pub async fn test_terminal_registry_contention(
         &self,
         id: &str,
         cwd: std::path::PathBuf,
