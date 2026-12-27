@@ -386,6 +386,24 @@ fn prior_message_marker_for_page<'a>(
     None
 }
 
+/// Only a quota notice that precedes local text or a new prompt needs to know
+/// whether an earlier Agent message had text.
+fn needs_prior_agent_text<'a>(
+    events: impl IntoIterator<Item = &'a (u64, crate::acp::state::Event)>,
+) -> bool {
+    use crate::acp::state::{rate_limit_from_agent_text, Event};
+    for (_, event) in events {
+        match event {
+            Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => return false,
+            Event::AgentMessageChunk { text, .. } if !text.trim().is_empty() => {
+                return rate_limit_from_agent_text(text).is_some()
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The latest event below `before` that says which agent message a page
 /// continues: a chunk with a message id, or a user turn, which resets it.
 /// Walks retained history backward in batches until one is found.
@@ -480,6 +498,11 @@ fn page_model(
         prior_message_marker(store, session_id, lowest, ROWS_PRIOR_BATCH)
     }) {
         model.observe_prior(seq, &prior);
+    }
+    if needs_prior_agent_text(run.iter().chain(events))
+        && store.prior_agent_text_before(session_id, run.first().map_or(*lowest, |(seq, _)| *seq))
+    {
+        model.mark_prior_agent_text();
     }
     model.observe_run(&run);
     // Last, since the marker observed above may be older than the Turn's boundary.
@@ -1206,6 +1229,46 @@ done
                 let rows = rows_page(&state, &id, cursor, limit).await;
                 assert_eq!(rows.len(), 1, "{cursor:?}");
                 assert_follows_fold(&rows, &fold, &format!("{:?} {cursor:?}", log[1].1));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rows_page_starts_a_quota_notice_after_idless_agent_text() {
+        let cases = [
+            (vec![prompt("go"), agent_message("Agent text.", None)], true),
+            (
+                vec![
+                    prompt("go"),
+                    agent_message("Agent text.", None),
+                    prompt("again"),
+                ],
+                false,
+            ),
+            (vec![prompt("go"), agent_message(" \u{2003} ", None)], false),
+        ];
+        for (mut prefix, expected) in cases {
+            // ThinkingStarted has no visible row but ends the previous message run.
+            prefix.push(Event::ThinkingStarted);
+            prefix.push(agent_message("Usage limit reached", None));
+            let log = numbered(prefix);
+            let notice = log.last().unwrap().0;
+            let fold = folded(&log);
+            for cap in [0, 100] {
+                let (state, id) = state_with_capped_log(&log, cap);
+                assert_eq!(
+                    state
+                        .acp_event_store
+                        .transcript_grouping_before(&id, notice)
+                        .is_none(),
+                    cap != 0
+                );
+                for cursor in [Cursor::Since(notice - 1), Cursor::Before(notice + 1)] {
+                    let rows = rows_page(&state, &id, cursor, Some(1)).await;
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].message_start, expected, "cap={cap} {cursor:?}");
+                    assert_follows_fold(&rows, &fold, "quota notice");
+                }
             }
         }
     }

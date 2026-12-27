@@ -516,6 +516,12 @@ impl TranscriptModel {
         }
     }
 
+    /// Seed prior Agent text for a page without stored grouping, without moving its cursor
+    /// or assigning a message group.
+    pub fn mark_prior_agent_text(&mut self) {
+        self.turn_has_message_text = true;
+    }
+
     /// Mark that the client holds none of the rows below this model's.
     pub fn hold_no_prior_rows(&mut self) {
         self.prior_rows_unseen = true;

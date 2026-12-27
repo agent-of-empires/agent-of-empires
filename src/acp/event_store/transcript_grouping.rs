@@ -407,6 +407,44 @@ impl EventStore {
         })
     }
 
+    /// Whether retained Agent text precedes `before` after the latest user prompt.
+    /// The fallback only needs this for quota notices on unindexed pages.
+    pub fn prior_agent_text_before(&self, session_id: &str, before: u64) -> bool {
+        let read = || -> Result<bool> {
+            let conn = self.reader();
+            let prompt = newest_seq(&conn, session_id, "UserPromptSent", before)?
+                .max(newest_seq(
+                    &conn,
+                    session_id,
+                    "UserDiffCommentsPrompt",
+                    before,
+                )?)
+                .unwrap_or(0);
+            let mut statement = conn.prepare(
+                "SELECT event_json FROM acp_events
+                 WHERE session_id = ?1 AND discriminant = 'AgentMessageChunk'
+                   AND seq > ?2 AND seq < ?3 ORDER BY seq DESC",
+            )?;
+            let mut rows = statement.query(params![
+                session_id,
+                prompt,
+                i64::try_from(before).unwrap_or(i64::MAX)
+            ])?;
+            while let Some(row) = rows.next()? {
+                if serde_json::from_str::<Event>(&row.get::<_, String>(0)?).is_ok_and(
+                    |event| matches!(event, Event::AgentMessageChunk { text, .. } if !text.trim().is_empty()),
+                ) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        read().unwrap_or_else(|e| {
+            warn!(target: "acp.event_store", session = %session_id, "read prior Agent text: {e}");
+            false
+        })
+    }
+
     /// The seq that opened the Turn running at `before` when no prompt did, for a
     /// page folded without a stored state: the newest `Stopped` or resumed prompt
     /// with no visible prompt after it.
