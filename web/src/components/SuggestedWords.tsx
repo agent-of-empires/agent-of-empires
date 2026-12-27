@@ -6,6 +6,7 @@ import {
   addSpeechFix,
   cleanSpeechWord,
   explainSpeech,
+  sameText,
   undoSpeechWord,
   type SpeechWord,
   type SpeechWords,
@@ -54,22 +55,21 @@ function Row({
 
   const done = choice === "dismissed" ? undefined : choice;
   const word = done?.added.word ?? fix.wanted;
-  const before = words.find((known) => known.word.toLowerCase() === word.toLowerCase());
+  const before = words.find((known) => sameText(known.word, word));
   /** The word as it was before this row changed it. */
   const known = done ? done.before : before;
   /** Another name typed in the form means another word, not a new name for this one. */
-  const other =
-    !!known && draft?.word !== undefined && cleanSpeechWord(draft.word).toLowerCase() !== known.word.toLowerCase();
+  const other = !!known && draft?.word !== undefined && !sameText(cleanSpeechWord(draft.word), known.word);
   const entry =
     before && !other
       ? { word: before.word, heard: done ? before.heard : [...before.heard, fix.heard] }
       : { word: before?.word ?? word, heard: [fix.heard] };
-  const added = (list: SpeechWords, word: string, before: SpeechWord | undefined, left: Left) => {
+  const added = (list: SpeechWords, sent: SpeechWord, before: SpeechWord | undefined, left: Left) => {
     onChange(list);
-    const now = list.words.find((known) => known.word === word);
-    if (now) onChoice({ added: now, before });
+    const now = list.words.find((known) => known.word === sent.word);
+    if (now) onChoice({ added: now, sent, before });
     // The form was closed meanwhile, and what is typed in it since is not saved.
-    if (left === "gone") return;
+    if (left === "gone") return setDraft((typed) => typed && { ...typed, was: sent.heard });
     setPressed("action");
     setEditing(false);
     setDraft(undefined);
@@ -83,15 +83,15 @@ function Row({
   };
   const add = () =>
     act(async () => {
-      const { result, before } = await addSpeechFix(fix);
+      const { result, before, sent } = await addSpeechFix(fix);
       if (!result.ok) return explainSpeech(result);
-      added(result, before?.word ?? fix.wanted, before, "here");
+      added(result, sent, before, "here");
       return null;
     });
   const undo = () =>
     act(async () => {
       if (choice === "dismissed" || !choice) return dismiss(false);
-      const result = await undoSpeechWord(choice.added, choice.before);
+      const result = await undoSpeechWord(choice.sent, choice.before);
       if (!result.ok) return explainSpeech(result);
       onChange(result);
       onChoice(undefined);
@@ -139,9 +139,10 @@ function Row({
         entry={entry}
         isNew
         replaces={other ? undefined : before?.word}
+        was={before?.heard ?? []}
         draft={draft}
         onType={setDraft}
-        onSaved={(list, left, word) => added(list, word, other ? undefined : known, left)}
+        onSaved={(list, left, sent) => added(list, sent, other ? undefined : known, left)}
         onCancel={() => {
           setPressed("change");
           setDraft(undefined);
@@ -156,6 +157,7 @@ function Row({
         <button
           type="button"
           ref={pressed === "change" ? takeFocus : undefined}
+          disabled={busy}
           aria-label={`Change ${fix.wanted} for ${fix.heard} before adding, fixed ${times}`}
           className="min-w-0 flex-1 cursor-pointer rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 md:col-span-3 md:grid md:min-h-10 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_4.5rem] md:items-center md:gap-3"
           onClick={() => setEditing(true)}

@@ -313,7 +313,7 @@ mod tests {
         let saved = serde_json::json!({ "word": "cron job", "heard": ["crown job"] });
         words.set(serde_json::from_value(saved).unwrap()).unwrap();
         assert!(waiting(&store, &words).is_empty(), "one of My words");
-        words.remove("cron job");
+        words.remove("cron job", None);
         assert_eq!(waiting(&store, &words).len(), 1, "Undo in Settings");
 
         store.note(&[fix("v test", "Vitest")], &words, ONCE_SECS);

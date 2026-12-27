@@ -58,6 +58,8 @@ pub struct SaveWord {
     pub heard: Vec<String>,
     /// The word this one takes the place of.
     pub replaces: Option<String>,
+    /// Its `heard` when the edit began: what another Client changed since then is kept.
+    pub was: Option<Vec<String>>,
 }
 
 fn store_path() -> anyhow::Result<PathBuf> {
@@ -75,6 +77,10 @@ pub(super) fn same(a: &str, b: &str) -> bool {
     a.chars()
         .flat_map(char::to_lowercase)
         .eq(b.chars().flat_map(char::to_lowercase))
+}
+
+fn has(texts: &[String], text: &str) -> bool {
+    texts.iter().any(|known| same(known, text))
 }
 
 /// For the user, who has to mend the file or free the disk.
@@ -186,17 +192,13 @@ impl MyWords {
     }
 
     pub fn set(&mut self, request: SaveWord) -> Result<(), String> {
+        let too_many = || format!("A word can replace at most {MAX_HEARD} others");
         if request.heard.len() > MAX_HEARD {
-            return Err(format!("A word can replace at most {MAX_HEARD} others"));
+            return Err(too_many());
         }
         let word = clean(&request.word)?;
-        let mut heard: Vec<String> = Vec::new();
-        for text in &request.heard {
-            let text = clean(text)?;
-            if text != word && !heard.iter().any(|known| same(known, &text)) {
-                heard.push(text);
-            }
-        }
+        let texts = request.heard.iter().map(|text| clean(text));
+        let mut texts = texts.collect::<Result<Vec<_>, _>>()?;
         let old = request
             .replaces
             .map(|old| {
@@ -206,6 +208,20 @@ impl MyWords {
                     .ok_or_else(|| format!("“{old}” is no longer in the list"))
             })
             .transpose()?;
+        if let (Some(index), Some(was)) = (old, request.was) {
+            let now = &self.words[index].heard;
+            texts.retain(|text| has(now, text) || !has(&was, text));
+            texts.extend(now.iter().filter(|text| !has(&was, text)).cloned());
+        }
+        let mut heard: Vec<String> = Vec::new();
+        for text in texts {
+            if text != word && !has(&heard, &text) {
+                heard.push(text);
+            }
+        }
+        if heard.len() > MAX_HEARD {
+            return Err(too_many());
+        }
         for (index, known) in self.words.iter().enumerate() {
             if Some(index) == old {
                 continue;
@@ -213,7 +229,7 @@ impl MyWords {
             if same(&known.word, &word) {
                 return Err(format!("“{}” is already in the list", known.word));
             }
-            if heard.iter().any(|text| same(text, &known.word)) {
+            if has(&heard, &known.word) {
                 let kept = &known.word;
                 return Err(format!(
                     "“{kept}” is in the list, so “{word}” cannot replace it"
@@ -222,7 +238,7 @@ impl MyWords {
             if let Some(text) = heard
                 .iter()
                 .chain([&word])
-                .find(|text| known.heard.iter().any(|other| same(other, text)))
+                .find(|text| has(&known.heard, text))
             {
                 let word = &known.word;
                 return Err(format!("“{text}” is already replaced by “{word}”"));
@@ -250,13 +266,22 @@ impl MyWords {
     /// Whether `heard` is already replaced, or is itself another word of the list.
     pub(super) fn settles(&self, heard: &str, wanted: &str) -> bool {
         self.words.iter().any(|known| {
-            known.heard.iter().any(|text| same(text, heard))
-                || (same(&known.word, heard) && !same(&known.word, wanted))
+            has(&known.heard, heard) || (same(&known.word, heard) && !same(&known.word, wanted))
         })
     }
 
-    pub fn remove(&mut self, word: &str) {
-        self.words.retain(|known| !same(&known.word, word));
+    /// With `heard`, takes only these texts away, and the word itself when none is left.
+    pub fn remove(&mut self, word: &str, heard: Option<&[String]>) {
+        self.words.retain_mut(|known| {
+            if !same(&known.word, word) {
+                return true;
+            }
+            let Some(heard) = heard else {
+                return false;
+            };
+            known.heard.retain(|text| !has(heard, text));
+            !known.heard.is_empty()
+        });
     }
 
     /// The text with every replacement made, and the indices of the words in it.
@@ -404,6 +429,7 @@ mod tests {
                 word,
                 heard,
                 replaces: None,
+                was: None,
             };
             list.set(request).unwrap();
         }
@@ -491,6 +517,7 @@ mod tests {
                 word: word.into(),
                 heard: vec![heard.into()],
                 replaces: replaces.map(Into::into),
+                was: None,
             })
         };
         assert!(save("clippy", "klippy", None).is_err());
@@ -506,6 +533,7 @@ mod tests {
             word: "merge".into(),
             heard: vec!["murge".into(); MAX_HEARD + 1],
             replaces: None,
+            was: None,
         };
         assert!(list.set(request).is_err());
     }

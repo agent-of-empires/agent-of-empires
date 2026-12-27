@@ -87,19 +87,21 @@ function List({
     return !!draft && ((draft.word ?? word) !== word || (draft.heard ?? heard.join(", ")) !== heard.join(", "));
   };
   /** Takes what was typed since a word was sent to the name it was saved under. */
-  const follow = (word: string) => {
+  const follow = (sent: SpeechWord) => {
+    const { word } = sent;
     const from = added?.word ?? editing ?? typed;
-    setDrafts(({ [key]: draft, ...rest }) => ({ ...rest, [`edit ${word}`]: draft }));
+    setDrafts(({ [key]: draft, ...rest }) => ({ ...rest, [`edit ${word}`]: draft && { ...draft, was: sent.heard } }));
     setOpen((now) => {
       if (now && "word" in now) return now.word === editing ? { ...now, word } : now;
       return now && (now.added ?? now.adding) === from ? { ...now, added: word } : now;
     });
   };
-  const saved = (next: SpeechWords, left: Left, word: string) => {
+  const saved = (next: SpeechWords, left: Left, sent: SpeechWord) => {
+    const { word } = sent;
     onChange(next);
     if (left === "gone") {
       dropDraft();
-      return follow(word);
+      return follow(sent);
     }
     close(word, left === "here");
     setQuery("");

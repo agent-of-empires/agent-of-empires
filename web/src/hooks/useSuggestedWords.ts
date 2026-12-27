@@ -4,6 +4,7 @@ import {
   changeSpeechSuggestions,
   explainSpeech,
   fetchSpeechSuggestions,
+  sameText,
   type SpeechFix,
   type SpeechSuggestions,
   type SpeechWord,
@@ -11,14 +12,15 @@ import {
 
 export type WaitingFix = SpeechSuggestions["waiting"][number];
 /** What the user chose for a row. It stays in its place with Undo, so the next tap does not hit a row that moved. */
-export type FixChoice = "dismissed" | { added: SpeechWord; before: SpeechWord | undefined };
+export type FixChoice = "dismissed" | { added: SpeechWord; sent: SpeechWord; before: SpeechWord | undefined };
 
-const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 export const fixKey = ({ heard, wanted }: SpeechFix) => `${heard}\n${wanted}`.toLowerCase();
 /** As the Daemon judges it: already replaced, or another word of the list. */
 const settled = ({ heard, wanted }: SpeechFix, words: SpeechWord[]) =>
   words.some(
-    (known) => known.heard.some((text) => same(text, heard)) || (same(known.word, heard) && !same(known.word, wanted)),
+    (known) =>
+      known.heard.some((text) => sameText(text, heard)) ||
+      (sameText(known.word, heard) && !sameText(known.word, wanted)),
   );
 
 /** The fixes that wait to become one of `words`, and what was chosen for them since the page opened. */

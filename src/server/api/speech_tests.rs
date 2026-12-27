@@ -479,6 +479,37 @@ async fn a_provider_switch_applies_to_the_next_recording_and_my_words_stay_home(
 }
 
 #[tokio::test]
+async fn an_edit_or_undo_keeps_what_another_client_saved_meanwhile() {
+    let fixture = fixture();
+    let add = json!({ "word": "Ratatui", "heard": ["rat a tooey", "ratty"] });
+    // Begun before "ratty" went away and "rata tooy" came.
+    let edit = json!({ "word": "ratatui", "heard": ["ratty", "rat a two E", "Rat a tooey"],
+        "replaces": "Ratatui", "was": ["rat a tooey", "ratty"] });
+    let undo = json!({ "word": "ratatui", "heard": ["rat a tooey", "rat a two e"] });
+    let rest = json!({ "word": "ratatui", "heard": ["rata tooy"] });
+    let meanwhile =
+        json!({ "word": "Ratatui", "heard": ["rat a tooey", "rata tooy"], "replaces": "Ratatui" });
+    for (method, change, left) in [
+        (Method::PUT, add, json!(["rat a tooey", "ratty"])),
+        (Method::PUT, meanwhile, json!(["rat a tooey", "rata tooy"])),
+        (
+            Method::PUT,
+            edit,
+            json!(["rat a two E", "Rat a tooey", "rata tooy"]),
+        ),
+        (Method::DELETE, undo, json!(["rata tooy"])),
+        (Method::DELETE, rest, json!(null)),
+    ] {
+        let (status, body) = fixture
+            .call(method, "/api/speech/words", "", change.to_string())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(list["words"][0]["heard"], left, "{change}");
+    }
+}
+
+#[tokio::test]
 async fn a_replacement_saved_during_a_recording_counts_for_its_text() {
     let fixture = fixture();
     let app = axum::Router::new().route(
@@ -488,6 +519,7 @@ async fn a_replacement_saved_during_a_recording_counts_for_its_text() {
                 word: "kubectl".into(),
                 heard: vec!["cube control".into()],
                 replaces: None,
+                was: None,
             };
             assert!(words::change(|list| list.set(word)).unwrap().is_ok());
             Json(json!({ "text": "cube control" }))

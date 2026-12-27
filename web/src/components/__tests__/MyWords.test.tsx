@@ -146,7 +146,7 @@ it("keeps what is typed in a reopened row when its rename is answered late", asy
   await screen.findByRole("button", { name: "Add “merge”" });
   expect(document.activeElement).toBe(field("Always write it for"));
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
-  await waitFor(() => expect(sent.at(-1)).toEqual({ word: "rebase", heard: ["re base"], replaces: "rebase" }));
+  await waitFor(() => expect(sent.at(-1)).toEqual({ word: "rebase", heard: ["re base"], replaces: "rebase", was: [] }));
   waiting.pop()!(HttpResponse.json({ words: [{ word: "rebase", heard: [] }, words[1]], hinted: 2 }));
 
   await rename("rebase", "squash", async () => {
@@ -337,34 +337,48 @@ it("adds a suggested word to the one in the list, dismisses another, and takes b
   expect(screen.getByLabelText<HTMLInputElement>("Word").value).toBe("crown");
 });
 
-it("adds two suggestions to one word at once, and Undo takes back only its own", async () => {
-  let words = [{ word: "Ratatui", heard: ["rat a two ease"] }];
-  const fixes = ["rat a tooey", "ratty tui"].map((heard) => ({ heard, wanted: "Ratatui", times: 2 }));
+it("says what each edit of a word began with, so that the Daemon keeps the texts of the others", async () => {
+  // The Daemon compares letter by letter, so these are one word.
+  const known = { word: "ΟΔΟΣ", heard: ["odd os"] };
+  const fixes = ["oh dos", "o dose"].map((heard) => ({ heard, wanted: "οδοσ", times: 2 }));
+  const sent: unknown[] = [];
+  let words = [known];
   server.use(
     http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: 1 })),
     http.put("*/api/speech/words", async ({ request }) => {
-      const { word, heard } = (await request.json()) as (typeof words)[number];
-      words = [{ word, heard }];
+      const change = (await request.json()) as typeof known;
+      sent.push(change);
+      words = [{ word: change.word, heard: change.heard }];
       return HttpResponse.json({ words, hinted: 1 });
     }),
     http.get("*/api/speech/suggestions", () => HttpResponse.json({ on: true, waiting: fixes, dismissed: [] })),
   );
   render(<MyWords />);
   fireEvent.click(await screen.findByRole("button", { name: "Suggested 2" }));
-  for (const add of screen.getAllByRole("button", { name: "Add Ratatui" })) fireEvent.click(add);
+  fireEvent.click(screen.getByRole("button", { name: /^Change οδοσ for oh dos/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Add οδοσ" }));
+  // Its answer would close a form opened now.
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: /^Change οδοσ for o dose/ }).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
   await screen.findByRole("button", { name: "Suggested 0" });
-  expect(words[0]!.heard).toEqual(["rat a two ease", "rat a tooey", "ratty tui"]);
-  // Another tab adds one before Undo.
-  words = [{ word: "Ratatui", heard: [...words[0]!.heard, "rata tooy"] }];
-  fireEvent.click(screen.getByRole("button", { name: "Undo Ratatui" }));
-  await waitFor(() => expect(words[0]!.heard).toEqual(["rat a two ease", "rat a tooey", "rata tooy"]));
+  fireEvent.click(screen.getByRole("button", { name: "Undo ΟΔΟΣ" }));
+  await waitFor(() => expect(sent).toHaveLength(3));
+  const edit = { word: "ΟΔΟΣ", replaces: "ΟΔΟΣ" };
+  expect(sent).toEqual([
+    { ...edit, heard: ["odd os", "o dose"], was: ["odd os"] },
+    { ...edit, heard: ["odd os", "oh dos"], was: ["odd os"] },
+    { ...edit, heard: ["odd os"], was: ["odd os", "oh dos"] },
+  ]);
 });
 
 it("keeps what is typed in a suggestion opened again before its save is answered", async () => {
-  const answer = Promise.withResolvers<Response>();
+  const [started, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<Response>()];
   server.use(
     listed(),
-    http.put("*/api/speech/words", () => answer.promise),
+    http.put("*/api/speech/words", () => {
+      started.resolve();
+      return answer.promise;
+    }),
     http.get("*/api/speech/suggestions", () =>
       HttpResponse.json({ on: true, waiting: [{ heard: "crown", wanted: "cron", times: 2 }], dismissed: [] }),
     ),
@@ -375,6 +389,7 @@ it("keeps what is typed in a suggestion opened again before its save is answered
   const heard = () => screen.getByLabelText<HTMLInputElement>("Always write it for");
   change();
   fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await started.promise;
   fireEvent.keyDown(heard(), { key: "Escape" });
   change();
   fireEvent.change(heard(), { target: { value: "crown, chron" } });
@@ -459,7 +474,7 @@ it("goes on as an edit when a word is added while its form is open again", async
   press("Save");
   await answer({ word: "zsh", heard: ["z shell"] });
   await waitFor(() => expect(rows()).toEqual(["Edit zsh, always written for z shell"]));
-  expect(sent.at(-1)).toEqual({ word: "zsh", heard: ["z shell"], replaces: "zsh" });
+  expect(sent.at(-1)).toEqual({ word: "zsh", heard: ["z shell"], replaces: "zsh", was: [] });
 });
 
 it("keeps an open row under Replacing when an earlier save takes its last replacement", async () => {
@@ -477,7 +492,7 @@ it("keeps an open row under Replacing when an earlier save takes its last replac
   press("Save");
   await answer(...words);
   await waitFor(() => expect(screen.queryByLabelText("Word")).toBeNull());
-  expect(sent).toEqual([{ ...words[0], replaces: "merge" }]);
+  expect(sent).toEqual([{ ...words[0], replaces: "merge", was: ["murge, twice"] }]);
 
   press(/^Edit merge/);
   fireEvent.change(heardField(), { target: { value: "" } });
@@ -548,7 +563,9 @@ it("keeps what a save changed when only the word was typed before its answer", a
   await answer({ word: "merge", heard: ["murge"] }, nginx);
   await waitFor(() => expect(heardField().value).toBe("murge"));
   press("Save");
-  await waitFor(() => expect(sent.at(-1)).toEqual({ word: "Merge", heard: ["murge"], replaces: "merge" }));
+  await waitFor(() =>
+    expect(sent.at(-1)).toEqual({ word: "Merge", heard: ["murge"], replaces: "merge", was: ["murge"] }),
+  );
   await answer({ word: "Merge", heard: ["murge"] }, nginx);
   await waitFor(() => expect(screen.queryByLabelText("Word")).toBeNull());
 });

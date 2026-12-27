@@ -197,11 +197,12 @@ pub async fn put_speech_word(Json(request): Json<SaveWord>) -> Response {
 #[derive(serde::Deserialize)]
 pub struct DeleteWord {
     word: String,
+    heard: Option<Vec<String>>,
 }
 
 pub async fn delete_speech_word(Json(request): Json<DeleteWord>) -> Response {
     change_words(move |list| {
-        list.remove(&request.word);
+        list.remove(&request.word, request.heard.as_deref());
         Ok(())
     })
     .await

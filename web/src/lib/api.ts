@@ -5077,14 +5077,14 @@ async function changeWords(change: RequestInit | WordsChange, saved: (words: Spe
 
 /** Letter by letter, as the Daemon does: a whole word would turn a final Σ into another letter. */
 const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
-const sameText = (a: string, b: string) => lower(a) === lower(b);
+export const sameText = (a: string, b: string) => lower(a) === lower(b);
 
 /** Spaces as the Daemon keeps them. `\s` differs from it in U+0085 and U+FEFF. */
 export const cleanSpeechWord = (text: string) => text.replace(/\p{White_Space}+/gu, " ").replace(/^ | $/g, "");
 
-/** `replaces` is the word as it was before an edit. */
-export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
-  changeWords(jsonInit("PUT", { ...entry, replaces }), (words) => {
+/** `replaces` is the word as it was before an edit, and `was` its texts: the Daemon keeps what others changed since. */
+export const saveSpeechWord = (entry: SpeechWord, replaces?: string, was?: string[]) =>
+  changeWords(jsonInit("PUT", { ...entry, replaces, was }), (words) => {
     // The Daemon drops extra spaces, repeats and the word itself.
     const word = cleanSpeechWord(entry.word);
     const heard = entry.heard.map(cleanSpeechWord).filter((text) => text !== word);
@@ -5105,38 +5105,34 @@ export interface SpeechFix {
 
 const has = (texts: string[], text: string) => texts.some((other) => sameText(other, text));
 
-/** Adds the fix to its word, or as a new one. `before` is that word as it was. */
+/** Adds the fix to its word, or as a new one. `before` is that word as it was, and `sent` what it became. */
 export async function addSpeechFix({ heard, wanted }: SpeechFix) {
   let before: SpeechWord | undefined;
+  let sent = { word: wanted, heard: [heard] };
   const result = await changeWords(
     (words) => {
       before = words.find((known) => sameText(known.word, wanted));
-      const entry = { word: before?.word ?? wanted, heard: [...(before?.heard ?? []), heard] };
-      return jsonInit("PUT", { ...entry, replaces: before?.word });
+      if (before) sent = { word: before.word, heard: [...before.heard, heard] };
+      return jsonInit("PUT", { ...sent, replaces: before?.word, was: before?.heard });
     },
     (words) => words.some((known) => sameText(known.word, wanted) && has(known.heard, heard)),
   );
-  return { result, before };
+  return { result, before, sent };
 }
 
-/** Takes back what made `before` into `added`, and leaves what changed since. */
-export const undoSpeechWord = (added: SpeechWord, before: SpeechWord | undefined) =>
+/** Takes back what made `before` into `sent`. The Daemon keeps what changed since. */
+export const undoSpeechWord = (sent: SpeechWord, before: SpeechWord | undefined) =>
   changeWords(
     (words) => {
-      const now = words.find((known) => known.word === added.word);
-      if (!now) return null;
-      const heard = [
-        ...(before?.heard ?? []).filter((text) => has(now.heard, text) || !has(added.heard, text)),
-        ...now.heard.filter((text) => !has(added.heard, text)),
-      ];
-      if (!before && !heard.length) return jsonInit("DELETE", { word: now.word });
-      return jsonInit("PUT", { word: before?.word ?? now.word, heard, replaces: now.word });
+      if (!words.some((known) => known.word === sent.word)) return null;
+      if (!before) return jsonInit("DELETE", sent);
+      return jsonInit("PUT", { ...before, replaces: sent.word, was: sent.heard });
     },
     (words) =>
       !words.some(
         (known) =>
-          known.word === added.word &&
-          added.heard.some((text) => !has(before?.heard ?? [], text) && has(known.heard, text)),
+          known.word === sent.word &&
+          sent.heard.some((text) => !has(before?.heard ?? [], text) && has(known.heard, text)),
       ),
   );
 

@@ -17,13 +17,19 @@ import { reportError, toastBus } from "../lib/toastBus";
 export type Left = "here" | "elsewhere" | "gone";
 
 /** What is typed in a row that is not saved yet: only the fields typed in, since a save can still change the others. */
-export type WordDraft = { word?: string; heard?: string };
+export type WordDraft = {
+  word?: string;
+  heard?: string;
+  /** The word's texts in the list when `heard` was first typed in. */
+  was?: string[];
+};
 
 /** Adds or edits one of My words, in the place of its row. */
 export function MyWordForm({
   entry,
   isNew,
   replaces = isNew ? undefined : entry.word,
+  was = entry.heard,
   draft,
   onType,
   onSaved,
@@ -35,9 +41,11 @@ export function MyWordForm({
   isNew: boolean;
   /** The word in the list that this one takes the place of. */
   replaces?: string;
+  /** The texts that word has in the list. */
+  was?: string[];
   draft: WordDraft | undefined;
   onType: (draft: WordDraft) => void;
-  onSaved: (list: SpeechWords, left: Left, word: string) => void;
+  onSaved: (list: SpeechWords, left: Left, sent: SpeechWord) => void;
   /** With this and the next, a word that is not new can be deleted. */
   onDeleted?: (list: SpeechWords, left: Left) => void;
   onRestored?: (list: SpeechWords) => void;
@@ -73,10 +81,11 @@ export function MyWordForm({
     setBusy(true);
     // Another Client may have saved a text with a comma in it.
     const untouched = heard === entry.heard.join(", ");
-    const texts = untouched ? entry.heard : heard.split(/[,，、､،]/).filter((text) => text.trim());
-    const result = await saveSpeechWord({ word, heard: texts }, replaces);
+    const texts = untouched ? entry.heard : heard.split(/[,，、､،]/).map(cleanSpeechWord);
+    const sent = { word: cleanSpeechWord(word), heard: texts.filter(Boolean) };
+    const result = await saveSpeechWord(sent, replaces, replaces === undefined ? undefined : (draft?.was ?? was));
     setBusy(false);
-    if (result.ok) onSaved(result, left(), cleanSpeechWord(word));
+    if (result.ok) onSaved(result, left(), sent);
     else refused(explainSpeech(result));
   };
   const remove = async () => {
@@ -127,7 +136,7 @@ export function MyWordForm({
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
-              onChange={(e) => onType({ ...draft, heard: e.target.value })}
+              onChange={(e) => onType({ was, ...draft, heard: e.target.value })}
             />
           </label>
         </div>
