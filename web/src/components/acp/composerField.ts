@@ -8,6 +8,8 @@ export interface ComposerField {
   /** Holds something a restore would take over: text, or a recalled queued message open for editing. */
   occupied: () => boolean;
   load: (text: string) => void;
+  /** What became of a message sent from it, after an unsent one is back in the field. */
+  settled?: (text: string, accepted: boolean) => void;
 }
 
 /** A Session runtime's composer field and staged files, where a send that comes back unsent goes. */

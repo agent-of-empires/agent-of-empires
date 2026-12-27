@@ -329,11 +329,15 @@ export function Composer(props: Props) {
       includeProvider: !!provider.set,
     }).length > 0;
 
+  /** Messages without an outcome yet, by their text. */
+  const settling = useRef(new Map<string, (accepted: boolean) => void>());
   /** Try again goes with the text it belongs to; an empty box sends nothing, and leaving a queued message drops it. */
   const retireDictation = useCallback(() => {
     const { text } = client.getState();
     if (!text.trim() && attachments.supported.length === 0) return;
-    dictation.sent(text);
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    settling.current.set(text.trim(), resolve);
+    dictation.sent(text, promise);
     dictated.current = false;
   }, [client, attachments.supported, dictation]);
   const submitComposer = useCallback(() => {
@@ -427,6 +431,10 @@ export function Composer(props: Props) {
     const field = {
       occupied: () => client.getState().text.trim() !== "" || recallRef.current !== null,
       load: (text: string) => loadEdit(text, false),
+      settled: (text: string, accepted: boolean) => {
+        settling.current.get(text)?.(accepted);
+        settling.current.delete(text);
+      },
     };
     composerFieldRef.current = field;
     return () => {

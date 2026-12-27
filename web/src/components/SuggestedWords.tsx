@@ -2,11 +2,11 @@ import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Check, X } from "lucide-react";
 
-import { deleteSpeechWord, explainSpeech, saveSpeechWord, type SpeechWord, type SpeechWords } from "../lib/api";
+import { addSpeechFix, explainSpeech, undoSpeechWord, type SpeechWord, type SpeechWords } from "../lib/api";
 import { useBusy } from "../hooks/useBusy";
 import { fixKey, type FixChoice, type useSuggestedWords, type WaitingFix } from "../hooks/useSuggestedWords";
 import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, FIELD_HINT } from "../lib/surfaces";
-import { MyWordForm, type WordDraft } from "./MyWordForm";
+import { MyWordForm, type Left, type WordDraft } from "./MyWordForm";
 import { SuggestionSwitch } from "./settings/suggestionsShared";
 
 const FIRST = 12;
@@ -41,39 +41,43 @@ function Row({
   const [draft, setDraft] = useState<WordDraft>();
   const [busy, setBusy] = useBusy();
   const [error, setError] = useState<string | null>(null);
-  const [pressed, setPressed] = useState(false);
+  /** What the focus goes back to when the button with it is gone. */
+  const [pressed, setPressed] = useState<"action" | "change" | null>(null);
 
-  const before = words.find((known) => known.word.toLowerCase() === fix.wanted.toLowerCase());
+  const done = choice === "dismissed" ? undefined : choice;
+  const word = done?.added.word ?? fix.wanted;
+  const before = words.find((known) => known.word.toLowerCase() === word.toLowerCase());
   const entry = before
-    ? { word: before.word, heard: [...before.heard, fix.heard] }
-    : { word: fix.wanted, heard: [fix.heard] };
-  const added = (list: SpeechWords, word: string) => {
+    ? { word: before.word, heard: done ? before.heard : [...before.heard, fix.heard] }
+    : { word, heard: [fix.heard] };
+  const added = (list: SpeechWords, word: string, before: SpeechWord | undefined, left: Left) => {
     onChange(list);
     const now = list.words.find((known) => known.word === word);
     if (now) onChoice({ added: now, before });
-    setPressed(true);
+    // The form was closed meanwhile, and what is typed in it since is not saved.
+    if (left === "gone") return;
+    setPressed("action");
     setEditing(false);
     setDraft(undefined);
   };
   const act = async (work: () => Promise<string | null>) => {
     if (busy) return;
     setBusy(true);
-    setPressed(true);
+    setPressed("action");
     setError(await work());
     setBusy(false);
   };
   const add = () =>
     act(async () => {
-      const result = await saveSpeechWord(entry, before?.word);
+      const { result, before } = await addSpeechFix(fix);
       if (!result.ok) return explainSpeech(result);
-      added(result, entry.word);
+      added(result, before?.word ?? fix.wanted, before, "here");
       return null;
     });
   const undo = () =>
     act(async () => {
       if (choice === "dismissed" || !choice) return dismiss(false);
-      const { added, before } = choice;
-      const result = await (before ? saveSpeechWord(before, added.word) : deleteSpeechWord(added.word));
+      const result = await undoSpeechWord(choice.added, choice.before);
       if (!result.ok) return explainSpeech(result);
       onChange(result);
       onChoice(undefined);
@@ -85,8 +89,7 @@ function Row({
       {error}
     </p>
   );
-  if (choice) {
-    const word = choice === "dismissed" ? fix.wanted : choice.added.word;
+  if (choice && !editing) {
     // An edit made in the list since then is not undone with it.
     const undoable =
       choice === "dismissed" ||
@@ -124,9 +127,9 @@ function Row({
         replaces={before?.word}
         draft={draft}
         onType={setDraft}
-        onSaved={(list, _left, word) => added(list, word)}
+        onSaved={(list, left, word) => added(list, word, done ? done.before : before, left)}
         onCancel={() => {
-          setPressed(false);
+          setPressed("change");
           setDraft(undefined);
           setEditing(false);
         }}
@@ -138,6 +141,7 @@ function Row({
       <div className={`flex min-h-10 gap-2 max-md:min-h-14 max-md:py-1.5 ${COLUMNS}`}>
         <button
           type="button"
+          ref={pressed === "change" ? takeFocus : undefined}
           aria-label={`Change ${fix.wanted} for ${fix.heard} before adding, fixed ${times}`}
           className="min-w-0 flex-1 cursor-pointer rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 md:col-span-3 md:grid md:min-h-10 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_4.5rem] md:items-center md:gap-3"
           onClick={() => setEditing(true)}
@@ -152,7 +156,7 @@ function Row({
         <span className="flex shrink-0 items-center justify-end gap-1">
           <button
             type="button"
-            ref={pressed ? takeFocus : undefined}
+            ref={pressed === "action" ? takeFocus : undefined}
             disabled={busy}
             aria-label={`Add ${fix.wanted}`}
             className={BUTTON_SECONDARY_SM}
@@ -196,6 +200,7 @@ export function SuggestedWords({
   const [all, setAll] = useState(false);
   const items = useRef<HTMLUListElement>(null);
   const dismissedButton = useRef<HTMLButtonElement>(null);
+  const onSwitch = useRef<HTMLButtonElement>(null);
   const [showDismissed, setShowDismissed] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -274,8 +279,9 @@ export function SuggestedWords({
                 className={BUTTON_GHOST_SM}
                 onClick={() =>
                   void dismiss(fix, false).then((why) => {
-                    setError(why);
-                    takeFocus(dismissedButton.current);
+                    // Its row is gone then, and with the last one the button above the rows too.
+                    flushSync(() => setError(why));
+                    takeFocus(dismissedButton.current ?? onSwitch.current);
                   })
                 }
               >
@@ -300,6 +306,7 @@ export function SuggestedWords({
           )}
         </div>
         <SuggestionSwitch
+          ref={onSwitch}
           checked={list.on}
           label="Suggest words I fix twice"
           onChange={(on) => void turn(on).then(setError)}

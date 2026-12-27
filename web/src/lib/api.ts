@@ -5047,9 +5047,18 @@ const askWordsInTurn = (init: RequestInit, deadline?: number) => inTurn(askWords
 
 export const fetchSpeechWords = () => askWordsInTurn({});
 
+/** A change that depends on the list as it is once its turn comes; null when there is nothing to change. */
+type WordsChange = (words: SpeechWord[]) => RequestInit | null;
+
 /** Without an answer a change may still be saved, so `saved` looks for it in the list. */
-async function changeWords(init: RequestInit, saved: (words: SpeechWord[]) => boolean) {
-  const answer = await askWordsInTurn(init);
+async function changeWords(change: RequestInit | WordsChange, saved: (words: SpeechWord[]) => boolean) {
+  const answer = await (typeof change === "function"
+    ? inTurn(async (init) => {
+        const now = await askWords(init);
+        const next = now.ok && change(now.words);
+        return next ? askWords({ ...next, ...init }) : now;
+      }, {})
+    : askWordsInTurn(change));
   if (answer.ok || answer.code !== null) return answer;
   // Shorter, since the user has waited for one deadline already.
   const now = await askWordsInTurn({}, 5_000);
@@ -5084,6 +5093,43 @@ export interface SpeechFix {
   wanted: string;
 }
 
+const has = (texts: string[], text: string) => texts.some((other) => sameText(other, text));
+
+/** Adds the fix to its word, or as a new one. `before` is that word as it was. */
+export async function addSpeechFix({ heard, wanted }: SpeechFix) {
+  let before: SpeechWord | undefined;
+  const result = await changeWords(
+    (words) => {
+      before = words.find((known) => sameText(known.word, wanted));
+      const entry = { word: before?.word ?? wanted, heard: [...(before?.heard ?? []), heard] };
+      return jsonInit("PUT", { ...entry, replaces: before?.word });
+    },
+    (words) => words.some((known) => sameText(known.word, wanted) && has(known.heard, heard)),
+  );
+  return { result, before };
+}
+
+/** Takes back what made `before` into `added`, and leaves what changed since. */
+export const undoSpeechWord = (added: SpeechWord, before: SpeechWord | undefined) =>
+  changeWords(
+    (words) => {
+      const now = words.find((known) => known.word === added.word);
+      if (!now) return null;
+      const heard = [
+        ...(before?.heard ?? []).filter((text) => has(now.heard, text) || !has(added.heard, text)),
+        ...now.heard.filter((text) => !has(added.heard, text)),
+      ];
+      if (!before && !heard.length) return jsonInit("DELETE", { word: now.word });
+      return jsonInit("PUT", { word: before?.word ?? now.word, heard, replaces: now.word });
+    },
+    (words) =>
+      !words.some(
+        (known) =>
+          known.word === added.word &&
+          added.heard.some((text) => !has(before?.heard ?? [], text) && has(known.heard, text)),
+      ),
+  );
+
 export interface SpeechSuggestions {
   on: boolean;
   /** Made in at least two messages; `times` counts them. Most often first. */
@@ -5091,7 +5137,11 @@ export interface SpeechSuggestions {
   dismissed: SpeechFix[];
 }
 
-const askSuggestions = (init: RequestInit) => askSpeech<SpeechSuggestions>("/api/speech/suggestions", init);
+async function askSuggestions(init: RequestInit): Promise<({ ok: true } & SpeechSuggestions) | SpeechRefusal> {
+  const reply = await askSpeech<SpeechSuggestions>("/api/speech/suggestions", init);
+  if (!reply.ok || (Array.isArray(reply.waiting) && Array.isArray(reply.dismissed))) return reply;
+  return { ok: false, code: "no_suggestions", message: "This Daemon does not suggest words." };
+}
 
 export const fetchSpeechSuggestions = () => inTurn(askSuggestions, {});
 

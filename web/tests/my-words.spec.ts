@@ -51,3 +51,36 @@ test("a late answer leaves the focus where the user put it, and Show all moves i
   await page.getByRole("button", { name: "Show all 13" }).click();
   await expect(page.getByRole("button", { name: "Edit term23" })).toBeFocused();
 });
+
+test("the focus stays with a suggestion that is cancelled, added or brought back", async ({ page }) => {
+  const fix = { heard: "crown job", wanted: "cron job" };
+  let dismissed = [{ heard: "sir day", wanted: "serde" }, fix];
+  await page.route("**/api/speech/words", (r) => {
+    const words = r.request().method() === "PUT" ? [{ word: "cron job", heard: ["crown job"] }] : [];
+    return r.fulfill({ json: { words, hinted: words.length } });
+  });
+  await page.route("**/api/speech/suggestions", (r) => {
+    if (r.request().method() === "PATCH") dismissed = dismissed.slice(1);
+    const back = !dismissed.length;
+    return r.fulfill({
+      json: {
+        on: true,
+        waiting: [{ heard: "clippie", wanted: "Clippy", times: 2 }, ...(back ? [{ ...fix, times: 2 }] : [])],
+        dismissed,
+      },
+    });
+  });
+  await page.goto("/settings/speech");
+  await page.getByRole("button", { name: "Suggested 1" }).click();
+  await page.getByRole("button", { name: "Dismissed 2" }).press("Enter");
+  await page.getByRole("button", { name: "Bring back serde" }).press("Enter");
+  await expect(page.getByRole("button", { name: "Dismissed 1" })).toBeFocused();
+  await page.getByRole("button", { name: "Bring back cron job" }).press("Enter");
+  await expect(page.getByRole("switch", { name: "Suggest words I fix twice" })).toBeFocused();
+  const change = page.getByRole("button", { name: /^Change cron job/ });
+  await change.press("Enter");
+  await page.keyboard.press("Escape");
+  await expect(change).toBeFocused();
+  await page.getByRole("button", { name: "Add cron job" }).press("Enter");
+  await expect(page.getByRole("button", { name: "Undo cron job" })).toBeFocused();
+});

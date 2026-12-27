@@ -255,11 +255,12 @@ describe("TerminalComposeSheet", () => {
       onDraft("open a pool");
       return { levels: [], stop: () => async () => ({ ok: true, text: "open a pool request" }), cancel: () => {} };
     });
-    const round = async (draftKey: string, taken: boolean) => {
+    const round = async (draftKey: string, taken: boolean, emptied = false) => {
       const { text, type, unmount } = renderSheet(draftKey, taken);
       fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
       fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
       await vi.waitFor(() => expect(text.value).toBe("open a pool request"));
+      if (emptied) type("");
       type("open a pull request for my secret plan");
       fireEvent.click(await screen.findByRole("button", { name: "Send" }));
       unmount();
@@ -269,6 +270,7 @@ describe("TerminalComposeSheet", () => {
     await round("taken", true);
     const fixes = [{ heard: "pool request", wanted: "pull request" }];
     expect(sent).toEqual([`/api/speech/suggestions ${JSON.stringify({ fixes })}`]);
+    await round("emptied", true, true);
     suggestions = null;
     await round("cloud", true);
     expect(sent).toHaveLength(1);

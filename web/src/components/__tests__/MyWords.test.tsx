@@ -337,6 +337,63 @@ it("adds a suggested word to the one in the list, dismisses another, and takes b
   expect(screen.getByLabelText<HTMLInputElement>("Word").value).toBe("crown");
 });
 
+it("adds two suggestions to one word at once, and Undo takes back only its own", async () => {
+  let words = [{ word: "Ratatui", heard: ["rat a two ease"] }];
+  const fixes = ["rat a tooey", "ratty tui"].map((heard) => ({ heard, wanted: "Ratatui", times: 2 }));
+  server.use(
+    http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: 1 })),
+    http.put("*/api/speech/words", async ({ request }) => {
+      const { word, heard } = (await request.json()) as (typeof words)[number];
+      words = [{ word, heard }];
+      return HttpResponse.json({ words, hinted: 1 });
+    }),
+    http.get("*/api/speech/suggestions", () => HttpResponse.json({ on: true, waiting: fixes, dismissed: [] })),
+  );
+  render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: "Suggested 2" }));
+  for (const add of screen.getAllByRole("button", { name: "Add Ratatui" })) fireEvent.click(add);
+  await screen.findByRole("button", { name: "Suggested 0" });
+  expect(words[0]!.heard).toEqual(["rat a two ease", "rat a tooey", "ratty tui"]);
+  // Another tab adds one before Undo.
+  words = [{ word: "Ratatui", heard: [...words[0]!.heard, "rata tooy"] }];
+  fireEvent.click(screen.getByRole("button", { name: "Undo Ratatui" }));
+  await waitFor(() => expect(words[0]!.heard).toEqual(["rat a two ease", "rat a tooey", "rata tooy"]));
+});
+
+it("keeps what is typed in a suggestion opened again before its save is answered", async () => {
+  const answer = Promise.withResolvers<Response>();
+  server.use(
+    listed(),
+    http.put("*/api/speech/words", () => answer.promise),
+    http.get("*/api/speech/suggestions", () =>
+      HttpResponse.json({ on: true, waiting: [{ heard: "crown", wanted: "cron", times: 2 }], dismissed: [] }),
+    ),
+  );
+  render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: "Suggested 1" }));
+  const change = () => fireEvent.click(screen.getByRole("button", { name: /^Change cron/ }));
+  const heard = () => screen.getByLabelText<HTMLInputElement>("Always write it for");
+  change();
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  fireEvent.keyDown(heard(), { key: "Escape" });
+  change();
+  fireEvent.change(heard(), { target: { value: "crown, chron" } });
+  answer.resolve(HttpResponse.json({ words: [{ word: "cron", heard: ["crown"] }], hinted: 1 }));
+  await screen.findByRole("button", { name: "All 1" });
+  expect(heard().value).toBe("crown, chron");
+});
+
+it("still shows the words when the Daemon does not know suggestions", async () => {
+  server.use(
+    listed({ word: "merge", heard: [] }),
+    http.get("*/api/speech/suggestions", () => HttpResponse.html("<!doctype html>")),
+  );
+  render(<MyWords />);
+  await screen.findByRole("button", { name: "Edit merge" });
+  fireEvent.click(screen.getByRole("button", { name: /^Suggested/ }));
+  expect(await screen.findByText("This Daemon does not suggest words.")).toBeTruthy();
+});
+
 it("does not take a deadline that passes within the answer for an older Daemon", async () => {
   const late = new DOMException("The body took too long.", "TimeoutError");
   const cut = new Response(new ReadableStream({ pull: (body) => body.error(late) }));

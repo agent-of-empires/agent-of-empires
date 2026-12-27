@@ -294,7 +294,7 @@ describe("AcpRuntime", () => {
       sendPrompt.mockImplementationOnce(() => new Promise((resolve) => (release = () => resolve(outcome))));
       return () => act(async () => release());
     };
-    const typed = (text: string) => ({ occupied: () => text.trim() !== "", load: vi.fn() });
+    const typed = (text: string) => ({ occupied: () => text.trim() !== "", load: vi.fn(), settled: vi.fn() });
     afterEach(() => {
       unsentRows.restoreUnsentPrompt.mockClear();
       unsentRows.markPromptNotSent.mockClear();
@@ -321,6 +321,8 @@ describe("AcpRuntime", () => {
         expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-1", "Could not send prompt (400). too long");
         expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
         expect(field.load).toHaveBeenCalledWith("go");
+        expect(field.settled).toHaveBeenCalledExactlyOnceWith("go", false);
+        expect(field.load.mock.invocationCallOrder[0]).toBeLessThan(field.settled.mock.invocationCallOrder[0]!);
         expect(names(view)).toBe("staged.png");
         expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
       },

@@ -32,6 +32,16 @@ it.each([
   expect(fixes(spoken, sent)).toEqual([]);
 });
 
+it("follows the words that were fixed, not the same ones elsewhere", () => {
+  const settings = "job and check cron settings";
+  const fixed = dictate(NOTHING_DICTATED, "", `Fix the crown ${settings}`, "");
+  const longer = dictate(fixed, `Fix the cron ${settings} `, "please", "");
+  expect(fixesIn(longer, `Fix the cron ${settings} please`, PHRASES)).toEqual([{ heard: "crown", wanted: "cron" }]);
+  expect(fixesIn(longer, `Fix the crown ${settings} please`, PHRASES)).toEqual([]);
+  const rest = "the latest changes, then review the pull request";
+  expect(fixes(`Poool ${rest}`, `Pull ${rest}`)).toEqual(["Poool > Pull"]);
+});
+
 it("counts only words that dictation wrote, and fixes still there at Send", () => {
   expect(fixes("Then merge it", "Open a pull request. Then merge it", "Open a pool request. ")).toEqual([]);
   // Fixed, then dictated on.

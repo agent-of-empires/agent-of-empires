@@ -139,6 +139,8 @@ export function useDictation(
       show();
       return false;
     }
+    // What is typed into an emptied box is a new text, no fix of the old one.
+    if (!text.trim()) dictated.current = NOTHING_DICTATED;
     if (!problem?.retry || !draft) return true;
     if (text.startsWith(before + draft)) placed.current.after = text.slice(before.length + draft.length);
     else if (text.endsWith(draft + after)) placed.current.before = text.slice(0, -(draft + after).length);
@@ -285,10 +287,15 @@ export function useDictation(
     /** Whether there are words still to come: one is under way, or failed since `latest` and can be tried again. */
     unfinished: (latest: object | null) =>
       now.current !== "idle" || ((!!transcribe.current || unheard.current) && attempt.current !== latest),
-    /** The text was sent: an old problem must not offer to write into the next one. With `text`, fixes in it count. */
-    sent: (text?: string) => {
-      const fixes = text && phrases.current && fixesIn(dictated.current, text, phrases.current);
-      if (fixes && fixes.length) void sendSpeechFixes(fixes);
+    /** The text was sent: an old problem must not offer to write into the next one. Fixes in it count once `accepted`,
+     *  and a text that came back can still be sent with them. */
+    sent: (text = "", accepted: Promise<boolean> = Promise.resolve(true)) => {
+      const before = dictated.current;
+      const fixes = phrases.current ? fixesIn(before, text, phrases.current) : [];
+      void accepted.then((taken) => {
+        if (taken && fixes.length) void sendSpeechFixes(fixes);
+        if (!taken && !dictated.current.length && box.read().text.trim() === text.trim()) dictated.current = before;
+      });
       dictated.current = NOTHING_DICTATED;
       transcribe.current = null;
       unheard.current = false;
