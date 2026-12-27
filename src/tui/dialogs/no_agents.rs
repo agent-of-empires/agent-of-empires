@@ -212,3 +212,9 @@ impl NoAgentsDialog {
         }
     }
 }
+
+impl Default for NoAgentsDialog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
