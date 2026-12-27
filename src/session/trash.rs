@@ -576,6 +576,15 @@ pub(crate) fn has_live_agent_pane(inst: &Instance) -> bool {
     }
 }
 
+/// Whether the row names the wrong place for its checkout, or must give it back, so a purge
+/// that drops the row first would leave the checkout behind.
+pub fn needs_repair_before_purge(inst: &Instance) -> bool {
+    !matches!(
+        plan_trashed_reconcile(inst),
+        ReconcilePlan::Nothing | ReconcilePlan::Relocate
+    )
+}
+
 fn plan_trashed_reconcile(inst: &Instance) -> ReconcilePlan {
     plan_trashed_reconcile_cached(inst, &mut ProtectedBranchCache::default())
 }

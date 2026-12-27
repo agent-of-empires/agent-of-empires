@@ -48,11 +48,11 @@ pub(crate) async fn purge_session_artifacts(
 async fn purge_session_artifacts_inner(
     state: &Arc<AppState>,
     id: &str,
-    instance: Instance,
+    mut instance: Instance,
     body: &DeleteSessionBody,
     recent_entry: Option<crate::session::RecentProjectEntry>,
     additional_protection: Option<crate::session::path_identity::CleanupProtection>,
-    selection: Option<crate::session::deletion::PurgeSelection>,
+    mut selection: Option<crate::session::deletion::PurgeSelection>,
     #[cfg(test)] observe: PurgeObserver<'_>,
 ) -> anyhow::Result<PurgeOutcome> {
     use crate::session::deletion::{DeletionDisposition, PurgeTransaction};
@@ -67,7 +67,7 @@ async fn purge_session_artifacts_inner(
     }
     let profile = instance.source_profile.clone();
     anyhow::ensure!(!profile.is_empty(), "Session has no source profile");
-    let consent = body
+    let mut consent = body
         .expected_trashed_at
         .zip(body.expected_generation)
         .zip(body.expected_trash_lifecycle_id.as_ref())
@@ -151,6 +151,21 @@ async fn purge_session_artifacts_inner(
             messages,
             cleanup_errors,
         });
+    }
+    let selected = instance.lifecycle_generation;
+    if repair_before_purge(state, &mut instance).await {
+        // The repair took the next generation; what the caller chose is still this row.
+        let chosen = consent
+            .iter_mut()
+            .map(|consent| &mut consent.lifecycle_generation)
+            .chain(
+                selection
+                    .iter_mut()
+                    .map(|selection| &mut selection.lifecycle_generation),
+            );
+        for generation in chosen.filter(|generation| **generation == selected) {
+            *generation = instance.lifecycle_generation;
+        }
     }
     // A later admission must not replace the construction frozen for this purge.
     let (_retirement_admission, retirement) = if instance.is_structured() {
@@ -336,6 +351,45 @@ async fn purge_session_artifacts_inner(
         messages,
         cleanup_errors,
     })
+}
+
+/// Put a trashed row's checkout where the row says, as the background repair would: that repair may
+/// not have reached the row, and cannot once the row is gone. Returns whether `instance` changed.
+/// A repair that fails does not stop the purge, which then reports the checkout it keeps.
+async fn repair_before_purge(state: &Arc<AppState>, instance: &mut Instance) -> bool {
+    // A repair would clear the failed purge that a forced retry is based on.
+    if !instance.is_trashed() || instance.failed_purge_forced().is_some() {
+        return false;
+    }
+    let worker_state = state.clone();
+    let mut row = instance.clone();
+    let repaired = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        if !crate::session::trash::needs_repair_before_purge(&row) {
+            return Ok(None);
+        }
+        let store = crate::server::session_store::NativeSessionStore::open(
+            worker_state,
+            &row.source_profile,
+            Some(row.id.clone()),
+        )?;
+        let changed = crate::session::trash::reconcile_trashed_transition(&store, &mut row)?;
+        Ok(changed.then_some(row))
+    })
+    .await;
+    match repaired {
+        // Any other generation means that another writer changed the row too.
+        Ok(Ok(Some(row))) if row.lifecycle_generation == instance.lifecycle_generation + 1 => {
+            instance.project_path = row.project_path;
+            instance.pre_trash_project_path = row.pre_trash_project_path;
+            instance.lifecycle_generation = row.lifecycle_generation;
+            true
+        }
+        Ok(Ok(_)) => false,
+        error => {
+            tracing::warn!(target: "session.delete", session = %instance.id, ?error, "trash repair before purge failed");
+            false
+        }
+    }
 }
 
 /// Prune only unused mutex authority, under healthy native absence exclusion.

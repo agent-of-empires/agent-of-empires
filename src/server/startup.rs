@@ -1462,7 +1462,7 @@ pub(crate) async fn start_server(
         state.runtime.work.spawn("server.trash_retention_sweep", async move {
             // Before the first purge, which needs to know where each checkout is.
             crate::server::api::reconcile_trashed_worktrees(&sweep_state).await;
-            loop {
+            while !shutdown.is_cancelled() {
                 let swept_at = tokio::time::Instant::now();
                 crate::server::api::purge_expired_trash(&sweep_state).await;
                 // Q5: reclaim attachment bytes buffered for a queued prompt that

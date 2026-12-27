@@ -12506,6 +12506,64 @@ async fn same_timestamp_retrash_rejects_stale_force_and_drop_consent() -> anyhow
     Ok(())
 }
 
+/// The background repair may not have reached the row when the user deletes it.
+#[tokio::test]
+#[serial_test::serial]
+async fn purge_first_returns_a_default_branch_checkout_from_the_trash() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir()?;
+    crate::session::purge_owners::initialize(&app)?;
+    crate::tmux::tool_retirement::initialize(&app)?;
+    let root = tempfile::tempdir()?;
+    let bare = root.path().join(".bare");
+    let original = root.path().join("main");
+    let repo = git2::Repository::init_bare(&bare)?;
+    let signature = git2::Signature::now("Test", "test@example.com")?;
+    let tree = repo.find_tree(repo.treebuilder(None)?.write()?)?;
+    let main = Some("refs/heads/main");
+    repo.commit(main, &signature, &signature, "init", &tree, &[])?;
+    repo.set_head("refs/heads/main")?;
+    let git = crate::git::GitWorktree::new(bare.clone())?;
+    git.create_worktree("main", &original, false, None)?;
+
+    let profile = "legacy-default-branch";
+    let mut row = Instance::new("default branch", original.to_str().unwrap());
+    row.source_profile = profile.into();
+    row.worktree_info = Some(crate::session::WorktreeInfo {
+        branch: "main".into(),
+        main_repo_path: bare.to_string_lossy().into_owned(),
+        managed_by_aoe: true,
+        created_at: crate::time::Timestamp::now(),
+        base_branch: None,
+    });
+    row.trash();
+    let holding = crate::session::trash::trash_holding_path(&original, &row.id).unwrap();
+    std::fs::create_dir_all(holding.parent().unwrap())?;
+    git.move_worktree(&original, &holding)?;
+    row.pre_trash_project_path = Some(row.project_path.clone());
+    row.project_path = holding.to_string_lossy().into_owned();
+    crate::server::test_support::seed_instances_on_disk_for_test(profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+
+    let body = DeleteSessionBody {
+        delete_worktree: true,
+        expected_trash: true,
+        expected_trashed_at: row.trashed_at,
+        expected_trash_lifecycle_id: row.trash_lifecycle_id.clone(),
+        expected_generation: Some(row.lifecycle_generation),
+        ..Default::default()
+    };
+    let response = delete_session(State(state), Path(row.id), Some(Json(body)))
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(Storage::open_unwatched(profile)?.load()?.is_empty());
+    assert!(original.exists() && !holding.exists());
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn workspace_purge_retains_changed_trash_lifecycles_and_requires_complete_consent(
