@@ -1,6 +1,8 @@
 //! The unified `ContainerRuntime`: shared behavior lives on `RuntimeBase`, runtime-specific probes dispatch on `RuntimeKind`.
 
 use std::collections::HashMap;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -10,7 +12,7 @@ use super::container_interface::{
 use super::error::{DockerError, Result};
 use super::image_pull;
 use super::image_update::LocalDigest;
-use super::runtime_base::RuntimeBase;
+use super::runtime_base::{RuntimeBase, PULL_TIMEOUT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeKind {
@@ -102,30 +104,35 @@ impl ContainerRuntime {
 
     pub fn local_image_digest(&self, image: &str) -> LocalDigest {
         match self.kind {
-            RuntimeKind::Docker | RuntimeKind::Podman => {
-                let mut cmd = self.base.command();
-                cmd.args([
-                    "image",
-                    "inspect",
-                    "--format",
-                    "{{range .RepoDigests}}{{println .}}{{end}}",
-                    image,
-                ]);
-                match self.base.probe_output(&mut cmd) {
-                    Ok(output) if output.status.success() => {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        super::image_update::pick_repo_digest(image, &stdout)
-                            .map_or(LocalDigest::NoDigest, LocalDigest::Digest)
-                    }
-                    _ => self.missing_or_unavailable(),
-                }
-            }
+            RuntimeKind::Docker | RuntimeKind::Podman => self
+                .inspect_repo_digest(image, |cmd| self.base.probe_output(cmd))
+                .unwrap_or_else(|| self.missing_or_unavailable()),
             // Apple's `image inspect` exposes no repo digest.
             RuntimeKind::AppleContainer if self.image_exists_locally(image) => {
                 LocalDigest::NoDigest
             }
             RuntimeKind::AppleContainer => self.missing_or_unavailable(),
         }
+    }
+
+    fn inspect_repo_digest(
+        &self,
+        image: &str,
+        probe: impl FnOnce(&mut Command) -> Result<Output>,
+    ) -> Option<LocalDigest> {
+        let mut cmd = self.base.command();
+        cmd.args([
+            "image",
+            "inspect",
+            "--format",
+            "{{range .RepoDigests}}{{println .}}{{end}}",
+            image,
+        ]);
+        let output = probe(&mut cmd).ok()?;
+        output.status.success().then(|| {
+            super::image_update::pick_repo_digest(image, &String::from_utf8_lossy(&output.stdout))
+                .map_or(LocalDigest::NoDigest, LocalDigest::Digest)
+        })
     }
 
     /// A failed inspect means "not pulled" only when the runtime itself answers.
@@ -154,18 +161,32 @@ impl ContainerRuntime {
 
     /// Joins this process's running pull of `image`, or starts one.
     pub fn join_pull(&self, image: &str) -> image_pull::Waiter {
+        self.join_pull_with_timeout(image, PULL_TIMEOUT)
+    }
+
+    fn join_pull_with_timeout(&self, image: &str, timeout: Duration) -> image_pull::Waiter {
         let runtime = ContainerRuntime {
             base: self.base,
             kind: self.kind,
         };
         let pulled = image.to_string();
         image_pull::join_with(self.pull_key(image), move |pull| {
-            runtime.base.pull_until_cancelled(&pulled, pull)?;
-            // The update check's local side, so a client compares it with an offer's digest.
-            pull.installed(match runtime.local_image_digest(&pulled) {
-                LocalDigest::Digest(digest) => Some(digest),
-                _ => None,
-            });
+            let deadline = Instant::now() + timeout;
+            runtime.base.pull_with_timeout(&pulled, pull, timeout)?;
+            // The pull succeeded; digest lookup is best effort within its remaining budget.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() && runtime.kind != RuntimeKind::AppleContainer {
+                pull.installed(
+                    match runtime.inspect_repo_digest(&pulled, |cmd| {
+                        runtime
+                            .base
+                            .probe_output_with_timeout_until_cancelled(cmd, remaining, pull.kill)
+                    }) {
+                        Some(LocalDigest::Digest(digest)) => Some(digest),
+                        _ => None,
+                    },
+                );
+            }
             Ok(())
         })
     }
@@ -1102,6 +1123,68 @@ impl super::sandbox_image::ImageSource for RuntimeImages<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn digest_runtime(script: &str) -> (tempfile::TempDir, ContainerRuntime) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("docker");
+        std::fs::write(&binary, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = ContainerRuntime {
+            base: RuntimeBase {
+                binary: Box::leak(binary.to_string_lossy().into_owned().into_boxed_str()),
+                ..RuntimeBase::DOCKER
+            },
+            kind: RuntimeKind::Docker,
+        };
+        (dir, runtime)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel]
+    fn cancelling_a_hung_digest_lookup_finishes_the_successful_pull() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let (dir, runtime) = digest_runtime(
+            "case \"$1\" in\npull) exit 0;;\nimage) : > \"${0%/*}/inspect-started\"; exec /bin/sleep 5;;\n*) exit 1;;\nesac",
+        );
+        let image = "example/cancel-digest:latest";
+        let waiter = runtime.join_pull(image);
+        let started = dir.path().join("inspect-started");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !started.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (state, _) = runtime
+            .cancel_pull(image, Some(waiter.flight_id()), Duration::from_secs(2))
+            .unwrap();
+        waiter
+            .wait(&tokio_util::sync::CancellationToken::new())
+            .unwrap();
+        assert!(started.exists(), "image inspect never started");
+        assert_eq!(state, image_pull::PullState::Done { digest: None });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel]
+    fn digest_lookup_uses_the_remaining_pull_budget() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let (dir, runtime) = digest_runtime(
+            "case \"$1\" in\npull) exec /bin/sleep 1;;\nimage) trap 'exit 1' TERM; : > \"${0%/*}/inspect-started\"; /bin/sleep 2; echo example/deadline-digest@sha256:abc;;\n*) exit 1;;\nesac",
+        );
+        let image = "example/deadline-digest:latest";
+        runtime
+            .join_pull_with_timeout(image, Duration::from_millis(2500))
+            .wait(&tokio_util::sync::CancellationToken::new())
+            .unwrap();
+        assert!(dir.path().join("inspect-started").exists());
+        assert_eq!(
+            runtime.pull_state(image),
+            image_pull::PullState::Done { digest: None }
+        );
+    }
 
     #[test]
     fn batch_listing_states_keep_inspect_liveness() {
