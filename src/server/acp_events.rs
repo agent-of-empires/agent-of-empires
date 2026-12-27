@@ -3625,7 +3625,7 @@ impl RetryStartingGuard {
         if agent_failed {
             self.failure = Some(RetryFailure {
                 message: format!("Failed to start structured view agent {agent:?}: {error}"),
-                cause: None,
+                cause: error.startup_cause(),
                 exclusion: None,
             });
         }

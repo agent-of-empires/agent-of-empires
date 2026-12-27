@@ -54,7 +54,7 @@ async function flush(ms = 0) {
 }
 
 async function renderAndLoad() {
-  const utils = render(<ConnectedDevices />);
+  const utils = render(<ConnectedDevices canAdd />);
   await flush(0);
   return utils;
 }

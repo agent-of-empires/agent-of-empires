@@ -8,12 +8,14 @@ vi.mock("../../hooks/useWebSettings", () => ({
   useWebSettings: () => ({ settings: { mobileFontSize: 14, desktopFontSize: 14 }, update: vi.fn() }),
 }));
 
-stubElementSize({ clientWidth: () => 240, clientHeight: () => 600 });
+let width = 240;
+stubElementSize({ clientWidth: () => width, clientHeight: () => 600 });
 const observers = installResizeObserver();
 
 beforeEach(() => {
   vi.useFakeTimers();
   observers.clear();
+  width = 240;
 });
 afterEach(() => vi.useRealTimers());
 
@@ -54,4 +56,46 @@ it("links a URL Claude Code broke in its prompt, the cursor's row included", () 
     ["cccc/dddd/eeee/ffff/gggg", href],
     ["end", href],
   ]);
+});
+
+it("joins a broken URL at the screen's width in a view that does not size the pane", () => {
+  const lines = ["see https://example.com/abcd", "  end", "$ "];
+  width = 480;
+  const view = renderLiveTerminal({ frame: linesFrame(lines, { rows: 3 }), isOwner: false });
+  observers.settle();
+  width = 240;
+  observers.settle();
+  const anchors = [...view.container.querySelectorAll("a")];
+  expect(anchors.map((a) => a.getAttribute("href"))).toEqual(Array(2).fill("https://example.com/abcdend"));
+});
+
+it("uses the screen's width for a frame from before the view lost the pane's size, also once it has it again", () => {
+  width = 480;
+  const view = renderLiveTerminal({ frame: linesFrame(["$ "], { rows: 3 }) });
+  observers.settle();
+  // Another view takes the size, and its resized frame comes before this view hears of it.
+  const frame = linesFrame(["see https://example.com/abcd", "  end", "$ "], { rows: 3 });
+  view.rerenderWith({ frame });
+  view.rerenderWith({ frame, isOwner: false });
+  width = 240;
+  observers.settle();
+  const hrefs = () => [...view.container.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+  expect(hrefs()).toEqual(Array(2).fill("https://example.com/abcdend"));
+  width = 480;
+  observers.settle();
+  view.rerenderWith({ frame, isOwner: true });
+  width = 240;
+  observers.settle();
+  expect(hrefs()).toEqual(Array(2).fill("https://example.com/abcdend"));
+});
+
+it("keeps the target of a URL while a narrower screen still shows the wider frame's rows", () => {
+  const lines = ["see https://example.com/abcd", "  run the tests next", "$ "];
+  width = 480;
+  const view = renderLiveTerminal({ frame: linesFrame(lines, { rows: 3 }) });
+  observers.settle();
+  width = 240;
+  observers.settle();
+  const anchors = [...view.container.querySelectorAll("a")];
+  expect(anchors.map((a) => a.getAttribute("href"))).toEqual(["https://example.com/abcd"]);
 });

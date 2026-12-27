@@ -530,7 +530,7 @@ async fn report_spawn_failure(
         &target.source_profile,
         target.lifecycle_generation,
         message,
-        None,
+        error.startup_cause(),
         target.scheduled_wake,
     )
     .await;
