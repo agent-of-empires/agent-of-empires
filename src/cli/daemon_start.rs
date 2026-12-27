@@ -38,11 +38,18 @@ pub async fn require_daemon() -> Result<DaemonEndpoint, ManagerError> {
 
 /// Read scope is resolved from the snapshot, not the Daemon's startup profile.
 pub(crate) async fn require_local_read_daemon() -> Result<DaemonEndpoint, ManagerError> {
-    let (endpoint, started) = super::serve::ensure_local_daemon(None, !autostart_disabled(), true)
-        .await
-        .map_err(|error| ManagerError::AutostartFailed(error.to_string()))?;
+    let (endpoint, started) = ensure_local_read_daemon(true).await?;
     announce_start(started);
     Ok(endpoint)
+}
+
+/// `announce_wait` prints on stderr, so a drawn TUI must not set it.
+pub(crate) async fn ensure_local_read_daemon(
+    announce_wait: bool,
+) -> Result<(DaemonEndpoint, Option<u32>), ManagerError> {
+    super::serve::ensure_local_daemon(None, !autostart_disabled(), announce_wait)
+        .await
+        .map_err(|error| ManagerError::AutostartFailed(error.to_string()))
 }
 
 /// Acquire configuration authority without requiring an existing session profile.

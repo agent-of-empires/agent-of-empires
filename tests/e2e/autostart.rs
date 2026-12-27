@@ -501,3 +501,16 @@ async fn a_signal_ends_a_daemon_that_is_still_starting() {
         service.wait_for_log(end);
     }
 }
+
+/// An older Daemon left no record, so a Client can win the first restart after an update.
+#[tokio::test]
+#[parallel]
+async fn a_service_that_finds_another_daemon_gets_the_next_start() {
+    let service = Supervised::new("autostart_service_lost");
+    service.h.run_cli_ok(&["serve", "--core-only"]);
+    assert!(!service.start().wait().await.unwrap().success());
+
+    service.h.run_cli_ok(&["serve", "--stop"]);
+    let status = service.h.run_cli_err(&["serve", "--status"]);
+    assert!(status.contains("systemd runs this Daemon"), "{status}");
+}

@@ -673,6 +673,10 @@ pub async fn lock_for_startup(
             transaction = migrate_managed_launch(transaction, false).await?;
             let launch = tokio::task::spawn_blocking(move || managed_launch(pid)).await??;
             if !launch.core_only || args.core_only || args.daemon_child {
+                // Once the other Daemon stops, auto-start must leave the next start to the manager.
+                if own_service_manager(args).is_some() {
+                    record_service_manager(args);
+                }
                 return Err(daemon_running_error(pid));
             }
             validate_launch_args(profile, args).await?;
@@ -705,6 +709,20 @@ pub async fn lock_for_startup(
         transaction,
         approve_hooks,
     }))
+}
+
+/// `None` for a child that aoe detached: it is reparented to the manager once its launcher exits.
+fn own_service_manager(args: &ServeArgs) -> Option<crate::process::ServiceManager> {
+    (!args.daemon_child)
+        .then(crate::process::service_manager)
+        .flatten()
+}
+
+fn record_service_manager(args: &ServeArgs) {
+    let manager = own_service_manager(args);
+    if let Err(error) = crate::daemon::serve_files::record_service_manager(manager) {
+        tracing::warn!(target: "serve.lifecycle", %error, "could not record the service manager");
+    }
 }
 
 /// Never while the TUI owns the terminal, whose raw mode and input reader would swallow the
@@ -1509,13 +1527,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
         publish_serve_pid(&path)?;
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
     }
-    // A child that aoe detached is reparented to the manager once its launcher exits.
-    let manager = (!args.daemon_child)
-        .then(crate::process::service_manager)
-        .flatten();
-    if let Err(error) = crate::daemon::serve_files::record_service_manager(manager) {
-        tracing::warn!(target: "serve.lifecycle", %error, "could not record the service manager");
-    }
+    record_service_manager(&args);
 
     let result = crate::server::start_server(
         crate::server::ServerConfig {
@@ -1700,8 +1712,7 @@ async fn acquire_for_autostart(
     announce_wait: bool,
 ) -> Result<(crate::daemon::lifecycle::Transaction, DaemonStatus)> {
     use crate::daemon::serve_files::{manager_name, recorded_service_manager, start_advice};
-    let deadline = tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT;
-    let mut announced = false;
+    let mut deadline = None;
     loop {
         let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
         let status = daemon_status();
@@ -1721,7 +1732,7 @@ async fn acquire_for_autostart(
         }
         // The replacement needs the lock to start.
         drop(transaction);
-        if !std::mem::replace(&mut announced, true) {
+        if deadline.is_none() {
             tracing::info!(target: "serve.lifecycle", ?manager, "waiting for the service manager to replace its Daemon");
             if announce_wait {
                 eprintln!(
@@ -1731,6 +1742,9 @@ async fn acquire_for_autostart(
                 );
             }
         }
+        // From here, because the lock can be busy for longer than the whole wait.
+        let deadline =
+            *deadline.get_or_insert_with(|| tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT);
         anyhow::ensure!(
             tokio::time::Instant::now() < deadline,
             "the {} Daemon did not come back within {}s; {}",
