@@ -1706,6 +1706,155 @@ mod tests {
         assert!(staged.is_empty(), "{staged:?}");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn dropping_the_install_owner_stops_npm_without_cancelling_other_waiters() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        fn child_running(pid: u32) -> bool {
+            crate::process::process_executing(pid)
+                .unwrap_or_else(|_| crate::process::worker::is_pid_alive(pid))
+        }
+
+        // If a regression fails the assertion, let the original fixture finish rather
+        // than leaving a sleeping process (or making runtime shutdown wait for its timeout).
+        struct ReleaseFixture {
+            release: PathBuf,
+            pid_file: PathBuf,
+        }
+        impl Drop for ReleaseFixture {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.release, b"");
+                if let Ok(pid) = std::fs::read_to_string(&self.pid_file) {
+                    if let Ok(pid) = pid.trim().parse::<u32>() {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while child_running(pid) && std::time::Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let node = bin.join("node");
+        let npm = bin.join("npm");
+        let pid_file = temp.path().join("npm-child.pid");
+        let started = temp.path().join("started");
+        let release = temp.path().join("release");
+        let _release = ReleaseFixture {
+            release: release.clone(),
+            pid_file: pid_file.clone(),
+        };
+        let quote = |path: &Path| shell_words::quote(path.to_str().unwrap()).into_owned();
+        std::fs::write(&node, "#!/bin/sh\nprintf 'v99.0.0\\n'\n").unwrap();
+        std::fs::write(
+            &npm,
+            format!(
+                r#"#!/bin/sh
+set -eu
+if mkdir {started} 2>/dev/null; then
+    sleep 30 &
+    child=$!
+    printf '%s\n' "$child" > {pid_file}
+    while [ ! -e {release} ]; do sleep 0.05; done
+    kill "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+    exit 1
+fi
+mkdir -p node_modules/.bin
+printf '#!/bin/sh\nexit 0\n' > node_modules/.bin/codex-acp
+chmod +x node_modules/.bin/codex-acp
+"#,
+                started = quote(&started),
+                pid_file = quote(&pid_file),
+                release = quote(&release)
+            ),
+        )
+        .unwrap();
+        for path in [&node, &npm] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&old_path)))
+                .unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", node)])
+            .and_set("PATH", path);
+
+        let launch = || {
+            let app = app.clone();
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                entered_tx.send(()).unwrap();
+                ensure(
+                    &app,
+                    &AdapterRef::Core("codex-acp"),
+                    Some(Duration::from_secs(30)),
+                )
+                .await
+            });
+            (task, entered)
+        };
+        let (owner, entered) = launch();
+        entered.await.unwrap();
+        let child = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = pid.trim().parse::<u32>() {
+                        break pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the owning install has actually started npm");
+        assert!(child_running(child));
+
+        // A waiter has polled ensure behind the active owner's serial lock.
+        let (unwanted, entered) = launch();
+        entered.await.unwrap();
+        unwanted.abort();
+        assert!(matches!(unwanted.await, Err(error) if error.is_cancelled()));
+        assert!(
+            child_running(child),
+            "cancelling a waiter must not stop another install"
+        );
+        assert!(!owner.is_finished());
+
+        let (mut wanted, entered) = launch();
+        entered.await.unwrap();
+        assert!(
+            !wanted.is_finished(),
+            "the second wanted install is waiting for its turn"
+        );
+        owner.abort();
+        assert!(matches!(owner.await, Err(error) if error.is_cancelled()));
+        let outcome = tokio::time::timeout(Duration::from_secs(10), &mut wanted).await;
+        if outcome.is_err() {
+            // Complete both fixture jobs before restoring the environment, even on red.
+            std::fs::write(&release, b"").unwrap();
+            let _ = wanted.await;
+        }
+        outcome
+            .expect("a wanted install should proceed without waiting for the abandoned npm timeout")
+            .unwrap()
+            .expect("the wanted install completes");
+        assert!(!child_running(child), "the abandoned npm child still runs");
+        assert!(installation_is_current(&app, "codex-acp"));
+        let parent = bundled_adapters_dir(&app).join("codex-acp");
+        assert!(std::fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().starts_with(".tmp.")));
+    }
+
     /// An install removes an old version only once no runner holds its lease,
     /// and never a concurrent install's staging dir.
     #[test]
