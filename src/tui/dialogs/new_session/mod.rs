@@ -623,7 +623,18 @@ impl FieldIndices {
     }
 }
 
-fn missing_plugin_agents() -> Vec<crate::plugin::agent_integration::AgentPluginOffer> {
+/// The rows that offer the plugin for one missing agent.
+pub(super) fn missing_agent_rows(
+    offer: &crate::plugin::agent_integration::AgentPluginOffer,
+    width: usize,
+) -> Vec<String> {
+    super::info::wrap_to_width(
+        &format!("  {}: needs {}", offer.agent, offer.install_command),
+        width,
+    )
+}
+
+pub(super) fn missing_plugin_agents() -> Vec<crate::plugin::agent_integration::AgentPluginOffer> {
     crate::plugin::featured::FeaturedIndex::load()
         .map(|featured| {
             crate::plugin::agent_integration::missing_plugin_agents(

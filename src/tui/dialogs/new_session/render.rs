@@ -262,8 +262,8 @@ impl NewSessionDialog {
             .iter()
             .filter(|offer| !self.available_tools.contains(&offer.agent))
             .flat_map(|offer| {
-                crate::tui::dialogs::info::wrap_to_width(
-                    &format!("  {}: needs {}", offer.agent, offer.install_command),
+                super::missing_agent_rows(
+                    offer,
                     dialog_width.min(area.width).saturating_sub(4) as usize,
                 )
             })

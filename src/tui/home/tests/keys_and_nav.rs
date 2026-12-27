@@ -680,6 +680,30 @@ fn an_agent_plugin_notice_waits_behind_a_setting_notice_and_goes_when_dismissed(
 
 #[test]
 #[serial]
+fn the_no_agents_dialog_offers_the_missing_plugin_on_a_small_terminal() {
+    let mut env = create_test_env_empty();
+    let index = env._temp.path().join("featured.toml");
+    std::fs::write(
+        &index,
+        "[plugins.\"acme.zz\"]\nsource = \"gh:acme/zz\"\nversions = {}\nprovides_agents = [\"zzmissing\"]\n",
+    )
+    .unwrap();
+    let _featured =
+        crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+    env.view
+        .set_available_tools(AvailableTools::with_tools(&[]));
+    env.view.handle_key(key(KeyCode::Char('n')), None);
+
+    for (width, height) in [(80, 24), (40, 20)] {
+        let shown = render_home_to_string(&mut env.view, width, height);
+        assert!(shown.contains("zzmissing: needs aoe plugin"), "{shown}");
+        assert!(shown.contains("gh:acme/zz"), "{shown}");
+        assert!(shown.contains("[Re-check]"), "{shown}");
+    }
+}
+
+#[test]
+#[serial]
 fn a_setting_notice_keeps_its_page_name_whole_at_68_columns() {
     let mut env = create_test_env_with_sessions(1);
     let notice = setting_notice("session.custom_agents", "{}", "review-agent");
