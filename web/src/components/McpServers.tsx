@@ -323,7 +323,6 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     setBusy(false);
     // The passphrase prompt is up and nothing changed, so leave the surface as it is.
     if (result === "elevation") return;
-    setActive(null);
     if (result === "stale") {
       setNotice(`"${name}" changed since this list was loaded. Nothing was applied. Check the refreshed list.`);
     } else if (result === "error") {
@@ -340,6 +339,8 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     if (!active) return;
     setBusy(true);
     const result = await resolveMcpConflict(active.name, active.agent, active.store, winner, active.fingerprint);
+    // On an elevation refusal the dialog stays, so the choice can be made again.
+    if (result !== "elevation") setActive(null);
     await settleDrift("resolve", active.name, result);
   };
 
