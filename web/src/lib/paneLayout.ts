@@ -606,17 +606,6 @@ function withoutPageTab(page: PagePanel, id: TabId, available: (id: TabId) => bo
   return { ...page, tabs, active: page.active === id ? (left[at] ?? left[left.length - 1] ?? null) : page.active };
 }
 
-/** `page` without the terminal tabs a Session closed, whose shells may have ended with them. */
-function withoutClosed(
-  page: PagePanel,
-  before: DockLayout,
-  after: DockLayout,
-  available: (id: TabId) => boolean,
-): PagePanel {
-  const closed = terminalPlacements(before).filter((t) => !dockOf(after, t.id));
-  return closed.reduce((p, t) => withoutPageTab(p, t.id, available), page);
-}
-
 /** The page panel with the shared terminal tabs as they are now. */
 function shownPage(s: LayoutStore): PagePanel {
   const page = s.page ?? { open: false, tabs: [], active: null };
@@ -624,6 +613,22 @@ function shownPage(s: LayoutStore): PagePanel {
   const shared = s.terminals.map((t) => t.id);
   const own = page.tabs.filter((id) => isHomeTab(id) || shared.includes(id));
   return { ...page, tabs: [...own, ...shared.filter((id) => !own.includes(id))] };
+}
+
+/** `s` with its page panel without the terminal tabs a Session closed, whose shells may have ended with them.
+ *  Without a visible tab left the panel closes, as in `PagePanelApi.closeTab`. */
+function withoutClosed(
+  s: LayoutStore,
+  before: DockLayout,
+  after: DockLayout,
+  available: (id: TabId) => boolean,
+): LayoutStore {
+  const closed = terminalPlacements(before).filter((t) => !dockOf(after, t.id));
+  if (!s.page || closed.length === 0) return s;
+  const page = closed.reduce((p, t) => withoutPageTab(p, t.id, available), s.page);
+  // The stored tabs can lack ones opened in a dock.
+  const open = page.open && shownPage({ ...s, page }).tabs.some(available);
+  return { ...s, page: { ...page, open } };
 }
 
 export interface PagePanelApi {
@@ -741,14 +746,15 @@ export function usePaneLayout(
         const current = derive(s);
         const updated = fn(current);
         if (updated === current) return s;
-        return {
+        const next: LayoutStore = {
           version: 4,
           sessions: { ...s.sessions, [sessionId]: updated },
           terminals: s.terminals
             ? terminalPlacements(updated)
             : firstSharedTerminals(s.sessions, sessionId, current, updated),
-          page: s.page && withoutClosed(s.page, current, updated, shownRef.current.tabAvailable),
+          page: s.page,
         };
+        return withoutClosed(next, current, updated, shownRef.current.tabAvailable);
       });
     },
     [sessionId, deriveRef, shownRef],
