@@ -574,7 +574,7 @@ export function WorkspaceSidebar(props: Props) {
               </div>
             )}
           </div>
-          <div className="px-2 pt-1">
+          <div className={`pt-1 ${compact ? "px-[4px]" : "px-2"}`}>
             {isNested ? (
               <NestedGroupList
                 ctx={ctx}
