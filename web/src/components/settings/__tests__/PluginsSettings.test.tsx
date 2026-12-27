@@ -358,9 +358,7 @@ describe("updates", () => {
     );
     expect(screen.getByTestId("plugin-update-changelog").textContent).toContain("v0.2.0");
     await click("plugin-update-approve");
-    await waitFor(() =>
-      expect(api.applyPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community", "0.2.0"),
-    );
+    await waitFor(() => expect(api.applyPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community"));
     await waitFor(() => expect(screen.queryByTestId("plugin-update-consent-modal")).toBeNull());
     await screen.findByTestId("plugin-job-modal");
   });
