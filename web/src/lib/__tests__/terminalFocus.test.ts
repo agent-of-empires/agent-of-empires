@@ -6,6 +6,7 @@ import {
   FOCUS_TERMINAL_EVENT,
   consumePendingTerminalFocus,
   requestSessionInputFocus,
+  setPendingTerminalFocus,
   type FocusTerminalDetail,
 } from "../terminalFocus";
 
@@ -38,16 +39,19 @@ describe("requestSessionInputFocus", () => {
     expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(true);
   });
 
-  it("does not revive a Session's focus request after another control takes and loses focus", () => {
-    const editor = document.createElement("textarea");
-    document.body.append(editor);
-    try {
-      requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
-      editor.focus();
-      editor.blur();
-      expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(false);
-    } finally {
-      editor.remove();
-    }
-  });
+  it.each(["agent", "paired"] as const)(
+    "does not revive the focus of a %s terminal once another control had it",
+    (target) => {
+      const editor = document.createElement("textarea");
+      document.body.append(editor);
+      try {
+        setPendingTerminalFocus(target, undefined, "picked");
+        editor.focus();
+        editor.blur();
+        expect(consumePendingTerminalFocus(target, undefined, "picked")).toBe(false);
+      } finally {
+        editor.remove();
+      }
+    },
+  );
 });
