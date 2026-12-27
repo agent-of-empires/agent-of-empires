@@ -109,8 +109,8 @@ pub(super) enum TurnSignal {
 }
 
 impl TurnSignal {
-    /// A report replaces the older ones of its window, but an undated rejection leaves
-    /// a dated one: the daemon chooses between them by when each was received.
+    /// A report replaces the older ones of its window, but an undated rejection replaces
+    /// only an undated one: the daemon chooses among the rest by when each was received.
     fn supersedes(&self, older: &Self) -> bool {
         match (self, older) {
             (
@@ -121,7 +121,7 @@ impl TurnSignal {
                 },
             ) => {
                 window == older_window
-                    && !(*rejection == Some(false) && *older_rejection == Some(true))
+                    && (*rejection != Some(false) || *older_rejection == Some(false))
             }
             _ => self == older,
         }
@@ -1906,6 +1906,10 @@ mod tests {
                 vec![&allowed],
             ),
             (vec![limit(&dated), limit(&overage)], vec![&overage]),
+            (
+                vec![failed.clone(), limit(&allowed), limit(&undated)],
+                vec![&dated, &allowed, &undated],
+            ),
             (vec![failed, limit(&undated)], vec![&dated, &undated]),
         ] {
             for ephemeral in [true, false] {
