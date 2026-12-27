@@ -2,11 +2,19 @@ import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Check, X } from "lucide-react";
 
-import { addSpeechFix, explainSpeech, undoSpeechWord, type SpeechWord, type SpeechWords } from "../lib/api";
+import {
+  addSpeechFix,
+  cleanSpeechWord,
+  explainSpeech,
+  undoSpeechWord,
+  type SpeechWord,
+  type SpeechWords,
+} from "../lib/api";
 import { useBusy } from "../hooks/useBusy";
 import { fixKey, type FixChoice, type useSuggestedWords, type WaitingFix } from "../hooks/useSuggestedWords";
 import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, FIELD_HINT } from "../lib/surfaces";
 import { MyWordForm, type Left, type WordDraft } from "./MyWordForm";
+import { SUGGEST_WORDS_ROW } from "./settings/settingsSearchRows";
 import { SuggestionSwitch } from "./settings/suggestionsShared";
 
 const FIRST = 12;
@@ -47,9 +55,15 @@ function Row({
   const done = choice === "dismissed" ? undefined : choice;
   const word = done?.added.word ?? fix.wanted;
   const before = words.find((known) => known.word.toLowerCase() === word.toLowerCase());
-  const entry = before
-    ? { word: before.word, heard: done ? before.heard : [...before.heard, fix.heard] }
-    : { word, heard: [fix.heard] };
+  /** The word as it was before this row changed it. */
+  const known = done ? done.before : before;
+  /** Another name typed in the form means another word, not a new name for this one. */
+  const other =
+    !!known && draft?.word !== undefined && cleanSpeechWord(draft.word).toLowerCase() !== known.word.toLowerCase();
+  const entry =
+    before && !other
+      ? { word: before.word, heard: done ? before.heard : [...before.heard, fix.heard] }
+      : { word: before?.word ?? word, heard: [fix.heard] };
   const added = (list: SpeechWords, word: string, before: SpeechWord | undefined, left: Left) => {
     onChange(list);
     const now = list.words.find((known) => known.word === word);
@@ -124,10 +138,10 @@ function Row({
       <MyWordForm
         entry={entry}
         isNew
-        replaces={before?.word}
+        replaces={other ? undefined : before?.word}
         draft={draft}
         onType={setDraft}
-        onSaved={(list, left, word) => added(list, word, done ? done.before : before, left)}
+        onSaved={(list, left, word) => added(list, word, other ? undefined : known, left)}
         onCancel={() => {
           setPressed("change");
           setDraft(undefined);
@@ -292,8 +306,8 @@ export function SuggestedWords({
         </ul>
       )}
       <div className="flex items-center gap-3 border-t border-surface-700/40 px-4 py-2.5">
-        <div className="min-w-0 flex-1">
-          <div className="text-[15px] text-text-primary md:text-sm">Suggest words I fix twice</div>
+        <div className="min-w-0 flex-1" data-settings-anchor={SUGGEST_WORDS_ROW.id}>
+          <div className="text-[15px] text-text-primary md:text-sm">{SUGGEST_WORDS_ROW.label}</div>
           <p className={FIELD_HINT}>
             {list.on
               ? "aoe keeps what was heard, what you wrote, how often and when, on its own computer."
@@ -308,7 +322,7 @@ export function SuggestedWords({
         <SuggestionSwitch
           ref={onSwitch}
           checked={list.on}
-          label="Suggest words I fix twice"
+          label={SUGGEST_WORDS_ROW.label}
           onChange={(on) => void turn(on).then(setError)}
         />
       </div>

@@ -30,13 +30,13 @@ impl IntoResponse for SpeechError {
 async fn stored<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
-    stored_or(|| "The saved speech settings cannot be used".into(), work).await
+    stored_or(|_| "The saved speech settings cannot be used".into(), work).await
 }
 
 async fn stored_words<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
-    stored_or(words::trouble, work).await
+    stored_or(|_| words::trouble(), work).await
 }
 
 async fn stored_suggestions<T: Send + 'static>(
@@ -46,7 +46,7 @@ async fn stored_suggestions<T: Send + 'static>(
 }
 
 async fn stored_or<T: Send + 'static>(
-    message: impl FnOnce() -> String,
+    message: impl FnOnce(&anyhow::Error) -> String,
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
     tokio::task::spawn_blocking(work)
@@ -58,7 +58,7 @@ async fn stored_or<T: Send + 'static>(
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "speech_store_failed",
-                message(),
+                message(&e),
             )
         })
 }

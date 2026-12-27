@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use super::words::{self, clean, now, same, MyWords};
 use super::COMMON_WORDS;
+use crate::session::config::{config_path, update_config, Config};
+use crate::session::LoadSource;
 use crate::util::secure_store::write_private;
 
 const DAY_SECS: u64 = 24 * 60 * 60;
@@ -55,6 +57,8 @@ struct Noted {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Store {
+    /// From `config.toml`.
+    #[serde(skip)]
     off: bool,
     fixes: Vec<Noted>,
 }
@@ -95,9 +99,10 @@ fn store_path() -> anyhow::Result<PathBuf> {
     Ok(crate::session::get_app_dir()?.join("speech-fixes.json"))
 }
 
-/// For the user, who has to mend the file or free the disk.
-pub fn trouble() -> String {
-    match store_path() {
+/// For the user, who has to mend the file or free the disk. The file can also be My words or `config.toml`.
+pub fn trouble(error: &anyhow::Error) -> String {
+    let source = error.downcast_ref::<LoadSource>();
+    match source.map_or_else(store_path, |LoadSource(path)| Ok(path.clone())) {
         Ok(path) => format!(
             "Suggested words cannot be read or saved. Check {}",
             path.display()
@@ -111,6 +116,7 @@ fn with_store<T>(work: impl FnOnce(&mut Store, &MyWords, u64) -> T) -> anyhow::R
     let _store = STORE.lock();
     let path = store_path()?;
     let mut store: Store = words::read(&path)?;
+    store.off = !Config::load()?.speech.suggest_words;
     let before = store.clone();
     let now = now();
     store.forget_old(now);
@@ -144,17 +150,31 @@ pub fn note(fixes: &[Fix]) -> anyhow::Result<()> {
 }
 
 pub fn change(change: Change) -> anyhow::Result<Shown> {
+    let (fix, dismissed) = match change {
+        Change::On(on) => {
+            let path = config_path()?;
+            update_config(|config| config.speech.suggest_words = on)
+                .map_err(|e| e.context(LoadSource(path)))?;
+            return shown();
+        }
+        Change::Dismiss(fix) => (fix, true),
+        Change::BringBack(fix) => (fix, false),
+    };
     with_store(|store, words, now| {
-        store.change(change, now);
+        store.dismiss(&fix, dismissed, now);
         store.shown(words)
     })
 }
 
 impl Store {
+    /// While switched off, a fix made once is forgotten at once.
     fn forget_old(&mut self, now: u64) {
+        let off = self.off;
         self.fixes.retain(|noted| {
             let kept = if noted.times > 1 {
                 WAITING_SECS
+            } else if off {
+                return noted.dismissed;
             } else {
                 ONCE_SECS
             };
@@ -216,20 +236,8 @@ impl Store {
         });
     }
 
-    fn change(&mut self, change: Change, now: u64) {
-        let (fix, dismissed) = match change {
-            Change::On(on) => {
-                self.off = !on;
-                if self.off {
-                    self.fixes
-                        .retain(|noted| noted.dismissed || noted.times > 1);
-                }
-                return;
-            }
-            Change::Dismiss(fix) => (fix, true),
-            Change::BringBack(fix) => (fix, false),
-        };
-        if let Some(noted) = self.fixes.iter_mut().find(|noted| noted.fix.is(&fix)) {
+    fn dismiss(&mut self, fix: &Fix, dismissed: bool, now: u64) {
+        if let Some(noted) = self.fixes.iter_mut().find(|noted| noted.fix.is(fix)) {
             noted.dismissed = dismissed;
             noted.last = now;
         }
@@ -296,10 +304,10 @@ mod tests {
         store.note(&[fix("Crown job", "cron job")], &words, ONCE_SECS);
         assert_eq!(waiting(&store, &words), ["crown job > cron job 2"]);
 
-        store.change(Change::Dismiss(crown.clone()), ONCE_SECS);
+        store.dismiss(&crown, true, ONCE_SECS);
         store.note(std::slice::from_ref(&crown), &words, ONCE_SECS);
         assert!(waiting(&store, &words).is_empty(), "dismissed");
-        store.change(Change::BringBack(crown), ONCE_SECS);
+        store.dismiss(&crown, false, ONCE_SECS);
         assert_eq!(waiting(&store, &words), ["crown job > cron job 2"]);
 
         let saved = serde_json::json!({ "word": "cron job", "heard": ["crown job"] });
@@ -331,7 +339,8 @@ mod tests {
         assert!(!left.iter().any(|row| row.starts_with("heard 7 ")));
 
         store.note(&[fix("once", "ones")], &words, 0);
-        store.change(Change::On(false), 0);
+        store.off = true;
+        store.forget_old(0);
         assert_eq!(store.fixes.len(), MAX_WAITING, "seen once");
         store.note(&[fix("heard 1", "wanted")], &words, 0);
         assert_eq!(waiting(&store, &words), left);

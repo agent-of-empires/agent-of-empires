@@ -9,6 +9,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{clean_hint, MAX_HINT_CHARS};
+use crate::session::LoadSource;
 use crate::util::secure_store::{check_path_security, write_private};
 
 const MAX_WORDS: usize = 1000;
@@ -89,6 +90,10 @@ pub fn load() -> anyhow::Result<MyWords> {
 }
 
 pub(super) fn read<T: DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
+    parse(path).map_err(|e| e.context(LoadSource(path.to_path_buf())))
+}
+
+fn parse<T: DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
     check_path_security(path)?;
     match std::fs::read(path) {
         // The error itself can quote a word, and it is logged.

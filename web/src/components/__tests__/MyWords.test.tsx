@@ -383,6 +383,27 @@ it("keeps what is typed in a suggestion opened again before its save is answered
   expect(heard().value).toBe("crown, chron");
 });
 
+it("opens the suggestions for a search hit, and keeps the word in the list when another name is typed", async () => {
+  const known = { word: "Ratatui", heard: ["rat a two ease"] };
+  let sent: unknown;
+  server.use(
+    listed(known),
+    http.put("*/api/speech/words", async ({ request }) => {
+      sent = await request.json();
+      return HttpResponse.json({ words: [{ word: "Tatami", heard: ["rat a tooey"] }, known], hinted: 2 });
+    }),
+    http.get("*/api/speech/suggestions", () =>
+      HttpResponse.json({ on: true, waiting: [{ heard: "rat a tooey", wanted: "Ratatui", times: 2 }], dismissed: [] }),
+    ),
+  );
+  render(<MyWords showSuggested={{}} />);
+  fireEvent.click(await screen.findByRole("button", { name: /^Change Ratatui/ }));
+  fireEvent.change(screen.getByLabelText("Word"), { target: { value: "Tatami" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await screen.findByRole("button", { name: "Undo Tatami" });
+  expect(sent).toEqual({ word: "Tatami", heard: ["rat a tooey"] });
+});
+
 it("still shows the words when the Daemon does not know suggestions", async () => {
   server.use(
     listed({ word: "merge", heard: [] }),

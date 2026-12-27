@@ -334,6 +334,9 @@
         "server_volume": "number",
         "server_waiting_enabled": "boolean"
       },
+      "speech": {
+        "suggest_words": "boolean"
+      },
       "status_hooks": {
         "enabled": "boolean",
         "on_change": "string",

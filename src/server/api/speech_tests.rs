@@ -577,7 +577,14 @@ fn a_fix_is_kept_as_two_texts_a_count_and_a_date_and_only_with_an_own_server() {
     let kept = json!({
         "heard": "crown job", "wanted": "cron job", "times": 2, "last": null, "dismissed": false,
     });
-    assert_eq!(stored, json!({ "off": false, "fixes": [kept] }));
+    assert_eq!(stored, json!({ "fixes": [kept] }));
+
+    let off = json!({ "on": false }).to_string();
+    let (_, body) = runtime.block_on(fixture.call(Method::PATCH, path, "", off));
+    let shown: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(shown["on"], false);
+    let config = crate::session::Config::load().unwrap();
+    assert!(!config.speech.suggest_words, "in config.toml");
 }
 
 #[test]
@@ -594,11 +601,14 @@ fn a_damaged_list_is_named_and_its_words_stay_out_of_the_log() {
     crate::util::secure_store::write_private(&path, damaged.as_bytes()).unwrap();
     let mut answer = None;
     let log = capture_log(|| {
-        answer = Some(runtime.block_on(fixture.call(Method::GET, "/api/speech/words", "", "")));
+        let paths = ["/api/speech/words", "/api/speech/suggestions"];
+        answer = Some(paths.map(|path| runtime.block_on(fixture.call(Method::GET, path, "", ""))));
     });
-    let (status, body) = answer.unwrap();
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    for text in [&log, &body] {
+    let answers = answer.unwrap();
+    for (status, body) in &answers {
+        assert_eq!(*status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    }
+    for text in [&log, &answers[0].1, &answers[1].1] {
         assert!(
             text.contains("speech-words.json") && !text.contains("cube control"),
             "{text}"

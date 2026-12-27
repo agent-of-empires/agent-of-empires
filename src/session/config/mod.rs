@@ -39,6 +39,8 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
+    #[serde(default)]
+    pub speech: SpeechConfig,
 
     #[serde(default)]
     pub worktree: WorktreeConfig,
@@ -3331,6 +3333,30 @@ pub struct SkillsConfig {
         summary = "Copies AoE's skills into each Agent's skills folder (like ~/.claude/skills) when a Session starts. Copies you've edited are left alone."
     )]
     pub auto_propagate: bool,
+}
+
+/// Speech input. The connection to the Speech server holds its sign-in, so it is in `speech.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "speech", category = "Speech")]
+pub struct SpeechConfig {
+    /// Suggest a word the user fixed in two dictated messages for My words. Only with the user's own Speech server.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Suggest words I fix twice",
+        widget = "toggle",
+        web_only,
+        global_only,
+        summary = "Fix the same dictated word in two messages, and it waits under Suggested in My words."
+    )]
+    pub suggest_words: bool,
+}
+
+impl Default for SpeechConfig {
+    fn default() -> Self {
+        Self {
+            suggest_words: true,
+        }
+    }
 }
 
 /// Anonymous, opt-in usage telemetry. Off by default; mirrors the privacy

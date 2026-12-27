@@ -57,7 +57,7 @@ import { ProfileSelector } from "./settings/ProfileSelector";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import type { SettingsSearchHit } from "./settings/settingsSearchIndex";
 import { groupSidebar, type SidebarItem, type SidebarTab } from "./settings/settingsSidebar";
-import { revealSettingsAnchor } from "./settings/settingsSearchRows";
+import { revealSettingsAnchor, SETTINGS_SEARCH_ROWS, SUGGEST_WORDS_ROW } from "./settings/settingsSearchRows";
 import { WorktreePathPreview } from "./settings/WorktreePathPreview";
 import {
   CITYHALL_TAB_IDS,
@@ -384,10 +384,15 @@ export function SettingsView({
     const nav = phoneList ? sectionListRef.current : sidebarRef.current;
     nav?.querySelector<HTMLElement>(`[data-settings-tab="${activeTab}"]`)?.focus();
   }, [hasSuggestionProviders, phoneList, activeTab]);
-  const [suggestedWords, setSuggestedWords] = useState(0);
+  /** Null while nothing is suggested, as with a cloud provider. */
+  const [suggestedWords, setSuggestedWords] = useState<number | null>(null);
+  const searchRows = useMemo(
+    () => SETTINGS_SEARCH_ROWS.filter((row) => row !== SUGGEST_WORDS_ROW || suggestedWords !== null),
+    [suggestedWords],
+  );
   const countSuggestedWords = () =>
     void fetchSpeech().then((status) => {
-      if (status && status !== "refused") setSuggestedWords(status.suggestions?.waiting ?? 0);
+      if (status && status !== "refused") setSuggestedWords(status.suggestions?.waiting ?? null);
     });
   useEffect(countSuggestedWords, []);
   const [deviceCount, setDeviceCount] = useState<number | null>(null);
@@ -1048,7 +1053,13 @@ export function SettingsView({
       case "skills":
         return <SkillsManager readOnly={readOnly || cityhall} />;
       case "speech":
-        return <SpeechSetup readOnly={readOnly} onSuggested={countSuggestedWords} />;
+        return (
+          <SpeechSetup
+            readOnly={readOnly}
+            onSuggested={countSuggestedWords}
+            showSuggested={anchorRequest?.id === SUGGEST_WORDS_ROW.id ? anchorRequest : null}
+          />
+        );
       case "suggestions":
         return (
           <SuggestionsSettings
@@ -1094,6 +1105,7 @@ export function SettingsView({
         schema={searchSchema}
         sidebar={sidebar}
         plugins={plugins}
+        searchRows={searchRows}
         schemaLoading={schemaLoading}
         onSearchJump={handleSearchJump}
         onBackToList={showList ? undefined : pluginId !== null ? onClosePlugin : onShowList}

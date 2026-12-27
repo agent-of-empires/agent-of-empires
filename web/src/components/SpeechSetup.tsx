@@ -237,11 +237,14 @@ export function SpeechSetup({
   readOnly = false,
   onConnected,
   onSuggested,
+  showSuggested,
 }: {
   readOnly?: boolean;
   onConnected?: () => void;
   /** The number of suggested words that wait may have changed. */
   onSuggested?: () => void;
+  /** A new object opens the suggested words. */
+  showSuggested?: object | null;
 }) {
   const [status, setStatus] = useState<SpeechStatus | null>(null);
   const [failed, setFailed] = useState(false);
@@ -349,7 +352,9 @@ export function SpeechSetup({
             setAddress("");
           }}
         />
-        {status.connection.provider === "own" && !readOnly && <MyWords onSuggested={onSuggested} />}
+        {status.connection.provider === "own" && !readOnly && (
+          <MyWords onSuggested={onSuggested} showSuggested={showSuggested} />
+        )}
       </div>
     );
   }

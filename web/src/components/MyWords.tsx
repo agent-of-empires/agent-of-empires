@@ -22,13 +22,20 @@ function List({
   list,
   onChange,
   onSuggested,
+  showSuggested,
 }: {
   list: SpeechWords;
   onChange: (list: SpeechWords) => void;
   onSuggested: () => void;
+  showSuggested: object | null;
 }) {
   const [query, setQuery] = useState("");
   const [view, setView] = useState<View>("all");
+  const [followed, setFollowed] = useState<object | null>(null);
+  if (showSuggested !== followed) {
+    setFollowed(showSuggested);
+    if (showSuggested) setView("suggested");
+  }
   const [byName, setByName] = useState(false);
   const [all, setAll] = useState(false);
   /** The word being edited, with its name when opened, or `adding` with the one typed in the search field, and
@@ -268,7 +275,14 @@ const lists = new Set<(list: SpeechWords) => void>();
 const show = (list: SpeechWords) => lists.forEach((set) => set(list));
 
 /** Words the user's own Speech server should know, and what to write instead of what it hears. */
-export function MyWords({ onSuggested = () => {} }: { onSuggested?: () => void }) {
+export function MyWords({
+  onSuggested = () => {},
+  showSuggested = null,
+}: {
+  onSuggested?: () => void;
+  /** A new object opens the suggested words. */
+  showSuggested?: object | null;
+}) {
   const [list, setList] = useState<SpeechWords | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
 
@@ -301,6 +315,7 @@ export function MyWords({ onSuggested = () => {} }: { onSuggested?: () => void }
             onSuggested();
           }}
           onSuggested={onSuggested}
+          showSuggested={showSuggested}
         />
       ) : (
         <p className="px-1 text-sm break-words text-text-secondary md:px-0">{failed ?? "Loading..."}</p>

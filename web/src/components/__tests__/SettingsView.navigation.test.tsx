@@ -117,7 +117,7 @@ describe("SettingsView navigation", () => {
     scroll.mockRestore();
   });
 
-  it("says at Speech how many suggested words wait", async () => {
+  it("says at Speech how many suggested words wait, and finds their switch", async () => {
     const suggestions = { on: true, waiting: 3, phrases: [] };
     vi.mocked(fetchSpeech).mockResolvedValueOnce({
       connection: null,
@@ -127,6 +127,16 @@ describe("SettingsView navigation", () => {
     });
     renderView("theme");
     expect(await screen.findByRole("button", { name: /^Speech, suggested words: ?3$/ })).toBeTruthy();
+    const find = async () =>
+      fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "fix twice" } });
+    await find();
+    expect(await screen.findByTestId("settings-search-hit-row-suggest-words")).toBeTruthy();
+
+    // Without an own server there is no such switch.
+    cleanup();
+    renderView("theme");
+    await find();
+    expect(screen.queryByTestId("settings-search-hit-row-suggest-words")).toBeNull();
   });
 
   it("reads the installed plugins again on return to their page, and not for another page", async () => {
