@@ -44,7 +44,7 @@ import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
-import { useNeedsYouCount } from "./hooks/useNeedsYouCount";
+import { useNeedsYouCount, usePhoneNeedsYou } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
 import { shownModals } from "./hooks/useFocusTrap";
 import { onSoundBlocked } from "./lib/soundPlayer";
@@ -794,6 +794,7 @@ function AppContent({
   // What this window notices: a focus-mode window ignores every other session's attention and sounds.
   const windowSessions = useMemo(() => noticedSessions(sessions, focusSessionId), [sessions, focusSessionId]);
   const needsYouCount = useNeedsYouCount(windowSessions, focusSessionId !== null);
+  const phoneNeedsYou = usePhoneNeedsYou(windowSessions);
   const { onSoundDue, cancelCue } = useStatusSounds(windowSessions, activeSessionId);
   const onPushedStatus = useCallback(
     (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
@@ -3736,6 +3737,7 @@ function AppContent({
           : undefined
       }
       needsYouCount={needsYouCount}
+      phoneNeedsYou={phoneNeedsYou}
       isDevBuild={isDebugBuild(serverAbout)}
       onGoDashboard={handleGoDashboard}
       onExitFocusMode={focusMode ? exitFocusMode : undefined}

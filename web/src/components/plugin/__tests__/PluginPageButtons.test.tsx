@@ -69,7 +69,7 @@ it("leaves a page whose setting is off out of the header, the sidebar and the dr
           <TopBarPluginStrip floating={false} sidebarVisible={false} />
         </div>
         <div data-list="sidebar">
-          <PluginPageSidebarRows compact={false} rowClass="row" />
+          <PluginPageSidebarRows compact={false} />
         </div>
         <div data-list="drawer">
           <PluginPageDrawerRows />
@@ -97,7 +97,7 @@ it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and
   h.navigate.mockClear();
   h.pages = [page("board", "Board"), page("stats", "Stats", "sidebar")];
   window.history.pushState({}, "", "/plugins/acme.kit/stats");
-  const { rerender } = render(<PluginPageSidebarRows compact={false} rowClass="row" />);
+  const { rerender } = render(<PluginPageSidebarRows compact={false} />);
   const row = screen.getByRole("button");
   expect(row.textContent).toBe("Stats");
   expect(row.getAttribute("aria-label")).toBeNull();
@@ -106,7 +106,7 @@ it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and
   fireEvent.click(row);
   expect(h.navigate).toHaveBeenCalledExactlyOnceWith("/plugins/acme.kit/stats");
 
-  rerender(<PluginPageSidebarRows compact rowClass="row" />);
+  rerender(<PluginPageSidebarRows compact />);
   const compact = screen.getByRole("button", { name: "Stats" });
   expect(compact.textContent).toBe("");
   expect(compact.getAttribute("aria-current")).toBe("page");
@@ -121,7 +121,7 @@ it("ends a sidebar or drawer row with its capped count, the count in the row's n
   ];
   render(
     <>
-      <PluginPageSidebarRows compact={false} rowClass="row" />
+      <PluginPageSidebarRows compact={false} />
       <PluginPageDrawerRows />
     </>,
   );

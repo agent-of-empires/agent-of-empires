@@ -8,8 +8,7 @@ import { headerPages, pageName, pluginPagePath } from "../../lib/pluginPages";
 import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
 import { requestNavigate } from "../../lib/sessionRoute";
 import { MENU, MENU_ITEM, MENU_PHONE } from "../../lib/surfaces";
-import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
-import { PageRowCount, PluginPageButton } from "./PluginPageButtons";
+import { PageRowTitle, PluginPageButton } from "./PluginPageButtons";
 import { EntryBadge } from "./PluginSlots";
 
 // Match the row's `gap-1.5` and the more chip's `w-8`.
@@ -224,9 +223,7 @@ export function TopBarPluginStrip({ floating, sidebarVisible }: { floating: bool
                         requestNavigate(pluginPagePath(page));
                       }}
                     >
-                      <PluginIdentityIcon icon={page.icon} className="size-4 shrink-0" />
-                      <span className="truncate">{page.title}</span>
-                      <PageRowCount page={page} />
+                      <PageRowTitle page={page} />
                     </button>
                   ),
               )}

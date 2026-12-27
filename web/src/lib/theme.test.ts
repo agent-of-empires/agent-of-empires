@@ -63,6 +63,7 @@ describe("withCountFallbacks", () => {
       {
         ...grey,
         "--color-status-unread-badge-text": "#000000",
+        "--color-status-waiting-badge-text": "#000000",
         "--color-status-unread-count": "#fff",
         "--color-status-unread-count-text": "#000000",
       },
@@ -72,6 +73,7 @@ describe("withCountFallbacks", () => {
       {
         ...grey,
         "--color-status-unread-badge-text": "#0f0f0f",
+        "--color-status-waiting-badge-text": "#0f0f0f",
         "--color-status-unread-count": "#fff1a",
         "--color-status-unread-count-text": "#111",
       },

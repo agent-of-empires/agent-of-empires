@@ -336,10 +336,10 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
             css.insert(format!("--color-status-{role}-count"), fill);
             css.insert(format!("--color-status-{role}-count-text"), hex(count_text));
         }
-        // The top bar's sidebar toggle counts on the page colour alone (`TopBar.tsx`).
-        if role == "unread" {
+        // The top bar's toggles count on the page colour alone (`TopBar.tsx`).
+        if matches!(role, "unread" | "waiting") {
             let badge = first_readable(text, &[bg]).unwrap_or_else(|| readable_on(bg));
-            css.insert("--color-status-unread-badge-text".into(), hex(badge));
+            css.insert(format!("--color-status-{role}-badge-text"), hex(badge));
         }
     }
     css.insert(
@@ -1042,11 +1042,13 @@ mod tests {
         let var = |k: &str| color_from_hex(&vars[k]);
         let [page, sidebar, hover] =
             ["900", "950", "800"].map(|s| var(&format!("--color-surface-{s}")));
-        let badge = contrast_ratio(var("--color-status-unread-badge-text"), page);
-        assert!(
-            badge >= TEXT_CONTRAST_RATIO,
-            "{name}: the sidebar toggle's count on surface-900 is {badge:.2}"
-        );
+        for role in ["unread", "waiting"] {
+            let badge = contrast_ratio(var(&format!("--color-status-{role}-badge-text")), page);
+            assert!(
+                badge >= TEXT_CONTRAST_RATIO,
+                "{name}: the {role} toggle count on surface-900 is {badge:.2}"
+            );
+        }
         for role in ["error", "unread", "waiting"] {
             let fill = &vars[&format!("--color-status-{role}-count")];
             let alpha = fill.get(7..9).map_or(1.0, |a| {
