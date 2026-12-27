@@ -1091,7 +1091,7 @@ fn mark_profile_failure(
     error: &anyhow::Error,
     _publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
 ) {
-    tracing::warn!(target: "server.session_store", profile, %error, "session store unavailable");
+    tracing::warn!(target: "server.session_store", profile, error = %format_args!("{error:#}"), "session store unavailable");
     *state.canonical_health.blocking_write() = crate::daemon::RuntimeHealth::Degraded {
         code: crate::daemon::ReloadFailureCode::ProfileData,
         profiles: vec![profile.to_owned()],
@@ -1108,7 +1108,7 @@ fn mark_checkpoint_failure(
     if let Some(failure) = error
         .downcast_ref::<crate::migrations::v027_isolate_sandbox_stores::SandboxCheckpointFailure>(
     ) {
-        tracing::warn!(target: "server.session_store", %error, "sandbox registry unavailable");
+        tracing::warn!(target: "server.session_store", error = %format_args!("{error:#}"), "sandbox registry unavailable");
         *state.canonical_health.blocking_write() = crate::daemon::RuntimeHealth::Degraded {
             code: if failure.profile.is_some() {
                 crate::daemon::ReloadFailureCode::ProfileData

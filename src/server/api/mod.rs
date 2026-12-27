@@ -379,18 +379,25 @@ pub(crate) fn switch_undone_text(id: &str, what: &str, error: &anyhow::Error) ->
         Some(cause @ (DaemonNotRunning | ProviderInputUnknown { .. })) => {
             Some(format!("{cause}. Then switch again"))
         }
-        Some(ImagePullFailed { runtime, image, .. }) => Some(format!(
-            "{runtime} couldn't pull image {image}. Check the image name and the network, then \
-             switch again"
-        )),
+        Some(ImagePullFailed {
+            runtime,
+            image,
+            reason,
+            ..
+        }) => {
+            let why = reason.known().map(|why| format!(": {why}"));
+            Some(format!(
+                "{runtime} couldn't pull image {image}{}. The Daemon log has the output of the pull",
+                why.unwrap_or_default()
+            ))
+        }
         _ => None,
     };
     match fix {
         Some(fix) => format!("The session stays on its current {what}. {fix}."),
         None => format!(
             "The session stays on its current {what}, because AoE could not start the new {what}. \
-             Check the {what} and sandbox settings, then switch again. The Daemon log has the \
-             cause."
+             The Daemon log has the cause."
         ),
     }
 }

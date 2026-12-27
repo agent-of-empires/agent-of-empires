@@ -1312,7 +1312,7 @@ fn ensure_sandbox_policy(
     what: &str,
 ) -> Result<(), SwitchRefused> {
     crate::session::config::enforce_sandbox(instance.is_sandboxed())
-        .map_err(|error| SwitchRefused::sandbox_policy(Left::On(what), &error))
+        .map_err(|error| SwitchRefused::sandbox_policy(&instance.id, Left::On(what), &error))
 }
 
 /// [`refuse_if_stored_row_shelved`] for a switch.
@@ -1324,7 +1324,14 @@ async fn ensure_stored_row_startable(
     crate::server::api::load_persisted_instance(state, &instance.source_profile, &instance.id)
         .await
         .map_err(|_| {
-            SwitchRefused::store_failed(left, StatusCode::INTERNAL_SERVER_ERROR, "internal")
+            SwitchRefused::failed(
+                &instance.id,
+                left,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "read its session data",
+                "loading the stored session failed, as logged just before",
+            )
         })?
         .ok_or_else(SwitchRefused::gone)?
         .ensure_startable()
@@ -1504,8 +1511,7 @@ async fn switch_agent(
             .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
             .await
         {
-            tracing::warn!(target: "acp.switch", session = %id, error = %e, "the agent did not stop for a switch");
-            return Err(before.not_stopped(&state, "agent"));
+            return Err(before.not_stopped(&state, "agent", &e));
         }
         {
             let mut instances = state.instances.write().await;
@@ -1759,15 +1765,10 @@ impl BeforeSwitch {
         }
     }
 
-    /// The answer to a switch that did nothing yet, because the old agent did not stop in time.
-    fn not_stopped(&self, state: &AppState, what: &str) -> SwitchRefused {
+    /// The answer to a switch that did nothing yet, because the old agent did not stop.
+    fn not_stopped(&self, state: &AppState, what: &str, error: &SupervisorError) -> SwitchRefused {
         self.ask_back(state);
-        SwitchRefused::new(
-            Left::On(what),
-            StatusCode::CONFLICT,
-            "worker_not_stopped",
-            "because its agent did not stop in time. Switch again in a moment.",
-        )
+        SwitchRefused::not_stopped(&self.row.id, Left::On(what), "worker_not_stopped", error)
     }
 
     /// Undoes a provider switch whose container did not come up.
@@ -1817,7 +1818,6 @@ impl BeforeSwitch {
     /// `error`, unless another operation has the session.
     fn keep_agent(&self, state: &AppState, error: &SupervisorError) -> SwitchRefused {
         use SupervisorError::*;
-        tracing::warn!(target: "acp.switch", session = %self.row.id, %error, "the new agent of a switch did not start");
         if !matches!(
             error,
             SpawnCancelled(_)
@@ -1862,23 +1862,24 @@ impl BeforeSwitch {
             return SwitchRefused::unfinished(id, Left::MovedTo("agent", target), error);
         }
         if !stopped {
+            tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "could not save an agent switch, and the new agent may still run; restart the session, fix the cause, then switch again");
             return SwitchRefused::new(
                 Left::On("agent"),
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "persist_failed",
                 "but the new one may still be running, because AoE could not save the switch. \
-                 Restart the session, then switch again. The Daemon log has the cause.",
+                 Restart the session. The Daemon log has the cause and what to do.",
             );
         }
         let left = Left::On("agent");
-        SwitchRefused::typed(left, error).unwrap_or_else(|| {
-            tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "could not save an agent switch");
-            SwitchRefused::new(
+        SwitchRefused::typed(id, left, error).unwrap_or_else(|| {
+            SwitchRefused::failed(
+                id,
                 left,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "persist_failed",
-                "because AoE could not save the switch. Switch again. The Daemon log has the \
-                 cause.",
+                "save the switch",
+                format_args!("{error:#}"),
             )
         })
     }
@@ -2084,12 +2085,12 @@ async fn switch_provider_checked(
         .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
         .await
     {
-        tracing::warn!(target: "acp.switch", session = %id, error = %e, "the agent did not stop for a switch");
-        return Err(before.not_stopped(&state, "provider"));
+        return Err(before.not_stopped(&state, "provider", &e));
     }
     // No provider mutation until the previous runner is proven absent.
     if state.acp_supervisor.worker_state(&id).await != crate::daemon::AcpWorkerState::Absent {
-        return Err(before.not_stopped(&state, "provider"));
+        let pending = SupervisorError::TeardownPending(id);
+        return Err(before.not_stopped(&state, "provider", &pending));
     }
 
     let moved = Left::MovedTo("provider", &provider);
@@ -2166,7 +2167,6 @@ async fn switch_provider_checked(
         .map_err(|error| SwitchRefused::start_failed(&id, moved, &error))?;
     drop(exclusion);
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        tracing::warn!(target: "acp.switch", session = %id, error = %e, "the agent did not start on its new provider");
         return Err(SwitchRefused::start_failed(&id, moved, &e));
     }
     tracing::info!(

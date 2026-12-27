@@ -285,7 +285,7 @@ fn load_read_instances_cached(
                 }
             }
             Err(error) => {
-                tracing::warn!(target: "server.file_watch", profile = %profile.name, %error, "session load failed");
+                tracing::warn!(target: "server.file_watch", profile = %profile.name, error = %format_args!("{error:#}"), "session load failed");
                 loaded
                     .cache
                     .health

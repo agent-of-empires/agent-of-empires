@@ -84,28 +84,27 @@ pub(crate) fn plainly(text: &'static str) -> impl FnOnce(DockerError) -> DockerE
 
 pub(crate) const NOT_STOPPED: &str =
     "AoE could not stop the old sandbox container, so it kept it and did not start a new one. \
-     Try again. If it fails again, check that the container runtime is running";
+     Run `aoe logs` for the cause";
 
 const NOT_SET_ASIDE: &str =
     "AoE could not set the old sandbox container aside, so it kept it and did not start a new \
-     one. Try again. If it fails again, check that the container runtime is running";
+     one. Run `aoe logs` for the cause";
 
 const NOT_NAMED_BACK: &str =
     "AoE could not give the session's old sandbox container its name back. The container and \
-     its files are kept. Try again. If it fails again, check that the container runtime is \
-     running";
+     its files are kept. Run `aoe logs` for the cause";
 
 const NOT_CREATED: &str =
     "The new sandbox container could not be started. AoE kept the old container and its files. \
-     Check the sandbox image and settings, then try again";
+     Run `aoe logs` for the cause";
 
 const STOPPED_AT_ONCE: &str =
     "The new sandbox container stopped right after it started. AoE kept the old container and \
-     its files. Check the sandbox image and settings, then try again";
+     its files. Run `aoe logs` for what to do";
 
 const NOT_CHECKED: &str =
     "AoE could not check that the new sandbox container runs. AoE kept the old container and its \
-     files. Try again. If it fails again, check that the container runtime is running";
+     files. Run `aoe logs` for the cause";
 
 fn two_containers(container: &str, asides: &[String]) -> DockerError {
     DockerError::ContainerKept(format!(
@@ -330,6 +329,8 @@ impl DockerContainer {
                             "could not remove the new container, which stopped right away");
                     }
                 }
+                tracing::warn!(target: "containers.runtime", name = %self.name, image = %self.image,
+                    "the new container stopped right after it started; run its image by hand to see why");
                 DockerError::ContainerKept(STOPPED_AT_ONCE.into())
             }
             Err(error) => plainly(NOT_CREATED)(error),

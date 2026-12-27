@@ -1899,7 +1899,8 @@ mod tests {
             let stays = format!("The session stays on its current {what}.");
             assert!(message.starts_with(&stays), "{case}: {message}");
             assert!(message.contains(says), "{case}: {message}");
-            assert!(message.contains("switch again"), "{case}: {message}");
+            let way_out = message.contains("switch again") || message.contains("log");
+            assert!(way_out, "{case}: {message}");
             assert!(!message.contains("private-dir"), "{case}: {message}");
             assert!(!message.contains("ry again"), "{case}: {message}");
             let early = kind == "early";

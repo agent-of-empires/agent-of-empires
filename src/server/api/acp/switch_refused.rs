@@ -76,6 +76,27 @@ impl SwitchRefused {
         ))
     }
 
+    /// The answer to an error that proves neither a cause nor a way out: only the step that
+    /// failed, and the log, which gets both.
+    pub(super) fn failed(
+        id: &str,
+        left: Left<'_>,
+        status: StatusCode,
+        code: &str,
+        step: &str,
+        error: impl std::fmt::Display,
+    ) -> Self {
+        let (_, again) = left.why();
+        tracing::warn!(target: "acp.switch", session = %id, %error, "could not {step}; fix the cause, then {again}");
+        let joint = match left {
+            Left::On(_) => "because",
+            Left::MovedTo(..) => "but",
+        };
+        let why =
+            format!("{joint} AoE could not {step}. The Daemon log has the cause and what to do.");
+        Self::new(left, status, code, why)
+    }
+
     pub(super) fn gone() -> Self {
         Self(crate::server::api::api_error(
             StatusCode::NOT_FOUND,
@@ -124,39 +145,28 @@ impl SwitchRefused {
     }
 
     /// The refusal of a session that is not sandboxed while the global config requires it.
-    pub(super) fn sandbox_policy(left: Left<'_>, error: &anyhow::Error) -> Self {
-        Self::typed(left, error).unwrap_or_else(|| {
-            tracing::error!(target: "http.api", %error, "cannot read sandbox.required");
-            Self::new(
+    pub(super) fn sandbox_policy(id: &str, left: Left<'_>, error: &anyhow::Error) -> Self {
+        Self::typed(id, left, error).unwrap_or_else(|| {
+            Self::failed(
+                id,
                 left,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "load_failed",
-                "because AoE could not read the global config, which may require a sandbox. Fix \
-                 the config file, then switch again.",
+                "read the global config, which may require a sandbox",
+                format_args!("{error:#}"),
             )
         })
     }
 
-    pub(super) fn store_unavailable(left: Left<'_>) -> Self {
-        Self::store_failed(
+    fn store_unavailable(id: &str, left: Left<'_>, error: impl std::fmt::Display) -> Self {
+        Self::failed(
+            id,
             left,
             StatusCode::SERVICE_UNAVAILABLE,
             "native_store_unavailable",
+            "read or save its session data",
+            error,
         )
-    }
-
-    pub(super) fn store_failed(left: Left<'_>, status: StatusCode, code: &str) -> Self {
-        let why = match left {
-            Left::On(_) => {
-                "because AoE cannot read or save its session data right now. Switch again in a \
-                 moment. If it keeps failing, the Daemon log has the cause."
-            }
-            Left::MovedTo(..) => {
-                "but AoE cannot read or save its session data right now. Restart the session in \
-                 a moment. If it keeps failing, the Daemon log has the cause."
-            }
-        };
-        Self::new(left, status, code, why)
     }
 
     fn restarting(left: Left<'_>) -> Self {
@@ -180,7 +190,7 @@ impl SwitchRefused {
     }
 
     /// The answer to an error that has one of its own, wherever in a switch it comes up.
-    pub(super) fn typed(left: Left<'_>, error: &anyhow::Error) -> Option<Self> {
+    pub(super) fn typed(id: &str, left: Left<'_>, error: &anyhow::Error) -> Option<Self> {
         use crate::session::{
             BeforeStartHookError, SandboxLoginRequired, SandboxLoginUnsupported, StartBlocked,
         };
@@ -253,7 +263,7 @@ impl SwitchRefused {
         }
         error
             .is::<crate::session::NativeStoreUnavailable>()
-            .then(|| Self::store_unavailable(left))
+            .then(|| Self::store_unavailable(id, left, format_args!("{error:#}")))
     }
 
     fn busy(left: Left<'_>) -> Self {
@@ -267,25 +277,21 @@ impl SwitchRefused {
 
     /// The answer to a switch that AoE could not save or finish.
     pub(super) fn unfinished(id: &str, left: Left<'_>, error: &anyhow::Error) -> Self {
-        if let Some(refused) = Self::typed(left, error) {
-            return refused;
-        }
-        tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "could not finish a switch");
-        let next = match left {
-            Left::On(_) => "because AoE could not finish the switch. Switch again.",
-            Left::MovedTo(..) => "but AoE could not finish the switch. Restart the session.",
-        };
-        Self::new(
-            left,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "switch_unfinished",
-            format!("{next} The Daemon log has the cause."),
-        )
+        Self::typed(id, left, error).unwrap_or_else(|| {
+            Self::failed(
+                id,
+                left,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "switch_unfinished",
+                "finish the switch",
+                format_args!("{error:#}"),
+            )
+        })
     }
 
     /// The answer to a switch that failed before the new agent or provider ran and was undone.
     pub(super) fn undone(id: &str, what: &str, error: &anyhow::Error) -> Self {
-        if let Some(refused) = Self::typed(Left::On(what), error) {
+        if let Some(refused) = Self::typed(id, Left::On(what), error) {
             return refused;
         }
         tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "the sandbox container stopped a switch");
@@ -299,13 +305,8 @@ impl SwitchRefused {
     pub(super) fn not_woken(id: &str, what: &str, refused: &ResumeRefused) -> Self {
         let left = Left::On(what);
         let error = match refused {
-            ResumeRefused::StillStopping => {
-                return Self::new(
-                    left,
-                    StatusCode::CONFLICT,
-                    "teardown_pending",
-                    "because its agent is still stopping. Switch again in a moment.",
-                )
+            ResumeRefused::StillStopping(error) => {
+                return Self::not_stopped(id, left, "teardown_pending", error)
             }
             ResumeRefused::Failed(error) => error,
         };
@@ -317,15 +318,37 @@ impl SwitchRefused {
         if error.is::<crate::process::worker_registry::StopSuperseded>() {
             return Self::changed(what);
         }
-        if let Some(refused) = Self::typed(left, error) {
+        if let Some(refused) = Self::typed(id, left, error) {
             return refused;
         }
-        tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "could not wake a session for a switch");
         let code = match error.is::<crate::session::SessionCommitApplied>() {
             true => "outcome_unconfirmed",
             false => "switch_unfinished",
         };
-        Self::store_failed(left, StatusCode::SERVICE_UNAVAILABLE, code)
+        Self::failed(
+            id,
+            left,
+            StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            "wake it for the switch",
+            format_args!("{error:#}"),
+        )
+    }
+
+    /// The answer to a switch whose old agent did not stop.
+    pub(super) fn not_stopped(
+        id: &str,
+        left: Left<'_>,
+        code: &str,
+        error: &SupervisorError,
+    ) -> Self {
+        if !matches!(error, SupervisorError::TeardownPending(_)) {
+            let step = "stop its agent for the switch";
+            return Self::failed(id, left, StatusCode::CONFLICT, code, step, error);
+        }
+        tracing::warn!(target: "acp.switch", session = %id, %error, "the agent did not stop in time for a switch");
+        let why = "because its agent is still stopping. Switch again once it has stopped.";
+        Self::new(left, StatusCode::CONFLICT, code, why)
     }
 
     /// The answer to a switch whose new agent, or whose agent on the new provider, did not
@@ -335,10 +358,10 @@ impl SwitchRefused {
         let why = match (error, left) {
             (Blocked(blocked), _) => return Self::blocked(left, *blocked),
             (SandboxRequired(required), _) => {
-                return Self::sandbox_policy(left, &(*required).into())
+                return Self::sandbox_policy(id, left, &(*required).into())
             }
             (SessionGone(_) | UnknownSession(_), _) => return Self::gone(),
-            (NativeStoreUnavailable, _) => return Self::store_unavailable(left),
+            (NativeStoreUnavailable, _) => return Self::store_unavailable(id, left, error),
             (RestartInProgress(_), Left::On(_)) => return Self::restarting(left),
             (Acp(AcpError::RateLimited(_)), Left::On(_)) => {
                 "because the new one has reached its usage limit. Switch again once the limit \
@@ -355,52 +378,39 @@ impl SwitchRefused {
                 "but its agent did not start, because too many agents are running. Stop another \
                  session, then restart this one."
             }
-            (
-                Acp(_)
-                | InvalidAgentCommand(_)
-                | UnknownAgent(_)
-                | AgentRetired(_)
-                | AgentNotAllowed(_),
-                Left::On(_),
-            ) => {
-                "because the new one could not start. Check that the new agent is installed and \
-                 signed in, then switch again."
+            (Acp(AcpError::AuthRequired(_)), Left::On(_)) => {
+                "because the new one is not signed in. Sign in to it, then switch again."
             }
-            (
-                Acp(_)
-                | InvalidAgentCommand(_)
-                | UnknownAgent(_)
-                | AgentRetired(_)
-                | AgentNotAllowed(_),
-                Left::MovedTo(..),
-            ) => {
-                "but its agent could not start. Check that the provider's credentials are set \
-                 where the Daemon runs, then restart the session, or switch to another provider."
+            (Acp(AcpError::AuthRequired(_)), Left::MovedTo(..)) => {
+                "but its agent has no login there. Set the provider's credentials where the \
+                 Daemon runs, then restart the session, or switch to another provider."
             }
-            (_, Left::On(_)) => "because the switch was interrupted. Switch again in a moment.",
-            (_, Left::MovedTo(..)) => {
-                "but its agent was not started. Restart the session, or switch to another \
-                 provider."
-            }
+            (_, Left::On(_)) => "because the new one could not start.",
+            (_, Left::MovedTo(..)) => "but its agent could not start.",
         };
         let code = match error {
             Acp(AcpError::RateLimited(_)) => crate::server::api::sessions::AGENT_RATE_LIMITED,
             _ => ApiErrorCode::StartFailed.as_str(),
         };
         let status = supervisor_error_response("switch", error).status();
-        // The other causes name internals and the session's id.
         let detail = match error {
-            Acp(cause) => cause.to_string(),
+            Acp(cause) => Some(cause.to_string()),
             CapacityFull { .. }
             | InvalidAgentCommand(_)
             | UnknownAgent(_)
             | AgentRetired(_)
-            | AgentNotAllowed(_) => error.to_string(),
-            _ => {
-                tracing::warn!(target: "acp.switch", session = %id, %error, "a switch was interrupted");
-                return Self::new(left, status, code, why);
-            }
+            | AgentNotAllowed(_) => Some(error.to_string()),
+            _ => None,
         };
+        // A cause that names the id is about AoE's own files, such as an unreadable worker record.
+        let Some(detail) = detail.filter(|detail| !detail.contains(id)) else {
+            let step = match left {
+                Left::On(_) => "start the new one",
+                Left::MovedTo(..) => "start its agent",
+            };
+            return Self::failed(id, left, status, code, step, error);
+        };
+        tracing::warn!(target: "acp.switch", session = %id, %error, "the agent of a switch did not start");
         Self::new(left, status, code, format!("{why} Details: {detail}"))
     }
 }
@@ -459,12 +469,15 @@ mod tests {
                     limit: 1,
                 },
                 Acp(AcpError::Spawn("no such binary".into())),
+                Acp(AcpError::AuthRequired("log in first".into())),
+                Acp(AcpError::Spawn(format!("unreadable, run recover {ID}"))),
             ] {
                 messages.push(message(SwitchRefused::start_failed(ID, left, &error)).await);
             }
             if let Left::On(what) = left {
                 for refused in [
-                    ResumeRefused::StillStopping,
+                    ResumeRefused::StillStopping(TeardownPending(ID.into())),
+                    ResumeRefused::StillStopping(Acp(AcpError::Spawn(ID.into()))),
                     ResumeRefused::Failed(LifecycleTargetError::Busy.into()),
                     ResumeRefused::Failed(anyhow::anyhow!("raw cause of {ID}")),
                 ] {
@@ -474,6 +487,10 @@ mod tests {
             for message in messages {
                 assert!(message.starts_with(lead), "{message}");
                 assert!(!message.contains(ID), "{message}");
+                // A failure left to the log names no way out of its own.
+                let logged = message.contains("AoE could not");
+                assert_eq!(logged, message.contains("The Daemon log has"), "{message}");
+                assert!(!(logged && message.contains("again")), "{message}");
             }
         }
     }

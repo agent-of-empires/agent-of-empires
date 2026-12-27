@@ -2099,14 +2099,14 @@ pub(in crate::server::api) async fn try_resume_structured_stop(
 }
 
 pub(in crate::server::api) enum ResumeRefused {
-    StillStopping,
+    StillStopping(crate::acp::supervisor::SupervisorError),
     Failed(anyhow::Error),
 }
 
 impl ResumeRefused {
     fn into_response(self, state: &AppState) -> axum::response::Response {
         match self {
-            Self::StillStopping => api_error(
+            Self::StillStopping(_) => api_error(
                 StatusCode::CONFLICT,
                 "teardown_pending",
                 "The original structured worker is still stopping",
@@ -2183,7 +2183,7 @@ async fn begin_structured_resume(
         false,
     ).await.map_err(|error| {
         tracing::warn!(target: "http.api.sessions", session = %expected.id, %error, "resume requires original retirement");
-        ResumeRefused::StillStopping
+        ResumeRefused::StillStopping(error)
     })?;
     #[cfg(test)]
     launch_hook_gate::pause(&expected.id, launch_hook_gate::Stage::AfterResumeRetirement).await;
