@@ -1862,13 +1862,20 @@ pub async fn get_agent_plugin_notices(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<crate::plugin::agent_integration::AgentPluginOffer>>, StatusCode> {
     use crate::plugin::agent_integration::{fallback_plugin_offers, profile_launches_own_command};
-    let used: std::collections::BTreeSet<(String, String)> = state
+    // The last field: a terminal session with a stored command, which an alias may own.
+    let used: std::collections::BTreeSet<(String, String, bool)> = state
         .instances
         .read()
         .await
         .iter()
         .filter(|instance| instance.trashed_at.is_none())
-        .map(|instance| (instance.effective_profile(), instance.tool.clone()))
+        .map(|instance| {
+            (
+                instance.effective_profile(),
+                instance.tool.clone(),
+                !instance.is_structured() && instance.has_command_override(),
+            )
+        })
         .collect();
     let offers = tokio::task::spawn_blocking(move || {
         let featured = crate::plugin::featured::FeaturedIndex::load()?;
@@ -1881,8 +1888,10 @@ pub async fn get_agent_plugin_notices(
             &crate::plugin::registry(),
             &featured,
             used.iter()
-                .filter(|(profile, tool)| !profile_launches_own_command(profile, tool))
-                .map(|(_, tool)| tool.as_str()),
+                .filter(|(profile, tool, stored)| {
+                    !(*stored && profile_launches_own_command(profile, tool))
+                })
+                .map(|(_, tool, _)| tool.as_str()),
         );
         offers.retain(|offer| !dismissed.contains(&offer.plugin_id));
         Ok::<_, anyhow::Error>(offers)
@@ -4910,8 +4919,13 @@ mod tests {
             .unwrap();
         };
         save_custom("my-wrapper");
-        assert!(ids().await.is_empty(), "a custom agent has the name");
-        save_custom("");
+        assert_eq!(ids().await, ["acme.zz"], "saved before the custom agent");
+        state.instances.write().await[0].command = "my-wrapper".into();
+        assert!(ids().await.is_empty(), "launches the custom agent");
+        let mut saved = crate::session::Instance::new("old", "/tmp/old");
+        saved.tool = "claude".into();
+        state.instances.write().await.push(saved);
+        assert_eq!(ids().await, ["acme.zz"]);
 
         for (plugin_id, status) in [
             ("acme.other", StatusCode::BAD_REQUEST),
