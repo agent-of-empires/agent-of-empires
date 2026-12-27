@@ -174,6 +174,8 @@ fn error_body_policy_exposes_hook_failures_only_to_local_owner() {
     let anonymous = DaemonClient::new("http://localhost", None).expect("anonymous client");
 
     assert!(unix.should_read_error_body(Some(ApiErrorCode::CreateHookFailed)));
+    // It says what the removal deletes, which the user has to read before agreeing.
+    assert!(unix.should_read_error_body(Some(ApiErrorCode::ContainerRemovalRequired)));
     assert!(!unix.should_read_error_body(None));
     assert!(!bearer.should_read_error_body(Some(ApiErrorCode::CreateHookFailed)));
     assert!(anonymous.should_read_error_body(None));

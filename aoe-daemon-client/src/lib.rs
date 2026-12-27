@@ -248,7 +248,9 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::SessionNotRunning) => rejection_message(body)
             .unwrap_or_else(|| "The program in this pane is not running".into()),
         Some(ApiErrorCode::ContainerRemovalRequired) => rejection_message(body).unwrap_or_else(|| {
-            "The session's folder can only move once its sandbox container is removed".into()
+            "The session's folder can only move once AoE stops and removes its sandbox container. \
+             That deletes the files the session wrote outside its mounted folders."
+                .into()
         }),
         Some(ApiErrorCode::AttachProjectRefused) => rejection_message(body)
             .unwrap_or_else(|| "Project attachment refused; inspect the Daemon log".into()),
@@ -1461,6 +1463,7 @@ impl DaemonClient {
                             | ApiErrorCode::WorktreeRestoreFailed
                             | ApiErrorCode::AgentExtensionRefused
                             | ApiErrorCode::PluginTerminalFailed
+                            | ApiErrorCode::ContainerRemovalRequired
                     )
                 ))
     }
