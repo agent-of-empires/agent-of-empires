@@ -1090,6 +1090,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         })
     }
 
+    /// Whether a switch of this session is under way, which decides what runs next.
+    pub fn is_switching(&self, session_id: &str) -> bool {
+        lock_recover(&self.spawn_requests)
+            .switches
+            .contains_key(session_id)
+    }
+
     /// Fence replacement admission and cancel every spawn that has not yet
     /// acquired a Lease. The lifecycle stop still owns any already-admitted
     /// launch and its physical teardown.

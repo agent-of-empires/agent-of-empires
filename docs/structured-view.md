@@ -92,7 +92,7 @@ Two further effects are worth knowing before you switch:
 
 A switch to another agent treats the container the same way. When its new container cannot be started, in Structured or Terminal view, the session stays on its current agent and keeps the old container, and the error says what to fix before you switch again.
 
-If the container is fine but the agent itself cannot start, for example because it is not installed or not signed in, the two switches end differently. After an agent switch the session stays on its current agent, and AoE starts that agent again if it was running. After a provider switch the session is on the new provider with no agent running: fix what the error names and restart the session, or switch to another provider.
+If the container is fine but the agent itself cannot start, for example because it is not installed or not signed in, the two switches end differently. After an agent switch the session stays on its current agent, and AoE starts that agent again if it was running. After a provider switch the session is on the new provider with no agent running: fix what the error names and restart the session, or switch to another provider. A session that was stopped stays stopped either way.
 
 The switch is refused while a turn or a background agent is running, since it restarts the worker. Once idle, the worker restarts and resumes the same conversation.
 

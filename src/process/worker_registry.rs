@@ -266,6 +266,16 @@ pub fn admit_resume(
     })
 }
 
+/// Puts back a stop that [`admit_resume`] consumed, unless there is a newer one.
+pub fn restore_stop(session_id: &str, consumed: &StopIntent) -> Result<()> {
+    with_registry_lock(session_id, || {
+        if stop_intent(session_id)?.is_some() {
+            return Ok(());
+        }
+        crate::session::atomic_write(&stop_path(session_id)?, &serde_json::to_vec(consumed)?)
+    })
+}
+
 pub fn retire_selected(selected: &WorkerRecord) -> Result<()> {
     with_registry_lock(&selected.session_id, || {
         if let Some(current) = load_strict_unlocked(&selected.session_id)? {

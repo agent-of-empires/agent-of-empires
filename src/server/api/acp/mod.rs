@@ -232,7 +232,7 @@ async fn persist_failure_response(
     what: &str,
     err: &anyhow::Error,
 ) -> Response {
-    let outcome = if stop_unsaved_worker(state, id, what, err).await {
+    let outcome = if stop_unsaved_worker(state, id, what, err, true).await {
         "the worker was stopped and the stored value is unchanged; retry"
     } else {
         "the worker may still be running the unsaved change"
@@ -244,8 +244,15 @@ async fn persist_failure_response(
     )
 }
 
-/// Whether the worker of [`persist_failure_response`] is stopped.
-async fn stop_unsaved_worker(state: &AppState, id: &str, what: &str, err: &anyhow::Error) -> bool {
+/// Stops a worker whose change could not be saved, and asks for its stored agent with
+/// `respawn`. Whether the worker is stopped.
+async fn stop_unsaved_worker(
+    state: &AppState,
+    id: &str,
+    what: &str,
+    err: &anyhow::Error,
+    respawn: bool,
+) -> bool {
     tracing::error!(
         target: "http.api.acp",
         session = %id,
@@ -261,11 +268,12 @@ async fn stop_unsaved_worker(state: &AppState, id: &str, what: &str, err: &anyho
     let stopped = shutdown_ok && worker_state == crate::daemon::AcpWorkerState::Absent;
     // The reconciler skips a session it already attempted unless asked, and a
     // teardown still in flight settles after this returns.
-    if stopped
-        || matches!(
-            worker_state,
-            crate::daemon::AcpWorkerState::Resuming | crate::daemon::AcpWorkerState::Stopping
-        )
+    if respawn
+        && (stopped
+            || matches!(
+                worker_state,
+                crate::daemon::AcpWorkerState::Resuming | crate::daemon::AcpWorkerState::Stopping
+            ))
     {
         state.acp_supervisor.request_respawn(id);
     }

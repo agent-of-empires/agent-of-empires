@@ -471,6 +471,12 @@ pub async fn reconcile_acp_workers(
             }
             AcpWorkerState::Absent => {}
         }
+        if supervisor.is_switching(&id) {
+            if restart_requested.contains(&id) {
+                supervisor.note_explicit_retry(&id);
+            }
+            continue;
+        }
         if parked.contains(&id) {
             attempted.insert(id);
             continue;
@@ -1701,6 +1707,22 @@ mod tests {
         assert_eq!(state.acp_event_store.replay_from(id, 0).len(), 1);
         assert_eq!(tick.respawn_history[id].len(), 2, "counted, not wiped");
         assert!(state.acp_supervisor.take_startup_failures().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_session_whose_switch_is_under_way_is_started_only_after_it() {
+        let id = "s-switching";
+        let (_home, state, _project) = test_state(id);
+        let mut tick = Tick::default();
+        let switching = state.acp_supervisor.begin_switch_request(id).unwrap();
+        state.acp_supervisor.request_respawn(id);
+        tick.run(&state).await;
+        assert_eq!(startup_errors(&state, id), 0);
+
+        drop(switching);
+        tick.run(&state).await;
+        assert_eq!(startup_errors(&state, id), 1);
     }
 
     /// CapacityFull re-arms instead of pinning (a restart would hide a stuck
