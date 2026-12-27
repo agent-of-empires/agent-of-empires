@@ -1430,6 +1430,48 @@ async fn retire_restart_worker(
 }
 
 fn restart_retirement_error(context: &str, error: &anyhow::Error) -> Response {
+    use crate::acp::establishment::EstablishmentRefusal;
+    use crate::session::LifecycleReservationError;
+
+    tracing::warn!(target: "http.api.acp", context, error = ?error, "restart did not complete");
+    let response = if matches!(
+        error.downcast_ref::<LifecycleReservationError>(),
+        Some(LifecycleReservationError::Superseded)
+    ) || matches!(
+        error.downcast_ref::<SupervisorError>(),
+        Some(SupervisorError::Superseded(_))
+    ) {
+        Some((
+            StatusCode::CONFLICT,
+            "The session changed before the agent restart finished. Check the session before trying again.",
+        ))
+    } else if matches!(
+        error.downcast_ref::<EstablishmentRefusal>(),
+        Some(EstablishmentRefusal::Superseded)
+    ) {
+        Some((
+            StatusCode::CONFLICT,
+            "The conversation changed. Review it before trying again.",
+        ))
+    } else if error.is::<crate::session::SessionCommitApplied>() {
+        Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The restart may have changed the session. Check the session before trying again.",
+        ))
+    } else {
+        None
+    };
+    if let Some((status, message)) = response {
+        return (
+            status,
+            Json(serde_json::json!({ "error": "restart_recovery_refused", "message": message })),
+        )
+            .into_response();
+    }
+    native_retirement_error(context, error)
+}
+
+fn native_retirement_error(context: &str, error: &anyhow::Error) -> Response {
     if let Some(error) = error.downcast_ref::<SupervisorError>() {
         return supervisor_error_response(context, error);
     }
@@ -2144,7 +2186,7 @@ async fn switch_acp_agent_inner(
     .await
     {
         Ok(attempt) => attempt,
-        Err(error) => return restart_retirement_error("agent switch destination", &error),
+        Err(error) => return native_retirement_error("agent switch destination", &error),
     };
     let producer = reservation.lease().producer_id();
     let mut admission = crate::acp::supervisor::LaunchAdmission {

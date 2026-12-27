@@ -1095,7 +1095,7 @@ mod tests {
                         panic!("{label}: the workerless park survives cold replay");
                     };
                     assert_eq!(park.info.as_ref().unwrap().status, LIMIT);
-                    assert_eq!(store.rate_limit_interrupted_agent_turn(&id).unwrap(), Known(autonomous));
+                    assert_eq!(store.rate_limit_interrupted_agent_turn(&id).unwrap(), Known(true));
                     assert_eq!(store.rate_limited_turn_prompt(&id).unwrap(), Known(None));
                     assert_eq!(store.has_open_agent_turn(&id).unwrap(), Known(false));
                     if autonomous {
@@ -1107,19 +1107,6 @@ mod tests {
                     let parked_control = state.session_service.fold_control_state(&id).await.unwrap();
                     assert_eq!(parked_control.rate_limit.as_ref().unwrap().status, LIMIT);
                     assert!(!parked_control.native_autonomous_active);
-                    let before_refusal = store.highest_seq(&id).unwrap();
-                    let submission = state.session_service.prompt_submission(&id).await;
-                    let prepared = super::super::rate_limit::resolve_continuation(state, &id)
-                        .await.unwrap();
-                    assert!(matches!(
-                        super::super::rate_limit::install_prepared_continuation(
-                            state, &id, &submission, prepared,
-                            super::super::rate_limit::ContinuationOutcome::Installed,
-                        ).await,
-                        Err(crate::acp::supervisor::SupervisorError::ControlStateUnavailable),
-                    ), "the stored text cannot authorize input without a replacement");
-                    drop(submission);
-                    assert_eq!(store.highest_seq(&id).unwrap(), before_refusal);
                     let cwd = state.instances.read().await.iter().find(|row| row.id == id)
                         .unwrap().project_path.clone();
                     let sid = live.sid.clone();
@@ -1182,6 +1169,41 @@ mod tests {
                     // Drive the same exact-producer checkpoint and ACK as maintenance.
                     crate::server::acp_events::commit_background_bindings(state).await;
                     assert!(sup.capture_retirement(&id).unwrap().is_unowned());
+                    // Closing an extra terminal reserves and releases a Stop generation
+                    // without stopping the ACP session or changing its parked conversation.
+                    let worker_state = state.clone();
+                    let worker_id = id.clone();
+                    let (context, generation) = tokio::task::spawn_blocking(move || {
+                        use crate::session::{LifecycleOperation, SessionStore};
+                        let mut row = tokio::runtime::Handle::current()
+                            .block_on(worker_state.instances.read())
+                            .iter().find(|row| row.id == worker_id).unwrap().clone();
+                        let native = crate::server::session_store::NativeSessionStore::open(
+                            worker_state, &row.source_profile, Some(worker_id),
+                        ).unwrap();
+                        let _ownership = row.acquire_auxiliary_locks_in(&native).unwrap();
+                        let previous = row.lifecycle_generation;
+                        let generation = row.acquire_lifecycle_reservation(
+                            &native, LifecycleOperation::Stop, None,
+                        ).unwrap();
+                        row.release_lifecycle_reservation(&native, LifecycleOperation::Stop).unwrap();
+                        native.adopt_runtime_fields(&row).unwrap();
+                        assert!(generation > previous);
+                        let context = crate::acp::state::NativeEventContext::capture(
+                            &row, native.storage(),
+                        ).unwrap();
+                        (context, generation)
+                    }).await.unwrap();
+                    assert!(matches!(
+                        store.restart_rate_limit_interruption(&id, park.seq, context, generation).unwrap(),
+                        Known((None, true)),
+                    ));
+                    let manual = label == "legacy-reattach";
+                    let resume = if manual {
+                        super::super::rate_limit::QuotaResume::Manual
+                    } else {
+                        super::super::rate_limit::QuotaResume::Automatic { park_seq: park.seq }
+                    };
                     let submission = state.session_service.prompt_submission(&id).await;
                     tokio::time::timeout(
                         Duration::from_secs(15),
@@ -1189,12 +1211,12 @@ mod tests {
                             state,
                             &id,
                             submission,
-                            super::super::rate_limit::QuotaResume::Automatic { park_seq: park.seq },
+                            resume,
                         ),
                     )
                     .await
-                    .expect("automatic release settles")
-                    .expect("automatic release verifies the replacement Native owner");
+                    .expect("quota release settles")
+                    .expect("quota release resumes the parked conversation");
                     super::super::test_fixtures::enable_auto_resume(false);
 
                     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1215,7 +1237,8 @@ mod tests {
                     assert_eq!(replacement_peer.requests(), ["initialize", "session/load", "session/prompt"]);
                     let resumed = store.replay_from(&id, tail[terminal].seq).unwrap();
                     assert!(resumed.iter().any(|row| matches!(
-                        row.event.as_ref(), Event::RateLimitAutoResumed { manual: false, .. }
+                        row.event.as_ref(), Event::RateLimitAutoResumed { manual: recorded, .. }
+                            if *recorded == manual
                     )));
                     let delivered: Vec<_> = resumed.iter().filter_map(|row| match row.event.as_ref() {
                         Event::UserPromptSent { text, synthesized, .. } => Some((text.as_str(), *synthesized)),

@@ -3,15 +3,30 @@ import type { EstablishmentRecovery } from "../lib/acpTypes";
 
 export type RespawnState = "idle" | "retrying" | "ok" | "failed";
 
-/** A refusal's JSON `{ "error", "message" }` body by its message; any other body as sent. */
-function failureText(body: string): string {
+/** Read a structured refusal's message and code, or retain its plain text. */
+function failureDetail(body: string): { message: string; code?: string } {
   try {
-    const message: unknown = JSON.parse(body)?.message;
-    if (typeof message === "string" && message) return message;
+    const parsed = JSON.parse(body);
+    if (typeof parsed?.message === "string" && parsed.message) {
+      return { message: parsed.message, code: typeof parsed.error === "string" ? parsed.error : undefined };
+    }
   } catch {
     // Plain text.
   }
-  return body;
+  return { message: body };
+}
+
+const unconfirmedRestart = "Could not confirm the agent restarted. Check the session before trying again.";
+
+function recoveryFailure(message: string, code?: string): string {
+  if (code === "restart_recovery_refused") return message;
+  if (message.startsWith("worker_not_stopped")) {
+    return "The previous agent has not finished stopping. Try again shortly.";
+  }
+  if (message.startsWith("restart_in_progress")) {
+    return "An agent restart is already in progress. Wait for it to finish.";
+  }
+  return unconfirmedRestart;
 }
 
 interface RespawnSnapshot {
@@ -30,8 +45,8 @@ export function useRespawnSession(
     restart = false,
     onFailed,
   }: {
-    /** Restart instead: stop the Worker or its start in progress, then start a replacement. */
-    restart?: boolean;
+    /** Restart the worker. Recovery requires its own success and displays plain-language failures. */
+    restart?: boolean | "recovery";
     /** Called with the failure's HTTP status, or null when the request never got one, and its full detail. */
     onFailed?: (status: number | null, error: string, detail: string) => void;
   } = {},
@@ -72,20 +87,24 @@ export function useRespawnSession(
         settle("ok", null);
         return true;
       }
-      const body = failureText(await res.text().catch(() => ""));
-      // Another Device's restart is already doing this one's job.
-      if (!recovery && restart && res.status === 409 && body.startsWith("restart_in_progress")) {
+      const { message: body, code } = failureDetail(await res.text().catch(() => ""));
+      // Ordinary restarts may join another device's restart; recovery cannot confirm its choice that way.
+      if (!recovery && restart === true && res.status === 409 && body.startsWith("restart_in_progress")) {
         settle("ok", null);
         return true;
       }
-      const error = `Server returned ${res.status}. ${body.slice(0, 200)}`.trim();
+      const error =
+        restart === "recovery"
+          ? recoveryFailure(body, code)
+          : `Server returned ${res.status}. ${body.slice(0, 200)}`.trim();
       settle("failed", error, body);
       onFailed?.(res.status, error, body || error);
       return false;
     } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
-      settle("failed", error);
-      onFailed?.(null, error, error);
+      const detail = e instanceof Error ? e.message : String(e);
+      const error = restart === "recovery" ? unconfirmedRestart : detail;
+      settle("failed", error, detail);
+      onFailed?.(null, error, detail);
       return false;
     }
   };

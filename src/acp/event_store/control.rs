@@ -256,6 +256,7 @@ pub(super) struct ParkAnchor {
     pub seq: u64,
     pub quota: Option<QuotaAnchor>,
     pub recorded_at_ms: i64,
+    pub repaired_idle: bool,
     pub cap_reached: bool,
     pub last_resume_attempt_ms: Option<i64>,
 }
@@ -355,6 +356,7 @@ impl ControlProjection {
             seq: row.seq,
             quota: None,
             recorded_at_ms: row.created_at_ms,
+            repaired_idle: false,
             cap_reached: false,
             last_resume_attempt_ms: None,
         };
@@ -487,23 +489,18 @@ impl ControlProjection {
                     created_at_ms: row.created_at_ms,
                 };
                 self.last_quota = Some(quota);
+                let repaired_idle = metadata.legacy_idle_quota == Some(LegacyIdleQuota::HostPark);
                 self.park = Known(Some(ParkAnchor {
                     seq: row.seq,
                     quota: Some(quota),
                     recorded_at_ms: row.created_at_ms,
+                    repaired_idle,
                     cap_reached: false,
                     last_resume_attempt_ms: None,
                 }));
-                if metadata.legacy_idle_quota == Some(LegacyIdleQuota::HostPark) {
-                    // A host repair can reopen the conversation after reset, but
-                    // cannot replay a prompt or synthesize an agent continuation.
-                    self.operation_prompt = Known(None);
-                    self.agent_work = false;
-                    self.interrupted_prompt = Known(None);
-                    self.interrupted_agent = Known(false);
-                    return Ok(());
-                }
-                if metadata.autonomous_rate_limit.is_some()
+                // A host repair records an agent continuation, never a user prompt replay.
+                if repaired_idle
+                    || metadata.autonomous_rate_limit.is_some()
                     || metadata.observes_native_idle_boundary()
                 {
                     self.interrupted_prompt = Known(None);
@@ -552,6 +549,7 @@ impl ControlProjection {
                             seq: row.seq,
                             quota: None,
                             recorded_at_ms: row.created_at_ms,
+                            repaired_idle: false,
                             cap_reached: false,
                             last_resume_attempt_ms: None,
                         },
@@ -561,7 +559,7 @@ impl ControlProjection {
                         park.cap_reached = true;
                     }
                     self.park = Known(Some(park));
-                    if metadata.observes_native_idle_boundary() {
+                    if park.repaired_idle || metadata.observes_native_idle_boundary() {
                         self.interrupted_prompt = Known(None);
                         self.interrupted_agent = Known(true);
                     } else {

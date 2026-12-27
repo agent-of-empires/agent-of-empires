@@ -67,6 +67,93 @@ async fn spawn_tailer_is_a_noop_when_the_agent_id_is_already_active() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn tailer_completes_after_initial_and_recurring_registry_contention() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            use std::time::Duration;
+            use tokio::sync::oneshot;
+
+            let f = AgentFixture::new(scope).await;
+            let witness = f.authority.witness().unwrap();
+            let storage = crate::session::Storage::open_reference(&witness.profile).unwrap();
+            std::fs::write(
+                &f.path,
+                concat!(
+                    r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"finished despite contention"}]}}"#,
+                    "\n",
+                ),
+            )
+            .unwrap();
+            let active = Arc::<ActiveAgents>::default();
+            let mut gates = Vec::new();
+            for hook in [&active.test_initial_read, &active.test_recurring_read] {
+                let (ready, ready_wait) = oneshot::channel();
+                let (release, release_wait) = oneshot::channel();
+                *hook.lock().unwrap() = Some((ready, release_wait));
+                gates.push((ready_wait, release));
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<SdkEvent>(8);
+            let events: EventSender = tx.into();
+            let start_active = Arc::clone(&active);
+            let authority = Arc::clone(&f.authority);
+            let path = f.path.to_str().unwrap().to_owned();
+            let task = tokio::spawn(async move {
+                fixture::wait_for_tracking(async || {
+                    spawn_tailer(
+                        ("dup".into(), path.clone()),
+                        TranscriptSource::Host,
+                        events.clone(),
+                        Arc::clone(&start_active),
+                        TailerStart::Resumed,
+                        Arc::clone(&authority),
+                        None,
+                    )
+                    .await;
+                    let owner = start_active.owner_for_test("dup");
+                    assert!(
+                        owner.is_some() || start_active.test_initial_read.lock().unwrap().is_some(),
+                        "do not relaunch a tailer that already attempted its first read"
+                    );
+                    owner
+                })
+                .await;
+            });
+            tokio::time::timeout(Duration::from_secs(10), async {
+                for (ready, release) in gates {
+                    ready.await.expect("tailer reached guarded read");
+                    let exclusion = storage
+                        .acquire_instance_lifecycle_lock(&witness.session_id)
+                        .unwrap();
+                    let (busy, observed_busy) = oneshot::channel();
+                    *active.test_read_busy.lock().unwrap() = Some(busy);
+                    release.send(()).unwrap();
+                    observed_busy.await.expect("read observed real RegistryBusy");
+                    drop(exclusion);
+                }
+                task.await.unwrap();
+            })
+            .await
+            .expect("tailer retries both reads");
+            let completion = fixture::next(&mut rx).await;
+            assert!(matches!(
+                completion.event.as_ref(),
+                Event::BackgroundAgentCompleted {
+                    agent_id,
+                    status: BackgroundAgentStatus::Completed,
+                    result: Some(result),
+                    ..
+                } if agent_id == "dup" && result == "finished despite contention"
+            ));
+            assert_eq!(completion.metadata.resource_ref, Some(witness.allocation));
+            assert!(fixture::closed(&mut rx).await.is_empty());
+            assert!(active.is_empty());
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn host_read_new_lines_reads_from_offset_and_buffers_partials() {
     with_managed(|scope| {
         Box::pin(async move {

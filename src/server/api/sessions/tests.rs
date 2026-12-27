@@ -3908,6 +3908,9 @@ async fn archived_session_cannot_be_started_or_ensured() -> anyhow::Result<()> {
 #[serial_test::serial]
 async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> anyhow::Result<()> {
     let _guard = crate::session::test_support::isolate_app_dir();
+    // The real runner goes through CLI bootstrap. Migrate before seeding the row
+    // so legacy provenance backfill cannot change the pending load's checkpoint.
+    crate::migrations::run_migrations()?;
     let project = tempfile::tempdir()?;
     let agent = crate::acp::supervisor::test_support::ScriptedAcpAgent::new();
     let mut row = Instance::new("lifecycle receipt", project.path().to_str().unwrap());
@@ -4011,6 +4014,12 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
             state.acp_supervisor.wait_until_ready(&id).await?;
         }
     }
+    let calls = agent.calls();
+    let mut loads = calls.iter().filter(|call| call["method"] == "session/load");
+    let load = loads.next().expect("Start must load the retained session");
+    assert_eq!(load["params"]["sessionId"], "retained-lifecycle-receipt");
+    assert!(loads.next().is_none(), "active Start must not load again");
+    assert!(calls.iter().all(|call| call["method"] != "session/new"));
     agent.settle(&state.acp_supervisor, &id).await;
     Ok(())
 }
@@ -16462,6 +16471,132 @@ async fn reaper_pass(state: &Arc<AppState>, id: &str) {
     })
     .await
     .expect("the failover task must finish");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn repaired_idle_quota_continues_once_after_an_account_switch() {
+    use crate::acp::Event;
+    use crate::server::managed::with_managed;
+
+    for automatic in [false, true] {
+        with_managed(move |scope| {
+            Box::pin(async move {
+                let (launcher, _, agent) = rate_limited_then_working_launcher(0);
+                let fixture = Box::pin(retired_account_fixture(
+                    scope,
+                    "a",
+                    Some(launcher),
+                    true,
+                    true,
+                    false,
+                ))
+                .await;
+                let (state, row, id) = (&fixture.state, &fixture.row, &fixture.row.id);
+                let sup = &state.acp_supervisor;
+                // Seed the durable host repair after the original worker has retired.
+                assert!(sup.publish_repaired_rate_limit_if_seq(
+                    id,
+                    crate::acp::state::RateLimitInfo::undated(),
+                    None,
+                    fixture.head,
+                ));
+                assert!(sup.publish_stopped_if_seq(id, "rate_limited", fixture.head + 1));
+                let head = fixture.head + 2;
+                let mut events = state.acp_events_tx.subscribe();
+
+                if automatic {
+                    Box::pin(lifecycle::failover_account_swap(
+                        state,
+                        id,
+                        "b",
+                        head,
+                        row.lifecycle_generation,
+                    ))
+                    .await
+                    .expect("automatic failover releases the park after the new worker is ready");
+                } else {
+                    let (status, response) =
+                        restart_with(state, id, account_swap_body(Some("b"))).await;
+                    assert!(status.is_success(), "{status}: {response}");
+                }
+                let managed = observe_account_launch(scope, &fixture, &agent).await;
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        let frame = events.recv().await.unwrap();
+                        if &frame.session_id == id
+                            && matches!(
+                                frame.event.as_ref(),
+                                Event::Stopped { reason, .. } if reason == "prompt_complete"
+                            )
+                        {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("replacement completes the synthesized continuation");
+
+                let current = crate::server::api::find_instance(state, id).await.unwrap();
+                assert_eq!(current.tool, "b");
+                assert!(current.lifecycle_generation > row.lifecycle_generation);
+                let sid = row.acp_session_id.as_deref().unwrap();
+                let requests = agent.calls();
+                let loads: Vec<_> = requests
+                    .iter()
+                    .filter(|request| request["method"] == "session/load")
+                    .collect();
+                assert_eq!(loads.len(), 1);
+                assert_eq!(loads[0]["params"]["sessionId"], sid);
+                let prompts: Vec<_> = requests
+                    .iter()
+                    .filter(|request| request["method"] == "session/prompt")
+                    .collect();
+                assert_eq!(prompts.len(), 1);
+                assert_eq!(prompts[0]["params"]["sessionId"], sid);
+                assert_eq!(
+                    prompts[0]["params"]["prompt"],
+                    serde_json::json!([
+                        {"type":"text", "text":"continue"}
+                    ])
+                );
+                let tail = state.acp_event_store.replay_from(id, head).unwrap();
+                let resumes: Vec<_> = tail
+                    .iter()
+                    .filter(|stored| {
+                        matches!(
+                            stored.event.as_ref(),
+                            Event::RateLimitAutoResumed { manual: true, .. }
+                        )
+                    })
+                    .collect();
+                assert_eq!(resumes.len(), 1);
+                let ready = tail
+                    .iter()
+                    .find(|stored| {
+                        matches!(
+                            stored.event.as_ref(),
+                            Event::AcpSessionAssigned { acp_session_id, connection_ready: true, .. }
+                                if acp_session_id == sid
+                        )
+                    })
+                    .expect("replacement assigns the carried conversation");
+                assert_eq!(resumes[0].seq > ready.seq, automatic);
+                let prompts: Vec<_> = tail
+                    .iter()
+                    .filter_map(|stored| match stored.event.as_ref() {
+                        Event::UserPromptSent {
+                            text, synthesized, ..
+                        } => Some((text.as_str(), *synthesized)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(prompts, [("continue", true)]);
+                settle_account_launch(&fixture, &agent, &managed).await;
+            })
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

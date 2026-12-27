@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acp::establishment::NativeResourceAuthority;
 use crate::acp::state::{BackgroundAgentStatus, Event};
+use crate::process::worker_registry::RegistryBusy;
 
 /// How often to poll the transcript for new bytes (no inotify).
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -146,6 +147,27 @@ impl TranscriptSource {
 #[derive(Debug, Default)]
 pub struct ActiveAgents {
     owners: Mutex<HashMap<String, Arc<AgentOwner>>>,
+    #[cfg(test)]
+    pub(crate) test_initial_read: Mutex<Option<TestReadGate>>,
+    #[cfg(test)]
+    pub(crate) test_recurring_read: Mutex<Option<TestReadGate>>,
+    #[cfg(test)]
+    pub(crate) test_read_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[cfg(test)]
+pub(crate) type TestReadGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(test)]
+async fn wait_for_test_read(gate: &Mutex<Option<TestReadGate>>) {
+    let gate = gate.lock().unwrap().take();
+    if let Some((ready, release)) = gate {
+        let _ = ready.send(());
+        let _ = release.await;
+    }
 }
 
 #[derive(Debug)]
@@ -254,6 +276,43 @@ pub struct ActiveGuard {
 }
 
 impl ActiveGuard {
+    fn read_busy(&self, error: &anyhow::Error) -> bool {
+        let busy = error.is::<RegistryBusy>();
+        #[cfg(test)]
+        if busy {
+            if let Some(observed) = self.active.test_read_busy.lock().unwrap().take() {
+                let _ = observed.send(());
+            }
+        }
+        busy
+    }
+
+    async fn first_exists(
+        &self,
+        source: &TranscriptSource,
+        path: &Arc<str>,
+        events_open: impl Fn() -> bool,
+    ) -> anyhow::Result<bool> {
+        tokio::select! {
+            biased;
+            _ = self.owner.cancellation.cancelled() => {
+                Err(crate::acp::establishment::EstablishmentRefusal::Superseded.into())
+            }
+            result = async {
+                #[cfg(test)]
+                wait_for_test_read(&self.active.test_initial_read).await;
+                loop {
+                    match source.exists(path, &self.owner).await {
+                        Err(error) if self.read_busy(&error) && events_open() => {
+                            tokio::time::sleep(POLL_INTERVAL).await;
+                        }
+                        result => return result,
+                    }
+                }
+            } => result,
+        }
+    }
+
     async fn send(&self, events: &EventSender, event: Event) -> bool {
         let Ok(permit) = events.reserve().await else {
             return false;
@@ -350,7 +409,9 @@ pub async fn spawn_tailer(
         }
     };
     let output_file: Arc<str> = output_file.into();
-    let first_read = source.exists(&output_file, &tracking.owner).await;
+    let first_read = tracking
+        .first_exists(&source, &output_file, || !event_tx.is_closed())
+        .await;
     if let Some(event) = start_event {
         let start_tx = tracking.owner.authority.start_sender(&event_tx);
         if !tracking.send(&start_tx, event).await {
@@ -394,8 +455,10 @@ pub(crate) async fn spawn_progress_tailer(
         }
     };
     let output_file: Arc<str> = output_file.into();
-    let first_read = TranscriptSource::Host
-        .exists(&output_file, &tracking.owner)
+    let first_read = tracking
+        .first_exists(&TranscriptSource::Host, &output_file, || {
+            event_tx.upgrade().is_some_and(|tx| !tx.is_closed())
+        })
         .await;
     if let Some(event) = start_event {
         let tx = event_tx.upgrade()?;
@@ -438,21 +501,33 @@ async fn run_progress_tailer(
     let mut stalled_emitted = false;
     loop {
         let stopping = stop.is_cancelled();
-        let grew = match source.exists(&output_file, &tracking.owner).await {
-            Ok(true) => match read_new_lines(
-                &source,
-                &output_file,
-                &mut offset,
-                &mut line_buf,
-                &mut snap,
-                &tracking.owner,
-            )
-            .await
-            {
-                Ok(grew) => grew,
-                Err(_) => return,
-            },
-            Ok(false) => false,
+        let read = async {
+            if source.exists(&output_file, &tracking.owner).await? {
+                read_new_lines(
+                    &source,
+                    &output_file,
+                    &mut offset,
+                    &mut line_buf,
+                    &mut snap,
+                    &tracking.owner,
+                )
+                .await
+            } else {
+                Ok(false)
+            }
+        };
+        let grew = match read.await {
+            Ok(grew) => grew,
+            Err(error) if tracking.read_busy(&error) && !stopping => {
+                if event_tx.upgrade().is_none_or(|tx| tx.is_closed()) {
+                    return;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                    _ = stop.cancelled() => {}
+                }
+                continue;
+            }
             Err(_) => return,
         };
         if stopping {
@@ -569,11 +644,15 @@ async fn run_tailer(
             return;
         }
         tokio::select! {
-            _ = tokio::time::sleep(POLL_INTERVAL) => waited += POLL_INTERVAL,
+            _ = tokio::time::sleep(POLL_INTERVAL) => {}
             _ = event_tx.closed() => return, // session gone
         }
         exists = match source.exists(&output_file, &tracking.owner).await {
-            Ok(exists) => exists,
+            Ok(exists) => {
+                waited += POLL_INTERVAL;
+                exists
+            }
+            Err(error) if tracking.read_busy(&error) => continue,
             Err(_) => return,
         };
     }
@@ -586,6 +665,8 @@ async fn run_tailer(
     let mut stalled_emitted = false;
 
     loop {
+        #[cfg(test)]
+        wait_for_test_read(&tracking.active.test_recurring_read).await;
         let grew = match read_new_lines(
             &source,
             &output_file,
@@ -597,6 +678,13 @@ async fn run_tailer(
         .await
         {
             Ok(grew) => grew,
+            Err(error) if tracking.read_busy(&error) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                    _ = event_tx.closed() => return,
+                }
+                continue;
+            }
             Err(_) => return,
         };
         let now = Timestamp::now();

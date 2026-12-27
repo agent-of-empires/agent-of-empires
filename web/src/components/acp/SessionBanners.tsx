@@ -274,9 +274,9 @@ export function StartupWaitLine({
     error: restartError,
     respawn,
   } = useRespawnSession(sessionId, sessionId, {
-    restart: true,
-    // A mounted line shows the failure itself; once the restart's stop has unmounted it, or for a server
-    // error, which only follows the stop, the stopped banner names it.
+    restart: "recovery",
+    // The line may unmount while the request runs. Keep the failure for the stopped banner
+    // when the line is gone or a server error may have arrived after stopping the worker.
     onFailed: (status, error) => {
       if (currentSession.current !== sessionId) return;
       if ((status !== null && status >= 500) || !mounted.current) onRestartFailed?.(restartEpoch, error);
@@ -397,7 +397,7 @@ export function StartupWaitLine({
       )}
       {(freshError || (restartState === "failed" && restartError)) && (
         <span data-testid="startup-wait-restart-error" className="basis-full text-status-error-text">
-          {freshError ?? `Restart failed: ${restartError}`}
+          {freshError ?? restartError}
         </span>
       )}
       {canRestart && confirmation?.sessionId === sessionId && (

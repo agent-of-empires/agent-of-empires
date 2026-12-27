@@ -365,6 +365,41 @@ describe("StartupWaitLine", () => {
     />
   );
 
+  it.each(["Retry", "Start fresh"])("%s shows a changed-session refusal without reporting success", async (action) => {
+    reducedMotion(true);
+    const message = "The session changed before the agent restart finished. Check the session before trying again.";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 409,
+        text: async () => JSON.stringify({ error: "restart_recovery_refused", message }),
+      }),
+    );
+    const onRestarted = vi.fn();
+    render(
+      <StartupWaitLine
+        sessionId="s1"
+        agent="Claude Code"
+        queuedPending={false}
+        canRestart
+        unresolved
+        preparedRetry
+        restartEpoch={0}
+        establishmentRevision={startupRevision()}
+        onRestarted={onRestarted}
+      />,
+    );
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: action, exact: true })));
+    if (action === "Start fresh") {
+      await act(async () => fireEvent.click(screen.getByTestId("startup-fresh-confirm")));
+    }
+
+    expect(screen.getByTestId("startup-wait-restart-error").textContent).toBe(message);
+    expect(onRestarted).not.toHaveBeenCalled();
+  });
+
   it("refuses Start fresh without a current recovery comparison", () => {
     vi.useFakeTimers();
     reducedMotion(true);
@@ -436,7 +471,7 @@ describe("StartupWaitLine", () => {
       "a failed restart keeps Restart and says why",
       409,
       "0:31",
-      "Restart failed: Server returned 409. worker_not_stopped",
+      "The previous agent has not finished stopping. Try again shortly.",
     ],
   ])("offers Restart once the handshake bound has passed: %s", async (_label, status, elapsedAfter, failure) => {
     vi.useFakeTimers();
@@ -622,7 +657,9 @@ describe("StartupWaitLine", () => {
   it("leaves a refusal before the stop on the line, not on a later stop's banner", async () => {
     const owner = renderOwner();
     await owner.respond(409, "worker_not_stopped: the previous worker has not finished stopping");
-    expect(screen.getByTestId("startup-wait-restart-error").textContent).toContain("worker_not_stopped");
+    expect(screen.getByTestId("startup-wait-restart-error").textContent).toBe(
+      "The previous agent has not finished stopping. Try again shortly.",
+    );
     // The user then stops the start themselves.
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
     expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
