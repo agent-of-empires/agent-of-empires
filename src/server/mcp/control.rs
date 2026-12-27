@@ -1829,7 +1829,13 @@ blocked_markers = ["reached the concurrent session limit"]
                 false,
                 PaneReadiness::NoPromptRule,
             ),
-            ("omp-no-detector", "omp", 0, false, PaneReadiness::OmpUnreadable),
+            (
+                "omp-no-detector",
+                "omp",
+                0,
+                false,
+                PaneReadiness::OmpUnreadable,
+            ),
         ] {
             let mut instance = Instance::new(
                 &format!("mcp-one-capture-{case}"),
