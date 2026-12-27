@@ -17,6 +17,16 @@ pub(super) fn managed_resume_cause(error: &anyhow::Error) -> ManagedResumeCause 
     }
 }
 
+/// The saved row resumes by default, so a refusal of its restored fork keeps the managed recovery
+/// message.
+pub(super) fn refuse_restored_fork(restored: bool, error: anyhow::Error) -> anyhow::Error {
+    if !restored {
+        return error;
+    }
+    let cause = managed_resume_cause(&error);
+    error.context(ManagedResumeRefused(cause))
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{}", .0.message())]
 pub struct ManagedResumeRefused(pub ManagedResumeCause);
@@ -631,6 +641,8 @@ impl Instance {
                 Some(PaneProbe::Missing) | None => {}
             }
         }
+        // A pane that is still running was returned above; only a launch is refused.
+        crate::session::config::enforce_sandbox(self.is_sandboxed())?;
         if self.status == Status::Error {
             self.status = Status::Idle;
             self.last_error.clear();
@@ -919,8 +931,118 @@ impl Instance {
         std::mem::take(&mut self.force_fresh_next_launch) && self.resume_intent.is_default()
     }
 
+    /// That plugin says with `session.capture.exists` whether a conversation was written.
+    fn plugin_captures_last_launch(&self) -> bool {
+        self.active_execution
+            .as_ref()
+            .and_then(|active| active.capture_plugin.as_deref())
+            .is_some_and(|plugin| crate::plugin::agent_integration::owns_capture(self, plugin))
+    }
+
+    fn transcript_on_disk(
+        &self,
+        execution: &crate::session::ExecutionBinding,
+        sid: &str,
+    ) -> Option<bool> {
+        if self.plugin_captures_last_launch() {
+            return None;
+        }
+        crate::session::capture::claude_transcript_lookup_in_store(
+            execution.stores.first()?,
+            &execution.cwd.to_string_lossy(),
+            sid,
+        )
+    }
+
+    fn fork_child_on_disk(&self) -> Option<bool> {
+        self.transcript_on_disk(
+            self.agent_session_binding.as_ref()?.execution.as_ref()?,
+            self.agent_session_id.as_deref()?,
+        )
+    }
+
+    /// The last launch, when its plugin reported that `sid` was never written.
+    pub(super) fn launch_reported_unwritten(&self, sid: &str) -> Option<&ActiveExecution> {
+        let pin = self.unwritten_pin.as_ref()?;
+        self.active_execution
+            .as_ref()
+            .filter(|active| pin.session_id == sid && active.launch_id == pin.launch_id)
+    }
+
+    /// Drops a spent fork parent, and returns a pending one whose child is absent.
+    pub(crate) fn unwritten_fork_parent(&mut self) -> Option<ConversationBinding> {
+        if !self.resume_intent.is_default() || self.resume_binding.is_none() {
+            return None;
+        }
+        let on_disk = self.fork_child_on_disk();
+        let spent = self.acp_session_id.is_some()
+            || self.conversation_state().pending_fork_parent().is_none()
+            || self
+                .minted_launch
+                .as_ref()
+                .is_some_and(|minted| minted.confirmed)
+            || on_disk == Some(true);
+        if spent {
+            self.resume_binding = None;
+        }
+        let absent = on_disk == Some(false)
+            || self
+                .agent_session_id
+                .as_deref()
+                .is_some_and(|child| self.launch_reported_unwritten(child).is_some());
+        self.resume_binding.clone().filter(|_| absent)
+    }
+
+    pub(super) fn restore_unwritten_fork(&mut self) -> Result<bool> {
+        let Some(parent) = self.unwritten_fork_parent() else {
+            let pending = self.resume_intent.is_default()
+                && self.resume_binding.is_some()
+                && !self.plugin_captures_last_launch();
+            let store = self
+                .agent_session_binding
+                .as_ref()
+                .and_then(|binding| binding.execution.as_ref()?.stores.first())
+                .filter(|_| pending);
+            if let Some(store) = store {
+                return Err(anyhow::anyhow!(
+                    "can't tell whether this fork's conversation {} exists under {}/projects; launch refused so its parent isn't lost; restore access to that folder",
+                    self.agent_session_id.as_deref().unwrap_or_default(),
+                    store.display()
+                )
+                .context(ManagedResumeRefused(
+                    ManagedResumeCause::ExecutionContextUnattested,
+                )));
+            }
+            return Ok(false);
+        };
+        let from = parent.session_id;
+        if let Some(execution) = parent.execution.as_ref().filter(|execution| {
+            execution.filesystem == "host"
+                && self.transcript_on_disk(execution, &from) == Some(false)
+        }) {
+            return Err(anyhow::anyhow!(
+                "this fork has no conversation of its own and its parent conversation {from} is missing from {}; launch refused without replacing it; restore the parent, or start fresh with aoe session set-session-id {} \"\"",
+                execution.stores[0].display(),
+                self.id
+            )
+            .context(ManagedResumeRefused(ManagedResumeCause::ForkParentMissing)));
+        }
+        self.resume_intent = ResumeIntent::Fork { from };
+        Ok(true)
+    }
+
     /// Validate a requested resume independently of the cascade's retry policy.
     pub(super) fn preflight_resume_launch(&self) -> Result<()> {
+        if self.resume_binding.is_none() || !self.resume_intent.is_default() {
+            return self.preflight_conversation_target();
+        }
+        let mut row = self.clone();
+        let restored = row.restore_unwritten_fork()?;
+        row.preflight_conversation_target()
+            .map_err(|error| refuse_restored_fork(restored, error))
+    }
+
+    fn preflight_conversation_target(&self) -> Result<()> {
         if self.conversation_target().is_some() {
             if let Some(execution) = self.resolve_launch_execution()? {
                 let validate_target = !matches!(self.resume_intent, ResumeIntent::Default)
@@ -1080,6 +1202,7 @@ impl Instance {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
+        let saved_default = self.resume_intent.is_default();
         let sandbox_prior = self
             .sandbox_info
             .as_ref()
@@ -1109,10 +1232,14 @@ impl Instance {
             Err(failure) => {
                 let LaunchFailure { error, born } = *failure;
                 if let Some(&cause) = error.downcast_ref::<LaunchIndeterminateCause>() {
+                    let mut expected = self.conversation_state();
+                    if saved_default {
+                        expected.intent = ResumeIntent::Default;
+                    }
                     let probe = LaunchProbe {
                         tmux_session: self.tmux_session()?.name().to_owned(),
                         pane: None,
-                        expected: self.conversation_state(),
+                        expected,
                     };
                     let outcome = self.preserve_indeterminate_launch(
                         storage,

@@ -569,6 +569,7 @@ pub struct HomeView {
 
     pub(super) available_tools: AvailableTools,
     pub(super) plugin_ui: crate::tui::plugin_ui_poller::PluginUiState,
+    pub(super) command_palette_target_session: Option<String>,
     /// Daemon-resolved provider display names for sessions started from a suggestion.
     pub(super) suggestion_provider_names: HashMap<String, String>,
     pub(super) show_diagnostics: bool,

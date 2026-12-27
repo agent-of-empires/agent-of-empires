@@ -25,7 +25,8 @@ const settleInitialFocus = (page: Page) => page.clock.runFor(1_000);
 async function selectViaSidebar(page: Page, title: string, id: string) {
   await clickSidebarSession(page, title);
   await expect(page).toHaveURL(new RegExp(`/session/${id}$`));
-  await expect(selectedComposer(page)).toBeVisible();
+  // The first selection downloads and runs the view's chunk, which can take over 5s with parallel workers.
+  await expect(selectedComposer(page)).toBeVisible({ timeout: 15_000 });
 }
 
 test("sidebar A to B to A focuses retained A's composer and typing reaches only A", async ({ page }) => {
