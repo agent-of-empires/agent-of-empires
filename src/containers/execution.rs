@@ -162,7 +162,8 @@ impl RuntimeExecutionSnapshot {
             return Ok(false);
         }
         if remove {
-            let current = present.then_some(name);
+            // By id: another container can have taken the name since the check.
+            let current = present.then_some(id);
             for name in current.into_iter().chain(asides.iter().map(String::as_str)) {
                 match runtime
                     .base
@@ -178,14 +179,14 @@ impl RuntimeExecutionSnapshot {
             rename(aside, &retired)?;
         }
         if present {
-            rename(name, &retired)?;
+            rename(id, &retired)?;
             // A rename does not refuse a container that came up since it was seen stopped.
             if !matches!(running(), Ok(false)) {
                 rename(&retired, name)?;
                 anyhow::bail!("sandbox container is running");
             }
         }
-        Ok(present)
+        Ok(present || !asides.is_empty())
     }
 
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {

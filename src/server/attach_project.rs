@@ -224,15 +224,21 @@ pub(crate) async fn attach_project(
     let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(mut error) => {
-            let container =
-                container_stopped.then(|| crate::containers::DockerContainer::from_session_id(id));
-            let held = container
-                .as_ref()
-                .filter(|_| error.is::<AttachMoveFailed>())
-                .and_then(|container| container.still_holds_folder(&format!("{error:#}")));
-            let removed = remove_container
-                && container
-                    .is_some_and(|container| !container.exists_under_any_name().unwrap_or(true));
+            let (held, removed) = if container_stopped {
+                let move_error = error.is::<AttachMoveFailed>().then(|| format!("{error:#}"));
+                let id = id.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    let container = crate::containers::DockerContainer::from_session_id(&id);
+                    let held = move_error.and_then(|error| container.still_holds_folder(&error));
+                    let removed =
+                        remove_container && !container.exists_under_any_name().unwrap_or(true);
+                    (held, removed)
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                (None, false)
+            };
             if removed {
                 const REMOVED: &str = "The session's sandbox container had already been removed; \
                                        the next start creates a new one";
