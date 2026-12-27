@@ -746,19 +746,6 @@ impl EventStore {
         Ok(u64::try_from(seq)?)
     }
 
-    /// The seq of the last `AgentSwitched`, or 0.
-    pub fn last_agent_switch_seq(&self, session_id: &str) -> Result<u64> {
-        let seq: i64 = self.conn().query_row(
-            &format!(
-                "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE session_id = ?1 AND discriminant = 'AgentSwitched'",
-                self.schema.events_table()
-            ),
-            rusqlite::params![session_id],
-            |row| row.get(0),
-        )?;
-        Ok(u64::try_from(seq)?)
-    }
-
     pub fn handoff_context_event(
         &self,
         session_id: &str,
