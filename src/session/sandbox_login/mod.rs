@@ -73,7 +73,7 @@ pub struct LoginOutput {
 /// The sandbox login of one agent, built from its declaration.
 #[derive(Debug)]
 pub struct AgentLogin {
-    /// The command run in the helper container.
+    /// The fallback's login command; `LoginTarget::argv` is the one the helper runs.
     pub argv: Vec<String>,
     /// Mounted privately into the helper so the client skips its first-run flow.
     pub home_seed: HomeSeed,

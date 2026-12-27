@@ -63,8 +63,6 @@ struct AgentConfigMount {
     credential: Option<&'static Credential>,
     /// The agent's sandbox login, when it has one.
     login: Option<&'static AgentLogin>,
-    /// The login command of a takeover that launches its own, in place of `login`'s.
-    login_argv: Option<Vec<String>>,
     rewrite_home_paths: Option<aoe_plugin_api::agent_integration::AgentRewriteHomePaths>,
     /// Portable encrypted credentials are published as complete seed-once pairs.
     credential_pairs: &'static [(&'static str, &'static str)],
@@ -114,7 +112,6 @@ impl From<&BuiltinMount> for AgentConfigMount {
             preserve_files: owned(row.preserve_files),
             credential: None,
             login: None,
-            login_argv: None,
             rewrite_home_paths: None,
             credential_pairs: row.credential_pairs,
             sqlite_seed_files: row.sqlite_seed_files,
@@ -156,7 +153,6 @@ fn declared_mount(
         preserve_files: row.preserve_files.clone(),
         credential: None,
         login: None,
-        login_argv: None,
         rewrite_home_paths: row.rewrite_home_paths.clone(),
         credential_pairs: &[],
         sqlite_seed_files: &[],
@@ -415,11 +411,6 @@ fn pinned_declared_rows(entry: &Declaration) -> Result<Vec<AgentConfigMount>, St
                 .or_else(|| pinned.rewrite_home_paths.clone()),
             credential: pinned.credential,
             login: pinned.login,
-            login_argv: pinned
-                .login
-                .and(entry.credential.as_ref())
-                .and_then(|credential| credential.login.as_ref())
-                .map(|login| login.argv.clone()),
             seed_files: pinned.seed_files,
             credential_pairs: pinned.credential_pairs,
             sqlite_seed_files: pinned.sqlite_seed_files,
@@ -536,6 +527,14 @@ impl LaunchDeclaration {
 
     pub(crate) fn agent(&self) -> Option<&crate::plugin::agent_integration::DeclaredAgent> {
         self.agent.as_ref()
+    }
+
+    /// The login command the launch's takeover declares, when its credential applies.
+    /// Polled for every held session, so an ignored declaration is not logged here.
+    fn login_argv(&self) -> Option<Vec<String>> {
+        let entry = self.agent.as_ref()?.contribution();
+        let login = entry.credential.as_ref()?.login.as_ref()?;
+        sandbox_mounts_apply(entry).then(|| login.argv.clone())
     }
 
     /// The rows the launch seeds. A launch with no stored command runs its
@@ -2710,10 +2709,7 @@ fn login_target_in(
         .next()?;
     Some(LoginTarget {
         login,
-        argv: mount
-            .login_argv
-            .clone()
-            .unwrap_or_else(|| login.argv.clone()),
+        argv: login.argv.clone(),
         credential: root.join(name),
         credential_in_container: format!(
             "{}/{name}",
@@ -2753,8 +2749,11 @@ pub(crate) fn login_target_with_session(
         .filter(|c| !c.is_empty())
         .map_or_else(|| session.launch_command_for(tool), str::to_string);
     let command = Some(command.as_str()).filter(|c| !c.is_empty());
-    let declaration = LaunchDeclaration::resolve(tool, command, session);
-    login_target_in(&declaration.rows(), session, tool, command)
+    let mut target = login_target_in(agent_config_mounts(), session, tool, command)?;
+    if let Some(argv) = LaunchDeclaration::resolve(tool, command, session).login_argv() {
+        target.argv = argv;
+    }
+    Some(target)
 }
 
 /// The refusal of a launch of `tool` under `profile` that waits on `target`, and so the
