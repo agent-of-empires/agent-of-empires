@@ -75,6 +75,16 @@ it("closes with its last tab although another was opened on a Session already in
   expect(panel.shown()).toBe(false);
 });
 
+it("closes for a just created Session trashed before a list read held it", () => {
+  const panel = mount({});
+  panel.list({ s1: {} }, true, ["s1"]);
+  panel.open("s1");
+  panel.list({});
+  panel.list({ s1: { trashed_at: "2026-01-01T00:00:00Z" } });
+  panel.list({ s1: {} });
+  expect(panel.shown()).toBe(false);
+});
+
 it("stays open on a Session another window created, which this list does not hold yet", async () => {
   const panel = mount({ s1: {} });
   panel.open("s1");

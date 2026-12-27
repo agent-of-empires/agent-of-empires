@@ -73,8 +73,11 @@ export function useHomeTerminal({ enabled, onPage, listed, sessions, observedByI
     /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- the list is polled */
     if (!enabled || !listed) return;
     for (const id of panel.tabs) if (observedById[parseTerminalTabId(id)!.sessionId]) seen.current.add(id);
-    if (panel.open && hadTab.current && tabs.length === 0 && panel.tabs.every((id) => seen.current.has(id))) hide();
-    hadTab.current = tabs.length > 0;
+    if (tabs.length > 0) hadTab.current = true;
+    else if (panel.tabs.every((id) => seen.current.has(id))) {
+      if (panel.open && hadTab.current) hide();
+      hadTab.current = false;
+    }
     /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
   }, [enabled, listed, observedById, panel, tabs, hide]);
 
