@@ -310,7 +310,7 @@ pub fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf, PathBuf) 
     let (runtime, _) = fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{seen}' ] || {{ : > '{seen}'; exit 0; }}; : > '{waiting}'; i=0; while [ ! -e '{release}' ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done; echo \"Error: No such container: $*\" >&2; exit 1;; esac",
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{seen}' ] || {{ : > '{seen}'; exit 0; }}; : > '{waiting}'; i=0; while [ ! -e '{release}' ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
             seen = seen.display(), waiting = waiting.display(), release = release.display(),
         ),
     );
