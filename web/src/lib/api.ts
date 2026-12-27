@@ -37,6 +37,8 @@ import type {
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
 import type { LivePaneControl } from "./liveControl";
+import { homeShellClosed, homeShellPane, rememberHomeShell } from "./homeShells";
+import { HOME_OWNER } from "./panes";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
@@ -533,6 +535,40 @@ export async function ensureTerminal(
   }
 }
 
+// Starts without an answer yet. The Daemon finishes one whose tab is gone, so none is aborted and a close waits for it.
+const homeStarts = new Map<number, Promise<EnsureSessionResult>>();
+
+/** Starts shell `index` of the home terminal, or finds the running one. */
+export function ensureHomeTerminal(index: number): Promise<EnsureSessionResult> {
+  const start = homeStarts.get(index) ?? startHomeTerminal(index).finally(() => homeStarts.delete(index));
+  homeStarts.set(index, start);
+  return start;
+}
+
+async function startHomeTerminal(index: number): Promise<EnsureSessionResult> {
+  try {
+    const res = await fetch(`/api/home-terminal?index=${index}`, { method: "POST" });
+    const body = await res.json().catch(() => ({}));
+    if (res.ok) {
+      rememberHomeShell(index, body.input_pane);
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      error: typeof body.error === "string" ? body.error : undefined,
+      message: typeof body.message === "string" ? body.message : `Server error (${res.status})`,
+    };
+  } catch (e) {
+    return { ok: false, message: e instanceof Error ? e.message : "Network error" };
+  }
+}
+
+/** The home terminal's running shells, or null when the Daemon didn't say. */
+export async function fetchHomeTerminals(): Promise<number[] | null> {
+  const body = await fetchJson<{ running?: unknown }>("/api/home-terminal");
+  return Array.isArray(body?.running) ? body.running.filter((i): i is number => typeof i === "number") : null;
+}
+
 function fileToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -597,10 +633,19 @@ export async function pasteImage(
 
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
  *  is the primary terminal shared with the native TUI and cannot be killed
- *  from the web UI (the server rejects it); closing that tab only hides it. */
+ *  from the web UI (the server rejects it); closing that tab only hides it. The home terminal's work alike, except
+ *  that one which ended needs no request. */
 export async function killTerminal(id: string, index: number): Promise<boolean> {
   try {
-    return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+    if (id !== HOME_OWNER) return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+    await homeStarts.get(index);
+    const pane = homeShellPane(index);
+    if (pane !== null) {
+      const body = { input_pane: JSON.parse(pane) as unknown };
+      if (!(await fetchOk(`/api/home-terminal?index=${index}`, jsonInit("DELETE", body)))) return false;
+    }
+    homeShellClosed(index);
+    return true;
   } catch {
     return false;
   }
@@ -1533,10 +1578,11 @@ export async function invokePluginAction(
   params: Record<string, unknown> = {},
 ): Promise<PluginActionAccepted | null> {
   try {
-    const res = await fetch(
-      `/api/plugins/${encodeURIComponent(pluginId)}/action`,
-      jsonInit("POST", { method, params, session_id: sessionId ?? null }),
-    );
+    // The Daemon answers without waiting for the worker, so a slow action never runs into this.
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/action`, {
+      ...jsonInit("POST", { method, params, session_id: sessionId ?? null }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
     if (!res.ok) return null;
     const payload = (await res.json().catch(() => null)) as Payload | null;
     // A missing baseline is a sentinel, not revision 0, which would wedge the spinner.
@@ -4972,6 +5018,50 @@ export function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConn
 export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
   return askSpeech("/api/speech", { method: "DELETE" });
 }
+
+/** The Daemon words what went wrong with speech, the same for every Client. */
+export function explainSpeech({ code, message }: SpeechRefusal): string {
+  if (code === "elevation_required") return "Confirm your passphrase, then try again.";
+  if (code === null) return "Could not reach the Daemon.";
+  return message ?? "That did not work.";
+}
+
+export interface SpeechWord {
+  word: string;
+  /** What is always replaced by it. */
+  heard: string[];
+}
+
+export interface SpeechWords {
+  /** Newest first. */
+  words: SpeechWord[];
+  /** How many of them go to the Speech server as hints: the ones used last. */
+  hinted: number;
+}
+
+async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
+  const reply = await askSpeech<SpeechWords>("/api/speech/words", init);
+  if (!reply.ok || Array.isArray(reply.words)) return reply;
+  // An older Daemon answers an unknown path with the dashboard's page.
+  return { ok: false, code: "no_words", message: "This Daemon does not have My words." };
+}
+
+let lastAsked: Promise<unknown> = Promise.resolve();
+/** One at a time: each answer is the whole list, so a late one would bring an old list back. */
+function askWordsInTurn(init: RequestInit) {
+  // With a deadline, so that one without an answer cannot hold back the rest.
+  const asked = lastAsked.then(() => askWords({ ...init, signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) }));
+  lastAsked = asked;
+  return asked;
+}
+
+export const fetchSpeechWords = () => askWordsInTurn({});
+
+/** `replaces` is the word as it was before an edit. */
+export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
+  askWordsInTurn(jsonInit("PUT", { ...entry, replaces }));
+
+export const deleteSpeechWord = (word: string) => askWordsInTurn(jsonInit("DELETE", { word }));
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 

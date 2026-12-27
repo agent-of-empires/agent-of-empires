@@ -1273,6 +1273,7 @@ pub(crate) async fn start_server(
         ),
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: push_state,
+        push_login_gate: tokio::sync::Mutex::new(()),
         push_enabled,
         web_config: config.web.clone(),
         mcp_config: config.mcp.clone(),
@@ -1291,6 +1292,9 @@ pub(crate) async fn start_server(
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
     });
     state.session_service.bind_native_state(&state);
+    if let Some(host) = &plugin_host {
+        host.set_suggestions_rpc(Arc::new(api::SuggestionRpc::new(Arc::downgrade(&state))));
+    }
 
     let app = build_router(state.clone());
 
@@ -2810,6 +2814,8 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
+                login_session: None,
+                registration: String::new(),
                 client: None,
             })
             .await

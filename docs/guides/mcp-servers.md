@@ -1,6 +1,6 @@
 # MCP Servers
 
-AoE forwards your configured [MCP](https://modelcontextprotocol.io) servers to structured-view agents when a session starts. Without this, structured-view sessions reach no MCP servers at all. Terminal sessions run the agent's own CLI, which loads MCP config its own way.
+AoE forwards your configured [MCP](https://modelcontextprotocol.io) servers to structured-view agents when a session starts. Without this, structured-view sessions reach no MCP servers at all, except the ones in Codex's own config, which Codex loads itself. Terminal sessions run the agent's own CLI, which loads MCP config its own way.
 
 ## Configuration
 
