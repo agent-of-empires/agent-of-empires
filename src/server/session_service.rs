@@ -1868,7 +1868,7 @@ impl SessionService {
         let files = if execution.drives_reset(text) {
             Arc::default()
         } else {
-            self.files_for_agent(id, attachments)
+            self.files_for_agent(id, attachments)?
         };
         // Saved first, because publishing the prompt opens a turn that only the agent ends.
         let saved = match self.save_files(id, Arc::clone(&files)).await {
@@ -2092,14 +2092,21 @@ impl SessionService {
     }
 
     /// The attachments that the agent cannot take inline.
-    fn files_for_agent(&self, id: &str, attachments: &[AttachmentBlob]) -> Arc<[AttachmentBlob]> {
+    fn files_for_agent(
+        &self,
+        id: &str,
+        attachments: &[AttachmentBlob],
+    ) -> Result<Arc<[AttachmentBlob]>, SendTurnError> {
+        if attachments.is_empty() {
+            return Ok(Arc::default());
+        }
         let capabilities = self.acp_event_store.latest_prompt_capabilities(id);
-        let capabilities = capabilities.unwrap_or((true, true, true));
-        attachments
+        let capabilities = capabilities.ok_or(SendTurnError::WorkerNotReady)?;
+        Ok(attachments
             .iter()
             .filter(|att| !crate::server::api::goes_inline(att, capabilities))
             .cloned()
-            .collect()
+            .collect())
     }
 
     async fn save_files(
@@ -2130,14 +2137,16 @@ impl SessionService {
         instance: Instance,
         files: Arc<[AttachmentBlob]>,
     ) -> anyhow::Result<SavedFiles> {
-        let project = std::path::PathBuf::from(&instance.project_path);
-        let root = move || crate::session::attached_files::root(&project);
-        let root = tokio::task::spawn_blocking(root).await??;
-        if !instance.attachment_roots.contains(&root) {
+        let (project, id) = (instance.project_path.clone(), instance.id.clone());
+        let roots = move || crate::session::attached_files::roots(project.as_ref(), &id);
+        let mut roots = tokio::task::spawn_blocking(roots).await??;
+        roots.retain(|root| !instance.attachment_roots.contains(root));
+        if !roots.is_empty() {
             // Before the first file is there, so that deleting the Session always finds it.
             let record = move |row: &mut Instance, _: &mut PendingTurnClear| {
-                row.attachment_roots.push(root);
-                let undo: Undo = Box::new(|row| drop(row.attachment_roots.pop()));
+                let known = row.attachment_roots.len();
+                row.attachment_roots.extend(roots);
+                let undo: Undo = Box::new(move |row| row.attachment_roots.truncate(known));
                 ((), Some(undo))
             };
             let stored = self.mutate_instance_persisted_with(&instance.id, record);
@@ -9419,6 +9428,19 @@ ready_markers = ["ask anything"]
         let (files, sender) = (vec![blob.to_ref()], QueueSender::default());
         let queued = service.enqueue_prompt(id, "a".into(), "".into(), files, None, sender);
         queued.await.unwrap();
+
+        // First it isn't known what the agent takes inline.
+        service.drain_queued_prompts_once(id).await;
+        assert_eq!(service.queued_prompts_snapshot(id).await.len(), 1);
+        let capabilities = crate::acp::Event::PromptCapabilities {
+            image: true,
+            audio: true,
+            embedded_context: true,
+            load_session: None,
+            steering: false,
+        };
+        store.record(id, 1, &capabilities).unwrap();
+        supervisor.hydrate_seqs([(id.to_string(), 1)]);
 
         store.test_set_writes_failing(true);
         service.drain_queued_prompts_once(id).await;

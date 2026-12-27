@@ -890,8 +890,8 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_trash_project_path: Option<String>,
 
-    /// The checkouts that files sent with prompts were saved in, for the Session's deletion. A
-    /// linked worktree can move, so here it is the file in which its repository keeps its path.
+    /// Where files sent with prompts were saved, for the Session's deletion. See
+    /// [`super::attached_files::roots`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_roots: Vec<PathBuf>,
 

@@ -2497,12 +2497,22 @@ async fn send_now_refuses_text_that_differs_from_a_user_row_too() {
 /// saved is refused before that. A reset saves none, because the agent never gets it.
 #[tokio::test]
 async fn a_prompt_is_published_once_its_file_is_saved() {
+    use std::os::unix::fs::PermissionsExt;
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-attached-file";
-    let parent = tempfile::tempdir().unwrap();
-    let project = parent.path().join("project");
+    let project = tempfile::tempdir().unwrap();
+    let files = project.path().join(".aoe-attachments");
+    std::fs::create_dir(&files).unwrap();
+    let set_mode = |mode| {
+        std::fs::set_permissions(&files, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0);
+    let recorded = || {
+        let store = crate::session::Storage::open_unwatched("default").unwrap();
+        store.load().unwrap().remove(0).attachment_roots
+    };
     let mut row = structured_instance(id, true);
-    row.project_path = project.to_string_lossy().into_owned();
+    row.project_path = project.path().to_string_lossy().into_owned();
     let state = crate::server::test_support::build_test_app_state(vec![row]);
     seed_native_row(&state).await;
     seed_capabilities(&state, id);
@@ -2534,15 +2544,13 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
             // The fake agent does not end the turn that the reset opened.
             let supervisor = &state.acp_supervisor;
             supervisor.publish_stopped_if_seq(id, "session_reset", 2);
-            std::fs::create_dir(&project).unwrap();
+            // Deleting the Session fails when it can't read a folder that is recorded.
+            assert!(recorded().is_empty());
+            set_mode(0o700);
         }
     }
-    let file = project.join(".aoe-attachments/1/cells.zip");
-    assert_eq!(std::fs::read(file).unwrap(), b"cells");
-    // Deleting the Session looks there.
-    let store = crate::session::Storage::open_unwatched("default").unwrap();
-    let roots = store.load().unwrap().remove(0).attachment_roots;
-    assert_eq!(roots, [project.canonicalize().unwrap()]);
+    assert_eq!(std::fs::read(files.join("1/cells.zip")).unwrap(), b"cells");
+    assert_eq!(recorded(), [project.path().canonicalize().unwrap()]);
 }
 
 fn shot_ref() -> crate::daemon::PromptAttachmentRef {
@@ -2599,6 +2607,7 @@ async fn a_repost_keeps_the_rows_attachment_bytes() {
 
 async fn state_with_attachment_row(id: &str, store_bytes: bool) -> Arc<AppState> {
     let state = structured_state(id, true).await;
+    seed_capabilities(&state, id);
     state
         .session_service
         .enqueue_prompt(

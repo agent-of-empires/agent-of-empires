@@ -57,14 +57,26 @@ impl Drop for SavedFiles {
     }
 }
 
-/// What [`super::Instance::attachment_roots`] has for `checkout`.
-pub fn root(checkout: &Path) -> std::io::Result<PathBuf> {
-    let checkout = checkout.canonicalize()?;
-    let git_file = std::fs::read_to_string(checkout.join(".git")).unwrap_or_default();
-    let backlink = GitWorktree::gitfile_target(&checkout, &git_file)
-        .map(|admin| admin.join(BACKLINK))
-        .filter(|backlink| backlink.is_file());
-    Ok(backlink.unwrap_or(checkout))
+/// What [`super::Instance::attachment_roots`] gets for `folder`: its path, and in a linked worktree
+/// also its place below the [`BACKLINK`], which has the worktree's path wherever that moves. Fails
+/// where a file could not be deleted again.
+pub fn roots(folder: &Path, session_id: &str) -> Result<Vec<PathBuf>> {
+    let folder = folder.canonicalize()?;
+    each_file(&folder, session_id, |_, _| Ok(()))?;
+    let linked = folder.ancestors().find_map(|dir| {
+        let git_file = read_text(dir, ".git").ok()??;
+        let mut root = GitWorktree::gitfile_target(dir, &git_file)?.join(BACKLINK);
+        let linked = root.is_file();
+        root.extend(folder.strip_prefix(dir).ok()?);
+        linked.then_some(root)
+    });
+    Ok(linked.into_iter().chain([folder]).collect())
+}
+
+/// Bounded and without waiting, because an agent can put anything at a path in its worktree.
+fn read_text(dir: &Path, name: &str) -> Result<Option<String>> {
+    let text = AnchoredDir::open(dir)?.read_regular(Path::new(name), 8192)?;
+    Ok(text.and_then(|text| String::from_utf8(text).ok()))
 }
 
 /// Saves each file in a numbered directory of its own: with an id in the path, Codex often opened
@@ -167,10 +179,10 @@ pub(crate) fn file_uri(path: &Path) -> String {
     )
 }
 
-/// The files' names as saved, which can't pass for a link or for more of a prompt.
-pub(crate) fn names(files: &[AttachmentBlob]) -> String {
+/// The files' names as saved. No backtick, bracket or line break is left in them.
+pub(crate) fn names(files: &[AttachmentBlob]) -> Vec<String> {
     let names = files.iter().map(|file| file_name(file.name.as_deref()));
-    names.collect::<Vec<_>>().join(", ")
+    names.collect()
 }
 
 /// For the agent, in place of files that could not be saved. Unless told not to, Codex took
@@ -179,31 +191,44 @@ pub fn missing_note(files: &[AttachmentBlob]) -> String {
     format!(
         "\n\n[Attached, but not readable for you, because saving failed: {}. \
          Tell the user, and don't use another file instead.]",
-        names(files)
+        names(files).join(", ")
     )
 }
 
 /// Removes the files that the Session saved under `root`, and nothing else that was put there. An
 /// error comes with the folder.
 pub(crate) fn remove(root: &Path, session_id: &str) -> Result<(), (PathBuf, anyhow::Error)> {
-    let worktree = worktree_at(root).map_err(|error| (root.into(), error.into()))?;
-    remove_from(&worktree, session_id).map_err(|error| (worktree.join(DIR), error))
+    let folder = folder_at(root).map_err(|error| (root.into(), error))?;
+    each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
 }
 
-/// Where the worktree is now.
-fn worktree_at(root: &Path) -> std::io::Result<PathBuf> {
-    let backlink = root.ends_with(BACKLINK) && root.is_file();
-    let Some(admin) = root.parent().filter(|_| backlink) else {
+/// Where `root` leads now.
+fn folder_at(root: &Path) -> Result<PathBuf> {
+    let backlink = |path: &&Path| path.ends_with(BACKLINK) && path.is_file();
+    let Some(backlink) = root.ancestors().find(backlink) else {
         return Ok(root.into());
     };
-    let git_file = admin.join(std::fs::read_to_string(root)?.trim());
-    Ok(git_file.parent().unwrap_or(admin).into())
+    let admin = backlink.parent().unwrap_or(backlink);
+    let Some(git_file) = read_text(admin, BACKLINK)? else {
+        return Ok(root.into());
+    };
+    let mut folder = admin.join(git_file.trim());
+    folder.pop();
+    folder.extend(root.strip_prefix(backlink)?);
+    Ok(folder)
 }
 
-fn remove_from(worktree: &Path, session_id: &str) -> Result<()> {
-    let worktree = match worktree.canonicalize() {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        // The checkout is gone, and its path has another use.
+/// Calls `each` with every file that the Session saved in `folder`.
+fn each_file(
+    folder: &Path,
+    session_id: &str,
+    each: impl Fn(&AnchoredDir, &Path) -> Result<()>,
+) -> Result<()> {
+    let worktree = match folder.canonicalize() {
+        // Nothing, or something else, is at that path now.
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(())
+        }
         Ok(other) if !other.is_dir() => return Ok(()),
         found => AnchoredDir::open(&found?)?,
     };
@@ -218,7 +243,7 @@ fn remove_from(worktree: &Path, session_id: &str) -> Result<()> {
         }
         let marker = worktree.read_regular(&dir.join(MARKER), 1024)?;
         if let Some(name) = marker.and_then(|marker| marked_file(&marker, session_id)) {
-            discard(&worktree, &dir.join(name))?;
+            each(&worktree, &dir.join(name))?;
         }
     }
     Ok(())

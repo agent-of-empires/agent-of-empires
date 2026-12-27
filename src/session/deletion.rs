@@ -4334,10 +4334,37 @@ mod tests {
         assert_eq!(written, instance.id);
     }
 
+    /// A worktree moves when another Session gets a project, a repository when somebody moves it.
+    #[test]
+    fn attached_files_are_found_after_a_move() {
+        use crate::session::attached_files::{remove, roots, tests::save_in};
+        for worktree_moves in [true, false] {
+            let (tmp, main_repo, worktree, owner) = test_worktree_fixture("feature/moves");
+            let mut folder = worktree.join("packages/app");
+            std::fs::create_dir_all(&folder).unwrap();
+            let roots = roots(&folder, &owner.id).unwrap();
+            save_in(&folder, &owner.id, None).keep();
+            let to = tmp.path().join("moved");
+            if worktree_moves {
+                let (from, to) = (worktree.to_str().unwrap(), to.to_str().unwrap());
+                test_git_in(&main_repo, &["worktree", "move", from, to]);
+                folder = Path::new(to).join("packages/app");
+            } else {
+                std::fs::rename(&main_repo, &to).unwrap();
+            }
+            let files = folder.join(".aoe-attachments");
+            assert!(files.exists());
+            for root in &roots {
+                remove(root, &owner.id).unwrap();
+            }
+            assert!(!files.exists(), "worktree_moves={worktree_moves}");
+        }
+    }
+
     #[test]
     #[serial_test::serial]
     fn purge_removes_the_worktree_without_holding_store_locks() {
-        use crate::session::attached_files::{root, tests::save_in};
+        use crate::session::attached_files::{roots, tests::save_in};
         use std::os::unix::fs::PermissionsExt;
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Case {
@@ -4391,7 +4418,7 @@ mod tests {
                 .unwrap()
                 .join(format!(".aoe-purge-{}", owner.id));
             let attached = kept_aside.then(|| {
-                owner.attachment_roots.push(root(&worktree).unwrap());
+                owner.attachment_roots = roots(&worktree, &owner.id).unwrap();
                 let saved = save_in(&worktree, &owner.id, None).keep();
                 aside.join(saved["id"].strip_prefix(&worktree).unwrap())
             });
@@ -5506,7 +5533,7 @@ mod tests {
         #[test]
         #[serial_test::serial]
         fn two_sessions_sharing_a_workspace_clean_it_up_only_when_the_last_is_deleted() {
-            use crate::session::attached_files::{root, tests::save_in};
+            use crate::session::attached_files::{roots, tests::save_in};
             let _home = crate::session::test_support::isolate_app_dir();
             crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
                 .unwrap();
@@ -5523,7 +5550,8 @@ mod tests {
                         [&row.project_path, left, &repos[0].worktree_path].map(Path::new);
                     let attached = checkouts
                         .map(|checkout| save_in(checkout, &row.id, None).keep()["id"].clone());
-                    row.attachment_roots = checkouts.map(|checkout| root(checkout).unwrap()).into();
+                    row.attachment_roots =
+                        checkouts.map(|dir| roots(dir, &row.id).unwrap()).concat();
                     row.workspace_info = Some(crate::session::WorkspaceInfo {
                         branch: "work".into(),
                         workspace_dir: workspace.to_string_lossy().into_owned(),
