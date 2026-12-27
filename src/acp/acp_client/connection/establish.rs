@@ -7,7 +7,7 @@ use crate::acp::aoe_meta;
 use crate::acp::mcp_config;
 use crate::acp::state::{Event, StartupErrorDetail, TurnIdentity};
 use crate::acp::transcript::LOAD_FAILED_PREFIX;
-use crate::session::capture::claude_transcript_lookup_in_store;
+use crate::session::capture::claude_transcript_certainly_absent;
 use agent_client_protocol::v1::schema::{
     ForkSessionRequest, ForkSessionResponse, InitializeResponse, LoadSessionRequest,
     LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, SessionConfigId,
@@ -46,7 +46,7 @@ use crate::acp::acp_client::session_identity::ordered_session_request;
 const RESUME_IDLE_GRACE_DEFAULT: Duration = Duration::from_secs(30);
 
 const FORK_NOT_LOADED: &str = "AoE could not load this fork's conversation, so the session did \
-     not start. Check that the agent's folder is the one this fork last used, then start this \
+     not start. Check that the agent's folder is the one this fork last used and can be read, then start this \
      session again.";
 const FORK_UNSUPPORTED: &str = "This fork did not start because the agent's connector can't fork \
      conversations. The original session is unchanged. Update the connector, or set the agent's \
@@ -783,10 +783,7 @@ impl Session {
                         // leaves nothing to keep.
                         let cwd = self.agent_cwd.to_string_lossy();
                         let gone = fork_store.as_deref().is_some_and(|store| {
-                            // An unmounted or unlinked `projects` proves nothing.
-                            store.join("projects").is_dir()
-                                && claude_transcript_lookup_in_store(store, &cwd, &stored)
-                                    == Some(false)
+                            claude_transcript_certainly_absent(store, &cwd, &stored)
                         });
                         if !gone {
                             self.shared.aoe.set_loading_history(false);
