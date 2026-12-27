@@ -606,7 +606,7 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
-        promote_global_server(&stdio("mine", "m1")).unwrap();
+        promote_global_server(&stdio("mine", "m")).unwrap();
         update_global_server("mine", &stdio_input("m2", vec![])).unwrap();
         delete_global_server("mine").unwrap();
         assert!(matches!(
