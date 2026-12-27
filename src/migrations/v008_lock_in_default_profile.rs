@@ -22,9 +22,12 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
         debug!("no profiles/default/ directory, nothing to lock in");
         return Ok(());
     }
-    // Only v021 and later write it, so the schema marker was lost, and empty means the first profile.
-    if app_dir.join("state.toml").exists() {
-        debug!("state.toml exists, not a pre-v008 install, skipping");
+    // v041 writes it on every install, so the schema marker was lost, and empty means the first profile.
+    if app_dir
+        .join(crate::session::purge_owners::FILE_NAME)
+        .exists()
+    {
+        debug!("purge journal exists, not a pre-v008 install, skipping");
         return Ok(());
     }
 
@@ -83,6 +86,10 @@ mod tests {
             }
             run_in(app_dir)
         };
+        let marker_lost = |path: &Path| {
+            crate::session::purge_owners::initialize(path.parent().unwrap())?;
+            with_dir(path)
+        };
         let explicit = "default_profile = \"mzai\"\n";
         // A parse error is left for the config loader to warn about.
         let malformed = "not = valid = toml = at = all\n";
@@ -103,6 +110,12 @@ mod tests {
                 (Some(explicit), Some(explicit)),
                 (Some(malformed), Some(malformed)),
             ],
+        );
+        let empty = "default_profile = \"\"\n";
+        assert_rewrites(
+            "config.toml",
+            marker_lost,
+            &[(Some(empty), Some(empty)), (None, None)],
         );
         assert_rewrites(
             "config.toml",
