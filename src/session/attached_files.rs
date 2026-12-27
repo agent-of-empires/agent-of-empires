@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::Result;
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -27,6 +28,8 @@ pub const NOT_SAVED: &str =
 /// Names the Session and the file that a numbered directory was made for.
 const MARKER: &str = ".gitignore";
 const MARKER_START: &str = "# Attached in session ";
+/// Held while a file is written, so that it doesn't count as changed before it is whole.
+static WRITING: Mutex<()> = Mutex::new(());
 
 /// The files of one prompt, deleted again unless they are kept.
 pub struct SavedFiles {
@@ -129,6 +132,7 @@ pub fn save(
         agent_root,
         paths: HashMap::new(),
     };
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     for file in files {
         let name = file_name(file.name.as_deref());
         let (path, mut copy) = create(&saved.worktree, session_id, &name, &file.data)?;
@@ -302,6 +306,7 @@ pub(crate) fn show_changed(folder: &Path) -> Result<()> {
     let Some(worktree) = AnchoredDir::find(folder)? else {
         return Ok(());
     };
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     for dir in numbered(&worktree)? {
         let marker = worktree.read_regular(&dir.join(MARKER), 1024);
         let marker = marker?.unwrap_or_default();
