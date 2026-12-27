@@ -461,6 +461,8 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
 
 /// Holds a start that comes after the signal handlers, until dropped.
 fn block_start(app: &std::path::Path) -> fs::File {
+    // A forced exit leaves its report behind.
+    let _ = fs::remove_file(app.join("daemon/startup.progress"));
     let identity = fs::File::create(app.join(".title-mutation.lock")).unwrap();
     fs2::FileExt::lock_exclusive(&identity).unwrap();
     identity
