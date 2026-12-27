@@ -5179,6 +5179,12 @@ async fn a_structured_fork_create_hands_the_parents_subagents_to_the_launch() {
     })
     .await;
     assert_eq!(*launched.lock().unwrap(), [["child"]]);
+    // A restart that re-attaches the pending fork reads the roster from its row.
+    let rows = support::load_instances_from_disk_for_test("test");
+    let fork = rows.iter().find(|row| body["id"] == row.id.as_str());
+    let saved = fork.and_then(|row| row.fork_children.as_ref()).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].session_id, "child");
 }
 
 #[tokio::test]
