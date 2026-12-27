@@ -32,8 +32,9 @@ const SUCCESS_WITHOUT_CREDENTIAL: &str =
     "the client reported success but the shared credential holds none";
 const SUCCESS_WITHOUT_NEW_CREDENTIAL: &str =
     "the client reported success but the shared credential did not change";
-// The client's own text is not shown: it asks for input this ended login cannot take.
-const CODE_REFUSED: &str = "What you pasted was not accepted as a sign-in code, so this login has ended. Start the login again, then paste the full code from the new sign-in page.";
+// The client's own text is not shown: it asks for input this ended login cannot take. Each
+// client adds its own restart step below this.
+const CODE_REFUSED: &str = "What you pasted was not accepted as the sign-in code, so this login has ended. With a new link, sign in and copy the whole code from the last page. A short verification code goes in the browser, on the page that asks for it.";
 
 #[derive(Debug, Clone, Copy)]
 pub struct HelperTimeouts {
