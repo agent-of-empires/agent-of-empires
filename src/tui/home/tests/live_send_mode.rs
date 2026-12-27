@@ -1244,21 +1244,22 @@ fn assert_reopens_with_hello(
     refusal: &str,
     unknown: bool,
 ) {
-    assert_eq!(
-        env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
-        Some(refusal),
-        "{case}: the refusal shows"
-    );
+    let message = env.view.info_dialog.as_ref().unwrap().message();
+    if unknown {
+        assert!(message.starts_with(refusal), "{case}: refusal is first");
+        assert!(
+            message.contains("Runtime change:"),
+            "{case}: diagnostics are retained"
+        );
+    } else {
+        assert_eq!(message, refusal, "{case}: the refusal shows");
+    }
     assert!(
         env.view.send_message_dialog.is_none(),
         "{case}: the send dialog waits under the refusal"
     );
     let _ = env.view.handle_key(key(KeyCode::Enter), None);
     assert!(env.view.info_dialog.is_none(), "{case}");
-    assert!(
-        env.view.send_message_dialog.is_some(),
-        "{case}: the send dialog reopens"
-    );
     let confirm = |env: &TestEnv| {
         env.view
             .confirm_dialog
@@ -1266,6 +1267,10 @@ fn assert_reopens_with_hello(
             .map(|dialog| dialog.action().to_owned())
     };
     if unknown {
+        assert!(
+            env.view.send_message_dialog.is_none(),
+            "{case}: no send covers confirmation"
+        );
         assert_eq!(
             confirm(env).as_deref(),
             Some("resolve_indeterminate"),
@@ -1276,6 +1281,8 @@ fn assert_reopens_with_hello(
             Some(id),
             "{case}"
         );
+        // Resolving requires a live command transport and the applied canonical snapshot.
+        let _reconnected = env.view.session_feed.command_driver_for_test();
         assert!(
             env.view.handle_key(key(KeyCode::Enter), None).is_none(),
             "{case}: Unlock"
@@ -1293,10 +1300,73 @@ fn assert_reopens_with_hello(
         );
     }
     assert_eq!(confirm(env), None, "{case}");
+    assert!(
+        env.view.send_message_dialog.is_some(),
+        "{case}: the send dialog reopens after resolution"
+    );
     let resent = env.view.handle_key(key(KeyCode::Enter), None);
     assert!(
         matches!(&resent, Some(Action::SendMessage(session, message)) if session == id && message == "hello"),
         "{case}: {resent:?}"
+    );
+}
+
+/// A feed update that wakes input must not install a new modal under that key.
+#[test]
+#[serial]
+fn native_drop_defers_dialogs_and_preserves_refusal_diagnostics() {
+    use crate::daemon::SessionMutation;
+    use crate::tui::home::live_send::LiveSendTarget;
+    use crate::tui::home::send::NATIVE_UNAVAILABLE;
+    let (mut env, native, ids) = a_pending_send(2, "hello");
+    env.view
+        .session_feed
+        .submit(ids[1].clone(), SessionMutation::Stop)
+        .unwrap();
+    drop(native);
+    assert!(env.view.apply_session_feed_before_input());
+    assert!(env.view.info_dialog.is_none());
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(env.view.pending_indeterminate_resolution.is_none());
+    assert_eq!(env.view.pending_indeterminate_queue.len(), 2);
+    assert_eq!(
+        env.view
+            .send_drafts
+            .get(&(ids[0].clone(), LiveSendTarget::Agent))
+            .map(String::as_str),
+        Some("hello")
+    );
+    // The Enter that woke the feed cannot unlock an unseen confirmation.
+    let _ = env.view.handle_key(key(KeyCode::Enter), None);
+    for id in &ids {
+        assert!(!env.view.session_feed.can_submit(id));
+    }
+    assert!(env.view.pending_indeterminate_resolution.is_none());
+
+    env.view.apply_session_feed();
+    let refusal = env.view.info_dialog.as_ref().unwrap();
+    assert_eq!(refusal.title(), "Send Failed");
+    assert!(refusal.message().starts_with(NATIVE_UNAVAILABLE));
+    for id in &ids {
+        assert!(refusal.message().contains(id));
+    }
+    assert!(env.view.confirm_dialog.is_none());
+    // Dismissed refusal now draws the first confirmation before any Send dialog.
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.info_dialog.is_none());
+    assert!(env.view.confirm_dialog.is_some());
+    assert!(env.view.send_message_dialog.is_none());
+    let _reconnected = env.view.session_feed.command_driver_for_test();
+    for _ in &ids {
+        let resolving = env.view.pending_indeterminate_resolution.clone().unwrap();
+        assert!(!env.view.session_feed.can_submit(&resolving));
+        assert!(env.view.handle_key(key(KeyCode::Enter), None).is_none());
+        assert!(env.view.session_feed.can_submit(&resolving));
+    }
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(env.view.send_message_dialog.is_some());
+    assert!(
+        matches!(env.view.handle_key(key(KeyCode::Enter), None), Some(Action::SendMessage(id, text)) if id == ids[0] && text == "hello")
     );
 }
 

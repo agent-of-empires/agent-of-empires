@@ -101,6 +101,73 @@ fn cancelled_or_failed_resolution_keeps_the_real_quarantine_recoverable() {
     );
 }
 
+#[test]
+#[serial]
+fn command_error_does_not_promote_confirmation_before_input() {
+    let mut env = create_test_env_empty();
+    let lost = env.view.session_feed.command_driver_for_test();
+    env.view
+        .session_feed
+        .submit("a".into(), SessionMutation::Stop)
+        .unwrap();
+    drop(lost);
+    assert!(env.view.apply_session_feed_before_input());
+    assert!(!env.view.session_feed.can_submit("a"));
+    assert_eq!(env.view.pending_indeterminate_queue.len(), 1);
+    assert!(env.view.info_dialog.is_none());
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(env.view.pending_indeterminate_resolution.is_none());
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
+    assert!(!env.view.session_feed.can_submit("a"));
+    assert!(env.view.apply_session_feed());
+    assert_eq!(
+        env.view.pending_indeterminate_resolution.as_deref(),
+        Some("a")
+    );
+    assert!(env.view.confirm_dialog.is_some());
+}
+
+#[test]
+#[serial]
+fn known_command_error_preserves_visible_send_refusal() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    let mut command = env.view.session_feed.command_driver_for_test();
+    env.view.refuse_send(
+        &id,
+        LiveSendTarget::Agent,
+        "session",
+        "draft",
+        "Native interaction is unavailable",
+    );
+    env.view
+        .session_feed
+        .submit(id.clone(), SessionMutation::Stop)
+        .unwrap();
+    assert_eq!(
+        command(Err("Stop was refused".into())).map(|(id, _)| id),
+        Some(id.clone())
+    );
+    assert!(env.view.apply_session_feed_before_input());
+    assert_eq!(
+        env.view.info_dialog.as_ref().unwrap().message(),
+        "Native interaction is unavailable"
+    );
+    env.view.apply_session_feed();
+    let dialog = env.view.info_dialog.as_ref().unwrap();
+    assert_eq!(dialog.title(), "Send Failed");
+    assert!(dialog
+        .message()
+        .starts_with("Native interaction is unavailable"));
+    assert!(dialog.message().contains("Stop was refused"));
+    assert!(env.view.confirm_dialog.is_none());
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
+    assert!(env.view.send_message_dialog.is_some());
+}
+
 fn reopen_resolution(env: &mut TestEnv, expected: &str) {
     env.view.handle_key(
         KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
