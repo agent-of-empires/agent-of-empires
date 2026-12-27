@@ -52,7 +52,8 @@ export function ServerSwitcher({
           href={s === own ? undefined : s.address}
           onClick={() => {
             closeMenu();
-            if (s === own) triggerRef.current?.focus();
+            // A link opened in another tab leaves this page here.
+            triggerRef.current?.focus();
           }}
         >
           {s.name}
@@ -138,13 +139,7 @@ export function ServerSwitcher({
           {items}
         </ContextMenu>
       )}
-      {adding && (
-        <AddServerDialog
-          onSave={(server) => addServer(server)}
-          onClose={() => setAdding(false)}
-          returnFocusTo={triggerRef}
-        />
-      )}
+      {adding && <AddServerDialog onSave={addServer} onClose={() => setAdding(false)} returnFocusTo={triggerRef} />}
     </div>
   );
 }

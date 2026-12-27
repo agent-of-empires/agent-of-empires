@@ -41,6 +41,12 @@ test("the switcher adds a server by keyboard, gives the focus back, and opens th
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
   await switcher.click();
+  const tab = page.context().waitForEvent("page");
+  await page.getByRole("menuitemradio", { name: "Work" }).click({ modifiers: ["ControlOrMeta"] });
+  await (await tab).close();
+  await expect(switcher).toBeFocused();
+
+  await switcher.click();
   await page.getByRole("menuitemradio", { name: "Work" }).press("Space");
   await expect(page).toHaveURL("https://work.example.com/");
   // A server too old to have the switcher has no other way back.
