@@ -68,7 +68,7 @@ A daemon can die mid-turn, and the next one adopts the turn from the runner. So 
 
 `lease: {id, kind: busy|task|compaction, op: acquire|renew|release, ttl_ms}` holds the session as working without further frames. `ttl_ms` is 1 to 3,600,000 and required for acquire and renew. A lease expires on its own, so a dead proxy drains. A live `busy` or `task` lease suppresses the silent-orphan and between-prompt watchdogs; any live lease but a wakeup-only one refuses a conversation reset. Replayed history never grants a lease, and a conversation reset releases every lease.
 
-A lease first acquired on a frame that carries `wakeup` is wakeup-only: it covers only that wakeup. Its renewals keep that, even one that arrives after it expired, until it is released. Other work needs a lease with another id, and a live lease that already covers work never becomes wakeup-only. A wakeup-only lease holds the watchdogs as any `busy` or `task` lease does, with one exception: while a rejected `rate_limit` window that would park is kept, it does not stop an unprompted turn from ending and parking.
+A lease first acquired on a frame that carries `wakeup` is wakeup-only: it covers only that wakeup. Its renewals keep that, even one that arrives after it expired, until it is released. Other work needs a lease with another id, and a live lease that already covers work never becomes wakeup-only. A wakeup-only lease holds the watchdogs as any `busy` or `task` lease does, with one exception: while a rejected `rate_limit` window that would park is kept, it does not stop an unprompted turn from ending and parking. The mark lives in one daemon connection, so after a daemon restart a renewal without `wakeup` counts as work, and at most 256 marks are kept.
 
 ## Lifecycle primitives
 

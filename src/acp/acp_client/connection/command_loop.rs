@@ -640,6 +640,9 @@ impl Session {
                 // id back up from the ingress on its next iteration.
                 self.session_from_storage = false;
                 self.shared.turns.end(owner);
+                // Before the replay below, which may arm the new conversation.
+                clear_captured_rejections(&self.shared.rate_limit_rejections);
+                self.shared.between_prompt.deactivate();
                 for event in self.shared.aoe.session_reset() {
                     self.shared.emit(event).await;
                 }

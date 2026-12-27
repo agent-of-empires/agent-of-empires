@@ -922,6 +922,54 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
     }
 }
 
+/// A rejected window with no reset never expires, so a reset must drop it.
+#[tokio::test]
+async fn a_reset_drops_the_rejected_window_of_the_old_conversation() {
+    let mut fake = spawn_fake_connection("s-clear", None, false, |_| Vec::new()).await;
+    let update = |session_id: &str, fields: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session_id}","update":{{"sessionUpdate":"usage_update","used":10,"size":100,{fields}}}}}}}"#
+        )
+    };
+    // Without a cost it is captured and arms no turn, so the idle tick cannot race the reset.
+    let window =
+        r#""_meta":{"_claude/rateLimit":{"status":"rejected","rateLimitType":"five_hour"}}"#;
+    write_line(&fake.agent_write, &update("s-clear", window)).await;
+    let mut seen = Vec::new();
+    collect_connection_events_until(&mut fake, &mut seen, |e| {
+        matches!(e, Event::UsageUpdated { .. })
+    })
+    .await;
+
+    let (respond_to, reset) = oneshot::channel();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    fake.cmd_tx
+        .send(ClientCmd::ResetSession {
+            text: "/clear".into(),
+            deadline,
+            respond_to,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(reset.await, Ok(ResetSessionOutcome::Reset { .. })));
+    collect_connection_events_until(
+        &mut fake,
+        &mut seen,
+        |e| matches!(e, Event::Stopped { reason, .. } if reason == "session_reset"),
+    )
+    .await;
+
+    let cost = r#""cost":{"amount":0.1,"currency":"USD"}"#;
+    write_line(&fake.agent_write, &update("s-clear-reset-1", cost)).await;
+    let events = collect_terminal(&mut fake).await;
+    assert!(
+        matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason != "rate_limited"),
+        "{events:?}"
+    );
+    fake.agent.abort();
+    let _ = fake.agent.await;
+}
+
 const MODE_OPTIONS: &str = r#"[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"default","name":"Manual"}]}]"#;
 
 /// An adapter that starts in Auto (claude-agent-acp 0.101.0+) keeps it when no

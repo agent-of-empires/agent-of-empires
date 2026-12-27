@@ -36,6 +36,7 @@ use crate::acp::acp_client::errors::{acp_internal_error, AcpError, IncompatibleA
 use crate::acp::acp_client::handshake::{build_initialize_request, should_fork};
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::pre_assignment::CarriedPrompts;
+use crate::acp::acp_client::rate_limit::clear_captured_rejections;
 use crate::acp::acp_client::session_identity::ordered_session_request;
 
 /// Fully silent grace after reattaching to an in-flight turn.
@@ -443,6 +444,7 @@ fn spawn_resume_idle_watchdog(
                             reason: "reattach_idle".into(),
                             initiator: None,
                         };
+                        clear_captured_rejections(&shared.rate_limit_rejections);
                         shared.turns.end(Some(owner));
                         shared.observe_turn_text(&event);
                         permit.send(event);
