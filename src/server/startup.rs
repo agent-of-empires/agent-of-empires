@@ -1000,8 +1000,8 @@ pub(crate) async fn start_server(
     let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
-    let mut started_tunnel = tunnel_handle.lock().await;
-    *started_tunnel = if remote || tailnet {
+    if remote || tailnet {
+        let mut started_tunnel = tunnel_handle.lock().await;
         // Choosing and starting the tunnel is the part that can hang, so it shares one deadline.
         let handle = until_terminated(&terminated, within_tunnel_deadline(tunnel_deadline, async {
             if tailnet {
@@ -1047,30 +1047,40 @@ pub(crate) async fn start_server(
         }))
         .await?;
 
+        let url = handle.url.clone();
+        let mode_label = handle.mode_label();
+        let stable_origin = handle.is_stable_origin();
+        let funnel_reach = handle.funnel_reach();
+        // Start health monitor (uses CancellationToken internally)
+        handle.spawn_health_monitor();
+        // Released before the steps below, so that a forced exit can remove the route.
+        *started_tunnel = Some(handle);
+        drop(started_tunnel);
+
         let tunnel_url_with_token = if let Some(ref token) = auth_token {
-            format!("{}/?token={}", handle.url, token)
+            format!("{}/?token={}", url, token)
         } else {
-            handle.url.clone()
+            url.clone()
         };
 
         // Print QR code unless running as daemon
         if !is_daemon {
             eprintln!(
                 "Remote access via {} (URL is {}).",
-                match handle.mode_label() {
+                match mode_label {
                     "tailscale" => "Tailscale Funnel",
                     "tailnet" => "Tailscale Serve (tailnet only)",
                     "tunnel" => "Cloudflare tunnel",
                     other => other,
                 },
-                if handle.is_stable_origin() {
+                if stable_origin {
                     "stable across restarts"
                 } else {
                     "temporary; rotates on restart"
                 }
             );
             tunnel::print_qr_code(&tunnel_url_with_token);
-            if !handle.is_stable_origin() {
+            if !stable_origin {
                 eprintln!(
                     "\nNote: this Cloudflare quick tunnel URL changes on every restart.\n\
                  Installed PWAs (home-screen apps) break when the URL changes.\n\
@@ -1085,7 +1095,7 @@ pub(crate) async fn start_server(
             // Written before the first publish so `--status` words its notice for this mode.
             // serve.mode lets the TUI reattach to a running daemon and render the right
             // transport label.
-            let mode = format!("{}\n", handle.mode_label());
+            let mode = format!("{}\n", mode_label);
             if let Err(e) = tokio::fs::write(app_dir.join("serve.mode"), mode).await {
                 tracing::debug!(target: "http.middleware", "Failed to write serve.mode: {e}");
             }
@@ -1095,10 +1105,10 @@ pub(crate) async fn start_server(
         // plus a loopback alternate so same-host clients do not round-trip
         // through the tunnel and hit the passphrase wall.
         let serve_url = Arc::new(RemoteServeUrl::new(
-            handle.url.clone(),
+            url.clone(),
             local_port,
-            handle.funnel_reach(),
-            if handle.mode_label() == "tailnet" {
+            funnel_reach,
+            if mode_label == "tailnet" {
                 FunnelReach::Tailnet
             } else {
                 FunnelReach::Ours
@@ -1106,11 +1116,6 @@ pub(crate) async fn start_server(
         ));
         serve_url.publish(&token_manager).await;
         remote_serve_url = Some(serve_url);
-
-        // Start health monitor (uses CancellationToken internally)
-        handle.spawn_health_monitor();
-
-        Some(handle)
     } else if core_only {
         println!("aoe core daemon listening on {}", socket_path.display());
         let app_dir = crate::session::get_app_dir()?;
@@ -1120,7 +1125,6 @@ pub(crate) async fn start_server(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        None
     } else {
         let make_url = |h: &str| dashboard_url(h, local_port, auth_token.as_deref());
 
@@ -1197,12 +1201,11 @@ pub(crate) async fn start_server(
                 tracing::debug!(target: "http.middleware", "Failed to write serve.mode: {e}");
             }
         }
-
-        None
-    };
+    }
 
     // Coarse exposure label for telemetry, read straight from the resolved transport so it
     // cannot drift from what was actually spawned.
+    let started_tunnel = tunnel_handle.lock().await;
     let serve_mode: &'static str = started_tunnel
         .as_ref()
         .map(|h| h.mode_label())
@@ -1628,12 +1631,6 @@ pub(crate) async fn start_server(
         .as_ref()
         .map(|_| state.lifecycle.install_commit_observer());
 
-    // A forced exit cannot reap plugin workers, so from here a signal waits for the normal
-    // shutdown.
-    forced_exit.abort();
-    // Launch plugin workers for every active plugin that declares a runtime.
-    // Non-blocking: each worker runs in its own supervised task. A daemon with
-    // no community plugin workers (the common case) does nothing here.
     if let Some(host) = state.plugin_host.clone() {
         // Record the sessions on disk before a worker can list them, so a change made after
         // its list is reported against that baseline instead of being absorbed into it.
@@ -1649,8 +1646,16 @@ pub(crate) async fn start_server(
         }
         // Subscribe before any worker can register, or a transition published meanwhile has no
         // forwarder to carry it.
-        plugin_status::spawn_forwarder(state.clone(), host.clone());
+        plugin_status::spawn_forwarder(state.clone(), host);
         progress.step();
+    }
+    // A forced exit cannot reap plugin workers, so from here a signal waits for the normal
+    // shutdown.
+    forced_exit.abort();
+    // Launch plugin workers for every active plugin that declares a runtime.
+    // Non-blocking: each worker runs in its own supervised task. A daemon with
+    // no community plugin workers (the common case) does nothing here.
+    if let Some(host) = &state.plugin_host {
         host.start(&crate::plugin::registry()).await;
         api::spawn_auto_start(&state);
     }
