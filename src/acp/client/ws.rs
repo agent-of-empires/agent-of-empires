@@ -34,7 +34,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{self, HeaderName, HeaderValue};
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tokio_tungstenite::tungstenite::Message;
@@ -100,8 +100,11 @@ pub enum WsMessage {
     },
 }
 
-/// The one message a client sends: its user has the session open, not only a preview of it.
-pub const OPENED_FRAME: &str = r#"{"kind":"opened"}"#;
+/// What the client of a `preview=1` stream sends when its user opens the session or leaves it.
+#[derive(Debug, serde::Serialize, Deserialize)]
+pub struct PreviewOpened {
+    pub opened: bool,
+}
 
 /// Handle to a running WebSocket reader task. Drop or call
 /// [`Self::shutdown`] to close the connection.
@@ -114,7 +117,7 @@ pub struct WsHandle {
     /// codebase (`state.shutdown`, tunnel watchdog) and avoids the
     /// `Option<Sender>` dance because cancellation is idempotent.
     shutdown: tokio_util::sync::CancellationToken,
-    opened: Arc<tokio::sync::Notify>,
+    opened: watch::Sender<bool>,
     /// Drop-cancel: restores the prior `mpsc::Sender`-drop semantics
     /// from before #1295. Without this, dropping a `WsHandle` without
     /// an explicit `shutdown().await` would leave `reader_loop` parked
@@ -141,7 +144,7 @@ impl WsHandle {
             task: tokio::spawn(async {}),
             _drop_guard: shutdown.clone().drop_guard(),
             shutdown,
-            opened: Arc::default(),
+            opened: watch::Sender::default(),
         }
     }
 
@@ -155,9 +158,10 @@ impl WsHandle {
         self.rx.try_recv()
     }
 
-    /// Send [`OPENED_FRAME`].
-    pub fn mark_opened(&self) {
-        self.opened.notify_one();
+    /// Tell the server when this stream turns from a preview into the open session, or back.
+    pub fn set_opened(&self, opened: bool) {
+        self.opened
+            .send_if_modified(|was| std::mem::replace(was, opened) != opened);
     }
 
     /// Ask the reader task to send a Close frame and finish cleanly.
@@ -194,6 +198,7 @@ pub async fn connect(
 /// frames. A consumer that renders only the folded projections (the native
 /// structured view since Tier 1.3) passes `forward_frames: false` so the
 /// replayed events are not shipped on every open, except failed handoffs.
+/// The stream counts as a preview until [`WsHandle::set_opened`].
 pub async fn connect_with(
     endpoint: &DaemonEndpoint,
     session_id: &str,
@@ -201,7 +206,7 @@ pub async fn connect_with(
     forward_frames: bool,
 ) -> Result<WsHandle, WsError> {
     let query = format!(
-        "since={since}&frames={}&handoffs=1&protocol={RUNTIME_PROTOCOL_VERSION}",
+        "since={since}&frames={}&handoffs=1&preview=1&protocol={RUNTIME_PROTOCOL_VERSION}",
         u8::from(forward_frames)
     );
     open(endpoint, session_id, &query).await
@@ -287,12 +292,12 @@ where
     let (frame_tx, frame_rx) = mpsc::channel(64);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let _drop_guard = shutdown.clone().drop_guard();
-    let opened = Arc::<tokio::sync::Notify>::default();
+    let opened = watch::Sender::default();
     let task = tokio::spawn(reader_loop(
         stream,
         frame_tx,
         shutdown.clone(),
-        opened.clone(),
+        opened.subscribe(),
     ));
     Ok(WsHandle {
         rx: frame_rx,
@@ -369,7 +374,7 @@ async fn reader_loop<S>(
     mut stream: WebSocketStream<S>,
     tx: mpsc::Sender<Result<WsMessage, WsError>>,
     shutdown: tokio_util::sync::CancellationToken,
-    opened: Arc<tokio::sync::Notify>,
+    mut opened: watch::Receiver<bool>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -385,8 +390,11 @@ async fn reader_loop<S>(
                     .await;
                 return;
             }
-            _ = opened.notified() => {
-                let _ = stream.send(Message::text(OPENED_FRAME)).await;
+            Ok(()) = opened.changed() => {
+                let opened = *opened.borrow_and_update();
+                if let Ok(frame) = serde_json::to_string(&PreviewOpened { opened }) {
+                    let _ = stream.send(Message::text(frame)).await;
+                }
             }
             next = stream.next() => {
                 match next {

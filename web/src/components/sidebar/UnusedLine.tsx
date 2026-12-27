@@ -36,17 +36,26 @@ export function UnusedLine({ ids, offline, onRefresh }: Props) {
     void save("mark_and_archive", () => reportInfo("Unused Sessions are now archived after 7 days"));
 
   const stopMarking = async () => {
-    const before = (await fetchSettings())?.session?.unused_sessions ?? "mark";
-    const undo = () => void save(before);
-    await save("off", () => toastBus.handler?.infoAction("Unused Sessions are no longer marked", "Undo", undo));
+    const before = (await fetchSettings())?.session?.unused_sessions;
+    const done = "Unused Sessions are no longer marked";
+    await save("off", () => {
+      if (before) toastBus.handler?.infoAction(done, "Undo", () => void save(before));
+      else reportInfo(done);
+    });
   };
 
   const archiveAll = async () => {
     const outcome = await archiveUnusedSessions(ids);
     onRefresh?.();
-    const failed = outcome ? outcome.failed.length : ids.length;
-    if (failed > 0) reportError(`Could not archive ${countSessions(failed)}`);
-    if (!outcome?.archived.length) return;
+    if (!outcome) {
+      reportError("AoE didn't answer, so some Sessions may be archived already. Check the list before you try again.");
+      return;
+    }
+    if (outcome.failed.length > 0) {
+      const failed = countSessions(outcome.failed.length);
+      reportError(`Could not archive ${failed}, still in the list. Try again in a moment.`);
+    }
+    if (outcome.archived.length === 0) return;
     const done = `Archived ${countSessions(outcome.archived.length)}`;
     if (outcome.automatic) reportInfo(done);
     else toastBus.handler?.infoAction(done, "Archive automatically", archiveAutomatically);

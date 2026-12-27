@@ -110,8 +110,7 @@ it("archives the unused Sessions in one click, then offers to do it automaticall
   fireEvent.click(within(screen.getByRole("group", { name: "Unused Sessions" })).getByText("Archive all"));
   await waitFor(() => expect(infoAction).toHaveBeenCalled());
   expect(onRefresh).toHaveBeenCalled();
-  const [message, label, accept] = infoAction.mock.calls[0]!;
-  expect([message, label]).toEqual(["Archived 2 Sessions", "Archive automatically"]);
+  const [, , accept] = infoAction.mock.calls[0]!;
   accept();
   const changes = fetchSpy.mock.calls.filter(([, init]) => init?.body);
   expect(changes.map(([url, init]) => [url, JSON.parse(init!.body as string)])).toEqual([

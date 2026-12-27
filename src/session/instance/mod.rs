@@ -817,9 +817,9 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<Timestamp>,
 
-    /// The unused count (`session::unused`) starts here when this is later than the last use:
-    /// an Unarchive, an ended Snooze, or the last time the Daemon found an old count kept, by a
-    /// pin for example. Additive: no migration.
+    /// The unused count (`session::unused`) starts here when this is later than the last use. Set
+    /// by Unarchive, Restore, a pin and the end of a Snooze, and by the Daemon for a Session that
+    /// is opened, at work or kept. Additive: no migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unused_reset_at: Option<Timestamp>,
 

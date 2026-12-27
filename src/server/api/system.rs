@@ -1101,6 +1101,8 @@ async fn save_settings_patch(
                 })
                 .await;
             if let Ok((Ok((config, changed)), _)) = &ran {
+                // Which Sessions are unread, and so in use, hangs on this one.
+                crate::session::set_unread_enabled(config.session.unread_indicator);
                 let unused_sessions = config.session.unused_sessions;
                 crate::server::unused::setting_saved(&saved_state, unused_sessions).await;
                 // No-op and restart-only edits preserve temporary runtime filters.

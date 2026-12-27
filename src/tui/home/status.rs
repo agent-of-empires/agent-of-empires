@@ -1418,6 +1418,11 @@ impl HomeView {
         if let Some(result) = namespace {
             let intent = self.pending_namespace_intent.take();
             match result {
+                Err(CommandFailure::Rejected(cause))
+                    if matches!(&intent, Some(NamespaceIntent::ArchiveUnused)) =>
+                {
+                    self.unused_not_archived(&cause);
+                }
                 Err(
                     CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
                 ) => {

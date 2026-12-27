@@ -44,14 +44,20 @@ impl Instance {
 mod tests {
     use super::*;
 
+    fn unused_row() -> Instance {
+        let mut row = Instance::new("unused", "/tmp/unused");
+        row.created_at = Timestamp::now() - Duration::days(10);
+        row
+    }
+
+    fn since(row: &Instance) -> Option<Timestamp> {
+        row.unused_since(&HashSet::new())
+    }
+
     #[test]
     fn counts_from_the_last_use_unless_the_row_is_kept() {
-        let ago = |days| Timestamp::now() - Duration::days(days);
-        let since = |row: &Instance| row.unused_since(&HashSet::new());
-        let used = ago(10);
-        let mut row = Instance::new("unused", "/tmp/unused");
-        row.created_at = used;
-        assert_eq!(since(&row), Some(used));
+        let row = unused_row();
+        assert_eq!(since(&row), Some(row.created_at));
         let pinned = HashSet::from([row.workspace_id()]);
         assert_eq!(row.unused_since(&pinned), None, "its workspace is pinned");
 
@@ -72,11 +78,15 @@ mod tests {
             keep(&mut row);
             assert_eq!(since(&row), None, "{name}");
         }
+    }
 
-        row.snoozed_until = Some(ago(4));
+    #[test]
+    fn the_end_of_what_kept_a_session_restarts_its_count() {
+        let mut row = unused_row();
+        row.snoozed_until = Some(Timestamp::now() - Duration::days(4));
         assert_eq!(since(&row), row.snoozed_until, "snooze that ran out");
 
-        let restarts: [(&str, fn(&mut Instance)); 3] = [
+        let restarts: [(&str, fn(&mut Instance)); 4] = [
             ("snooze ended early", |row| row.unsnooze()),
             ("unarchive", |row| {
                 row.archive();
@@ -86,12 +96,17 @@ mod tests {
                 row.trash();
                 row.untrash();
             }),
+            ("short pin", |row| {
+                row.pin();
+                row.unpin();
+            }),
         ];
+        let (before, last_use) = (Timestamp::now(), row.last_activity_at());
         for (name, restart) in restarts {
             let mut row = row.clone();
             restart(&mut row);
-            assert!(since(&row) > Some(ago(1)), "{name}");
-            assert_eq!(row.last_activity_at(), used, "{name} is not a use");
+            assert!(since(&row) >= Some(before), "{name}");
+            assert_eq!(row.last_activity_at(), last_use, "{name} is not a use");
         }
     }
 }

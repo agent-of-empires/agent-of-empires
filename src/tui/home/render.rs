@@ -1089,6 +1089,7 @@ impl HomeView {
         self.footer_buttons.clear();
         self.tips_badge_rect = None;
         self.web_link_rect = None;
+        self.asked = None;
         self.home_ask_targets.clear();
         self.setting_notice_dismiss = None;
         self.update_bar_drawn = false;
@@ -1249,7 +1250,7 @@ impl HomeView {
             next_row += 1;
             i
         });
-        let ask_idx = ask.map(|_| {
+        let ask_idx = ask.as_ref().map(|_| {
             let i = next_row;
             next_row += 1;
             i
@@ -1368,6 +1369,7 @@ impl HomeView {
         }
         if let (Some(idx), Some(ask)) = (ask_idx, ask) {
             self.render_home_ask(frame, main_chunks[idx], theme, ask.text());
+            self.asked = Some(ask);
         }
         if let (Some(idx), Some(rows)) = (setting_notice_idx, setting_notice.as_deref()) {
             self.render_setting_notice(frame, main_chunks[idx], theme, rows);

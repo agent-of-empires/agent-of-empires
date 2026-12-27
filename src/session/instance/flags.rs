@@ -621,6 +621,7 @@ impl Instance {
         self.ignored_at = None;
         self.snoozed_until = None;
         self.hidden_at = None;
+        self.restart_unused_count();
     }
 
     pub fn unpin(&mut self) {

@@ -22,7 +22,7 @@ pub async fn archive_unused_sessions(
         Err(error) => return error.into_response(),
     };
     let setting = crate::server::unused::setting().await;
-    let (archived, failed) = archive_unused(&state, body.ids).await;
+    let (archived, failed) = archive_unused(&state, body.ids, false).await;
     let outcome = ArchiveUnusedOutcome {
         archived,
         failed,
@@ -34,37 +34,55 @@ pub async fn archive_unused_sessions(
         }
         Err(_) => crate::server::api::api_error_with_code_header(
             ApiErrorCode::OutcomeUnconfirmed,
-            "The Sessions may have been archived, but no receipt could be published",
+            "Some Sessions may be archived already. Check the list before trying again.",
         ),
     }
 }
 
-/// The Sessions archived and those that failed; one used in the meantime is neither.
+/// The Sessions archived and those that failed. One used in the meantime is in neither list.
 pub(crate) async fn archive_unused(
     state: &Arc<AppState>,
     ids: Vec<String>,
+    automatic: bool,
 ) -> (Vec<String>, Vec<String>) {
-    let responses: Vec<_> = stream::iter(ids)
+    let mut outcomes = stream::iter(ids)
         .map(|id| async move {
-            let body = UpdateArchiveBody {
-                archived: true,
-                kill_pane: true,
-            };
-            let response = lifecycle::set_archived(state.clone(), id.clone(), body, true).await;
-            (id, response)
+            let archived = archive_if_unused(state, &id, automatic).await;
+            (id, archived)
         })
-        .buffer_unordered(MAX_PARALLEL)
-        .collect()
-        .await;
+        .buffer_unordered(MAX_PARALLEL);
     let (mut archived, mut failed) = (Vec::new(), Vec::new());
-    for (id, response) in responses {
-        let status = response.status();
-        let code = ApiErrorCode::from_headers(status, response.headers(), false);
-        if status.is_success() {
-            archived.push(id);
-        } else if status != StatusCode::NOT_FOUND && code != Some(ApiErrorCode::StaleTarget) {
-            failed.push(id);
+    while let Some((id, outcome)) = outcomes.next().await {
+        match outcome {
+            Some(true) => archived.push(id),
+            Some(false) => failed.push(id),
+            None => {}
         }
     }
     (archived, failed)
+}
+
+/// Whether the Session is archived now, or `None` for one in use or gone.
+async fn archive_if_unused(state: &Arc<AppState>, id: &str, automatic: bool) -> Option<bool> {
+    match crate::server::unused::still_unused(state, id, automatic).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            tracing::warn!(target: "session.unused", session = %id, "not archived: {error:#}");
+            return Some(false);
+        }
+    }
+    let body = UpdateArchiveBody {
+        archived: true,
+        kill_pane: true,
+    };
+    let response = lifecycle::set_archived(state.clone(), id.to_owned(), body, true).await;
+    let status = response.status();
+    let code = ApiErrorCode::from_headers(status, response.headers(), false);
+    if status == StatusCode::NOT_FOUND || code == Some(ApiErrorCode::StaleTarget) {
+        return None;
+    }
+    // An error can follow the save, so the row has the last word.
+    let rows = state.instances.read().await;
+    Some(status.is_success() || rows.iter().any(|row| row.id == id && row.is_archived()))
 }

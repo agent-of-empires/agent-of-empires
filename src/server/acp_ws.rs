@@ -21,7 +21,7 @@ const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 use super::pane::CLOSE_CODE_TRY_AGAIN_LATER;
 use super::session_service::SessionService;
 use super::{AcpBroadcastFrame, AppState};
-use crate::acp::client::OPENED_FRAME;
+use crate::acp::client::PreviewOpened;
 use crate::acp::event_store::last_replay_gap_end;
 use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName, Event};
 use crate::acp::transcript::TranscriptModel;
@@ -63,6 +63,10 @@ pub struct AcpWsQuery {
     /// Set `handoffs=1` to get raw `PromptHandoffFailed` frames, also with `frames=0`.
     #[serde(default)]
     pub handoffs: Option<u8>,
+    /// Set `preview=1` when the user only sees the session in passing, like the row under the
+    /// TUI's cursor. That is no use of it until the client sends [`PreviewOpened`].
+    #[serde(default)]
+    pub preview: Option<u8>,
     /// The runtime protocol version the client speaks; required from every client.
     #[serde(default)]
     pub protocol: Option<u16>,
@@ -98,6 +102,7 @@ pub async fn acp_ws(
     let forward_frames = q.frames.unwrap_or(1) != 0;
     let bounded = q.bounded.unwrap_or(1) != 0;
     let handoffs = q.handoffs == Some(1);
+    let preview = q.preview == Some(1);
     debug!(
         target: "acp.ws",
         session = %id,
@@ -118,12 +123,14 @@ pub async fn acp_ws(
                 forward_frames,
                 bounded,
                 handoffs,
+                preview,
             )
             .await
         })
         .into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle(
     mut socket: WebSocket,
     session_id: String,
@@ -132,7 +139,9 @@ async fn handle(
     forward_frames: bool,
     bounded: bool,
     handoffs: bool,
+    preview: bool,
 ) {
+    let mut _view = (!preview).then(|| crate::server::unused::open_view(&state, &session_id));
     // Clone the shutdown token so this handler exits promptly when the daemon receives
     // SIGINT/SIGTERM/SIGHUP, instead of holding axum's graceful drain open until the
     // browser tab decides to disconnect.
@@ -208,9 +217,6 @@ async fn handle(
 
     let mut shutting_down = false;
     let mut replay_incomplete = false;
-    // Set once the user opens the session: the terminal app also streams a preview of the row
-    // under its cursor.
-    let mut _view = None;
     loop {
         select! {
             _ = shutdown.cancelled() => {
@@ -226,8 +232,11 @@ async fn handle(
                         last_pong_at = Instant::now();
                         continue;
                     }
-                    Some(Ok(Message::Text(text))) if text.as_str() == OPENED_FRAME => {
-                        _view = Some(crate::server::unused::open_view(&state, &session_id));
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(PreviewOpened { opened }) = serde_json::from_str(&text) {
+                            _view = opened
+                                .then(|| crate::server::unused::open_view(&state, &session_id));
+                        }
                     }
                     Some(Ok(_)) => continue,
                     Some(Err(e)) => {

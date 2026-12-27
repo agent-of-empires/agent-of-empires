@@ -1893,6 +1893,49 @@ pub fn attached_session_names() -> anyhow::Result<HashSet<String>> {
     }
 }
 
+/// Names of aoe tmux sessions in use: a client is attached, a live view holds the size, or a
+/// command runs in one of the panes. The agent's own pane is left to the agent's status. `Err`
+/// means "don't know", as in [`attached_session_names`].
+pub fn busy_session_names() -> anyhow::Result<HashSet<String>> {
+    let format = "#{session_name}|#{session_attached}|#{@aoe_size_owner_hb}|#{@aoe_kind}|#{pane_dead}|#{pane_current_command}";
+    let mut command = tmux_query_command();
+    command.args(["list-panes", "-a", "-F", format]);
+    let output = TmuxCommandDeadline::new().run(&mut command)?;
+    if output.status.success() {
+        let panes = String::from_utf8_lossy(&output.stdout);
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        return Ok(parse_busy_sessions(&panes, now_ms));
+    }
+    // A server without sessions has no current target.
+    let empty = tmux_no_server_running(&output.stderr)
+        || output.stderr.trim_ascii() == b"no current target";
+    anyhow::ensure!(empty, "tmux list-panes returned {}", output.status);
+    Ok(HashSet::new())
+}
+
+fn parse_busy_sessions(panes: &str, now_ms: i64) -> HashSet<String> {
+    let mut busy = HashSet::new();
+    let mut previous = "";
+    for pane in panes.lines() {
+        let fields: Vec<&str> = pane.splitn(6, FIELD_SEP).collect();
+        let &[name, attached, heartbeat, marker, dead, command] = fields.as_slice() else {
+            continue;
+        };
+        // tmux lists the agent's own pane first. A container terminal has the agent's marker too.
+        let agents_own = std::mem::replace(&mut previous, name) != name
+            && SessionKind::of(name, Some(marker)) == Some(SessionKind::Agent)
+            && !name.starts_with(CONTAINER_TERMINAL_PREFIX);
+        let shown = attached != "0"
+            || heartbeat
+                .parse::<i64>()
+                .is_ok_and(|at| now_ms - at <= SIZE_OWNER_TTL.as_millis() as i64);
+        if shown || !agents_own && dead != "1" && !utils::is_shell_command(command) {
+            busy.insert(name.to_owned());
+        }
+    }
+    busy
+}
+
 fn find_escaped_tail_sep(line: &str, from: usize) -> Option<usize> {
     let bytes = line.as_bytes();
     let separator = ESCAPED_TAIL_SEP.as_bytes();
@@ -6315,6 +6358,38 @@ exit 1
                 "{:?}",
                 String::from_utf8_lossy(stderr)
             );
+        }
+    }
+
+    #[test]
+    fn a_session_is_busy_when_shown_or_running_something_beside_its_agent() {
+        let now_ms = 100_000;
+        let cases: [(&str, &str, &[&str], bool); 9] = [
+            ("agent alone", P, &["0||agent|0|claude"], false),
+            ("attached", P, &["1||agent|0|claude"], true),
+            ("live view", P, &["0|99000|agent|0|claude"], true),
+            ("ended live view", P, &["0|1000|agent|0|claude"], false),
+            (
+                "second pane",
+                P,
+                &["0||agent|0|claude", "0||agent|0|cargo"],
+                true,
+            ),
+            ("prompt", TERMINAL_PREFIX, &["0||term|0|-zsh"], false),
+            ("command", TERMINAL_PREFIX, &["0||term|0|cargo"], true),
+            ("dead pane", TERMINAL_PREFIX, &["0||term|1|cargo"], false),
+            (
+                "container terminal",
+                CONTAINER_TERMINAL_PREFIX,
+                &["0||agent|0|docker"],
+                true,
+            ),
+        ];
+        for (what, prefix, panes, busy) in cases {
+            let name = format!("{prefix}proj_abc12345");
+            let output: String = panes.iter().map(|p| format!("{name}|{p}\n")).collect();
+            let found = parse_busy_sessions(&output, now_ms);
+            assert_eq!(found.contains(&name), busy, "{what}");
         }
     }
 

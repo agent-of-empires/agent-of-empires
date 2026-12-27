@@ -535,7 +535,6 @@ export function useAcpConnection(
         };
         ws.onopen = () => {
           if (!isCurrentDial()) closeQuietly(ws);
-          else ws.send(JSON.stringify({ kind: "opened" }));
         };
         ws.onerror = () => {
           if (!isCurrentDial()) return;

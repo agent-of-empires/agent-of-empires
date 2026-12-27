@@ -466,7 +466,7 @@ Native clients classify errors from the status and one `AoE-Error-Code` response
 
 Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
 
-A client sends `{"kind":"opened"}` on this socket once its user has the session open. Until then the stream only counts as a preview of it, so the session can still become [unused](#post-apisessionsarchive-unused).
+A session counts as open, and so as used, while this socket is. A client that only previews it adds `preview=1`: the session can then still become [unused](#post-apisessionsarchive-unused), until the client sends `{"opened":true}` because its user opened it, and again after `{"opened":false}`.
 
 Raw events leave out `PromptHandoffFailed` (a stored prompt whose handoff to the worker failed) unless the client asks for it, because older clients of the same protocol version can't decode it. Add `handoffs=1` to `GET /api/sessions/{id}/acp/replay` for raw frames, or to `/sessions/{id}/acp/ws`, where it also works with `frames=0`. The event names the prompt's `row_id` and, in `failure`, the `outcome` (`refused` or `unknown`), the `reason` and the `attempt`: the `seq` of the `UserPromptSent` that failed. A later `UserPromptSent` with the same id is a new attempt, so ignore a failure whose `attempt` is not the prompt's latest `seq`. Transcript rows need no opt-in: they carry the same data as `prompt_seq` and `handoff_failure`.
 
@@ -1464,10 +1464,10 @@ restarted. Inspect the same Daemon and profile before issuing another restart.
 
 ## POST /api/sessions/archive-unused
 
-Archives the unused sessions in `{"ids": [...]}` and stops what runs in them. Returns
-`{"archived": [...], "failed": [...], "automatic": false}`; a session that is gone, or in use since the
-client read its `unused_since`, is in neither list. `automatic` is true when the Daemon archives unused
-sessions by itself. Read-only and CityHall Daemons refuse with `403`.
+Archives the unused sessions in `{"ids": [...]}` and stops what runs in them. The Daemon checks each one
+again right before. Returns `{"archived": [...], "failed": [...], "automatic": false}`; a session that is
+gone, or in use since the client read its `unused_since`, is in neither list. `automatic` is true when the
+Daemon archives unused sessions by itself. Read-only and CityHall Daemons refuse with `403`.
 
 ## POST /api/sessions/{id}/restart
 

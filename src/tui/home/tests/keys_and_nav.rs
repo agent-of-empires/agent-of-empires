@@ -547,27 +547,35 @@ async fn telemetry_ask_defers_to_an_answer_given_elsewhere() {
 
 #[tokio::test]
 #[serial]
-async fn one_key_archives_the_unused_sessions_and_offers_to_do_it_automatically() {
+async fn one_key_archives_the_unused_sessions_on_screen_then_offers_to_do_it_automatically() {
+    use super::super::ask::HomeAsk;
     use crate::daemon::{ArchiveUnusedBody, NamespaceMutation};
-    let mut unused = Instance::new("forgotten", "/tmp/forgotten");
-    unused.created_at = crate::time::Timestamp::now() - crate::time::Duration::days(4);
-    let used = Instance::new("current", "/tmp/current");
-    let id = unused.id.clone();
-    let mut env = seeded_env(test_home(), &[unused, used], false);
+    let days_ago = |days| crate::time::Timestamp::now() - crate::time::Duration::days(days);
+    let mut forgotten = Instance::new("forgotten", "/tmp/forgotten");
+    forgotten.created_at = days_ago(4);
+    let current = Instance::new("current", "/tmp/current");
+    let (id, current_id) = (forgotten.id.clone(), current.id.clone());
+    let mut env = seeded_env(test_home(), &[forgotten, current], false);
     let state = native_state(&["test"]).await;
     crate::server::unused::look(&state).await.unwrap();
     apply_published(&mut env.view, &state).await;
 
     let shown = render_home_to_string(&mut env.view, 140, 24);
-    assert!(shown.contains(" 1 unused Session: + archive · - don't mark these "));
     // The repository's header comes first and has the same name.
     let row = |title: &str| shown.lines().rfind(|line| line.contains(title)).unwrap();
-    assert!(row("forgotten").contains(" unused "));
-    assert!(!row("current").contains(" unused "));
+    assert!(row("forgotten").contains("unused"));
+    assert!(!row("current").contains("unused"));
 
-    let archive = NamespaceMutation::ArchiveUnused(ArchiveUnusedBody {
-        ids: vec![id.clone()],
-    });
+    // Another one becomes unused before the answer.
+    for row in state.instances.write().await.iter_mut() {
+        row.created_at = days_ago(4);
+    }
+    crate::server::unused::look(&state).await.unwrap();
+    apply_published(&mut env.view, &state).await;
+    assert!(env.view.is_marked_unused(&current_id));
+
+    let ids = vec![id.clone()];
+    let archive = NamespaceMutation::ArchiveUnused(ArchiveUnusedBody { ids });
     super::pickers_groups_sort::settle_namespace(&state, &mut env.view, archive, |view| {
         view.handle_key(key(KeyCode::Char('+')), None);
         Ok(())
@@ -576,10 +584,11 @@ async fn one_key_archives_the_unused_sessions_and_offers_to_do_it_automatically(
     .unwrap();
     assert!(env.view.get_instance(&id).unwrap().is_archived());
 
-    let offer = "Archived 1 Session. + archive automatically · - no ";
-    assert!(render_home_to_string(&mut env.view, 140, 24).contains(offer));
+    render_home_to_string(&mut env.view, 140, 24);
+    let offer = Some(HomeAsk::ArchiveAutomatically(1));
+    assert_eq!(env.view.asked, offer);
     env.view.handle_key(key(KeyCode::Char('-')), None);
-    assert!(!render_home_to_string(&mut env.view, 140, 24).contains(offer));
+    assert_ne!(env.view.home_ask(), offer);
 }
 
 fn setting_notice(key: &str, from: &str, to: &str) -> crate::session::config::SettingNotice {

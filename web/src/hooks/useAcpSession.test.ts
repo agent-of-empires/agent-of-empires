@@ -106,8 +106,6 @@ describe("reconnect (#1130)", () => {
     expect(sockets).toHaveLength(2);
     sockets[1]!.open();
     expect(result.current).toMatchObject({ reconnecting: false, retryCount: 0 });
-    // Without this the Daemon takes the stream for a preview and may archive the Session as unused.
-    expect(sockets[1]!.sent).toEqual(['{"kind":"opened"}']);
   });
 
   it("stops after the retry limit and dials again on manualReconnect", async () => {

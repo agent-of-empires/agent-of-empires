@@ -3630,7 +3630,7 @@ impl HomeView {
             // After the registry, so a user binding on `+` or `-` still wins. Only a
             // question on screen takes an answer.
             KeyCode::Char(c @ ('+' | '-'))
-                if !self.home_ask_targets.is_empty()
+                if self.asked.is_some()
                     && !self.home_takes_char(c)
                     && !key
                         .modifiers

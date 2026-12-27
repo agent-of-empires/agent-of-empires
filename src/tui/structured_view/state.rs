@@ -52,7 +52,7 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
-    /// The user opened this view, which began as the preview of a row.
+    /// The user has this view open; it began as the preview of a row.
     pub opened: bool,
     /// True once a reduced state has arrived since the socket last dropped or
     /// lagged. Gates actions with side effects the Daemon may have outdated.
@@ -538,10 +538,10 @@ impl StructuredViewState {
         }
     }
 
-    pub fn mark_opened(&mut self) {
-        self.opened = true;
+    pub fn set_opened(&mut self, opened: bool) {
+        self.opened = opened;
         if let Some(ws) = &self.ws {
-            ws.mark_opened();
+            ws.set_opened(opened);
         }
     }
 

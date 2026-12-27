@@ -209,6 +209,7 @@ impl HomeView {
             telemetry_ask: false,
             archived_unused: None,
             unused_setting_save: None,
+            asked: None,
             home_ask_targets: Vec::new(),
             setting_notices: Vec::new(),
             setting_notice_dismiss: None,
