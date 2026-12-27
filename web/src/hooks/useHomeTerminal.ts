@@ -29,7 +29,7 @@ interface Args {
 
 /** The home terminal and the panel that shows it on every page without a Session. */
 export function useHomeTerminal({ enabled, onPage, listed, sessions, observedById }: Args) {
-  const { panel, currentTabs, show, hide, closeTab } = usePagePanel();
+  const { panel, currentTabs, show, hide, hideIfUnchanged, closeTab } = usePagePanel();
   const [running, setRunning] = useState<number[]>([]);
   const tabAvailable = useCallback(
     (id: string) => {
@@ -65,21 +65,32 @@ export function useHomeTerminal({ enabled, onPage, listed, sessions, observedByI
   const active = panel.active && tabs.includes(panel.active) ? panel.active : (tabs[0] ?? null);
   const shown = enabled && onPage && panel.open && tabs.length > 0;
 
+  // Tabs whose Session a read holds now, or which the Daemon told this browser is trashed.
+  const held = useMemo(
+    () =>
+      panel.tabs.filter((id) => {
+        const { sessionId } = parseTerminalTabId(id)!;
+        return !!observedById[sessionId] || !!sessions.get(sessionId)?.trashed_at;
+      }),
+    [panel.tabs, observedById, sessions],
+  );
   // Closes with the last tab, or a restored Session would open it. The list can be older than a tab of a new or restored
-  // Session, so only a panel that had a tab closes, and only once a read has held the Session of each one left.
+  // Session, so only a panel that had a tab closes, and only once a read has held the Session of each one left or
+  // this browser trashed it.
   const hadTab = useRef(true);
   const seen = useRef(new Set(panel.tabs));
   useEffect(() => {
     /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- the list is polled */
+    for (const id of held) seen.current.add(id);
     if (!enabled || !listed) return;
-    for (const id of panel.tabs) if (observedById[parseTerminalTabId(id)!.sessionId]) seen.current.add(id);
     if (tabs.length > 0) hadTab.current = true;
     else if (panel.tabs.every((id) => seen.current.has(id))) {
-      if (panel.open && hadTab.current) hide();
+      // After a change from another browser tab, the next read judges again.
+      if (panel.open && hadTab.current && !hideIfUnchanged()) return;
       hadTab.current = false;
     }
     /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
-  }, [enabled, listed, observedById, panel, tabs, hide]);
+  }, [enabled, listed, held, panel, tabs, hideIfUnchanged]);
 
   /** Shows and focuses `tabId`; without one, the tab shown last, once "This computer" is among them. A shell that
    *  `remounts` takes focus once it is back. */

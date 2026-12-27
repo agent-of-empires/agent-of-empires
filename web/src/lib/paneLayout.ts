@@ -638,6 +638,9 @@ export interface PagePanelApi {
   /** Shows the panel on `tabId`, adding the tab if it is new. A Session's tab opens in the Sessions' docks too. */
   show: (tabId: TabId) => void;
   hide: () => void;
+  /** Hides the panel only while the stored layout is still the one `panel` came from: another browser tab may have
+   *  changed it since. Returns whether it did. */
+  hideIfUnchanged: () => boolean;
   /** Closes a tab here and in the Sessions' docks. The next active one is among those `available` shows, and without
    *  any the panel closes. */
   closeTab: (tabId: TabId, available: (id: TabId) => boolean) => void;
@@ -665,6 +668,11 @@ export function usePagePanel(): PagePanelApi {
     });
   }, []);
   const hide = useCallback(() => updateStore((s) => ({ ...s, page: { ...shownPage(s), open: false } })), []);
+  const hideIfUnchanged = useCallback(() => {
+    if (readStore() !== store) return false;
+    hide();
+    return true;
+  }, [store, hide]);
   const closeTab = useCallback((tabId: TabId, available: (id: TabId) => boolean) => {
     updateStore((s) => {
       const page = withoutPageTab(shownPage(s), tabId, available);
@@ -675,7 +683,7 @@ export function usePagePanel(): PagePanelApi {
       };
     });
   }, []);
-  return { panel, currentTabs, show, hide, closeTab };
+  return { panel, currentTabs, show, hide, hideIfUnchanged, closeTab };
 }
 
 export interface PaneLayoutApi {

@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { act, renderHook } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 
+import { HOME_OWNER } from "../../lib/panes";
 import { useHomeTerminal } from "../useHomeTerminal";
 
 vi.mock("../../lib/api", () => ({ fetchHomeTerminals: async () => null, killTerminal: vi.fn() }));
@@ -19,8 +21,20 @@ function mount(first: Record<string, Row>, listed = true) {
     sessions: new Map(Object.entries(rows)),
     observedById: Object.fromEntries(Object.keys(rows).flatMap((id) => (unread.includes(id) ? [] : [[id, {}]]))),
   });
-  const { result, rerender, unmount } = renderHook(useHomeTerminal, { initialProps: props(first, listed) });
+  let beforeEffects: (() => void) | undefined;
+  const { result, rerender, unmount } = renderHook(
+    (args: Parameters<typeof useHomeTerminal>[0]) => {
+      useLayoutEffect(() => {
+        beforeEffects?.();
+        beforeEffects = undefined;
+      });
+      return useHomeTerminal(args);
+    },
+    { initialProps: props(first, listed) },
+  );
   return {
+    /** Runs `write` between the next render and its effects, as another browser tab can. */
+    interleave: (write: () => void) => (beforeEffects = write),
     list: (...args: Parameters<typeof props>) => rerender(props(...args)),
     open: (session: string) => act(() => result.current.open(`terminal:${session}:0`)),
     close: (session: string) => act(() => result.current.close(`terminal:${session}:0`)),
@@ -102,4 +116,41 @@ it("stays open on a just created Session that a list read already under way leav
   panel.list({});
   panel.list({ s1: {} });
   expect(panel.shown()).toBe(true);
+});
+
+it("keeps the panel another browser tab opened on This computer while this one was closing it", () => {
+  const panel = mount({ s1: {} });
+  panel.open("s1");
+  const stored = { ...localStorage };
+  panel.open(HOME_OWNER);
+  const elsewhere = { ...localStorage };
+  Object.assign(localStorage, stored);
+  panel.list({ s1: {} });
+
+  panel.interleave(() => Object.assign(localStorage, elsewhere));
+  panel.list({});
+  panel.list({});
+  expect(panel.shown()).toBe(true);
+});
+
+it("closes on the next read when another browser tab changed only a Session's layout meanwhile", () => {
+  const panel = mount({ s1: {} });
+  panel.open("s1");
+  const [key, value] = Object.entries(localStorage)[0]!;
+  panel.interleave(() => localStorage.setItem(key, JSON.stringify({ ...JSON.parse(value), sessions: { s2: {} } })));
+  panel.list({});
+  panel.list({});
+  panel.list({ s1: {} });
+  expect(panel.shown()).toBe(false);
+});
+
+it("closes for a just created Session this browser trashed, which no list read ever held", () => {
+  const panel = mount({});
+  panel.list({ s1: {} }, true, ["s1"]);
+  panel.open("s1");
+  // The answer counts too while the list cannot be read.
+  panel.list({ s1: { trashed_at: "2026-01-01T00:00:00Z" } }, false, ["s1"]);
+  panel.list({});
+  panel.list({ s1: {} });
+  expect(panel.shown()).toBe(false);
 });
