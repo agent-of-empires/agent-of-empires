@@ -255,6 +255,20 @@ test.describe("create progress", () => {
       await expect(page.getByTestId("creating-session")).toBeVisible();
       expect(await page.getByTestId("creating-session").evaluate((el) => !!el.closest("[inert]"))).toBe(false);
       await expect(page.getByTestId("mobile-paired-bar")).toHaveCount(0);
+      const layout = () => page.evaluate(() => localStorage.getItem("aoe-pane-layout-v4"));
+      const before = await layout();
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await page.keyboard.press("Shift+D");
+      expect(await layout()).toBe(before);
+      await page.keyboard.press("ControlOrMeta+Alt+b");
+      expect(await layout()).toBe(before);
+      await expect(page.getByTestId("creating-session")).toBeVisible();
+      if (width < 768) {
+        await page.getByRole("banner").getByRole("button", { name: "More options" }).click();
+        await expect(page.getByRole("menuitem", { name: "This computer" })).toHaveCount(0);
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId("creating-session")).toBeVisible();
+      }
       await expect(page.locator('[data-test-owner="seed"]')).toBeAttached();
       await expect(page.locator('[data-test-owner="seed"]')).toBeHidden();
       release();
@@ -262,8 +276,15 @@ test.describe("create progress", () => {
       if (width >= 768) {
         await expect(page.getByTestId("right-dock-sheet")).toBeVisible();
         await expect(page.locator('[data-testid^="pane-tab-terminal:"]')).toHaveCount(0);
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+        await page.keyboard.press("Shift+D");
+        await expect(page.getByTestId("pane-tab-diff")).toBeVisible();
+      } else {
+        await page.getByRole("banner").getByRole("button", { name: "More options" }).click();
+        await expect(page.getByRole("menuitem", { name: "This computer" })).toBeVisible();
+        await page.keyboard.press("Escape");
+        await openMobileSidebar(page);
       }
-      if (width < 768) await openMobileSidebar(page);
       await clickSidebarSession(page, "seed");
       await expect(page.locator('[data-test-owner="seed"]')).toBeVisible();
     });
