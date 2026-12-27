@@ -899,15 +899,12 @@ impl Shared {
             .lock()
             .expect("unowned windows mutex poisoned");
         let retained = record_primitive_rate_limit(&self.rate_limit_rejections, report);
-        if retained {
-            let open = self.between_prompt.is_active()
-                || (self.prompt_in_flight.load(Ordering::Acquire)
-                    && !self.terminal_claim.claimed());
-            if report.resets_at.is_none() && !open {
-                unowned.insert(window, now_ms + UNOWNED_WINDOW_MS);
-            } else {
-                unowned.remove(&window);
-            }
+        let open = self.between_prompt.is_active()
+            || (self.prompt_in_flight.load(Ordering::Acquire) && !self.terminal_claim.claimed());
+        if retained && report.resets_at.is_none() && !open {
+            unowned.insert(window, now_ms + UNOWNED_WINDOW_MS);
+        } else {
+            unowned.remove(&window);
         }
         retained
     }
