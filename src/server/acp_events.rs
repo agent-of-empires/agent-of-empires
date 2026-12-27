@@ -130,7 +130,8 @@ impl IdentityRow {
 pub(crate) struct MissedIdentity {
     /// Events up to this seq are applied.
     since: u64,
-    /// The row as each miss found it: any of them may be what the store holds.
+    /// The row as each miss found it, under the first one's resume intent: any of them may be
+    /// what the store holds.
     rows: Vec<IdentityRow>,
 }
 
@@ -143,7 +144,9 @@ fn mark_identity_missed(state: &AppState, id: &str, since: u64, row: IdentityRow
         since,
         rows: Vec::new(),
     });
-    if !missed.rows.contains(&row) {
+    // A later conversation choice must not make the older missed change apply over it.
+    let chosen_since = missed.rows.first().is_some_and(|first| first.3 != row.3);
+    if !chosen_since && !missed.rows.contains(&row) {
         missed.rows.push(row);
     }
 }

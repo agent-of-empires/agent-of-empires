@@ -4307,7 +4307,7 @@ mod tests {
     async fn a_later_agent_switch_repairs_an_identity_the_listener_missed() {
         // A pinned row takes only an admitted save, which is what the missed one was.
         // `rebound`: something else rewrites the row after one miss, then another follows.
-        // `chosen`: a conversation is chosen after the miss.
+        // `chosen`: a conversation is chosen after the miss, then a lag sees that choice.
         for (lagged, pinned, rebound, chosen) in [
             (false, false, false, false),
             (true, false, false, false),
@@ -4373,8 +4373,10 @@ mod tests {
                     state.instances.read().await.clone(),
                 );
                 latest = "acp-newer";
+            }
+            if rebound || chosen {
                 for seq in 11..=20 {
-                    let event = if seq == 11 {
+                    let event = if rebound && seq == 11 {
                         crate::acp::Event::AcpSessionAssigned {
                             acp_session_id: latest.into(),
                         }
