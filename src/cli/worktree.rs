@@ -177,7 +177,7 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
     for id in &outcome.removed {
         println!("Removed Session {}", terminal_text(id));
     }
-    print_kept_sessions(outcome.kept);
+    print_kept_sessions(outcome.kept, &plan.sessions, &plan.profile);
     Ok(())
 }
 
@@ -202,23 +202,47 @@ fn print_unchecked_sessions(rows: &[crate::daemon::UncheckedOrphanSession], more
     }
 }
 
-fn print_kept_sessions(rows: Vec<crate::daemon::KeptOrphanSession>) {
+fn print_kept_sessions(
+    rows: Vec<crate::daemon::KeptOrphanSession>,
+    candidates: &[crate::daemon::OrphanSessionCandidate],
+    profile: &str,
+) {
     use super::terminal_text;
-    use crate::daemon::OrphanSessionKeepReason;
+    use crate::daemon::OrphanSessionKeepReason as Keep;
+
+    if rows.is_empty() {
+        return;
+    }
+    let titles: std::collections::HashMap<_, _> = candidates
+        .iter()
+        .map(|row| (row.id.as_str(), row.title.as_str()))
+        .collect();
     for row in rows {
         let reason = match row.reason {
-            OrphanSessionKeepReason::Busy => "busy",
-            OrphanSessionKeepReason::Changed => "no longer matches the preview",
-            OrphanSessionKeepReason::WorkerUnretired => "Worker retirement is not proven",
-            OrphanSessionKeepReason::TerminalUnretired => "Terminal retirement is not proven",
-            OrphanSessionKeepReason::SandboxUnretired => {
-                "Sandbox container retirement is not proven"
-            }
-            OrphanSessionKeepReason::HistoryRetained => {
-                "Conversation binding or history exists or could not be checked; use normal purge"
-            }
+            Keep::Busy => "it is busy",
+            Keep::Changed => "it no longer matches the preview",
+            Keep::WorkerUnretired => "AoE could not confirm that its agent stopped",
+            Keep::TerminalUnretired => "AoE could not confirm that its terminal closed",
+            Keep::SandboxUnretired => "AoE could not confirm that its sandbox was removed",
+            Keep::HistoryRetained => "it has a saved conversation, or AoE could not check",
         };
-        println!("Kept Session {}: {reason}", terminal_text(&row.id));
+        let id = terminal_text(&row.id);
+        if let Some(title) = titles.get(row.id.as_str()) {
+            println!("Kept \"{}\" ({id}): {reason}.", terminal_text(title));
+        } else {
+            println!("Kept Session {id}: {reason}.");
+        }
+        if matches!(row.reason, Keep::HistoryRetained)
+            && id == row.id
+            && terminal_text(profile) == profile
+        {
+            print!("  To permanently delete the Session and its AoE transcript, run `aoe");
+            if !profile.is_empty() {
+                print!(" --profile {}", shell_words::quote(profile));
+            }
+            let separator = if id.starts_with('-') { " --" } else { "" };
+            println!(" rm --purge{separator} {}`.", shell_words::quote(&id));
+        }
     }
 }
 
@@ -420,7 +444,7 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
     }
 
     if !plan.sessions.is_empty() {
-        println!("Orphaned Session candidates (history and runtime resources are kept):\n");
+        println!("Sessions whose checkout is gone. AoE keeps the Session record if it has a conversation, or if an agent, terminal, or sandbox may still exist:\n");
         for row in &plan.sessions {
             println!(
                 "  • {} ({})",
@@ -479,10 +503,17 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         .apply_worktree_cleanup(&ApplyMaintenancePlanBody { plan_id }, &info.epoch)
         .await
         .map_err(cleanup_apply_error)?;
-    for id in outcome.busy_sessions {
-        println!("Kept Session {}: busy", terminal_text(&id));
-    }
-    print_kept_sessions(outcome.kept_sessions);
+    let mut kept = outcome.kept_sessions;
+    kept.extend(
+        outcome
+            .busy_sessions
+            .into_iter()
+            .map(|id| crate::daemon::KeptOrphanSession {
+                id,
+                reason: crate::daemon::OrphanSessionKeepReason::Busy,
+            }),
+    );
+    print_kept_sessions(kept, &plan.sessions, profile);
     if !plan.sessions.is_empty() {
         println!("✓ Removed {} orphaned sessions", outcome.removed_sessions);
     }

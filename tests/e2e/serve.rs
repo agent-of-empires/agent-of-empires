@@ -313,6 +313,7 @@ fn full_worktree_cleanup_confirms_rows_and_checkouts_on_the_daemon() {
     let rows = seed_orphan_cleanup(&h, &["orphan", "with-history", "blocked/checkout"]);
     let mut existing = h.read_sessions();
     existing[1]["agent_session_id"] = serde_json::json!("retained-conversation");
+    let retained_id = existing[1]["id"].as_str().unwrap().to_owned();
     std::fs::write(&rows, serde_json::to_vec(&existing).unwrap()).unwrap();
     let repo = h.project_path();
     crate::harness::init_git_repo(&repo);
@@ -356,7 +357,9 @@ fn full_worktree_cleanup_confirms_rows_and_checkouts_on_the_daemon() {
         "{applied}"
     );
     assert!(
-        applied.contains("Conversation binding or history exists"),
+        applied.contains(&format!(
+            r#"Kept "with-history" ({retained_id}): it has a saved conversation"#
+        )) && applied.contains(&format!("aoe rm --purge {retained_id}")),
         "{applied}"
     );
     assert!(
