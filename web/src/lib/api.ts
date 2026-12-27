@@ -3598,7 +3598,7 @@ export async function renameSession(id: string, title: string): Promise<SessionE
     );
     if (!res.ok) {
       const payload = (await res.json().catch(() => null)) as Payload | null;
-      return { ok: false, message: stringField(payload, "message"), kept: payload?.kept === true };
+      return { ok: false, message: stringField(payload, "message"), kept: payload?.kept === true || undefined };
     }
     const mutation = await sessionMutation(res);
     if (!mutation)
