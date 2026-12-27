@@ -9,8 +9,10 @@ on:
     - cron: '41 2 * * *'
   workflow_dispatch:
 
+# A dispatch on a branch only runs the test jobs, so it must not hold up or
+# replace a run on main, which publishes.
 concurrency:
-  group: nightly
+  group: nightly-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -218,6 +220,13 @@ jobs:
       - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
+      - uses: actions/setup-node@v7.2.0
+        timeout-minutes: 8
+        with:
+          node-version: '22'
       - name: Install runtime test prerequisites
         run: sudo apt-get update && sudo apt-get install -y tmux bubblewrap iproute2 apparmor
       - name: Enable isolated namespace tests
@@ -233,7 +242,7 @@ jobs:
         run: cargo nextest run --lib --bins --no-fail-fast
       # The seccomp filter picks per-arch syscalls (src/process/linux.rs).
       - name: Exercise bounded plugin staging
-        run: cargo nextest run --run-ignored only --no-tests=fail -E 'test(staging_volume_) | test(startup_reclaims)'
+        run: cargo nextest run --lib --bins --run-ignored only --no-tests=fail -E 'test(staging_volume_) | test(startup_reclaims)'
 
   tmux-versions:
     name: Tests (tmux ${{ matrix.tmux }})
@@ -294,5 +303,8 @@ jobs:
         # A filter that matches nothing still exits 0, so require tests to have run.
         run: |
           set -o pipefail
-          cargo test --test e2e -- live_ ignore_direct_input preview_hyperlink tool_sessions::native_attach | tee e2e.log
+          cargo test --test e2e -- \
+            live_clicks:: live_send_paste_e2e:: live_send_unknown_status_e2e:: live_takeover:: \
+            live_terminal_swap_e2e:: live_vt_revocation_e2e:: ignore_direct_input:: \
+            preview_hyperlink_e2e:: tool_sessions::native_attach | tee e2e.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' e2e.log
