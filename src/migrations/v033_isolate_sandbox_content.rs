@@ -2854,14 +2854,20 @@ pub(super) fn reap_unlaunched_container(
     id: &str,
     runtime: &crate::containers::ContainerRuntime,
 ) -> Result<bool> {
-    match unlaunched_refusal(id) {
-        Ok(None) => {}
-        Ok(Some(refusal)) => return Err(LaunchRefused(refusal).into()),
-        Err(error) => {
-            tracing::warn!(target: "session.store", %id, "cannot check the credential a move carries: {error:#}");
-        }
+    match move_refusal(id) {
+        Some(refusal) => Err(refusal.into()),
+        None => layout::reap_migrated_container(id, runtime),
     }
-    layout::reap_migrated_container(id, runtime)
+}
+
+/// Why no launch-independent move of `id` may start.
+pub(super) fn move_refusal(id: &str) -> Option<LaunchRefused> {
+    unlaunched_refusal(id)
+        .unwrap_or_else(|error| {
+            tracing::warn!(target: "session.store", %id, "cannot check the credential a move carries: {error:#}");
+            None
+        })
+        .map(LaunchRefused)
 }
 
 fn unlaunched_refusal(id: &str) -> Result<Option<String>> {
@@ -2878,6 +2884,10 @@ fn unlaunched_refusal(id: &str) -> Result<Option<String>> {
             .and_then(Value::as_u64)
             .unwrap_or(0)
             < 2;
+        let stored: Vec<crate::session::SandboxStoreTransitionPath> = row
+            .get("sandbox_store_transition_paths")
+            .map_or(Ok(Vec::new()), Vec::deserialize)?;
+        let legacy = legacy.then_some(stored.as_slice());
         let tool = row.get("tool").and_then(Value::as_str).unwrap_or_default();
         for root in row_roots(&row, tool, &home, &config)? {
             let refusal = container_config::unlaunched_refusal(&root, id, legacy, &config)?;

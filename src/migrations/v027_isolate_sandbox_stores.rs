@@ -1477,6 +1477,8 @@ fn run_pass(
         .count();
     let mut copied_targets = 0usize;
     let mut announced = false;
+    // Rows whose next launch would refuse the login the move carries.
+    let mut refused = BTreeSet::new();
     // Cohorts this pass copied, to be asked about once more before publishing.
     let mut copied_cohorts: Vec<&PathBuf> = Vec::new();
     for (shared, cohort) in &cohorts {
@@ -1510,6 +1512,17 @@ fn run_pass(
                 // Held members are asked about by the fold above but publish
                 // nothing. Their root is protected by `all_ready`, which
                 // requires every member to be `Move` and ready.
+                continue;
+            }
+            // Before any of its stores is replaced; a launch has checked its own.
+            if only != Some(target.id.as_str()) && !refused.contains(&target.id) {
+                if let Some(why) = super::v033_isolate_sandbox_content::move_refusal(&target.id) {
+                    progress::sandbox_deferred(&target.id, why);
+                    refused.insert(target.id.clone());
+                }
+            }
+            if refused.contains(&target.id) {
+                ready_rows.remove(&(target.registry, target.row));
                 continue;
             }
             let ordinal = copied_targets + 1;
@@ -1680,7 +1693,6 @@ fn run_pass(
     let (own, peers): (Vec<_>, Vec<_>) = ready_ids
         .iter()
         .partition(|(id, _)| only == Some(id.as_str()));
-    let mut refused = BTreeSet::new();
     for (id, keys) in peers.into_iter().chain(own) {
         scope.check_available()?;
         let reaped = reap(id).or_else(|error| {
@@ -2017,6 +2029,49 @@ fn transition_paths(row: &Value) -> Result<Option<Vec<(PathBuf, PathBuf)>>> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(paths))
+}
+
+/// The directory whose `file` a pending move of `id`'s store under `host` leaves
+/// in its private store: the source `stored` planned, or the one a pass would plan.
+pub(crate) fn moving_file_dir(
+    stored: &[crate::session::SandboxStoreTransitionPath],
+    tool: &str,
+    host: &Path,
+    id: &str,
+    file: &str,
+) -> PathBuf {
+    use crate::session::config::container_config::{SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR};
+    let destination = host.join(SANDBOX_PRIVATE_SUBDIR).join(id);
+    let shared = host.join(SANDBOX_SUBDIR);
+    let source = stored
+        .iter()
+        .find(|plan| same_authorized_path(&plan.destination, &destination))
+        .map(|plan| plan.source.clone())
+        .unwrap_or_else(|| match tool {
+            "codex" => shared.join(id),
+            _ => shared,
+        });
+    // `publish_store` keeps the destination only when there is no source.
+    if !source.is_dir() {
+        return destination;
+    }
+    // It lays the newer root files of the shared store over a private source.
+    let overlay = source
+        .parent()
+        .filter(|_| source.file_name().is_some_and(|name| name == id))
+        .filter(|shared| {
+            let newer = |stat: &nix::libc::stat| {
+                let copied = source.join(file);
+                let escapes = fs::read_link(&copied)
+                    .is_ok_and(|link| !relative_symlink_stays_in_root(Path::new(""), &link));
+                escapes || source_stat_is_newer(stat, &copied).unwrap_or(true)
+            };
+            nix::sys::stat::lstat(&shared.join(file)).is_ok_and(|stat| {
+                stat.st_mode & nix::libc::S_IFMT == nix::libc::S_IFREG && newer(&stat)
+            })
+        })
+        .map(Path::to_path_buf);
+    overlay.unwrap_or(source)
 }
 
 fn same_authorized_path(stored: &Path, fresh: &Path) -> bool {

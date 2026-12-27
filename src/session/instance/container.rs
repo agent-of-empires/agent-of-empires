@@ -634,8 +634,9 @@ impl Instance {
                     container_config::CredentialFold::Freshest,
                     Some(&plan.declaration),
                     container_config::ConfigPass::Check {
-                        legacy_store: self.sandbox_store_generation
-                            < container_config::CURRENT_SANDBOX_STORE_GENERATION,
+                        legacy_store: (self.sandbox_store_generation
+                            < container_config::CURRENT_SANDBOX_STORE_GENERATION)
+                            .then_some(self.sandbox_store_transition_paths.as_slice()),
                     },
                 )?;
                 admitted = true;
@@ -1807,7 +1808,7 @@ impl Instance {
         config: &crate::session::LaunchConfig,
         fold: container_config::CredentialFold,
         declaration: Option<&container_config::LaunchDeclaration>,
-        pass: container_config::ConfigPass,
+        pass: container_config::ConfigPass<'_>,
     ) -> Result<Option<crate::containers::ContainerConfig>> {
         self.ensure_container_hook_mount_source();
 
@@ -3525,6 +3526,16 @@ sandbox = "always"
             ("pending linked credential", ("claude", "2", "false"), false),
             ("legacy linked credential", ("claude", "1", "false"), false),
             ("pending absent credential", ("claude", "2", "false"), false),
+            // The recorded plan moves the session's own directory of the shared
+            // store, under any newer login beside it, over what the new one holds.
+            ("legacy child credential", ("claude", "1", "false"), false),
+            ("legacy child credential", ("codex", "1", "true"), false),
+            (
+                "legacy child newer credential",
+                ("claude", "1", "false"),
+                false,
+            ),
+            ("legacy replaced", ("claude", "1", "false"), true),
             // Another sandbox empties the shared login once this launch passed.
             ("ready blanked", ("codex", "2", "false"), true),
             ("pending blanked", ("claude", "2", "false"), true),
@@ -3562,6 +3573,11 @@ sandbox = "always"
             ("none", ("codex", "2", "true"), true),
             // `aoe migrate` leaves a container whose next launch would be refused.
             ("legacy migrate credential", ("claude", "1", "false"), false),
+            (
+                "legacy child migrate credential",
+                ("claude", "1", "false"),
+                false,
+            ),
             (
                 "pending migrate credential",
                 ("claude", "2", "false"),
@@ -3650,12 +3666,30 @@ sandbox = "always"
             }
             let legacy = path(".claude/sandbox");
             let store = path(".claude/sandbox-v2").join(&instance.id);
-            let copy = if case.starts_with("legacy") {
+            let child = legacy.join(&instance.id);
+            let copy = if case.contains("child") && !case.contains("newer") {
+                child.join(".credentials.json")
+            } else if case.starts_with("legacy") {
                 legacy.join(".credentials.json")
             } else {
                 store.join(".credentials.json")
             };
             let login = "x".repeat((1 << 20) + 1);
+            if case.contains("child") {
+                std::fs::create_dir_all(&child).unwrap();
+                let older = std::fs::File::create(child.join(".credentials.json")).unwrap();
+                older.set_modified(std::time::UNIX_EPOCH).unwrap();
+                let plan = crate::session::SandboxStoreTransitionPath {
+                    source: child.canonicalize().unwrap(),
+                    destination: store.clone(),
+                };
+                instance.sandbox_store_transition_paths.push(plan);
+            }
+            if case.contains("replaced") || case.contains("legacy migrate") {
+                std::fs::create_dir_all(&store).unwrap();
+                std::fs::create_dir_all(&legacy).unwrap();
+                std::fs::write(store.join(".credentials.json"), &login).unwrap();
+            }
             let absent = case.contains("absent");
             if absent {
                 std::fs::write(path("removed"), "").unwrap();
@@ -3688,6 +3722,9 @@ sandbox = "always"
                     std::fs::write(&shared, usable_credential()).unwrap();
                     let blank = format!("echo '{{}}' > '{}'", shared.display());
                     std::fs::write(path("during"), blank).unwrap();
+                if case.contains("migrate") {
+                    std::fs::write(copy.with_file_name("moved"), "").unwrap();
+                }
                 }
             } else if case.ends_with("exposed") {
                 std::fs::create_dir_all(&legacy).unwrap();
@@ -3805,6 +3842,11 @@ sandbox = "always"
                 let parent = copy.parent().unwrap().canonicalize().unwrap();
                 let named = format!("`{}`", parent.join(copy.file_name().unwrap()).display());
                 assert!(told[0].contains(&named), "{case}: {told:?}");
+                // Its new store is as it was: absent, or what an earlier move left.
+                let kept = store.join(".credentials.json").exists();
+                assert_eq!(kept, !case.contains("child"), "{case}");
+                let moved = store.join("moved").exists();
+                assert_eq!(moved, !case.contains("legacy"), "{case}");
             } else if case.contains("restart") {
                 instance
                     .discard_reserved_restart_container(&storage, 0)

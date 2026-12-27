@@ -26,8 +26,8 @@ mod seed_rows;
 use seed_rows::{NamedResources, SeedKind};
 pub(crate) use seed_rows::{SeedConflict, SeedRows};
 /// Subdirectory name inside each agent's config dir for sandbox config.
-const SANDBOX_SUBDIR: &str = "sandbox";
-const SANDBOX_PRIVATE_SUBDIR: &str = "sandbox-v2";
+pub(crate) const SANDBOX_SUBDIR: &str = "sandbox";
+pub(crate) const SANDBOX_PRIVATE_SUBDIR: &str = "sandbox-v2";
 /// The home directory every sandbox runs under.
 pub(crate) const CONTAINER_HOME: &str = "/root";
 pub const CURRENT_SANDBOX_STORE_GENERATION: u8 = 2;
@@ -1185,7 +1185,7 @@ fn check_moving_credential(
     mount: &AgentConfigMount,
     host: &Path,
     instance_id: &str,
-    legacy_store: bool,
+    legacy_store: Option<&[crate::session::SandboxStoreTransitionPath]>,
     fold: CredentialFold,
     needs_shared: bool,
 ) -> Result<()> {
@@ -1193,10 +1193,18 @@ fn check_moving_credential(
         return Ok(());
     };
     let store = host.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
-    // The move carries this file over; an unfinished one may already have.
-    let source = Some(host.join(SANDBOX_SUBDIR))
-        .filter(|legacy| legacy_store && legacy.join(credential.file()).symlink_metadata().is_ok())
-        .unwrap_or_else(|| store.clone());
+    let source = legacy_store.map_or_else(
+        || store.clone(),
+        |stored| {
+            crate::migrations::v027_isolate_sandbox_stores::moving_file_dir(
+                stored,
+                mount.tool_name,
+                host,
+                instance_id,
+                credential.file(),
+            )
+        },
+    );
     let app = crate::session::get_app_dir()?;
     let owned = crate::session::anchored_fs::AnchoredDir::open(&source)
         .and_then(|root| {
@@ -1217,7 +1225,7 @@ fn check_moving_credential(
 pub(crate) fn unlaunched_refusal(
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     instance_id: &str,
-    legacy_store: bool,
+    legacy_store: Option<&[crate::session::SandboxStoreTransitionPath]>,
     config: &super::Config,
 ) -> Result<Option<String>> {
     let fold = CredentialFold::Freshest.under(config.sandbox.shared_credential);
@@ -4070,12 +4078,12 @@ fn home_seed_mountable(
 
 /// What a config build may touch.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConfigPass {
+pub(crate) enum ConfigPass<'a> {
     /// Refuse what the build would, seeding no store: it may still have to move,
-    /// which removes the container it is mounted in. `legacy_store` says it
-    /// moves out of the store its agent's sandboxes shared.
+    /// which removes the container it is mounted in. `legacy_store` holds the
+    /// plan recorded for a move out of the store its agent's sandboxes shared.
     Check {
-        legacy_store: bool,
+        legacy_store: Option<&'a [crate::session::SandboxStoreTransitionPath]>,
     },
     Build,
     /// Build what [`Self::Check`] passed, whose container and store are gone:
@@ -4097,7 +4105,7 @@ pub(crate) fn build_container_config(
     instance_id: &str,
     workspace_info: Option<&crate::session::WorkspaceInfo>,
     launch_config: &crate::session::LaunchConfig,
-    pass: ConfigPass,
+    pass: ConfigPass<'_>,
 ) -> Result<Option<ContainerConfig>> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?;
     crate::session::validate_instance_id(instance_id).map_err(|e| {
