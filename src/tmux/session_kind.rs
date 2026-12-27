@@ -2,7 +2,10 @@
 //! name shapes are ambiguous (`aoe_term_Foo_<id8>` is the agent titled
 //! `term Foo` and the terminal of `Foo`).
 
-use super::{CONTAINER_TERMINAL_PREFIX, PAGE_PREFIX, SESSION_PREFIX, TERMINAL_PREFIX, TOOL_PREFIX};
+use super::{
+    CONTAINER_TERMINAL_PREFIX, HOME_TERMINAL_PREFIX, PAGE_PREFIX, SESSION_PREFIX, TERMINAL_PREFIX,
+    TOOL_PREFIX,
+};
 
 pub(crate) const KIND_OPTION: &str = "@aoe_kind";
 
@@ -14,15 +17,18 @@ pub enum SessionKind {
     Tool,
     /// A plugin page's terminal view; it belongs to no session.
     Page,
+    /// A shell of the home terminal; it belongs to no session.
+    HomeTerminal,
 }
 
 impl SessionKind {
     /// Auxiliary prefixes nest under [`SESSION_PREFIX`], so `Agent` comes last.
-    const BY_PREFIX: [(&'static str, Self); 5] = [
+    const BY_PREFIX: [(&'static str, Self); 6] = [
         (TERMINAL_PREFIX, Self::Terminal),
         (CONTAINER_TERMINAL_PREFIX, Self::ContainerTerminal),
         (TOOL_PREFIX, Self::Tool),
         (PAGE_PREFIX, Self::Page),
+        (HOME_TERMINAL_PREFIX, Self::HomeTerminal),
         (SESSION_PREFIX, Self::Agent),
     ];
 
@@ -34,6 +40,7 @@ impl SessionKind {
             Self::ContainerTerminal => "cterm",
             Self::Tool => "tool",
             Self::Page => "page",
+            Self::HomeTerminal => "home",
         }
     }
 

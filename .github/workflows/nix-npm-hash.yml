@@ -61,13 +61,14 @@ jobs:
       - name: Reset bot branch on top of latest main
         if: steps.hash.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          # agent-of-empires-bot; RELEASE_TOKEN stands in while the secret is unset.
+          GH_TOKEN: ${{ secrets.BOT_PR_TOKEN || secrets.RELEASE_TOKEN }}
           BASE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${BASE_REPO}.git"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "agent-of-empires-bot"
+          git config user.email "360795709+agent-of-empires-bot@users.noreply.github.com"
           git checkout -B chore/nix-npm-hash-update
           git add flake.nix
           git commit -m "chore: update Nix npmDepsHash for web dependencies"
@@ -81,7 +82,7 @@ jobs:
       - name: Open or refresh PR with auto-merge
         if: steps.hash.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GH_TOKEN: ${{ secrets.BOT_PR_TOKEN || secrets.RELEASE_TOKEN }}
           OLD_HASH: ${{ steps.hash.outputs.current }}
           NEW_HASH: ${{ steps.hash.outputs.hash }}
           TRIGGER_SHA: ${{ github.sha }}
@@ -141,7 +142,9 @@ jobs:
           else
             # Re-assert the label; pr-template-check.yml's close-stale job
             # keys this PR's exemption on it.
-            gh pr edit "$PR_NUMBER" --body-file /tmp/pr-body.md --add-label automated
+            # `gh pr edit` also reads the review requests, which the token may not.
+            gh api --silent --method PATCH "repos/$BASE_REPO/pulls/$PR_NUMBER" -F "body=@/tmp/pr-body.md"
+            gh api --silent "repos/$BASE_REPO/issues/$PR_NUMBER/labels" -f "labels[]=automated"
           fi
 
           # Fails loudly if "Allow auto-merge" is disabled at repo level.

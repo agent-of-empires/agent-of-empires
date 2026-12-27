@@ -324,14 +324,7 @@ fn missing_schema_marker_replays_safely_over_a_current_dir() -> Result<()> {
     fs::remove_file(app.join(".schema_version"))?;
     agent_of_empires::migrations::run_migrations()?;
 
-    let mut after = load_app_dir(&app)?;
-    // v008 cannot tell a lost marker from a pre-v008 install, so it pins the empty
-    // `default_profile` to `default`. Here both resolve to the same profile.
-    for config in ["config", "work_config"] {
-        assert_eq!(current[config]["default_profile"], "");
-        assert_eq!(after[config]["default_profile"], "default");
-        after[config]["default_profile"] = current[config]["default_profile"].clone();
-    }
+    let after = load_app_dir(&app)?;
     assert_eq!(after, current);
     assert_eq!(
         fs::read_to_string(app.join(".schema_version"))?

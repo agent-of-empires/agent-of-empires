@@ -126,7 +126,7 @@ interface Props {
   onRetryTrash: (target: TrashRecoveryTarget) => Promise<void>;
   onStopSession?: (sessionId: string) => void;
   onStartSession?: (sessionId: string) => void;
-  onSwitchView?: (sessionId: string, toStructured: boolean) => void;
+  onSwitchView?: (sessionId: string, toStructured: boolean, deviceLocal?: boolean) => void;
   readOnly?: boolean;
   /** False in CityHall client mode, where the Daemon refuses grouping, sort and Custom order writes. Group moves
    *  stay allowed under Custom. */

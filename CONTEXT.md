@@ -210,6 +210,10 @@ _Avoid_: terminal (unqualified)
 A shell tmux session attached to a Session, on the host or inside its Sandbox.
 _Avoid_: terminal (unqualified), cterm, host terminal
 
+**Home terminal**:
+Shell tmux sessions that belong to no Session: they run on the Daemon's host, outside any Sandbox, and start in the home folder. The dashboard labels it "This computer".
+_Avoid_: host terminal, global terminal, orchestrator
+
 **Tool session**:
 A persistent tmux session running a user-configured dev tool such as lazygit in a Session's Working directory.
 
@@ -305,7 +309,7 @@ Target (#4394): who a request to the Daemon acts as: the local owner over the Un
 _Avoid_: user, owner, account
 
 **Push subscription**:
-A browser's Web Push registration, bound to the current access token and dropped when it rotates.
+A browser's Web Push registration, bound to the current access token and the browser's login session, and dropped when either is revoked or rotates. Each registration also carries a random id so a notification button from before an unsubscribe or re-register stops resolving.
 _Avoid_: device
 
 ### Plugins and events

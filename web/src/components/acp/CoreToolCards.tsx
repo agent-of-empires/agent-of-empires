@@ -369,6 +369,8 @@ export function GenericToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const output = result?.text ?? "";
+  const args = useToolArgs(tool);
+  const hasInput = args ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k)) : Boolean(tool.args_preview);
   return (
     <CardChrome
       status={status}
@@ -378,10 +380,10 @@ export function GenericToolCard({ tool, result }: ToolCardProps) {
       label={tool.kind || "tool"}
       primary={tool.name}
       expanded={open}
-      onToggle={status === "err" || tool.args_preview || output ? () => setOpen((v) => !v) : undefined}
+      onToggle={status === "err" || hasInput || output ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {tool.args_preview && <ToolInputBlock rawText={tool.args_preview} />}
+          {hasInput && <ToolInputBlock rawText={tool.args_preview} />}
           {output && status !== "err" && <ToolOutputBlock text={output} />}
         </ToolErrorBody>
       }

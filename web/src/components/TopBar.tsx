@@ -13,7 +13,7 @@ import { OPEN_HEADER_MENU_EVENT, OverflowMenu, type OverflowItem } from "./Overf
 import { PluginHeaderStartSegments } from "./plugin/PluginSlots";
 import { SandboxPullChip } from "./SandboxPullChip";
 import { TopBarPluginStrip } from "./plugin/TopBarPluginStrip";
-import { PanelControl, TerminalToggle, type PanelControlProps } from "./PanelControl";
+import { PanelControl, TerminalToggle, type PanelControlProps, type TerminalToggleProps } from "./PanelControl";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useSidebarCountsShown } from "../lib/sidebarCounts";
 import { StrokeIcon } from "./icons";
@@ -33,8 +33,8 @@ interface Props {
   activeSession: SessionResponse | null;
   onToggleSidebar: () => void;
   onOpenPalette: () => void;
-  /** The terminal toggle; omitted where the Session cannot open one. */
-  terminal?: { open: boolean; onToggle: () => void };
+  /** The terminal toggle: the open Session's, or the page panel's. Omitted where none can open. */
+  terminal?: TerminalToggleProps;
   /** The open Session's actions for the overflow menu (a phone's only way to them); omitted on desktop. */
   sessionItems?: OverflowItem[];
   /** Opens the Session's actions, as a long press on its row does; a phone's title calls it when tapped. */
@@ -401,13 +401,9 @@ export function TopBar({
         )}
         {liveUpdatesDelayed && <LiveUpdatesStatus {...liveUpdatesDelayed} fullPage={!!page} />}
 
-        {activeWorkspace && activeSession && (
-          <>
-            {/* Desktop: the terminal, then the review panel with its pane menu. */}
-            {terminal && <TerminalToggle {...terminal} />}
-            {panels && <PanelControl {...panels} />}
-          </>
-        )}
+        {/* Desktop: the terminal on every page, then a Session's review panel with its pane menu. */}
+        {terminal && <TerminalToggle {...terminal} />}
+        {activeWorkspace && activeSession && panels && <PanelControl {...panels} />}
 
         <ErrorCount />
         <OverflowMenu

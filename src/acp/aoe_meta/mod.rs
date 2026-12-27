@@ -751,6 +751,11 @@ pub fn option_previews<'a>(
         .collect()
 }
 
+/// The `plan_proposal` of a request's envelope; a malformed one reads as absent.
+pub fn plan_proposal_of(meta: &Option<Meta>) -> Option<PlanProposal> {
+    envelope_of(meta)?.plan_proposal
+}
+
 /// The markdown `previews` holds for `option_id`.
 pub fn preview_for(previews: &[OptionPreview], option_id: &str) -> Option<String> {
     previews

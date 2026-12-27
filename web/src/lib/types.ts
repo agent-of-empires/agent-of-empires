@@ -23,6 +23,21 @@ export type AgentLifecycleInfo =
       replacement: string | null;
     };
 
+/** Mirrors `PendingApproval` in aoe-daemon-client: what a Session row says is pending. */
+export interface PendingApprovalSummary {
+  nonce: string;
+  tool_name: string;
+  /** The tool call or action, as the Daemon summarized it. */
+  target: string;
+  destructive: boolean;
+  /** The options are answers rather than allow and deny, so a card must not answer them. */
+  choice: boolean;
+  /** The accepted decision when the pane could not be woken; absent otherwise. */
+  accepted_decision?: "Allow" | "AllowAlways" | "Deny";
+  /** True when only the accepted decision may be retried to wake the pane. */
+  retry?: boolean;
+}
+
 /** Published suggestion that started a Session, with its provider's display name. */
 export interface SessionSuggestion {
   provider_id: string;
@@ -137,8 +152,12 @@ export interface SessionResponse {
   notify_on_idle: boolean | null;
   notify_on_error: boolean | null;
   view?: "structured" | "terminal";
-  /** Absent on older daemons. */
-  context_resume?: ContextResumeAvailability;
+  /**
+   * Approvals the Daemon published for this Session: a running worker's, or a pane
+   * Session's plugin approval, which `POST /api/sessions/{id}/acp/approvals/{nonce}`
+   * answers through the plugin.
+   */
+  pending_approvals?: PendingApprovalSummary[];
   acp_worker_state?: AcpWorkerState;
   /** How the worker is coming up; present only while `acp_worker_state` is `resuming`. */
   acp_worker_start?: { kind: "first_start" | "resume"; started_at: string };
@@ -169,7 +188,7 @@ export interface SessionResponse {
   keeps_context?: boolean;
   /** The agent's capabilities and classifier data; absent from an older daemon. */
   agent_profile?: AgentProfile;
-  /** The agent implements ACP `session/fork` (resume-only agents do not). */
+  /** The agent implements ACP `session/fork` (resume-only agents do not) and the session isn't sandboxed. */
   acp_can_fork?: boolean;
   /** `acp.structured_view = off` for this session: a terminal session cannot switch to structured. */
   structured_view_off?: boolean;
@@ -233,23 +252,6 @@ export type SessionStatus =
   | "Unknown"
   | "Deleting"
   | "Creating";
-
-export type ContextResumeUnavailableReason =
-  | "agent_unsupported"
-  | "sandbox_unsupported"
-  | "command_unsupported"
-  | "forced_fresh"
-  | "invalid_target"
-  | "fork_pending"
-  | "previous_failure"
-  | "no_target";
-
-export type ContextResumeIndeterminateReason = "runtime_check_required" | "agent_handshake_required";
-
-export type ContextResumeAvailability =
-  | { state: "available" }
-  | { state: "indeterminate"; reason: ContextResumeIndeterminateReason }
-  | { state: "unavailable"; reason: ContextResumeUnavailableReason };
 
 export interface ResizeMessage {
   type: "resize";

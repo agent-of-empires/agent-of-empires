@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, Plus, SquareTerminal } from "lucide-react";
 
@@ -10,6 +10,7 @@ export interface TerminalSwitcherProps {
   groups: PairedShellGroup[];
   /** The selected Session's title, for "New terminal for …"; omitted where no terminal can be created. */
   newTerminalFor?: string;
+  onShown?: () => void;
   onPick: (shell: PairedShell) => void;
   onNew?: () => void;
 }
@@ -18,11 +19,14 @@ export interface TerminalSwitcherProps {
 export function TerminalSwitcherMenu({
   groups,
   newTerminalFor,
+  onShown,
   onPick,
   onNew,
   onDone,
   maxHeight,
 }: TerminalSwitcherProps & { onDone: () => void; maxHeight?: number }) {
+  const shown = useEffectEvent(() => onShown?.());
+  useEffect(() => shown(), []);
   return (
     <DropdownMenu
       initialFocus="first"

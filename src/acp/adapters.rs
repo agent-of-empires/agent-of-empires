@@ -1,12 +1,14 @@
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use crate::acp::adapter_lock::{self, AdapterLockError};
 use crate::acp::node::{NodeSource, ResolvedNode};
+use crate::session::StorageFlock;
 
 /// One pinned adapter: the binary npm installs, plus its embedded manifest
 /// pair.
@@ -598,7 +600,7 @@ pub fn install(
                 produced
             };
             if produced.is_file() {
-                Ok(())
+                Ok(None)
             } else {
                 Err(AdapterError::BinaryMissing(binary.to_string()))
             }
@@ -613,8 +615,8 @@ pub fn install(
 /// Install `adapter` from its plugin's `package_dir`. The inputs are read once, must
 /// validate against the pin and hash to `expected_digest` (the inputs digest the plugin's
 /// grant approved), and npm installs those same bytes, staged under the data dir. The
-/// version publishes only while `approved_now`, read under the install lock, still
-/// returns `expected_digest`.
+/// version publishes only while `approved_now`, read under the install and grant locks,
+/// still returns `expected_digest`.
 pub fn install_plugin(
     app_dir: &Path,
     node: &ResolvedNode,
@@ -662,13 +664,14 @@ pub fn install_plugin(
         || adapter.package_bin(&final_dir).is_ok(),
         |staged| {
             adapter.package_bin(staged)?;
+            let grant = lock_grant(app_dir).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
             // An update, rollback or uninstall since the caller read the grant.
             if approved_now().as_deref() != Some(expected_digest) {
                 return Err(AdapterError::LockMismatch(
                     "the plugin's approval changed during the install".into(),
                 ));
             }
-            Ok(())
+            Ok(Some(grant))
         },
     )?;
     Ok(())
@@ -696,6 +699,15 @@ struct VersionBuild<'a> {
     digest: String,
     files: Vec<(&'a str, &'a [u8])>,
     npm_flags: &'a [&'a str],
+}
+
+pub(crate) const GRANT_LOCK: &str = ".plugin-grant.lock";
+
+/// Held across a grant write that can still roll back, and across an adapter's approval
+/// recheck and publish. Taken after `.install.lock`, never before it.
+pub(crate) fn lock_grant(app_dir: &Path) -> anyhow::Result<StorageFlock> {
+    crate::session::acquire_storage_flock(app_dir, GRANT_LOCK)
+        .with_context(|| format!("locking {}", app_dir.join(GRANT_LOCK).display()))
 }
 
 /// Lock `parent/.install.lock`. An uninstall unlinks the file, so after locking, check the
@@ -741,7 +753,7 @@ fn build_version(
     node: &ResolvedNode,
     timeout: Option<std::time::Duration>,
     installed: impl Fn() -> bool,
-    verify: impl FnOnce(&Path) -> Result<(), AdapterError>,
+    verify: impl FnOnce(&Path) -> Result<Option<StorageFlock>, AdapterError>,
 ) -> Result<bool, AdapterError> {
     static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _serialized = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
@@ -805,7 +817,8 @@ fn build_version(
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(AdapterError::NpmFailed(status.to_string()));
     }
-    verify(&tmp).inspect_err(|_| {
+    // A grant lock from `verify` is held until the version is published and the old ones pruned.
+    let _grant = verify(&tmp).inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&tmp);
     })?;
 
@@ -1049,19 +1062,30 @@ pub fn explicit_version_dir<'a>(
 /// as long as the returned file lives. An error once cleanup has removed the
 /// version, which then must not start.
 pub fn hold_version_lease(version_dir: &Path) -> std::io::Result<std::fs::File> {
-    // Never created here: a lease made inside a dir being removed would protect nothing.
-    let lease = std::fs::OpenOptions::new()
-        .write(true)
-        .open(version_dir.join(LEASE_FILE))?;
-    lease.lock_shared()?;
-    // Cleanup may have held the lock through the removal this waited on.
-    if !version_dir.join(DIGEST_FILE).is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("{} was removed", version_dir.display()),
-        ));
+    hold_version_lease_after(version_dir, || {})
+}
+
+/// `after_open` runs between opening the lease file and locking it.
+fn hold_version_lease_after(
+    version_dir: &Path,
+    mut after_open: impl FnMut(),
+) -> std::io::Result<std::fs::File> {
+    let path = version_dir.join(LEASE_FILE);
+    for _ in 0..8 {
+        // Never created here: a lease made inside a dir being removed would protect nothing.
+        let lease = std::fs::OpenOptions::new().write(true).open(&path)?;
+        after_open();
+        lease.lock_shared()?;
+        // Cleanup may have removed the version, even reinstalled it, while this waited:
+        // a lock on an unlinked file protects nothing.
+        if lock_is_current(&lease, &path) && version_dir.join(DIGEST_FILE).is_file() {
+            return Ok(lease);
+        }
     }
-    Ok(lease)
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("{} was removed", version_dir.display()),
+    ))
 }
 
 /// Remove the versions in `parent` other than `current` that no runner holds.
@@ -1578,6 +1602,34 @@ mod tests {
             second,
             "the current version must stay"
         );
+
+        // An operation holds the grant lock, then rolls its new grant back.
+        let approved = std::sync::Mutex::new(stale.clone());
+        let operation = lock_grant(&app).unwrap();
+        std::thread::scope(|scope| {
+            let (contended, waiting) = std::sync::mpsc::channel();
+            let (app, node, adapter, stale, approved) = (&app, &node, &adapter, &stale, &approved);
+            let install = scope.spawn(move || {
+                let _observer = crate::session::observe_lock_contention_for_test(contended);
+                install_plugin(app, node, adapter, stale, None, || {
+                    Some(approved.lock().unwrap().clone())
+                })
+            });
+            let waits_for = waiting.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(waits_for, Ok(app.join(GRANT_LOCK)));
+            *approved.lock().unwrap() = current.clone();
+            drop(operation);
+            let result = install.join().unwrap();
+            assert!(
+                matches!(result, Err(AdapterError::LockMismatch(_))),
+                "{result:?}"
+            );
+        });
+        assert_eq!(
+            adapter_dirs(&parent),
+            second,
+            "the rollback kept its version"
+        );
     }
 
     /// A bounded install kills npm's whole process group past its timeout, a lifecycle
@@ -1689,6 +1741,46 @@ mod tests {
             hold_version_lease(&leased).is_err(),
             "a removed version must not start"
         );
+    }
+
+    /// A version removed and reinstalled between opening the lease file and locking it must
+    /// not leave the runner holding the unlinked old file.
+    #[cfg(unix)]
+    #[test]
+    fn lease_survives_a_same_dir_reinstall_between_open_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = dir.path().join("1.0.0");
+        let install = || {
+            std::fs::create_dir_all(&version).unwrap();
+            std::fs::write(version.join(DIGEST_FILE), "d").unwrap();
+            std::fs::write(version.join(LEASE_FILE), b"").unwrap();
+        };
+        install();
+        let cleanup = std::fs::OpenOptions::new()
+            .write(true)
+            .open(version.join(LEASE_FILE))
+            .unwrap();
+        cleanup.lock().unwrap();
+        let mut cleanup = Some(cleanup);
+
+        let lease = hold_version_lease_after(&version, || {
+            if let Some(held) = cleanup.take() {
+                std::fs::remove_dir_all(&version).unwrap();
+                install();
+                drop(held);
+            }
+        })
+        .unwrap();
+
+        let current = std::fs::OpenOptions::new()
+            .write(true)
+            .open(version.join(LEASE_FILE))
+            .unwrap();
+        assert!(
+            current.try_lock().is_err(),
+            "the lease must protect the reinstalled version"
+        );
+        drop(lease);
     }
 
     /// Uninstalling a plugin keeps a version a runner leases and removes the rest.

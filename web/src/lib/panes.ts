@@ -32,6 +32,9 @@ export function paneRank(id: string): number {
 // Session's paired shell at tmux index n, whichever Session is selected.
 export const TERMINAL_KIND = "terminal";
 
+/** Owner of the home terminal's shells, which belong to no Session. A Session id is hex, so it never is this. */
+export const HOME_OWNER = "home";
+
 /** Where a terminal tab opens when no other terminal tab is open: the right dock, below the review panes, as
  *  in Conductor and Claude Code desktop. */
 export const TERMINAL_DOCK: DockLocation = "right";
@@ -48,6 +51,11 @@ export interface TerminalRef {
 
 export function terminalTabId(sessionId: string, index: number): string {
   return `terminal:${sessionId}:${index}`;
+}
+
+/** Shell `index` of the home terminal; 0 is the one the TUI shares. */
+export function homeTabId(index = 0): string {
+  return terminalTabId(HOME_OWNER, index);
 }
 
 export function isTerminalTabId(id: string): boolean {

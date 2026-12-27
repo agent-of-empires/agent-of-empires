@@ -933,6 +933,11 @@ describe("persist flush on cleanup", () => {
     const id = "sess-confirm";
     const queuedAt = "2026-01-01T00:00:00.000Z";
     cacheSet(id, { ...emptyAcpState(), queuedPrompts: [{ id: "u1", text: "u1", queuedAt, pending: true }] });
+    installAcpFakes(({ url, method }) =>
+      method === "POST" && url.endsWith("/queue")
+        ? json({ id: "u1", seq: 1, text: "u1", created_at: queuedAt })
+        : undefined,
+    );
     const hook = render(id, "running");
     await flushAsync();
     lastSocket().open();
@@ -982,6 +987,15 @@ describe("sendPrompt outcomes", () => {
       () => new Response("no", { status: 400 }),
       (outcome) =>
         expect(outcome).toMatchObject({ kind: "unsent", text: "hello", message: "Could not send prompt (400). no" }),
+    ],
+    [
+      "a refused prompt with a JSON body",
+      () => json({ error: "sandbox_required", message: "sandbox.required is on" }, 409),
+      (outcome) =>
+        expect(outcome).toMatchObject({
+          kind: "unsent",
+          message: "Could not send prompt (409). sandbox.required is on",
+        }),
     ],
     [
       "a failed prompt",

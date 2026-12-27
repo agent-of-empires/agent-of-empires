@@ -154,10 +154,12 @@ reachable, because that forwarder serves plugin endpoints only.
 Every tool declares an `outputSchema` and returns `structuredContent`. A refusal is a
 tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
-`waiting` (a terminal pane shows a dialog, or a plugin-owned Session's visible rows could not be read), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `out_of_scope` (a scoped credential reached beyond its access level) or
+`waiting` (a terminal pane shows a dialog, or a plugin-owned Session's visible rows could not be read), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `sandbox_required`, `sandbox_config_unreadable` (the global `config.toml` cannot be read, so a host session's agent isn't started for a message), `out_of_scope` (a scoped credential reached beyond its access level) or
 `hooks_need_trust`, and a `message`.
 An omitted `sandbox` follows the project's own setting, then
-`sandbox.enabled_by_default`, when a container runtime is available.
+`sandbox.enabled_by_default`, when a container runtime is available. While
+[`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, an omitted
+`sandbox` is `true`, and `false` is refused with `sandbox_required`.
 `create_session` takes no hook-trust, callback, command-override, environment or
 fork fields, so repository hooks that need approval are refused with
 `hooks_need_trust` until someone trusts them in the dashboard.
@@ -190,8 +192,8 @@ scope is required) takes `overrides.mcp_toggles` as a map of key to a boolean or
 
 The Daemon turns a recording into text through one Speech server: the user's own, OpenAI, ElevenLabs
 or xAI.
-Address, model and sign-in are stored in `speech.json` in the app directory, readable by the
-owner only. Any Client can use these endpoints; nothing in them is particular to the dashboard. No
+Address, model and sign-in are stored in `speech.json` in the app directory, and My words in
+`speech-words.json`, both readable by the owner only. Any Client can use these endpoints; nothing in them is particular to the dashboard. No
 response carries the sign-in. All of it answers `403` in CityHall mode.
 
 | Endpoint | What it does |
@@ -200,7 +202,10 @@ response carries the sign-in. All of it answers `403` in CityHall mode.
 | `GET /api/speech/models` | `{"models": [...]}`, as the Speech server lists them. |
 | `PUT /api/speech` | Body `{"provider": "own" \| "openai" \| "elevenlabs" \| "xai", "address"?, "model"?, "sign_in"?}`. `sign_in` is `{"kind": "none"}`, `{"kind": "key", "key"}`, `{"kind": "basic", "user", "password"}` or `{"kind": "header", "name", "value"}`; without it the saved one is kept while provider and address stay the same. An address needs no scheme, port or `/v1`. The connection is tested and saved only when it works: `{"connection", "seconds"}`. Needs an elevated session and a read-write Daemon. |
 | `DELETE /api/speech` | Forgets the connection and its sign-in (`204`). Same requirements as `PUT`. |
-| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded; the Daemon adds common developer words such as worktree and rebase after them. `AoE-Speech-Provider` may name the `provider` the recording began with; once another one is connected, the request is refused with `speech_changed` and no sound leaves the Daemon. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged. Refused on a read-only Daemon. |
+| `GET /api/speech/words` | My words, newest first: `{"words": [{"word", "heard"}], "hinted"}`. `heard` lists what is always replaced by `word`. They apply only to the user's own server: the `hinted` words used last, up to 50 of them and 400 characters, go along as hints, and the replacements run on every answer, in any case and as whole words; Korean letters may follow, and in Chinese, Japanese, Thai and other scripts without spaces between words they run anywhere. A list that cannot be read is skipped, and the text comes back as heard. A cloud provider gets none of it; a plugin page the user dictates into gets the text with the replacements. Refused on a read-only Daemon. |
+| `PUT /api/speech/words` | Body `{"word", "heard"?, "replaces"?}` adds a word, or edits the one named by `replaces`. `heard` is the whole list of texts to replace: without it, as with `[]`, none are kept. Answers like `GET`. `400` with a `message` when the word is already in the list, another word already replaces it or the same text, it would replace another word in the list, the word named by `replaces` is gone, or the list is full. Needs a read-write Daemon. |
+| `DELETE /api/speech/words` | Body `{"word"}`. Answers like `GET`. Same requirement as `PUT`. |
+| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded; the Daemon puts My words before them and common developer words such as worktree and rebase after them. `AoE-Speech-Provider` may name the `provider` the recording began with; once another one is connected, the request is refused with `speech_changed` and no sound leaves the Daemon. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged, apart from when one of My words was last used. Refused on a read-only Daemon. |
 
 ElevenLabs bills a request with hints higher, by about a quarter
 ([price list](https://elevenlabs.io/pricing/api), "Keyterm prompting").
@@ -211,8 +216,8 @@ Speech failures carry an `AoE-Error-Code`: `speech_not_configured`, `speech_addr
 `speech_sign_in_refused` (also when the server wants a sign-in and none was given),
 `speech_unreachable`, `speech_failed`, `speech_changed` (the connection was changed or forgotten
 while a new one was tested, or changed during a recording) or `speech_busy` (too many recordings
-are waiting). Two failures are named only in the body: `not_wav` (`415`) and `speech_store_failed`
-(`500`).
+are waiting). Three failures are named only in the body: `not_wav` (`415`),
+`speech_word_refused` (`400`) and `speech_store_failed` (`500`; for My words the message names the file).
 
 ## MCP server login
 
@@ -467,6 +472,28 @@ Raw events leave out `PromptHandoffFailed` (a stored prompt whose handoff to the
 
 The option changes which events are sent, not the cursors. A failure keeps its own `seq`, so it is valid as `since`. Without the option, `seq` can skip values, and `next_cursor` and `highest_seq` still count the events left out: page by `next_cursor`, not by the last frame. Adding the option later sends only failures after `since`, or after `base_seq` when the socket starts there. The rows a reconnect brings start there too, so a client that still shows an earlier prompt labels it from the event, by `row_id` and `attempt`.
 
+## Home terminal
+
+Shells on the Daemon's host that belong to no session: they start in the home folder, run outside any
+sandbox and outlive the Daemon. `index` is 0 to 31, 0 by default; shell 0 is the one every client shows first.
+
+- `GET /api/home-terminal` lists the running shells: `{"running": [0, 2]}`.
+- `POST /api/home-terminal?index=N` starts shell N, or finds the running one. The optional body is
+  `{"size": {"cols": 120, "rows": 40}, "only_if_running": false}`; the answer is
+  `{"tmux_session": "…", "status": "created", "input_pane": {…}}`, or `"exists"`. `input_pane` names this
+  shell, not just its number, and is missing when the shell ended at once.
+- `DELETE /api/home-terminal?index=N` with the body `{"input_pane": {…}}` ends shell N, from 1 up; 0 answers
+  400. If that shell already ended it answers 204 and leaves a newer shell N alone.
+- `GET /api/home-terminal/live-ws?index=N&pane=…` streams that shell and takes its input, as a paired terminal's
+  socket does. `pane` is the URL-encoded JSON of `input_pane`. It starts none and shows no newer shell N: once
+  that shell ended it closes with 4001. It refuses the upgrade with 503 if tmux does not answer, and closes with
+  1013 `tmux_not_ready` if tmux is not ready after it. Both may be tried again, 4001 not.
+
+Any signed-in caller may use them, without re-entering the passphrase, as with paired terminals. Plugin and
+session credentials can't. A read-only server answers 403 `read_only` and CityHall mode 403 `cityhall_mode`, an
+index out of range 400. Errors of `POST`, as `AoE-Error-Code` too: 409 `session_not_running` with
+`only_if_running`, and 500 `terminal_failed`.
+
 ## Plugin terminal views
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
@@ -523,7 +550,9 @@ Only a verified local Unix peer may use absolute local directories or `dev`,
 including updates whose recorded source is local. Other principals receive
 `403` with `AoE-Error-Code: local_plugin_source_required`, even over loopback TCP.
 Preview and apply retain read-only and CityHall restrictions; apply also requires
-elevation. See [plugin consent and job recovery](plugins.md#installing-external-plugins).
+elevation. `POST /api/cityhall/apply` with `[[plugins]]` shares the same admission:
+it answers `409` with `AoE-Error-Code: plugin_job_active` while another plugin
+operation is running. See [plugin consent and job recovery](plugins.md#installing-external-plugins).
 
 ## Sandbox login
 
@@ -658,6 +687,8 @@ contain host paths, so only a Daemon-authorized local-owner stream receives this
 frame. TCP bearer clients, including loopback clients, and remote clients do not.
 Progress is not a canonical revision, completion receipt, or attachment grant.
 Display-update failures must not fail the migration.
+A retiring Daemon may close the transport without sending a WebSocket Close
+frame. Clients must treat EOF or a transport error as a disconnect.
 Use canonical snapshots and mutation receipts to settle the original operation;
 a disconnect does not cancel admitted work or authorize replay.
 
@@ -1122,7 +1153,13 @@ ACP agent. This field is mutually exclusive with `fork_from` (a provider ID)
 and `import_acp_session_id`. A missing row returns `404`, an active lifecycle
 reservation returns `409`, and a missing conversation or incompatible provider
 returns `400`. CityHall mode refuses canonical forks with `403`. An idempotent
-replay still succeeds when the parent row has since been removed.
+replay still succeeds when the parent row has since been removed. A Structured
+view fork through `fork_from` or `fork_session_id` returns `400 fork_unsupported`
+when its source or the new session is sandboxed. For a Structured `fork_from`,
+the source counts as sandboxed when every session that records the conversation
+is. An ID no session records does not count as sandboxed, so forking it on the
+host is accepted, and fails when the agent starts if the host does not have that
+conversation.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by
@@ -1273,7 +1310,7 @@ expires.
 | `reason` | `unparseable`, `pinned` (the reference names a digest), `not_pulled`, `no_local_digest`, `runtime_unavailable` or `checks_off` |
 | `dismissed` | `true` when `state` is `available` and `remote_digest` is the dismissed digest |
 | `checks_enabled` | `false` when `[updates] update_check_mode` is `off`. `state` is then `unknown` with `checks_off`, and no registry is asked |
-| `sandbox_in_use` | `sandbox.enabled_by_default` is on, or a sandboxed session exists |
+| `sandbox_in_use` | `sandbox.enabled_by_default` or `sandbox.required` is on, or a sandboxed session exists |
 | `pull` | The image's pull, below |
 | `flight` | Only while `pull` is `running`: that pull's id, read with `pull`, for a cancel to name. A Daemon restart doesn't reuse an id |
 | `outcome_flight` | Only while `pull` is `done`, `cancelled` or `failed`: the id of the pull that outcome is of, the one its `flight` was while it ran, so a client can tell its pull's outcome from a later pull's |
@@ -1544,6 +1581,8 @@ If the session's `host_hooks.before_start` hook fails while that launch is admit
 
 `/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
 
+While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`.
+
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
 or Antigravity CLI's input box to clear, then refuses with `input_line_busy`. A box showing only
@@ -1626,8 +1665,8 @@ curl -sS \
 
 What this Session's runtime can serve each Client, so a Client attaches to a
 surface that exists instead of inferring one from the view. Every value comes
-from the runtime and the agent's `[[agent_integrations]]` declaration, and the
-read touches no instance directory.
+from the runtime, the agent's `[[agent_integrations]]` declaration and the
+session's configuration, and the read touches no instance directory.
 
 **Response fields**
 
@@ -1645,10 +1684,34 @@ until the attachment record exists, which is a later change.
 runtime whose agent integration declares `session.transcript.provide`, and
 `none` where nothing feeds one. `prompt` and `plan` name `worker` where the
 Daemon's event log and ACP dispatch carry them, and `none` where nothing does.
-`approvals` is `control` on a `worker` runtime and `none` on a `pane` runtime: a
-pane integration's prompt is read and answered by the TUI in process, so the
-Daemon serves no approval path a Client could reach. `keys` is false, because a
-structured surface carries no raw keys.
+`approvals` is `control` on a `worker` runtime, `plugin` on a `pane` runtime
+whose agent integration declares `replies = true`, and `none` where nothing
+answers one. A `plugin` approval is published on the Session row's
+`pending_approvals` under a nonce, and answered with
+`POST /api/sessions/{id}/acp/approvals/{nonce}`: the Daemon writes the plugin's
+reply file and sends its declared keys into the pane. That answer is `204` when
+the reply is published and the plugin's wake keys reach the pane, `404` with `pending_target_gone` when nothing is pending
+under the nonce, `409` when the prompt cannot take that answer or the Session
+is archived or trashed (`session_archived`, `session_trashed`), and `503` when
+the plugin's report cannot be read, which writes nothing and can be retried.
+A prompt takes one answer: the Daemon records the decision it published and
+refuses a second one under the same nonce with `409 approval_refused`, naming the
+decision already taken, so two attached Clients cannot replace each other's reply
+before the provider reads it. That record is kept in the app directory
+(`pane_approvals.json`), so a Daemon restart while the provider still awaits its
+reply keeps the accepted decision instead of taking the opposite one; if saving
+that record failed, a restarted Daemon recovers the choice from the durable reply
+before admitting another answer. Delivery is acknowledged when the plugin's report stops naming the
+prompt, not when the wake keys reach the pane. While the report still names the
+prompt, the Session row keeps publishing it with `accepted_decision` set to the
+accepted decision and `retry` true, so a Client offers a retry for that choice
+only. Repeating the accepted choice publishes a fresh reply with a new response
+id and sends the keys again, so a provider that rejected an earlier delivery can
+accept the retry. A delivery that fails answers `503 approval_wake_failed`: the
+decision stands, and repeating the same decision retries it without accepting a
+different one. Once the report stops naming the prompt, the row stops publishing
+the approval.
+`keys` is false, because a structured surface carries no raw keys.
 
 **Responses**
 
@@ -1761,7 +1824,8 @@ the refusal when a matching Pi binding lacks the required transcript path
 after permitted discovery. Neither cause identifies a missing file on disk or
 another failed attestation. `codex_conversation_unverified` identifies a Codex
 context AoE cannot attest whose conversation could not be verified from its
-local rollout either. Missing, unknown, or ambiguous cause metadata keeps
+local rollout either. `fork_parent_missing` identifies a fork with no
+conversation of its own whose parent conversation is gone. Missing, unknown, or ambiguous cause metadata keeps
 the refusal generic; native clients do not read response bodies to derive that
 reason. See
 [managed resume recovery](guides/session-resume.md#common-managed-resume-and-fork-refusals).
@@ -1948,7 +2012,10 @@ If a write commits but canonical publication fails, the stop remains durable and
 `POST /api/sessions/{id}/acp/stop-worker` selects the exact Worker. The request
 requires JSON with `timeout_secs`, a nonnegative integer. It sets the grace
 period after SIGTERM before escalation to SIGKILL, not the HTTP timeout. Set
-it to `0` to skip the grace period.
+it to `0` to skip the grace period. Set `worker_only: true` to preserve the
+Session's pinned sandbox container and any staged ACP restart continuation.
+The Session still enters Stopped state. `worker_only` defaults to `false`.
+Older Daemons reject requests that include this field before changing state.
 
 Success returns `200` with one of these JSON receipts:
 
@@ -1993,6 +2060,8 @@ for immediate delivery, wait for an idle session and respect a durable Stop.
 `send_now` preserves the priority of an already-due prompt. A send or edit
 that conflicts with the current delivery state or attempt answers `409` with
 `aoe-error-code: stale_target`.
+While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, every
+action except `cancel` can answer `409` `sandbox_required`, as plain text.
 A due message can resume a session after a usage-limit reset even when
 automatic replay of interrupted turns is off. After five failed launches for a
 scheduled prompt during the same park, the API sets `automatic_wake_paused`
