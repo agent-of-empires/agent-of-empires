@@ -13,7 +13,8 @@ const queue = () => [
 ];
 
 async function decide({ nodes = queue(), totalCount, actor = 'maintainer', baseStatus = 'identical', aheadBy = 3, graphql } = {}) {
-  let runner, message;
+  const outputs = {};
+  let message;
   const github = {
     graphql: graphql ?? (async (_query, vars) => {
       assert.deepEqual(vars, { owner: 'o', name: 'r', branch: 'main' });
@@ -30,10 +31,10 @@ async function decide({ nodes = queue(), totalCount, actor = 'maintainer', baseS
     },
   };
   const log = m => { message = m; };
-  const core = { notice: log, warning: log, setOutput: (k, v) => { runner = v; } };
+  const core = { notice: log, warning: log, setOutput: (k, v) => { outputs[k] = v; } };
   const payload = { merge_group: { base_ref: 'refs/heads/main', head_sha: 'h' } };
   await pick({ github, context: { repo: { owner: 'o', repo: 'r' }, actor, payload }, core });
-  return { runner, message };
+  return { ...outputs, message };
 }
 
 test('picks aoe-mini only for an all-trusted group', async () => {
@@ -54,6 +55,7 @@ test('picks aoe-mini only for an all-trusted group', async () => {
   for (const [name, opts, runner, reason] of cases) {
     const got = await decide(opts);
     assert.equal(got.runner, runner, name);
+    assert.equal(got.untrusted, /fork|Dependabot/.test(reason) ? 'true' : undefined, name);
     assert.ok(got.message.includes(reason), `${name}: ${got.message}`);
   }
 });
