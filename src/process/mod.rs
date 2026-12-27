@@ -4716,10 +4716,25 @@ mod tests {
         // The descendant holds descriptor 3 and none of the captured streams.
         cmd.args([
             "-c",
-            "exec 3<&0; sleep 60 >/dev/null 2>&1 & head -c 8192 /dev/zero",
+            "exec 3<&0; sleep 60 >/dev/null 2>&1 & printf '%s ' $$; head -c 8192 /dev/zero",
         ])
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(held)));
         platform::configure_process_group(&mut cmd);
+        // Holds the first read until the leader has exited, so the limit is always passed after it.
+        let mut leader = None;
+        let mut wait_for_exit = |_: OutputStream, bytes: &[u8]| {
+            if leader.is_some() {
+                return;
+            }
+            let text = String::from_utf8_lossy(bytes);
+            let pid = text.split(' ').next().unwrap().parse().unwrap();
+            leader = Some(pid);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !unix::child_exited_unreaped(pid).unwrap() {
+                assert!(Instant::now() < deadline, "the leader never exited");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
         let error = run_with_timeout_inner(
             &mut cmd,
             Duration::from_secs(30),
@@ -4727,7 +4742,7 @@ mod tests {
             false,
             None,
             Retain::All(4096),
-            None,
+            Some(&mut wait_for_exit),
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
