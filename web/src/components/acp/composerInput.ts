@@ -53,8 +53,9 @@ export function decideBeforeInputAction(
 /** iOS keyboard accessory bar height; on an installed PWA it floats over Send. */
 export const IOS_ACCESSORY_BAR_PX = 44;
 
-/** A sticky, solid box at the bottom edge, from which iOS 26 tints the home indicator area instead of blurring it. */
-const EDGE_BAR = "sticky bottom-0 border-t border-surface-800 bg-surface-900";
+/** A sticky, solid box at the bottom edge, from which iOS 26 tints the home indicator area instead of blurring it.
+ *  Its layer keeps the composer's menus over Jump to latest. */
+const EDGE_BAR = "sticky bottom-0 z-10 border-t border-surface-800 bg-surface-900";
 
 export function composerWrapperLayout(opts: { keyboardOpen: boolean; accessoryBarPx?: number }): {
   className: string;
