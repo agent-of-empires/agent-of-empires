@@ -234,6 +234,7 @@ test.describe("Desktop live terminal input", () => {
     await handle.pushLiveFrame({ content: "output behind progress", rows: 24, history: 0 });
     expect(await clipboard()).toBe("active");
     await clickSidebarSession(page, "seed");
+    await expect(page.locator("[data-live-terminal]").first()).toBeVisible();
     handle.pushLiveClipboard("active again");
     await expect.poll(clipboard).toBe("active again");
     held.resolve();

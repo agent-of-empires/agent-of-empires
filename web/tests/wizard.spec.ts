@@ -250,11 +250,19 @@ test.describe("create progress", () => {
       await expect(page.getByTestId("creating-session")).toBeVisible();
       await expect(page.getByTestId("right-dock-sheet")).toHaveCount(0);
       expect(await page.getByTestId("creating-session").evaluate((el) => !!el.closest("[inert]"))).toBe(false);
+      // The global terminal shortcut must not replace the only available pane while its session row is missing.
+      await page.keyboard.press("ControlOrMeta+`");
+      await expect(page.getByTestId("creating-session")).toBeVisible();
+      expect(await page.getByTestId("creating-session").evaluate((el) => !!el.closest("[inert]"))).toBe(false);
+      await expect(page.getByTestId("mobile-paired-bar")).toHaveCount(0);
       await expect(page.locator('[data-test-owner="seed"]')).toBeAttached();
       await expect(page.locator('[data-test-owner="seed"]')).toBeHidden();
       release();
       await expect(page.getByTestId("creating-session")).toHaveCount(0);
-      if (width >= 768) await expect(page.getByTestId("right-dock-sheet")).toBeVisible();
+      if (width >= 768) {
+        await expect(page.getByTestId("right-dock-sheet")).toBeVisible();
+        await expect(page.locator('[data-testid^="pane-tab-terminal:"]')).toHaveCount(0);
+      }
       if (width < 768) await openMobileSidebar(page);
       await clickSidebarSession(page, "seed");
       await expect(page.locator('[data-test-owner="seed"]')).toBeVisible();

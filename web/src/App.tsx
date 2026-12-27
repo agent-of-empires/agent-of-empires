@@ -2456,6 +2456,8 @@ function AppContent({
     else homeTerminal.toggleFocus();
   });
   const handleToggleTerminalFocus = useCallback(() => {
+    // The create progress is the only available pane until the Session row arrives.
+    if (missingCreating) return;
     if (!activeSessionId) {
       pageTerminalShortcut.current();
       return;
@@ -2498,7 +2500,7 @@ function AppContent({
       return;
     }
     dispatchFocusTerminal(target);
-  }, [activeSessionId, singlePane, fileShown, selectedFile, showPairedTerminal, pageTerminalShortcut]);
+  }, [missingCreating, activeSessionId, singlePane, fileShown, selectedFile, showPairedTerminal, pageTerminalShortcut]);
 
   const handleFocusSidebar = useCallback(() => {
     // Commit the drawer's visible state before moving focus.
