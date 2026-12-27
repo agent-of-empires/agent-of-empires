@@ -1758,7 +1758,10 @@ export function fetchAgentPluginNotices(): Promise<AgentPluginNotice[] | null> {
 /** Dismiss one plugin's notice on every Client. Best-effort; returns success. */
 export async function dismissAgentPluginNotice(pluginId: string): Promise<boolean> {
   try {
-    return await fetchOk("/api/app-state/dismiss-agent-plugin-notice", jsonInit("POST", { plugin_id: pluginId }));
+    return await fetchOk("/api/app-state/dismiss-agent-plugin-notice", {
+      ...jsonInit("POST", { plugin_id: pluginId }),
+      keepalive: true,
+    });
   } catch {
     return false;
   }

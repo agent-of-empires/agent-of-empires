@@ -212,6 +212,7 @@ impl HomeView {
             agent_plugin_notices: Vec::new(),
             agent_plugin_notices_rx: None,
             agent_plugin_notices_asked_at: None,
+            agent_plugin_dismissals: Vec::new(),
             setting_notice_dismiss: None,
             tips_dialog: None,
             tips_unseen,

@@ -1725,6 +1725,8 @@ impl App {
         self.tool_detection = None;
         self.home.apply_restart_results();
         self.home.cleanup_pending_creation().await;
+        let dismissals = std::mem::take(&mut self.home.agent_plugin_dismissals);
+        crate::tui::agent_plugin_notices::drain(dismissals).await;
 
         Ok(())
     }

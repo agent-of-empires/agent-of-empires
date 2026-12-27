@@ -80,7 +80,8 @@ impl HomeView {
                 // An answer on its way may still list it.
                 self.agent_plugin_notices_rx = None;
                 self.agent_plugin_notices_asked_at = Some(std::time::Instant::now());
-                crate::tui::agent_plugin_notices::dismiss(offer.plugin_id);
+                self.agent_plugin_dismissals
+                    .extend(crate::tui::agent_plugin_notices::dismiss(offer.plugin_id));
             }
             return;
         }

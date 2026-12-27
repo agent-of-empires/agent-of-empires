@@ -1,6 +1,9 @@
 //! The Daemon decides which agent plugins to offer and keeps the dismissals.
 
+use std::time::Duration;
+
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use crate::acp::client::{locate_daemon, HttpClient};
 use crate::plugin::agent_integration::AgentPluginOffer;
@@ -25,11 +28,9 @@ pub(crate) fn fetch() -> Option<oneshot::Receiver<Vec<AgentPluginOffer>>> {
 }
 
 /// A dismissal that fails to save brings the notice back at the next check.
-pub(crate) fn dismiss(plugin_id: String) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    runtime.spawn(async move {
+pub(crate) fn dismiss(plugin_id: String) -> Option<JoinHandle<()>> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    Some(runtime.spawn(async move {
         let saved = async {
             HttpClient::new(locate_daemon().await?)?
                 .mutate(
@@ -43,7 +44,18 @@ pub(crate) fn dismiss(plugin_id: String) {
         if let Err(error) = saved.await {
             tracing::warn!(target: "tui.home", %error, "could not save a dismissed agent plugin notice");
         }
-    });
+    }))
+}
+
+/// Lets dismissals still on their way reach the Daemon before the runtime stops.
+pub(crate) async fn drain(pending: Vec<JoinHandle<()>>) {
+    let all = futures_util::future::join_all(pending);
+    if tokio::time::timeout(Duration::from_secs(5), all)
+        .await
+        .is_err()
+    {
+        tracing::warn!(target: "tui.home", "quit before a dismissed agent plugin notice was saved");
+    }
 }
 
 #[cfg(test)]
@@ -54,6 +66,8 @@ mod tests {
     #[serial_test::serial]
     async fn a_dismissal_reaches_the_daemon() {
         let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
         let app = axum::Router::new()
             .route("/api/sessions", get(|| async { "[]" }))
             .route(
@@ -61,6 +75,7 @@ mod tests {
                 post(
                     |axum::Json(body): axum::Json<serde_json::Value>| async move {
                         sent.send(body).unwrap();
+                        gate.notified().await;
                         axum::Json(serde_json::json!({ "ok": true }))
                     },
                 ),
@@ -70,10 +85,14 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", &url)]);
 
-        super::dismiss("acme.zz".into());
+        let pending = super::dismiss("acme.zz".into()).expect("inside a runtime");
         let wait = std::time::Duration::from_secs(10);
         let body = tokio::time::timeout(wait, received.recv()).await.unwrap();
         assert_eq!(body, Some(serde_json::json!({ "plugin_id": "acme.zz" })));
+        let mut drain = std::pin::pin!(super::drain(vec![pending]));
+        assert!(futures_util::poll!(drain.as_mut()).is_pending());
+        release.notify_one();
+        tokio::time::timeout(wait, drain).await.unwrap();
         server.abort();
     }
 }
