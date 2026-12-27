@@ -37,7 +37,8 @@ use teardown::OrphanStops;
 pub use teardown::{Observed, RetirementResources, RetirementTarget};
 
 pub use agents::{
-    apply_agent_command_override, command_override_for_spawn, Classified, SessionAgent,
+    apply_agent_command_override, command_override_applies, command_override_for_spawn, Classified,
+    SessionAgent,
 };
 pub use drain::container_remains;
 pub use launch::enabled_container;

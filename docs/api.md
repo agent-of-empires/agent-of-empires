@@ -918,16 +918,34 @@ would never run.
 ## GET /api/app-state/agent-plugin-notices
 
 Lists the plugins that will take over an agent AoE still bundles, when a session
-uses that agent, not a custom agent of the same name, the plugin is not
-installed, and the notice for that agent is not dismissed. Each row has
-`plugin_id`, `tool` (the agent's tool id), `agent` (the display name) and
-`install_command`.
+launches that agent, the plugin is not installed, and the notice for that agent
+is not dismissed. Trashed sessions do not count. Each row has `plugin_id`, `tool`
+(the agent's tool id), `agent` (the display name) and `install_command`.
 
-`POST /api/app-state/dismiss-agent-plugin-notice` with
+A terminal session launches its `tool`. A structured session launches its
+`agent_name`, else the agent for its `tool`, else the configured default agent
+(`claude-code` when unset, which counts as `claude`). A session that runs the
+user's own command instead, a custom agent of the same name or an
+`agent_acp_cmd`, does not count. CityHall mode returns `[]`.
+
+A `500` with an empty body means the featured index or the dismissals could not
+be read.
+
+## POST /api/app-state/dismiss-agent-plugin-notice
+
 `{"plugin_id": "...", "tool": "..."}` hides that plugin's notice for that agent on
-every client, from its next read. A tool that the featured plugin of that id does
-not provide gets `400 unknown_plugin`. It is refused in read-only mode
-(`403 read_only`) and CityHall mode (`403 cityhall_mode`). A failed save answers `500 save_failed`.
+every client, from its next read, and returns `200` with `{"ok": true}`. Errors
+have an `error` code and a `message`:
+
+| Status | `error` | When |
+| --- | --- | --- |
+| 400 | `unknown_plugin` | No featured plugin of that id provides that tool. |
+| 403 | `read_only` | The server is in read-only mode. |
+| 403 | `cityhall_mode` | The server is in CityHall mode. |
+| 500 | `save_failed` | The featured index could not be read, or the dismissal not saved. |
+| 500 | `internal` | The save task failed. |
+
+A body that is not this JSON gets a plain-text `400`, `413`, `415` or `422`.
 
 ## GET /api/sessions/{id}/acp/install-info and POST /api/sessions/{id}/acp/install-agent
 

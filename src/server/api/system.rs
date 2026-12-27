@@ -1867,14 +1867,17 @@ fn agent_plugin_notice_key(plugin_id: &str, tool: &str) -> String {
 pub async fn get_agent_plugin_notices(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<crate::plugin::agent_integration::AgentPluginOffer>>, StatusCode> {
+    use crate::acp::{pick_acp_agent_name, supervisor::command_override_applies};
     use crate::plugin::agent_integration::{fallback_plugin_offers, profile_custom_agent_is};
+    use crate::session::config::{
+        effective_profile, repo_config::resolve_config_with_repo_or_warn,
+    };
     // No notice shows in CityHall, and this read would reveal the hidden Terminal sessions.
     if state.cityhall_mode {
         return Ok(Json(Vec::new()));
     }
-    // The last field: the stored command that the launch runs, which may be an alias. A
-    // structured `claude` session runs its adapter instead.
-    let used: std::collections::BTreeSet<(String, String, Option<String>)> = state
+    // Plain fields only: config is resolved off the lock.
+    let sessions: std::collections::BTreeSet<_> = state
         .instances
         .read()
         .await
@@ -1882,10 +1885,15 @@ pub async fn get_agent_plugin_notices(
         .filter(|instance| instance.trashed_at.is_none())
         .map(|instance| {
             (
-                instance.effective_profile(),
+                instance.source_profile.clone(),
                 instance.tool.clone(),
-                (instance.has_command_override()
-                    && !(instance.is_structured() && instance.tool == "claude"))
+                // A structured launch's repo and explicit agent.
+                instance.is_structured().then(|| {
+                    let path = instance.repo_config_path().to_path_buf();
+                    (path, instance.agent_name.clone())
+                }),
+                instance
+                    .has_command_override()
                     .then(|| instance.command.clone()),
             )
         })
@@ -1897,22 +1905,53 @@ pub async fn get_agent_plugin_notices(
         }
         let dismissed =
             crate::session::config::AppStateConfig::load()?.dismissed_agent_plugin_notices;
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let mut configs = std::collections::HashMap::new();
+        let unread = crate::session::Config::default();
+        // The tools whose agent a session launches.
+        let used: std::collections::BTreeSet<String> = sessions
+            .into_iter()
+            .filter_map(|(profile, mut tool, structured, mut stored)| {
+                if let Some((path, explicit)) = structured {
+                    let named = explicit.as_deref().filter(|name| !name.is_empty());
+                    // A built-in row outranks every configured name: no repo to read.
+                    let config = if registry.builtin_row(named.unwrap_or(&tool)).is_some() {
+                        &unread
+                    } else {
+                        configs.entry((profile.clone(), path)).or_insert_with_key(
+                            |(profile, path)| resolve_config_with_repo_or_warn(profile, path),
+                        )
+                    };
+                    let agent = pick_acp_agent_name(
+                        &registry,
+                        &config.session,
+                        &config.acp,
+                        &tool,
+                        explicit.as_deref(),
+                    );
+                    // No row: the user's own adapter command, or nothing to launch.
+                    let row = registry.launched_row(&agent, &config.session)?;
+                    if !command_override_applies(&agent, true, &tool, &row.spec.command) {
+                        stored = None;
+                    }
+                    // The row's tool, so an alias such as `claude-code` reads as `claude`.
+                    tool = row.paired_tool.clone()?;
+                }
+                let custom = stored.is_some_and(|command| {
+                    profile_custom_agent_is(&effective_profile(&profile), &tool, &command)
+                });
+                (!custom).then_some(tool)
+            })
+            .collect();
         // Filtered before the one offer per plugin, so another of its agents still shows.
         let offers = fallback_plugin_offers(
             &crate::plugin::registry(),
             &featured,
-            used.iter()
-                .filter(|(profile, tool, stored)| {
-                    !stored
-                        .as_deref()
-                        .is_some_and(|command| profile_custom_agent_is(profile, tool, command))
-                })
-                .map(|(_, tool, _)| tool.as_str())
-                .filter(|tool| {
-                    !featured.provider_of_agent(tool).is_some_and(|(id, _)| {
-                        dismissed.contains(&agent_plugin_notice_key(id, tool))
-                    })
-                }),
+            used.iter().map(String::as_str).filter(|tool| {
+                !featured
+                    .provider_of_agent(tool)
+                    .is_some_and(|(id, _)| dismissed.contains(&agent_plugin_notice_key(id, tool)))
+            }),
         );
         Ok::<_, anyhow::Error>(offers)
     })
@@ -4977,6 +5016,44 @@ mod tests {
 
         crate::session::update_app_state(|state| state.dismissed_agent_plugin_notices.clear())
             .unwrap();
+        crate::session::config::update_config(|config| {
+            let custom = &mut config.session.custom_agents;
+            custom.insert("omp".into(), "my-omp".into());
+        })
+        .unwrap();
+        // (tool, agent_name, structured, stored command, offered tool)
+        for (tool, agent_name, structured, command, expected) in [
+            ("codex", Some("claude"), true, "", Some("claude")),
+            ("claude", Some("codex"), true, "", None),
+            ("claude", Some("claude-code"), true, "", Some("claude")),
+            ("claude", Some("codex"), false, "", Some("claude")),
+            ("codex", Some("claude"), false, "", None),
+            // No agent of its own: the unset default, claude-code.
+            ("zzmine", None, true, "", Some("claude")),
+            // The adapter runs, not the stored custom agent.
+            ("claude", None, true, "my-wrapper", Some("claude")),
+            ("omp", None, true, "", Some("omp")),
+            ("omp", None, true, "my-omp", None),
+        ] {
+            let mut session = crate::session::Instance::new("t", "/tmp/t");
+            session.tool = tool.into();
+            session.agent_name = agent_name.map(Into::into);
+            session.command = command.into();
+            if structured {
+                session.view = crate::session::View::Structured;
+            }
+            *state.instances.write().await = vec![session];
+            let Json(offers) = get_agent_plugin_notices(State(state.clone()))
+                .await
+                .unwrap();
+            let tools: Vec<_> = offers.iter().map(|o| o.tool.as_str()).collect();
+            assert_eq!(
+                tools,
+                Vec::from_iter(expected),
+                "{tool} {agent_name:?} {structured} {command}"
+            );
+        }
+
         let mut session = crate::session::Instance::new("c", "/tmp/c");
         session.tool = "claude".into();
         let cityhall = crate::server::test_support::build_test_app_state_cityhall(vec![session]);
