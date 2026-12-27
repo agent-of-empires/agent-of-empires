@@ -32,7 +32,7 @@ describe("LoginPage", () => {
   it("calls onSuccess when login resolves ok", async () => {
     login.mockResolvedValue({ ok: true });
     const onSuccess = vi.fn();
-    render(<LoginPage onSuccess={onSuccess} />);
+    render(<LoginPage onSuccess={onSuccess} onUseCode={() => {}} />);
     fireEvent.change(input(), { target: { value: "hunter2" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
@@ -41,7 +41,7 @@ describe("LoginPage", () => {
 
   it("shows the error on a failed login", async () => {
     login.mockResolvedValue({ ok: false, error: "nope" });
-    render(<LoginPage onSuccess={() => {}} />);
+    render(<LoginPage onSuccess={() => {}} onUseCode={() => {}} />);
     fireEvent.change(input(), { target: { value: "bad" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     expect(await screen.findByText("nope")).toBeTruthy();
@@ -51,7 +51,7 @@ describe("LoginPage", () => {
     async function renderWithPasskey(onSuccess = () => {}) {
       passkeysSupported.mockReturnValue(true);
       loginStatus.mockResolvedValue({ required: true, passkey_available: true });
-      render(<LoginPage onSuccess={onSuccess} />);
+      render(<LoginPage onSuccess={onSuccess} onUseCode={() => {}} />);
       return await screen.findByRole("button", { name: "Sign in with passkey" });
     }
 

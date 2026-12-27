@@ -2331,6 +2331,39 @@ fn takeover_allows_provider(instance: &Instance, provider: Option<&super::Loaded
     })
 }
 
+/// Whether `version` is older than `min_version` (compared with `semver`,
+/// so `0.10.0` is not older than `0.9.1`).
+pub(crate) fn version_less_than(version: &str, min_version: &str) -> bool {
+    let parse = |value: &str| semver::Version::parse(value.trim().trim_start_matches('v')).ok();
+    match (parse(version), parse(min_version)) {
+        (Some(left), Some(right)) => left < right,
+        _ => false,
+    }
+}
+
+/// Whether the plugin that launched `instance`'s OMP session predates the first
+/// release whose declared pane rules cover the OMP ask-form dialog (`0.9.1`).
+pub(crate) fn omp_plugin_predates(instance: &Instance, min_version: &str) -> bool {
+    let Some(declaration) = instance.launch_declaration.as_ref() else {
+        return false;
+    };
+    // The legacy fallback is OMP-specific (ADR 0008): only a Session launched by
+    // the OMP plugin ever gets it.
+    if declaration.plugin != "agent-of-empires.omp" {
+        return false;
+    }
+    omp_plugin_id_predates(&declaration.plugin, min_version)
+}
+
+/// Whether the installed plugin with `plugin_id` predates `min_version`.
+pub(crate) fn omp_plugin_id_predates(plugin_id: &str, min_version: &str) -> bool {
+    let registry = super::registry();
+    let Some(plugin) = registry.get(plugin_id) else {
+        return false;
+    };
+    version_less_than(&plugin.manifest.version, min_version)
+}
+
 /// Whether the declaration that owns `tool` reads panes when it has no report.
 fn declares_pane_fallback(plugin: &super::LoadedPlugin, tool: &str) -> bool {
     plugin.manifest.agent_integrations.iter().any(|entry| {
@@ -3063,6 +3096,97 @@ pub fn prompt_nonce(
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn version_less_than_uses_semver_ordering() {
+        assert!(version_less_than("0.9.0", "0.9.1"));
+        assert!(!version_less_than("0.9.1", "0.9.1"));
+        assert!(!version_less_than("0.10.0", "0.9.1"));
+        assert!(version_less_than("0.9.0-rc.1", "0.9.0"));
+        assert!(!version_less_than("not-a-version", "0.9.1"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn legacy_omp_fallback_is_scoped_to_omp_plugin() {
+        use crate::session::{Instance, LaunchDeclaration};
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+
+        // An OMP plugin older than 0.9.1 that launched the session qualifies.
+        let omp_manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "agent-of-empires.omp"
+name = "OMP"
+version = "0.8.0"
+api_version = 46
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "omp"
+command = "omp-next"
+provider_versions = [">=1.0.0"]
+"#,
+        )
+        .unwrap();
+        let omp_plugin = super::super::LoadedPlugin {
+            manifest: omp_manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let _registry = super::super::install_test_registry(vec![omp_plugin]);
+        let mut omp_instance = Instance::new("legacy-omp", "/tmp");
+        omp_instance.tool = "omp".into();
+        omp_instance.launch_declaration = Some(LaunchDeclaration {
+            plugin: "agent-of-empires.omp".into(),
+            command: "omp-next".into(),
+        });
+        assert!(omp_plugin_predates(&omp_instance, "0.9.1"));
+        drop(_registry);
+
+        // A non-OMP plugin older than 0.9.1 never qualifies, even with a launch declaration.
+        let pi_manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "agent-of-empires.pi"
+name = "Pi"
+version = "0.2.3"
+api_version = 46
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "pi"
+command = "pi-next"
+provider_versions = [">=1.0.0"]
+"#,
+        )
+        .unwrap();
+        let pi_plugin = super::super::LoadedPlugin {
+            manifest: pi_manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let _registry = super::super::install_test_registry(vec![pi_plugin]);
+        let mut pi_instance = Instance::new("legacy-pi", "/tmp");
+        pi_instance.tool = "pi".into();
+        pi_instance.launch_declaration = Some(LaunchDeclaration {
+            plugin: "agent-of-empires.pi".into(),
+            command: "pi-next".into(),
+        });
+        assert!(!omp_plugin_predates(&pi_instance, "0.9.1"));
+
+        // No launch declaration never qualifies.
+        let mut none_instance = Instance::new("legacy-none", "/tmp");
+        none_instance.tool = "omp".into();
+        assert!(!omp_plugin_predates(&none_instance, "0.9.1"));
+    }
+
     use std::time::SystemTime;
 
     fn declared_extension_sidecar(host: &str, sandbox: &str) -> super::DeclaredAgent {
@@ -3155,7 +3279,7 @@ contains = "working"
             ("working (5s)", crate::session::Status::Running),
             ("plain command output", crate::session::Status::Idle),
         ] {
-            let detection = plan.detect(screen, &crate::tmux::Observation::new("", None, true));
+            let detection = plan.detect(screen, &crate::tmux::Observation::new("", None));
             assert_eq!(detection.status, Some(expected), "{screen}");
         }
         assert_eq!(
@@ -3252,10 +3376,21 @@ provider_versions = [">=1.0.0"]
                 let screen = "plugin-says-busy";
                 let status =
                     crate::tmux::detect_status_from_content_for(&instance, "", screen, tool);
-                assert_eq!(status == Status::Running, wins, "{tool}: {case}");
+                let expected = if tool == "omp" {
+                    enabled && pane_rules
+                } else {
+                    wins
+                };
+                assert_eq!(status == Status::Running, expected, "{tool}: {case}");
+                let undispatched = crate::tmux::detect_status_from_content_in("", screen, tool);
+                let expected_undispatched = if tool == "omp" {
+                    enabled && pane_rules
+                } else {
+                    false
+                };
                 assert_eq!(
-                    crate::tmux::detect_status_from_content_in("", screen, tool),
-                    Status::Idle,
+                    undispatched == Status::Running,
+                    expected_undispatched,
                     "{tool}: a tool name alone never lets a declaration outrank core"
                 );
             }
@@ -3854,7 +3989,7 @@ send_keys_enter_delay_ms = {delay_ms}
 
     #[test]
     #[serial_test::serial]
-    fn a_launch_only_declaration_keeps_the_fallback_identity_and_detector() {
+    fn a_launch_only_declaration_keeps_the_fallback_identity_without_a_detector() {
         let temp = tempfile::tempdir().unwrap();
         let _reload = super::super::ReloadRegistryOnDrop;
         let _env = crate::session::test_support::EnvGuard::set(&[
@@ -3932,16 +4067,17 @@ oneshot_flag = "-p"
             !roots.is_empty(),
             "a fresh sandbox must still own its native content roots"
         );
-        // And the pane detector still sees a running turn, so Smart rename does
-        // not fire its one-shot before the turn finishes.
+        // The fallback has no pane detector once OMP's adapter is gone: a running
+        // screen without a plugin's declared rules reads the default Idle.
         assert_eq!(
             crate::tmux::detect_status_from_content_in(
                 "",
                 "⠋ Working… ⟦esc⟧\n╭── π ─╮\n╰─ ─╯",
                 "omp"
             ),
-            crate::session::Status::Running
+            crate::session::Status::Idle
         );
+        assert!(!crate::tmux::has_pane_detector("", "omp"));
     }
 
     #[test]
@@ -4658,11 +4794,8 @@ oneshot_flag = "-p"
             crate::tmux::DetectionPlan::for_manifest(&instance.source_profile, "helper", "helper")
                 .expect("the declaration gives its agent a detector");
         assert_eq!(
-            plan.detect(
-                "working (3s)",
-                &crate::tmux::Observation::new("", None, true)
-            )
-            .status,
+            plan.detect("working (3s)", &crate::tmux::Observation::new("", None))
+                .status,
             Some(crate::session::Status::Running)
         );
     }
