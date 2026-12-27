@@ -65,14 +65,16 @@ export function useHomeTerminal({ enabled, onPage, listed, sessions, observedByI
   const active = panel.active && tabs.includes(panel.active) ? panel.active : (tabs[0] ?? null);
   const shown = enabled && onPage && panel.open && tabs.length > 0;
 
-  // Closes with the last tab, or a restored Session would open it. Only tabs saved at load or shown here since can be
-  // gone: another one may belong to a new Session that the list, older than the tab, does not hold yet.
+  // Closes with the last tab, or a restored Session would open it. The list can be older than a tab of a new or restored
+  // Session, so only a panel that had a tab closes, and only once a read has held the Session of each one left.
+  const hadTab = useRef(true);
   const seen = useRef(new Set(panel.tabs));
   useEffect(() => {
     /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- the list is polled */
     if (!enabled || !listed) return;
-    for (const id of tabs) if (observedById[parseTerminalTabId(id)!.sessionId]) seen.current.add(id);
-    if (panel.open && tabs.length === 0 && panel.tabs.every((id) => seen.current.has(id))) hide();
+    for (const id of panel.tabs) if (observedById[parseTerminalTabId(id)!.sessionId]) seen.current.add(id);
+    if (panel.open && hadTab.current && tabs.length === 0 && panel.tabs.every((id) => seen.current.has(id))) hide();
+    hadTab.current = tabs.length > 0;
     /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
   }, [enabled, listed, observedById, panel, tabs, hide]);
 

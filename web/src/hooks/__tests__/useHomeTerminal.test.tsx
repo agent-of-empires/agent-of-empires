@@ -38,7 +38,12 @@ it("closes with the last tab it can show, and a restored Session does not open i
   panel.list({});
   panel.list({ s1: {}, s2: {} });
   expect(panel.shown()).toBe(false);
+
+  // Another window restores s1 and opens it before this list holds it again.
+  panel.list({});
   panel.open("s1");
+  panel.list({ s1: {} });
+  expect(panel.shown()).toBe(true);
   panel.unmount();
 
   // After a reload no Session is known until the list is read.
@@ -57,6 +62,16 @@ it("closes for a trashed Session that stays in the list", () => {
   panel.list({ s1: { trashed_at: "2026-01-01T00:00:00Z" } });
   expect(panel.shown()).toBe(false);
   panel.list({ s1: {} });
+  expect(panel.shown()).toBe(false);
+});
+
+it("closes with its last tab although another was opened on a Session already in the trash", () => {
+  const trashed = { trashed_at: "2026-01-01T00:00:00Z" };
+  const panel = mount({ s1: {}, s2: trashed });
+  panel.open("s2");
+  panel.open("s1");
+  panel.list({ s1: trashed, s2: trashed });
+  panel.list({ s1: {}, s2: {} });
   expect(panel.shown()).toBe(false);
 });
 
