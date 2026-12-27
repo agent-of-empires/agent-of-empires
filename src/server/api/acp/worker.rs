@@ -3718,35 +3718,44 @@ mod tests {
             let _tmp = crate::session::test_support::isolate_app_dir();
             let seen = Arc::new(std::sync::Mutex::new(None));
             let launched = seen.clone();
-            let succeed = crate::server::test_support::succeeding_launcher();
+            let (succeed, senders) =
+                crate::server::test_support::succeeding_launcher_with_senders();
             let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
                 *launched.lock().unwrap() = Some(stored_pick());
                 if launch_fails {
                     Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
                 } else {
-                    // The new conversation's id, as the listener stores it.
-                    crate::session::Storage::new_unwatched("default")
-                        .unwrap()
-                        .update(|rows, _| {
-                            rows[0].acp_session_id = Some("acp-new".into());
-                            Ok(())
-                        })
-                        .unwrap();
                     succeed(config, id)
                 }
             });
             let (_project, state, id) = switch_fixture(launcher).await;
-            let resp = switch_to_codex(state, id).await;
+            let listener =
+                tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+            let resp = switch_to_codex(state.clone(), id).await;
 
             assert_eq!(resp.status().is_success(), !launch_fails);
             let target = pick("codex", None);
             assert_eq!(*seen.lock().unwrap(), Some(target.clone()), "at launch");
+            if !launch_fails {
+                let sender = senders.lock().unwrap()[0].clone();
+                let assigned = crate::acp::Event::AcpSessionAssigned {
+                    acp_session_id: "acp-new".into(),
+                };
+                sender.send(assigned).await.unwrap();
+                within("the listener stores the new id", async {
+                    while stored_pick().1.is_none() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+            }
             let after = if launch_fails {
                 pick("claude", Some("acp-old"))
             } else {
                 pick("codex", Some("acp-new"))
             };
             assert_eq!(stored_pick(), after);
+            listener.abort();
         }
     }
 
