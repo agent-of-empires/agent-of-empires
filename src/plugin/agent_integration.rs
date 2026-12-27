@@ -2331,8 +2331,8 @@ fn takeover_allows_provider(instance: &Instance, provider: Option<&super::Loaded
     })
 }
 
-/// Whether `version` is older than `min_version` (compared as numeric release
-/// components, so `0.10.0` is not older than `0.9.1`).
+/// Whether `version` is older than `min_version` (compared with `semver`,
+/// so `0.10.0` is not older than `0.9.1`).
 pub(crate) fn version_less_than(version: &str, min_version: &str) -> bool {
     let parse = |value: &str| semver::Version::parse(value.trim().trim_start_matches('v')).ok();
     match (parse(version), parse(min_version)) {
@@ -2347,14 +2347,12 @@ pub(crate) fn omp_plugin_predates(instance: &Instance, min_version: &str) -> boo
     let Some(declaration) = instance.launch_declaration.as_ref() else {
         return false;
     };
+    // The legacy fallback is OMP-specific (ADR 0008): only a Session launched by
+    // the OMP plugin ever gets it.
+    if declaration.plugin != "agent-of-empires.omp" {
+        return false;
+    }
     omp_plugin_id_predates(&declaration.plugin, min_version)
-}
-
-/// Generic alias for [`omp_plugin_predates`]: whether the plugin that launched
-/// `instance` predates `min_version`. The tool identity is carried by the
-/// instance, so no agent-specific branch lives in the caller.
-pub(crate) fn plugin_predates(instance: &Instance, min_version: &str) -> bool {
-    omp_plugin_predates(instance, min_version)
 }
 
 /// Whether the installed plugin with `plugin_id` predates `min_version`.
@@ -3105,6 +3103,88 @@ pub(crate) mod tests {
         assert!(!version_less_than("0.10.0", "0.9.1"));
         assert!(version_less_than("0.9.0-rc.1", "0.9.0"));
         assert!(!version_less_than("not-a-version", "0.9.1"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn legacy_omp_fallback_is_scoped_to_omp_plugin() {
+        use crate::session::{Instance, LaunchDeclaration};
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+
+        // An OMP plugin older than 0.9.1 that launched the session qualifies.
+        let omp_manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "agent-of-empires.omp"
+name = "OMP"
+version = "0.8.0"
+api_version = 46
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "omp"
+command = "omp-next"
+provider_versions = [">=1.0.0"]
+"#,
+        )
+        .unwrap();
+        let omp_plugin = super::super::LoadedPlugin {
+            manifest: omp_manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let _registry = super::super::install_test_registry(vec![omp_plugin]);
+        let mut omp_instance = Instance::new("legacy-omp", "/tmp");
+        omp_instance.tool = "omp".into();
+        omp_instance.launch_declaration = Some(LaunchDeclaration {
+            plugin: "agent-of-empires.omp".into(),
+            command: "omp-next".into(),
+        });
+        assert!(omp_plugin_predates(&omp_instance, "0.9.1"));
+        drop(_registry);
+
+        // A non-OMP plugin older than 0.9.1 never qualifies, even with a launch declaration.
+        let pi_manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "agent-of-empires.pi"
+name = "Pi"
+version = "0.2.3"
+api_version = 46
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "pi"
+command = "pi-next"
+provider_versions = [">=1.0.0"]
+"#,
+        )
+        .unwrap();
+        let pi_plugin = super::super::LoadedPlugin {
+            manifest: pi_manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let _registry = super::super::install_test_registry(vec![pi_plugin]);
+        let mut pi_instance = Instance::new("legacy-pi", "/tmp");
+        pi_instance.tool = "pi".into();
+        pi_instance.launch_declaration = Some(LaunchDeclaration {
+            plugin: "agent-of-empires.pi".into(),
+            command: "pi-next".into(),
+        });
+        assert!(!omp_plugin_predates(&pi_instance, "0.9.1"));
+
+        // No launch declaration never qualifies.
+        let mut none_instance = Instance::new("legacy-none", "/tmp");
+        none_instance.tool = "omp".into();
+        assert!(!omp_plugin_predates(&none_instance, "0.9.1"));
     }
 
     use std::time::SystemTime;

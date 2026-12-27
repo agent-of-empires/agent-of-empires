@@ -114,10 +114,10 @@ versions = {"0.1.1" = "sha256:b4174e233f643d6d565e75b6d88968d3e5f28f5c14e15008e2
 #
 # 0.8.1 is the first pinned release that declares `api_version = 46` with
 # `session.integration`, `native_or_pane` and the `detection.pane` rules the
-# retired OMP adapter read, and an `aoe_version` floor of `>=1.29.0`. 0.9.1 adds
-# the OMP 19.5 ask-form footers on top of those rules; it is the latest
-# pinned release and also meets API 46. A host from the OMP cutover needs one of
-# these releases.
+# retired OMP adapter read, and an `aoe_version` floor of `>=1.29.0`. 0.9.0 already
+# declares the OMP 19.5 ask-form footers on top of those rules; 0.9.1 adds the
+# boxed `submit ... cancel` dialog rule. 0.9.1 is the latest pinned release and
+# also meets API 46. A host from the OMP cutover needs one of these releases.
 #
 # plugin-omp v0.9.1 @ https://github.com/agent-of-empires/plugin-omp/tree/v0.9.1
 # (0.9.0 and 0.9.1 both meet API 46; 0.9.1 is the latest pinned release)

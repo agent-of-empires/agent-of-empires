@@ -209,7 +209,7 @@ impl<'a> DetectionPlan<'a> {
                 plan.declared_fallback = false;
                 plan.owned = true;
                 plan.legacy_omp_undecided =
-                    crate::plugin::agent_integration::plugin_predates(instance, "0.9.1");
+                    crate::plugin::agent_integration::omp_plugin_predates(instance, "0.9.1");
             }
         }
         Some(plan)
