@@ -20,8 +20,8 @@ fn cell_of(h: &TuiTestHarness, text: &str) -> (u16, u16) {
         .unwrap_or_else(|| panic!("no {text:?} in\n{screen}"))
 }
 
-/// The Terminal row comes from a poll of its own and moves the sessions down a row, so a
-/// position read before it points at another session.
+/// The Terminal row comes with the plugin pages, from another poll than the sessions, and moves
+/// them down a row, so a position read before it points at another session.
 fn wait_for_settled_list(h: &TuiTestHarness) {
     h.wait_for_runtime_ready();
     h.wait_for("\u{276f} Terminal");
