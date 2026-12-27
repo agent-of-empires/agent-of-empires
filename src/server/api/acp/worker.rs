@@ -1668,6 +1668,14 @@ async fn switch_acp_agent_inner(
             Ok(saved) => saved,
             Err(error) => {
                 drop(reservation);
+                if error.is::<crate::session::SessionCommitApplied>() {
+                    state.acp_supervisor.request_respawn(&id);
+                    let outcome = format!(
+                        "The switch to {target} may have been saved, but that could not be \
+                         confirmed."
+                    );
+                    return unconfirmed_write_response(&id, &error, &outcome);
+                }
                 if is_store_write_failure(&error) {
                     return persist_failure_response(&state, &id, "agent switch", &error).await;
                 }
@@ -4070,6 +4078,40 @@ mod tests {
         drop(exclusion);
         let resp = within("switch returns", switch).await.unwrap();
         assert!(resp.status().is_success());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unconfirmed_switch_write_does_not_claim_which_agent_the_session_has() {
+        use crate::server::session_store::FAIL_ADOPTION;
+        for (restoring, outcome) in [
+            (
+                false,
+                "The switch to codex may have been saved, but that could not be confirmed.",
+            ),
+            (
+                true,
+                "codex did not start. The old agent may have been restored, but that could not \
+                 be confirmed.",
+            ),
+        ] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
+                *FAIL_ADOPTION.lock().unwrap() = Some(|_| true);
+                Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+            });
+            let (_project, state, id) = switch_fixture(launcher).await;
+            if !restoring {
+                *FAIL_ADOPTION.lock().unwrap() =
+                    Some(|rows| rows[0].agent_name.as_deref() == Some("codex"));
+            }
+            let message = message_of(switch_to_codex(state, id).await).await;
+
+            assert_eq!(
+                message,
+                format!("{outcome} Check which agent the session uses before you retry.")
+            );
+        }
     }
 
     /// The listener may still hold the old worker's frames when the switch saves; the switch

@@ -15,6 +15,11 @@ pub(crate) fn before_next_adoption_for_test(hook: impl FnOnce() + 'static) {
     BEFORE_ADOPTION.set(Some(Box::new(hook)));
 }
 
+/// Fails, once and on any thread, the adoption of the next commit whose rows match.
+#[cfg(test)]
+pub(crate) static FAIL_ADOPTION: std::sync::Mutex<Option<fn(&[Instance]) -> bool>> =
+    std::sync::Mutex::new(None);
+
 #[cfg(test)]
 fn before_adoption_for_test() {
     BEFORE_ADOPTION.with(|hook| {
@@ -488,6 +493,15 @@ impl NativeSessionStore {
         };
         #[cfg(test)]
         before_adoption_for_test();
+        #[cfg(test)]
+        if FAIL_ADOPTION
+            .lock()
+            .unwrap()
+            .take_if(|matches| matches(&rows))
+            .is_some()
+        {
+            return Err(anyhow::Error::new(crate::session::SessionCommitApplied));
+        }
         if let Err(error) = self
             .runtime
             .block_on(super::reload::adopt_committed_profiles(
