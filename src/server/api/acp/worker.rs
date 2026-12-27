@@ -1369,21 +1369,27 @@ async fn persist_agent_switch(
     .await?
 }
 
-/// The conversation to restore for a row that held `stored`. The listener can lag a `/clear`
-/// or a reset, so an id the log assigned and then cleared gives way to the one assigned since.
-/// An id the log never assigned, as a view switch or import records, is kept.
+/// The conversation to restore for a row that held `stored`. The listener can lag the log,
+/// so an id assigned and then cleared gives way to the one assigned since, and a row with no
+/// id takes the latest one assigned to its agent. An id the log never assigned, as a view
+/// switch or import records, is kept.
 fn uncleared_conversation(
     events: &crate::acp::event_store::EventStore,
     id: &str,
-    stored: String,
+    stored: Option<String>,
 ) -> anyhow::Result<Option<String>> {
+    // With no stored id, an assignment before the last switch is another agent's.
+    let after = match stored {
+        Some(_) => 0,
+        None => events.last_agent_switch_seq(id)?,
+    };
     let mut through = events.highest_seq_checked(id)?;
     let (mut newer, mut cleared) = (None, false);
-    while let Some((seq, event)) = events.handoff_context_event(id, 0, through)? {
+    while let Some((seq, event)) = events.handoff_context_event(id, after, through)? {
         match event {
             crate::acp::Event::AcpSessionAssigned { acp_session_id } => {
-                if acp_session_id == stored {
-                    return Ok(if cleared { newer } else { Some(stored) });
+                if stored.as_ref() == Some(&acp_session_id) {
+                    return Ok(if cleared { newer } else { stored });
                 }
                 // Walking back, so the first one seen is the newest.
                 if !cleared {
@@ -1394,7 +1400,7 @@ fn uncleared_conversation(
         }
         through = seq.saturating_sub(1);
     }
-    Ok(Some(stored))
+    Ok(stored.or(newer))
 }
 
 /// Undo the switch commit after a failed launch, while the row is still as the
@@ -1647,7 +1653,8 @@ async fn switch_acp_agent_inner(
         };
     // Only a running worker can leave the listener behind its log. The worker is stopped
     // now, so the log is complete.
-    if let Some(stored) = previous.acp_session_id.clone().filter(|_| had_worker) {
+    if had_worker {
+        let stored = previous.acp_session_id.clone();
         let found = crate::server::acp_reconciler::query_flushed(
             &state.acp_supervisor,
             &state.acp_event_store,
@@ -3994,12 +4001,24 @@ mod tests {
             log.extend(new.map(assigned));
             log
         };
-        for (had_worker, log, restored) in [
-            (true, cleared("acp-old", Some("acp-new")), Some("acp-new")),
-            (true, cleared("acp-old", None), None),
+        let switched = Event::AgentSwitched {
+            from: "codex".into(),
+            to: "claude".into(),
+            reason: "manual".into(),
+        };
+        let stored = Some("acp-old");
+        for (had_worker, row, log, restored) in [
+            (
+                true,
+                stored,
+                cleared("acp-old", Some("acp-new")),
+                Some("acp-new"),
+            ),
+            (true, stored, cleared("acp-old", None), None),
             // Two assignments since the clear: the newest one wins.
             (
                 true,
+                stored,
                 [
                     cleared("acp-old", Some("acp-mid")),
                     vec![assigned("acp-new")],
@@ -4010,17 +4029,39 @@ mod tests {
             // `acp-old` was recorded without an assignment, as a view switch or import does.
             (
                 true,
+                stored,
                 cleared("acp-before", Some("acp-after")),
                 Some("acp-old"),
             ),
             // No worker, so nothing lags: the user re-chose `acp-old` after the clear.
-            (false, cleared("acp-old", Some("acp-new")), Some("acp-old")),
+            (
+                false,
+                stored,
+                cleared("acp-old", Some("acp-new")),
+                Some("acp-old"),
+            ),
+            // No id on the row: the listener has not applied an assignment yet.
+            (true, None, vec![assigned("acp-first")], Some("acp-first")),
+            (true, None, cleared("acp-a", Some("acp-b")), Some("acp-b")),
+            // It belongs to the agent before the last switch.
+            (true, None, vec![assigned("acp-other"), switched], None),
         ] {
             let _tmp = crate::session::test_support::isolate_app_dir();
             let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
                 Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
             });
             let (_project, state, id) = switch_fixture(launcher).await;
+            if row.is_none() {
+                crate::session::Storage::new_unwatched("default")
+                    .unwrap()
+                    .update(|rows, _| {
+                        rows[0].acp_session_id = None;
+                        Ok(())
+                    })
+                    .unwrap();
+                state.instances.write().await[0].acp_session_id = None;
+                crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            }
             if had_worker {
                 state.acp_supervisor.test_insert_worker(&id).await;
             }
