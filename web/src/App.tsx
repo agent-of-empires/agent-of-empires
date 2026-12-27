@@ -363,7 +363,6 @@ import { TopBar, type PhoneViewChoice } from "./components/TopBar";
 import { appMenuItems, OPEN_ADD_DEVICE_EVENT } from "./lib/appMenu";
 import { scannedDeviceCode } from "./lib/deviceCode";
 import { PHONE_BANNER_CARD } from "./lib/surfaces";
-import { SidebarLegend } from "./components/sidebar/SidebarLegend";
 import { MAIN_VIEW_IDS } from "./lib/mainViewIds";
 import { DiffScopeContext, loadDiffScope, saveDiffScope, type DiffScope, type DiffScopeState } from "./lib/diffScope";
 import { PairedShellPane, ShellModeToggle } from "./components/PairedTerminal";
@@ -416,14 +415,6 @@ import { BannerStack } from "./components/BannerStack";
 import { useAboutWatch } from "./hooks/useAboutWatch";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
 import { ElevationPrompt } from "./components/ElevationPrompt";
-
-/** The shown app ⋯: a phone hides one layout's while the other shows its own. */
-function findAppMenuTrigger(): HTMLElement | null {
-  for (const el of document.querySelectorAll<HTMLElement>("[data-app-menu]")) {
-    if (typeof el.checkVisibility !== "function" || el.checkVisibility({ visibilityProperty: true })) return el;
-  }
-  return null;
-}
 
 export default function App() {
   useMobileViewportLock();
@@ -1153,6 +1144,7 @@ function AppContent({
   // decision) lives in the hook / lib so it stays out of this component and is
   // unit-tested directly.
   const tips = useTips();
+  const { close: closeTips } = tips;
   const [showPalette, setShowPalette] = useState(false);
   // Warm the palette chunk 2 s after mount so the first shortcut press opens it at once.
   useEffect(() => {
@@ -2664,16 +2656,29 @@ function AppContent({
           }
           // The dialog takes Escape as its answer and still needs the wizard behind it.
           if (document.querySelector("[data-answers-escape]")) return;
-          // Only when the sheet is on top: Escape over Help, Settings or another dialog closes that first.
-          if (rightSheetOpen && !showHelp && !showSessionWizard && !showSettings && !showAbout) {
+          // Only the top dialog closes. The wizard has the highest layer; the others are drawn in the order rendered.
+          if (showSessionWizard) {
+            setShowSessionWizard(false);
+            return;
+          }
+          if (showAbout) {
+            setShowAbout(false);
+            return;
+          }
+          if (tips.isOpen) {
+            closeTips();
+            return;
+          }
+          if (showHelp) {
+            setShowHelp(false);
+            return;
+          }
+          if (rightSheetOpen && !showSettings) {
             setDockCollapsed("right", true);
             return;
           }
-          setShowSessionWizard(false);
-          setShowHelp(false);
           // Settings dialogs handle Escape after this capture-phase shortcut.
           if (showSettings && shownModals().length === 0) handleCloseSettings();
-          setShowAbout(false);
           if (!isFileEditorOpen()) closeFile();
         },
         onHelp: () => setShowHelp((h) => !h),
@@ -2695,6 +2700,8 @@ function AppContent({
         showHelp,
         showSessionWizard,
         showAbout,
+        tips.isOpen,
+        closeTips,
         setDockCollapsed,
         deletingSessions,
         stoppingSessionId,
@@ -3541,14 +3548,6 @@ function AppContent({
     deletingSessions.length === 0 &&
     !stoppingSessionId &&
     !snoozeTargetId;
-  // The symbol legend opens from the app's ⋯, beside whichever ⋯ opened it.
-  const [legend, setLegend] = useState<{ anchor: { x: number; y: number }; opener: HTMLElement | null } | null>(null);
-  const openLegend = useCallback(() => {
-    const opener = findAppMenuTrigger();
-    const r = opener?.getBoundingClientRect();
-    setLegend({ anchor: { x: r ? r.right - 340 : 8, y: r ? r.bottom + 6 : 56 }, opener });
-  }, []);
-  const closeLegend = useCallback(() => setLegend(null), []);
   const openPageSettings = openPluginPage && openPluginPage.plugin_id;
   const openPhoneTerminal = useCallback(() => {
     if (readMissingCreating()) return;
@@ -3585,14 +3584,13 @@ function AppContent({
     () =>
       appMenuItems({
         onOpenHelp: handleOpenHelp,
-        onOpenLegend: openLegend,
         onOpenTips: tips.open,
         onOpenAbout: handleOpenAbout,
         onAddDevice: caps.cityhall || caps.readOnly ? undefined : handleAddDevice,
         onLogout,
         loginRequired,
       }),
-    [handleOpenHelp, openLegend, tips.open, handleOpenAbout, caps, handleAddDevice, onLogout, loginRequired],
+    [handleOpenHelp, tips.open, handleOpenAbout, caps, handleAddDevice, onLogout, loginRequired],
   );
 
   // Auto-pop the tip-of-the-day once per load, like GIMP/DBeaver: only on a
@@ -3926,7 +3924,6 @@ function AppContent({
               </div>
 
               {titleMenu && renderSessionMenu(titleMenu)}
-              {legend && <SidebarLegend anchor={legend.anchor} onClose={closeLegend} opener={legend.opener} />}
 
               {showSessionWizard && (
                 <SessionWizard
