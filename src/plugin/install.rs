@@ -5121,41 +5121,74 @@ mod tests {
         assert!(reject_incompatible_host(&manifest_with_aoe_version(None)).is_ok());
     }
 
-    #[test]
-    fn sandbox_report_consent_is_optional_on_older_daemons() {
-        let install = serde_json::json!({
-            "id": "acme.example", "version": "1.0", "source": "local",
-            "notice": "", "unverified": false, "validation": "local",
-            "capabilities": [], "ui": [], "build_steps": [], "agent_integrations": [],
-            "sandbox_report_dir": "/tmp/aoe-hooks", "fingerprint": "reviewed"
-        });
-        let mut consent: InstallConsent = serde_json::from_value(install).unwrap();
-        assert_eq!(consent.sandbox_report_tools, None);
-        let old = serde_json::to_value(&consent).unwrap();
-        assert!(old.get("sandbox_report_tools").is_none());
-        for tools in [vec![], vec!["helper".into()]] {
-            consent.sandbox_report_tools = Some(tools.clone());
-            let decoded: InstallConsent =
-                serde_json::from_value(serde_json::to_value(&consent).unwrap()).unwrap();
-            assert_eq!(decoded.sandbox_report_tools, Some(tools));
-        }
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn consent_previews_report_the_writable_sandbox_tools() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = tempfile::tempdir().unwrap();
+        let input = source.path().to_str().unwrap();
+        let id = "acme.report-preview";
+        let write_manifest = |version: &str, host_capture: &str, sandbox_capture: &str| {
+            let integration = |tool: &str, capture: &str| {
+                format!(
+                    r#"
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "{capture}"
+"#
+                )
+            };
+            let manifest = format!(
+                r#"id = "{id}"
+name = "Report Preview"
+version = "{version}"
+api_version = 34
+{}{}"#,
+                integration("helper-host", host_capture),
+                integration("helper-sandbox", sandbox_capture),
+            );
+            std::fs::write(source.path().join("aoe-plugin.toml"), manifest).unwrap();
+        };
+        write_manifest("1.0.0", "unsupported", "pane_scoped");
+        let install = preview_install(input, false).await.unwrap();
+        assert_eq!(
+            install.sandbox_report_tools,
+            Some(vec!["helper-sandbox".into()])
+        );
+        apply_install(input, &install.fingerprint, false, OperationLog::Inherit)
+            .await
+            .unwrap();
+        assert_eq!(
+            reapprove_consent(id).unwrap().sandbox_report_tools,
+            Some(vec!["helper-sandbox".into()])
+        );
 
-        let update = serde_json::json!({
-            "id": "acme.example", "from_version": "1.0", "to_version": "2.0",
-            "prior_capabilities": [], "new_capabilities": [], "added_capabilities": [],
-            "removed_capabilities": [], "ui": [], "build_steps": [], "agent_integrations": [],
-            "sandbox_report_dir": "/tmp/aoe-hooks", "runtime_change": null,
-            "trust_downgrade": false, "fingerprint": "reviewed", "stays_active_if_declined": true,
-            "changelog": UpdateChangelog::unavailable("No changelog")
-        });
-        let mut consent: UpdateConsent = serde_json::from_value(update).unwrap();
-        assert_eq!(consent.sandbox_report_tools, None);
-        let old = serde_json::to_value(&consent).unwrap();
-        assert!(old.get("sandbox_report_tools").is_none());
-        consent.sandbox_report_tools = Some(vec![]);
-        let decoded: UpdateConsent =
-            serde_json::from_value(serde_json::to_value(&consent).unwrap()).unwrap();
-        assert_eq!(decoded.sandbox_report_tools, Some(vec![]));
+        // Changing the declared capture contexts reverses which writable mount
+        // the next approval would grant.
+        write_manifest("2.0.0", "pane_scoped", "unsupported");
+        let UpdatePreview::ConsentRequired { consent, .. } =
+            preview_update(id, true).await.unwrap()
+        else {
+            panic!("changed capture declaration must require approval");
+        };
+        assert_eq!(
+            consent.sandbox_report_tools,
+            Some(vec!["helper-host".into()])
+        );
+        // Previewing the update must not change the installed declaration.
+        assert_eq!(
+            reapprove_consent(id).unwrap().sandbox_report_tools,
+            Some(vec!["helper-sandbox".into()])
+        );
     }
 
     #[test]
