@@ -87,6 +87,8 @@ const checkedAgainst = (statuses: PluginUpdateStatus[], plugins: PluginView[]) =
 
 const announceChange = () => window.dispatchEvent(new Event(PLUGIN_UPDATES_CHANGED));
 
+const installedKeyOf = (plugins: PluginView[] | undefined) => plugins?.map((p) => `${p.id}:${p.revision}`).join();
+
 /** On-demand update checks and the preview, review and apply flow. */
 export function usePluginUpdates(
   plugins: PluginView[] | undefined,
@@ -104,14 +106,14 @@ export function usePluginUpdates(
   const [reviewError, setReviewError] = useState<string | null>(null);
 
   // The Daemon's check, read again whenever what is installed changes. A check made here is newer.
-  const checkedHere = useRef(false);
-  const installedKey = plugins?.map((p) => `${p.id}:${p.revision}`).join();
+  const checkedHere = useRef<string | undefined>(undefined);
+  const installedKey = installedKeyOf(plugins);
   useEffect(() => {
     if (!plugins) return;
     let cancelled = false;
     void fetchCachedPluginUpdates().then((res) => {
       announceChange();
-      if (cancelled || checkedHere.current || !res || res.updates.length === 0) return;
+      if (cancelled || checkedHere.current === installedKey || !res || res.updates.length === 0) return;
       const at = res.checked_at ? Date.parse(res.checked_at) : null;
       setLastCheck({ at, updates: checkedAgainst(res.updates, plugins) });
     });
@@ -137,7 +139,7 @@ export function usePluginUpdates(
     try {
       const res = await fetchPluginUpdates();
       if (res.kind === "ok") {
-        checkedHere.current = true;
+        checkedHere.current = installedKeyOf(plugins);
         setLastCheck({ at: Date.now(), updates: checkedAgainst(res.updates, plugins) });
         announceChange();
       } else {

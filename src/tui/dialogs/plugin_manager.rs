@@ -746,19 +746,16 @@ impl PluginManagerDialog {
                             // resyncs and cannot clobber the dismissal.
                             self.mutated = true;
                             self.info = Some(format!("Declined update for {}.", review.id));
-                            if let Some(consent) = &review.consent {
+                            // The Daemon that previewed it, not whatever the environment names.
+                            if let (Some(consent), Some(client)) =
+                                (&review.consent, self.update_client.clone())
+                            {
                                 let notice = crate::plugin::update_check::PendingUpdate {
                                     id: review.id.clone(),
                                     version: consent.notice_version.clone(),
                                 };
                                 tokio::spawn(async move {
-                                    let sent = match crate::tui::app::daemon_client().await {
-                                        Some(client) => {
-                                            client.dismiss_plugin_updates(&[notice]).await.is_ok()
-                                        }
-                                        None => false,
-                                    };
-                                    if !sent {
+                                    if client.dismiss_plugin_updates(&[notice]).await.is_err() {
                                         tracing::warn!(target: "plugin.host", "a declined update's notice stays");
                                     }
                                 });

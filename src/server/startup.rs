@@ -1572,7 +1572,8 @@ pub(crate) async fn start_server(
     let (auto_update_complete_tx, auto_update_complete_rx) = tokio::sync::oneshot::channel::<()>();
     let update_check_shutdown = state.shutdown.clone();
     // CityHall manages plugins itself and serves no plugin update routes.
-    let announce_plugin_updates = !state.cityhall_mode;
+    // A read-only Daemon saves nothing, so it has no check to keep.
+    let announce_plugin_updates = !state.read_only && (!state.cityhall_mode);
     let update_notifier = state
         .plugin_host
         .clone()

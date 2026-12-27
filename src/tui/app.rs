@@ -2307,7 +2307,7 @@ impl App {
     }
 }
 
-pub(crate) async fn daemon_client() -> Option<crate::acp::client::HttpClient> {
+async fn daemon_client() -> Option<crate::acp::client::HttpClient> {
     let endpoint = crate::acp::client::locate_daemon().await.ok()?;
     crate::acp::client::HttpClient::new(endpoint).ok()
 }
