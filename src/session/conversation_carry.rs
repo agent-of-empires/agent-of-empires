@@ -34,8 +34,8 @@ const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const PROJECT_DIR_SCAN_MAX: usize = 4096;
 
 const NOT_SWITCHED: &str = "Could not copy your conversation to the new account, so the account \
-     was not switched. Your conversation is saved on the current account. Check the log for the \
-     reason, then switch again.";
+     was not switched. Restart the session to keep using the current account, or try switching \
+     again.";
 
 /// A planned copy of one session's transcript from the outgoing account's
 /// agent config root into the incoming account's.
@@ -695,10 +695,20 @@ impl ConversationCarry {
                 recorded.source_root.clone_from(&execution.stores[0]);
                 recorded.session_ids = vec![sid.clone()];
                 if self.required {
-                    anyhow::ensure!(
-                        recorded.execute().context(NOT_SWITCHED)?.contains(sid),
-                        NOT_SWITCHED
-                    );
+                    let copied = recorded.execute().and_then(|copied| {
+                        anyhow::ensure!(copied.contains(sid), "no transcript of {sid} was found");
+                        Ok(())
+                    });
+                    if let Err(error) = copied {
+                        tracing::warn!(
+                            target: "session.store",
+                            source = %recorded.source_root.display(),
+                            error = %format_args!("{error:#}"),
+                            "account switch refused"
+                        );
+                        // The session shows the whole chain, so the cause stays in the log.
+                        anyhow::bail!(NOT_SWITCHED);
+                    }
                 } else {
                     recorded.run();
                 }

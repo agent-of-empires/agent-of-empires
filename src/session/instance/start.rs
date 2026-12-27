@@ -2888,7 +2888,8 @@ mod tests {
         }
         launch_in(&mut row, recorded.as_deref());
         let sid = row.agent_session_id.clone().unwrap();
-        if !["unwritten", "unreadable", "late", "observed", "link loop"].contains(&state) {
+        let unwritten = ["unwritten", "late", "observed", "link loop"];
+        if !unwritten.contains(&state) && !state.ends_with("unreadable") {
             super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
         }
         // The recorded store's project folder, to seed and read the same file elsewhere.
@@ -2918,7 +2919,7 @@ mod tests {
                 std::fs::remove_dir_all(recorded).unwrap();
                 std::os::unix::fs::symlink(recorded, recorded).unwrap();
             }
-            "unreadable" => {
+            _ if state.ends_with("unreadable") => {
                 std::fs::write(recorded.as_ref().unwrap().join("projects"), "").unwrap();
             }
             "renamed" => {
@@ -3097,6 +3098,8 @@ mod tests {
             (None, other, "renamed", Some(true), true, "other-account"),
             (away, other, "unwritten", Some(false), false, "other-account"),
             (away, other, "unreadable", Some(true), false, "other-account"),
+            // Copying nothing is a failed copy too.
+            (away, other, "required unreadable", None, true, "elsewhere refused"),
             (away, other, "link loop", Some(false), false, "other-account"),
             (away, None, "late", Some(true), true, ".claude"),
             (away, None, "unwritten", Some(false), false, ".claude"),
