@@ -1093,9 +1093,9 @@ impl Drop for FunnelStartGuard {
             return;
         }
         // Cancelled mid-start: there's no task to await in, so block here, bounded and reaped
-        // by `run_with_timeout`. A detached thread could die with the Daemon before it ran.
+        // by the run. A detached thread could die with the Daemon before it ran.
         let run = |args: &[String]| {
-            crate::process::run_with_timeout(
+            crate::process::run_with_timeout_unlimited(
                 std::process::Command::new(&self.program)
                     .args(args)
                     .stdin(std::process::Stdio::null()),
@@ -1239,7 +1239,7 @@ fn remove_tailnet_route(
         if left.is_zero() {
             return Ok(None);
         }
-        crate::process::run_with_timeout(
+        crate::process::run_with_timeout_unlimited(
             std::process::Command::new(program)
                 .args(args)
                 .stdin(std::process::Stdio::null()),
@@ -3524,6 +3524,33 @@ esac
         let err = result.expect_err("an unparsable status must be an error");
         assert!(err.contains("valid JSON"), "{err}");
         assert_eq!(argv_log(dir.path()), ["serve status --json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_status_over_the_capture_limit_still_removes_the_route() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tailscale");
+        // 65 MiB, on stderr so that the test doesn't also parse it.
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$2\" = status ] || exit 0\nhead -c 68157440 /dev/zero >&2\necho '{TAILNET_ROUTE}'\n",
+            dir.path().join("argv.log").display()
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let result = remove_tailnet_route(
+            fake.as_os_str(),
+            8081,
+            "node.ts.net:443",
+            std::time::Duration::from_secs(30),
+        );
+        assert_eq!(result, Ok(true));
+        assert_eq!(
+            argv_log(dir.path()),
+            ["serve status --json", "serve --https=443 off"]
+        );
     }
 
     #[cfg(unix)]

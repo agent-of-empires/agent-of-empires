@@ -1120,6 +1120,23 @@ pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result
     )
 }
 
+/// [`run_with_timeout`] with no size limit, for a short `timeout` and an answer that must not be
+/// lost: without a Tailscale status, a route AoE created stays in place.
+pub fn run_with_timeout_unlimited(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<Option<Output>> {
+    run_with_timeout_inner(
+        cmd,
+        timeout,
+        false,
+        false,
+        None,
+        Retain::All(usize::MAX),
+        None,
+    )
+}
+
 /// [`run_with_timeout`] for output that is only shown or logged: any amount is fine, and the
 /// last [`OUTPUT_TAIL`] bytes of each stream come back.
 pub(crate) fn run_with_timeout_keeping_tail(
@@ -1190,7 +1207,8 @@ pub fn run_status_with_timeout_process_group(
 }
 
 /// [`run_with_timeout_process_group`] that also kills the group once `cancel` fires, and kills
-/// the members the leader left behind when it exits.
+/// the members the leader left behind when it exits. Output has no size limit, as in
+/// [`run_with_timeout_unlimited`].
 pub fn run_owned_process_group(
     cmd: &mut Command,
     timeout: Duration,
@@ -1203,7 +1221,7 @@ pub fn run_owned_process_group(
         cfg!(any(target_os = "linux", target_os = "macos")),
         true,
         Some(cancel),
-        Retain::All(OUTPUT_LIMIT),
+        Retain::All(usize::MAX),
         None,
     )
 }
