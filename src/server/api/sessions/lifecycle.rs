@@ -951,6 +951,18 @@ pub async fn trash_session(
         } else if body.kill_pane {
             instance.kill_all_tmux_sessions_locked()
         } else { Ok(()) };
+        let stopped = stopped.map_err(|error| {
+            tracing::warn!(target: "http.api.sessions", session = %worker_id, error = %format_args!("{error:#}"), "trash tmux teardown failed");
+            let kept = if instance.is_sandboxed() {
+                "folder and sandbox container as they were"
+            } else {
+                "folder as it was"
+            };
+            format!(
+                "AoE could not stop all of the session's terminals, so it left the session's \
+                 {kept}. Close the terminals, then delete the session from the trash or restore it."
+            )
+        });
         if instance.is_structured() || body.kill_pane {
             native.refresh_pane_observations(&instance)?;
         }
@@ -977,10 +989,10 @@ pub async fn trash_session(
                     outcome
                 }
             }
-            Err(error) => {
+            Err(reason) => {
                 let recovered = retrying.then(|| crate::session::trash::recover_trashed_worktree_move(&mut instance)).flatten();
                 recovered.unwrap_or_else(|| crate::session::trash::RelocateOutcome::Failed {
-                    reason: format!("Tmux teardown failed; worktree retained: {error}"),
+                    reason: reason.clone(),
                 })
             }
         };
@@ -1025,11 +1037,11 @@ pub async fn trash_session(
                     row.retire_trash_reservation_if_owned(generation, crate::time::Timestamp::now());
                 }
             }
-            if let Err(error) = &stopped {
+            if let Err(reason) = &stopped {
                 let row = rows.iter_mut().find(|row| row.id == worker_id)
                     .ok_or(LifecycleTargetError::Missing)?;
                 row.status = Status::Error;
-                row.last_error.set(error.to_string());
+                row.last_error.set(reason.clone());
             }
             Ok(())
         });
@@ -1044,16 +1056,13 @@ pub async fn trash_session(
         }
         committed?;
         retirement.generation = None;
-        Ok((outcome, stopped.err().map(|error| error.to_string())))
+        Ok((outcome, stopped.err()))
     }).await.map_err(anyhow::Error::from).and_then(|result| result);
     if result.is_ok() {
         tracing::info!(target: "session.trash", session = %id, "session trashed");
     }
     let relocation = match result {
-        Ok((_, Some(reason))) => {
-            tracing::warn!(target: "http.api.sessions", session = %id, %reason, "trash tmux teardown failed");
-            crate::daemon::TrashRelocationOutcome::TeardownFailed { reason }
-        }
+        Ok((_, Some(reason))) => crate::daemon::TrashRelocationOutcome::TeardownFailed { reason },
         Ok((crate::session::trash::RelocateOutcome::Failed { reason }, None)) => {
             tracing::warn!(target: "http.api.sessions", session = %id, %reason, "trash worktree relocation skipped");
             crate::daemon::TrashRelocationOutcome::Failed {

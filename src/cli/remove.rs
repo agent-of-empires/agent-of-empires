@@ -150,9 +150,9 @@ pub async fn run(profile: &str, args: RemoveArgs) -> Result<()> {
 /// Teardown failure is an error; worktree relocation problems only warn.
 fn trash_result(relocation: TrashRelocationOutcome, title: &str, id: &str) -> Result<()> {
     match relocation {
-        TrashRelocationOutcome::TeardownFailed { reason } => anyhow::bail!(
-            "Session {title} trashed, but resources retained because tmux teardown failed: {reason}"
-        ),
+        TrashRelocationOutcome::TeardownFailed { reason } => {
+            anyhow::bail!("{title} is in the trash. {reason}")
+        }
         TrashRelocationOutcome::Relocated {
             warning: Some(warning),
         } => eprintln!("  Warning: {warning}"),
