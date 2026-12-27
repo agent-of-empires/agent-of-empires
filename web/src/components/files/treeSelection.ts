@@ -5,7 +5,7 @@ import { isWithin } from "../../lib/treePath";
 interface Selection {
   path: string;
   repoName?: string;
-  cited?: boolean;
+  kept?: boolean;
   external?: boolean;
 }
 
@@ -27,7 +27,7 @@ export function treePathOf(file: Selection, folderOf: (repoName: string) => stri
 }
 
 /**
- * The selection once the tree moved `from` to `to`. Cited, so a Diff pick is not closed for missing from a
+ * The selection once the tree moved `from` to `to`. Kept, so a Diff pick is not closed for missing from a
  * diff list that has not caught up; a file moved out of its repo opens from the session root.
  */
 export function movedSelection<T extends Selection>(
@@ -39,11 +39,11 @@ export function movedSelection<T extends Selection>(
   const path = treePathOf(file, folderOf);
   if (path === null || !isWithin(from, path)) return file;
   const next = to + path.slice(from.length);
-  if (!file.repoName) return { ...file, path: next, cited: true };
+  if (!file.repoName) return { ...file, path: next, kept: true };
   const folder = folderOf(file.repoName);
   if (folder !== null && next.startsWith(`${folder}/`))
-    return { ...file, path: next.slice(folder.length + 1), cited: true };
-  return { ...file, path: next, repoName: undefined, external: true, cited: true };
+    return { ...file, path: next.slice(folder.length + 1), kept: true };
+  return { ...file, path: next, repoName: undefined, external: true, kept: true };
 }
 
 /**

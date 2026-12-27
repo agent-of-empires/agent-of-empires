@@ -3,13 +3,13 @@ import type { RichDiffFile } from "./types";
 /** Re-fetch key for a viewer: the numeric list revision, or the composite key from `selectedFileRevision`. */
 export type FileRevision = number | string;
 
-/** A plain diff-list pick whose path and repo left the diff files. Selections opened from transcript links are exempt. */
+/** A plain diff-list pick whose path and repo left the diff files. Transcript links and kept selections are exempt. */
 export function diffSelectionStale(
-  selectedFile: { path: string; repoName?: string; cited?: boolean } | null,
+  selectedFile: { path: string; repoName?: string; cited?: boolean; kept?: boolean } | null,
   diffFilesLoading: boolean,
   diffFiles: RichDiffFile[],
 ): boolean {
-  if (!selectedFile || selectedFile.cited || diffFilesLoading) return false;
+  if (!selectedFile || selectedFile.cited || selectedFile.kept || diffFilesLoading) return false;
   return !diffFiles.some(
     (f) => f.path === selectedFile.path && (f.repo_name ?? undefined) === (selectedFile.repoName ?? undefined),
   );

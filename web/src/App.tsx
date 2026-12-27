@@ -849,6 +849,8 @@ function AppContent({
      *  file may have no diff against the base (full-file fallback, #1810), so
      *  it must not be auto-cleared for being absent from the diff list. */
     cited?: boolean;
+    /** Moved through the Files tree: kept open though the diff list has not caught up. */
+    kept?: boolean;
     /** Read via the provenance-confined `/file` endpoint and rendered by
      *  FileContentViewer instead of the git-diff viewer: a Files tree path, or
      *  an absolute path outside the repo roots the agent touched (#3088). */
@@ -1309,7 +1311,7 @@ function AppContent({
   }
 
   // Inline derivation for diffFiles validation: clear a stale diff-list
-  // selection. The staleness rule (cited exemption, path+repo match) lives in
+  // selection. The staleness rule (cited and kept exemptions, path+repo match) lives in
   // diffSelectionStale so it can be unit-tested. See #1810.
   if (activeSessionId && diffSelectionStale(selectedFile, diffFilesLoading, diffFiles)) {
     setSelectedFile(null);
