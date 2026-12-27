@@ -119,7 +119,7 @@ pub struct TrashPurgeConsent {
 }
 
 impl TrashPurgeConsent {
-    pub fn matches(&self, row: &Instance) -> bool {
+    fn matches(&self, row: &Instance) -> bool {
         row.trashed_at == Some(self.trashed_at)
             && row.trash_lifecycle_id.as_ref() == Some(&self.trash_lifecycle_id)
             && row.lifecycle_generation == self.lifecycle_generation
