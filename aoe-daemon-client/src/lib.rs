@@ -553,6 +553,18 @@ impl DaemonClient {
         self.request_json(self.http.post(url).json(body)).await
     }
 
+    /// `POST /api/home-terminal`: start the home terminal's first shell, or find the running one.
+    pub async fn open_home_terminal(
+        &self,
+        body: &HomeTerminalBody,
+    ) -> Result<HomeTerminal, DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("home-terminal")
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json(self.http.post(url).json(body)).await
+    }
+
     #[cfg(unix)]
     pub async fn runtime_info_for_peer(&self, pid: u32) -> Result<RuntimeInfo, DaemonClientError> {
         self.runtime_info_with_peer(Some(pid)).await

@@ -24,7 +24,9 @@ impl HomeView {
     /// Rebuild `flat_items` and move the cursor back onto the selected session or group.
     pub(super) fn rebuild_flat_items_keeping_cursor(&mut self) {
         let left = self.flat_items.get(self.cursor).cloned();
-        let starting = (self.flat_items.iter()).all(|row| matches!(row, Item::PluginPage { .. }));
+        let page_in_use = self.live_send.is_some() || self.pending_plugin_page.is_some();
+        let starting = !page_in_use
+            && (self.flat_items.iter()).all(|row| matches!(row, Item::PluginPage { .. }));
         self.rebuild_flat_items();
         if self.flat_items.is_empty() {
             self.cursor = 0;
@@ -61,7 +63,7 @@ impl HomeView {
             // A row that is neither, such as Suggested; once it is gone the cursor stays on the
             // index, which now holds its neighbour.
             (None, None) => {
-                // The first sessions to arrive take the cursor from the plugin rows above them.
+                // The first sessions to arrive take the cursor from an unused plugin row above them.
                 let first = self
                     .flat_items
                     .iter()
