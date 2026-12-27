@@ -358,9 +358,11 @@ describe("StartupWaitLine", () => {
     function Owner({
       worker,
       sessionStopped,
+      agent,
     }: {
       worker: "absent" | "stopping" | "running" | "resuming";
       sessionStopped: boolean;
+      agent: string;
     }) {
       const [state, send] = useReducer(reducer, reducer(emptyAcpState(), frame(1, { UserPromptSent: { text: "hi" } })));
       dispatch = send;
@@ -371,9 +373,9 @@ describe("StartupWaitLine", () => {
         retryCount: 0,
         maxRetries: 7,
       } as const;
-      const startingAgent = isNewSessionStarting(state, connection, worker, false) ? "Claude Code" : null;
+      const startingAgent = isNewSessionStarting(state, connection, worker, false) ? agent : null;
       const { card } = sessionState({
-        agent: "Claude Code",
+        agent,
         incompatible: null,
         containerGone: null,
         readOnly: false,
@@ -409,7 +411,7 @@ describe("StartupWaitLine", () => {
           {card === "stopped" && (
             <StoppedCard
               start={{ state: "idle", respawn: async () => true }}
-              agent="Claude Code"
+              agent={agent}
               restartFailure={state.restartFailure}
               canRestart
               canSend
@@ -418,10 +420,10 @@ describe("StartupWaitLine", () => {
         </>
       );
     }
-    const { rerender } = render(<Owner worker="resuming" sessionStopped={initiallyStopped} />);
+    const { rerender } = render(<Owner worker="resuming" sessionStopped={initiallyStopped} agent="Claude Code" />);
     return {
-      poll: (worker: "absent" | "stopping" | "running" | "resuming", sessionStopped = false) =>
-        rerender(<Owner worker={worker} sessionStopped={sessionStopped} />),
+      poll: (worker: "absent" | "stopping" | "running" | "resuming", sessionStopped = false, agent = "Claude Code") =>
+        rerender(<Owner worker={worker} sessionStopped={sessionStopped} agent={agent} />),
       dispatch: (action: Action) => act(() => dispatch(action)),
       respond: (status: number, body: string) =>
         act(async () =>
@@ -469,6 +471,40 @@ describe("StartupWaitLine", () => {
     expect(screen.queryByTestId("startup-wait-line")).toBeNull();
   });
 
+  it.each([false, true])("keeps the startup clock after force end turn (replacement: %s)", async (replacement) => {
+    const owner = renderOwner();
+    if (replacement) {
+      act(() => vi.advanceTimersByTime(30_000));
+      fireEvent.click(screen.getByRole("button", { name: "Restart Claude Code" }));
+      owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
+      await owner.respond(200, "");
+      owner.poll("running");
+    }
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    owner.dispatch(frame(replacement ? 3 : 2, { Stopped: { reason: "user_forced" } }));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    expect(screen.getByRole("button", { name: "Restart Claude Code" })).not.toBeNull();
+  });
+
+  it("starts a fresh clock when the Agent switches during a replacement start", async () => {
+    const owner = renderOwner();
+    act(() => vi.advanceTimersByTime(30_000));
+    fireEvent.click(screen.getByRole("button", { name: "Restart Claude Code" }));
+    owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
+    await owner.respond(200, "");
+    owner.poll("running");
+    act(() => vi.advanceTimersByTime(40_000));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:40");
+    owner.dispatch(frame(3, { Stopped: { reason: "user_stopped" } }));
+    owner.dispatch(frame(4, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } }));
+    owner.poll("running", false, "Codex");
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
+    expect(screen.queryByRole("button", { name: "Restart Codex" })).toBeNull();
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(screen.getByRole("button", { name: "Restart Codex" })).not.toBeNull();
+  });
+
   it("tells the startup error banner to send again when the replacement fails before the restart answers", async () => {
     const owner = renderOwner();
     act(() => vi.advanceTimersByTime(30_000));
@@ -497,7 +533,7 @@ describe("SessionBanners Retry", () => {
   const line = () => screen.queryByTestId("startup-wait-line");
 
   /** A Session that ran before and failed to start, owned as StructuredView owns it. */
-  function renderFailed() {
+  function renderFailed(previouslyAssigned = false) {
     vi.useFakeTimers();
     let respond!: (res: unknown) => void;
     vi.stubGlobal(
@@ -511,9 +547,12 @@ describe("SessionBanners Retry", () => {
     );
     let dispatch!: (action: Action) => void;
     function Owner() {
+      const history = previouslyAssigned
+        ? reducer(emptyAcpState(), frame(1, { AcpSessionAssigned: { acp_session_id: "acp-1" } }))
+        : emptyAcpState();
       const [state, send] = useReducer(
         reducer,
-        reducer(emptyAcpState(), frame(1, { AgentStartupError: { message: FIRST } })),
+        reducer(history, frame(previouslyAssigned ? 2 : 1, { AgentStartupError: { message: FIRST } })),
       );
       dispatch = send;
       const connection = {
@@ -546,6 +585,17 @@ describe("SessionBanners Retry", () => {
         act(async () => respond({ ok: status < 400, status, text: () => Promise.resolve(body) })),
     };
   }
+
+  it("keeps a previously assigned Session's Retry clock after force end turn", async () => {
+    const owner = renderFailed(true);
+    fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
+    await owner.respond(200, "");
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    owner.dispatch(frame(3, { Stopped: { reason: "user_forced" } }));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    expect(screen.getByRole("button", { name: "Restart Claude Code" })).not.toBeNull();
+  });
 
   it.each<[string, (owner: ReturnType<typeof renderFailed>) => Promise<void>, string | null]>([
     [
