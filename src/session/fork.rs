@@ -81,8 +81,9 @@ impl AcpOrigin {
             );
             format!(
                 "This fork did not start because the original conversation is stored in {}, but \
-                 {used}. The original session is unchanged. Set the agent's folder back to the \
-                 original one, then start this session again.",
+                 {used}. The original session is unchanged. If the original session moved to \
+                 another account since, delete this fork and fork it again. Otherwise set the \
+                 agent's folder back to the original one, then start this session again.",
                 recorded.display()
             )
         })
