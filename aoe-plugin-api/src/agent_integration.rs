@@ -1120,6 +1120,10 @@ pub struct AgentCredentialLogin {
     pub argv: Vec<String>,
     pub home_seed: HomeSeed,
     pub output_parser: LoginOutputParser,
+    /// Output that means the client refused the code and keeps running, matched
+    /// case-insensitively as substrings. A client that exits needs none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_output: Vec<String>,
 }
 
 /// Host-owned readers of a login command's output.
@@ -1133,6 +1137,7 @@ pub const AGENT_CREDENTIAL_MAX_DAYS: u32 = 400;
 pub const AGENT_CREDENTIAL_POINTER_MAX: usize = 256;
 pub const AGENT_CREDENTIAL_REQUIRED_MAX: usize = 8;
 pub const AGENT_CREDENTIAL_LOGIN_ARGV_MAX: usize = 16;
+pub const AGENT_CREDENTIAL_REJECTED_MAX: usize = 8;
 
 /// The decoded reference tokens of an RFC 6901 pointer, or `None` when it is
 /// malformed. `""` is the whole document.

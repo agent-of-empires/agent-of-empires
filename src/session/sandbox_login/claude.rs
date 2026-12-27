@@ -1,5 +1,5 @@
-//! Claude's sandbox login output: the `claude auth login` link, failure text and code
-//! rejection. Its credential and command are declared in `assets/agents/claude.toml`.
+//! Claude's sandbox login output: the `claude auth login` link and failure text. Its
+//! credential, command and refusal texts are declared in `assets/agents/claude.toml`.
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -12,21 +12,16 @@ pub(crate) const ONBOARDING_SEED: &str = r#"{"hasCompletedOnboarding":true}"#;
 pub(crate) static OUTPUT: LoginOutput = LoginOutput {
     login_url: extract_login_url,
     failure_message,
-    rejected_code: is_rejected_code,
 };
-
-/// Claude's reply to a code it does not accept (measured on 2.1.294); it does not exit afterwards.
-fn is_rejected_code(output: &str) -> bool {
-    output.to_ascii_lowercase().contains("invalid code")
-}
 
 static OSC8_TARGET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]+)(?:\x07|\x1b\\)").unwrap());
 static TERMINAL_CODES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]").unwrap()
 });
-static SECRET_PARAMS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(state|code_challenge)=[^&\s]+").unwrap());
+static SECRET_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b((?:state|code_challenge)=|authorize\?z-)[^&\s]+").unwrap()
+});
 
 const MESSAGE_LINES: usize = 6;
 const MESSAGE_CHARS: usize = 600;
@@ -51,9 +46,15 @@ const WRAP_WIDTHS: [usize; 5] = [80, 100, 120, 132, 160];
 fn is_login_url(url: &str) -> bool {
     (url.starts_with("https://claude.com/") || url.starts_with("https://claude.ai/"))
         && url.chars().all(is_url_char)
-        && url.contains("/oauth/authorize?")
-        && url.contains("state=")
-        && url.contains("code_challenge=")
+        && url
+            .split_once("/oauth/authorize?")
+            .is_some_and(|(_, query)| {
+                // Claude 2.1.357 prints one opaque `z-` parameter instead of the OAuth ones.
+                query
+                    .strip_prefix("z-")
+                    .is_some_and(|blob| !blob.is_empty())
+                    || (query.contains("state=") && query.contains("code_challenge="))
+            })
 }
 
 /// The URL at the start of `text`, joined across hard wraps. `prefix_width` is the
@@ -118,7 +119,7 @@ fn redact(text: &str, secrets: &[&str]) -> String {
         out = out.replace(secret, "<redacted>");
     }
     SECRET_PARAMS
-        .replace_all(&out, "$1=<redacted>")
+        .replace_all(&out, "${1}<redacted>")
         .into_owned()
 }
 
@@ -152,6 +153,11 @@ mod tests {
     // the measurement did not produce (hard wrap, link-text OSC 8, lone-CR redraw), tolerance cases only.
     const MEASURED_URL: &str = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload+user%3Aplugins&code_challenge=SAMPLEchallenge&code_challenge_method=S256&state=SAMPLEstate";
     const URL: &str = MEASURED_URL;
+
+    /// Measured on 2026-12-27 with claude 2.1.357 in aoe-sandbox:1.31.0 (podman, no TTY), the
+    /// opaque value replaced by a SAMPLE one.
+    const MEASURED_SHORT_URL: &str =
+        "https://claude.ai/oauth/authorize?z-SAMPLEopaqueSAMPLEopaqueSAMPLEopaque0";
 
     /// Measured without a TTY (case A): plain text, `\n` line ends, the prompt has no trailing newline.
     fn measured_plain() -> String {
@@ -203,8 +209,9 @@ mod tests {
     /// INVENTED: the network-failure text was not measured.
     const INVENTED_NO_URL: &str = "Error: getaddrinfo EAI_AGAIN claude.ai\n";
     const SAMPLE_NO_URL: &str = INVENTED_NO_URL;
-    /// Measured without a TTY: the error follows the prompt (which had no newline) and the client
-    /// EXITS with status 1 (no re-prompt, no echo of the code).
+    /// Measured without a TTY on 2.1.294 with a well-formed code the server refuses: the error
+    /// follows the prompt and the client EXITS with status 1 (no re-prompt, no echo of the code).
+    /// A code without `#` is refused by the client instead, which then keeps running.
     const MEASURED_WRONG_CODE_PLAIN: &str = "Login failed: Request failed with status code 400\n";
     /// Measured under a pty: same text, `\r\n`, cursor-show `ESC[?25h` follows. Tolerance case.
     const MEASURED_WRONG_CODE: &str =
@@ -237,6 +244,19 @@ mod tests {
         let full = sample_plain();
         let cut = full.find("state=").unwrap();
         assert_eq!(extract_login_url(&full[..cut]), None);
+    }
+
+    #[test]
+    fn sandbox_login_parse_reads_and_redacts_the_short_link() {
+        let out = format!(
+            "Opening browser to sign in\u{2026}\nIf the browser didn't open, visit:\n{MEASURED_SHORT_URL}\nPaste code here if prompted > "
+        );
+        assert_eq!(extract_login_url(&out).as_deref(), Some(MEASURED_SHORT_URL));
+        assert_eq!(
+            extract_login_url("https://claude.ai/oauth/authorize?z-\n"),
+            None
+        );
+        assert!(!failure_message(&out, &[]).contains("SAMPLEopaque"));
     }
 
     #[test]

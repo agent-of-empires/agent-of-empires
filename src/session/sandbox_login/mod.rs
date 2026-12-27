@@ -66,8 +66,6 @@ pub struct LoginOutput {
     /// The part of the client's output worth showing after a failure, with `secrets`
     /// redacted.
     pub failure_message: fn(&str, &[&str]) -> String,
-    /// Whether the output shows the client rejected a code and kept running.
-    pub rejected_code: fn(&str) -> bool,
 }
 
 /// The sandbox login of one agent, built from its declaration.
@@ -80,6 +78,8 @@ pub struct AgentLogin {
     /// The credential the login fills.
     pub credential: &'static credential::Credential,
     pub output: &'static LoginOutput,
+    /// Declared output, lowercased, that means the client refused a code and kept running.
+    pub rejected_output: Vec<String>,
 }
 
 /// Milliseconds since the epoch.
@@ -96,6 +96,13 @@ impl AgentLogin {
 
     pub(crate) fn usable(&self, content: Option<&str>) -> bool {
         self.credential.usable(content)
+    }
+
+    pub(crate) fn rejected(&self, output: &str) -> bool {
+        let output = output.to_lowercase();
+        self.rejected_output
+            .iter()
+            .any(|text| output.contains(text))
     }
 }
 
@@ -138,7 +145,6 @@ pub(crate) mod fake {
                 .map(str::to_string)
         },
         failure_message: |output, _secrets| output.trim().to_string(),
-        rejected_code: |output| output.contains("BAD CODE"),
     };
 
     pub static LOGIN: LazyLock<AgentLogin> = LazyLock::new(|| AgentLogin {
@@ -149,5 +155,6 @@ pub(crate) mod fake {
         },
         credential: &CREDENTIAL,
         output: &OUTPUT,
+        rejected_output: vec!["bad code".into()],
     });
 }

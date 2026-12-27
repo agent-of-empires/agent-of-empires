@@ -750,7 +750,7 @@ impl LoginHelper {
             // Measured: a rejected code is reported on the terminal and the client then
             // keeps running without ever exiting, so the text has to end the wait.
             let since = lock(&self.output).since(mark).to_string();
-            if (self.login.output.rejected_code)(&since) {
+            if self.login.rejected(&since) {
                 self.kill_and_cleanup().await;
                 let text =
                     (self.login.output.failure_message)(&since, &[code.as_str(), self.url()]);

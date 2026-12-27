@@ -25,6 +25,8 @@ if ! IFS= read -r code; then
   [ -n "$HANG_ON_EOF" ] && exec sleep 3600
   exit 3
 fi
+# `invalid*`: the client refuses a malformed code and keeps running. `*`: the server
+# refuses a well-formed one and the client exits.
 case "$code" in
   good-code#good-state)
     printf '{"claudeAiOauth":{"accessToken":"fake-access","refreshToken":"fake-refresh","expiresAt":%s}}' "$(( $(date +%s) * 1000 + 3600000 ))" > "$CRED"

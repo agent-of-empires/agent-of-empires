@@ -168,6 +168,11 @@ static BUNDLED_LOGINS: LazyLock<Vec<(&'static str, AgentLogin)>> = LazyLock::new
                     },
                     credential,
                     output,
+                    rejected_output: login
+                        .rejected_output
+                        .iter()
+                        .map(|text| text.to_lowercase())
+                        .collect(),
                 },
             ))
         })
@@ -193,6 +198,25 @@ pub fn bundled_login(tool: &str) -> Option<&'static AgentLogin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Measured with a code that has no `#`: claude refuses it and keeps running. A refusal by
+    /// the server exits instead, so the exit status ends that one.
+    #[test]
+    fn claude_declares_every_refusal_that_keeps_the_client_running() {
+        let login = bundled_login("claude").unwrap();
+        for (output, rejected) in [
+            // 2.1.294
+            ("Invalid code. Please make sure the full code was copied.", true),
+            // 2.1.357
+            (
+                "That doesn't look like the full code. Copy all of it, including the # in the middle.",
+                true,
+            ),
+            ("Login failed: Request failed with status code 400", false),
+        ] {
+            assert_eq!(login.rejected(output), rejected, "{output}");
+        }
+    }
 
     #[test]
     fn an_expiry_in_seconds_reads_as_milliseconds_and_only_as_an_integer() {

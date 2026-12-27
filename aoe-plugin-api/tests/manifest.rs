@@ -2625,6 +2625,17 @@ fn credential_declarations_are_pointers_under_one_subtree_from_api_75() {
             "{key}={value}: {errors:?}"
         );
     }
+    for bad in [
+        "[\"  \"]".to_string(),
+        format!("[\"{}\"]", "x".repeat(129)),
+        format!("[{}]", ["\"no\""; 9].join(",")),
+    ] {
+        let errors = invalid(75, &format!("{valid}rejected_output = {bad}\n"));
+        assert!(
+            errors.iter().any(|e| e.contains("rejected_output must")),
+            "{bad}: {errors:?}"
+        );
+    }
     let rewrites_credential = valid.replace("plugins/a.json", "auth.json");
     assert!(invalid(75, &rewrites_credential)
         .iter()

@@ -2243,7 +2243,8 @@ fn validate_agent_credential(
 ) {
     use crate::agent_integration::{
         json_pointer_tokens, AGENT_CREDENTIAL_LOGIN_ARGV_MAX, AGENT_CREDENTIAL_MAX_DAYS,
-        AGENT_CREDENTIAL_POINTER_MAX, AGENT_CREDENTIAL_REQUIRED_MAX, AGENT_SANDBOX_LIST_MAX,
+        AGENT_CREDENTIAL_POINTER_MAX, AGENT_CREDENTIAL_REJECTED_MAX, AGENT_CREDENTIAL_REQUIRED_MAX,
+        AGENT_SANDBOX_LIST_MAX,
     };
     let at = format!("agent_integrations[{i}].credential");
     check(
@@ -2326,6 +2327,15 @@ fn validate_agent_credential(
         check(
             login.argv.first() == integration.command.as_ref(),
             format!("{at}.login.argv[0] must be the integration's command"),
+        );
+        check(
+            login.rejected_output.len() <= AGENT_CREDENTIAL_REJECTED_MAX
+                && login.rejected_output.iter().all(|text| {
+                    text.len() <= 128
+                        && !text.trim().is_empty()
+                        && !text.contains(char::is_control)
+                }),
+            format!("{at}.login.rejected_output must hold at most {AGENT_CREDENTIAL_REJECTED_MAX} non-blank strings of at most 128 bytes"),
         );
     }
 }

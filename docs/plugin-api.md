@@ -457,6 +457,7 @@ keychain = { service = "Claude Code-credentials" }
 argv = ["claude", "auth", "login"]
 home_seed = "claude_onboarding"
 output_parser = "claude"
+rejected_output = ["invalid code", "look like the full code"]
 ```
 
 - `mount` is the `container_dir` of a declared `sandbox_mounts` row, and `file` a plain ASCII name in it.
@@ -464,7 +465,7 @@ output_parser = "claude"
 - A file holds a credential when one `required_nonblank_any` pointer is a string that is not blank after trimming, and `expires_at_pointer` is an unsigned JSON integer in `expires_at_unit` (`s` or `ms`; a string or a fraction is no expiry) no later than now plus `max_days` (1 to 400). An expiry already past still counts, since its refresh token renews it. The host file and the Keychain entry only seed a shared file that holds no credential; a fresher copy left in a sandbox chain's store replaces one that does, and when the shared credential is `separate_login` nothing is read from the host. Whichever copy wins, only the subtree at `merge_pointer` replaces the shared file's; the rest of the file is kept. A shared file that is not a JSON object, or a path a non-object blocks, is replaced whole.
 - `other_auth_env` lists variables that put a launch on another auth route: a launch whose environment sets any of them to a non-empty value, `"0"` included, is not held for the sandbox login.
 - `keychain.service` (macOS) is the generic password item read for the host copy.
-- `login` runs `argv` with no shell in a helper container, `argv[0]` being the integration's `command`. `home_seed` names a host-owned seed, and `output_parser` a host-owned reader of the client's output (`claude` only).
+- `login` runs `argv` with no shell in a helper container, `argv[0]` being the integration's `command`. `home_seed` names a host-owned seed, and `output_parser` a host-owned reader of the client's output (`claude` only). `rejected_output` (optional, at most 8 strings of 128 bytes) lists output that means the client refused the code and keeps running; a case-insensitive match ends the login at once. A client that exits after a refusal needs none.
 
 Only the bundled fallback's declaration is honoured; a `credential` for a tool without one never is. A reserved-namespace takeover inherits it by omitting `credential`, or restates it field for field; any difference ignores the takeover's `sandbox_mounts` and logs the differing field. Since `login.argv[0]` must be the integration's `command`, a takeover with another command can only omit `credential`. A plugin therefore cannot point the Keychain read at another item, rename the shared file, widen `max_days` or swap the login command. The shared file is writable from every sandbox, so the host treats its content as hostile: reads are capped at 1 MiB, a shared file over that cap is left as it is (delete it to log in again, and note that a host or Keychain credential over the cap is never seeded; a launch that needs it while the store's own copy is also over the cap is refused, see [the sandbox guide](guides/sandbox.md)), writes keep mode `0600` and never follow a link, and `max_days` keeps a planted far-future expiry from outranking every later login. Keychain output, tokens and pointer values never reach a log or an error.
 
