@@ -4686,6 +4686,80 @@ pub(crate) mod tests {
     #[test]
     #[cfg(unix)]
     #[serial_test::serial]
+    fn discovery_warns_about_the_effective_profile_without_changing_global_inventory() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _env = probe_environment(home.path());
+        let memo = AgentAvailabilityGuard::capture();
+        memo.clear();
+        std::fs::write(
+            crate::session::config::config_path().unwrap(),
+            r#"
+[session.custom_agents]
+global-wrap = "global-wrapper"
+[session.agent_acp_cmd]
+global-wrap = "global-wrapper"
+[session.agent_execution_as]
+global-wrap = "claude"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            crate::session::get_profile_dir("work")
+                .unwrap()
+                .join("config.toml"),
+            r#"
+[session.custom_agents]
+profile-wrap = "profile-wrapper"
+[session.agent_acp_cmd]
+profile-wrap = "profile-wrapper"
+[session.agent_execution_as]
+profile-wrap = "claude"
+[session.agent_clear_alias]
+global-wrap = "/clear"
+"#,
+        )
+        .unwrap();
+        crate::session::get_profile_dir("other").unwrap();
+        for startup in [true, false] {
+            let logs = crate::session::test_support::LogCapture::start();
+            let tools = if startup {
+                AvailableTools::detect_on_path()
+            } else {
+                AvailableTools::detect_cancellable(
+                    &tokio_util::sync::CancellationToken::new(),
+                    false,
+                )
+            };
+            let work = tools.for_profile("work");
+            let other = tools.for_profile("other");
+            let captured = logs.contents();
+            drop(logs);
+            let contains = |tools: &AvailableTools, name: &str| {
+                tools.available_list().iter().any(|tool| tool == name)
+            };
+            assert!(contains(&tools, "global-wrap"));
+            assert!(!contains(&tools, "profile-wrap"));
+            assert!(contains(&work, "global-wrap"));
+            assert!(contains(&work, "profile-wrap"));
+            assert!(contains(&other, "global-wrap"));
+            assert!(!contains(&other, "profile-wrap"));
+            assert!(
+                captured.contains("agent_clear_alias: 'profile-wrap' runs Claude Code"),
+                "the active profile's unconfigured wrapper must warn: {captured}"
+            );
+            assert!(
+                !captured.contains("agent_clear_alias: 'global-wrap' runs Claude Code"),
+                "the profile supplies the global wrapper's alias: {captured}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
     fn for_session_merges_profile_custom_agents_onto_the_cached_list() {
         if run_probe_test_in_subprocess() {
             return;
