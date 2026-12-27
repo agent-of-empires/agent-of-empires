@@ -505,6 +505,16 @@ impl AnchoredDir {
         Self::open_with_root_links(path, false, true)
     }
 
+    /// Opens the directory that `path` leads to like `open_traversal`, or `None` if there is none.
+    pub(crate) fn find(path: &Path) -> Result<Option<Self>> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match path.canonicalize() {
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => Ok(None),
+            Ok(other) if !other.is_dir() => Ok(None),
+            found => Self::open_traversal(&found?).map(Some),
+        }
+    }
+
     /// Follow a user-managed profile reference, retaining its pathname for revalidation.
     pub(crate) fn open_reference(path: &Path) -> Result<Self> {
         Self::open_with_root_links(path, true, false)

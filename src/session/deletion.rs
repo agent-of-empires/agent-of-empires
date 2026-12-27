@@ -1751,7 +1751,7 @@ fn remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
             "perform_deletion: attached files not deleted: {error:#}"
         );
         errors.push(format!(
-            "The attached files in {path} could not be deleted. Check the folder's permissions."
+            "The attached files could not be deleted. Check the permissions of {path}."
         ));
     }
 }
@@ -4337,6 +4337,7 @@ mod tests {
     /// A worktree moves when another Session gets a project, a repository when somebody moves it.
     #[test]
     fn attached_files_are_found_after_a_move() {
+        use std::os::unix::fs::PermissionsExt;
         for worktree_moves in [true, false] {
             let (tmp, main_repo, worktree, owner) = test_worktree_fixture("feature/moves");
             let mut folder = worktree.join("packages/app");
@@ -4344,10 +4345,16 @@ mod tests {
             let root = AttachmentRoot::new(&folder, &owner.id).unwrap();
             save_in(&folder, &owner.id, None).keep();
             let to = tmp.path().join("moved");
+            let access = |mode| {
+                std::fs::set_permissions(&worktree, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
             if worktree_moves {
                 let (from, to) = (worktree.to_str().unwrap(), to.to_str().unwrap());
                 test_git_in(&main_repo, &["worktree", "move", from, to]);
                 folder = Path::new(to).join("packages/app");
+                // Somebody else's folder takes the old place.
+                std::fs::create_dir(&worktree).unwrap();
+                access(0o000);
             } else {
                 std::fs::rename(&main_repo, &to).unwrap();
             }
@@ -4355,6 +4362,11 @@ mod tests {
             assert!(files.exists());
             root.remove(&owner.id).unwrap();
             assert!(!files.exists(), "worktree_moves={worktree_moves}");
+            if worktree_moves {
+                test_git_in(&main_repo, &["worktree", "remove", to.to_str().unwrap()]);
+                root.remove(&owner.id).unwrap();
+            }
+            access(0o755);
         }
     }
 

@@ -505,10 +505,10 @@
       "archived_at": "string",
       "attachment_roots": [
         {
-          "folder": "string",
-          "linked": [
-            "string"
-          ]
+          "admin": "string",
+          "checkout": "string",
+          "inode": "number",
+          "path": "string"
         }
       ],
       "base_branch_override": "string",

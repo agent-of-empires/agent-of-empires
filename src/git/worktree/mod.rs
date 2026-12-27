@@ -186,7 +186,7 @@ impl GitWorktree {
     /// mounted read-write into a sandbox, so its own `gitdir:` line proves nothing:
     /// only the admin dir, outside that mount, can vouch that the link is real.
     pub(super) fn admin_points_back_to(admin: &Path, workdir: &Path) -> bool {
-        let Some(raw) = Self::read_pointer(admin, "gitdir") else {
+        let Ok(Some(raw)) = Self::read_pointer(admin, "gitdir") else {
             return false;
         };
         let back = Path::new(raw.trim());
@@ -202,12 +202,14 @@ impl GitWorktree {
         )
     }
 
-    /// A `.git` or `gitdir` file's text. Bounded and without waiting, because an agent can put
-    /// anything there.
-    pub(crate) fn read_pointer(dir: &Path, name: &str) -> Option<String> {
-        let dir = crate::session::AnchoredDir::open_traversal(dir).ok()?;
-        let text = dir.read_regular(Path::new(name), 8192).ok()??;
-        String::from_utf8(text).ok()
+    /// The text of a `.git` or `gitdir` file, if there is one. Bounded and without waiting, because
+    /// an agent can put anything there.
+    pub(crate) fn read_pointer(dir: &Path, name: &str) -> anyhow::Result<Option<String>> {
+        let Some(dir) = crate::session::AnchoredDir::find(dir)? else {
+            return Ok(None);
+        };
+        let text = dir.read_regular(Path::new(name), 8192)?;
+        Ok(text.and_then(|text| String::from_utf8(text).ok()))
     }
 
     /// `path` with its parent canonicalized and its last component left alone, so a

@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -59,11 +60,15 @@ impl Drop for SavedFiles {
 /// A folder where a Session's files were saved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentRoot {
-    folder: PathBuf,
-    /// In a linked worktree: its directory in the repository, where `gitdir` has the worktree's
-    /// path wherever that moves, and the folder's path in the worktree.
+    /// The linked worktree around the folder, or the folder itself.
+    checkout: PathBuf,
+    /// Tells `checkout` from something else that is there later.
+    inode: u64,
+    /// The folder's path in `checkout`.
+    path: PathBuf,
+    /// The worktree's directory in the repository, where `gitdir` has its path wherever it moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    linked: Option<(PathBuf, PathBuf)>,
+    admin: Option<PathBuf>,
 }
 
 impl AttachmentRoot {
@@ -72,25 +77,47 @@ impl AttachmentRoot {
         let folder = folder.canonicalize()?;
         each_file(&folder, session_id, |_, _| Ok(()))?;
         let linked = folder.ancestors().find_map(|dir| {
-            let git_file = GitWorktree::read_pointer(dir, ".git")?;
+            let git_file = GitWorktree::read_pointer(dir, ".git").ok()??;
             let admin = GitWorktree::gitfile_target(dir, &git_file)?;
-            let path = folder.strip_prefix(dir).ok()?.to_path_buf();
-            admin.join("gitdir").is_file().then_some((admin, path))
+            admin.join("gitdir").is_file().then_some((dir, admin))
         });
-        Ok(Self { folder, linked })
+        let (checkout, admin) = match linked {
+            Some((worktree, admin)) => (worktree, Some(admin)),
+            None => (folder.as_path(), None),
+        };
+        Ok(Self {
+            checkout: checkout.into(),
+            inode: checkout.metadata()?.ino(),
+            path: folder.strip_prefix(checkout)?.into(),
+            admin,
+        })
     }
 
     /// Removes the files that the Session saved here, and nothing else that was put there. An
-    /// error comes with the folder.
+    /// error comes with the folder it is about.
     pub(crate) fn remove(&self, session_id: &str) -> Result<(), (PathBuf, anyhow::Error)> {
-        let moved = self.linked.as_ref().and_then(|(admin, path)| {
-            let git_file = admin.join(GitWorktree::read_pointer(admin, "gitdir")?.trim());
-            let worktree = git_file.parent()?;
-            let there = worktree.try_exists().unwrap_or(true);
-            there.then(|| worktree.join(path))
-        });
-        let folder = moved.unwrap_or_else(|| self.folder.clone());
-        each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
+        let clean = |checkout: &Path| {
+            let folder = checkout.join(&self.path);
+            each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
+        };
+        let mut here = clean(&self.checkout);
+        if let Ok(now) = self.checkout.metadata() {
+            if now.ino() == self.inode {
+                return here;
+            }
+            // Something else is there now, so an error says nothing about our files.
+            here = Ok(());
+        }
+        let Some(admin) = &self.admin else {
+            return here;
+        };
+        let git_file = GitWorktree::read_pointer(admin, "gitdir");
+        let git_file = git_file.map_err(|error| (admin.clone(), error))?;
+        let git_file = git_file.map(|text| admin.join(text.trim()));
+        match git_file.as_deref().and_then(Path::parent) {
+            Some(worktree) if worktree != self.checkout => clean(worktree),
+            _ => here,
+        }
     }
 }
 
@@ -216,13 +243,8 @@ fn each_file(
     session_id: &str,
     each: impl Fn(&AnchoredDir, &Path) -> Result<()>,
 ) -> Result<()> {
-    let worktree = match folder.canonicalize() {
-        // Nothing, or something else, is at that path now.
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return Ok(())
-        }
-        Ok(other) if !other.is_dir() => return Ok(()),
-        found => AnchoredDir::open_traversal(&found?)?,
+    let Some(worktree) = AnchoredDir::find(folder)? else {
+        return Ok(());
     };
     let is_dir = |path: &Path| worktree.directory_modified(path).map(|time| time.is_some());
     if !is_dir(Path::new(DIR))? {
