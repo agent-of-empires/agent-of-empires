@@ -441,8 +441,9 @@ describe("pending queued rows", () => {
       if (k.startsWith(KEPT_STATE_KEY_PREFIX)) throw quotaError();
       setItem.call(this, k, value);
     });
-    persistState("pr-rejected", { ...emptyAcpState(), ...rejected });
-    expect(localStorage.getItem(key("pr-rejected"))).toContain("again");
+    rejected.rejectedPrompts[0]!.text = "newer";
+    persistState("pr-rejected", rejected as AcpState);
+    expect(localStorage.getItem(key("pr-rejected"))).toContain("newer");
   });
 
   it("keeps the only copy that another tab saves while its transcript is evicted", async () => {

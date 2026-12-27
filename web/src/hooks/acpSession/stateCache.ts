@@ -29,7 +29,7 @@ import {
 } from "../../lib/acpStateStorage";
 import { newRandomId } from "../../lib/randomId";
 import { SCROLL_KEY_PREFIX } from "../../lib/acpScrollState";
-import { safeGetItem, safeRemoveItem, safeSetItem } from "../../lib/safeStorage";
+import { safeRemoveItem, safeSetItem } from "../../lib/safeStorage";
 
 const STATE_CACHE_CAP = 32;
 const stateCache = new Map<string, AcpState>();
@@ -541,14 +541,20 @@ export function persistState(sessionId: string, state: AcpState, savedAt = Date.
   for (const id of state.dismissedLabels) storeDismissal(labelledKey(sessionId, id), savedAt);
   const entry: PersistedEntry = { savedAt, state: toPersistedState(state, (id) => isDurable(sessionId, id)) };
   const [evictable, kept] = [storageKey(sessionId), KEPT_STATE_KEY_PREFIX + sessionId];
-  const [key, replaced] = holdsOnlyCopy(sessionId, entry) ? [kept, evictable] : [evictable, kept];
-  const before = safeGetItem(replaced);
-  safeRemoveItem(replaced);
   const body = JSON.stringify(entry);
   // On a quota failure evict one entry and retry once; the cache is best effort.
-  const stored = safeSetItem(key, body) || (evictOldestPersistedAcpState(key) && safeSetItem(key, body));
-  // It may hold the only copy of something, and still fits where it was.
-  if (!stored && before !== null) safeSetItem(replaced, before);
+  const write = (key: string) =>
+    safeSetItem(key, body) || (evictOldestPersistedAcpState(key) && safeSetItem(key, body));
+  if (holdsOnlyCopy(sessionId, entry)) {
+    // The old state may hold an only copy too, so it makes room only by being replaced.
+    if (write(kept)) safeRemoveItem(evictable);
+    else safeSetItem(evictable, body);
+  } else {
+    safeRemoveItem(kept);
+    write(evictable);
+    // Once more: another tab may have saved an older one meanwhile, which would show after an eviction.
+    safeRemoveItem(kept);
+  }
 }
 
 // Rows with no user prompt and older history pending would open mid-turn. Drop the rows and cursor so replay
