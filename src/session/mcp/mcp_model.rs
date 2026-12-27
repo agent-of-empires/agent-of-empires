@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -698,17 +698,38 @@ pub(crate) fn native_config_path(
 /// target does not change the store key.
 fn follow_links(path: &Path) -> PathBuf {
     let mut resolved = PathBuf::new();
+    // One budget for the whole path, so link loops end.
+    push_following(&mut resolved, path, &mut 32);
+    resolved
+}
+
+fn push_following(resolved: &mut PathBuf, path: &Path, hops: &mut u8) {
     for part in path.components() {
-        resolved.push(part);
-        for _hop in 0..32 {
-            let Ok(target) = std::fs::read_link(&resolved) else {
-                break;
-            };
-            resolved.pop();
-            resolved.push(target);
+        match part {
+            Component::CurDir => {}
+            // The prefix holds no links, so popping it is safe.
+            Component::ParentDir => match resolved.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    resolved.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => resolved.push(".."),
+            },
+            // An absolute part replaces what `resolved` holds.
+            Component::Prefix(_) | Component::RootDir => resolved.push(part),
+            Component::Normal(name) => {
+                resolved.push(name);
+                if *hops == 0 {
+                    continue;
+                }
+                if let Ok(target) = std::fs::read_link(&resolved) {
+                    *hops -= 1;
+                    resolved.pop();
+                    push_following(resolved, &target, hops);
+                }
+            }
         }
     }
-    resolved
 }
 
 /// Enabled native servers under an injected `home`.
@@ -1280,6 +1301,20 @@ mod tests {
         std::fs::remove_file(&target).unwrap();
         assert_eq!(key(), before);
         assert_eq!(before.file_name(), target.file_name());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_a_link_target_resolves_while_its_target_is_away() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [dirlink, away] = ["dirlink", "away/x"].map(|dir| tmp.path().join(dir));
+        std::os::unix::fs::symlink(&away, &dirlink).unwrap();
+        std::os::unix::fs::symlink(dirlink.join("file"), tmp.path().join(".claude.json")).unwrap();
+        let key = || native_config_path("claude", tmp.path(), None).unwrap();
+        let during = key();
+        std::fs::create_dir_all(&away).unwrap();
+        assert_eq!(key(), during);
+        assert_eq!(during, away.canonicalize().unwrap().join("file"));
     }
 
     #[cfg(unix)]
