@@ -865,6 +865,18 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
             "rate_limit",
             0,
         ),
+        (
+            "limit text over a window with no reset",
+            vec![
+                limit_text.to_string(),
+                usage(
+                    r#","_meta":{"aoe":{"v":4,"key":"k1","rate_limit":{"status":"rejected","window":"five_hour"}}}"#,
+                ),
+            ],
+            None,
+            "rate_limit",
+            0,
+        ),
     ];
     for (name, updates, want_reset, want_kind, min_wait) in cases {
         let mut fake = spawn_fake_connection("s-limit", None, false, |_| Vec::new()).await;

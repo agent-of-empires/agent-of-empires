@@ -499,7 +499,9 @@ impl Session {
             .expect("agent turn text mutex poisoned")
             .take_rate_limit()
             .filter(|_| !shared.aoe.handles(Primitive::RateLimit));
+        // The text may name the reset a window left out.
         let captured = take_rate_limit_from_captured_rejection(&shared.rate_limit_rejections, now)
+            .filter(|info| info.resets_at.is_some() || lone_text_limit.is_none())
             .or(lone_text_limit);
         if let Some(info) = captured {
             info!(
