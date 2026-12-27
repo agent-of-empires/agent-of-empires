@@ -2381,6 +2381,64 @@ command = "prime-agent"
 
     #[test]
     #[serial]
+    fn account_restart_installs_hooks_in_a_store_only_the_command_names() {
+        let temp = tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = isolate_resume_environment(temp.path());
+        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let [default, incoming] = [".claude", "incoming"].map(|name| temp.path().join(name));
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::write(
+            app.join("config.toml"),
+            "[session.agent_detect_as]\nb = \"claude\"\n",
+        )
+        .unwrap();
+        let profile = crate::session::config::effective_profile("");
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&profile);
+        crate::session::config::profile_config::resolve_config_or_warn(&profile);
+        let _claude = install_fake_claude(temp.path(), "#!/bin/sh\nexec sleep 60\n");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut instance = Instance::new("carry-hooks", project.to_str().unwrap());
+        instance.source_profile = profile.clone();
+        instance.tool = "claude".into();
+        instance.command = "claude".into();
+        let storage = crate::session::storage::Storage::new_unwatched(&profile).unwrap();
+        super::super::test_helpers::seed_disk_for_sidecar_test(&profile, &instance);
+        let name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
+        instance
+            .start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow)
+            .unwrap();
+        let sid = instance.agent_session_id.clone().unwrap();
+        super::super::test_helpers::write_reserved_claude_transcript(&instance, &sid);
+        std::fs::remove_file(default.join("settings.json")).unwrap();
+        let crate::session::conversation_carry::ToolSwap::KeepConversation(carry) =
+            crate::session::conversation_carry::classify(&instance, &profile, "b")
+        else {
+            panic!("the swap parks");
+        };
+        storage
+            .update(|rows, _| {
+                rows[0].swap_account("b");
+                rows[0].command = format!("CLAUDE_CONFIG_DIR={} claude", incoming.display());
+                Ok(())
+            })
+            .unwrap();
+        let outcome = instance.restart_discarding_sandbox_container(None, true, false, carry);
+        instance.stop_and_flush_poller();
+        instance.kill_clean_in(&storage).unwrap();
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(
+            [&incoming, &default].map(|store| store.join("settings.json").exists()),
+            [true, false],
+            "hooks landed in the environment path"
+        );
+        assert!(instance.identity_publisher_launched);
+    }
+
+    #[test]
+    #[serial]
     fn account_restart_consumes_persisted_selected_store() {
         const SID: &str = "11111111-2222-3333-4444-555555555555";
         let temp = tempdir().unwrap();
