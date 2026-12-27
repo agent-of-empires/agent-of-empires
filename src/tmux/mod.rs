@@ -3810,16 +3810,13 @@ impl AvailableTools {
         Self::from_detected(found, true, None, false, Some(session))
     }
 
-    pub fn detect_cancellable(
-        cancel: &tokio_util::sync::CancellationToken,
-        force: bool,
-        profile: &str,
-    ) -> Self {
+    /// Background probe only: the UI warns for its active profile when accepting the result.
+    pub fn detect_cancellable(cancel: &tokio_util::sync::CancellationToken, force: bool) -> Self {
         let refs: Vec<_> = crate::agents::listed_agents().collect();
         let found = probe_agents_available_inner(&refs, Some(cancel), force);
         let session = crate::session::config::Config::load()
             .ok()
-            .map(|config| load_session(config, profile));
+            .map(|config| config.session);
         Self::from_detected(found, true, Some(cancel), force, session.as_ref())
     }
 
@@ -3972,11 +3969,21 @@ fn load_session(
     if profile.is_empty() {
         config.session.warn_custom_agent_issues();
     } else {
-        crate::session::config::profile_config::resolve_config_or_warn(profile)
-            .session
-            .warn_custom_agent_issues();
+        warn_agent_discovery(profile);
     }
     config.session
+}
+
+/// Diagnose the selected profile without reinstalling its live pane detection rules.
+/// If its configuration cannot be read, do not infer missing aliases from a fallback.
+pub(crate) fn warn_agent_discovery(profile: &str) {
+    if profile.is_empty() {
+        if let Ok(config) = crate::session::config::Config::load() {
+            config.session.warn_custom_agent_issues();
+        }
+    } else if let Ok(config) = crate::session::config::profile_config::resolved_config(profile) {
+        config.session.warn_custom_agent_issues();
+    }
 }
 
 #[cfg(test)]
@@ -4751,7 +4758,6 @@ global-wrap = "/clear"
                 AvailableTools::detect_cancellable(
                     &tokio_util::sync::CancellationToken::new(),
                     false,
-                    "work",
                 )
             };
             assert_eq!(

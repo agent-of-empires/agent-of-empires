@@ -533,11 +533,10 @@ impl App {
         self.available_tools_rx = Some(rx);
         let cancel = tokio_util::sync::CancellationToken::new();
         let worker_cancel = cancel.clone();
-        let profile = self.home.active_profile.clone().unwrap_or_default();
         match std::thread::Builder::new()
             .name("aoe-tool-detection".into())
             .spawn(move || {
-                let tools = AvailableTools::detect_cancellable(&worker_cancel, force, &profile);
+                let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
                 let _ = tx.send(DetectedTools { tools });
             }) {
             Ok(thread) => {
@@ -556,6 +555,9 @@ impl App {
         if let Some(rx) = self.available_tools_rx.as_mut() {
             match rx.try_recv() {
                 Ok(DetectedTools { tools }) => {
+                    crate::tmux::warn_agent_discovery(
+                        self.home.active_profile.as_deref().unwrap_or_default(),
+                    );
                     if self.home.no_agents_dialog.is_some() {
                         if tools.any_in_profiles() {
                             self.home.no_agents_dialog = None;
