@@ -7659,7 +7659,7 @@
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/lib/sessionRowChrome.ts"
       ],
-      "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line keeps only the branch. Its group's header counts Waiting Sessions in an amber pill, visible when collapsed, while the red pill counts the rest of attention. #6427."
+      "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line says 'Waiting for you' instead. Its group's header counts Waiting Sessions in an amber pill, visible when collapsed, while the red pill counts the rest of attention. #6427."
     },
     {
       "id": "sidebar.row-actions",
