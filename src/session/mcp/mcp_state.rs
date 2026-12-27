@@ -51,6 +51,20 @@ impl McpState {
     fn snapshot_mut(&mut self, agent: &str, store: &str) -> Option<&mut Snapshot> {
         self.store_snapshots.get_mut(agent)?.get_mut(store)
     }
+
+    fn forget(&mut self, agent: &str, store: &str, name: &str) {
+        if let Some(stores) = self.store_snapshots.get_mut(agent) {
+            if let Some(snapshot) = stores.get_mut(store) {
+                snapshot.remove(name);
+                if snapshot.is_empty() {
+                    stores.remove(store);
+                }
+            }
+            if stores.is_empty() {
+                self.store_snapshots.remove(agent);
+            }
+        }
+    }
 }
 
 /// A server whose agent-native definition diverged from AoE's last-seen
@@ -209,40 +223,25 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
 /// being reported as kept-on-removal. By NAME so every surface can call it
 /// (the web client never holds the unredacted definition). Returns `false` if
 /// no such kept entry exists (already kept or dropped by another surface).
-/// Reads the definition, promotes, then forgets, so a failed global write
-/// leaves the entry intact and still keepable.
+/// One locked step (drift store, then global `mcp.json`), so a concurrent drop
+/// cannot land in between; a failed global write leaves the entry keepable.
 pub fn keep_removed(agent: &str, store: &str, name: &str) -> Result<bool> {
-    let def = with_locked_state(|state| {
-        state
-            .snapshot_mut(agent, store)
-            .and_then(|m| m.get(name))
-            .cloned()
-    })?;
-    let Some(def) = def else {
-        return Ok(false);
-    };
-    super::mcp_overrides::promote_global_server(&def)?;
-    forget_native(agent, store, name)?;
-    Ok(true)
+    let kept = with_locked_state(|state| {
+        let Some(def) = state.snapshot_mut(agent, store).and_then(|m| m.get(name)) else {
+            return Ok(false);
+        };
+        super::mcp_overrides::promote_global_server(def)?;
+        state.forget(agent, store, name);
+        Ok::<_, super::mcp_overrides::McpWriteError>(true)
+    })??;
+    Ok(kept)
 }
 
 /// Drop a server from a store's snapshot. Finalizes a keep-on-removal "drop"
 /// decision (or the second half of [`keep_removed`]). The server stops being
 /// reported as kept-on-removal on the next open. A no-op if already gone.
 pub fn forget_native(agent: &str, store: &str, name: &str) -> Result<()> {
-    with_locked_state(|state| {
-        if let Some(stores) = state.store_snapshots.get_mut(agent) {
-            if let Some(snapshot) = stores.get_mut(store) {
-                snapshot.remove(name);
-                if snapshot.is_empty() {
-                    stores.remove(store);
-                }
-            }
-            if stores.is_empty() {
-                state.store_snapshots.remove(agent);
-            }
-        }
-    })
+    with_locked_state(|state| state.forget(agent, store, name))
 }
 
 /// Resolve a conflict between AoE's snapshot and the native config (feature C).
