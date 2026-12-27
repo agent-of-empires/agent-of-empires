@@ -21,8 +21,8 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    // Drift state is not worth blocking startup: skip a bad file, but keep a
-    // copy, since the next runtime write drops the old key.
+    // Drift state is not worth blocking startup: leave a bad file as it is. The
+    // drift store keeps keys it does not know.
     let loaded = LockedDataFile::open(&path).and_then(|lock| {
         let content = lock.read()?.unwrap_or_default();
         let state: Map<String, Value> = serde_json::from_str(&content)?;
@@ -32,7 +32,6 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
         Ok(loaded) => loaded,
         Err(error) => {
             warn!(target: "migrations.v089", %error, path = %path.display(), "MCP drift state not migrated");
-            back_up_skipped(&path);
             return Ok(());
         }
     };
@@ -42,7 +41,6 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
     let stores = state.entry("store_snapshots").or_insert_with(|| json!({}));
     let (Value::Object(old), Some(stores)) = (old, stores.as_object_mut()) else {
         warn!(target: "migrations.v089", path = %path.display(), "unexpected MCP drift state shape; not migrated");
-        back_up_skipped(&path);
         return Ok(());
     };
     for (agent, snapshot) in old {
@@ -64,12 +62,6 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
     lock.replace_and_sync(serde_json::to_string_pretty(&state)?.as_bytes())?;
     info!(target: "migrations.v089", "keyed MCP drift snapshots by native config file");
     Ok(())
-}
-
-fn back_up_skipped(path: &Path) {
-    if let Err(error) = crate::session::backup_before_migration(path) {
-        warn!(target: "migrations.v089", %error, path = %path.display(), "no backup of the unmigrated MCP drift state");
-    }
 }
 
 #[cfg(test)]

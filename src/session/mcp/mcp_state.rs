@@ -42,6 +42,9 @@ struct McpState {
     /// Last-seen native snapshot: agent key -> native config file -> server name.
     #[serde(default)]
     store_snapshots: BTreeMap<String, BTreeMap<String, Snapshot>>,
+    /// Kept on write, so state a migration could not move is not lost.
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
 }
 
 impl McpState {
@@ -364,7 +367,12 @@ mod tests {
     #[serial_test::serial]
     fn resolve_conflict_aoe_wins_promotes_to_global_and_clears() {
         let _home = set_tmp_home();
+        let state_path = mcp_state_path().unwrap();
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        std::fs::write(&state_path, r#"{ "native_snapshots": 1 }"#).unwrap();
         let conflict = make_conflict("claude");
+        let state = std::fs::read_to_string(&state_path).unwrap();
+        assert!(state.contains("native_snapshots"), "{state}");
         let fp = conflict.fingerprint();
         let status = resolve_conflict(&conflict, ConflictWinner::Aoe, &fp).unwrap();
         assert_eq!(status, ResolveStatus::Applied);
