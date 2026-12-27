@@ -8800,7 +8800,7 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
         log.lines()
             .filter(|line| line.starts_with("rm ") || line.starts_with("rename "))
             .collect::<Vec<_>>(),
-        [format!("rename {name} moved-{name}").as_str(); 3]
+        [format!("rename pinned-id moved-{name}").as_str(); 3]
     );
     Ok(())
 }
