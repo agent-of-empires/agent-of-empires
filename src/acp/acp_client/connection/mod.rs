@@ -1671,6 +1671,7 @@ async fn report_connection_error(
                 message: format!("Agent connection failed: {public_message}"),
                 cause: needs_auth.then_some(StartupCause::AuthRequired),
                 scheduled_wake: false,
+                native_subject: None,
             })
             .await;
     }

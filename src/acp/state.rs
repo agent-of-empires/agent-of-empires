@@ -527,7 +527,6 @@ impl StartupCause {
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported
-            | Self::AuthRequired
             | Self::Unknown => None,
         }
     }
