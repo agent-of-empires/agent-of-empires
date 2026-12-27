@@ -4,10 +4,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 
 use super::{
     agent_format_is_codex_json, content_role_agent, expand_content_roles, private_seed_files,
@@ -39,29 +37,6 @@ pub(crate) struct SeedConflict {
     first_policy: String,
     second: String,
     second_policy: String,
-}
-
-/// The role whose copy of a file is in a store with home paths rewritten under
-/// `keys`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct SeededFile {
-    pub(super) role: String,
-    pub(super) keys: BTreeSet<String>,
-}
-
-pub(crate) type SeededFiles = BTreeMap<PathBuf, SeededFile>;
-/// Copied files and directories in order, with the rewrite that changed one.
-pub(crate) type SeedCopies = Vec<(PathBuf, Option<SeededFile>)>;
-pub(crate) type SeedRecorder = Rc<RefCell<SeedCopies>>;
-
-/// Each copy replaces what `seeded` says of its path and any below it.
-pub(crate) fn apply_copies(seeded: &mut SeededFiles, copies: &SeedCopies) {
-    for (path, rewritten) in copies {
-        seeded.retain(|file, _| !file.starts_with(path));
-        if let Some(rewritten) = rewritten {
-            seeded.insert(path.clone(), rewritten.clone());
-        }
-    }
 }
 
 /// What a role writes at a path and when it writes it again.
@@ -299,18 +274,16 @@ pub(crate) struct SeedRows {
     /// Roles that store is certified for whose agent left the root. Their rows
     /// are compared with `added` ones only, over the paths the store holds.
     left: BTreeSet<String>,
-    /// The rewritten copies the store's certificate records.
-    seeded: SeededFiles,
 }
 
 impl SeedRows {
     /// The rows of `root`: a role takes the first of `declarations` launching
     /// its agent, else the declaration its agent would launch with. `certified`
-    /// names the roles an existing store was seeded for and the copies they rewrote.
+    /// names the roles an existing store was seeded for.
     pub(crate) fn resolve(
         root: &ContentRoot,
         declarations: &[&LaunchDeclaration],
-        certified: Option<(&[String], &SeededFiles)>,
+        certified: Option<&[String]>,
         home: &Path,
         session: &SessionConfig,
     ) -> Result<Self> {
@@ -324,8 +297,7 @@ impl SeedRows {
             decided.extend(rows.iter().filter(|r| r.tool_name == agent.name).cloned());
         }
         let mut seeds = Self::checked(root, &decided, home, session)?;
-        if let Some((certified, seeded)) = certified {
-            seeds.seeded.clone_from(seeded);
+        if let Some(certified) = certified {
             seeds.join(certified, session)?;
         }
         Ok(seeds)
@@ -357,57 +329,6 @@ impl SeedRows {
             }
         }
         self.rows.extend(left);
-        for row in self.rows.iter().filter(|row| self.added(row)) {
-            self.check_seeded(row, &self.claims(row))?;
-        }
-        Ok(())
-    }
-
-    /// Refuse `own`, claims of the added `mount`, over a file the store keeps
-    /// from another role that rewrote it under other keys. The rows cannot tell:
-    /// that role's configuration may no longer name the file it copied.
-    fn check_seeded(&self, mount: &AgentConfigMount, own: &Claims) -> Result<()> {
-        for (file, seeded) in &self.seeded {
-            let path = fold(&file.to_string_lossy());
-            let writer = self.rows.iter().find(|r| r.container_suffix == seeded.role);
-            // Its row was compared already.
-            let listed = writer.is_some_and(|row| !self.left(row) && self.lists(row, file));
-            let refreshed = self.host.join(file).is_file()
-                && own.paths.get(&path).is_some_and(|spellings| {
-                    spellings.values().any(|kind| {
-                        matches!(
-                            kind,
-                            SeedKind::File { preserve: false } | SeedKind::CodexConfig
-                        )
-                    })
-                });
-            let mut applied = own.applied_rewrites();
-            let keys = applied
-                .find(|(name, _)| *name == file)
-                .map(|(_, keys)| keys);
-            if seeded.role == mount.container_suffix
-                || listed
-                || refreshed
-                || !own.covers(&path)
-                || keys == Some(&seeded.keys)
-                || self.store.join(file).symlink_metadata().is_err()
-            {
-                continue;
-            }
-            let policy = match keys {
-                Some(_) => "rewrites home paths under other keys",
-                None => "copies it without that rewrite",
-            };
-            return Err(SeedConflict {
-                root: self.host.display().to_string(),
-                path: file.display().to_string(),
-                first: role(mount),
-                first_policy: policy.into(),
-                second: writer.map_or_else(|| seeded.role.clone(), role),
-                second_policy: "rewrote home paths in it and left it in the store".into(),
-            }
-            .into());
-        }
         Ok(())
     }
 
@@ -535,9 +456,6 @@ impl SeedRows {
             if let Some(found) = own.difference(&self.claims(other)) {
                 return Err(conflict(&self.host, mount, other, found).into());
             }
-        }
-        if self.added(mount) {
-            self.check_seeded(mount, &own)?;
         }
         Ok(())
     }
@@ -1268,109 +1186,6 @@ mod tests {
             let kept = std::fs::read_to_string(store.join("notes.json")).unwrap();
             assert_eq!(kept, notes);
         }
-    }
-
-    /// Its document no longer names the file, so only the certificate tells.
-    #[test]
-    #[serial_test::serial]
-    fn a_rewrite_a_departed_role_wrote_is_refused_and_one_it_declared_is_not() {
-        const LISTS: &str = "copy_files = [\"CLAUDE.md\"]\nfollow_imports_in = [\"CLAUDE.md\"]\n\
-             rewrite_home_paths = { files = [\"notes.json\"], keys = [\"p\"] }\n";
-        for (copied_by, refused) in [
-            ("first fill", true),
-            ("extension", true),
-            ("refresh", true),
-            ("first fill, not recorded", false),
-            ("first fill, unchanged", false),
-            ("plain copy since", false),
-            ("container", false),
-        ] {
-            let temporary = tempfile::tempdir().unwrap();
-            let _reload = crate::plugin::ReloadRegistryOnDrop;
-            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-            let home = dirs::home_dir().unwrap();
-            take_over("claude", ".claude", LISTS);
-            let notes = match copied_by {
-                "first fill, unchanged" => "{}".to_owned(),
-                _ => format!(r#"{{"p":"{}/x"}}"#, home.display()),
-            };
-            let named = !["refresh", "container"].contains(&copied_by);
-            let files = [
-                ("CLAUDE.md", if named { "@notes.json" } else { "" }),
-                ("settings.json", r#"{"context":{"fileName":"notes.json"}}"#),
-                ("notes.json", notes.as_str()),
-            ];
-            let (host, both) = share(&home, "qwen", &files);
-            let alone = |tool: &str| {
-                let mut config = both.clone();
-                let dir = host.to_str().unwrap().to_owned();
-                config.session.agent_config_dir = [(tool.to_owned(), dir)].into();
-                config
-            };
-            if copied_by == "extension" {
-                launch(&home, "codex", &alone("codex")).unwrap();
-            }
-            let store = launch(&home, "claude", &alone("claude")).unwrap();
-            let refresh = |document: &str| {
-                std::fs::write(host.join("CLAUDE.md"), document).unwrap();
-                let (id, fold) = ("00000000000000aa", CredentialFold::SeedOnly);
-                refresh_agent_configs_for_instance(
-                    &alone("claude"),
-                    id,
-                    "claude",
-                    None,
-                    fold,
-                    false,
-                );
-            };
-            if copied_by == "refresh" {
-                refresh("@notes.json");
-            }
-            refresh("");
-            if copied_by == "container" {
-                std::fs::write(store.join("notes.json"), "{}").unwrap();
-            }
-            assert!(store.join("notes.json").exists(), "{copied_by}");
-            let receipts = crate::session::get_app_dir()
-                .unwrap()
-                .join("sandbox-content-receipts");
-            let entries = std::fs::read_dir(receipts)
-                .unwrap()
-                .map(|e| e.unwrap().path());
-            let certificate = entries.into_iter().find(|path| path.is_file()).unwrap();
-            if copied_by.ends_with("not recorded") {
-                let bytes = std::fs::read(&certificate).unwrap();
-                let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                value.as_object_mut().unwrap().remove("seeded").unwrap();
-                std::fs::write(&certificate, value.to_string()).unwrap();
-            }
-            let mut added = "qwen";
-            if copied_by == "plain copy since" {
-                std::fs::remove_file(store.join("notes.json")).unwrap();
-                launch(&home, added, &alone(added)).unwrap();
-                added = "gemini";
-            }
-            let before = std::fs::read(&certificate).unwrap();
-            let launched = launch(&home, added, &alone(added));
-            assert_eq!(launched.is_err(), refused, "{copied_by}: {launched:?}");
-            if let Err(error) = launched {
-                let found = error.downcast_ref::<SeedConflict>().unwrap();
-                assert_eq!(found.path, "notes.json", "{found}");
-                assert_eq!(std::fs::read(&certificate).unwrap(), before);
-            }
-        }
-    }
-
-    #[test]
-    fn a_plain_copy_of_a_directory_replaces_the_rewrites_recorded_in_it() {
-        let rewritten = SeededFile {
-            role: ".claude".into(),
-            keys: BTreeSet::from(["p".into()]),
-        };
-        let files = ["plugins/a.json", "plugins.json"].map(PathBuf::from);
-        let mut seeded: SeededFiles = files.clone().map(|file| (file, rewritten.clone())).into();
-        apply_copies(&mut seeded, &vec![("plugins".into(), None)]);
-        assert_eq!(seeded.into_keys().collect::<Vec<_>>(), files[1..]);
     }
 
     #[test]

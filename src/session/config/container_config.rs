@@ -23,10 +23,8 @@ use crate::session::instance::SandboxInfo;
 mod seed;
 use seed::{sync_agent_config, NativeStateBoundary};
 mod seed_rows;
-pub(crate) use seed_rows::{
-    apply_copies, SeedConflict, SeedCopies, SeedRecorder, SeedRows, SeededFiles,
-};
-use seed_rows::{NamedResources, SeedKind, SeededFile};
+use seed_rows::{NamedResources, SeedKind};
+pub(crate) use seed_rows::{SeedConflict, SeedRows};
 /// Subdirectory name inside each agent's config dir for sandbox config.
 const SANDBOX_SUBDIR: &str = "sandbox";
 const SANDBOX_PRIVATE_SUBDIR: &str = "sandbox-v2";
@@ -926,9 +924,8 @@ fn rewrite_value_home_paths(
                             .strip_prefix(host_home)
                             .filter(|rest| rest.is_empty() || rest.starts_with('/'))
                         {
-                            let moved = format!("{CONTAINER_HOME}{rest}");
-                            changed |= moved != *path;
-                            *path = moved;
+                            *path = format!("{CONTAINER_HOME}{rest}");
+                            changed = true;
                         }
                     }
                 }
@@ -1709,7 +1706,6 @@ pub(crate) fn seed_content_stage(
         home,
         session,
         workspace,
-        input.copies(),
         Some(input),
     )
 }
@@ -1722,10 +1718,9 @@ pub(crate) fn extend_owned_content(
     home: &Path,
     session: &super::SessionConfig,
     workspace: &Path,
-    copies: &SeedRecorder,
 ) -> Result<()> {
     seed_content_roles(
-        seeds, &root.host, root, &root.path, home, session, workspace, copies, None,
+        seeds, &root.host, root, &root.path, home, session, workspace, None,
     )
     .map(|_| ())
 }
@@ -1772,7 +1767,6 @@ fn seed_content_roles(
     home: &Path,
     session: &super::SessionConfig,
     workspace: &Path,
-    copies: &SeedRecorder,
     input: Option<&crate::migrations::v033_isolate_sandbox_content::ContentSeed<'_>>,
 ) -> Result<BTreeSet<String>> {
     use std::os::unix::fs::PermissionsExt;
@@ -1791,8 +1785,7 @@ fn seed_content_roles(
         if source.exists() {
             let mut seed = || -> Result<()> {
                 let mut boundary =
-                    NativeStateBoundary::new(source, mount, home, session, destination)?
-                        .recording(mount, copies);
+                    NativeStateBoundary::new(source, mount, home, session, destination)?;
                 let stopped = matches!(mode, ContentSeedMode::StoppedOriginal);
                 let mut files: Vec<&str> = mount.copy_files.iter().map(String::as_str).collect();
                 if stopped {
@@ -2111,11 +2104,9 @@ fn seed_sandbox_dir_from(
             None
         };
 
-        let copies = SeedRecorder::default();
-        let synced = seed::retry_source_change(|| {
+        seed::retry_source_change(|| {
             let boundary =
-                NativeStateBoundary::new(&host_dir, mount, home, session_config, &sandbox_dir)?
-                    .recording(mount, &copies);
+                NativeStateBoundary::new(&host_dir, mount, home, session_config, &sandbox_dir)?;
             sync_agent_config(
                 &host_dir,
                 &sandbox_dir,
@@ -2156,20 +2147,7 @@ fn seed_sandbox_dir_from(
             )?;
             boundary.validate_source()?;
             Ok(())
-        });
-        // Also after a failure, which may have copied some files.
-        let recorded = crate::session::get_app_dir().and_then(|app| {
-            crate::migrations::v033_isolate_sandbox_content::record_seeded(
-                &app,
-                &sandbox_dir,
-                &copies.borrow(),
-            )
-        });
-        if let Err(error) = recorded {
-            tracing::warn!(target: "session.profile",
-                "Failed to record what seeding {} copied: {}", sandbox_dir.display(), error);
-        }
-        synced?;
+        })?;
 
         if mount.tool_name == "codex" {
             seed_legacy_codex_auth(&sandbox_dir, home);

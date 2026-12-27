@@ -1,6 +1,5 @@
 //! Positive native-config seeding, separated from container mount construction.
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, Permissions};
 use std::io::{BufRead, Read, Seek, SeekFrom};
@@ -17,8 +16,7 @@ use crate::session::config::SessionConfig;
 
 use super::{
     agent_config_mounts, rewrite_value_home_paths, AgentConfigMount, NamedResources, SeedKind,
-    SeedRecorder, SeedRows, SeededFile, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR,
-    STORE_FILE_READ_MAX,
+    SeedRows, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR, STORE_FILE_READ_MAX,
 };
 
 mod guard;
@@ -62,8 +60,6 @@ pub(super) struct NativeStateBoundary {
     routes: Vec<(PathBuf, PathBuf)>,
     hermes: hermes::Scopes,
     host_process_markers: Vec<String>,
-    /// The role copying and where to note what it copies.
-    recorder: Option<(String, SeedRecorder)>,
 }
 
 impl NativeStateBoundary {
@@ -81,26 +77,7 @@ impl NativeStateBoundary {
             routes: Vec::new(),
             hermes: hermes::Scopes::default(),
             host_process_markers: Vec::new(),
-            recorder: None,
         })
-    }
-
-    /// Note in `copies` what `mount` copies through this boundary.
-    pub(super) fn recording(mut self, mount: &AgentConfigMount, copies: &SeedRecorder) -> Self {
-        self.recorder = Some((mount.container_suffix.clone(), copies.clone()));
-        self
-    }
-
-    /// Note a copy to `relative`, with the `rewrite` that changed it.
-    fn record(&self, relative: &Path, rewrite: Option<&HomeRewrite<'_>>) {
-        if let Some((role, copies)) = &self.recorder {
-            let rewritten = rewrite.map(|home| SeededFile {
-                role: role.clone(),
-                keys: home.paths.keys.iter().cloned().collect(),
-            });
-            let copy = (relative.to_path_buf(), rewritten);
-            copies.borrow_mut().push(copy);
-        }
     }
 
     pub(super) fn validate_source(&self) -> Result<()> {
@@ -687,24 +664,6 @@ fn publish_source_file(
     }
 }
 
-/// [`publish_admitted_file`] of the entry at `relative`, noted for the store's
-/// certificate.
-fn publish_recorded_file(
-    admitted: AdmittedFile<'_>,
-    destination: &AnchoredDir,
-    relative: &Path,
-    replace: bool,
-    rewrite: Option<&HomeRewrite<'_>>,
-) -> Result<()> {
-    let boundary = admitted.guard.boundary;
-    let rewrite = rewrite.filter(|_| admitted.rewritten.is_some());
-    let leaf = Path::new(relative.file_name().context("copied file has no leaf")?);
-    if publish_admitted_file(admitted, destination, leaf, replace)? {
-        boundary.record(relative, rewrite);
-    }
-    Ok(())
-}
-
 fn publish_admitted_file(
     mut admitted: AdmittedFile<'_>,
     destination: &AnchoredDir,
@@ -800,10 +759,15 @@ pub(super) fn sync_agent_config(
         let Some(replace) = copy_over(parent.entry_stat(leaf)?.as_ref(), preserve) else {
             continue;
         };
-        let (input, access) = (host_dir.join(relative), ReadAccess::default());
-        if let Some(file) = admit_source_file(&input, boundary, access, rewrite_at(relative))? {
-            publish_recorded_file(file, &parent, relative, replace, rewrite)?;
-        }
+        publish_source_file(
+            &host_dir.join(relative),
+            &parent,
+            leaf,
+            boundary,
+            replace,
+            ReadAccess::default(),
+            rewrite_at(relative),
+        )?;
     }
     for &name in copy_dirs {
         let relative = Path::new(name);
@@ -813,9 +777,6 @@ pub(super) fn sync_agent_config(
                 .file_name()
                 .context("resource directory has no leaf")?,
         );
-        if parent.entry_stat(leaf)?.is_none() {
-            boundary.record(relative, None);
-        }
         seed_directory(
             &host_dir.join(relative),
             &parent,
@@ -1280,7 +1241,6 @@ fn seed_directory(
         guard,
         ancestors: HashSet::new(),
         rewrite: rewrite.map(|rewrite| (rewrite, private.anchor.path().join(&stage_name))),
-        rewritten: RefCell::default(),
     };
     let stage = private.anchor.create_child(&stage_name)?;
     copy.ancestors.insert(source.identity()?);
@@ -1301,11 +1261,6 @@ fn seed_directory(
     if !matches!(result, Ok(true)) {
         stage.remove_contents()?;
         let _ = fs::remove_dir(stage.path());
-    }
-    if let (Ok(true), Some((rewrite, _))) = (&result, &copy.rewrite) {
-        for file in copy.rewritten.borrow().iter() {
-            boundary.record(file, Some(rewrite.home));
-        }
     }
     result.map(|_| ())
 }
@@ -1328,8 +1283,6 @@ struct ResourceCopy<'a> {
     ancestors: HashSet<(libc::dev_t, libc::ino_t)>,
     /// The rewrite of the copied directory and the stage it is copied into.
     rewrite: Option<(Rewrite<'a>, PathBuf)>,
-    /// The staged files that rewrite changed.
-    rewritten: RefCell<Vec<PathBuf>>,
 }
 
 impl ResourceCopy<'_> {
@@ -1347,12 +1300,7 @@ impl ResourceCopy<'_> {
         let Ok(within) = staged.strip_prefix(stage) else {
             return Ok(None);
         };
-        let relative = rewrite.relative.join(within);
-        let bytes = rewrite.bytes(&relative, file)?;
-        if bytes.is_some() {
-            self.rewritten.borrow_mut().push(relative);
-        }
-        Ok(bytes)
+        rewrite.bytes(&rewrite.relative.join(within), file)
     }
 
     /// Stage an admitted `file` as `leaf`, rewritten when it is a declared
@@ -2208,9 +2156,8 @@ impl ResourceSeed<'_> {
             .create_child(relative.parent().unwrap_or(Path::new("")))?;
         let leaf = Path::new(relative.file_name().context("resource has no leaf")?);
         if let Some(file) = file {
-            return publish_recorded_file(file, &parent, relative, false, self.rewrite);
+            return publish_admitted_file(file, &parent, leaf, false).map(|_| ());
         }
-        self.boundary.record(relative, None);
         let input = self.source.join(relative);
         let access = ReadAccess::default();
         let rewrite = self.rewrite.map(|home| Rewrite { home, relative });
@@ -2978,7 +2925,6 @@ mod tests {
             guard: guard::ReadGuard::new(&boundary, ReadAccess::default()).unwrap(),
             ancestors: HashSet::new(),
             rewrite: None,
-            rewritten: RefCell::default(),
         };
         copy.guard.record_directory(&plugins).unwrap();
         let stage = boundary
