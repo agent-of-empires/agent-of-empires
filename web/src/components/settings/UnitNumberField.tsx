@@ -55,18 +55,20 @@ export function UnitNumberField({
   }
   const savedFactor = factorOf(value);
   const edit: Draft = draft ?? { amount: amountIn(value, savedFactor), factor: savedFactor, base: value };
-  // Stored values are whole: snap away float error (4.1 h is 245.99999999999997 min) and refuse a real fraction.
+  // Stored values are whole. Only a picked unit's product snaps, past float error (4.1 h is 245.99999999999997 min),
+  // and never to 0; an amount in the stored unit is taken as typed, so any fraction is refused.
   const raw = edit.base ?? Number(edit.amount) * edit.factor;
-  const stored = Math.abs(raw - Math.round(raw)) < 1e-6 ? Math.round(raw) : raw;
-  // A typed amount in a large unit can land far past the range, so a picked one outside it is refused; a plain
-  // number saves as typed, for the caller to clamp.
+  const whole = Math.round(raw);
+  const stored = edit.factor !== 1 && whole !== 0 && Math.abs(raw - whole) <= 1e-9 * Math.abs(whole) ? whole : raw;
+  // An amount outside the range is refused, not saved.
   const inRange = (min === undefined || stored >= min) && (max === undefined || stored <= max);
-  const valid = edit.amount.trim() !== "" && Number.isInteger(stored) && (!scale || inRange);
+  const valid = edit.amount.trim() !== "" && Number.isInteger(stored) && inRange;
   const atZero = zero !== undefined && value === 0 && !draft;
   // Why an amount won't save, while it is typed: a fraction of the stored unit, or a picked amount out of range.
   const inUnits = (v: number) => {
-    const at = shownIn(v, scale!);
-    return `${at.value} ${scale!.find(([, f]) => f === at.factor)?.[0] ?? ""}`;
+    if (!scale) return unit ? `${v} ${unitWord(unit)}` : String(v);
+    const at = shownIn(v, scale);
+    return `${at.value} ${scale.find(([, f]) => f === at.factor)?.[0] ?? ""}`;
   };
   const problem =
     !draft || valid || edit.amount.trim() === "" || Number.isNaN(stored)

@@ -121,6 +121,17 @@ describe("one edit for the number, its unit and its 0", () => {
       },
       null,
     ],
+    // 30 days, pick min: 0.0000001 min must not become 0, which is Keep forever.
+    [
+      "type a positive fraction near zero in the stored unit, leave",
+      43200,
+      ({ box, picker }) => {
+        fireEvent.change(picker, { target: { value: "1" } });
+        fireEvent.change(box, { target: { value: "0.0000001" } });
+        fireEvent.focusOut(box, { relatedTarget: null });
+      },
+      null,
+    ],
   ])("%s saves once, when the edit is done", (_, value, steps, saved) => {
     const f = field(value);
     steps(f);
