@@ -1473,6 +1473,11 @@ async fn restore_previous_agent(
             }) {
                 saved.previous.apply(row);
                 row.agent_switch_undo = saved.older.clone();
+                // Only a resumed link lets `set-session-id` bind during the launch.
+                if let Some(left) = &saved.resumed {
+                    row.resume_intent.clone_from(&left.resume_intent);
+                    row.resume_binding.clone_from(&left.resume_binding);
+                }
                 restored = true;
             }
             Ok(())
@@ -4096,6 +4101,41 @@ mod tests {
         within("switch returns", switch).await.unwrap();
 
         assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+    }
+
+    /// `set-session-id` can bind the resumed conversation while its launch is still running.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_switch_back_drops_a_conversation_choice_made_during_the_launch() {
+        use crate::session::{ConversationBinding, ResumeIntent, Storage};
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let mut rows = state.instances.read().await.clone();
+        rows[0].agent_switch_undo = Some(AgentSwitchUndo {
+            agent: "codex".into(),
+            acp_session_id: Some("codex-old".into()),
+            ..Default::default()
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+
+        let switch = tokio::spawn(switch_to_codex(state, id));
+        within("target launch starts", entered.notified()).await;
+        let storage = Storage::open_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                rows[0].resume_intent = ResumeIntent::Use("codex-old".into());
+                rows[0].resume_binding = Some(ConversationBinding::unknown("codex-old"));
+                Ok(())
+            })
+            .unwrap();
+        release.notify_one();
+        within("switch returns", switch).await.unwrap();
+
+        let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+        assert_eq!(rows[0].resume_intent, ResumeIntent::Default);
+        assert_eq!(rows[0].resume_binding, None);
     }
 
     #[tokio::test]
