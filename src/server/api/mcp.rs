@@ -250,7 +250,6 @@ pub struct KeptServerBody {
 /// `POST /api/mcp/servers/{name}/keep`: keep a removed server, promoting it
 /// into the global `mcp.json`.
 pub async fn keep_mcp_server(
-    State(state): State<Arc<AppState>>,
     _guard: ElevatedMutationGuard,
     Path(name): Path<String>,
     body: Result<Json<KeptServerBody>, axum::extract::rejection::JsonRejection>,
