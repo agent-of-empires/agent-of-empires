@@ -2654,10 +2654,12 @@ fn transcript_lines(
 }
 
 /// The identity a transcript row's lines belong to: the group its chunks share,
-/// so one bubble stays one anchor, or the row's own id.
+/// so one bubble stays one anchor, or the row's own id, which a Client may have chosen.
 fn group_key(row: &TranscriptRow) -> String {
     match row.kind {
-        TranscriptRowKind::Message | TranscriptRowKind::Thinking => row.group_id.clone(),
+        TranscriptRowKind::Message | TranscriptRowKind::Thinking => {
+            format!("group {}", row.group_id)
+        }
         _ => row.id.clone(),
     }
 }

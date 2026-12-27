@@ -560,7 +560,7 @@ async fn apply_ws_message(
                 t.merge_server_rows(rows);
             } else {
                 state.transcript.drop_rows();
-                match load_newest_turn(state).await {
+                match load_tail_rows(state).await {
                     None => reconcile_snapshot_rows(&mut state.transcript, rows, seq, base_seq),
                     Some(e) => {
                         set_toast(
@@ -593,7 +593,7 @@ async fn apply_ws_message(
             // no reconnect happens on a lag.
             state.snapshot_fresh = false;
             state.transcript.drop_rows();
-            if let Some(e) = load_newest_turn(state).await {
+            if let Some(e) = load_tail_rows(state).await {
                 set_toast(
                     state,
                     toast_deadline,
@@ -2422,8 +2422,8 @@ fn reconcile_snapshot_rows(
     t.has_more_older = base_seq > 0;
 }
 
-/// Load the newest page of rows, and older ones until a prompt is there, so that a long answer
-/// opens with its own. The dashboard stops after as many pages.
+/// On opening, load the newest page of rows, and older ones until a prompt is there, so that a long
+/// answer comes with its own. The dashboard stops after as many pages.
 async fn load_newest_turn(state: &mut StructuredViewState) -> Option<String> {
     let error = load_tail_rows(state).await;
     for _ in 0..5 {
@@ -3785,12 +3785,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_bounded_reset_snapshot_drops_held_rows_and_keeps_them_otherwise() {
-        // The prompt is in the newest page, so no older one is asked for.
-        let event = |seq| match seq {
-            2000 => crate::acp::state::test_support::prompt("Fix the build"),
-            _ => chunk_event(seq),
-        };
-        let (mut state, queries, server) = history_server_of(2500, event).await;
+        let (mut state, queries, server) = history_server(2500).await;
         let snapshot = |has_more_history| {
             Ok(WsMessage::TranscriptSnapshot {
                 rows: vec![chunk_row(2499), chunk_row(2500)],
