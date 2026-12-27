@@ -298,11 +298,11 @@ impl EventStore {
                     seq,
                     EventScope::SessionCurrent as i64,
                     EventScope::OperationCurrent as i64,
-                    sid.as_str(),
+                    sid.0.as_ref(),
                 ],
                 |row| row.get(0),
             )?;
-            Ok((!replaced).then(|| (origin, sid.as_str().to_owned())))
+            Ok((!replaced).then(|| (origin, sid.0.to_string())))
         })
     }
 
