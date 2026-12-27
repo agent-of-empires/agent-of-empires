@@ -1223,6 +1223,7 @@ mod tests {
             PullDisabled,
             InvalidSnoozeDuration,
             SessionNotFound,
+            SurfaceUnavailable,
             ProjectNotFound,
             ProfileNotFound,
             InvalidMcpToggleKey,
