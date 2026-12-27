@@ -134,6 +134,8 @@ interface Props {
   /** Queue path used by the custom send buttons and mid-turn Enter, which the primitive blocks. */
   enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<unknown>;
   queueClearState: AcpContext["queueClearState"];
+  /** Send again holds its place in the send order: a send with files stays here until it has gone. */
+  resendHeld?: boolean;
   resumeAfterClear: () => void;
   promptCapabilities: PromptCapabilities | null;
   /** Owned by AcpRuntime so the idle Enter path can read them on submit. */
@@ -228,9 +230,12 @@ export function Composer(props: Props) {
   const scheduleAttempt = useScheduleAttempt(sessionId);
   const awaitingSave = scheduleAttempt?.text.trim() === composerText.trim();
   const scheduleSendBlocked = !!scheduled?.pending || awaitingSave;
+  // A send with files waiting behind it would be a waiting row, which a reload loses with its files.
+  const filesWait = !!props.resendHeld && attachments.supported.length > 0;
   const canSubmitDraft =
     canSubmit &&
     !props.blockedReason &&
+    !filesWait &&
     !dictation.busy &&
     !offForClear &&
     (composerText.trim().length > 0 || attachments.supported.length > 0);
@@ -250,9 +255,11 @@ export function Composer(props: Props) {
   const line =
     offForClear || saves || recalledHeld
       ? null
-      : awaitingSave && !scheduled?.pending
-        ? "Retry the scheduled save before sending this draft."
-        : props.sendReason;
+      : filesWait
+        ? "You can send this once Send again has gone."
+        : awaitingSave && !scheduled?.pending
+          ? "Retry the scheduled save before sending this draft."
+          : props.sendReason;
   const reasonId = line ? `composer-reason-${sessionId}` : undefined;
   // Send's own fallbacks promise a send on resume or reconnect, which neither an unreachable Daemon nor a Clear that
   // holds Send off can keep.
@@ -384,6 +391,7 @@ export function Composer(props: Props) {
       return;
     }
     pendingSend.current = null;
+    if (filesWait) return;
     retireDictation();
     sendFromTextarea(taRef, client, props.enqueuePrompt, sessionId, attachments.supported, () =>
       props.clearSentAttachments(),
@@ -401,6 +409,7 @@ export function Composer(props: Props) {
     dictation,
     retireDictation,
     keepRecalled,
+    filesWait,
   ]);
 
   /** A save stays a save: once the message can't be edited, its text must not go out as a new one. */
@@ -554,7 +563,7 @@ export function Composer(props: Props) {
     if (
       decideEnterAction(keys, {
         isMobile,
-        intercept: turnActive || browsing || attachmentOnly || scheduleSendBlocked,
+        intercept: turnActive || browsing || attachmentOnly || scheduleSendBlocked || filesWait,
       }) === "default"
     )
       return;
@@ -584,7 +593,8 @@ export function Composer(props: Props) {
             onSubmit={(e) => {
               // A form in a portal, such as the Speech server's setup, bubbles its submit here too.
               if (e.target !== e.currentTarget) return;
-              if (canSubmit && !clearing && !dictation.busy && !recall.recallRef.current) return retireDictation();
+              if (canSubmit && !clearing && !filesWait && !dictation.busy && !recall.recallRef.current)
+                return retireDictation();
               e.preventDefault();
               submitComposer();
             }}

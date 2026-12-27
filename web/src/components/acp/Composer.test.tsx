@@ -229,6 +229,25 @@ describe("toolbar and send", () => {
     expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("waiting draft", undefined);
   });
 
+  it("keeps a message with a file in the box while Send again holds its place, and sends it after", () => {
+    const enqueuePrompt = vi.fn();
+    const file = { kind: "image" as const, mimeType: "image/png", name: "draft.png", dataB64: "AQID" };
+    const props = { enqueuePrompt, pendingAttachments: [file], setPendingAttachments: vi.fn(), resendHeld: true };
+    const { textarea, rerender } = mount(props);
+    fireEvent.change(textarea(), { target: { value: "with a file" } });
+    const send = () => screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
+    expect(send().disabled).toBe(true);
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    fireEvent.submit(textarea().form!);
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("with a file");
+    expect(screen.getByTestId("composer-reason").textContent).toBe("You can send this once Send again has gone.");
+
+    rerender(<Harness {...props} resendHeld={false} />);
+    fireEvent.click(send());
+    expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("with a file", [file]);
+  });
+
   it("sends a waiting draft once a dictation started during Clear ends having written nothing", async () => {
     vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel: () => {} });
     const enqueuePrompt = vi.fn();

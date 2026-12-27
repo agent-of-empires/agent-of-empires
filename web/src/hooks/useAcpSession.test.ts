@@ -2667,10 +2667,12 @@ describe("server queue", () => {
     const id = "sess-place-order";
     const hook = await openSession(id);
     const { place, settled } = await secondWaitsBehindPlace(hook, id);
+    expect(hook.result.current.resendHeld).toBe(true);
     expect(place.claim()).toBe(true);
     act(() => void hook.result.current.sendPrompt("resent", undefined, place).catch(() => {}));
     await waitFor(() => expect(promptTexts()).toEqual(["resent", "second"]));
     expect(waitingTexts(hook)).toEqual([]);
+    await waitFor(() => expect(hook.result.current.resendHeld).toBe(false));
     await settled();
   });
 
@@ -2713,21 +2715,66 @@ describe("server queue", () => {
     }
   });
 
+  it.each(["before", "after"])(
+    "keeps a prompt sent %s a later Send again gives up waiting behind the earlier one",
+    async (when) => {
+      const id = `sess-place-middle-${when}`;
+      const hook = await openSession(id);
+      const first = reserveSendPlace(id, 60_000);
+      const middle = reserveSendPlace(id, 60_000);
+      const { send, settled } = sendingFrom(hook);
+      if (when === "before") send("third");
+      act(() => middle.release());
+      if (when === "after") send("third");
+      await act(() => flushAsync());
+      expect(promptTexts()).toEqual([]);
+      expect(waitingTexts(hook)).toEqual(["third"]);
+      expect(first.claim()).toBe(true);
+      act(() => void hook.result.current.sendPrompt("resent", undefined, first).catch(() => {}));
+      await waitFor(() => expect(promptTexts()).toEqual(["resent", "third"]));
+      await act(async () => void (await settled()));
+    },
+  );
+
+  it("gives up a claimed Send again place refused on an archived Session, so a send after unarchive goes", async () => {
+    const id = "sess-place-archived";
+    const hook = renderHook(({ archived }) => useAcpSession(id, "running", archived), {
+      wrapper: profileWrapper,
+      initialProps: { archived: "2026-12-27T00:00:00Z" as string | null },
+    });
+    await flushAsync();
+    lastSocket().open();
+    await flushAsync();
+    const place = reserveSendPlace(id, 60_000);
+    expect(place.claim()).toBe(true);
+    const refused = await act(() => hook.result.current.sendPrompt("resent", undefined, place));
+    expect(refused.kind).toBe("unsent");
+    hook.rerender({ archived: null });
+    const { send, settled } = sendingFrom(hook);
+    send("next");
+    await waitFor(() => expect(promptTexts()).toEqual(["next"]));
+    await act(async () => void (await settled()));
+  });
+
   it("gives a Send again place up at its deadline, sending the waiting prompt once; a late claim fails", async () => {
     const id = "sess-place-deadline";
     const hook = await openSession(id);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     onTestFinished(() => void vi.useRealTimers());
-    const place = reserveSendPlace(id, 1_000);
+    const expired = vi.fn();
+    const place = reserveSendPlace(id, 1_000, expired);
     const { send, settled } = sendingFrom(hook);
     send("second");
     await act(() => vi.advanceTimersByTimeAsync(999));
     expect(waitingTexts(hook)).toEqual(["second"]);
     expect(promptTexts()).toEqual([]);
+    expect(expired).not.toHaveBeenCalled();
     await act(() => vi.advanceTimersByTimeAsync(1));
     vi.useRealTimers();
     await waitFor(() => expect(promptTexts()).toEqual(["second"]));
     expect(place.claim()).toBe(false);
+    place.release();
+    expect(expired).toHaveBeenCalledOnce();
     await act(async () => void (await settled()));
     expect(timesPosted("second")).toBe(1);
   });

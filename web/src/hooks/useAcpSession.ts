@@ -325,14 +325,28 @@ const heldBackIds = new Set<string>();
 export interface SendPlace {
   /** True once, if the place is still held: the send then goes in it. */
   claim(): boolean;
-  /** Gives the place up, so the sends waiting behind it go. */
+  /** Gives the place up, claimed or not; the sends waiting behind it go once the place ahead of it has. */
   release(): void;
 }
-const placesInOrder = new WeakMap<SendPlace, { ahead: Promise<void> | undefined; done: () => void }>();
+const placesInOrder = new WeakMap<SendPlace, Promise<void> | undefined>();
+const heldPlaces = new Map<string, number>();
+const heldPlaceListeners = new Set<() => void>();
+
+function countHeldPlace(sessionId: string, by: 1 | -1): void {
+  const count = (heldPlaces.get(sessionId) ?? 0) + by;
+  if (count > 0) heldPlaces.set(sessionId, count);
+  else heldPlaces.delete(sessionId);
+  for (const listener of heldPlaceListeners) listener();
+}
+
+function subscribeHeldPlaces(listener: () => void): () => void {
+  heldPlaceListeners.add(listener);
+  return () => heldPlaceListeners.delete(listener);
+}
 
 /** Takes the next place in `sessionId`'s send order now. Sends made meanwhile wait behind it with their waiting
- *  rows, as behind any earlier send; it is given up after `deadlineMs`, and `claim` then refuses. */
-export function reserveSendPlace(sessionId: string, deadlineMs: number): SendPlace {
+ *  rows, as behind any earlier send; it is given up after `deadlineMs`, `onExpire` runs, and `claim` refuses. */
+export function reserveSendPlace(sessionId: string, deadlineMs: number, onExpire?: () => void): SendPlace {
   const order = admissionOrder(sessionId);
   const ahead = order.lastSend;
   let finish!: () => void;
@@ -341,13 +355,25 @@ export function reserveSendPlace(sessionId: string, deadlineMs: number): SendPla
   // Keeps the order, and its last send, from being forgotten while the place is held.
   const key = newRandomId();
   order.pending.add(key);
+  countHeldPlace(sessionId, 1);
   const done = () => {
     finish();
     if (order.lastSend === mine) order.lastSend = undefined;
     if (order.pending.delete(key)) forgetSettledOrder(sessionId, order);
+    countHeldPlace(sessionId, -1);
   };
   let state: "held" | "claimed" | "released" = "held";
-  const timer = setTimeout(() => place.release(), deadlineMs);
+  const giveUp = () => {
+    state = "released";
+    clearTimeout(timer);
+    if (ahead) void ahead.then(done);
+    else done();
+  };
+  const timer = setTimeout(() => {
+    if (state !== "held") return;
+    giveUp();
+    onExpire?.();
+  }, deadlineMs);
   const place: SendPlace = {
     claim: () => {
       if (state !== "held") return false;
@@ -356,14 +382,20 @@ export function reserveSendPlace(sessionId: string, deadlineMs: number): SendPla
       return true;
     },
     release: () => {
-      if (state !== "held") return;
-      state = "released";
-      clearTimeout(timer);
-      done();
+      if (state !== "released") giveUp();
     },
   };
-  placesInOrder.set(place, { ahead, done });
+  placesInOrder.set(place, ahead);
   return place;
+}
+
+/** Whether a send place is held in `sessionId`'s order, until the send in it has gone or it is given up. */
+function useSendPlaceHeld(sessionId: string | null): boolean {
+  return useSyncExternalStore(
+    subscribeHeldPlaces,
+    () => sessionId !== null && heldPlaces.has(sessionId),
+    () => false,
+  );
 }
 
 /** Starts `send` once the session's earlier composer message is answered or out of time, showing a waiting row
@@ -376,11 +408,11 @@ function orderPromptSend(
   place?: SendPlace,
 ): Promise<boolean> {
   const order = admissionOrder(sessionId);
-  const reserved = place && placesInOrder.get(place);
   let earlier: Promise<void> | undefined;
   let done: () => void;
-  if (reserved) {
-    ({ ahead: earlier, done } = reserved);
+  if (place) {
+    earlier = placesInOrder.get(place);
+    done = place.release;
   } else {
     earlier = order.lastSend;
     let finish!: () => void;
@@ -1022,6 +1054,7 @@ export function useAcpSession(
     sessionGeneration,
     sessionCursor,
   );
+  const resendHeld = useSendPlaceHeld(sessionId);
   const queueClear = useSyncExternalStore(
     subscribeQueueClears,
     () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear ?? null)),
@@ -1288,9 +1321,13 @@ export function useAcpSession(
   // with the sender's reason when there is one.
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[], place?: SendPlace): Promise<PromptSendOutcome> => {
-      if (!sessionId) return { kind: "refused", message: null };
+      if (!sessionId) {
+        place?.release();
+        return { kind: "refused", message: null };
+      }
       // An archived session never starts on a prompt; the daemon refuses it too.
       if (archivedAtRef.current) {
+        place?.release();
         const message = "session is archived; unarchive it first";
         return { kind: "unsent", text, attachments, rowId: null, message, reason: "This session is archived" };
       }
@@ -1874,6 +1911,7 @@ export function useAcpSession(
   return {
     state: visibleState,
     queueClearState,
+    resendHeld,
     ...connection,
     maxRetries: ACP_MAX_RETRIES,
     resolveApproval,

@@ -8,11 +8,17 @@ import { setDraft, setDraftAttachments, getDraftAttachments } from "../../../lib
 import { nextRevision } from "../../../lib/attachmentStore";
 import { toastBus } from "../../../lib/toastBus";
 import { WRITE_RECEIPT_DEADLINE_MS } from "../../../lib/api";
-import { emptyAcpState, type ActivityRow, type PromptAttachmentInput } from "../../../lib/acpTypes";
+import {
+  emptyAcpState,
+  type ActivityRow,
+  type PromptAttachmentInput,
+  type PromptCapabilities,
+} from "../../../lib/acpTypes";
 
 const session = vi.hoisted(() => ({
   activity: [] as ActivityRow[],
   optimistic: [] as ActivityRow[],
+  caps: null as PromptCapabilities | null,
   releaseSend: null as (() => void) | null,
 }));
 const sendPrompt = vi.hoisted(() =>
@@ -23,14 +29,21 @@ const sendPrompt = vi.hoisted(() =>
       }),
   ),
 );
-// The places Send again takes in the send order; `claimable` says whether a claim still succeeds.
+// The places Send again takes in the send order; `expire` runs out a place's time, so a claim then fails.
 const places = vi.hoisted(() => {
-  const made: { claim: () => boolean; release: () => void }[] = [];
+  const made: { claim: () => boolean; release: () => void; expire: () => void }[] = [];
   const state = {
     made,
-    claimable: true,
-    reserve: vi.fn((_sessionId: string, _deadlineMs: number) => {
-      const place = { claim: vi.fn(() => state.claimable), release: vi.fn() };
+    reserve: vi.fn((_sessionId: string, _deadlineMs: number, onExpire?: () => void) => {
+      let held = true;
+      const place = {
+        claim: vi.fn(() => held && !(held = false)),
+        release: vi.fn(),
+        expire: () => {
+          held = false;
+          onExpire?.();
+        },
+      };
       made.push(place);
       return place;
     }),
@@ -102,7 +115,12 @@ vi.mock("../../../lib/attachmentStore", async (importOriginal) => {
 vi.mock("../../../hooks/useAcpSession", () => ({
   reserveSendPlace: places.reserve,
   useAcpSession: () => ({
-    state: { ...emptyAcpState(), activity: session.activity, optimisticRows: session.optimistic },
+    state: {
+      ...emptyAcpState(),
+      activity: session.activity,
+      optimisticRows: session.optimistic,
+      promptCapabilities: session.caps,
+    },
     sendPrompt,
     ...unsentRows,
     forceEndTurn: async () => {},
@@ -172,7 +190,7 @@ describe("AcpRuntime", () => {
     ) => "put" | "busy";
     editPrompt: (id: string, onFree: () => void) => "put" | "busy";
     resendPrompt: (id: string) => void;
-    sendFromComposer: (text: string, attachments?: PromptAttachmentInput[]) => Promise<unknown>;
+    sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<unknown>;
   };
   function Panel({ ctx, field }: { ctx: Ctx; field?: ComposerField }) {
     const thread = useAui().thread;
@@ -219,8 +237,8 @@ describe("AcpRuntime", () => {
         <button type="button" onClick={() => ctx.resendPrompt("row-1")}>
           resend
         </button>
-        <button type="button" onClick={() => void ctx.sendFromComposer("go", [])}>
-          enqueue
+        <button type="button" onClick={() => void ctx.sendPrompt("go", [])}>
+          send
         </button>
       </>
     );
@@ -249,6 +267,12 @@ describe("AcpRuntime", () => {
     };
   };
   const holdReads = () => hold("gate");
+  // The box takes a restore only once it has read its stored files, which takes more than one task.
+  const restored = async () => {
+    await vi.waitFor(() => expect(store.reads).toBeGreaterThan(0));
+    await act(() => store.lastRead);
+    await flush();
+  };
 
   // The idle Enter path submits through onNew, not the composer, and an unmount
   // mid-send must not rehydrate the sent text or image.
@@ -707,8 +731,8 @@ describe("AcpRuntime", () => {
       reads = [];
       loads.length = 0;
       places.made.length = 0;
-      places.claimable = true;
       places.reserve.mockClear();
+      session.caps = null;
       session.activity = sent(...urls);
       session.optimistic = [];
       notes.info = [];
@@ -730,21 +754,28 @@ describe("AcpRuntime", () => {
     });
     afterEach(() => vi.unstubAllGlobals());
 
+    const noImages = { image: false, audio: false, embeddedContext: true, steering: false };
     it.each([
-      ["an empty message box takes its text and files, sending nothing", "", "put", "f0.png", 0],
-      ["a message box in use is left as it was", "newer", "busy", "", 0],
-      ["a file that can't be reloaded stays behind, and a toast says so", "", "put", "f0.png", 1],
-    ] as const)("Edit and send again: %s", async (_label, text, result, files, missing) => {
+      ["an empty message box takes its text and files, sending nothing", "", "put", "f0.png", 0, null],
+      ["a message box in use is left as it was", "newer", "busy", "", 0, null],
+      ["a file that can't be reloaded stays behind, and a toast says so", "", "put", "f0.png", 1, null],
+      ["a file the agent no longer takes stays behind, and a toast says so", "", "put", "", 0, noImages],
+    ] as const)("Edit and send again: %s", async (_label, text, result, files, missing, caps) => {
       serve("/api/a", ...(missing ? ["/api/gone"] : []));
+      session.caps = caps;
       const field = { occupied: () => text !== "", load: vi.fn() };
       const view = mount(`sess-edit-${result}-${missing}`, field);
-      await flush();
+      await restored();
       await click(view, "edit");
       expect(view.getByText("edit").dataset.result).toBe(result);
-      await vi.waitFor(() => expect(names(view)).toBe(files));
-      if (result === "put") expect(field.load).toHaveBeenCalledWith("go", true);
-      else expect(field.load).not.toHaveBeenCalled();
-      expect(notes.info).toEqual(missing ? [expect.stringContaining("without one attachment")] : []);
+      // The box fills once the files are read, even when none of them is staged.
+      await vi.waitFor(() => {
+        expect(names(view)).toBe(files);
+        if (result === "put") expect(field.load).toHaveBeenCalledWith("go", true);
+      });
+      if (result === "busy") expect(field.load).not.toHaveBeenCalled();
+      const left = missing || (caps && result === "put");
+      expect(notes.info).toEqual(left ? [expect.stringContaining("without one attachment")] : []);
       expect(sendPrompt).not.toHaveBeenCalled();
     });
 
@@ -752,7 +783,7 @@ describe("AcpRuntime", () => {
       serve("/api/slow");
       const field = { occupied: () => false, load: vi.fn() };
       const view = mount("sess-edit-slow", field);
-      await flush();
+      await restored();
       await click(view, "edit");
       await click(view, "edit");
       await vi.waitFor(() => expect(reads).toHaveLength(2));
@@ -767,13 +798,13 @@ describe("AcpRuntime", () => {
 
     it.each([
       ["a send from the idle composer", "append", "go", []],
-      ["a send while a turn runs", "enqueue", "go", []],
+      ["any other send (voice, /compact, a busy composer)", "send", "go", []],
       ["Send again", "resend", "go", [expect.objectContaining({ name: "f0.png" })]],
     ] as const)("%s cancels an Edit still reading its files, and says so once", async (_n, send, text, files) => {
       serve("/api/slow");
       const field = { occupied: () => false, load: vi.fn() };
       const view = mount(`sess-edit-sent-${send}`, field);
-      await flush();
+      await restored();
       await click(view, "edit");
       await vi.waitFor(() => expect(reads).toHaveLength(1));
       await click(view, send);
@@ -788,29 +819,30 @@ describe("AcpRuntime", () => {
     });
 
     it.each([
-      ["sends in the place it took at the click, once its files are read", "/api/slow", true],
-      ["gives its place up and isn't sent when a file can't be reloaded", "/api/slow-gone", true],
-      ["isn't sent when its place was given up before its files were read", "/api/slow", false],
-    ] as const)("Send again %s", async (_label, url, claimable) => {
+      ["sends in the place it took at the click, once its files are read", "/api/slow", false],
+      ["gives its place up and isn't sent when a file can't be reloaded", "/api/slow-gone", false],
+      ["says it wasn't resent when its time runs out, and a late read sends nothing", "/api/slow", true],
+    ] as const)("Send again %s", async (_label, url, expires) => {
       serve(url);
-      places.claimable = claimable;
-      const id = `sess-resend-place-${url.slice(5)}-${claimable}`;
+      const id = `sess-resend-place-${url.slice(5)}-${expires}`;
       const view = mount(id);
-      await flush();
+      await restored();
       await click(view, "resend");
       // The place is taken before its file is read.
-      expect(places.reserve).toHaveBeenCalledWith(id, WRITE_RECEIPT_DEADLINE_MS);
+      expect(places.reserve).toHaveBeenCalledWith(id, WRITE_RECEIPT_DEADLINE_MS, expect.any(Function));
       expect(reads).toHaveLength(1);
+      const [place] = places.made;
+      if (expires) act(() => place!.expire());
+      expect(notes.error).toEqual(expires ? [expect.stringContaining("was not resent")] : []);
       reads[0]();
       await act(() => Promise.all(loads));
       await flush();
-      const [place] = places.made;
-      if (claimable && !url.includes("gone")) {
+      if (url === "/api/slow" && !expires) {
         expect(sendPrompt).toHaveBeenCalledWith("go", [expect.objectContaining({ name: "f0.png" })], place);
         expect(place!.release).not.toHaveBeenCalled();
       } else {
         expect(sendPrompt).not.toHaveBeenCalled();
-        expect(place!.release).toHaveBeenCalled();
+        expect(place!.release).toHaveBeenCalledTimes(expires ? 0 : 1);
         expect(notes.error).toEqual([expect.stringContaining("was not resent")]);
       }
     });
@@ -821,7 +853,7 @@ describe("AcpRuntime", () => {
     ] as const)("Send again %s", async (_label, second, sentFiles) => {
       serve("/api/a", second);
       const view = mount(`sess-resend-${second}`);
-      await flush();
+      await restored();
       await click(view, "resend");
       if (sentFiles) {
         const files = sentFiles.map((name) => expect.objectContaining({ name }));

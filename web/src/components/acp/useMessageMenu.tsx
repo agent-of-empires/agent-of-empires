@@ -5,7 +5,8 @@ import { useLongPress } from "../sidebar/useLongPress";
 import { useContextMenu } from "../useContextMenu";
 import { MESSAGE_ACTION_LABELS, type MessageAction } from "./messageActions";
 
-/** Where a press or right-click landed: the element under it and its height in the viewport. */
+/** Where a press or right-click landed: the element under it and its height below the message's top, which a
+ *  scroll doesn't change. */
 export interface MessagePress {
   target: Element | null;
   y: number;
@@ -20,16 +21,16 @@ export function selectMessageText(root: HTMLElement, at: MessagePress | null) {
   const range = document.createRange();
   const under = at?.target?.closest("[data-message-body]");
   // One range can't skip the tool cards between text parts, so off a part it takes the one nearest the press.
-  const part = under && root.contains(under) ? under : nearest(bodies, at);
+  const part = under && root.contains(under) ? under : nearest(root, bodies, at);
   if (part) range.selectNodeContents(part);
   else range.selectNodeContents(root);
   selection.removeAllRanges();
   selection.addRange(range);
 }
 
-function nearest(bodies: NodeListOf<Element>, at: MessagePress | null) {
+function nearest(root: HTMLElement, bodies: NodeListOf<Element>, at: MessagePress | null) {
   if (bodies.length < 2 || !at) return bodies[0];
-  const { y } = at;
+  const y = at.y + root.getBoundingClientRect().top;
   const away = (el: Element) => {
     const { top, bottom } = el.getBoundingClientRect();
     return y < top ? top - y : y > bottom ? y - bottom : 0;
@@ -76,11 +77,12 @@ export function useMessageMenu(
     },
   }));
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
+  const belowTop = (y: number) => y - (rootRef.current?.getBoundingClientRect().top ?? 0);
   // While a finger is down the browser's own callout and text selection would open over the menu.
   const [pressing, setPressing] = useState(false);
   const longPress = useLongPress(rows.length > 0, (x, y) => {
     openedAtRef.current = Date.now();
-    atRef.current = { target: document.elementFromPoint(x, y), y };
+    atRef.current = { target: document.elementFromPoint(x, y), y: belowTop(y) };
     openMenu({ x, y });
   });
   // The menu is a portal: its events reach the root through React, not through the page.
@@ -97,7 +99,7 @@ export function useMessageMenu(
   const onContextMenu = (e: MouseEvent) => {
     if (!inMessage(e) || rows.length === 0 || browsers(e.target)) return;
     e.preventDefault();
-    atRef.current = { target: e.target as Element, y: e.clientY };
+    atRef.current = { target: e.target as Element, y: belowTop(e.clientY) };
     openMenu({ x: e.clientX, y: e.clientY });
   };
   const end = (handler: (e: TouchEvent) => void) => (e: TouchEvent) => {

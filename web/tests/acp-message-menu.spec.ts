@@ -97,7 +97,7 @@ test.describe("phone", () => {
     await page.getByTestId("message-menu-resend").tap();
     await expect(page.getByTestId("queued-strip-header")).toBeVisible();
     // The strip shows the raw text; the transcript renders its markdown.
-    await expect(page.getByText(PROMPT, { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: PROMPT, exact: true })).toBeVisible();
   });
 });
 
