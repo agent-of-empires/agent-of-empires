@@ -53,14 +53,17 @@ afterEach(() => {
 });
 
 describe("DiffFileViewer load failure", () => {
-  it("Retry refetches the contents after a failed load", async () => {
+  it("offers the way back, and Retry refetches the contents", async () => {
     const spy = vi.spyOn(api, "getSessionFileContents").mockResolvedValueOnce(null).mockResolvedValueOnce(contents);
 
-    render(<DiffFileViewer sessionId="s1" filePath="a.ts" />);
+    const onClose = vi.fn();
+    render(<DiffFileViewer sessionId="s1" filePath="a.ts" onClose={onClose} />);
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("Failed to load file contents");
     expect(screen.queryByTestId("pierre-diff")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Back to terminal" }));
+    expect(onClose).toHaveBeenCalledOnce();
 
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 

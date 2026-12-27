@@ -473,6 +473,12 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
 /// Mutating routes deliberately unavailable in CityHall.
 #[cfg(test)]
 pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
+    // CityHall signs people in itself.
+    ("POST", "/api/login/device-codes"),
+    ("DELETE", "/api/login/device-codes/{id}"),
+    ("POST", "/api/login/device-codes/{id}/allow"),
+    ("POST", "/api/login/device/claim"),
+    ("POST", "/api/login/device/collect"),
     // A collaborator must not resolve the host's approvals from a lock screen.
     ("POST", "/api/push/action"),
     // First run never applies in CityHall mode.
@@ -623,6 +629,16 @@ pub(crate) const CREDENTIAL_FREE_ROUTES: &[(&str, &str, &str)] = &[
         "GET",
         PAGE_FILE_ROUTE,
         "a sandboxed plugin page loads its files without a cookie; the key in the address is the credential",
+    ),
+    (
+        "POST",
+        "/api/login/device/claim",
+        "a device that is not signed in yet; the one-time code is the credential",
+    ),
+    (
+        "POST",
+        "/api/login/device/collect",
+        "the device that claimed a code waits for Allow; its binding secret is the credential",
     ),
 ];
 
@@ -1207,6 +1223,8 @@ mod tests {
             vec![
                 ("GET", "/api/mcp/auth/callback"),
                 ("GET", "/api/plugins/{id}/files/{key}/{*path}"),
+                ("POST", "/api/login/device/claim"),
+                ("POST", "/api/login/device/collect"),
             ]
         );
         assert!(credential_free_route(&Method::GET, "/api/plugins/a/files/k/x.js").is_some());
@@ -1222,6 +1240,8 @@ mod tests {
             (Method::GET, "/api/plugins/a/pages/files"),
             (Method::GET, "/api/plugins/files/k/x.js"),
             (Method::GET, "/api/plugins/a/filesystem/x.js"),
+            (Method::POST, "/api/login/device-codes"),
+            (Method::POST, "/api/login/device/allow"),
         ] {
             assert!(
                 credential_free_route(&method, path).is_none(),
@@ -1931,6 +1951,11 @@ mod tests {
         ("PATCH", "/api/groups/hide", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/log-level", Elevation::NotElevated, "{}"),
         ("POST", "/api/login", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/device-codes", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/login/device-codes/{id}", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/device-codes/{id}/allow", Elevation::Elevated, "{}"),
+        ("POST", "/api/login/device/claim", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/device/collect", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/elevate", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/logout-all", Elevation::Elevated, "{}"),
         ("POST", "/api/login/passkey/finish", Elevation::NotElevated, "{}"),

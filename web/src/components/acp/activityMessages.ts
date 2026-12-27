@@ -144,6 +144,7 @@ export function activityToThreadMessages(
           row.originPlugin ||
           row.originSession ||
           row.notSent ||
+          row.neverSent ||
           row.unconfirmed ||
           row.outcomeUnknown ||
           attachmentSizes
@@ -152,6 +153,7 @@ export function activityToThreadMessages(
                   originPlugin: row.originPlugin,
                   originSession: row.originSession,
                   notSent: row.notSent,
+                  neverSent: row.neverSent,
                   unconfirmed: row.unconfirmed,
                   outcomeUnknown: row.outcomeUnknown,
                   attachmentsNotKept: row.attachmentsNotKept,

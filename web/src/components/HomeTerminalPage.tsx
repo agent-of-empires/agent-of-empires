@@ -1,5 +1,6 @@
 import { ChevronLeft } from "lucide-react";
 
+import { pageBackRef } from "../lib/pageBackFocus";
 import { HOME_TERMINAL } from "../lib/pairedShells";
 import { ErrorCount } from "./ErrorBar";
 import { PairedShellPane } from "./PairedTerminal";
@@ -21,6 +22,8 @@ export function HomeTerminalPage({
       {ownHeader && (
         <div className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-2">
           <button
+            ref={pageBackRef}
+            data-page-back=""
             type="button"
             onClick={onBack}
             aria-label="Back"
