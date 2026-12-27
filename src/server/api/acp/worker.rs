@@ -1537,7 +1537,8 @@ async fn switch_acp_agent_inner(
         return super::super::api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "events_pending",
-            "The old agent's last events are still being saved. Retry the switch.",
+            "The agent was not switched. The session still uses its old agent, which was \
+             stopped. Try the switch again in a moment.",
         );
     }
     let exclusion = match crate::server::acp_sandbox::LaunchExclusion::acquire(
@@ -3775,6 +3776,14 @@ mod tests {
         (launcher, entered, release)
     }
 
+    async fn message_of(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON refusal");
+        body["message"].as_str().expect("a message").to_string()
+    }
+
     async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
         tokio::time::timeout(std::time::Duration::from_secs(10), future)
             .await
@@ -4061,6 +4070,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            message_of(response).await,
+            "The agent was not switched. The session still uses its old agent, which was \
+             stopped. Try the switch again in a moment."
+        );
         assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
         drop(
             state
