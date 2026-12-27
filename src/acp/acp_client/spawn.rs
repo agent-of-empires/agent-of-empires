@@ -237,7 +237,7 @@ pub(super) fn allowlisted_env_pairs(config: &SpawnConfig) -> Vec<(String, String
 }
 
 /// [`allowlisted_env_pairs`] for the allowlist of an adapter spec.
-pub(super) fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(String, String)> {
+pub fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(String, String)> {
     let Some(allowlist) = allowlist else {
         return Vec::new();
     };

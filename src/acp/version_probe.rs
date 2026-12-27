@@ -35,11 +35,14 @@ pub async fn probe_binary_version(binary: &str) -> ProbeStatus {
     }
 }
 
-async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
+/// Whether the probe gets the host's `key`, as every default session does.
+pub fn forwards_env_key(key: &std::ffi::OsStr) -> bool {
     use crate::session::environment::{host_env_key_inherited, HOST_BASE_ENV_KEYS};
-    let session_env = std::env::vars_os().filter(|(key, _)| {
-        HOST_BASE_ENV_KEYS.iter().any(|name| key == name) || host_env_key_inherited(key, false)
-    });
+    HOST_BASE_ENV_KEYS.iter().any(|name| key == *name) || host_env_key_inherited(key, false)
+}
+
+async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
+    let session_env = std::env::vars_os().filter(|(key, _)| forwards_env_key(key));
     let child = tokio::process::Command::new(path)
         .arg("--version")
         .env_clear()

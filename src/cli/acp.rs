@@ -440,27 +440,26 @@ fn config_may_change_copy(config: &crate::session::Config, tool: Option<&str>) -
         })
 }
 
-/// Whether the plugin that declares `spec` gives its command variables aoe's own agent for
-/// that command doesn't get.
-fn plugin_adds_env(spec: &crate::acp::agent_registry::AgentSpec) -> bool {
-    let builtin = crate::acp::install_hints::env_allowlist_for(&spec.command);
-    spec.plugin_env.as_ref().is_some_and(|env| {
-        !env.defaults.is_empty()
-            || env
-                .allowlist
-                .iter()
-                .any(|key| !builtin.contains(&key.as_str()))
-    })
+/// Whether a session of `spec` gets a variable the version probe doesn't: a plugin's
+/// default, or an exported one on the allowlist.
+fn probe_lacks_session_env(spec: &crate::acp::agent_registry::AgentSpec) -> bool {
+    use crate::acp::{acp_client::allowlisted_env_pairs_for, version_probe::forwards_env_key};
+    spec.plugin_env
+        .as_ref()
+        .is_some_and(|env| !env.defaults.is_empty())
+        || allowlisted_env_pairs_for(spec.env_allowlist.as_deref())
+            .iter()
+            .any(|(key, _)| !forwards_env_key(key.as_ref()))
 }
 
 /// The version issue and handshake-only notes for `row`. `probe` is for a tool the user
-/// installs; a pinned copy is judged by its pin. `configured` is
-/// [`config_may_change_copy`].
+/// installs; a pinned copy is judged by its pin. `provisional` says a session may run
+/// another copy than the probed one.
 fn version_verdict(
     row: &ResolvedAcpAgent,
     command_present: bool,
     prebuilt: bool,
-    configured: bool,
+    provisional: bool,
     probe: Option<&crate::acp::version_probe::ProbeStatus>,
 ) -> (Option<AgentVersionIssue>, Vec<String>) {
     use crate::acp::acp_client::ProxyFailurePolicy;
@@ -523,7 +522,6 @@ fn version_verdict(
         return (None, notes);
     }
 
-    let provisional = configured || plugin_adds_env(&row.spec);
     let reason = match probe {
         None | Some(ProbeStatus::Missing) => None,
         Some(ProbeStatus::Version { parsed }) if !provisional => {
@@ -540,7 +538,7 @@ fn version_verdict(
             };
             if provisional {
                 notes.push(format!(
-                    "{why}, but your config or the plugin may make a session run another copy; only its handshake checks >={min}"
+                    "{why}, but your config, a plugin or an exported variable may make a session run another copy; only its handshake checks >={min}"
                 ));
                 None
             } else if plugin.is_some() {
@@ -763,7 +761,8 @@ async fn doctor(
             row,
             command_present,
             prebuilt,
-            config_may_change_copy(&config, row.paired_tool.as_deref()),
+            config_may_change_copy(&config, row.paired_tool.as_deref())
+                || probe_lacks_session_env(spec),
             probe.as_ref(),
         );
         agent_entries.push(AgentDoctorEntry {
@@ -1730,10 +1729,12 @@ mod tests {
         let reg =
             AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
         let opencode = reg.resolved("opencode").unwrap();
-        let declaring = |allowlist: &[String], defaults: &[(&str, &str)]| {
+        let declaring = |allowlist: &[&str], defaults: &[(&str, &str)]| {
             let mut row = opencode.clone();
+            let allowlist: Vec<String> = allowlist.iter().map(|key| key.to_string()).collect();
+            row.spec.env_allowlist = Some(allowlist.clone());
             row.spec.plugin_env = Some(aoe_plugin_api::agent_integration::AcpEnv {
-                allowlist: allowlist.to_vec(),
+                allowlist,
                 defaults: defaults
                     .iter()
                     .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -1742,27 +1743,40 @@ mod tests {
             });
             row
         };
-        let forwards = declaring(&["ACME_OPENCODE".into()], &[]);
-        let builtin_keys = declaring(opencode.spec.env_allowlist.as_deref().unwrap(), &[]);
+        let forwards = declaring(&["ACME_OPENCODE"], &[]);
 
         let dir = tempfile::tempdir().unwrap();
         for (host, session, too_old) in [("1.15.0", "1.16.0", true), ("1.16.0", "1.15.0", false)] {
-            let _env = crate::session::test_support::EnvGuard::set(&[("ACME_OPENCODE", session)]);
             let sets = declaring(&[], &[("ACME_OPENCODE", session)]);
             let wrapper = dir.path().join(format!("opencode-{host}"));
-            let script = format!("#!/bin/sh\necho \"${{ACME_OPENCODE:-{host}}}\"\n");
+            let script =
+                format!("#!/bin/sh\necho \"${{GEMINI_API_KEY:-${{ACME_OPENCODE:-{host}}}}}\"\n");
             std::fs::write(&wrapper, script).unwrap();
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let probe =
-                crate::acp::version_probe::probe_binary_version(wrapper.to_str().unwrap()).await;
-            for (row, configured) in [(opencode, true), (&forwards, false), (&sets, false)] {
-                let (issue, notes) = version_verdict(row, true, false, configured, Some(&probe));
-                assert!(issue.is_none(), "{issue:?}");
-                assert!(notes[0].contains(host), "{notes:?}");
+            for (row, exported, deferred) in [
+                (opencode, "GEMINI_API_KEY", true),
+                (&forwards, "ACME_OPENCODE", true),
+                (&sets, "ACME_UNRELATED", true),
+                (opencode, "ACME_OPENCODE", false),
+                (&forwards, "GEMINI_API_KEY", false),
+            ] {
+                let builtin = crate::acp::install_hints::env_allowlist_for("opencode");
+                let _env = crate::session::test_support::EnvGuard::unset(builtin)
+                    .and_set(exported, session);
+                let probe =
+                    crate::acp::version_probe::probe_binary_version(wrapper.to_str().unwrap())
+                        .await;
+                let provisional = probe_lacks_session_env(&row.spec);
+                assert_eq!(provisional, deferred, "{exported}");
+                let (issue, notes) = version_verdict(row, true, false, provisional, Some(&probe));
+                assert_eq!(
+                    issue.is_some(),
+                    too_old && !deferred,
+                    "{exported}: {issue:?}"
+                );
+                let noted = notes.iter().any(|note| note.contains(host));
+                assert_eq!(noted, deferred, "{exported}: {notes:?}");
             }
-            let (issue, notes) = version_verdict(&builtin_keys, true, false, false, Some(&probe));
-            assert_eq!(issue.is_some(), too_old, "{issue:?}");
-            assert!(notes.is_empty(), "{notes:?}");
         }
     }
 
