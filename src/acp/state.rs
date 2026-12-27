@@ -393,7 +393,6 @@ pub struct ConfigOptionSwitchFailure {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartupCause {
-    AuthRequired,
     /// The sandboxed Session's container no longer exists, so a respawn can't reach it.
     ContainerMissing,
     /// The launch waits for the sandbox login. `tool`, `command` and `profile` are what its
@@ -423,9 +422,7 @@ pub enum StartupCause {
         repair: Option<String>,
     },
     /// The agent CLI the adapter drives, named by `agent`, isn't installed where the Daemon runs.
-    AgentCliMissing {
-        agent: String,
-    },
+    AgentCliMissing { agent: String },
     /// aoe's copy of `adapter` can't start until the user acts on `reason`.
     AdapterUnavailable {
         adapter: String,

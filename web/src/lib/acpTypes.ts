@@ -745,7 +745,6 @@ export interface InteractionError {
  * `repair` is the Daemon's `doctor --fix` line, which selects the adapter by a qualified selector.
  */
 export type StartupCause =
-  | { kind: "auth_required" }
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
@@ -764,7 +763,6 @@ export type AdapterUnavailableReason =
   | "unknown";
 
 const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
-  "auth_required",
   "container_missing",
   "sandbox_login_required",
   "sandbox_login_unsupported",
